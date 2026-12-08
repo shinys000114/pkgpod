@@ -4484,6 +4484,40 @@ fn versioned_mirror_set_back_lets_its_versions_go() {
     assert_eq!(e.current(&m).unwrap().unwrap().parent, None);
 }
 
+/// A mirror set back to versions=false keeps the versions it made
+/// until retention takes them, labelled ones until unlabelled: a check
+/// still reads their blobs and names the version that holds a bad one.
+#[test]
+fn versioned_mirror_set_back_keeps_its_versions_checked() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let root = synced(&e, &m, &[("a.txt", "mirror")]);
+    assert_eq!(sync_version(&e, "m", root, None, none).unwrap(), Some(1));
+    e.label("m", "first", Some(1), "", false, "test").unwrap();
+    e.update_settings("m", &json!({"versions": false})).unwrap();
+    let mirror = Digest::of(b"mirror");
+    std::fs::write(m.store().path(&mirror), b"MIRROR").unwrap();
+    let rep = e.check_with_mirrors(true, true).unwrap();
+    let bad: Vec<_> = rep
+        .bad
+        .iter()
+        .map(|b| {
+            let uses: Vec<_> = b
+                .uses
+                .iter()
+                .map(|u| (u.repo.as_str(), u.version, u.labels.clone()))
+                .collect();
+            (b.sha256, uses)
+        })
+        .collect();
+    assert_eq!(
+        bad,
+        [(mirror, vec![("m", Some(1), vec!["first".to_string()])])],
+        "{rep:?}"
+    );
+}
+
 /// A deep check reads through the blobs only versioned mirrors name
 /// only when asked (`mirrors`), checking their size otherwise; one a
 /// hosted repository names too is read through for that one. A backup

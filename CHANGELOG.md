@@ -869,7 +869,8 @@ Operations:
   and hash only those whose size or time (to the nanosecond) changed,
   and commit their change as they read it. Set back to
   `versions=false`, a mirror's versions go by its retention, the last
-  one too (labelled ones while labelled), and a version's number is
+  one too (labelled ones while labelled; `pkgpod admin check` and the
+  daily scrub still read their blobs), and a version's number is
   never given again. A dump holds no mirror's
   versions; a mirror taken in again with its tree and state in place
   hashes nothing again. Its versions record only their by-hash names

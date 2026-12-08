@@ -861,6 +861,8 @@ Set back to `versions=false`, a mirror has no current version: its
 versions go as retention lets them (`keep_versions`, `keep_days`), the
 last one too, and the collection then frees what only they hold; a
 labelled one stays while it is labelled (`pkgpod unlabel` lets it go).
+Until they go, `pkgpod admin check` and the daily scrub read their
+blobs as a versioned mirror's.
 Set on again before they went, they are served again; the next sync
 makes a version of the whole tree (from the cache, hashing nothing
 again), numbered on from the last one made.

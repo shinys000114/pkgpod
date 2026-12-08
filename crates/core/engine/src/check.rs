@@ -455,7 +455,7 @@ impl Engine {
             mirrors: opt.mirrors,
         };
         for r in repos {
-            if !r.makes_versions() && r.kind != crate::Kind::Proxy {
+            if r.kind != crate::Kind::Proxy && !self.keeps_versions(&r)? {
                 continue;
             }
             if offline.contains(&r.storage) {
@@ -629,6 +629,25 @@ impl Engine {
             .collect())
     }
 
+    /// Whether `r` has versions to check: one that makes them, or a
+    /// mirror set back to versions=false that still keeps some
+    /// (retention takes them in time, labelled ones once unlabelled).
+    fn keeps_versions(&self, r: &crate::RepoInfo) -> Result<bool> {
+        if r.makes_versions() {
+            return Ok(true);
+        }
+        if r.kind != crate::Kind::Mirror {
+            return Ok(false);
+        }
+        Ok(self.db().read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM versions WHERE repo = ?1)",
+                [r.id],
+                |x| x.get(0),
+            )
+        })?)
+    }
+
     /// Every blob proxy `repo_id`'s cache names, each once, with the
     /// size its rows say.
     fn cache_sizes(&self, repo_id: i64) -> Result<Vec<(Digest, u64)>> {
@@ -644,7 +663,8 @@ impl Engine {
 
     /// Fills in what names each of `bad` on its storage, reading no blob:
     /// each proxy's cache, and every version of each versioned
-    /// repository, newest first, each tree object read once.
+    /// repository (a mirror set back to versions=false too, while it
+    /// keeps some), newest first, each tree object read once.
     fn uses(&self, bad: &mut [Bad]) -> Result<()> {
         if bad.is_empty() {
             return Ok(());
@@ -682,7 +702,7 @@ impl Engine {
                 }
                 continue;
             }
-            if !r.makes_versions() {
+            if !self.keeps_versions(&r)? {
                 continue;
             }
             let f = self.format(&r.format)?.clone();
