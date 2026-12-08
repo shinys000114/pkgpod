@@ -111,7 +111,7 @@ pub(crate) enum Cmd {
         /// path=README.md puts a file beside dists/ instead; files:
         /// path=dir/name, the file's own name its download name
         /// where it differs, or name=...; content_type=...,
-        /// cache_control=..., meta.<key>=... served with it).
+        /// cache_control=..., `meta.<key>=...` served with it).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         params: Vec<String>,
         /// files: store only where nothing is at the path yet
@@ -329,7 +329,7 @@ pub(crate) enum Cmd {
         #[arg(long = "exclude", value_delimiter = ',')]
         excludes: Vec<String>,
         /// oci: images of the registry SOURCE (https://host, docker.io):
-        /// name[:tag] or name@sha256:...
+        /// `name[:tag]` or `name@sha256:...`
         #[arg(long = "image", value_delimiter = ',')]
         images: Vec<String>,
         /// oci: only these platforms (linux/amd64, linux/arm64/v8).
@@ -427,7 +427,7 @@ pub(crate) enum Cmd {
         name: String,
     },
     /// A private repository's badge token (repository admin): shows its
-    /// badges at /.well-known/pkgpod/badges/<repo>/<kind>.svg?token=.
+    /// badges at `/.well-known/pkgpod/badges/<repo>/<kind>.svg?token=`.
     Badge {
         repo: String,
         /// Make a new one (the old one stops working).
@@ -542,7 +542,7 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "N")]
         serial: Option<i64>,
         /// Check this document, as a serving listener gave it
-        /// (/.well-known/pkgpod/state/<repo>; - for standard input),
+        /// (`/.well-known/pkgpod/state/<repo>`; `-` for standard input),
         /// instead of asking the server's API.
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
@@ -821,7 +821,7 @@ fn serve(a: &ServerArgs) -> Result<(), client::CliError> {
 }
 
 /// Whether stdout is the journal: the stream systemd names in
-/// JOURNAL_STREAM ("<dev>:<ino>"). The variable alone is not enough:
+/// JOURNAL_STREAM (`"<dev>:<ino>"`). The variable alone is not enough:
 /// whatever a service starts inherits it, a shell in a terminal too.
 fn stdout_is_journal() -> bool {
     use std::os::fd::AsFd;

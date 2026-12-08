@@ -38,7 +38,7 @@ pub enum RepoCmd {
         /// The storage its files go to (default: main).
         #[arg(long)]
         storage: Option<String>,
-        /// Settings (urls=https://pkg.example.org/ppa/ visibility=public ...).
+        /// Settings (`urls=https://pkg.example.org/ppa/ visibility=public ...`).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         settings: Vec<String>,
     },
@@ -229,14 +229,14 @@ pub enum TeamCmd {
 pub enum GrantCmd {
     /// Rights on a repository.
     List { repo: String },
-    /// Give user:<name> or team:<name> a role (read, write, admin) on a
+    /// Give `user:<name>` or `team:<name>` a role (read, write, admin) on a
     /// repository (or `*`, every one).
     Set {
         repo: String,
         subject: String,
         role: String,
     },
-    /// Take user:<name>'s or team:<name>'s role on a repository away.
+    /// Take `user:<name>`'s or `team:<name>`'s role on a repository away.
     Revoke { repo: String, subject: String },
 }
 
@@ -325,11 +325,11 @@ pub enum WebhookCmd {
     List,
     /// Add a webhook, or change the one of the same name.
     ///
-    /// pkgpod webhook add deploy https://api.github.com/repos/org/app/dispatches
-    ///   --kind github --secret-stdin --events version --repos ppa
+    /// `pkgpod webhook add deploy https://api.github.com/repos/org/app/dispatches
+    ///   --kind github --secret-stdin --events version --repos ppa`
     ///
-    /// pkgpod webhook add chat https://chat.example.org/hooks/ID
-    ///   --kind template --template body.json --events version,job-failed
+    /// `pkgpod webhook add chat https://chat.example.org/hooks/ID
+    ///   --kind template --template body.json --events version,job-failed`
     Add {
         name: String,
         /// Where deliveries are sent.
@@ -411,7 +411,7 @@ pub enum TrustCmd {
         audience: Option<String>,
         /// The pkgpod user whose token is given (server admins). Without
         /// one, the token writes to the rule's repositories and nothing
-        /// else (as trust:<rule>): what a repository's admins may make.
+        /// else (as `trust:<rule>`): what a repository's admins may make.
         #[arg(long)]
         user: Option<String>,
         /// The repositories the token is for.
