@@ -229,7 +229,8 @@ formats that have them, and the format's own. A mirror's format gives
 how it syncs (rpm, arch and apk `settings::mirror_common`, deb and
 files rows of their own) and adds what every mirror keeps of its
 syncs, `settings::mirror_kept`: `versions`, `versions_copy`,
-`keep_versions`, `keep_days`, `lag_alert_hours`. The console builds its forms from the
+`keep_versions`, `keep_days`, and for deb mirrors alone `lag_alert_hours`
+(the lag watch asks only theirs). The console builds its forms from the
 same schema the API checks against.
 
 A change of a repository's settings (the API's `PATCH`, which the

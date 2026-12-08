@@ -907,6 +907,54 @@ fn apt_mirror_without_prune_remembers_an_index_upstream_no_longer_ships() {
     assert!(!state.exists());
 }
 
+/// With prune off, an upstream that has none of the tree's Release
+/// files (its dists/ gone or emptied, being rebuilt) is no dist
+/// dropped: kept and left out of the checks, nothing would be checked
+/// and the sync would pass as following it. It fails as a change
+/// upstream does, after the reruns, and the trace stays the last good
+/// sync's; once the upstream has them again, the sync is good.
+#[test]
+fn apt_mirror_without_prune_fails_when_the_upstream_has_no_release_files() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    up.publish("old", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    m.delete = false;
+    ok(&m, &dest);
+    let traced = |f: &str| read(&dest.join("project/trace").join(f));
+    let (ours, hierarchy) = (traced("mirror.example"), traced("_hierarchy"));
+    let aside = up.dir.path().join("dists-aside");
+    std::fs::rename(up.root.join("dists"), &aside).unwrap();
+    let (r, _) = run(&m, &dest, &AtomicBool::new(false));
+    let r = r.unwrap();
+    assert!(!r.ok, "{r:#?}");
+    assert_eq!(r.reruns, RERUNS, "{r:#?}");
+    let why = "the upstream has none of the 6 Release file(s) of this tree's dists now";
+    assert!(r.error.as_deref().unwrap().contains(why), "{r:#?}");
+    assert!(r.warnings.iter().all(|w| !w.contains("are kept")), "{r:#?}");
+    assert_eq!(traced("mirror.example"), ours);
+    assert_eq!(traced("_hierarchy"), hierarchy);
+    assert!(dest.join("dists/stable/InRelease").is_file());
+
+    // One dist dropped is kept, as before; the upstream whole again: good.
+    std::fs::rename(&aside, up.root.join("dists")).unwrap();
+    std::fs::remove_dir_all(up.dist_dir("old")).unwrap();
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    let kept = "3 Release file(s) the upstream no longer has are kept (prune is off) \
+                and not checked: dists/old/InRelease, dists/old/Release, dists/old/Release.gpg";
+    assert_eq!(r.warnings, [kept]);
+    assert!(dest.join("project/trace/mirror.example").is_file());
+}
+
 fn inode(p: &Path) -> u64 {
     std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap())
 }

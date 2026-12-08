@@ -662,13 +662,23 @@ failed are received again), at most twice; still failing, the sync ends
 failed (its status and badge show it, a `job-failed` webhook goes) and
 no trace is written, and the tree is served as rsync left it. Index files the hash cache knows unchanged
 are not read again; pool files are read only when received (the first
-sync reads the whole tree). With `prune` off, the Release files the
+sync reads the whole tree), a file rsync makes a hard link of another
+it sent counting as received. With `prune` off, the Release files the
 upstream no longer has (a dist it dropped, a Release and Release.gpg it
 no longer serves beside InRelease), and the files a check found wrong
 that the index pass run again did not receive (an index the Release
 lists that the upstream no longer ships), are kept as they are and
 left out of the checks, and the sync's report warns of them; with
-`prune` on, the sync deletes them.
+`prune` on, the sync deletes them. Such an index costs one more index
+pass once: the mirror's state (`state/<mirror>/unshipped.tsv`)
+remembers it, and later syncs keep it without that pass while it is
+as the check left it. An upstream that has none of the tree's Release
+files (its `dists/` gone or emptied) is no dist dropped: with `prune`
+off the sync fails as above and the trace stays the last good sync's
+(the [lag watch](../operations.md#mirror-status-and-lag) tells it as
+late past `lag_alert_hours`, unless the upstream still has the very
+trace the tree has); with `prune` on, the sync deletes them as
+upstream did.
 
 A `file:///` address of a directory on the server (kept as its path,
 `/srv/apt/`) is read as an http source is: it needs `dists`, and may be

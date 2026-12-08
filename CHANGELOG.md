@@ -111,7 +111,9 @@ Formats:
   rsync mirror with `prune` off keeps the Release files upstream no
   longer has, and the files a check found wrong that the index pass
   run again did not receive (an index its Release lists that upstream
-  no longer ships), left out of the checks and warned of. A mirror with
+  no longer ships), left out of the checks and warned of; an upstream
+  that has none of the tree's Release files fails the sync, which
+  keeps the last good trace. A mirror with
   an address writes ftpsync's trace after a sync that went well:
   `project/trace/<host>` (Date, Date-Started, the upstream's Archive
   serial, Creator, Running on host, Upstream-mirror by its host name
@@ -968,14 +970,15 @@ Operations:
   upstream), the upstream's host name alone below Write. An hourly lag
   watch asks each deb mirror with a schedule where its upstream stands
   (its trace's archive serial, one file of 16 MiB at most over rsync
-  or a GET, else its dists' Release dates):
-  `pkgpod_mirror_behind_seconds`, the `behind` field, and a
-  `mirror-lag` webhook event past the mirror's `lag_alert_hours` (24),
-  to a webhook added after the lag was found too, and once it caught
-  up. A sync's report `measure`s it: how long, and the memory peaks of
-  the server, its cgroup and its rsync while it ran; after a good sync
-  its tree's files and bytes (a file under several names once), walked
-  at most once a day, past the sync's slot, one walk at a time.
+  or a GET, else its dists' Release dates; one that has neither is
+  ahead since found so): `pkgpod_mirror_behind_seconds`, the `behind`
+  field, and a `mirror-lag` webhook event past the mirror's
+  `lag_alert_hours` (24), to a webhook added after the lag was found
+  too, and once it caught up. A sync's report `measure`s it: how long,
+  and the memory peaks of the server, its cgroup and its rsync while
+  it ran; after a good sync its tree's files and bytes (a file under
+  several names once), walked at most once a day, past the sync's
+  slot, one walk at a time.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its

@@ -14,7 +14,8 @@
 //! trace (`project/trace/master`, else the one its host wrote), one file
 //! read by rsync or a GET; without traces, the `Date` of each dist's
 //! Release. Where that is not what its tree holds, the mirror is behind
-//! since the upstream's state was made; past `lag_alert_hours` (24 by
+//! since the upstream's state was made (an upstream that has neither,
+//! its dists gone, since the watch found it so); past `lag_alert_hours` (24 by
 //! default, 0: never told) a `mirror-lag` webhook event says so, and
 //! another once it caught up. `pkgpod_mirror_behind_seconds` and the
 //! `behind` field say how long.
@@ -599,11 +600,17 @@ fn check(app: &App, r: &RepoInfo, was: &Lag, now: i64) -> Lag {
     };
     let up = match upstream_mark(app, r, by, &upstream) {
         Ok(Some(m)) => m,
+        // An upstream with nothing where the tree has its state (its
+        // dists gone or emptied: a sync of it fails, the tree stays):
+        // behind it since found so, and told as late past the limit.
         Ok(None) => {
             return Lag {
                 checked: now,
+                ours: Some(ours),
+                upstream: Some(Mark::default()),
+                since: was.since.or(Some(now)),
+                told: was.told,
                 error: Some("the upstream has no trace or Release files to compare".into()),
-                ..was.clone()
             };
         }
         Err(e) => {
@@ -1063,5 +1070,76 @@ mod tests {
         check_all(&app, at + 120).unwrap();
         assert_eq!(webhooks::deliveries(&app, "lag", 10).unwrap().len(), 1);
         assert_eq!(lags(&app)[&r.id].error, None);
+    }
+
+    /// An upstream that has none of the Release files (nor a trace) its
+    /// mirror's tree has, its dists gone or emptied (a sync of it fails,
+    /// the tree stays), is ahead of it since the watch found it so: past
+    /// lag_alert_hours a mirror-lag event says it is behind, and once the
+    /// upstream has them again as the tree does, caught-up.
+    #[test]
+    fn mirror_status_lag_tells_an_upstream_whose_release_files_are_gone() {
+        use crate::ops::webhooks;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_d, app) = app();
+        let hook = webhooks::Hook {
+            name: "lag".into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            kind: "json".into(),
+            secret: None,
+            has_secret: false,
+            events: vec!["mirror-lag".into()],
+            repos: Vec::new(),
+            active: true,
+            template: String::new(),
+            content_type: String::new(),
+            created: 0,
+            last: None,
+        };
+        webhooks::put_hook(&app, hook).unwrap();
+        // Read once the hook is made (it takes what is found from then).
+        let now = pkgpod_base::now();
+        let date = "Fri, 04 Dec 2026 01:05:07 UTC";
+        let gone = Arc::new(AtomicBool::new(true));
+        let is_gone = gone.clone();
+        let up = stub(move |_, path, c| match path {
+            "/dists/stable/Release" if !is_gone.load(Ordering::Relaxed) => {
+                reply(c, "200 OK", release(date).as_bytes())
+            }
+            _ => reply(c, "404 Not Found", b""),
+        });
+        let r = deb_mirror(&app, "debian", &up, json!({"schedule": "0 */6 * * *"}));
+        let tree = r.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("Release"), release(date)).unwrap();
+        check_all(&app, now).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(
+            (lag.since, lag.behind(now)),
+            (Some(now), Some(0)),
+            "{lag:?}"
+        );
+        let said = lag.error.as_deref().unwrap();
+        assert!(said.contains("no trace or Release files"), "{lag:?}");
+        assert!(webhooks::deliveries(&app, "lag", 10).unwrap().is_empty());
+        // Still so a day and an hour on: behind since first found, told.
+        let later = now + 25 * 3600;
+        check_all(&app, later).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(lag.since, Some(now), "{lag:?}");
+        assert_eq!(lag.behind(later), Some(25 * 3600));
+        let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["payload"]["state"], "behind", "{sent:?}");
+        // The upstream has them again, as the tree does: caught up.
+        gone.store(false, Ordering::Relaxed);
+        check_all(&app, later + 3600).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(lag.behind(later + 3600), Some(0), "{lag:?}");
+        assert_eq!(lag.error, None);
+        let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["payload"]["state"], "caught-up");
     }
 }

@@ -390,7 +390,9 @@ enum Checked {
 /// one of them not as listed again, still as the check marked it (not
 /// received since), keeps it at once, without running pass 2 again for
 /// it, since its own pass 2 would have received it had the upstream
-/// shipped it again.
+/// shipped it again. An upstream that has none of the tree's Release
+/// files is no dist dropped: that fails as a change upstream does,
+/// after the reruns, and no trace is written.
 fn checked(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -449,13 +451,23 @@ fn checked(
             stale.push(f);
         }
         // Gone upstream: pass 2 deleted what was gone when it ran, and
-        // the rerun deletes the rest; without deletes, they stay.
+        // the rerun deletes the rest; without deletes, they stay. All of
+        // them gone is no dist dropped but an upstream that has none
+        // now (its tree emptied or being rebuilt): kept, nothing would
+        // be checked, and the tree would pass as following it.
         let mut kept = HashSet::new();
-        for f in again.gone {
-            if delete {
-                problems.push(format!("{f} was removed upstream during the sync"));
-            } else {
-                kept.insert(f);
+        if !delete && !files.is_empty() && again.gone.len() == files.len() {
+            problems.push(format!(
+                "the upstream has none of the {} Release file(s) of this tree's dists now (its dists/ is gone or empty)",
+                files.len()
+            ));
+        } else {
+            for f in again.gone {
+                if delete {
+                    problems.push(format!("{f} was removed upstream during the sync"));
+                } else {
+                    kept.insert(f);
+                }
             }
         }
         if problems.is_empty() {

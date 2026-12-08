@@ -464,7 +464,8 @@ fn ipk_feeds_with_opkg() {
 
 /// Only deb mirrors are watched for lag: an rpm, arch, apk or files
 /// mirror has no lag_alert_hours, and one made or changed with it is
-/// refused as a setting it does not have.
+/// refused as a setting it does not have; a hosted repository is told
+/// it is deb mirrors'.
 #[test]
 fn mirror_lag_alert_hours_is_deb_mirrors_alone() {
     let s = Server::start();
@@ -489,6 +490,10 @@ fn mirror_lag_alert_hours_is_deb_mirrors_alone() {
             "{shown}"
         );
     }
+    s.mkrepo("hd -f deb");
+    let e = s.try_pkgpod("repo set hd lag_alert_hours=2").unwrap_err();
+    let said = "lag_alert_hours is a setting of deb mirrors, not of a hosted repository";
+    assert!(e.contains(said), "{e}");
     s.mkrepo(&format!(
         "dm -f deb -k mirror -s {source} -s lag_alert_hours=2"
     ));

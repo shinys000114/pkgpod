@@ -2956,7 +2956,9 @@ pub struct Found {
 
 /// A mirror's setting that a repository of another kind does not have
 /// (not one of its `fields`): refused as that, not as an unknown one.
-/// One a hosted repository has too (`keep_days`) is no mirror's alone.
+/// One a hosted repository has too (`keep_days`) is no mirror's alone;
+/// `lag_alert_hours` is deb mirrors' alone (the lag watch asks only
+/// theirs), and said so.
 fn mirror_only(fields: &[Field], kind: Kind, given: &Value) -> Result<()> {
     if kind == Kind::Mirror {
         return Ok(());
@@ -2974,8 +2976,13 @@ fn mirror_only(fields: &[Field], kind: Kind, given: &Value) -> Result<()> {
         .flat_map(|m| m.keys())
         .find(|k| mirrors.contains(&k.as_str()) && !fields.iter().any(|f| f.name == k.as_str()))
     {
+        let of = if k == "lag_alert_hours" {
+            "deb mirrors"
+        } else {
+            "mirrors"
+        };
         return Err(Error::Invalid(format!(
-            "{k} is a setting of mirrors, not of a {} repository",
+            "{k} is a setting of {of}, not of a {} repository",
             kind.as_str()
         )));
     }

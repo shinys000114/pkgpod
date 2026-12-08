@@ -1570,7 +1570,14 @@ at most twice while a check fails or the upstream changed meanwhile;
 then it ends failed. An upstream that is updating as the sync runs
 can so fail a sync now and then: the next one takes it. With `prune`
 off, a dist the upstream dropped, or an index it no longer ships, is
-kept and left out of the checks, with a warning in the sync's report.
+kept and left out of the checks, with a warning in the sync's report;
+such an index costs one more index pass once, then is kept without it
+while unchanged (`state/<mirror>/unshipped.tsv` remembers it). Files
+rsync makes hard links of others it sent count as received, and are
+checked. An upstream that has none of the tree's Release files (its
+`dists/` gone or emptied) fails the sync with `prune` off, the last
+good trace kept, and the lag watch tells it as late (unless the
+upstream still has the very trace the tree has).
 The first checked sync of a large rsync mirror reads its whole index
 tree once (after that, the hash cache in `state/<mirror>/` knows it).
 
@@ -2172,12 +2179,15 @@ mirror's `lag_alert_hours` (default 24; 0: never told), a `mirror-lag`
 webhook event (`behind`) goes to the webhooks that take it, once, and
 another (`caught-up`) once it is not behind any more. While no webhook
 takes it, it is not told: a webhook added later gets `behind` at the
-next round. An upstream that does not answer, or a mirror's tree
-without its trace and Release files for a while, leaves what was found
-before (and `behind` told stays told). The upstream's file is read
-over rsync up to 16 MiB; a larger one is an error of the watch, as an
-unreadable one is. A mirror without a schedule, synced only when
-asked, is not asked about.
+next round. An upstream that has neither a trace nor Release files
+where the mirror's tree has them (its `dists/` gone or emptied) is
+ahead of it since the watch found it so, and told the same way. An
+upstream that does not answer, or a mirror's tree without its trace
+and Release files for a while, leaves what was found before (and
+`behind` told stays told). The upstream's file is read over rsync up
+to 16 MiB; a larger one is an error of the watch, as an unreadable one
+is. A mirror without a schedule, synced only when asked, is not asked
+about.
 
 ### Logs and the Status tab
 
