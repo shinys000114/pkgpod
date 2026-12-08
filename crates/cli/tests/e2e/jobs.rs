@@ -4084,9 +4084,12 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
 
 /// A backup without --mirrors leaves out a versioned mirror's versions
 /// and labels, and the files only they name (the store keeps what a
-/// hosted repository names too), saying so; with --mirrors they are
-/// in, and a restore serves the labelled sync again. `admin check
-/// --deep` reads those files through only with --mirrors, and says so.
+/// hosted repository names too), saying so, naming its protected labels
+/// and the groups that pin one; restored, it checks whole, the group
+/// reading without that member. With --mirrors they are in, and a
+/// restore serves the labelled sync again. `admin check --deep` reads
+/// those files through only with --mirrors, and says so; --mirrors
+/// without --deep is refused.
 #[test]
 fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     use sha2::Digest as _;
@@ -4107,6 +4110,8 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("; version 1"), "{out}");
     s.pkgpod("label m first");
+    s.pkgpod("label m first --protect");
+    s.add_repo("g files group members=m@first,src visibility=public");
     put("b.txt", b"three");
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("; version 2"), "{out}");
@@ -4128,12 +4133,22 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     );
     let (ok, out) = s.admin(&["check", "--deep", "--mirrors"]);
     assert!(ok && out.contains(" blobs (hashed); "), "{out}");
+    let (ok, out) = s.admin(&["check", "--mirrors"]);
+    assert!(!ok && out.contains("--deep"), "{out}");
 
     let plain = s.dir.path().join("backup");
     let (ok, out) = s.admin(&["backup", plain.to_str().unwrap()]);
     assert!(ok, "{out}");
     assert!(
         out.contains("2 version(s) of 1 mirror(s) that keep their syncs, with their labels, and the 1 file(s) only they name are not in the backup: back up with --mirrors"),
+        "{out}"
+    );
+    assert!(
+        out.contains("protected labels of mirrors not in the backup: m@first"),
+        "{out}"
+    );
+    assert!(
+        out.contains("g: its member m@first is pinned at a mirror's label the backup does not hold: after a restore it is read without it"),
         "{out}"
     );
     assert!(!out.contains("missing"), "{out}");
@@ -4154,6 +4169,18 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
         )
         .unwrap();
     assert_eq!(n, 0);
+    // Restored, it checks whole.
+    drop(c);
+    let back = s.dir.path().join("restored-plain");
+    let cfg = s.dir.path().join("restored-plain.toml");
+    write_config(&cfg, &back, "127.0.0.1:0", "");
+    let (ok, out) = admin_of(&cfg, &["restore", plain.to_str().unwrap()]);
+    assert!(ok && !out.contains("missing"), "{out}");
+    assert!(!blob(&back, b"two").exists());
+    for check in [&["check"][..], &["check", "--deep", "--mirrors"]] {
+        let (ok, out) = admin_of(&cfg, check);
+        assert!(ok && !out.contains("problem"), "{check:?}: {out}");
+    }
 
     let all = s.dir.path().join("backup-all");
     let (ok, out) = s.admin(&["backup", all.to_str().unwrap(), "--mirrors"]);

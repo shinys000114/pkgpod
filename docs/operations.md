@@ -1091,7 +1091,11 @@ out of the copied database, and the files only they name out of the
 stores (a large archive's every file; one a hosted repository holds
 too stays). After a restore its next sync makes a version again,
 numbered on from the last one it made. The backup says how many it
-left out.
+left out, names the protected labels left out, and each group that
+pins one (`<group>: its member <mirror>@<label> is pinned at a
+mirror's label the backup does not hold`): restored, that group reads
+without the member, as after a dump's import, until the label is set
+again.
 
 Store files never change once written, so they are hard-linked when the
 backup is on the same filesystem and copied otherwise, with their
@@ -1338,7 +1342,7 @@ pkgpod gc --grace-hours 1
 sudo -u pkgpod pkgpod admin check          # every version readable, every file there,
                                            # the audit log's hash chain whole
 sudo -u pkgpod pkgpod admin check --deep   # and every file's sha256
-sudo -u pkgpod pkgpod admin check --deep --mirrors   # versioned mirrors' too
+sudo -u pkgpod pkgpod admin check --deep --mirrors   # versioned mirrors' too (--mirrors only with --deep)
 ```
 
 `pkgpod gc` is for server admins; the console's Server page has it

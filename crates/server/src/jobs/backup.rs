@@ -7,7 +7,9 @@
 //! trees (which can otherwise be synced again) and versioned mirrors'
 //! versions. Without it, those versions and their labels are left out
 //! of the copied database, as a dump leaves them, and the blobs only
-//! they name out of the stores: a versioned mirror's every file.
+//! they name out of the stores: a versioned mirror's every file. The
+//! warnings name the protected labels left out, and the groups that
+//! pin a label left out (read without that member after a restore).
 //!
 //! Store files never change once written, so they are hard-linked where
 //! the backup is on the same filesystem, copied otherwise, with their
@@ -207,6 +209,61 @@ pub(crate) fn refuse_offline(app: &App, what: &str) -> Result<()> {
     .into())
 }
 
+/// What a backup without the mirrors says of their labels, read before
+/// they are left out (`e`, on the copied database): the protected ones,
+/// and each group's pin of one (`<group>: its member <mirror>@<label>
+/// ...`), as an import of a dump says of a pin it did not take in.
+fn mirror_labels_left_out(e: &pkgpod_engine::Engine) -> Result<Vec<String>> {
+    let repos = e.repos()?;
+    let mut labels: HashMap<&str, Vec<pkgpod_engine::Label>> = HashMap::new();
+    for r in repos
+        .iter()
+        .filter(|r| r.kind == pkgpod_engine::Kind::Mirror)
+    {
+        let l = e.labels(&r.name)?;
+        if !l.is_empty() {
+            labels.insert(&r.name, l);
+        }
+    }
+    let mut out = Vec::new();
+    let protected: Vec<String> = labels
+        .iter()
+        .flat_map(|(m, l)| {
+            l.iter()
+                .filter(|l| l.protected)
+                .map(move |l| format!("{m}@{}", l.name))
+        })
+        .collect();
+    if !protected.is_empty() {
+        let mut protected = protected;
+        protected.sort();
+        out.push(format!(
+            "protected labels of mirrors not in the backup: {}",
+            protected.join(", ")
+        ));
+    }
+    for g in repos
+        .iter()
+        .filter(|r| r.kind == pkgpod_engine::Kind::Group)
+    {
+        for m in g.setting_list("members") {
+            let (name, Some(label)) = pkgpod_engine::group::member_entry(&m) else {
+                continue;
+            };
+            if labels
+                .get(name)
+                .is_some_and(|l| l.iter().any(|l| l.name == label))
+            {
+                out.push(format!(
+                    "{}: its member {m} is pinned at a mirror's label the backup does not hold: after a restore it is read without it",
+                    g.name
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Leaves versioned mirrors' versions, their labels and their rows of
 /// where blobs appeared out of the copied database `db`, as a dump
 /// leaves them: how many versions of how many mirrors.
@@ -261,6 +318,7 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
             Arc::new(pkgpod_engine::format::NoSigner),
         )?;
         cp.leave = e.mirrors_only()?;
+        let labels = mirror_labels_left_out(&e)?;
         drop(e);
         let (versions, of) = drop_mirror_versions(&bdb)?;
         if versions > 0 {
@@ -269,6 +327,7 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
                 cp.leave.len()
             ));
         }
+        rep.warnings.extend(labels);
     }
     copy_tree(app.keys.dir(), &to.join("keys"), &[], &mut cp, &mut rep)?;
     copy_tree(

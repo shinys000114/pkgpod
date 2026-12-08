@@ -701,9 +701,9 @@ enum AdminCmd {
         /// versioned mirrors' versions name: their size alone).
         #[arg(long)]
         deep: bool,
-        /// With --deep, the sha256 of the blobs only versioned mirrors'
-        /// versions name too (a large archive's every file).
-        #[arg(long)]
+        /// Only with --deep: the sha256 of the blobs only versioned
+        /// mirrors' versions name too (a large archive's every file).
+        #[arg(long, requires = "deep")]
         mirrors: bool,
     },
     /// What is wrong, each finding with the command that fixes it;
