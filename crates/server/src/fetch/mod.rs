@@ -7,7 +7,7 @@
 //! coordinator's own, no request's. Requests only follow it, and one
 //! leaving does not end it; a file's fetch that no request follows any
 //! more goes on, a few for each proxy at most (and a document's that
-//! may be as large as a file, a maven SNAPSHOT's file: [`uncapped`]).
+//! may be as large as a file, a maven SNAPSHOT's file: `uncapped`).
 //! A flight takes a seq as it starts, before it asks, from a clock that
 //! only goes forward, and keeps what it fetched in one guarded commit
 //! ([`Backend::commit`]): the answer sent later wins whichever lands
@@ -688,7 +688,7 @@ impl Coordinator {
     /// The bytes the upstream answers a GET of `key` with (where it
     /// answers 2xx; `None` where it has nothing there, 404 or 410), asked
     /// in `accept`, at most `limit` of them and never more than
-    /// [`SIDE_MAX`], as they are held in memory: asked once for all who
+    /// `SIDE_MAX`, as they are held in memory: asked once for all who
     /// ask meanwhile, kept nowhere (maven's `.sha1` beside a file, what
     /// says where a fallback's files are).
     pub async fn side(

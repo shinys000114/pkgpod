@@ -143,7 +143,7 @@ pub(crate) fn refuse_offline(app: &App, what: &str) -> Result<()> {
 }
 
 /// Writes a backup of `app`'s data into `to` (which must not exist or be
-/// empty); refused while a storage is offline ([`refuse_offline`]).
+/// empty); refused while a storage is offline (`refuse_offline`).
 pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) -> Result<Report> {
     refuse_offline(app, "backed up")?;
     let mut rep = Report::default();

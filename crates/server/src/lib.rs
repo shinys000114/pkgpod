@@ -144,7 +144,7 @@ impl Error {
     }
 
     /// The word a client tells it by: `disk_full` for a disk too full
-    /// ([`Error::Full`]), else its status's ([`envelope::code_of`]).
+    /// ([`Error::Full`]), else its status's (`envelope::code_of`).
     pub fn code(&self) -> &'static str {
         match self {
             Error::Full { .. } => envelope::DISK_FULL,
@@ -153,7 +153,7 @@ impl Error {
     }
 }
 
-/// The error's envelope ([`envelope::answer`]): its words as
+/// The error's envelope (`envelope::answer`): its words as
 /// [`Error::told`] has them, logged with its id, the server's own
 /// failure whole (a store's was logged where it failed).
 impl IntoResponse for Error {

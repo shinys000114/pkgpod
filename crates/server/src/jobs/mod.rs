@@ -92,11 +92,11 @@ pub struct Job {
     pub report: Value,
 }
 
-/// A sync's summary to a caller who is not shown it whole ([`whole_to`]).
+/// A sync's summary to a caller who is not shown it whole (`whole_to`).
 pub const HIDDEN: &str = "its summary and log are shown to those who may sync the mirror";
 
 /// Another job's summary (an import's, a republish's) to an anonymous
-/// caller ([`whole_to`]).
+/// caller (`whole_to`).
 pub const HIDDEN_ANONYMOUS: &str = "its summary and log are shown to logged-in readers";
 
 /// What a job of `kind`'s summary says to a caller not shown it whole.
@@ -499,7 +499,7 @@ pub const STARTS: i64 = 3;
 const AGAIN: &[&str] = &["sync", republish::KIND];
 
 /// At start, after [`recover`]: starts again every stopped job of a kind
-/// in [`AGAIN`] that is its repository's newest of its kind and that no
+/// in `AGAIN` that is its repository's newest of its kind and that no
 /// job runs again yet, as a new job (`retry_of` it, by `server`). One
 /// whose chain of runs has started [`STARTS`] times fails instead.
 pub fn requeue(app: &Arc<App>) {
@@ -825,7 +825,7 @@ pub fn syncs_per_storage(app: &App) -> i64 {
 pub const REPUBLISHES_PER_STORAGE: i64 = 1;
 
 /// Jobs of a kind running per storage, those waiting for a slot there
-/// in the order they asked ([`Slots::line_up`]), and a wake-up for
+/// in the order they asked (`Slots::line_up`), and a wake-up for
 /// them.
 #[derive(Default)]
 pub struct Slots {
@@ -1727,10 +1727,10 @@ fn sync(
 
 /// Starts scheduled syncs: each minute, those of the mirrors whose
 /// schedules run in the minutes since the last it looked at, in the
-/// server's time zone ([`cron::window`]: a minute it came late for is
+/// server's time zone (`cron::window`: a minute it came late for is
 /// not lost, and where the clock goes back what ran does not run
 /// again). It reads the database and starts the syncs off the
-/// runtime's threads ([`start_due`]).
+/// runtime's threads (`start_due`).
 pub fn scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last = None;

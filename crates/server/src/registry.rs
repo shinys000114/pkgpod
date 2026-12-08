@@ -380,7 +380,7 @@ impl Registry {
         self.row(id).map_or(&TreeRules::DEFAULT, |r| &r.tree)
     }
 
-    /// The most an upload by PUT to `id`'s trees takes ([`Row::put_max`];
+    /// The most an upload by PUT to `id`'s trees takes (`Row::put_max`;
     /// a format not compiled in: any upload's).
     pub fn put_max(&self, id: &str) -> u64 {
         self.row(id)

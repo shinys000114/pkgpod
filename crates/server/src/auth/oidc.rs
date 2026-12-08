@@ -402,7 +402,7 @@ struct Jwk {
 }
 
 /// Issuers' keys (the tokens already exchanged are in the database:
-/// [`seen_before`]).
+/// `seen_before`).
 #[derive(Default)]
 pub struct Verifier {
     keys: Mutex<HashMap<String, (Instant, Vec<Jwk>)>>,

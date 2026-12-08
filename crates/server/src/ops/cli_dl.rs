@@ -58,7 +58,7 @@ fn digest() -> Option<(String, u64)> {
 }
 
 /// The server setting `console_url`: the console's and API's public
-/// address (https://pkg.example.org), used in what the server hands out
+/// address (`https://pkg.example.org`), used in what the server hands out
 /// instead of the address a request names.
 pub fn console_url(app: &App) -> Option<String> {
     crate::ops::settings::CONSOLE_URL.text(&app.db)

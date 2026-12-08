@@ -166,7 +166,7 @@ pub async fn blocking<T: Send + 'static>(
 impl App {
     /// The repository, if `c` has at least `need` on it (read, anyone at
     /// a public repository, every user at an internal one:
-    /// [`crate::serving::visibility`]). An anonymous caller with less is
+    /// `crate::serving::visibility`). An anonymous caller with less is
     /// asked to log in (401), as the serving gate asks it.
     pub fn repo_for(&self, c: &Caller, name: &str, need: Role) -> Result<RepoInfo> {
         let r = self.engine.repo(name).map_err(|e| match e {
@@ -2917,7 +2917,7 @@ impl App {
 
     /// A token for user `user` made on the server's host (`pkgpod admin
     /// token`), by whoever runs the server's commands there: as the
-    /// user would make it with its password ([`App::make_token`]), of
+    /// user would make it with its password (`App::make_token`), of
     /// role admin with `admin`, which only a server admin's may be, else
     /// write at most; `repos` and `expires_days` as the API takes them.
     /// Its audit row's actor is `host`. Returns it (shown once) and its

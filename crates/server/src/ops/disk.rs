@@ -164,7 +164,7 @@ impl Default for Disks {
 impl Disks {
     /// Reads every filesystem now: keeps the reading, gives each storage
     /// its filesystem's to the engine, tells of each filesystem whose
-    /// state changed ([`told`]), and returns it. Blocking.
+    /// state changed (`told`), and returns it. Blocking.
     pub fn sample(&self, app: &App) -> Reading {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let storages = match app.engine.storages() {

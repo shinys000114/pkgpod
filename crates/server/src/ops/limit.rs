@@ -24,11 +24,11 @@
 //!
 //! A request refused gives its
 //! place back before what is left of its body is read off
-//! ([`crate::serving::drain_refused`], outside the limit): a refused
+//! (`crate::serving::drain_refused`, outside the limit): a refused
 //! body sent slowly holds its connection, not a place. While more than
 //! half its pool is taken, a request is marked [`Busy`], and a refusal
 //! in its handler then reads none of its body and closes the
-//! connection ([`crate::serving::drained`]).
+//! connection (`crate::serving::drained`).
 //!
 //! On every listener, a request's body whose client sends nothing for
 //! [`IDLE`] is cut: the listeners' header timeout ends where the body
@@ -274,7 +274,7 @@ impl Limits {
     }
 
     /// The serving listeners' limit (0: none): `max_requests`, read
-    /// again from `db` when it was read [`REREAD`] ago or more, by one
+    /// again from `db` when it was read `REREAD` ago or more, by one
     /// request alone.
     pub fn max_requests(&self, db: &Db) -> usize {
         let now = self.ms();

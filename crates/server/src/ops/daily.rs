@@ -3,7 +3,7 @@
 //! The server's daily run, the first an hour after it starts: the
 //! cleanup ([`cleanup::daily`]: ended jobs past `jobs_days`, the audit
 //! log checked and pruned, the repositories' cleanup rules), formats'
-//! state past its expiry ([`kv::sweep`]), a garbage collection with a
+//! state past its expiry (`kv::sweep`), a garbage collection with a
 //! grace of a day ([`runs::gc`]), then the scrub ([`scrub`]). The
 //! audit check's run, the collection's and the scrub's are kept, a
 //! failed one too ([`runs`]).

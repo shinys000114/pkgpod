@@ -95,7 +95,7 @@ impl Writes for RequestWrites {
 
 /// What `caller`'s request writes into `repo`, the repository it found:
 /// through group `via` where the request was sent to it, `repo` its
-/// deploy member ([`crate::serving::group::from_write`]).
+/// deploy member (`crate::serving::group::from_write`).
 pub fn writer(
     app: &Arc<App>,
     repo: &RepoInfo,

@@ -7,10 +7,10 @@
 //! changed afterwards, or one removed from between others, no longer
 //! follows from the one before it, which `pkgpod admin check` and the
 //! daily run find. Rows removed from the end leave a whole chain: the
-//! daily run keeps the newest row it found whole ([`SEEN`]), and a
+//! daily run keeps the newest row it found whole (`SEEN`), and a
 //! check finds that row gone, or another in its place, unless it was
 //! pruned. The first row follows the chain's start: 32 zero bytes, or
-//! the hash of the last row pruned ([`START`]). A failed-login row's
+//! the hash of the last row pruned (`START`). A failed-login row's
 //! detail is its count, which grows as failures come
 //! ([`Auth::audit`](super::Auth::audit)'s rows never change): its hash
 //! leaves the detail out, and covers the rest.
@@ -175,7 +175,7 @@ pub struct Check {
     pub rows: u64,
     /// The first row that does not follow from the one before it (or
     /// from the chain's start), and why; or the first row gone from the
-    /// end that an earlier check found ([`SEEN`]).
+    /// end that an earlier check found (`SEEN`).
     pub broken: Option<(i64, String)>,
     /// The newest row: its id and hash as stored.
     newest: Option<(i64, Vec<u8>)>,
@@ -193,7 +193,7 @@ impl Check {
 
 /// Checks the chain from its start through the newest row, in one
 /// snapshot of the database: the first row it does not hold at. Then
-/// the newest row an earlier daily check found ([`SEEN`]) must be there
+/// the newest row an earlier daily check found (`SEEN`) must be there
 /// as it was, unless pruned since: rows removed from the end, which
 /// leave the chain whole, are found so.
 pub fn verify(db: &Db) -> Result<Check> {

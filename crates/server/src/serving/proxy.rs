@@ -26,7 +26,7 @@
 //! at public reach, and the proxy's upstream secret goes to its
 //! upstream's own origin alone (see [`crate::fetch`]). A file whose
 //! digest the upstream's metadata gives comes from the proxy's
-//! `fallbacks` where the upstream fails (see [`super::fallback`]).
+//! `fallbacks` where the upstream fails (see `super::fallback`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

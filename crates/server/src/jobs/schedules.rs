@@ -93,7 +93,7 @@ fn scheduled(app: &App, r: &RepoInfo) -> bool {
 
 /// The mirrors the caller may read, with their schedules and the syncs
 /// planned for the next day. A last sync's summary is shown as its job
-/// is ([`crate::jobs::whole_to`]).
+/// is (`crate::jobs::whole_to`).
 pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
     let tz = jiff::tz::TimeZone::system();
     let now = jiff::Timestamp::now();

@@ -14,7 +14,7 @@
 //!
 //! The check runs as the server starts, every hour after, and after a
 //! key changes ([`soon`]). It first ends the rotations of signing keys
-//! whose days are over ([`end_rotations`]): the next key takes the old
+//! whose days are over (`end_rotations`): the next key takes the old
 //! one's place, as the default and in the `key` setting of each
 //! repository that named it. A rotation's start and end change the keys
 //! a deb repository signs with (both, then the next alone), so what they
@@ -26,7 +26,7 @@
 //! that has started that many times holds the repository's republishes
 //! (`republish_held:<repository id>` in `state`): the check starts none
 //! of it, else every start of the server would start one again, until a
-//! republish by hand ([`by_hand`]) publishes it.
+//! republish by hand (`by_hand`) publishes it.
 
 use std::sync::Arc;
 use std::time::Duration;

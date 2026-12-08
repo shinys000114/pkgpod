@@ -22,7 +22,7 @@
 //! ([`crate::ops::limit::PER_ADDRESS`]) takes the same address, and is
 //! off without one.
 //!
-//! The counts held are bounded ([`MAX_COUNTS`]): past it, the idle go,
+//! The counts held are bounded (`MAX_COUNTS`): past it, the idle go,
 //! then a quarter: names that are no user's first, locked or not, then
 //! users' (whose locks are rows too), each oldest first, locks last. A
 //! guesser who floods new names takes out its own kind's counts, not an

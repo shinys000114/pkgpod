@@ -16,9 +16,9 @@
 //! A request refused before anything takes its body in has the body read
 //! off and dropped first, up to 16 MiB and for a few seconds at most, so
 //! that a client still sending it gets the refusal on a connection it
-//! may keep ([`drained`]); so has what is left of one refused as it came,
+//! may keep (`drained`); so has what is left of one refused as it came,
 //! whoever refused it, here or on the management listener
-//! ([`drain_refused`]). Both read it off outside the limit of requests
+//! (`drain_refused`). Both read it off outside the limit of requests
 //! at once ([`crate::ops::limit`]): the refused request's place is
 //! given back first.
 
@@ -1641,7 +1641,7 @@ async fn from_earlier(
 /// Content types by file name, for the names of the served tree (blob
 /// files in the store have none): the formats' own (any format's, as
 /// one table answers for every tree, the first that knows the name),
-/// then [`shared_content_type`].
+/// then `shared_content_type`.
 pub fn content_type(name: &str) -> &'static str {
     crate::registry::get()
         .rows()
@@ -1732,7 +1732,7 @@ static CACHE_RULES: LazyLock<(std::collections::HashMap<String, Rows>, Rows)> =
     });
 
 /// The Cache-Control the rows of `format`'s trees give the file at
-/// `rel` ([`cache_rows`]).
+/// `rel` (`cache_rows`).
 pub fn tree_rule(format: &str, rel: &str) -> &'static str {
     let opts = glob::MatchOptions {
         case_sensitive: true,
@@ -2495,7 +2495,7 @@ const WRITE_AT_ONCE: usize = 256 << 10;
 /// cannot be read, or more than `limit` bytes, is the client's fault;
 /// what the store fails at is logged here, with the path it names, and
 /// answered with none ([`StoreError`]). The file is started, written
-/// (up to [`WRITE_AT_ONCE`] bytes at a time) and committed on blocking
+/// (up to `WRITE_AT_ONCE` bytes at a time) and committed on blocking
 /// threads, never on the async ones a slow disk would hold.
 pub async fn stream_to_store<S, E>(
     store: pkgpod_base::store::Store,

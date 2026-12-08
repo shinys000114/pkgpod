@@ -26,24 +26,24 @@
 //!
 //! A group is read through: its readers read every member through it,
 //! and downloads count on the member. It is as open as the least open
-//! of it and every member it lists ([`crate::serving::visibility`]): a
+//! of it and every member it lists (`crate::serving::visibility`): a
 //! public group with an internal member is read as an internal one,
 //! with a private one as a private one, so its address answers every
 //! caller who may read it alike.
 //!
 //! Publishing goes to a member: to its deploy member through the group
-//! where it has one ([`from_write`]), with the caller's own rights
+//! where it has one (`from_write`), with the caller's own rights
 //! there and guarded as written through the group; else a write to the
 //! group is refused, read through.
 //!
 //! A hosted member listed `name@label` is pinned at that label: the
 //! group reads it as of the version the label names, the label read
 //! again as each request is answered, so moving the label moves the
-//! group ([`members`]). A label it has not (none can be removed while
+//! group (`members`). A label it has not (none can be removed while
 //! pinned; a dump may lack one) leaves the member unread, never read as
 //! of its current version. So is a mirror that keeps its syncs as
 //! versions: its label's version is read from its store, at the label's
-//! address, never from its received tree ([`mirror_pin`]); one that no
+//! address, never from its received tree (`mirror_pin`); one that no
 //! longer keeps them is unread.
 
 use std::collections::HashMap;
@@ -1291,12 +1291,12 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// before a hosted or mirror member), so one `who` may read is told
 /// what it is before it is told it needs admin on it (403): as the
 /// group's readers read every member through it, `who` administers
-/// each unless anyone may read it ([`crate::serving::visibility`]): a
+/// each unless anyone may read it (`crate::serving::visibility`): a
 /// member's admin consents to its being read through a group. Only the
 /// members the change adds are checked: one in `stored`, the group's
 /// list before the change (none at create), was checked when it was
 /// added, so keeping, moving or taking it out needs no right on it.
-/// Then the group's visibility ([`check_visibility`]). A deploy member
+/// Then the group's visibility (`check_visibility`). A deploy member
 /// the change sets (`deploy`, another than the stored one) needs write
 /// on it, and so does one the change makes take the group's writes (a
 /// dump's `deploy` kept as none while it is not first, listed first):
@@ -1496,7 +1496,7 @@ fn check_visibility(
 /// admin consented to their being read through the group
 /// ([`check_members`]), they may take that back ("leave"). The change
 /// names `members` alone, the list as `who` is shown it
-/// ([`sees_member`]) less one or more members it has admin on, in its
+/// (`sees_member`) less one or more members it has admin on, in its
 /// order: members it is not shown stay where they are, and naming one
 /// makes it another change. A token limited to some repositories leaves
 /// only a group it names. Returns the group and the change to make, the

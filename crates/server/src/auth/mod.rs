@@ -187,7 +187,7 @@ pub struct Scope {
     /// Given for a CI job's OIDC token (a trust rule): it changes no
     /// trust rule, whatever its user may.
     pub exchanged: bool,
-    /// A publisher token, of a trust rule without a user ("trust:<rule>"):
+    /// A publisher token, of a trust rule without a user (`trust:<rule>`):
     /// it writes (or reads) its repositories and nothing else, whoever
     /// is granted what.
     pub publisher: Option<String>,
@@ -402,7 +402,7 @@ fn token_check(random: &str) -> [u8; TOKEN_CHECK] {
     out
 }
 
-/// Whether `token` has the shape of one pkgpod makes ([`new_token`]):
+/// Whether `token` has the shape of one pkgpod makes (`new_token`):
 /// its prefix, 30 base62 characters and their checksum. Anything else
 /// (a typo, an older shape) is no token, told without the database.
 pub fn well_formed(token: &str) -> bool {
@@ -595,7 +595,7 @@ fn not_in_log(actor: &str, action: &str, target: &str, detail: &str, e: &dyn std
 }
 
 /// Writes the failed-login counts held back every
-/// [`FAILED_WRITE_SECS`]: a burst that stops is counted whole without a
+/// `FAILED_WRITE_SECS`: a burst that stops is counted whole without a
 /// failure after it.
 pub fn failed_writer(app: Arc<crate::App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1137,7 +1137,7 @@ impl Auth {
     }
 
     /// Writes the failed-login counts held back, so none waits for a
-    /// later failure; the server does every [`FAILED_WRITE_SECS`]. A
+    /// later failure; the server does every `FAILED_WRITE_SECS`. A
     /// write that fails is tried again the next time.
     pub fn flush_failed(&self) {
         let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1766,7 +1766,7 @@ impl Auth {
     }
 
     /// The role `c` has on `repo`, whose effective visibility is `vis`
-    /// ([`crate::serving::visibility`]): a public one is read by anyone,
+    /// (`crate::serving::visibility`): a public one is read by anyone,
     /// an internal one by every caller with a user (a session, a
     /// password, a user's token that names it or no repository). A token
     /// that names it only by path prefixes ([`Caller::fence`]) reads it
@@ -1843,13 +1843,13 @@ impl Auth {
     // ---- audit ----
 
     /// Writes an audit row: `actor` did `action` to `target`, of the kind
-    /// the action says ([`audit_kind`]); one done to a repository names
+    /// the action says (`audit_kind`); one done to a repository names
     /// the repository of that name as the write finds it, by its id. A
     /// row the database does not take (busy, disk full) is in the
     /// server's log instead, as one of a deleted repository's is
     /// ([`pkgpod_proto::host::Host::audit_in`]): no action goes
     /// unrecorded, and what was done is neither undone nor refused. The
-    /// row is chained to the one before ([`audit::append`]).
+    /// row is chained to the one before (`audit::append`).
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str) {
         let kind = audit_kind(action);
         let wrote = self.db.write(|tx| {
@@ -1927,7 +1927,7 @@ impl Auth {
 const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.name, a.detail
      FROM audit a LEFT JOIN repos r ON r.id = a.repo AND a.kind = 'repo'";
 
-/// The kinds of thing an audit row is done to ([`audit_kind`]), as the
+/// The kinds of thing an audit row is done to (`audit_kind`), as the
 /// schema has them.
 pub const AUDIT_KINDS: &[&str] = &[
     "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage", "server",

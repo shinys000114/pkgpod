@@ -48,7 +48,7 @@
 //! the file's path ([`serve_file`], [`tree`]), nothing passed down.
 //!
 //! [`serve_file`] reads every blob answered (from its copy or not), and
-//! logs an answer that ends before its end ([`Watched`]).
+//! logs an answer that ends before its end (`Watched`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
@@ -1106,7 +1106,7 @@ pub(crate) fn watch_answer(
 /// store any more, is dropped and the store answers (the caller makes
 /// its 404 the 500 of a blob lost). A GET answered from the store may
 /// have the blob copied in ([`Read::answered`]); one with a body is
-/// [`Watched`].
+/// `Watched`.
 pub async fn serve_file(file: &Path, req: Request) -> Response {
     let get = req.method() == Method::GET;
     let what = get.then(|| format!("GET {}", req.uri().path()));

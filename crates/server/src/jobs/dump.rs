@@ -448,7 +448,7 @@ struct Repo {
 
 /// Writes a dump of `app`'s data into `to`, which must not exist or be
 /// empty; refused while a storage is offline
-/// ([`crate::jobs::backup::refuse_offline`]).
+/// (`crate::jobs::backup::refuse_offline`).
 pub fn export(
     app: &App,
     to: &Path,

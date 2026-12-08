@@ -115,7 +115,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// How long readyz keeps what it found.
 pub const KEPT: Duration = Duration::from_secs(1);
 
-/// What readyz last found ([`ready_now`]), on any listener, and when:
+/// What readyz last found (`ready_now`), on any listener, and when:
 /// found again once it is [`KEPT`] old, by one request while the others
 /// wait for it.
 #[derive(Default)]
