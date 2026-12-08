@@ -2644,6 +2644,9 @@ pub fn run(
                     ]);
                 }
                 table(rows);
+                for m in v["more"].as_array().into_iter().flatten() {
+                    println!("and {} more paths in {}", m["paths"], s(&m["repo"]));
+                }
             });
         }
         Cmd::Hotfix {

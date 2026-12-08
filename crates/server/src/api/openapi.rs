@@ -471,8 +471,16 @@ fn schemas() -> Value {
                             ],
                         )),
                     ),
+                    (
+                        "more",
+                        array(object(
+                            "Paths of a repository not listed: past the first 50 of it.",
+                            vec![("repo", string()), ("paths", text_int("How many."))],
+                            &["repo", "paths"],
+                        )),
+                    ),
                 ],
-                &["sha256", "seen"],
+                &["sha256", "seen", "more"],
             ),
         ),
         (
@@ -2524,7 +2532,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
         op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
             .reply(200, "At most 500, newest first.", array(sref("AuditEntry"))),
-        op("get", "/api/v1/blobs/{sha256}", "blob", "Where and when the file of this sha256 appeared: each path of a repository's served trees that held it, from the version that first did, and the versions kept that hold it, in the repositories the caller may read (404 where none has).")
+        op("get", "/api/v1/blobs/{sha256}", "blob", "Where and when the file of this sha256 appeared: each path of a repository's served trees that held it, from the version that first did, and the versions kept that hold it, in the repositories the caller may read (404 where none has); 50 paths of a repository at most, `more` counting the others ({repo, paths}).")
             .reply(200, "The paths, the earliest first.", sref("BlobSeen")),
         op("get", "/api/v1/doctor", "doctor", "What is wrong with the running server, each finding with what fixes it; nothing is fixed (server admin). The host and its data as pkgpod admin doctor reads them (the data directory, the database's schema and quick_check, the storages' marks, the disks, the signing keys and their expiry, the TLS files, the limit of open files, the admin-password file, the kernel's clock, the last runs, the settings, the deb repositories whose Snapshots line apt ignores or would: a hosted one with urls but neither origin nor label, a re-signed versioned mirror whose upstream Release names neither Origin nor Label), and what only the running server knows: its listeners' errors, jobs running long, whether proxies' and mirrors' upstreams answer a HEAD within 5 seconds (warnings only), password logins through a proxy trusted_proxies does not list, failing webhooks.")
             .reply(200, "The findings.", sref("Doctor")),
@@ -2533,12 +2541,12 @@ fn ops() -> Vec<Op> {
             .reply(200, "The key, its rotation set.", sref("Key")),
         op("delete", "/api/v1/keys/{name}/rotate", "key_rotate_cancel", "Take back the rotation of the key (server admin): it signs alone again.")
             .empty(204, "Taken back."),
-        op("get", "/api/v1/repos/{repo}/export", "export", "A version as one tar, to serve elsewhere with any web server (read): its served tree as its snapshot address serves it (a hosted deb repository's dists' Release files without Valid-Until, signed by its key as it is now, and key.asc), toc.json first (the version, and each file's path, size and sha256 as the tar holds it). The header x-pkgpod-version says the version's number. 409 for a repository that keeps no versions (a group, a proxy, a mirror without them). A file of the store not read whole ends the answer in an error.")
+        op("get", "/api/v1/repos/{repo}/export", "export", "A version as one tar, to serve elsewhere with any web server (read): its served tree as its snapshot address serves it (a hosted deb repository's dists' Release files without Valid-Until, signed by its key as it is now, and key.asc), toc.json first (the version, and each file's path, size and sha256 as the tar holds it). The header x-pkgpod-version says the version's number. 409 for a repository that keeps no versions now (a group, a proxy, a mirror without them). A file of the store not read whole ends the answer in an error. Two exports run at once, one for each client (every caller not logged in is one): another is answered 503 with Retry-After.")
             .query("version", string(), "A label, a version number or a time (YYYYMMDDTHHMMSSZ, YYYYMMDD: the version current then); default: the current version.")
             .reply_as(200, "The tar.", "application/x-tar", json!({"type": "string", "description": "A tar (POSIX, with GNU long names)."})),
         op("get", "/api/v1/repos/{repo}/state", "repo_state", "The repository's signed state (read), as /.well-known/pkgpod/state/<repo> on the serving listeners serves it: JSON {type: pkgpod-state, repo, format, serial, issued, expires, current: {version, root}, labels: {<label>: {version, root}}} in an OpenPGP cleartext signature by the repository's key (both keys during a rotation). The serial grows with each change of the current version or the labels; a state is valid for a day and signed anew each hour. 404 for a repository that keeps no versions (a group, a proxy, a mirror without them); 409 where no key signs.")
             .reply_as(200, "The signed state.", "text/plain", json!({"type": "string", "description": "An OpenPGP cleartext-signed JSON document."})),
-        op("get", "/api/v1/contents", "contents", "Which packages hold a file, in the deb repositories the caller may read (as apt-file search): hosted ones by the files read from each package's data.tar at its upload (one uploaded before pkgpod read them has them once its dist is published again), mirrors by the Contents files of their dists (an HTTP mirror keeps them with indexes=all). Read as asked, no index kept: hosted repositories first, then mirrors, each by name; at most 200 hits, and what 20 seconds did not reach is named as not searched.")
+        op("get", "/api/v1/contents", "contents", "Which packages hold a file, in the deb repositories the caller may read (as apt-file search): hosted ones by the files read from each package's data.tar at its upload (one uploaded before pkgpod read them has them once its dist is published again), mirrors by the Contents files of their dists (an HTTP mirror keeps them with indexes=all). Read as asked, no index kept: hosted repositories first, then mirrors, each by name; at most 200 hits, and what 20 seconds did not reach is named as not searched. Four searches run at once, two for one client (every caller not logged in is one): another is answered 503 with Retry-After.")
             .query("path", string(), "A file's path (a leading / taken too), or a glob: * any run of characters, / included; without a /, a file of that name in any directory (libhello.so*).")
             .query("repo", string(), "Only this repository (404 where the caller may not read it; 400 where it is not a deb hosted repository or mirror).")
             .query("dist", string(), "Only this dist.")

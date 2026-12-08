@@ -52,6 +52,9 @@ pub struct BlobRow {
 pub(crate) struct BlobPart {
     pub(crate) sha256: String,
     pub(crate) rows: Vec<BlobRow>,
+    /// Paths not listed, past [`api::blobs::PER_REPO`] of a repository:
+    /// the repository and how many.
+    pub(crate) more: Vec<(String, u64)>,
 }
 
 /// Where and when the file of `sha256` appeared, in the repositories
@@ -79,6 +82,12 @@ async fn blob_rows(app: Arc<App>, v: &Viewer, sha256: String) -> Response {
                         .collect(),
                     labels: strs(&x["labels"]),
                 })
+                .collect(),
+            more: b["more"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|m| (s(&m["repo"]), m["paths"].as_u64().unwrap_or(0)))
                 .collect(),
         }),
         Err(Error::NotFound(_)) => msg(

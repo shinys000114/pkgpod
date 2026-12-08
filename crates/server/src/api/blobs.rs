@@ -6,21 +6,30 @@
 //! versions kept now hold it (the current one, their labels). Only the
 //! repositories the caller may read are looked through: a blob no such
 //! repository has held is answered as one not there (404), whoever else
-//! holds it.
+//! holds it. Each repository's kept versions are read once, and
+//! [`PER_REPO`] of its paths at most are looked up in them: past those,
+//! `more` counts the paths of each repository not listed (a mirror that
+//! keeps its syncs names a common file, the empty one say, at hundreds
+//! of paths).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, State};
 use pkgpod_base::Digest;
-use pkgpod_engine::RepoInfo;
+use pkgpod_engine::tree::Entry;
+use pkgpod_engine::{RepoInfo, Version};
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
 use crate::{Error, Result};
 
+/// The paths of one repository listed at most.
+pub(crate) const PER_REPO: usize = 50;
+
 /// The paths that held blob `sha256` (64 hex digits, `sha256:` before
-/// them taken too), the earliest first.
+/// them taken too), the earliest first; [`PER_REPO`] of a repository at
+/// most, `more` counting the others by repository.
 pub(crate) async fn blob(
     State(app): St,
     Who(c): Who,
@@ -30,17 +39,47 @@ pub(crate) async fn blob(
         let d: Digest = sha256
             .parse()
             .map_err(|_| Error::Invalid(format!("{sha256:?} is not a sha256 (64 hex digits)")))?;
-        let mut readable: HashMap<String, Option<RepoInfo>> = HashMap::new();
+        // A repository the caller reads, its kept versions (read once),
+        // and how many of its paths were listed.
+        type Read = (RepoInfo, Vec<Version>, usize);
+        let mut readable: HashMap<String, Option<Read>> = HashMap::new();
         let mut seen = Vec::new();
+        let mut more: BTreeMap<String, usize> = BTreeMap::new();
         for s in app.engine.seen(&d)? {
-            let r = readable.entry(s.repo.clone()).or_insert_with(|| {
-                app.engine
-                    .repo(&s.repo)
-                    .ok()
-                    .filter(|r| crate::serving::role(app, &c, r).is_some())
-            });
-            let Some(r) = r else { continue };
-            let held = app.engine.holding(r, &s.path, &d)?;
+            let r = match readable.get_mut(&s.repo) {
+                Some(r) => r,
+                None => {
+                    let r = app
+                        .engine
+                        .repo(&s.repo)
+                        .ok()
+                        .filter(|r| crate::serving::role(app, &c, r).is_some());
+                    let r = match r {
+                        Some(r) => {
+                            let kept = app.engine.versions(&r.name)?;
+                            Some((r, kept, 0))
+                        }
+                        None => None,
+                    };
+                    readable.entry(s.repo.clone()).or_insert(r)
+                }
+            };
+            let Some((r, kept, listed)) = r else { continue };
+            if *listed >= PER_REPO {
+                *more.entry(r.name.clone()).or_default() += 1;
+                continue;
+            }
+            *listed += 1;
+            // The versions kept that hold it there, newest first.
+            let mut held: Vec<&Version> = Vec::new();
+            for v in kept.iter() {
+                if let Some(Entry::Blob { sha256, .. }) =
+                    app.engine.objects().resolve(&v.served(), &s.path)?
+                    && sha256 == d
+                {
+                    held.push(v);
+                }
+            }
             let mut labels: Vec<String> = held.iter().flat_map(|v| v.labels.clone()).collect();
             labels.sort();
             seen.push(json!({
@@ -62,7 +101,11 @@ pub(crate) async fn blob(
                 d.hex()
             )));
         }
-        Ok(Json(json!({"sha256": d.hex(), "seen": seen})))
+        let more: Vec<Value> = more
+            .into_iter()
+            .map(|(repo, paths)| json!({"repo": repo, "paths": paths}))
+            .collect();
+        Ok(Json(json!({"sha256": d.hex(), "seen": seen, "more": more})))
     })
     .await
 }

@@ -161,7 +161,8 @@ Formats:
   glob matches, in the deb repositories the caller may read: hosted
   ones by those lists, mirrors by their dists' Contents files (with
   versions from their Packages), at most 200 hits in 20 seconds, four
-  searches at once (another is answered 503 with `Retry-After`).
+  searches at once and two for one client, every caller who has not
+  logged in being one (another is answered 503 with `Retry-After`).
   Packages uploaded before have no list until their dist is published
   again: the first publish after the upgrade reads each of them once
   (a stored file not of its sha256 is marked damaged, not listed).
@@ -313,7 +314,8 @@ an import, a hotfix, a mirror's sync; in `pkgpod versions` and the
 versions API), where and when
 a file appeared (`GET /api/v1/blobs/<sha256>`, `pkgpod blob`: every
 path of the repositories you may read that held it, from which
-version, and the versions kept that hold it), hotfixes on a label
+version, and the versions kept that hold it; 50 paths of a repository
+at most, the others counted in `more`), hotfixes on a label
 (`pkgpod hotfix REPO --on LABEL --as NEW <files | --from REPO
 PATHS>`, `POST /api/v1/repos/<repo>/hotfix`: a version made on the
 label's version beside the current one, detached, labelled NEW, the
@@ -330,7 +332,8 @@ serve with any web server where pkgpod is not (`pkgpod export
 REPO@LABEL -o x.tar`, `GET /api/v1/repos/<repo>/export?version=`, read:
 the tree its snapshot address serves, deb's Release files and
 `key.asc` as made there, and `toc.json` first, each file's path, size
-and sha256), a repository's
+and sha256; the tree walked twice, never held whole; two at once, one
+for each client, another answered 503), a repository's
 signed state (`/.well-known/pkgpod/state/<repo>`, `GET
 /api/v1/repos/<repo>/state`: the version each label names and the
 current one, under a serial that grows with each change, valid a day,

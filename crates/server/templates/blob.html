@@ -15,3 +15,4 @@
     <td>{% for l in b.labels %}<span class="tag">{{ l }}</span> {% endfor %}</td>
   </tr>{% endfor %}</tbody>
 </table></div>
+{% if !more.is_empty() %}<div class="card-body"><p class="muted small">{% for (repo, n) in more %}And {{ n }} more paths in <a href="/r/{{ repo }}">{{ repo }}</a>. {% endfor %}</p></div>{% endif %}

@@ -24,6 +24,7 @@ pub(crate) mod labels;
 pub(crate) mod lineage;
 pub mod logins;
 pub mod openapi;
+pub(crate) mod places;
 pub(crate) mod rotation;
 pub mod secrets;
 pub(crate) mod storages;

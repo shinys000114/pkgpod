@@ -382,8 +382,10 @@ their content (`TreeRules::content_named`: deb's by-hash, rpm's
 repodata), in batches of `seen::BATCH` written before the version, and
 the garbage collection forgets mirrors' rows of the blobs it removes.
 `Engine::seen` answers where a blob appeared (`GET
-/api/v1/blobs/<sha256>`), `Engine::holding` which kept versions hold
-it, and `Engine::held_before` the by-hash name a version asked lacks,
+/api/v1/blobs/<sha256>`, which reads each repository's kept versions
+once and looks 50 of its paths up in them at most), `Engine::holding`
+which kept versions hold it, and `Engine::held_before` the by-hash
+name a version asked lacks,
 in the kept versions (not detached) from the first that held one there
 on, `HELD_WALK` (50) of them at most.
 

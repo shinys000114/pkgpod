@@ -1002,7 +1002,8 @@ file, the version or the label goes. A mirror that keeps its syncs
 records only the files named by their content (deb's by-hash indexes,
 rpm's repodata), and forgets those the garbage collection removed: its
 other files are not found here. A file no repository you may read has
-held is not found (404).
+held is not found (404). Each repository lists 50 of its paths at most,
+the others counted in `more` (`and N more paths in <repo>`).
 
 ```sh
 pkgpod blob 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
@@ -1037,10 +1038,21 @@ as the tar holds it (a files repository's links and a mirror's, as
 symbolic links relative to where they are, apart in `links`): a copy is
 checked with it. A mirror that keeps its syncs exports a sync's tree
 (a re-signed deb mirror's Release files and `key.asc` made as for a
-hosted one). A group, a proxy, and a mirror that keeps no versions have
-nothing to export (409). This is not `pkgpod admin export`, which dumps a
-whole server for another pkgpod to import. In the console, Export on
-the Versions tab downloads the version shown, for every reader.
+hosted one). A group, a proxy, and a mirror that keeps no versions (one
+whose `versions` was turned off too: the versions it kept are not
+served as its versions) have nothing to export (409). This is not
+`pkgpod admin export`, which dumps a whole server for another pkgpod to
+import. In the console, Export on the Versions tab downloads the
+version shown, for every reader.
+
+The version's tree is walked twice and never held whole: first to make
+the format's files and `toc.json` (kept in a file of the storage's
+`store/tmp` meanwhile), then to send the tar. A large version (a
+mirror's sync of a whole distribution) sends its first byte once that
+first walk is done, then streams its files from the store. Two exports
+run at once, one of them for each client (a user; every caller who has
+not logged in is one together): another is answered 503 with
+`Retry-After`.
 
 ```sh
 pkgpod export ppa@prod -o ppa-prod.tar

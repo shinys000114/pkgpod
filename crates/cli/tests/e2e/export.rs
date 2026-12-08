@@ -224,3 +224,83 @@ fn export_needs_read_and_a_version() {
         );
     }
 }
+
+/// Two exports run at once, one for each client: while a caller who has
+/// not logged in holds one (its tar not read), another such caller is
+/// answered 503 with Retry-After, a user takes the other place, and a
+/// third client is refused; once the first leaves, its place is free.
+#[test]
+fn export_runs_two_at_once_one_for_each_client() {
+    let s = Server::start();
+    s.mkrepo("big -f files -s visibility=public");
+    // More than the answer's pipe, the connection and the client hold:
+    // each tar waits for its reader, its place held.
+    s.upload_text("big", "data/big.txt", &"hello acme 1.0.0 ".repeat(3 << 20));
+    s.add_user("alice", &[]);
+    s.add_user("bob", &[]);
+    let (alice, bob) = (
+        token_of(&s, "alice", "alice-password"),
+        token_of(&s, "bob", "bob-password"),
+    );
+    let url = format!("{}/api/v1/repos/big/export", s.api);
+    let c = reqwest::blocking::Client::new();
+    let ask = |tok: Option<&str>| {
+        let r = c.get(&url);
+        let r = match tok {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        };
+        r.send().unwrap()
+    };
+    let first = ask(None);
+    assert_eq!(first.status().as_u16(), 200);
+    let busy = ask(None);
+    assert_eq!(busy.status().as_u16(), 503, "one for each client");
+    assert!(busy.headers().contains_key("retry-after"));
+    let body = busy.text().unwrap();
+    assert!(body.contains("half for one client"), "{body}");
+    let theirs = ask(Some(&alice));
+    assert_eq!(theirs.status().as_u16(), 200, "the other place");
+    assert_eq!(ask(Some(&bob)).status().as_u16(), 503, "two at once");
+    drop(first);
+    let t = std::time::Instant::now();
+    loop {
+        let r = ask(None);
+        if r.status().as_u16() == 200 {
+            break;
+        }
+        assert_eq!(r.status().as_u16(), 503);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the place of a client that left is not given back"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    drop(theirs);
+}
+
+/// A mirror whose `versions` was turned off keeps the versions it made,
+/// which are no longer its versions to serve: its export is refused as
+/// a mirror's that keeps none (409), and it has no signed state.
+#[test]
+fn export_of_a_mirror_whose_versions_went_off_is_refused() {
+    let s = Server::start();
+    s.mkrepo("src -f files -s visibility=public");
+    s.upload_text("src", "iso/a.iso", "acme 1.0.0\n");
+    let src = s.url("/src/");
+    s.add_repo(&format!(
+        "m files mirror source={src} visibility=public versions=true"
+    ));
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    let o = s.cmd().args(["export", "m", "-o", "-"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    s.pkgpod("repo set m versions=false");
+    let e = s.cli(&["export", "m", "-o", "-"]).unwrap_err();
+    assert!(
+        e.contains("exit status: 3") && e.contains("keeps no versions"),
+        "{e}"
+    );
+    let (st, text) = get(&s.url("/.well-known/pkgpod/state/m"), None);
+    assert_eq!(st, 404, "{text}");
+}

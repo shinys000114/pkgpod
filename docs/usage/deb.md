@@ -338,7 +338,9 @@ indexed: a large mirror's Contents are read at each search (seconds
 for Debian's), so hosted repositories are looked through first, then
 mirrors, by name, at most 200 hits and 20 seconds (the versions from
 `Packages` too); what was not reached is named. Four searches run at
-once, whoever asks: another is answered 503 with `Retry-After`.
+once, two of them at most for one client (a user; every caller who has
+not logged in is one together, so they never hold every place): another
+is answered 503 with `Retry-After`.
 Mirrors' installer (udeb) Contents are not searched.
 
 ```sh
