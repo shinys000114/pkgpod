@@ -827,32 +827,43 @@ fn dists_of(cx: &CheckCx, root: Digest) -> Result<BTreeMap<String, crate::format
     crate::format::dists(&mut e)
 }
 
-/// Checks dist `d` (as `def` says) of state tree `root`, the indexes of
-/// `deps_from` read once for each set of architectures (`from`), what
-/// could not be read noted: its binary packages, every need nothing
-/// meets, and the dists of `deps_from` read for it.
-fn check_dist(
+/// The binary packages of dist `d` (as `def` says) of state tree
+/// `root`, and the architectures it publishes.
+fn dist_view(
     cx: &CheckCx,
     root: &Digest,
     d: &str,
     def: &crate::format::DistDef,
-    from: &mut FromRead,
-) -> Result<(usize, Vec<Missing>, Vec<String>)> {
+) -> Result<(Vec<Pkg>, Vec<String>)> {
     let pkgs = dist_pkgs(cx, root, d)?;
     let archs = dist_archs(def, &pkgs);
-    let (ext, read) = from.read(cx.engine, cx.repo, d, &archs);
-    Ok((pkgs.len(), unmet(&pkgs, &ext, &archs), read))
+    Ok((pkgs, archs))
+}
+
+/// Every need of `pkgs` (dist `d`'s, publishing `archs`) nothing meets
+/// there nor in the indexes of `deps_from` (`from`, read once for each
+/// set of architectures, what could not be read noted), and the dists
+/// of `deps_from` read for it.
+fn unmet_with(
+    cx: &CheckCx,
+    d: &str,
+    (pkgs, archs): &(Vec<Pkg>, Vec<String>),
+    from: &mut FromRead,
+) -> (Vec<Missing>, Vec<String>) {
+    let (ext, read) = from.read(cx.engine, cx.repo, d, archs);
+    (unmet(pkgs, &ext, archs), read)
 }
 
 /// What one `deps_from` entry gave for a dist: its indexes read, and
 /// the dist (`repo/dist`) where it was read.
 type EntryRead = (Vec<Arc<Vec<Pkg>>>, Option<String>);
 
-/// The dists of `deps_from` read in one check, as who makes the change
-/// may read them (`reads`: [`CheckCx::reads`]), and what was not. Each
-/// is read once for each set of architectures: the tree before the
-/// change and the one it makes are checked with the same (one a sync
-/// changes in between would tell needs added that are not).
+/// The dists of `deps_from` read in one check, every one or as who
+/// makes the change may read them (`reads`: [`CheckCx::reads`]), and
+/// what was not. Each is read once for each set of architectures: the
+/// tree before the change and the one it makes are checked with the
+/// same (one a sync changes in between would tell needs added that are
+/// not).
 #[derive(Default)]
 struct FromRead<'a> {
     reads: Option<&'a BTreeSet<String>>,
@@ -948,29 +959,26 @@ impl<'a> FromRead<'a> {
         }
     }
 
-    /// What it left out, told to who makes the change: how many, not
-    /// which.
+    /// What it left out of what who makes the change is told: how
+    /// many, not which.
     fn left_out_told(&self) -> Option<String> {
         match self.left_out.len() {
             0 => None,
-            1 => Some("1 deps_from repository was left out: you may not read it".into()),
+            1 => Some(
+                "1 deps_from repository was left out of these warnings: you may not read it".into(),
+            ),
             n => Some(format!(
-                "{n} deps_from repositories were left out: you may not read them"
+                "{n} deps_from repositories were left out of these warnings: you may not read them"
             )),
         }
     }
 
-    /// The notes kept with the version: what could not be read, and the
-    /// entries left out (named: [`DistFound::from`] and the notes are
-    /// shown only as their reader may read them).
+    /// The notes kept with the version (of every entry, read whole:
+    /// [`DistFound::from`] and the notes are shown only as their reader
+    /// may read them): what could not be read, what is not there.
     fn kept_notes(&self) -> BTreeSet<String> {
         let mut out = self.notes.clone();
         out.extend(self.absent.iter().cloned());
-        for e in &self.left_out {
-            out.insert(format!(
-                "deps_from {e}: left out: who made the change may not read it"
-            ));
-        }
         out
     }
 }
@@ -1010,9 +1018,13 @@ fn touched(changes: &[pkgpod_engine::Change]) -> BTreeSet<String> {
 /// as its base found them. What it adds, the needs unmet now that no
 /// package of the same name and architecture had unmet in its base
 /// (checked again with what deps_from holds now: `added_needs`), is
-/// told, and refuses it with `deps_check=block` unless deps_from was not
-/// read whole (a dist of it could not be read, or who makes the change
-/// may not read one); what could not be read is told too.
+/// told, and refuses it with `deps_check=block` unless deps_from could
+/// not be read whole (a dist of it could not be read). What is kept,
+/// and what block decides, read every deps_from entry: whoever makes
+/// the change (a CI publisher's token that reads only its own
+/// repositories, too) is refused alike. What it is told says nothing of
+/// an entry it may not read: its warnings are found as if that one were
+/// not there, and a refusal names no note of it.
 pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
     let mode = cx.repo.setting_str("deps_check");
     if cx.repo.kind != Kind::Hosted || mode == "off" {
@@ -1034,27 +1046,53 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             }
         }
     }
-    let mut from = FromRead::new(cx.reads);
+    // Every entry; and, where who makes the change may not read one, as
+    // it may read them, for what it is told.
+    let mut whole = FromRead::new(None);
+    let unread = cx.reads.filter(|r| {
+        cx.repo
+            .setting_list("deps_from")
+            .iter()
+            .any(|e| !r.contains(&named(e, "").0))
+    });
+    let mut theirs = unread.map(|r| FromRead::new(Some(r)));
     // What the change adds: the base's dist checked again as things are
     // now (deps_from read once for both), not as its version found it.
     let before_dists = dists_of(cx, cx.base)?;
     let mut added: Vec<(String, Missing)> = Vec::new();
+    let mut added_told: Vec<(String, Missing)> = Vec::new();
     for (d, def) in now.iter().filter(|(d, _)| redo.contains(*d)) {
-        let (packages, missing, read) = check_dist(cx, &cx.root, d, def, &mut from)?;
-        let before = match before_dists.get(d) {
-            Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.1,
-            None => Vec::new(),
+        let new = dist_view(cx, &cx.root, d, def)?;
+        let old = match before_dists.get(d) {
+            Some(old) => Some(dist_view(cx, &cx.base, d, old)?),
+            None => None,
         };
-        added.extend(added_needs(&missing, &before).map(|m| (d.clone(), m.clone())));
+        let adds = |from: &mut FromRead, to: &mut Vec<(String, Missing)>| {
+            let (missing, read) = unmet_with(cx, d, &new, from);
+            let before = match &old {
+                Some(o) => unmet_with(cx, d, o, from).0,
+                None => Vec::new(),
+            };
+            to.extend(added_needs(&missing, &before).map(|m| (d.clone(), m.clone())));
+            (missing, read)
+        };
+        let (missing, read) = adds(&mut whole, &mut added);
+        if let Some(t) = theirs.as_mut() {
+            adds(t, &mut added_told);
+        }
         let found = DistFound {
-            packages,
+            packages: new.0.len(),
             unmet: missing.len(),
             missing: missing.into_iter().take(MAX_KEPT).collect(),
             from: read,
         };
         dists.insert(d.clone(), found);
     }
-    let mut warnings: Vec<String> = added
+    let (told, told_from) = match &theirs {
+        Some(t) => (&added_told, t),
+        None => (&added, &whole),
+    };
+    let mut warnings: Vec<String> = told
         .iter()
         .take(MAX_TOLD)
         .map(|(d, m)| {
@@ -1064,23 +1102,22 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             )
         })
         .collect();
-    if added.len() > MAX_TOLD {
+    if told.len() > MAX_TOLD {
         warnings.push(format!(
             "and {} more needs nothing meets",
-            added.len() - MAX_TOLD
+            told.len() - MAX_TOLD
         ));
     }
-    warnings.extend(from.notes.iter().cloned());
-    if !added.is_empty() {
-        warnings.extend(from.absent.iter().cloned());
+    warnings.extend(told_from.notes.iter().cloned());
+    if !told.is_empty() {
+        warnings.extend(told_from.absent.iter().cloned());
     }
-    warnings.extend(from.left_out_told());
+    warnings.extend(told_from.left_out_told());
     // What could not be checked whole refuses nothing.
-    let whole = from.left_out.is_empty() && !from.failed;
-    if mode == "block" && !added.is_empty() && !whole {
+    if mode == "block" && !added.is_empty() && whole.failed {
         warnings.push("not refused (deps_check=block): deps_from was not read whole".into());
     }
-    let refuse = (mode == "block" && !added.is_empty() && whole).then(|| {
+    let refuse = (mode == "block" && !added.is_empty() && !whole.failed).then(|| {
         let first = &added[0];
         format!(
             "{} {} ({}) in {} needs {}, which neither {} nor deps_from has{} (deps_check=block)",
@@ -1094,10 +1131,10 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
                 1 => String::new(),
                 n => format!(", and {} more needs nothing meets", n - 1),
             }
-        ) + &from
+        ) + &told_from
             .notes
             .iter()
-            .chain(&from.absent)
+            .chain(&told_from.absent)
             .map(|n| format!("; {n}"))
             .collect::<String>()
     });
@@ -1106,13 +1143,44 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
     let found = json!({"deps": {
         "dists": dists,
         "from": read,
-        "notes": from.kept_notes(),
+        "notes": whole.kept_notes(),
     }});
     Ok(Some(Checked {
         found,
         warnings,
         refuse,
     }))
+}
+
+/// Reads the indexes of the dists `deps_from` names for the dists of
+/// hosted repository `repo` as its current version has them, as
+/// [`check`] of a change of it reads them, into the indexes kept read:
+/// called before the change takes the repository's lock and the
+/// collection's, so that the check, made under them, finds them read
+/// rather than unpacks a mirror's lists there. What does not read is
+/// left to the check to tell.
+pub fn ready(engine: &Engine, repo: &RepoInfo) {
+    if repo.kind != Kind::Hosted
+        || repo.setting_str("deps_check") == "off"
+        || repo.setting_list("deps_from").is_empty()
+    {
+        return;
+    }
+    let Ok(Some(v)) = engine.current(repo) else {
+        return;
+    };
+    let mut e = Edit::new(engine.objects(), v.root);
+    let Ok(dists) = crate::format::dists(&mut e) else {
+        return;
+    };
+    let mut from = FromRead::new(None);
+    for (d, def) in dists {
+        let Ok(leaves) = e.walk(&format!("dists/{d}")) else {
+            continue;
+        };
+        let pkgs: Vec<Pkg> = tree_pkgs(leaves).into_iter().map(|(_, _, p)| p).collect();
+        from.read(engine, repo, &d, &dist_archs(&def, &pkgs));
+    }
 }
 
 // ---- what a hotfix pulls ----

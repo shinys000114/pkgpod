@@ -147,12 +147,15 @@ Formats:
   upload's answer (20 named, the rest counted) and refuses it with
   `deps_check=block` (`off` checks nothing), but not an import, a
   rollback or a cleanup, nor a change while a `deps_from` dist could not
-  be read or its maker may not read one. What was found is kept with the
+  be read. What was found is kept with the
   version (`checks.deps` in the versions API: each dist's packages, how
   many needs nothing meets and the first 20). A `deps_from` repository
-  is shown, and read by a check, only for who may read it: to others the
-  settings and the checks count it (`hidden`), and a change they make is
-  checked without it; a repository admin who may not read one keeps it
+  is shown only to who may read it: to others the settings and the
+  checks count it (`hidden`), and what a change they make is told is
+  found without it, while what is kept and what `block` refuses read it
+  (a CI publisher's token is refused alike, told no name of it), and
+  its indexes are read before the change takes the repository's lock;
+  a repository admin who may not read one keeps it
   when saving the settings, and one that names it is refused as for a
   repository not there (`no repository <name>`), stored or not.
   A `.deb`'s files are read from its data.tar as it is uploaded and kept

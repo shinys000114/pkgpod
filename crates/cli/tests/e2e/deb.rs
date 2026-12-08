@@ -1207,9 +1207,11 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
 
 /// A deps_from repository is named, and what was checked with it is
 /// shown, only to who may read it: its repository's settings, versions
-/// and audit to others count it. A writer who may not read it is
-/// checked as if it were not there: told the same whatever it holds,
-/// never refused for what only it could meet; and a save of the
+/// and audit to others count it. A writer who may not read it is told
+/// as if it were not there: the same whatever it holds; deps_check=block
+/// reads it, so the writer is refused for a need nothing meets and not
+/// for one only it meets, and the check kept says what it found there
+/// to who may read it; and a save of the
 /// settings by an admin who may not read it keeps it, while its name
 /// sent by that admin is refused as any name not there is.
 #[test]
@@ -1297,18 +1299,27 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
         "{met:?}"
     );
     assert!(
-        met.iter()
-            .any(|l| l.contains("1 deps_from repository was left out: you may not read it")),
+        met.iter().any(|l| l.contains(
+            "1 deps_from repository was left out of these warnings: you may not read it"
+        )),
         "{met:?}"
     );
-    // Not refused for it, even with deps_check=block.
+    // deps_check=block reads corp: what it meets is taken, what nothing
+    // meets is refused, corp named in neither.
     s.cli(&["repo", "set", "ppa", "deps_check=block"]).unwrap();
     let (ok, out) = as_bob(&["upload", "ppa", &deb("probe-c", "Depends: libsecret\n")]);
     assert!(ok, "{out}");
     assert!(
-        out.contains("not refused (deps_check=block): deps_from was not read whole"),
+        !out.contains("corp") && !out.contains("not refused"),
         "{out}"
     );
+    let (ok, out) = as_bob(&["upload", "ppa", &deb("probe-e", "Depends: libnothing\n")]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("probe-e 1.0 (amd64) in stable needs libnothing"),
+        "{out}"
+    );
+    assert!(!out.contains("corp"), "{out}");
 
     // What the admin's change found with corp: to the admin, corp and
     // all; to bob and to anyone, neither corp nor what is unmet there.
@@ -1338,9 +1349,10 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
         );
         assert!(deps["dists"]["stable"].get("unmet").is_none(), "{v}");
     }
-    // The version bob made says to the admin what it left out.
-    let notes = v[3]["checks"]["deps"]["notes"].to_string();
-    assert!(notes.contains("deps_from corp: left out"), "{v}");
+    // The version bob made was checked with corp, as the admin sees.
+    let deps = &v[3]["checks"]["deps"];
+    assert_eq!(v[3]["actor"], "bob", "{v}");
+    assert_eq!(deps["from"], serde_json::json!(["corp/stable"]), "{v}");
 
     // A save by bob (who sees no deps_from) keeps corp; the console
     // names it to bob nowhere, its audit row of the admin's change

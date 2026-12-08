@@ -1556,6 +1556,12 @@ impl Format for Deb {
         crate::deps::check(cx)
     }
 
+    /// The indexes of the dists `deps_from` names, read before a change
+    /// takes its locks ([`crate::deps::ready`]).
+    fn ready_check(&self, engine: &pkgpod_engine::Engine, repo: &pkgpod_engine::RepoInfo) {
+        crate::deps::ready(engine, repo)
+    }
+
     /// What a mirror's versions list differently in their dists'
     /// Packages and Sources ([`crate::mirror::diff`]).
     fn index_diff(

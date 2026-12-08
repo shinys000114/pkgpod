@@ -436,10 +436,16 @@ A `deps_from` repository is named only to who may read it. To anyone
 else the repository's settings leave it out and count it
 (`hidden.deps_from`), and so do its versions' `checks.deps` (`hidden`);
 a dist checked with it does not say what is unmet there (`withheld`,
-no `missing`). A change made by someone who may not read it is checked
-as if it were not there: what it meets is told unmet, the answer says
-how many `deps_from` repositories were left out (not which), and
-`deps_check=block` refuses nothing it could not check whole. A
+no `missing`). A change made by someone who may not read it (a user,
+or a token that reads only its own repositories, as a CI publisher's
+does) is told as if it were not there: what only it meets is told
+unmet, and the answer says how many `deps_from` repositories were left
+out of its warnings (not which). What the check keeps, and what
+`deps_check=block` refuses, read every one: such a change is refused
+for a need nothing meets, its answer naming none of them, and taken
+where only one it may not read meets the need. With `block`, a writer
+so learns whether `deps_from` as a whole meets what it uploads; give
+`block` only where that is no secret to the writers. A
 repository admin who may not read one keeps it when saving the
 settings; one that names it is refused as for a repository not there
 (`no repository <name>`), stored or not.

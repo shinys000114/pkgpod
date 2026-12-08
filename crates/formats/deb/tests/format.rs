@@ -735,10 +735,14 @@ fn deps_kept_bounded_and_shared() {
     assert_eq!(rows(), before);
 }
 
-/// A deps_from repository who makes a change may not read is to its
-/// check as if it were not there: what it is told, and what a hotfix
-/// pulls, say nothing of what that one holds; whoever reads every one
-/// (a job) is checked with it.
+/// A deps_from repository who makes a change may not read is left out
+/// of what it is told: its warnings, found as if that one were not
+/// there, and what a hotfix pulls, say nothing of what that one holds.
+/// What the check keeps, and what deps_check=block refuses, read every
+/// one: a writer that may not read it (a CI publisher's token) is
+/// refused for a need nothing meets, its refusal naming no note of it,
+/// and not for one only it meets; whoever reads every one (a job) is
+/// checked with it.
 #[test]
 fn deps_from_unread_is_left_out() {
     let Some(f) = fx() else { return };
@@ -796,22 +800,44 @@ fn deps_from_unread_is_left_out() {
     );
     assert_eq!(
         told[1],
-        "1 deps_from repository was left out: you may not read it"
+        "1 deps_from repository was left out of these warnings: you may not read it"
     );
     assert!(told.iter().all(|w| !w.contains("corp")), "{told:?}");
     // As if ppb, whose deps_from holds nothing, were told it.
     assert_eq!(probe("ppb", writer)[0], told[0]);
-    // Not refused for it with deps_check=block.
+    // What it kept read corp: the need is met there.
+    let ppa = f.e.repo("ppa").unwrap();
+    let n = f.e.current(&ppa).unwrap().unwrap().seq;
+    let kept = f.e.checks("ppa", Some(n)).unwrap().remove(&n).unwrap();
+    let d = &kept["deps"]["dists"]["noble"];
+    assert_eq!(
+        (&d["unmet"], &d["from"]),
+        (&json!(0), &json!(["corp/noble"]))
+    );
+    // deps_check=block reads corp too: what only it meets is taken,
+    // what nothing meets refused, corp named in neither answer.
     f.e.update_settings("ppa", &json!({"deps_check": "block"}))
         .unwrap();
     let deb = raw_deb(&control("other", "1.0", "amd64", "Depends: libsecret\n"));
     let out = put("ppa", deb, writer).unwrap();
+    assert!(out.version.is_some());
     assert!(
-        out.warnings
-            .contains(&"not refused (deps_check=block): deps_from was not read whole".into()),
+        out.warnings.iter().all(|w| !w.contains("corp")),
         "{:?}",
         out.warnings
     );
+    assert!(
+        out.warnings.iter().all(|w| !w.contains("not refused")),
+        "{:?}",
+        out.warnings
+    );
+    let deb = raw_deb(&control("orphan", "1.0", "amd64", "Depends: libnothing\n"));
+    let err = put("ppa", deb, writer).unwrap_err().to_string();
+    assert!(
+        err.contains("orphan 1.0 (amd64) in noble needs libnothing"),
+        "{err}"
+    );
+    assert!(!err.contains("corp"), "{err}");
     // Who reads corp is checked with it: met, nothing told.
     let reads: std::collections::BTreeSet<String> = ["corp".to_string()].into();
     let reader = pkgpod_engine::Actor::reading("r", &reads);
@@ -831,6 +857,63 @@ fn deps_from_unread_is_left_out() {
     };
     assert!(unmet(&mut e, None).is_empty());
     assert_eq!(unmet(&mut e, Some(&none)), ["other", "probe", "third"]);
+}
+
+/// The indexes of a deps_from mirror's dists are read before a change
+/// takes the repository's lock and the collection's (`deps::ready`, as
+/// the engine calls it first): the check made under them finds them
+/// read, by the sha256 their Release lists, and reads no file there (one
+/// changed on disk since is not read again).
+#[test]
+fn deps_from_indexes_are_read_before_the_locks() {
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64"]}),
+    )
+    .unwrap();
+    f.e.create_repo(
+        NewRepo {
+            name: "upstream".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "dists": ["noble"]}),
+        },
+        "t",
+    )
+    .unwrap();
+    let tree = f.e.repo("upstream").unwrap().tree_dir().join("dists/noble");
+    let index = tree.join("main/binary-amd64/Packages");
+    let packages = "Package: libready-probe\nVersion: 1\nArchitecture: amd64\n";
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, packages).unwrap();
+    let rel = format!(
+        "Suite: noble\nComponents: main\nArchitectures: amd64\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+        pkgpod_base::Digest::of(packages.as_bytes()).hex(),
+        packages.len()
+    );
+    std::fs::write(tree.join("Release"), rel).unwrap();
+    let settings = json!({"deps_from": ["upstream"], "deps_check": "block"});
+    f.e.update_settings("ppa", &settings).unwrap();
+    let r = f.e.repo("ppa").unwrap();
+    pkgpod_deb::deps::ready(&f.e, &r);
+    std::fs::write(&index, "Package: other\n").unwrap();
+    let deb = raw_deb(&control(
+        "tool",
+        "1.0",
+        "amd64",
+        "Depends: libready-probe\n",
+    ));
+    let (sha256, size) = r.store().put_bytes(&deb).unwrap();
+    let up = Upload {
+        sha256,
+        size,
+        filename: None,
+    };
+    let out = f.e.upload(&r, &up, &json!({}), "t").unwrap();
+    assert!(out.version.is_some());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
 /// What a change adds is judged by package name and need, not version:

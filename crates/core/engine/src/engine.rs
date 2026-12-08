@@ -129,8 +129,9 @@ impl Version {
 /// repositories its checks read ([`Format::check`]: a deb repository's
 /// `deps_from`) it may read. A name alone (`&str`) reads every one: the
 /// server's own changes, a job's. A request's names those its caller
-/// may read: one it may not is to its change's checks as if it were not
-/// there, so that what they tell it says nothing of that one.
+/// may read: what its change's checks tell it is found as if one it may
+/// not read were not there, so that it says nothing of that one (what
+/// they keep with the version, and refuse, read every one).
 #[derive(Debug, Clone, Copy)]
 pub struct Actor<'a> {
     pub name: &'a str,
@@ -1804,6 +1805,10 @@ impl Engine {
             )));
         }
         self.writable(r)?;
+        // What its checks read of other repositories (a deb one's
+        // deps_from indexes), read before the locks: the check under
+        // them, of the tree the change makes there, finds it read.
+        self.format(&r.format)?.ready_check(self, r);
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());

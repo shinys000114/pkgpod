@@ -231,9 +231,10 @@ pub struct CheckCx<'a> {
     pub root: Digest,
     pub changes: &'a [Change],
     /// Of the repositories the checks read, those who makes the change
-    /// may read ([`crate::Actor::reads`]); none: every one. One it may
-    /// not read is as if it were not there: what the checks tell of the
-    /// change must say nothing of it.
+    /// may read ([`crate::Actor::reads`]); none: every one. What the
+    /// checks tell of the change must say nothing of one it may not
+    /// read (found as if it were not there); what they keep, and what
+    /// refuses the change, may read it.
     pub reads: Option<&'a std::collections::BTreeSet<String>>,
 }
 
@@ -500,6 +501,15 @@ pub trait Format: Send + Sync {
     fn check(&self, cx: &CheckCx) -> Result<Option<Checked>> {
         let _ = cx;
         Ok(None)
+    }
+    /// Reads ahead what [`Format::check`] of a change of repository
+    /// `repo` will read that the change does not make (other
+    /// repositories' indexes, kept read), before the change takes the
+    /// repository's lock and the collection's ([`crate::Engine::change`]):
+    /// the check, made under them, then finds it read. What does not
+    /// read is left to the check to tell. Nothing by default.
+    fn ready_check(&self, engine: &Engine, repo: &RepoInfo) {
+        let _ = (engine, repo);
     }
     /// The packages two versions of a mirror (the trees `roots`, their
     /// blobs in `store`) list differently in the indexes they hold, where

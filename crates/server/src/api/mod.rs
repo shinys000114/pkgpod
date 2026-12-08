@@ -1382,8 +1382,9 @@ pub(crate) fn reads_repo(app: &App, c: &Caller, name: &str) -> bool {
 
 /// Of the repositories repository `repo`'s `deps_from` names (a deb
 /// hosted one's), those caller `c` may read: what the checks of a
-/// change it makes read ([`Actor::reading`]). Any other, one named
-/// after this was read included, is to them as if it were not there.
+/// change it makes tell it of ([`Actor::reading`]). Any other, one
+/// named after this was read included, is left out of what it is told
+/// (what the checks keep, and refuse, read every one).
 pub(crate) fn deps_reads(app: &App, c: &Caller, repo: &str) -> BTreeSet<String> {
     let Ok(r) = app.engine.repo(repo) else {
         return BTreeSet::new();
