@@ -873,6 +873,25 @@ mod tests {
                 .to_string()
         };
         let (_d, app) = app();
+        let hook = |name: &str, events: &[&str]| webhooks::Hook {
+            name: name.into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            kind: "json".into(),
+            secret: None,
+            has_secret: false,
+            events: events.iter().map(|e| e.to_string()).collect(),
+            repos: Vec::new(),
+            active: true,
+            template: String::new(),
+            content_type: String::new(),
+            created: 0,
+            last: None,
+        };
+        webhooks::put_hook(&app, hook("lag", &["mirror-lag"])).unwrap();
+        webhooks::put_hook(&app, hook("jobs", &["job", "version"])).unwrap();
+        // The rounds' time, read once the hooks are made: a hook takes
+        // what is found from the second it was made on, so one made a
+        // second later than a round would take none of it.
         let now = pkgpod_base::now();
         let made = now - 25 * 3600;
         let upstream_date = Arc::new(Mutex::new(day(made)));
@@ -893,22 +912,6 @@ mod tests {
         // Ours: a day and a half older than the upstream's.
         let ours = |t: i64| std::fs::write(tree.join("Release"), release(&day(t))).unwrap();
         ours(made - 36 * 3600);
-        let hook = |name: &str, events: &[&str]| webhooks::Hook {
-            name: name.into(),
-            url: "http://127.0.0.1:9/hook".into(),
-            kind: "json".into(),
-            secret: None,
-            has_secret: false,
-            events: events.iter().map(|e| e.to_string()).collect(),
-            repos: Vec::new(),
-            active: true,
-            template: String::new(),
-            content_type: String::new(),
-            created: 0,
-            last: None,
-        };
-        webhooks::put_hook(&app, hook("lag", &["mirror-lag"])).unwrap();
-        webhooks::put_hook(&app, hook("jobs", &["job", "version"])).unwrap();
         check_all(&app, now).unwrap();
         let lag = &lags(&app)[&r.id];
         assert_eq!(lag.since, Some(made), "{lag:?}");
