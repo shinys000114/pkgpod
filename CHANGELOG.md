@@ -109,7 +109,11 @@ Formats:
   which rsync mirrors now take; the index files against their Release;
   the pool files received against the indexes) and the upstream's
   Release files read again; while a check fails or they changed, the
-  index pass runs again, at most twice, and then the sync fails. An
+  index pass runs again, at most twice. Then a check that fails fails
+  the sync; Release files changed upstream again, and nothing else,
+  pass with a warning when the tree as received is what its own
+  Release files list (Ubuntu publishes more often than the pass of a
+  large tree takes, which failed every such sync). An
   HTTP mirror reads each InRelease again after the switch and runs
   again (at most twice) when it changed (its `Date:` or the files it
   lists; another signature of the same Release is no change). An

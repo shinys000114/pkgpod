@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Resign, Upstream, read, spoil, tree};
@@ -667,6 +667,69 @@ fn apt_mirror_reruns_the_index_pass_when_inrelease_changes() {
         read(&next.join("dists/stable/InRelease"))
     );
     assert!(dest.join(up.pool_of("main", &b)).is_file());
+    assert!(dest.join("project/trace/mirror.example").is_file());
+}
+
+/// An upstream that publishes again after every index pass: after the
+/// last rerun the tree is checked as received and the sync ends well,
+/// with its trace and a warning that names the Release files changed
+/// since; the tree's InRelease is the one received last.
+#[test]
+fn apt_mirror_passes_when_the_upstream_keeps_publishing() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    let b = up.deb("bb", "1.0", "amd64", "b");
+    // Two states kept aside; the upstream starts at the first.
+    let state = |name: &str, debs: Vec<_>| {
+        std::fs::remove_dir_all(&up.root).unwrap();
+        std::fs::create_dir_all(&up.root).unwrap();
+        up.publish("stable", &["amd64"], &[("main", debs)]);
+        let dir = up.dir.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        copy_over(&up.root, &dir);
+        dir
+    };
+    let two = state("two", vec![a.clone(), b.clone()]);
+    let one = state("one", vec![a.clone()]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    let rounds = AtomicUsize::new(0);
+    let (root, one2, two2) = (up.root.clone(), one.clone(), two.clone());
+    let hook = move |l: &str| {
+        if l.starts_with("rsync again") {
+            let n = rounds.fetch_add(1, Ordering::Relaxed);
+            copy_over(if n.is_multiple_of(2) { &two2 } else { &one2 }, &root);
+        }
+    };
+    let (r, lines) = run_hooked(&m, &dest, &AtomicBool::new(false), &hook);
+    let r = r.unwrap();
+    assert!(r.ok, "{r:#?}");
+    assert_eq!(r.reruns, RERUNS, "{r:#?}");
+    assert_eq!(r.passes.len(), 2 + RERUNS as usize, "{r:#?}");
+    assert!(r.checks.is_empty(), "{r:#?}");
+    let warned = r.warnings.iter().any(|w| {
+        w.contains("Release file(s) changed upstream again") && w.contains("dists/stable/InRelease")
+    });
+    assert!(warned, "{r:#?}");
+    let checked = lines
+        .iter()
+        .any(|l| l == "checked: the tree is what its Release files list");
+    assert!(checked, "{lines:#?}");
+    // Rerun 2 received the first state; the upstream is at the second.
+    assert_eq!(
+        read(&dest.join("dists/stable/InRelease")),
+        read(&one.join("dists/stable/InRelease"))
+    );
+    assert_ne!(
+        read(&dest.join("dists/stable/InRelease")),
+        read(&up.root.join("dists/stable/InRelease"))
+    );
     assert!(dest.join("project/trace/mirror.example").is_file());
 }
 

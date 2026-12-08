@@ -380,7 +380,12 @@ enum Checked {
 /// Reads the upstream's Release files again after an apt tree's passes
 /// ([`read_again`]) and checks the tree ([`check_tree`]); while those
 /// changed meanwhile or a check fails, runs pass 2 (`again`) once more,
-/// at most [`RERUNS`] times. What the mirror's excludes leave out is
+/// at most [`RERUNS`] times. After the last, Release files changed
+/// upstream again, and nothing else, do not fail the sync (an upstream
+/// that publishes more often than pass 2 takes would fail every one):
+/// the tree is checked as received, and passes when it is what its own
+/// Release files list, with a warning that names them; the next sync
+/// takes the newer. What the mirror's excludes leave out is
 /// never received, and not checked; nor, where pass 2 does not `delete`,
 /// are Release files the upstream no longer has (a dist it dropped, a
 /// Release and Release.gpg it serves no more beside InRelease), or files
@@ -392,8 +397,8 @@ enum Checked {
 /// received since), keeps it at once, without running pass 2 again for
 /// it, since its own pass 2 would have received it had the upstream
 /// shipped it again. An upstream that has none of the tree's Release
-/// files is no dist dropped: that fails as a change upstream does,
-/// after the reruns, and no trace is written.
+/// files is no dist dropped: that fails after the reruns, and no trace
+/// is written.
 fn checked(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -471,7 +476,10 @@ fn checked(
                 }
             }
         }
-        if problems.is_empty() {
+        // After the last rerun, Release files changed upstream again and
+        // nothing else: the tree as received is checked all the same.
+        let moved_on = rerun == RERUNS && !stale.is_empty() && problems.len() == stale.len();
+        if problems.is_empty() || moved_on {
             (ctx.log)("checking the Release files, the indexes and the pool files received");
             let skip = |rel: &str| {
                 kept.contains(rel) || unshipped.contains(rel) || excluded(excludes, rel)
@@ -485,7 +493,22 @@ fn checked(
                 cache.as_deref_mut(),
                 &mut verified,
             )?;
-            (problems, stale, waived) = (found.problems, found.stale, found.waived);
+            let (mut p, mut s) = (found.problems, found.stale);
+            if moved_on && p.is_empty() {
+                let w = format!(
+                    "{} Release file(s) changed upstream again after the index pass ran {RERUNS} more times, and were not received: {}{}; the tree is what its own Release files list, and the next sync takes the newer",
+                    stale.len(),
+                    stale.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                    if stale.len() > 5 { ", ..." } else { "" }
+                );
+                (ctx.log)(&w);
+                report.warnings.push(w);
+            } else {
+                // The tree's own problems first, then what changed upstream.
+                p.append(&mut problems);
+                s.append(&mut stale);
+            }
+            (problems, stale, waived) = (p, s, found.waived);
         }
         if problems.is_empty() {
             unshipped.extend(waived);

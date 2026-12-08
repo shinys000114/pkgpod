@@ -630,8 +630,12 @@ passes (`rsync::checked`): the upstream's Release files read again,
 their signature against the `keyring`, every index against its Release
 and each pool file received against the indexes; while a check fails
 or the upstream changed, the index pass runs again, at most
-`rsync::RERUNS` times, and then the sync fails, the tree left as rsync
-left it. After a sync that went well a deb mirror with an address
+`rsync::RERUNS` times. Then a check that fails fails the sync, the
+tree left as rsync left it; Release files changed upstream again, and
+nothing else, do not: the tree as received is checked, and passes with
+a warning when it is what its own Release files list (an upstream that
+publishes more often than the pass takes would fail every sync).
+After a sync that went well a deb mirror with an address
 writes ftpsync's trace and `_hierarchy` (`trace.rs`; neither pass
 copies the upstream's files of those names). `serving/mirrors.rs`
 answers each host's `mirrors.json` from the mirrors' last syncs and
