@@ -4,19 +4,25 @@
 //! copy, taken first), the server's signing keys (OpenPGP and RSA), the
 //! key proxies' upstream secrets are sealed with, the jobs' logs, every
 //! storage's content store, and with `mirrors` the mirrors' received
-//! trees (which can otherwise be synced again).
+//! trees (which can otherwise be synced again) and versioned mirrors'
+//! versions. Without it, those versions and their labels are left out
+//! of the copied database, as a dump leaves them, and the blobs only
+//! they name out of the stores: a versioned mirror's every file.
 //!
 //! Store files never change once written, so they are hard-linked where
-//! the backup is on the same filesystem, copied otherwise. Blobs the
+//! the backup is on the same filesystem, copied otherwise, with their
+//! times; a file of several names (a versioned mirror's tree file and
+//! its blob) is copied once and linked under the others. Blobs the
 //! copied database names are checked to be in the copy (a collection
 //! running meanwhile could remove some; that is reported); a backup's
-//! storages
-//! are recorded as `storages/<name>` under it, and a restore puts them
-//! under the new data directory.
+//! storages are recorded as `storages/<name>` under it, and a restore
+//! puts them under the new data directory.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pkgpod_base::Digest;
 use pkgpod_base::db::Db;
 use rusqlite::params;
 use serde::Serialize;
@@ -35,38 +41,78 @@ fn io(p: &Path, e: std::io::Error) -> Error {
     Error::Invalid(format!("{}: {e}", p.display()))
 }
 
-/// Copies the regular files of `from` into `to` (made), hard-linking when
-/// it can; sockets, links and `skip` names are left out.
-/// Copies `from` into `to`. Files under a `store` or `trees` directory
-/// are hard-linked when they can be: blobs are never written in place and
-/// a mirror replaces a file by renaming a new one over it. Everything else
-/// (the database, keys) is copied, so the two sides never share a file
-/// that is written to.
-fn copy_tree(from: &Path, to: &Path, skip: &[&str], rep: &mut Report) -> Result<()> {
+/// How a tree is copied: what it leaves out, and the copies made of
+/// files of several names.
+#[derive(Default)]
+struct Copier {
+    /// Blobs left out of the stores, with the files beside each.
+    leave: HashSet<Digest>,
+    /// The copy made of each file of several names, by its device and
+    /// inode: its other names are linked to it, not copied again.
+    copies: HashMap<(u64, u64), PathBuf>,
+}
+
+/// Copies `from` into `to` (made); sockets, links and `skip` names are
+/// left out. Files under a `store` or `trees` directory are hard-linked
+/// when they can be: blobs are never written in place and a mirror
+/// replaces a file by renaming a new one over it. Everything else (the
+/// database, keys) is copied, so the two sides never share a file that
+/// is written to.
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+    skip: &[&str],
+    cp: &mut Copier,
+    rep: &mut Report,
+) -> Result<()> {
     let link = ["store", "trees"]
         .iter()
         .any(|d| from.file_name().is_some_and(|n| n == *d));
-    copy_dir(from, to, skip, link, rep)
+    copy_dir(from, to, skip, link, cp, rep)
 }
 
-fn copy_dir(from: &Path, to: &Path, skip: &[&str], link: bool, rep: &mut Report) -> Result<()> {
+/// Whether the store file `name` is of a blob `leave` holds: the blob,
+/// or a file beside it (`<sha256>.<ext>`).
+fn left_out(leave: &HashSet<Digest>, name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let hex = name.split('.').next().unwrap_or_default();
+    hex.parse::<Digest>().is_ok_and(|d| leave.contains(&d))
+}
+
+fn copy_dir(
+    from: &Path,
+    to: &Path,
+    skip: &[&str],
+    link: bool,
+    cp: &mut Copier,
+    rep: &mut Report,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(to).map_err(|e| io(to, e))?;
     let rd = match std::fs::read_dir(from) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io(from, e)),
     };
+    // A store's: its blobs' files are named by their sha256.
+    let store = from
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "store");
     for d in rd {
         let d = d.map_err(|e| io(from, e))?;
         let name = d.file_name();
         if skip.iter().any(|s| name == *s) {
             continue;
         }
+        if store && !cp.leave.is_empty() && left_out(&cp.leave, &name) {
+            continue;
+        }
         let (src, dst) = (d.path(), to.join(&name));
         let ft = d.file_type().map_err(|e| io(&src, e))?;
         if ft.is_dir() {
             let link = link || name == "store" || name == "trees";
-            copy_dir(&src, &dst, &[], link, rep)?;
+            copy_dir(&src, &dst, &[], link, cp, rep)?;
         } else if ft.is_file() {
             if dst.exists() {
                 continue;
@@ -74,8 +120,27 @@ fn copy_dir(from: &Path, to: &Path, skip: &[&str], link: bool, rep: &mut Report)
             rep.files += 1;
             if link && std::fs::hard_link(&src, &dst).is_ok() {
                 rep.linked += 1;
-            } else {
-                rep.bytes += std::fs::copy(&src, &dst).map_err(|e| io(&src, e))?;
+                continue;
+            }
+            let md = d.metadata().map_err(|e| io(&src, e))?;
+            let ino = (md.dev(), md.ino());
+            if md.nlink() > 1
+                && let Some(first) = cp.copies.get(&ino)
+                && std::fs::hard_link(first, &dst).is_ok()
+            {
+                rep.linked += 1;
+                continue;
+            }
+            rep.bytes += std::fs::copy(&src, &dst).map_err(|e| io(&src, e))?;
+            // Its time too: a mirror's sync compares it, and garbage
+            // collection's grace period goes by it.
+            if let Ok(t) = md.modified()
+                && let Ok(f) = std::fs::File::options().append(true).open(&dst)
+            {
+                let _ = f.set_modified(t);
+            }
+            if md.nlink() > 1 {
+                cp.copies.insert(ino, dst);
             }
         }
     }
@@ -142,6 +207,27 @@ pub(crate) fn refuse_offline(app: &App, what: &str) -> Result<()> {
     .into())
 }
 
+/// Leaves versioned mirrors' versions, their labels and their rows of
+/// where blobs appeared out of the copied database `db`, as a dump
+/// leaves them: how many versions of how many mirrors.
+fn drop_mirror_versions(db: &Db) -> Result<(i64, i64)> {
+    Ok(db.write(|tx| {
+        let n = tx.query_row(
+            "SELECT count(*), count(DISTINCT v.repo) FROM versions v
+             JOIN repos r ON r.id = v.repo WHERE r.kind = 'mirror'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute_batch(
+            "UPDATE repos SET current = NULL WHERE kind = 'mirror';
+             DELETE FROM labels WHERE repo IN (SELECT id FROM repos WHERE kind = 'mirror');
+             DELETE FROM seen WHERE repo IN (SELECT id FROM repos WHERE kind = 'mirror');
+             DELETE FROM versions WHERE repo IN (SELECT id FROM repos WHERE kind = 'mirror');",
+        )?;
+        Ok::<_, rusqlite::Error>(n)
+    })?)
+}
+
 /// Writes a backup of `app`'s data into `to` (which must not exist or be
 /// empty); refused while a storage is offline (`refuse_offline`).
 pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) -> Result<Report> {
@@ -163,11 +249,33 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
     let db_path = to.join("pkgpod.db");
     app.db.backup(&db_path)?;
     log("database copied");
-    copy_tree(app.keys.dir(), &to.join("keys"), &[], &mut rep)?;
+    let mut cp = Copier::default();
+    // Without the mirrors, their versions are left out, and what only
+    // they name: read from the copy, its stores still the server's.
+    if !mirrors {
+        let bdb = Arc::new(Db::open(&db_path)?);
+        let e = pkgpod_engine::Engine::open(
+            bdb.clone(),
+            &app.cfg.data_dir.join("storages").join("main"),
+            crate::formats(),
+            Arc::new(pkgpod_engine::format::NoSigner),
+        )?;
+        cp.leave = e.mirrors_only()?;
+        drop(e);
+        let (versions, of) = drop_mirror_versions(&bdb)?;
+        if versions > 0 {
+            rep.warnings.push(format!(
+                "{versions} version(s) of {of} mirror(s) that keep their syncs, with their labels, and the {} file(s) only they name are not in the backup: back up with --mirrors to keep them",
+                cp.leave.len()
+            ));
+        }
+    }
+    copy_tree(app.keys.dir(), &to.join("keys"), &[], &mut cp, &mut rep)?;
     copy_tree(
         &app.cfg.data_dir.join("rsa"),
         &to.join("rsa"),
         &[],
+        &mut cp,
         &mut rep,
     )?;
     for k in app.keys.list()? {
@@ -206,6 +314,7 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
         &app.cfg.data_dir.join("jobs"),
         &to.join("jobs"),
         &[],
+        &mut cp,
         &mut rep,
     )?;
     log("job logs copied");
@@ -215,6 +324,7 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
             &path.join("store"),
             &to.join("storages").join(name).join("store"),
             &["tmp"],
+            &mut cp,
             &mut rep,
         )?;
         if mirrors {
@@ -222,6 +332,7 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
                 &path.join("trees"),
                 &to.join("storages").join(name).join("trees"),
                 &[],
+                &mut cp,
                 &mut rep,
             )?;
         }
@@ -285,7 +396,7 @@ pub fn restore(from: &Path, data_dir: &Path, log: &mut dyn FnMut(&str)) -> Resul
             data_dir.display()
         )));
     }
-    copy_tree(from, data_dir, &[], &mut rep)?;
+    copy_tree(from, data_dir, &[], &mut Copier::default(), &mut rep)?;
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o750));
@@ -338,6 +449,53 @@ mod tests {
             .unwrap();
         assert_eq!(path, "storages/main");
         assert!(!to.join("pkgpod.db-wal").exists());
+    }
+
+    /// Copied (another filesystem than the backup's: here, a tree whose
+    /// files are not linked), a file keeps its time, and one of two
+    /// names (a versioned mirror's tree file and its blob) is copied
+    /// once, its other name linked to the copy; a store's blob left out
+    /// goes with the files beside it.
+    #[test]
+    fn versioned_mirror_files_of_two_names_are_copied_once_with_their_times() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("from");
+        let (a, b) = (from.join("a/one"), from.join("b/two"));
+        for p in [&a, &b] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&a, b"mirrored").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::new(1_600_000_000, 123);
+        let f = std::fs::File::options().append(true).open(&a).unwrap();
+        f.set_modified(old).unwrap();
+        let to = d.path().join("to");
+        let (mut cp, mut rep) = (Copier::default(), Report::default());
+        copy_tree(&from, &to, &[], &mut cp, &mut rep).unwrap();
+        let md = |p: &Path| std::fs::metadata(p).unwrap();
+        assert_eq!(md(&to.join("a/one")).ino(), md(&to.join("b/two")).ino());
+        assert_ne!(md(&to.join("a/one")).ino(), md(&a).ino());
+        assert_eq!(md(&to.join("a/one")).modified().unwrap(), old);
+        assert_eq!((rep.files, rep.linked, rep.bytes), (2, 1, 8));
+
+        let store = d.path().join("store/ab");
+        std::fs::create_dir_all(&store).unwrap();
+        let (gone, kept) = (Digest::of(b"gone"), Digest::of(b"kept"));
+        for (d, ext) in [(gone, ""), (gone, ".kept"), (gone, ".files"), (kept, "")] {
+            std::fs::write(store.join(format!("{}{ext}", d.hex())), b"x").unwrap();
+        }
+        let mut cp = Copier {
+            leave: HashSet::from([gone]),
+            ..Default::default()
+        };
+        let to = d.path().join("backup/store");
+        copy_tree(&d.path().join("store"), &to, &[], &mut cp, &mut rep).unwrap();
+        let names: Vec<String> = std::fs::read_dir(to.join("ab"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [kept.hex()]);
     }
 
     /// A backup and a dump are refused while a storage is offline as its

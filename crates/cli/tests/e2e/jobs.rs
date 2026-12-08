@@ -3833,6 +3833,93 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
     assert_eq!(std::fs::metadata(plain).unwrap().nlink(), 1);
 }
 
+/// A backup without --mirrors leaves out a versioned mirror's versions
+/// and labels, and the files only they name (the store keeps what a
+/// hosted repository names too), saying so; with --mirrors they are
+/// in, and a restore serves the labelled sync again. `admin check
+/// --deep` reads those files through only with --mirrors, and says so.
+#[test]
+fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
+    use sha2::Digest as _;
+    let s = Server::start();
+    s.add_repo("src files visibility=public overwrite=true keep_versions=0 keep_days=0");
+    let tok = s.add_token("ci --repos src --write");
+    let put = |path: &str, body: &[u8]| {
+        let auth = Some(("token", tok.as_str()));
+        let (st, out) = put_as(&s.url(&format!("/src/{path}")), auth, body.to_vec());
+        assert_eq!(st, 201, "{path}: {out}");
+    };
+    put("a.txt", b"hosted too");
+    put("b.txt", b"two");
+    let src = s.url("/src/");
+    s.add_repo(&format!(
+        "m files mirror source={src} visibility=public versions=true"
+    ));
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    s.pkgpod("label m first");
+    put("b.txt", b"three");
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 2"), "{out}");
+    let blob = |root: &Path, body: &[u8]| {
+        let hex: String = sha2::Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        root.join("storages/main/store").join(&hex[..2]).join(hex)
+    };
+    let data = s.dir.path().join("data");
+    assert!(blob(&data, b"two").exists(), "version 1's alone");
+
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("of versioned mirrors by their size alone: --mirrors hashes them"),
+        "{out}"
+    );
+    let (ok, out) = s.admin(&["check", "--deep", "--mirrors"]);
+    assert!(ok && out.contains(" blobs (hashed); "), "{out}");
+
+    let plain = s.dir.path().join("backup");
+    let (ok, out) = s.admin(&["backup", plain.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("2 version(s) of 1 mirror(s) that keep their syncs, with their labels, and the 1 file(s) only they name are not in the backup: back up with --mirrors"),
+        "{out}"
+    );
+    assert!(!out.contains("missing"), "{out}");
+    assert!(!blob(&plain, b"two").exists());
+    for kept in [b"hosted too".as_slice(), b"three"] {
+        assert!(
+            blob(&plain, kept).exists(),
+            "{}",
+            String::from_utf8_lossy(kept)
+        );
+    }
+    let c = rusqlite::Connection::open(plain.join("pkgpod.db")).unwrap();
+    let n: i64 = c
+        .query_row(
+            "SELECT count(*) FROM versions v JOIN repos r ON r.id = v.repo WHERE r.name = 'm'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+
+    let all = s.dir.path().join("backup-all");
+    let (ok, out) = s.admin(&["backup", all.to_str().unwrap(), "--mirrors"]);
+    assert!(ok && !out.contains("version(s) of"), "{out}");
+    assert!(blob(&all, b"two").exists());
+    let restored = s.dir.path().join("restored");
+    let cfg = s.dir.path().join("restored.toml");
+    write_config(&cfg, &restored, "127.0.0.1:0", "");
+    let (ok, out) = admin_of(&cfg, &["restore", all.to_str().unwrap()]);
+    assert!(ok && !out.contains("missing"), "{out}");
+    assert!(blob(&restored, b"two").exists());
+    let (ok, out) = admin_of(&cfg, &["check", "--deep", "--mirrors"]);
+    assert!(ok, "{out}");
+}
+
 /// A host's mirrors.json, after a sync: tunasync's fields of each
 /// mirror the caller may read, its size as the sync measured its tree
 /// (the job's report says what the sync took), its upstream's host

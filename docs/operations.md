@@ -842,7 +842,10 @@ What it costs, at the first version and at each sync after:
   in place) makes its next version without hashing a file again.
 
 The files of versioned mirrors are in the garbage collection's marks
-and the daily [scrub](#scrub), whose reads grow with them. The
+and the daily [scrub](#scrub), whose reads grow with them; `admin check
+--deep` reads them only with `--mirrors`, and a backup holds them and
+the mirrors' versions only with `--mirrors` ([Backups and
+restore](#backups-and-restore)). The
 collection takes only the store's name of a linked file, never the
 tree's. A linked file keeps its tree's time (the upstream's, which the
 sync compares); when an upload, an import or a promotion finds the
@@ -1062,15 +1065,26 @@ holds:
   and no key says so);
 - `storages/<name>/store/`: every storage's content store;
 - with `--mirrors`, `storages/<name>/trees/`: the mirrors' received
-  trees, which can otherwise be synced again.
+  trees, which can otherwise be synced again, and the versions of
+  [versioned mirrors](#versioned-mirrors).
+
+Without `--mirrors`, a mirror that keeps its syncs as versions is in
+the backup as a dump has it: its versions and their labels are left
+out of the copied database, and the files only they name out of the
+stores (a large archive's every file; one a hosted repository holds
+too stays). After a restore its next sync makes a version again, and
+its numbers start over. The backup says how many it left out.
 
 Store files never change once written, so they are hard-linked when the
-backup is on the same filesystem and copied otherwise. A backup on the
+backup is on the same filesystem and copied otherwise, with their
+times; a file of two names (a versioned mirror's tree file and its file
+in the store) is copied once and linked under the other. A backup on the
 same filesystem costs little space but is not a second copy of the data:
 keep one on another disk too. The backup then checks that every file its
 database names is in its stores (a garbage collection running meanwhile
 could have removed some) and prints warnings: those files, keys without
-a secret key file, and that mirrors' trees are left out.
+a secret key file, that mirrors' trees are left out, and the versioned
+mirrors' versions left out.
 
 The job logs (`jobs/`) are in it, copied. Not in a backup: the
 configuration file, TLS files, `admin-password` and mirrors' `state/`
@@ -1306,6 +1320,7 @@ pkgpod gc --grace-hours 1
 sudo -u pkgpod pkgpod admin check          # every version readable, every file there,
                                            # the audit log's hash chain whole
 sudo -u pkgpod pkgpod admin check --deep   # and every file's sha256
+sudo -u pkgpod pkgpod admin check --deep --mirrors   # versioned mirrors' too
 ```
 
 `pkgpod gc` is for server admins; the console's Server page has it
@@ -1320,7 +1335,13 @@ file damaged or missing with what it affects: the versions that name it
 the proxies' caches. Without `--deep` it reads no file through: it
 finds those missing or of another size, and those a check or the
 [scrub](#scrub) before it marked damaged (`is marked damaged by an
-earlier check`), not others of other bytes. Like
+earlier check`), not others of other bytes. `--deep` reads through the
+files only [versioned mirrors](#versioned-mirrors)' versions name (a
+large archive's every file, which its upstream still has) only with
+`--mirrors`, checking their size otherwise, and says how many it did
+not read (`N of versioned mirrors by their size alone`); a file a
+hosted repository names too is read either way. The daily scrub reads
+its share of them all. Like
 the server as it starts, it reads the storages' marks first: a storage
 offline (its disk not mounted) is skipped and named (`not checked:
 storage hdd (...) is offline: ...`), not every file of it missing, and

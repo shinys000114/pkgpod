@@ -697,9 +697,14 @@ enum AdminCmd {
     /// skipped and named. Exits 1 on problems. Safe while the server
     /// runs.
     Check {
-        /// Each blob's sha256 too (reads them all).
+        /// Each blob's sha256 too (reads them all, but those only
+        /// versioned mirrors' versions name: their size alone).
         #[arg(long)]
         deep: bool,
+        /// With --deep, the sha256 of the blobs only versioned mirrors'
+        /// versions name too (a large archive's every file).
+        #[arg(long)]
+        mirrors: bool,
     },
     /// What is wrong, each finding with the command that fixes it;
     /// nothing is fixed. The server stopped or running: the
@@ -984,20 +989,22 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 )));
             }
         }
-        AdminCmd::Check { deep } => {
+        AdminCmd::Check { deep, mirrors } => {
             let rep = app
                 .engine
-                .check(deep)
+                .check_with_mirrors(deep, mirrors)
                 .map_err(|e| client::CliError::other(e.to_string()))?;
             let audit = pkgpod_server::auth::audit::verify(&app.db).map_err(err)?;
+            let hashed = match (deep, rep.by_size) {
+                (false, _) => String::new(),
+                (true, 0) => " (hashed)".into(),
+                (true, n) => format!(
+                    " (hashed; {n} of versioned mirrors by their size alone: --mirrors hashes them)"
+                ),
+            };
             println!(
-                "{} repositories, {} versions, {} tree objects, {} blobs{}; {} audit rows",
-                rep.repos,
-                rep.versions,
-                rep.objects,
-                rep.blobs,
-                if deep { " (hashed)" } else { "" },
-                audit.rows
+                "{} repositories, {} versions, {} tree objects, {} blobs{hashed}; {} audit rows",
+                rep.repos, rep.versions, rep.objects, rep.blobs, audit.rows
             );
             // Skipped, not every file of it missing.
             for o in &rep.offline {

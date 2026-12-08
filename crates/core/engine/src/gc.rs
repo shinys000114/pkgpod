@@ -328,6 +328,60 @@ impl Engine {
         Ok(())
     }
 
+    /// The blobs only versioned mirrors' versions name (and what formats
+    /// say those reference): no other repository's version, proxy's
+    /// cache or file's version names them. What a backup without the
+    /// mirrors leaves out, with the mirrors' versions.
+    pub fn mirrors_only(&self) -> Result<HashSet<Digest>> {
+        // No mirror keeps a version: none to walk the others for.
+        let any: bool = self.db().read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM versions v JOIN repos r ON r.id = v.repo
+                                WHERE r.kind = 'mirror')",
+                [],
+                |r| r.get(0),
+            )
+        })?;
+        if !any {
+            return Ok(HashSet::new());
+        }
+        let repos: HashMap<i64, RepoInfo> = self.repos()?.into_iter().map(|r| (r.id, r)).collect();
+        let rows: Vec<(i64, Digest, Option<Digest>)> = self.db().read(|c| {
+            let mut st = c.prepare("SELECT repo, root, view FROM versions")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let (mut mirrors, mut others) = (HashSet::new(), HashSet::new());
+        // Tree objects walked, by side: one both name is walked by each.
+        let (mut walked_m, mut walked_o) = (HashSet::new(), HashSet::new());
+        for (repo, root, view) in rows {
+            let Some(r) = repos.get(&repo) else {
+                continue;
+            };
+            let f = self.format(&r.format)?;
+            let store = r.store();
+            let (keep, walked) = if r.kind == Kind::Mirror {
+                (&mut mirrors, &mut walked_m)
+            } else {
+                (&mut others, &mut walked_o)
+            };
+            for root in [Some(root), view].into_iter().flatten() {
+                self.objects().reach(&root, walked, &mut |e| {
+                    if let Entry::Blob { sha256, .. } = e {
+                        keep.insert(*sha256);
+                        keep.extend(f.references(e, &store));
+                    }
+                })?;
+            }
+        }
+        for r in repos.values().filter(|r| r.kind == Kind::Proxy) {
+            others.extend(self.cache_blobs(r.id)?);
+        }
+        others.extend(self.history_blobs()?.into_iter().map(|(_, d, _)| d));
+        mirrors.retain(|d| !others.contains(d));
+        Ok(mirrors)
+    }
+
     /// Whether version `id` is still there: retention lets versions go
     /// while a collection runs.
     pub(crate) fn version_there(&self, id: i64) -> Result<bool> {

@@ -28,6 +28,13 @@
 //!
 //! A version that retention let go while the check ran, its trees
 //! removed by a collection, is skipped, as the collection does.
+//!
+//! A versioned mirror's blobs (a large archive's every file, which its
+//! upstream still has) are read through only when asked
+//! ([`Options::mirrors`]); otherwise those no other repository names
+//! are checked by their size alone ([`CheckReport::by_size`]). Mirrors
+//! are checked last, so a blob another repository names too is read
+//! through for that one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -100,20 +107,26 @@ pub struct Options<'a> {
     /// [`CheckReport::lost`]. Not for an engine on copies of the
     /// storages, which hold no mark (a backup's).
     pub marks: bool,
+    /// Whether the blobs only versioned mirrors' versions name are read
+    /// through as [`Options::hash`] says, too; otherwise their size is
+    /// checked alone.
+    pub mirrors: bool,
 }
 
 /// A check that never rests.
 static NEVER: fn() -> bool = || false;
 
 impl Options<'_> {
-    /// Presence and size only, or (`deep`) every blob's sha256 too, as
-    /// fast as the disk goes, never resting.
+    /// Presence and size only, or (`deep`) every blob's sha256 too (but
+    /// those only versioned mirrors name), as fast as the disk goes,
+    /// never resting.
     pub fn deep(deep: bool) -> Options<'static> {
         Options {
             hash: if deep { Hash::All } else { Hash::None },
             rate: 0,
             pause: &NEVER,
             marks: false,
+            mirrors: false,
         }
     }
 }
@@ -133,6 +146,9 @@ pub struct CheckReport {
     pub hash: Hash,
     pub hashed: usize,
     pub hashed_bytes: u64,
+    /// Blobs only versioned mirrors name that the hash would have read
+    /// through, checked by their size alone ([`Options::mirrors`]).
+    pub by_size: usize,
     /// How long it rested, while [`Options::pause`] said so.
     pub rested: Duration,
     /// The storages found offline, skipped.
@@ -375,9 +391,18 @@ impl<'a> Pace<'a> {
 
 impl Engine {
     /// Checks the repositories' versions and proxies' caches; `deep`
-    /// also hashes every blob.
+    /// also hashes every blob, but those only versioned mirrors name.
     pub fn check(&self, deep: bool) -> Result<CheckReport> {
         self.check_with(&Options::deep(deep))
+    }
+
+    /// [`Engine::check`]; with `mirrors`, `deep` hashes the blobs only
+    /// versioned mirrors name too ([`Options::mirrors`]).
+    pub fn check_with_mirrors(&self, deep: bool, mirrors: bool) -> Result<CheckReport> {
+        self.check_with(&Options {
+            mirrors,
+            ..Options::deep(deep)
+        })
     }
 
     /// Checks the repositories' versions and proxies' caches as `opt`
@@ -418,7 +443,18 @@ impl Engine {
         // on two storages is one object, but its blobs are in each.
         let mut seen: HashMap<String, HashSet<Digest>> = HashMap::new();
         let mut checked: HashSet<(String, Digest)> = HashSet::new();
-        for r in self.repos()? {
+        // Mirrors last: a blob another repository names too is read
+        // through for that one, whatever `mirrors` says.
+        let mut repos = self.repos()?;
+        repos.sort_by_key(|r| r.kind == crate::Kind::Mirror);
+        let sized = Options {
+            hash: Hash::None,
+            rate: opt.rate,
+            pause: opt.pause,
+            marks: opt.marks,
+            mirrors: opt.mirrors,
+        };
+        for r in repos {
             if !r.makes_versions() && r.kind != crate::Kind::Proxy {
                 continue;
             }
@@ -446,6 +482,8 @@ impl Engine {
             }
             let f = self.format(&r.format)?.clone();
             let objects = seen.entry(r.storage.clone()).or_default();
+            let by_size = r.kind == crate::Kind::Mirror && !opt.mirrors;
+            let opt = if by_size { &sized } else { opt };
             let versions = match self.versions(&r.name) {
                 // Deleted meanwhile.
                 Err(crate::Error::NotFound(_)) => continue,
@@ -489,6 +527,9 @@ impl Engine {
                             continue;
                         }
                         rep.blobs += 1;
+                        if by_size && rep.hash.takes(&d) {
+                            rep.by_size += 1;
+                        }
                         pace.rest();
                         if let Some((damage, said)) =
                             blob(&store, &d, size, opt, &mut pace, &mut rep)

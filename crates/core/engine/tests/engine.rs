@@ -3277,6 +3277,7 @@ fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
         rate: 4000,
         pause: &pause,
         marks: false,
+        mirrors: false,
     };
     let t = std::time::Instant::now();
     let rep = e.check_with(&opt).unwrap();
@@ -4273,6 +4274,40 @@ fn mirror_retention_and_gc_free_only_old_versions_blobs() {
     for v in e.versions("m").unwrap() {
         e.objects().walk(&v.served(), "").unwrap();
     }
+}
+
+/// A deep check reads through the blobs only versioned mirrors name
+/// only when asked (`mirrors`), checking their size otherwise; one a
+/// hosted repository names too is read through for that one. A backup
+/// leaves out what only the mirrors name.
+#[test]
+fn versioned_mirror_blobs_are_hashed_with_mirrors_alone() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    hosted(&e, "h");
+    upload(&e, "h", "f/a_1", "shared");
+    let root = synced(&e, &m, &[("a.txt", "shared"), ("b.txt", "mirror")]);
+    assert_eq!(sync_version(&e, "m", root, None, none).unwrap(), Some(1));
+    let (shared, mirror) = (Digest::of(b"shared"), Digest::of(b"mirror"));
+    assert_eq!(
+        e.mirrors_only().unwrap(),
+        std::collections::HashSet::from([mirror])
+    );
+    let store = m.store();
+    std::fs::write(store.path(&mirror), b"MIRROR").unwrap();
+    std::fs::write(store.path(&shared), b"SHARED").unwrap();
+    let rep = e.check(true).unwrap();
+    assert_eq!(rep.by_size, 1, "{rep:?}");
+    let bad: Vec<Digest> = rep.bad.iter().map(|b| b.sha256).collect();
+    assert_eq!(bad, [shared], "{rep:?}");
+    let rep = e.check_with_mirrors(true, true).unwrap();
+    assert_eq!(rep.by_size, 0, "{rep:?}");
+    let mut bad: Vec<Digest> = rep.bad.iter().map(|b| b.sha256).collect();
+    bad.sort();
+    let mut want = [shared, mirror];
+    want.sort();
+    assert_eq!(bad, want, "{rep:?}");
 }
 
 /// A blob linked from a versioned mirror's tree that a plan finds in

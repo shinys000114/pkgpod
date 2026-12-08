@@ -89,6 +89,8 @@ pub fn scrub(app: &App) -> Run {
         rate: SCRUB_RATE,
         pause: &busy,
         marks: true,
+        // Its share of every blob a day, versioned mirrors' too.
+        mirrors: true,
     };
     let got =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.engine.check_with(&opt)));

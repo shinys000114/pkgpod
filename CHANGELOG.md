@@ -726,8 +726,9 @@ browser does not tick them again on reload.
 
 Operations:
 
-- `pkgpod admin check [--deep]` checks that every version reads whole
-  and every blob it names is stored (and, deep, has its hash), and that
+- `pkgpod admin check [--deep [--mirrors]]` checks that every version
+  reads whole and every blob it names is stored (and, deep, has its
+  hash; the blobs only versioned mirrors name with `--mirrors`), and that
   the audit log's hash chain holds; it gives the total when there are
   more problems than it lists. Each blob damaged or missing is named
   with what it affects: the versions that name it (the current one,
@@ -745,7 +746,10 @@ Operations:
   with their hashes.
 - `pkgpod admin backup <dir>` and `pkgpod admin restore <dir>`: the
   database, signing keys, job logs and content stores (mirrors' trees
-  with `--mirrors`), while the server runs.
+  and versioned mirrors' versions with `--mirrors`; without it those
+  versions and the files only they name are left out, as a dump leaves
+  them), while the server runs. Copied files keep their times, and a
+  file of two names is copied once.
 - `pkgpod admin token --user <user> [--admin] [--repos ...] [--expires
   <days>] [--name ...]`: a token for a user there is, made on the host
   with the server stopped or running, as the API makes the user's own
