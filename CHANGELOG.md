@@ -132,7 +132,9 @@ Formats:
   `Snapshot:` without a client setting (apt 2.8 reads it where the
   Release has an Origin or a Label: one made with urls gets its name
   as origin unless given one, and `repo show` and the doctor warn of
-  one with urls but neither). At a snapshot address (a label's,
+  one with urls where a dist's Release has neither, its own fields or
+  the repository's, naming the dists; How to use pins such a dist at
+  the time's address). At a snapshot address (a label's,
   a number's, a time's) a version's dist Release files are served
   without `Valid-Until` and signed by the repository's key as it is
   now (both keys during a rotation), and `key.asc` there is that key,

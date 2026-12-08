@@ -1338,7 +1338,10 @@ pub(crate) struct AptSource {
     /// a hosted repository's does: re-signed, keeping its syncs, with
     /// an address ([`pkgpod_deb::format::mirror_snapshots`]), and the
     /// upstream's Release names an Origin or a Label, without which
-    /// apt reads no `Snapshots:`.
+    /// apt reads no `Snapshots:`. A hosted repository whose Release of
+    /// the dist has an Origin or a Label, the dist's own or the
+    /// repository's ([`pkgpod_deb::format::dist_named`]): with an
+    /// address, it names its own snapshots.
     pub(crate) own_snapshots: bool,
 }
 
@@ -1386,6 +1389,11 @@ impl AptSource {
         let has_src = pkgpod_deb::source::dirs(&mut e)
             .map(|v| v.iter().any(|(_, d, _, _)| *d == dist))
             .unwrap_or(false);
+        // A dist not made yet takes the repository's fields.
+        let def = pkgpod_deb::format::dists(&mut e)
+            .ok()
+            .and_then(|mut d| d.remove(&dist))
+            .unwrap_or_default();
         AptSource {
             dist,
             comps,
@@ -1398,7 +1406,7 @@ impl AptSource {
             origin: String::new(),
             label: String::new(),
             keeps_valid_until: false,
-            own_snapshots: false,
+            own_snapshots: pkgpod_deb::format::dist_named(&r.settings, &def),
         }
     }
 
@@ -1524,10 +1532,7 @@ pub(crate) fn snapshot_lines(
     // Whether its Release files name its own snapshots, which apt reads.
     let own = match r.kind {
         Kind::Mirror => src.own_snapshots,
-        _ => {
-            let named = !r.setting_str("origin").is_empty() || !r.setting_str("label").is_empty();
-            !urls.is_empty() && named
-        }
+        _ => !urls.is_empty() && src.own_snapshots,
     };
     match pin {
         Pin::Time(t) if own => vec![
@@ -2414,6 +2419,24 @@ mod tests {
                 .text
                 .contains("https://pkg.example.org/plain/@20261101T000000Z/ ")
         );
+        // A dist of ppa whose Release has neither field (its own set to
+        // none): the time's address too; another of ppa's dists, named
+        // by its own label, reads apt's snapshots.
+        for (d, origin, label) in [("noble", "none", "none"), ("jammy", "none", "Acme")] {
+            let p = json!({"name": d, "origin": origin, "label": label});
+            app.engine.op("ppa", "dist-set", &p, "test", true).unwrap();
+        }
+        let ppa = app.engine.repo("ppa").unwrap();
+        let lines = snapshot_lines(&app, &ppa, &urls, host, "noble", &t);
+        assert!(
+            lines[0]
+                .text
+                .contains("https://pkg.example.org/ppa/@20261101T000000Z/ noble main"),
+            "{}",
+            lines[0].text
+        );
+        let lines = snapshot_lines(&app, &ppa, &urls, host, "jammy", &t);
+        assert!(lines[0].text.contains("--snapshot"), "{}", lines[0].text);
         // Not a hosted deb repository: none.
         let files = repo(&app, "f", "files", Kind::Hosted, json!({}));
         assert!(snapshot_lines(&app, &files, &[], host, "", &t).is_empty());

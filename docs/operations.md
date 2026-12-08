@@ -2045,9 +2045,11 @@ checks:
 - each mirror's `schedule` reads (one kept from before this build's
   reading, or an import's, fails: it never syncs by it, and the server
   warns of it once as it starts);
-- each hosted deb repository with `urls` but neither `origin` nor
-  `label`: a warning, as apt ignores the `Snapshots:` line of its
-  Release files (see [deb](usage/deb.md#snapshots)); and each re-signed
+- each hosted deb repository with `urls` where a dist's Release has
+  neither an Origin nor a Label (the dist's own, else the
+  repository's): a warning naming the dists, as apt ignores the
+  `Snapshots:` line of their Release files (see
+  [deb](usage/deb.md#snapshots)); and each re-signed
   deb mirror that keeps its syncs, with `urls`, whose upstream Release
   of a dist has neither an Origin nor a Label: a warning, as that
   dist's Release files have no `Snapshots:` line

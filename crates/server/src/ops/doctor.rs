@@ -843,23 +843,27 @@ fn schedules(db: &Db) -> Vec<Item> {
 /// Every deb repository whose Release files have, or would have, a
 /// `Snapshots:` field apt reads none of
 /// ([`pkgpod_deb::format::snapshots_ignored`]): a hosted one with urls
-/// but neither an origin nor a label (apt ignores the field), and a
-/// re-signed mirror that keeps its syncs, with urls, where the
-/// upstream's Release of a dist it follows has neither an Origin nor a
-/// Label (the field is left out of that dist's,
+/// where a dist's Release has neither an Origin nor a Label, the dist's
+/// own or the repository's, as its current version publishes it (apt
+/// ignores the field), and a re-signed mirror that keeps its syncs, with
+/// urls, where the upstream's Release of a dist it follows has neither
+/// an Origin nor a Label (the field is left out of that dist's,
 /// [`pkgpod_deb::format::unnamed_dists`]). Warnings only; read from the
 /// database and the mirrors' trees, the server running or not.
-fn snapshots(db: &Db) -> Vec<Item> {
-    // Name, kind, settings, its storage's directory.
-    type Row = (String, String, String, String);
+fn snapshots(db: &Arc<Db>) -> Vec<Item> {
+    // Name, kind, settings, its storage's directory, its current tree.
+    type Row = (String, String, String, String, Option<pkgpod_base::Digest>);
     let rows: rusqlite::Result<Vec<Row>> = db.read(|c| {
         let mut st = c.prepare(
-            "SELECT r.name, r.kind, r.settings, s.path FROM repos r
+            "SELECT r.name, r.kind, r.settings, s.path, v.root FROM repos r
              JOIN storages s ON s.name = r.storage
+             LEFT JOIN versions v ON v.id = r.current
              WHERE r.format = 'deb' AND r.kind IN ('hosted', 'mirror') ORDER BY r.name",
         )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect()
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect()
     });
     let rows = match rows {
         Ok(r) => r,
@@ -871,8 +875,9 @@ fn snapshots(db: &Db) -> Vec<Item> {
             )];
         }
     };
+    let objects = pkgpod_engine::Objects::new(db.clone());
     let mut out = Vec::new();
-    for (name, kind, settings, storage) in &rows {
+    for (name, kind, settings, storage, root) in &rows {
         let settings: Value = serde_json::from_str(settings).unwrap_or_default();
         if kind == "mirror" {
             // Its tree, as the engine names it (RepoInfo::tree_dir).
@@ -888,11 +893,18 @@ fn snapshots(db: &Db) -> Vec<Item> {
             }
             continue;
         }
-        let tree = Path::new("");
-        if pkgpod_deb::format::snapshots_ignored(Kind::Hosted, name, &settings, tree).is_some() {
-            let said = "urls but neither origin nor label: apt ignores the Snapshots: field of its Release files";
+        // Its dists, as its current version has them.
+        let dists = root
+            .and_then(|root| {
+                let mut e = pkgpod_engine::Edit::new(&objects, root);
+                pkgpod_deb::format::dists(&mut e).ok()
+            })
+            .unwrap_or_default();
+        if let Some((said, fix)) =
+            pkgpod_deb::format::hosted_snapshots_ignored(name, &settings, &dists)
+        {
             let fix = format!(
-                "pkgpod repo set {name} origin={name} (clients that read it before may need apt-get update --allow-releaseinfo-change-origin once)"
+                "{fix} (clients that read it before may need apt-get update --allow-releaseinfo-change-origin once)"
             );
             out.push(Item::warn("snapshots", said, fix).of(name));
         }
@@ -1841,7 +1853,9 @@ mod tests {
 
     /// A hosted deb repository with urls but neither origin nor label is
     /// warned of (apt ignores its Snapshots line), with the fix; one
-    /// with either, or without urls, is not.
+    /// with either, or without urls, is not. A dist of one with an
+    /// origin is warned of where its Release has neither field (its own
+    /// set to none), the dist named, with the fix of its own.
     #[test]
     fn doctor_warns_of_a_snapshot_line_apt_ignores() {
         let (_d, app, _cfg) = data();
@@ -1876,6 +1890,29 @@ mod tests {
         app.engine
             .update_settings("bare", &json!({"label": "Acme"}))
             .unwrap();
+        let items = snapshots(&app.db);
+        assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
+
+        app.engine
+            .update_settings("named", &json!({"sign": false}))
+            .unwrap();
+        let dist = |name: &str, origin: &str, label: &str| {
+            let p = json!({"name": name, "origin": origin, "label": label});
+            app.engine
+                .op("named", "dist-set", &p, "test", true)
+                .unwrap();
+        };
+        dist("jammy", "", "");
+        dist("noble", "none", "none");
+        let items = snapshots(&app.db);
+        assert_eq!(items.len(), 1, "{items:#?}");
+        let w = find(&items, "snapshots", "named");
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.said.contains("Release files of dist noble have"), "{w:?}");
+        let fix = w.remedy.as_deref().unwrap();
+        let want = "pkgpod op named dist-set name=noble origin=named";
+        assert!(fix.starts_with(want), "{fix}");
+        dist("noble", "", "none");
         let items = snapshots(&app.db);
         assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
     }

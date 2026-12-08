@@ -1401,7 +1401,9 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
 /// one is given, so apt reads its Snapshots line; one made without urls
 /// gets none. One with urls whose origin and label are both empty is
 /// warned of by `repo show` (and the API's `warnings`) and the doctor;
-/// an origin or a label set again ends the warning.
+/// an origin or a label set again ends the warning. A dist whose own
+/// label is none, of a repository with a label but no origin, is warned
+/// of by its name.
 #[test]
 fn deb_snapshot_origin_at_create_and_its_warning() {
     let s = Server::start();
@@ -1443,8 +1445,18 @@ fn deb_snapshot_origin_at_create_and_its_warning() {
         (&warned[0]["of"], &warned[0]["level"]),
         (&"a".into(), &"warn".into())
     );
-    s.cli(&["repo", "set", "a", "label=Acme"]).unwrap();
+    s.cli(&["repo", "set", "a", "label=Acme", "sign=false"])
+        .unwrap();
     assert_eq!(shown("a")["warnings"], Value::Null);
+    s.cli(&["op", "a", "dist-set", "name=noble", "label=none", "-y"])
+        .unwrap();
+    let w = shown("a")["warnings"].to_string();
+    let said = "a has urls but the Release files of dist noble have neither Origin nor Label";
+    assert!(w.contains(said), "{w}");
+    assert!(
+        w.contains("(pkgpod op a dist-set name=noble origin=a)"),
+        "{w}"
+    );
 }
 
 /// `gzip -c` (`-dc` with `decompress`) of `data`.

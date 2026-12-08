@@ -550,20 +550,24 @@ apt reads the line only where the Release has an `Origin` or a
 `Label`: apt 2.8 ignores it otherwise (`apt update --snapshot` then
 reads the current version, and `Snapshot: enable` fails with
 "Snapshots not supported"). A hosted repository made with `urls`
-therefore gets its name as `origin` unless one is given. One that has
-`urls` but neither `origin` nor `label` (made before, or emptied since)
-is warned of by `pkgpod repo show` (the API's `warnings`) and `pkgpod
-doctor`; it is not given an origin on its own, as apt may refuse a
-Release whose `Origin` changed until told to take it (`apt-get update
---allow-releaseinfo-change-origin`, once per client). A change of the
+therefore gets its name as `origin` unless one is given. One with
+`urls` where a dist's Release has neither field is warned of by
+`pkgpod repo show` (the API's `warnings`) and `pkgpod doctor`, the
+dists named: a dist's `origin` and `label` are its own, or the
+repository's where it has none, and `none` leaves the field out (so
+a repository with neither, made before or emptied since, or a dist
+set to `none`). It is not given an origin on its own, as apt may
+refuse a Release whose `Origin` changed until told to take it
+(`apt-get update --allow-releaseinfo-change-origin`, once per
+client). A change of the
 addresses publishes the repository again with the new first one. One
 without an address (served at `/<name>/` of every listener) has no
 such line, as apt takes only an absolute address there.
 
 How to use's Pin a snapshot gives these lines, and the `.sources` file
 with `Snapshot:`, for a time chosen there (the current version's at
-first), or the address of a label chosen; for a repository whose
-Release has no `Snapshots:` it gives the time's address.
+first), or the address of a label chosen; for a dist whose Release has
+no `Snapshots:`, or one apt ignores, it gives the time's address.
 
 ### Offline copies
 

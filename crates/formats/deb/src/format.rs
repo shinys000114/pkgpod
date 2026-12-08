@@ -1793,14 +1793,21 @@ pub fn origin_at_create(kind: Kind, name: &str, settings: &Value) -> Option<Stri
 }
 
 /// Why apt reads no `Snapshots:` field of repository `name`'s Release
-/// files (`settings` as stored, its tree at `tree`), where it would have
-/// one. A hosted one with an address but neither an origin nor a label
-/// (a dist's own is not looked at): apt ignores the field. A re-signed
-/// deb mirror that keeps its syncs, with an address, where the
-/// upstream's Release of a dist it follows has neither an Origin nor a
-/// Label ([`unnamed_dists`]): the field is left out of that dist's.
-/// None where apt reads it, or it has none.
-pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value, tree: &Path) -> Option<String> {
+/// files (`settings` as stored, its tree at `tree`; `dists` a hosted
+/// one's, as its current version defines them), where it would have
+/// one. A hosted one with an address where a dist's Release has neither
+/// an Origin nor a Label ([`hosted_snapshots_ignored`]): apt ignores the
+/// field. A re-signed deb mirror that keeps its syncs, with an address,
+/// where the upstream's Release of a dist it follows has neither an
+/// Origin nor a Label ([`unnamed_dists`]): the field is left out of
+/// that dist's. None where apt reads it, or it has none.
+pub fn snapshots_ignored(
+    kind: Kind,
+    name: &str,
+    settings: &Value,
+    tree: &Path,
+    dists: &BTreeMap<String, DistDef>,
+) -> Option<String> {
     if kind == Kind::Mirror {
         let dists = unnamed_dists(tree, settings);
         return (!dists.is_empty()).then(|| {
@@ -1813,17 +1820,81 @@ pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value, tree: &Path) 
             )
         });
     }
-    let unnamed = ["origin", "label"]
+    if kind != Kind::Hosted {
+        return None;
+    }
+    let (said, fix) = hosted_snapshots_ignored(name, settings, dists)?;
+    Some(format!(
+        "{name} has {said} (apt update --snapshot reads the current version); set one \
+         ({fix}): clients that read it before may need apt-get update \
+         --allow-releaseinfo-change-origin once"
+    ))
+}
+
+/// Of hosted deb repository `name` (`settings` as stored, `dists` as
+/// its current version defines them) with an address (`urls`), whose
+/// Release files have a `Snapshots:` field: what has neither an Origin
+/// nor a Label, so that apt ignores that field, and the command that
+/// gives it one. Each dist's Release is looked at ([`dist_named`]);
+/// without a dist, the repository's own fields, which a dist made later
+/// takes. None where apt reads every one, or there is no address.
+pub fn hosted_snapshots_ignored(
+    name: &str,
+    settings: &Value,
+    dists: &BTreeMap<String, DistDef>,
+) -> Option<(String, String)> {
+    if str_list(settings, "urls").is_empty() {
+        return None;
+    }
+    let repo_named = ["origin", "label"]
         .iter()
-        .all(|k| str_of(settings, k).trim().is_empty());
-    (kind == Kind::Hosted && unnamed && !str_list(settings, "urls").is_empty()).then(|| {
+        .any(|k| !str_of(settings, k).trim().is_empty());
+    let set_repo = format!("pkgpod repo set {name} origin={name}");
+    if dists.is_empty() {
+        let said = "urls but neither origin nor label: apt ignores the Snapshots: field of its \
+                    Release files";
+        return (!repo_named).then(|| (said.to_string(), set_repo));
+    }
+    let unnamed: Vec<(&String, &DistDef)> = dists
+        .iter()
+        .filter(|(_, d)| !dist_named(settings, d))
+        .collect();
+    if unnamed.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = unnamed.iter().map(|(n, _)| n.as_str()).collect();
+    // The repository's origin names every dist that takes it.
+    let fix = if !repo_named && unnamed.iter().all(|(_, d)| d.origin.is_empty()) {
+        set_repo
+    } else if let [one] = names.as_slice() {
+        format!("pkgpod op {name} dist-set name={one} origin={name}")
+    } else {
         format!(
-            "{name} has urls but neither origin nor label: apt ignores the Snapshots: field \
-             of its Release files (apt update --snapshot reads the current version); set one \
-             (pkgpod repo set {name} origin={name}): clients that read it before may need \
-             apt-get update --allow-releaseinfo-change-origin once"
+            "pkgpod op {name} dist-set name=\"{}\" origin={name}",
+            names.join(" ")
         )
-    })
+    };
+    let said = format!(
+        "urls but the Release files of {} {} have neither Origin nor Label: apt ignores \
+         their Snapshots: field",
+        if names.len() == 1 { "dist" } else { "dists" },
+        names.join(", ")
+    );
+    Some((said, fix))
+}
+
+/// Whether the Release files of a dist defined as `def`, in a hosted
+/// repository with `settings` (as stored), have an `Origin` or a `Label`
+/// field that is not empty: the dist's own, or the repository's where
+/// the dist has none of its own ([`NONE`]: no such field), as they are
+/// published.
+pub fn dist_named(settings: &Value, def: &DistDef) -> bool {
+    let field = |own: &str, repo: &str| match own {
+        "" => !str_of(settings, repo).trim().is_empty(),
+        NONE => false,
+        own => !own.trim().is_empty(),
+    };
+    field(&def.origin, "origin") || field(&def.label, "label")
 }
 
 /// Whether a dist's Release text (its `Release`, or its `InRelease` as
@@ -2218,16 +2289,90 @@ mod tests {
         assert_eq!(origin_at_create(Kind::Hosted, "ppa", &json!({})), None);
         assert_eq!(origin_at_create(Kind::Mirror, "ppa", &urls), None);
         let tree = Path::new("/nonexistent");
-        let said = snapshots_ignored(Kind::Hosted, "ppa", &urls, tree).unwrap();
+        let none = BTreeMap::new();
+        let said = snapshots_ignored(Kind::Hosted, "ppa", &urls, tree, &none).unwrap();
         assert!(said.contains("apt ignores the Snapshots: field"), "{said}");
         for named in [&given, &labelled, &json!({}), &json!({"origin": "a"})] {
             assert_eq!(
-                snapshots_ignored(Kind::Hosted, "ppa", named, tree),
+                snapshots_ignored(Kind::Hosted, "ppa", named, tree, &none),
                 None,
                 "{named}"
             );
         }
-        assert_eq!(snapshots_ignored(Kind::Mirror, "ppa", &urls, tree), None);
+        assert_eq!(
+            snapshots_ignored(Kind::Mirror, "ppa", &urls, tree, &none),
+            None
+        );
+    }
+
+    /// A hosted repository with an address is warned of by each dist's
+    /// Release as it is published: a dist's own origin or label, else
+    /// the repository's; `none` gives the dist no such field. The fix
+    /// sets the repository's origin where every dist warned of takes
+    /// it, else those dists' own.
+    #[test]
+    fn snapshots_ignored_of_a_hosted_dist_by_its_own_fields() {
+        let dist = |origin: &str, label: &str| DistDef {
+            origin: origin.into(),
+            label: label.into(),
+            ..DistDef::default()
+        };
+        let set = |defs: &[(&str, DistDef)]| -> BTreeMap<String, DistDef> {
+            defs.iter()
+                .map(|(n, d)| (n.to_string(), d.clone()))
+                .collect()
+        };
+        let tree = Path::new("/nonexistent");
+        let named = json!({"urls": ["https://pkg.example.org/ppa/"], "origin": "acme"});
+        let bare = json!({"urls": ["https://pkg.example.org/ppa/"]});
+        let local = json!({"origin": ""});
+        for (settings, def, apt_reads) in [
+            (&named, dist("", ""), true),
+            (&named, dist(NONE, ""), false),
+            (&named, dist(NONE, "Acme"), true),
+            (&named, dist(NONE, NONE), false),
+            (&named, dist(" ", ""), false),
+            (&bare, dist("", ""), false),
+            (&bare, dist("jammy", NONE), true),
+            (&bare, dist(NONE, "Acme"), true),
+        ] {
+            assert_eq!(dist_named(settings, &def), apt_reads, "{settings} {def:?}");
+            let dists = set(&[("jammy", def.clone())]);
+            let said = snapshots_ignored(Kind::Hosted, "ppa", settings, tree, &dists);
+            assert_eq!(said.is_none(), apt_reads, "{settings} {def:?}: {said:?}");
+            let said = snapshots_ignored(Kind::Hosted, "ppa", &local, tree, &dists);
+            assert_eq!(said, None, "no address: {def:?}");
+        }
+        // Named, but a dist that has none.
+        let dists = set(&[("jammy", dist("", "")), ("noble", dist(NONE, NONE))]);
+        let said = snapshots_ignored(Kind::Hosted, "ppa", &named, tree, &dists).unwrap();
+        assert!(
+            said.starts_with(
+                "ppa has urls but the Release files of dist noble have neither Origin nor Label: \
+                 apt ignores their Snapshots: field"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("(pkgpod op ppa dist-set name=noble origin=ppa)"),
+            "{said}"
+        );
+        // Unnamed, its dists taking its fields: the repository's origin
+        // names them all.
+        let dists = set(&[("jammy", dist("", "")), ("noble", dist("", NONE))]);
+        let (said, fix) = hosted_snapshots_ignored("ppa", &bare, &dists).unwrap();
+        assert!(said.contains("of dists jammy, noble have"), "{said}");
+        assert_eq!(fix, "pkgpod repo set ppa origin=ppa");
+        let dists = set(&[("jammy", dist(NONE, "")), ("noble", dist("", ""))]);
+        let (_, fix) = hosted_snapshots_ignored("ppa", &bare, &dists).unwrap();
+        assert_eq!(
+            fix,
+            "pkgpod op ppa dist-set name=\"jammy noble\" origin=ppa"
+        );
+        // Each dist with its own: none warned of, whatever the
+        // repository has.
+        let dists = set(&[("jammy", dist("jammy", "")), ("noble", dist(NONE, "Acme"))]);
+        assert_eq!(hosted_snapshots_ignored("ppa", &bare, &dists), None);
     }
 
     /// A mirror's Release files name its snapshots where it keeps its
@@ -2284,8 +2429,9 @@ mod tests {
             "urls": ["https://pkg.example.org/acme/"], "versions": true, "resign": true,
             "dists": ["named", "labelled", "bare", "plain", "later"],
         });
+        let none = BTreeMap::new();
         assert_eq!(unnamed_dists(tree, &settings), ["bare", "plain"]);
-        let said = snapshots_ignored(Kind::Mirror, "acme", &settings, tree).unwrap();
+        let said = snapshots_ignored(Kind::Mirror, "acme", &settings, tree, &none).unwrap();
         assert!(
             said.starts_with("acme: the upstream's Release of bare, plain has neither"),
             "{said}"
@@ -2295,11 +2441,17 @@ mod tests {
             let mut s = settings.clone();
             s[off] = json!(false);
             assert!(unnamed_dists(tree, &s).is_empty(), "{off}");
-            assert_eq!(snapshots_ignored(Kind::Mirror, "acme", &s, tree), None);
+            assert_eq!(
+                snapshots_ignored(Kind::Mirror, "acme", &s, tree, &none),
+                None
+            );
         }
         let mut s = settings.clone();
         s["dists"] = json!(["named", "labelled", "later"]);
-        assert_eq!(snapshots_ignored(Kind::Mirror, "acme", &s, tree), None);
+        assert_eq!(
+            snapshots_ignored(Kind::Mirror, "acme", &s, tree, &none),
+            None
+        );
     }
 
     /// A mirror's source is read as its address is: an http(s) one or

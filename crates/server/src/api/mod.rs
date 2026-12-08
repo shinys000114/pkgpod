@@ -493,9 +493,20 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     }
     // What clients will not do as its settings would have them.
     let warnings: Vec<String> = match r.format.as_str() {
-        "deb" => pkgpod_deb::format::snapshots_ignored(r.kind, &r.name, &r.settings, &r.tree_dir())
-            .into_iter()
-            .collect(),
+        "deb" => {
+            // A hosted one's dists, as its current version has them.
+            let dists = match (&cur, r.kind) {
+                (Some(v), Kind::Hosted) => {
+                    let mut e = pkgpod_engine::Edit::new(app.engine.objects(), v.root);
+                    pkgpod_deb::format::dists(&mut e).unwrap_or_default()
+                }
+                _ => BTreeMap::new(),
+            };
+            let tree = r.tree_dir();
+            pkgpod_deb::format::snapshots_ignored(r.kind, &r.name, &r.settings, &tree, &dists)
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     };
     if !warnings.is_empty() {
