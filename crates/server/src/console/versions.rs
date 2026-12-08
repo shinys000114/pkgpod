@@ -549,7 +549,14 @@ fn step(app: &App, c: &Caller, st: &Value) -> Step {
 /// What version `b` of repository `name` changed against version `a`:
 /// by package, and by path. Blocking.
 fn changes_between(app: &App, name: &str, a: i64, b: i64) -> Result<Changes> {
-    let mut pkgs = app.engine.package_diff(name, a, b)?;
+    // Versions of a mirror too far apart to compare by package (its
+    // format refuses: too many differ, or it takes too long) are shown
+    // by path.
+    let mut pkgs = match app.engine.package_diff(name, a, b) {
+        Ok(pkgs) => pkgs,
+        Err(e) if e.is_client() => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     // Files without versions (a files repository's) are its paths.
     if pkgs
         .iter()

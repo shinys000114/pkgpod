@@ -887,7 +887,9 @@ it from (deb: a dist's component and architecture), the versions the
 first has and the second has not (OLD) and the other way round (NEW),
 `added`, `removed` or `changed` (the same version on both sides was
 rebuilt with other content). A deb mirror's syncs are compared by the
-Packages and Sources each holds ([deb](deb.md#versions-of-a-mirror)). `pkgpod versions --graph` (`GET
+Packages and Sources they hold differently, within bounds of time and
+size past which a diff is refused, to be compared by path
+([deb](deb.md#versions-of-a-mirror)). `pkgpod versions --graph` (`GET
 /api/v1/repos/<repo>/lineage`) draws the versions kept, each on the one
 it was made from (a hotfix beside the current line), the current one
 and the detached ones marked, each with the chain of where it came

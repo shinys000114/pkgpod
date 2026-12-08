@@ -1538,16 +1538,16 @@ impl Format for Deb {
         crate::deps::check(cx)
     }
 
-    /// A mirror's version's packages, of its dists' Packages and Sources
-    /// ([`crate::mirror::packages`]).
-    fn index_packages(
+    /// What a mirror's versions list differently in their dists'
+    /// Packages and Sources ([`crate::mirror::diff`]).
+    fn index_diff(
         &self,
         objects: &pkgpod_engine::Objects,
         store: &pkgpod_base::store::Store,
-        root: &Digest,
+        roots: [&Digest; 2],
         changed: &[String],
-    ) -> Result<Option<Vec<pkgpod_engine::Indexed>>> {
-        crate::mirror::packages(objects, store, root, changed).map(Some)
+    ) -> Result<Option<[Vec<pkgpod_engine::Indexed>; 2]>> {
+        crate::mirror::diff(objects, store, roots, changed).map(Some)
     }
 }
 

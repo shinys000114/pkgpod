@@ -859,7 +859,9 @@ Operations:
   one's Release files and `key.asc` as its snapshot address makes them,
   under the dist a link in `dists` leads to too.
   `pkgpod diff --packages` compares a deb mirror's syncs by the
-  Packages and Sources each holds, of the components a change touched.
+  Packages and Sources they hold differently, of the components a
+  change touched, within 30 seconds and 100 000 packages that differ
+  (past them it is refused, to be compared by path).
 - Jobs: syncs, imports and the server's republishes, one at a time per
   repository, each with a log (streamed live in the console, in
   backups); a job's id is never given again. Ended jobs older than

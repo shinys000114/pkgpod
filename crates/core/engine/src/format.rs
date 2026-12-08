@@ -269,8 +269,9 @@ pub struct Item {
 }
 
 /// A package a mirror's version lists in the indexes its tree holds
-/// ([`Format::index_packages`]): what a package diff of its versions
-/// compares, its tree's paths naming no package the catalog reads.
+/// and another does not ([`Format::index_diff`]): what a package diff of
+/// its versions compares, its tree's paths naming no package the catalog
+/// reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indexed {
     /// Where clients pick its versions from, as a hosted repository's
@@ -500,21 +501,23 @@ pub trait Format: Send + Sync {
         let _ = cx;
         Ok(None)
     }
-    /// The packages a mirror's version (the tree `root`, its blobs in
-    /// `store`) lists in the indexes it holds, where its paths name no
-    /// package [`Format::catalog`] reads (a deb mirror's dists'
-    /// Packages): those of the indexes `changed` touches (the paths a
-    /// diff of two versions found changed; each of the two is read so,
-    /// what neither changed left out alike). `None`: the format reads
-    /// no mirror's indexes.
-    fn index_packages(
+    /// The packages two versions of a mirror (the trees `roots`, their
+    /// blobs in `store`) list differently in the indexes they hold, where
+    /// their paths name no package [`Format::catalog`] reads (a deb
+    /// mirror's dists' Packages): of the indexes `changed` touches (the
+    /// paths a diff of the two found changed), those the first lists and
+    /// the second does not, and the other way round. Bounded as the
+    /// format chooses: refused ([`crate::Error::Invalid`]) where they
+    /// differ by too much, or take too long, to compare so. `None`: the
+    /// format reads no mirror's indexes.
+    fn index_diff(
         &self,
         objects: &Objects,
         store: &Store,
-        root: &Digest,
+        roots: [&Digest; 2],
         changed: &[String],
-    ) -> Result<Option<Vec<Indexed>>> {
-        let _ = (objects, store, root, changed);
+    ) -> Result<Option<[Vec<Indexed>; 2]>> {
+        let _ = (objects, store, roots, changed);
         Ok(None)
     }
 }

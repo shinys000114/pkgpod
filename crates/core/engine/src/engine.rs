@@ -2100,7 +2100,8 @@ impl Engine {
     /// content (a rebuild) is on both sides. By place, then package. A
     /// mirror's versions (a sync's tree names no package the catalog
     /// reads) by the indexes they hold, where its format reads them
-    /// ([`Format::index_packages`]: a deb mirror's Packages).
+    /// ([`Format::index_diff`]: a deb mirror's Packages), within the
+    /// bounds it sets.
     pub fn package_diff(&self, name: &str, a: i64, b: i64) -> Result<Vec<PackageChange>> {
         let r = self.repo(name)?;
         let f = self.format(&r.format)?.clone();
@@ -2109,12 +2110,10 @@ impl Engine {
         let mut rows: BTreeMap<(String, String), (Option<String>, Side, Side)> = BTreeMap::new();
         if r.kind == Kind::Mirror {
             let changed: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
-            let store = r.store();
-            for (seq, new) in [(a, false), (b, true)] {
-                let root = self.version(name, seq)?.root;
-                let Some(pkgs) = f.index_packages(&self.objects, &store, &root, &changed)? else {
-                    break;
-                };
+            let roots = [self.version(name, a)?.root, self.version(name, b)?.root];
+            let found =
+                f.index_diff(&self.objects, &r.store(), [&roots[0], &roots[1]], &changed)?;
+            for (pkgs, new) in found.into_iter().flatten().zip([false, true]) {
                 for p in pkgs {
                     let row = rows.entry((p.place, p.name)).or_default();
                     row.0 = row.0.take().or(p.arch);

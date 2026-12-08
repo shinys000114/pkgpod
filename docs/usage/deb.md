@@ -768,16 +768,26 @@ echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debia
 ```
 
 Labels, `pkgpod diff` and retention are a hosted repository's. `pkgpod
-diff --packages` reads the Packages and Sources each version holds, of
-the components a change touched (the pool's files name no package by
-themselves): a package upgraded upstream is `changed`, one new `added`,
-one dropped `removed`, each at its dist's component and its own
-architecture (`stable/main all` for an architecture-independent one,
-listed in every architecture's index; what an index lists is kept in
-memory by its sha256 for the next diff). Retention is `keep_versions`
-(default 0: the count keeps none beyond the current one and the
-labelled ones) and `keep_days` (default 30). A mirror's version
-takes no upload, rollback or hotfix: what it holds is the upstream's.
+diff --packages` reads the Packages and Sources the two versions hold
+differently, of the components a change touched (the pool's files
+name no package by themselves): a package upgraded upstream is
+`changed`, one new `added`, one dropped `removed`, each at its dist's
+component and its own architecture (`stable/main all` for an
+architecture-independent one, listed in every architecture's index,
+and in both versions while an index that did not change lists it).
+Each index is read a stanza at a time, compared and dropped; what a
+component's comparison found is kept in memory for the next view. On a
+large archive a sync changes every architecture's Packages of its
+busiest dists (Debian's sid and testing), so the first view of a diff
+reads them all in both versions: seconds of decompression each. A
+diff is refused, to be compared by path (`pkgpod diff` without
+`--packages`; the console's Versions tab then shows paths), past 30
+seconds, past 100 000 packages that differ, or where an index lists
+more than 250 000 packages or inflates past 512 MiB. Retention is
+`keep_versions` (default 0: the count keeps none beyond the current
+one and the labelled ones) and `keep_days` (default 30). A mirror's
+version takes no upload, rollback or hotfix: what it holds is the
+upstream's.
 
 The first version reads the whole tree and hashes each file once
 (hours for a large archive on disks; a sync stopped meanwhile goes on
