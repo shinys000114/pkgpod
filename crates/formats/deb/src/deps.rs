@@ -1008,7 +1008,7 @@ fn touched(changes: &[pkgpod_engine::Change]) -> BTreeSet<String> {
 /// again (all of them where its base was not checked), the others
 /// as its base found them. What it adds, the needs unmet now that no
 /// package of the same name and architecture had unmet in its base
-/// (checked again with what deps_from holds now: [`added_needs`]), is
+/// (checked again with what deps_from holds now: `added_needs`), is
 /// told, and refuses it with `deps_check=block` unless deps_from was not
 /// read whole (a dist of it could not be read, or who makes the change
 /// may not read one); what could not be read is told too.

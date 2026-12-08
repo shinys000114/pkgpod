@@ -705,8 +705,8 @@ fn quoted(s: &str) -> bool {
 
 /// What an upload of `t` says of the file as S3 keeps an object's
 /// metadata, as its entry keeps it: `content_type` (a media type, with
-/// its parameters), `cache_control` (directives of [`CACHE_FLAGS`] and
-/// [`CACHE_SECONDS`], in their normal form) and `meta`, the keys of its
+/// its parameters), `cache_control` (directives of `CACHE_FLAGS` and
+/// `CACHE_SECONDS`, in their normal form) and `meta`, the keys of its
 /// own (`meta.<key>` parameters: letters, digits and `-`, taken in lower
 /// case as header names are, with values of printable ASCII). Empty
 /// values say nothing; what does not read is refused, saying why.

@@ -248,7 +248,7 @@ impl CheckCx<'_> {
 /// ([`Format::check`]).
 #[derive(Debug, Clone, Default)]
 pub struct Checked {
-    /// Kept with the version the change makes ([`crate::Version::checks`]).
+    /// Kept with the version the change makes ([`crate::Engine::checks`]).
     pub found: Value,
     /// Told with its plan, or with its upload's answer: the problems the
     /// change adds.

@@ -237,7 +237,7 @@ pub enum Form {
 
 impl Form {
     /// The form `accept` asks for. Each form weighs what the range
-    /// closest to it gives (see [`weight`]); the `latest` names are the
+    /// closest to it gives (see `weight`); the `latest` names are the
     /// v1 forms' (PEP 691: the version served). The HTML weighs what
     /// text/html is given, and what its PEP 691 names are where the
     /// client names those (itself or by `application/*`), not by `*/*`,

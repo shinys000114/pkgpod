@@ -55,12 +55,25 @@ pub fn keep(store: &Store, sha: &Digest, listing: &Listing) -> Result<()> {
 }
 
 /// The files of package blob `sha`, a line each, or why there are none
-/// (not read, or not readable now); None where none was kept.
+/// (not read, or not readable now); None where none was kept. A list
+/// that cannot be read now is told by the package's sha256 and the
+/// side file's path in the store, not by where the store lies on the
+/// disk.
 pub(crate) fn text_of(store: &Store, sha: &Digest) -> Option<std::result::Result<String, String>> {
+    let unread = |e: &dyn std::fmt::Display| {
+        let side = store.side_path(sha, SIDE);
+        let member = side.strip_prefix(store.root()).unwrap_or(&side);
+        format!(
+            "the file list of package {} ({} in the store): {e}",
+            sha.hex(),
+            member.display()
+        )
+    };
     let data = match store.read_side(sha, SIDE) {
         Ok(Some(d)) => d,
         Ok(None) => return None,
-        Err(e) => return Some(Err(e.to_string())),
+        Err(pkgpod_base::Error::IoAt { source, .. }) => return Some(Err(unread(&source))),
+        Err(e) => return Some(Err(unread(&e))),
     };
     if !data.starts_with(&[0x1f, 0x8b]) {
         let why = String::from_utf8_lossy(&data);
@@ -75,7 +88,7 @@ pub(crate) fn text_of(store: &Store, sha: &Digest) -> Option<std::result::Result
         flate2::read::GzDecoder::new(&data[..])
             .read_to_string(&mut text)
             .map(|_| text)
-            .map_err(|e| format!("{}: {e}", store.side_path(sha, SIDE).display())),
+            .map_err(|e| unread(&e)),
     )
 }
 
@@ -555,6 +568,22 @@ mod tests {
         let (c, _) = store.put_bytes(b"not a package").unwrap();
         ensure(&store, &c).unwrap();
         assert!(matches!(files_of(&store, &c), Some(Err(_))));
+        // A list that cannot be read now (a damaged one, or a side file
+        // that is a directory) is told by the package and its side file
+        // in the store, not by the store's place on the disk.
+        let (d, _) = store.put_bytes(b"three").unwrap();
+        store.put_side(&d, SIDE, &[0x1f, 0x8b, 0, 0]).unwrap();
+        let (e, _) = store.put_bytes(b"four").unwrap();
+        std::fs::create_dir_all(store.side_path(&e, SIDE)).unwrap();
+        for sha in [d, e] {
+            let Some(Err(why)) = files_of(&store, &sha) else {
+                panic!("{sha:?}");
+            };
+            let (h, at) = (sha.hex(), dir.path().display().to_string());
+            let member = format!("({}/{h}.{SIDE} in the store): ", &h[..2]);
+            let named = format!("the file list of package {h} {member}");
+            assert!(why.starts_with(&named) && !why.contains(&at), "{why}");
+        }
     }
 
     /// A mirror's hits get their versions from its Packages indexes

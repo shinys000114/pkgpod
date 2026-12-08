@@ -73,7 +73,7 @@ pub fn check_version(v: &str) -> Result<()> {
 }
 
 /// The manifests of a source archive (Package.swift and its
-/// Package@swift-<x>.swift variants, at the top or in its one top
+/// `Package@swift-<x>.swift` variants, at the top or in its one top
 /// directory): name and text. The package is at the top when a
 /// Package.swift is there, else in the one top directory that has one;
 /// two such directories are two packages, and refused.

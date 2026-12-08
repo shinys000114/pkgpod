@@ -297,7 +297,7 @@ fn search_part(p: &str) -> Option<(&str, &str)> {
 }
 
 /// The page of a cargo search the caller asks for, as (first hit,
-/// hits), read as the hosted search reads it (see [`search_part`]),
+/// hits), read as the hosted search reads it (see `search_part`),
 /// with its defaults and limits: per_page (10, 1 to 100) and page (from
 /// 1, as crates.io counts). Of a repeated key, the last.
 pub fn search_page(query: &str) -> (usize, usize) {
@@ -366,7 +366,7 @@ impl GroupRules for Rules {
     }
 
     /// The caller's query without its paging (the parts
-    /// [`search_part`] reads as it), from the first hit, as many as the
+    /// `search_part` reads as it), from the first hit, as many as the
     /// member answers at once. Ours come last, as a repeated key's last
     /// value is the one read.
     fn member_query(&self, query: &str) -> String {

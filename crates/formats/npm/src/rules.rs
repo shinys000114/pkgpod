@@ -269,7 +269,7 @@ fn search_part(p: &str) -> Option<(String, &str)> {
 }
 
 /// The page of a search the caller asks for, as (first hit, hits), read
-/// as the hosted search reads it (see [`search_part`]): from (0) and size
+/// as the hosted search reads it (see `search_part`): from (0) and size
 /// (20, 1 to [`SEARCH_MAX`]). Of a repeated key, the last.
 pub fn search_page(query: &str) -> (usize, usize) {
     let (mut from, mut size) = (0usize, 20usize);
@@ -333,7 +333,7 @@ impl GroupRules for Rules {
     }
 
     /// The caller's query without its paging (the parts
-    /// [`search_part`] reads as it), from the first hit, as many as the
+    /// `search_part` reads as it), from the first hit, as many as the
     /// member answers at once. Ours come last, as a repeated key's last
     /// value is the one read.
     fn member_query(&self, query: &str) -> String {

@@ -219,7 +219,7 @@ pub struct Plan {
     pub summary: String,
     pub changes: Vec<Change>,
     /// What it should be told before it is applied: the links it leaves
-    /// pointing at nothing ([`dangling`]).
+    /// pointing at nothing (`dangling`).
     pub warnings: Vec<String>,
     /// The repository it was computed on (its id, when it was made and
     /// its format), so it is not applied to another made since under the

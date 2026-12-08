@@ -30,7 +30,7 @@
 //! of a format whose groups pin ([`crate::Format::pins`]), with that
 //! label. The group then reads it as of the version the label names,
 //! and follows the label where it is moved; the label is not removed
-//! while a group pins it ([`pinning`]). Whatever reads a member as a
+//! while a group pins it (`pinning`). Whatever reads a member as a
 //! repository (its rights, its visibility, its leaving the group) reads
 //! the name.
 

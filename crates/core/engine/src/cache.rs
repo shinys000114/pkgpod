@@ -313,7 +313,7 @@ impl Engine {
 
     /// Records what was fetched (a pin stays, but for a miss), as the
     /// latest fetch under the repository's upstream now, whatever is
-    /// there, but for a miss over a pinned row ([`KEEP_PINNED`]).
+    /// there, but for a miss over a pinned row (`KEEP_PINNED`).
     pub fn cache_put(&self, repo: &str, r: &CacheRow) -> Result<()> {
         let id = self.repo_id(repo)?;
         let seq = self.next_seq();

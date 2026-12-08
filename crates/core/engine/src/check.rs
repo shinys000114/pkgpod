@@ -3,7 +3,7 @@
 //! Consistency check: every version of every versioned repository can
 //! be read whole (state and served trees), and every blob they name, and
 //! what formats say those blobs reference, and every blob a proxy's
-//! cache names, is in the store with its size; the blobs [`Hash`] takes
+//! cache names, is in the store with its size; the blobs [`enum@Hash`] takes
 //! are read through for their sha256 too. Problems are listed, not
 //! fatal.
 //!

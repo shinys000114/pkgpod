@@ -10,7 +10,7 @@
 //! Only the components a change touches are read, in each version
 //! alike: an architecture-independent package is listed in each
 //! architecture's index, and is one package of its component. What an
-//! index lists is kept, by its blob's sha256 ([`LISTS`]): two versions
+//! index lists is kept, by its blob's sha256 (`LISTS`): two versions
 //! share most of their indexes, and a diff is viewed again and again.
 
 use std::collections::BTreeSet;
@@ -108,8 +108,8 @@ fn component_dir(path: &str) -> Option<String> {
 }
 
 /// The packages of the components of mirror tree `root` (its blobs in
-/// `store`) that one of `changed` lies in ([`component_dir`]), each
-/// index read in the first form the tree has ([`FORMS`]): a binary
+/// `store`) that one of `changed` lies in (`component_dir`), each
+/// index read in the first form the tree has (`FORMS`): a binary
 /// package's place `<dist>/<component> <arch>` (its own architecture,
 /// as a hosted repository names it), a source package's
 /// `<dist>/<component> source`.

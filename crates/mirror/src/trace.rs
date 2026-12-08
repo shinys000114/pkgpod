@@ -114,7 +114,7 @@ impl Trace {
     /// in a loop or left from before), then this mirror's:
     /// `<trace file> <mirror> <host> <upstream>`. The file is public:
     /// of the upstream's text, only lines of four names are taken
-    /// ([`hierarchy_line`]), at most [`MAX_HIERARCHY_LINES`], and none
+    /// (`hierarchy_line`), at most `MAX_HIERARCHY_LINES`, and none
     /// of a text longer than [`MAX_HIERARCHY`].
     pub fn hierarchy(&self, upstream: &str) -> String {
         let mut s = String::new();
