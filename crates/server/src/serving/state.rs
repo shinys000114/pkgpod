@@ -12,8 +12,9 @@
 //! [`verify`], `pkgpod verify-state`.
 //!
 //! Who may read the repository reads its state; to others it is not
-//! there (404), as a repository that does not exist. A group or a
-//! proxy keeps no versions, so has no state.
+//! there (404), as a repository that does not exist. A group, a proxy
+//! or a mirror that does not keep its syncs as versions keeps none, so
+//! has no state (404, as anything else it does not have).
 //!
 //! It is signed once for each change, and again once an hour old (a
 //! client always gets one valid for 23 hours more at least), kept in
@@ -86,17 +87,20 @@ fn said(app: &App, r: &RepoInfo) -> Result<Value> {
 /// The signed state of `r` now: the one kept while it says the same,
 /// the same keys signed it and it is younger than an hour; else made
 /// and signed anew, under a new serial where what it says changed.
-/// A group or a proxy has none (404), nor a repository no key signs
-/// (409).
+/// A repository that makes no versions (a group, a proxy, a mirror
+/// without `versions`) has none (404), nor one no key signs (409).
 pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
-    if matches!(r.kind, Kind::Group | Kind::Proxy) {
+    let r = &app.engine.repo(&r.name)?;
+    if !r.makes_versions() {
+        let what = match r.kind {
+            Kind::Mirror => "a mirror that does not keep its syncs as versions".to_string(),
+            k => format!("a {}: it keeps no versions", k.as_str()),
+        };
         return Err(Error::NotFound(format!(
-            "{} is a {}: it keeps no versions, so no state",
-            r.name,
-            r.kind.as_str()
+            "{} is {what}, so it has no state",
+            r.name
         )));
     }
-    let r = &app.engine.repo(&r.name)?;
     let key = Some(r.setting_str("key")).filter(|k| !k.is_empty());
     let keys = app.keys.fingerprints(key).join(",");
     if keys.is_empty() {
@@ -365,13 +369,30 @@ mod tests {
         assert!(verify(two.as_bytes(), &theirs, "acme", now, None).is_err());
     }
 
-    /// A group keeps no versions: it has no state.
+    /// A group keeps no versions, nor does a mirror without `versions`:
+    /// neither has a state (404, before any key is asked for); a mirror
+    /// that keeps its syncs has one.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_group_has_no_state() {
+    async fn a_group_or_an_unversioned_mirror_has_no_state() {
         let (_d, app) = crate::serving::proxy::tests::app();
         repo(&app, "a", Kind::Hosted, json!({}));
         let g = repo(&app, "g", Kind::Group, json!({"members": ["a"]}));
         let e = document(&app, &g).unwrap_err();
         assert_eq!(e.status(), StatusCode::NOT_FOUND, "{e}");
+        let mirror = |name: &str, versions: bool| {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Mirror,
+                storage: None,
+                settings: json!({"source": "https://files.example.org/pub/", "versions": versions}),
+            };
+            app.engine.create_repo(n, "test").unwrap()
+        };
+        let e = document(&app, &mirror("m", false)).unwrap_err();
+        assert_eq!(e.status(), StatusCode::NOT_FOUND, "{e}");
+        assert!(e.to_string().contains("does not keep its syncs"), "{e}");
+        let e = document(&app, &mirror("v", true)).unwrap_err();
+        assert_eq!(e.status(), StatusCode::CONFLICT, "no key yet: {e}");
     }
 }

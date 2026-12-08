@@ -56,10 +56,11 @@ CREATE TABLE versions (
     -- such token made the version. Written with the version.
     provenance TEXT,
     -- Where the version came from, a JSON object: its kind (create,
-    -- upload, change, cleanup, rollback, promote, republish, import)
-    -- and what that names (a rollback's version, a promote's
-    -- repository and version, a dump's version and where that came
-    -- from). Written with the version.
+    -- upload, change, cleanup, rollback, promote, republish, import,
+    -- hotfix, sync) and what that names (a rollback's version, a
+    -- promote's repository and version, a dump's version and where
+    -- that came from, a hotfix's label and version, a sync's upstream
+    -- serial). Written with the version.
     origin TEXT NOT NULL,
     -- A version made beside the line of current ones (a hotfix on a
     -- label): never current, so no time finds it.
@@ -147,6 +148,9 @@ CREATE TABLE catalog (
     PRIMARY KEY (repo, path)
 ) WITHOUT ROWID;
 CREATE INDEX catalog_name ON catalog(name);
+-- A repository's packages by name, as its root page lists them a page
+-- at a time (no sort of all its rows for each).
+CREATE INDEX catalog_repo_name ON catalog(repo, name, path);
 -- Downloads are counted by the file served: its catalog row by hash.
 CREATE INDEX catalog_sha ON catalog(repo, sha256);
 -- A proxy repository's cache. `seq` orders the fetches rows came from

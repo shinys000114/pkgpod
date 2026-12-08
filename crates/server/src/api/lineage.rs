@@ -48,12 +48,13 @@ pub(crate) async fn lineage(
             }
             None => (app.engine.versions(&repo)?, app.engine.checks(&repo, None)?),
         };
+        let mut reads = crate::api::Reads::new();
         let versions: Vec<Value> = list
             .into_iter()
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
                 let chain = chain(app, &c, &repo, &v);
-                let mut j = version_json(app, &c, &v, checks.get(&v.seq));
+                let mut j = version_json(app, &c, &v, checks.get(&v.seq), &mut reads);
                 j["current"] = json!(Some(v.seq) == current);
                 j["chain"] = json!(chain);
                 j

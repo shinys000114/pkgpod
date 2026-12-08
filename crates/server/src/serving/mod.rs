@@ -2215,12 +2215,14 @@ async fn serve_mirror(
         Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let mut read = real;
+    let mut copy = None;
     if let Some(s) = &swap {
         let from_copy = s.used.load(std::sync::atomic::Ordering::Relaxed);
         s.read
             .answered(get, r.status(), from_copy, Some(s.meta.len()));
-        if from_copy && let Some(copy) = s.read.hit() {
-            read = copy.to_path_buf();
+        if from_copy && let Some(c) = s.read.hit() {
+            read = c.to_path_buf();
+            copy = Some(s.read.clone());
         }
     }
     if timeless {
@@ -2244,11 +2246,11 @@ async fn serve_mirror(
         }
     }
     sandbox(r.headers_mut());
-    // Where its answer ends before its end, the log says so, as for a
-    // kept blob; the copy's bytes are counted (and a copy that fails
-    // dropped) as they are read ([`MirrorFile`]).
+    // Where its answer ends before its end, the log says so once, as
+    // for a kept blob: a copy that fails is dropped then; the copy's
+    // bytes are counted as they are sent.
     if get {
-        r = crate::ops::cache::watch_answer(r, format!("GET {raw_path}"), read, None, mirror);
+        r = crate::ops::cache::watch_answer(r, format!("GET {raw_path}"), read, copy, mirror);
     }
     r
 }
@@ -2264,8 +2266,9 @@ struct MirrorFs(Option<Arc<Swap>>);
 
 /// The file asked for, at `path`, as its storage's read cache has it:
 /// opened from its copy (of the same size; another is dropped) with the
-/// storage file's metadata, `used` then. Each byte read from the copy
-/// is counted; a copy that does not read is dropped.
+/// storage file's metadata, `used` then. The answer read from the copy
+/// counts its bytes and drops it where it does not read
+/// ([`crate::ops::cache::watch_answer`]).
 struct Swap {
     path: PathBuf,
     meta: std::fs::Metadata,
@@ -2309,16 +2312,7 @@ impl tokio::io::AsyncRead for MirrorFile {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let p = std::pin::Pin::new(&mut self.file).poll_read(cx, buf);
-        if let Some(s) = &self.from {
-            match &p {
-                std::task::Poll::Ready(Ok(())) => s.read.served(buf.filled().len() - before),
-                std::task::Poll::Ready(Err(_)) => s.read.failed(),
-                std::task::Poll::Pending => {}
-            }
-        }
-        p
+        std::pin::Pin::new(&mut self.file).poll_read(cx, buf)
     }
 }
 

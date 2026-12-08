@@ -462,8 +462,15 @@ fn detail_of(
         &r.setting_list("label_path"),
         base,
     );
+    // A mirror's Release names the upstream's snapshots, unless it
+    // names its own (re-signed, with an address, every dist's upstream
+    // Release with an Origin or a Label).
+    let own = || {
+        pkgpod_deb::format::mirror_snapshots(&r.settings).is_some()
+            && pkgpod_deb::format::unnamed_dists(&r.tree_dir(), &r.settings).is_empty()
+    };
     let apt = match (r.format.as_str(), r.kind) {
-        ("deb", Kind::Mirror) => {
+        ("deb", Kind::Mirror) if !own() => {
             format!("apt --snapshot {stamp}, with How to use's Pin a snapshot setting")
         }
         ("deb", _) => format!("apt --snapshot {stamp}"),

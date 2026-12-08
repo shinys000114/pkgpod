@@ -288,30 +288,32 @@ fn package_of(
             .or_insert_with(|| app.engine.version(&r.name, seq).ok())
             .clone()
     };
+    let blob_of = |f: &pkgpod_engine::Found| match objects.resolve(&cur.root, &f.path) {
+        Ok(Some(Entry::Blob { sha256, meta, .. })) => Some((sha256, meta)),
+        _ => None,
+    };
+    let seen_of = |sha: &pkgpod_base::Digest| {
+        app.engine
+            .seen(sha)
+            .ok()?
+            .into_iter()
+            .find(|x| x.repo == r.name)
+    };
+    // The version shown's first file, wherever it is among the rows (a
+    // package of many files and versions has more than the tab shows):
+    // what the page says of it.
+    let shown = files
+        .iter()
+        .filter(|f| f.version == version)
+        .find_map(|f| blob_of(f).map(|(sha, meta)| (f.clone(), sha, meta)));
+    let first_seen = shown
+        .as_ref()
+        .and_then(|(_, sha, _)| seen_of(sha))
+        .map(|x| (x.version, x.added, x.path));
     let mut rows = Vec::new();
-    // The version shown's first file: what the page says of it.
-    let mut shown: Option<(pkgpod_engine::Found, pkgpod_base::Digest, Value)> = None;
-    let mut first_seen: Option<(i64, i64, String)> = None;
     for f in files.iter().take(PKG_ROWS) {
-        let blob = match objects.resolve(&cur.root, &f.path) {
-            Ok(Some(Entry::Blob { sha256, meta, .. })) => Some((sha256, meta)),
-            _ => None,
-        };
-        let seen = blob.as_ref().and_then(|(sha, _)| {
-            app.engine
-                .seen(sha)
-                .ok()?
-                .into_iter()
-                .find(|x| x.repo == r.name)
-        });
+        let seen = blob_of(f).and_then(|(sha, _)| seen_of(&sha));
         let made = seen.as_ref().and_then(|x| version_of(x.version));
-        if f.version == version
-            && shown.is_none()
-            && let Some((sha, meta)) = &blob
-        {
-            shown = Some((f.clone(), *sha, meta.clone()));
-            first_seen = seen.as_ref().map(|x| (x.version, x.added, x.path.clone()));
-        }
         rows.push(PkgVersionRow {
             version: f.version.clone(),
             place: f.extra.clone(),
@@ -369,8 +371,7 @@ fn package_of(
         files_place: String::new(),
     };
     let Some((f, sha, meta)) = shown else {
-        page.files_none =
-            format!("Not known: its file is past the first {PKG_ROWS} this page reads.");
+        page.files_none = "Not known: its file is not in the current version.".into();
         return Ok(page);
     };
     page.file = f.path.clone();
@@ -851,6 +852,56 @@ mod tests {
         let bad = files_of(&store, &sha(b"bad")).unwrap_err();
         assert!(bad.contains("could not be read now"), "{bad}");
         assert!(!bad.contains(&d.path().display().to_string()), "{bad}");
+    }
+
+    /// The version shown is told of (its file, its details) though its
+    /// file is past the rows the Versions tab shows.
+    #[test]
+    fn console_package_head_of_a_version_past_the_rows_shown() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let paths: Vec<String> = (0..PKG_ROWS + 50)
+            .map(|i| format!("a/hello-{i:03}.txt"))
+            .chain(["z/hello-2.0.0.txt".to_string()])
+            .collect();
+        app.engine
+            .change(&r, "test", |cx, e| {
+                for p in &paths {
+                    let (sha, size) = cx.store.put_bytes(p.as_bytes())?;
+                    e.put(p, Entry::blob(sha, size, json!({})))?;
+                }
+                Ok("hello".into())
+            })
+            .unwrap();
+        // The catalog as a package's: many files of 1.0.0, then 2.0.0.
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog SET name = 'hello',
+                         version = CASE WHEN path LIKE 'z/%' THEN '2.0.0' ELSE '1.0.0' END
+                     WHERE repo = ?1",
+                    [r.id],
+                )
+            })
+            .unwrap();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let p = package_of(&app, &admin, "acme", "hello", "", "pkg.example.org").unwrap();
+        assert_eq!(p.version, "2.0.0");
+        assert_eq!(p.rows.len(), PKG_ROWS);
+        assert!(p.rows.iter().all(|x| x.version == "1.0.0"));
+        assert_eq!(p.file, "z/hello-2.0.0.txt");
+        assert_eq!(p.seq, Some(2), "{:?}", p.files_none);
+        assert!(p.details.iter().any(|(k, _)| k == "SHA-256"));
     }
 
     /// A relation's package is found by its very name, however many

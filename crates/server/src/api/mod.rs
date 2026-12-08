@@ -583,18 +583,24 @@ pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Versio
     }
 }
 
+/// Whether a caller reads each repository a page's versions' checks
+/// name ([`shown_checks`]): each looked up once for the page.
+pub(crate) type Reads = BTreeMap<String, bool>;
+
 /// Version `v` in JSON, with what its checks found (`checks`, read
 /// apart from it: [`pkgpod_engine::Engine::checks`]) where they ran, as
-/// caller `c` is shown them ([`shown_checks`]).
+/// caller `c` is shown them ([`shown_checks`]); `reads` is what the
+/// page's earlier versions found of the repositories they name.
 pub(crate) fn version_json(
     app: &App,
     c: &Caller,
     v: &pkgpod_engine::Version,
     checks: Option<&Value>,
+    reads: &mut Reads,
 ) -> Value {
     let mut j = json!(v);
     if let Some(found) = checks {
-        j["checks"] = shown_checks(app, c, found.clone());
+        j["checks"] = shown_checks(app, c, found.clone(), reads);
     }
     j
 }
@@ -605,14 +611,17 @@ pub(crate) fn version_json(
 /// repositories it may read ([`reads_repo`]), how many others there
 /// are (`hidden`); a dist checked with one it may not read does not say
 /// what that one met: its unmet needs are left out (`withheld`).
-fn shown_checks(app: &App, c: &Caller, mut checks: Value) -> Value {
+fn shown_checks(app: &App, c: &Caller, mut checks: Value, known: &mut Reads) -> Value {
     let Some(deps) = checks.get_mut("deps").and_then(Value::as_object_mut) else {
         return checks;
     };
-    let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    // The repositories these checks name; whether the caller reads each
+    // is looked up once for the page.
+    let mut named: BTreeSet<String> = BTreeSet::new();
     let mut reads = |entry: &str| -> bool {
         let name = deps_repo(entry);
-        *seen
+        named.insert(name.to_string());
+        *known
             .entry(name.to_string())
             .or_insert_with(|| reads_repo(app, c, name))
     };
@@ -642,7 +651,10 @@ fn shown_checks(app: &App, c: &Caller, mut checks: Value) -> Value {
             }
         }
     }
-    let hidden = seen.values().filter(|r| !**r).count();
+    let hidden = named
+        .iter()
+        .filter(|n| known.get(*n) == Some(&false))
+        .count();
     if hidden > 0 {
         deps.insert("hidden".into(), json!(hidden));
     }
@@ -1695,11 +1707,12 @@ pub(crate) async fn versions(
         app.repo_for(&c, &repo, Role::Read)?;
         let list = app.engine.versions(&repo)?;
         let checks = app.engine.checks(&repo, None)?;
+        let mut reads = Reads::new();
         let list: Vec<Value> = list
             .into_iter()
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
-                version_json(app, &c, &v, checks.get(&v.seq))
+                version_json(app, &c, &v, checks.get(&v.seq), &mut reads)
             })
             .collect();
         Ok(Json(json!(list)))
@@ -1717,7 +1730,14 @@ pub(crate) async fn version(
         let mut v = app.engine.resolve(&repo, &seq)?;
         let checks = app.engine.checks(&repo, Some(v.seq))?;
         shown_version(app, &c, &mut v);
-        Ok(Json(version_json(app, &c, &v, checks.get(&v.seq))))
+        let mut reads = Reads::new();
+        Ok(Json(version_json(
+            app,
+            &c,
+            &v,
+            checks.get(&v.seq),
+            &mut reads,
+        )))
     })
     .await
 }
@@ -3987,4 +4007,41 @@ pub(crate) async fn import(
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page's versions share what was found of the repositories their
+    /// checks name: each is looked up once for the page, and a version
+    /// counts as hidden only those it names itself.
+    #[test]
+    fn shown_checks_look_up_each_repository_once_a_page() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        for (name, vis) in [("corp", "private"), ("debian", "public")] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "deb".into(),
+                kind: pkgpod_engine::Kind::Hosted,
+                storage: None,
+                settings: json!({"visibility": vis, "sign": false}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let c = Caller::anonymous();
+        let mut reads = Reads::new();
+        let both = json!({"deps": {"from": ["corp/stable", "debian"]}});
+        let one = shown_checks(&app, &c, both, &mut reads);
+        assert_eq!(one["deps"]["from"], json!(["debian"]), "{one}");
+        assert_eq!(one["deps"]["hidden"], 1, "{one}");
+        let found = Reads::from([("corp".into(), false), ("debian".into(), true)]);
+        assert_eq!(reads, found);
+        let two = shown_checks(&app, &c, json!({"deps": {"from": ["debian"]}}), &mut reads);
+        assert_eq!(two["deps"].get("hidden"), None, "{two}");
+        // What the page found is not asked again.
+        reads.insert("corp".into(), true);
+        let three = shown_checks(&app, &c, json!({"deps": {"from": ["corp"]}}), &mut reads);
+        assert_eq!(three["deps"]["from"], json!(["corp"]), "{three}");
+    }
 }

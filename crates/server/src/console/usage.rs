@@ -1334,6 +1334,12 @@ pub(crate) struct AptSource {
     pub(crate) origin: String,
     pub(crate) label: String,
     pub(crate) keeps_valid_until: bool,
+    /// A mirror whose Release of the dist names its own snapshots, as
+    /// a hosted repository's does: re-signed, keeping its syncs, with
+    /// an address ([`pkgpod_deb::format::mirror_snapshots`]), and the
+    /// upstream's Release names an Origin or a Label, without which
+    /// apt reads no `Snapshots:`.
+    pub(crate) own_snapshots: bool,
 }
 
 impl AptSource {
@@ -1370,6 +1376,8 @@ impl AptSource {
                 origin: field("Origin"),
                 label: field("Label"),
                 keeps_valid_until: !resign && !field("Valid-Until").is_empty(),
+                own_snapshots: pkgpod_deb::format::mirror_snapshots(&r.settings).is_some()
+                    && pkgpod_deb::format::release_named(rel.as_bytes()),
                 dist,
             };
         }
@@ -1390,6 +1398,7 @@ impl AptSource {
             origin: String::new(),
             label: String::new(),
             keeps_valid_until: false,
+            own_snapshots: false,
         }
     }
 
@@ -1466,7 +1475,8 @@ fn release_head(dist: &std::path::Path) -> String {
 /// - a time, with `apt --snapshot` and a deb822 `Snapshot:` where apt
 ///   finds where its snapshots are: a hosted repository's Release
 ///   files say so (`Snapshots:`, which it has with an address of its
-///   own, and apt 2.8 reads only with an `Origin` or a `Label`); for a
+///   own, and apt 2.8 reads only with an `Origin` or a `Label`), and a
+///   re-signed mirror's ([`AptSource::own_snapshots`]); for another
 ///   mirror, whose Release is its upstream's (naming the upstream's
 ///   snapshots, if any), a setting of apt's sends them here
 ///   ([`AptSource::snapshots_override`]). Else at the time's address
@@ -1511,7 +1521,25 @@ pub(crate) fn snapshot_lines(
             ),
         ]
     };
+    // Whether its Release files name its own snapshots, which apt reads.
+    let own = match r.kind {
+        Kind::Mirror => src.own_snapshots,
+        _ => {
+            let named = !r.setting_str("origin").is_empty() || !r.setting_str("label").is_empty();
+            !urls.is_empty() && named
+        }
+    };
     match pin {
+        Pin::Time(t) if own => vec![
+            line(
+                "Pinned to a time (apt 2.7 or later): the version current then".into(),
+                format!("sudo apt update --snapshot {t}\nsudo apt install --snapshot {t} <package>"),
+            ),
+            line(
+                "Pinned to a time for good, in the .sources file".into(),
+                sources(&base, &format!("Snapshot: {t}\n")),
+            ),
+        ],
         Pin::Time(t) if r.kind == Kind::Mirror => match src.snapshots_override(&base) {
             Some(conf) => vec![
                 line(
@@ -1540,25 +1568,7 @@ pub(crate) fn snapshot_lines(
             ],
             None => at_address(t),
         },
-        Pin::Time(t) => {
-            let named = !r.setting_str("origin").is_empty() || !r.setting_str("label").is_empty();
-            if !urls.is_empty() && named {
-                vec![
-                    line(
-                        "Pinned to a time (apt 2.7 or later): the version current then".into(),
-                        format!(
-                            "sudo apt update --snapshot {t}\nsudo apt install --snapshot {t} <package>"
-                        ),
-                    ),
-                    line(
-                        "Pinned to a time for good, in the .sources file".into(),
-                        sources(&base, &format!("Snapshot: {t}\n")),
-                    ),
-                ]
-            } else {
-                at_address(t)
-            }
-        }
+        Pin::Time(t) => at_address(t),
         Pin::Label(l) => vec![
             line(
                 format!("Pinned to the label {l}"),
@@ -2192,6 +2202,7 @@ mod tests {
             origin: origin.into(),
             label: label.into(),
             keeps_valid_until: false,
+            own_snapshots: false,
         };
         let base = "https://pkg.example.org/debian/";
         let at = "\"https://pkg.example.org/debian/@@SNAPSHOTID@/\";";
@@ -2221,6 +2232,69 @@ mod tests {
             up.pinned_trust(),
             "Signed-By: <the upstream's key>\nCheck-Valid-Until: no"
         );
+    }
+
+    /// A re-signed deb mirror that keeps its syncs, with an address,
+    /// names its own snapshots in its Release where the upstream's
+    /// names an Origin or a Label: Pin a snapshot gives `apt
+    /// --snapshot` as for a hosted repository, and no setting of apt's
+    /// to send them here. Without an address its Release names none of
+    /// its own: the setting, as for a mirror signed by its upstream.
+    #[test]
+    fn console_use_pins_a_resigned_mirror_by_its_own_snapshots() {
+        let (_d, app) = app();
+        let n = pkgpod_engine::NewRepo {
+            name: "mir".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "dists": ["stable"]}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        // As it would be stored with its keyring and key.
+        let set = |urls: Value| {
+            let settings = json!({
+                "source": "http://127.0.0.1:9/", "dists": ["stable"], "versions": true,
+                "resign": true, "urls": urls,
+            });
+            app.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE repos SET settings = ?1 WHERE name = 'mir'",
+                        [settings.to_string()],
+                    )
+                })
+                .unwrap();
+            app.engine.repo("mir").unwrap()
+        };
+        let mir = set(json!(["https://pkg.example.org/mir/"]));
+        let dist = mir.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(&dist).unwrap();
+        let rel = "Origin: Acme\nLabel: AcmeArchive\nSuite: stable\nCodename: stable\n";
+        std::fs::write(dist.join("Release"), rel).unwrap();
+        let t = Pin::Time("20261101T000000Z".into());
+        let all = |r: &RepoInfo| -> String {
+            let urls = r.setting_list("urls");
+            snapshot_lines(&app, r, &urls, "pkg.example.org", "stable", &t)
+                .iter()
+                .map(|l| format!("{}\n{}\n", l.label, l.text))
+                .collect()
+        };
+        let own = all(&mir);
+        for want in [
+            "sudo apt update --snapshot 20261101T000000Z\n",
+            "URIs: https://pkg.example.org/mir/\n",
+            "Snapshot: 20261101T000000Z\nSigned-By: /etc/apt/keyrings/mir.asc\nEOF",
+        ] {
+            assert!(own.contains(want), "{want}: {own}");
+        }
+        assert!(
+            !own.contains("Override") && !own.contains("Valid-Until"),
+            "{own}"
+        );
+        let bare = all(&set(json!([])));
+        let conf = "Acquire::Snapshots::URI::Override::Label::AcmeArchive";
+        assert!(bare.contains(conf), "{bare}");
     }
 
     /// Pin a snapshot (hosted deb): a time or one of its labels is

@@ -795,6 +795,7 @@ fn area_of(p: &Path, under: fn(&Area) -> &[PathBuf; 2]) -> Option<Arc<Area>> {
 }
 
 /// One read of a storage's file a cache in use may answer.
+#[derive(Clone)]
 pub struct Read {
     area: Arc<Area>,
     key: Key,
@@ -1907,6 +1908,51 @@ mod tests {
             .set_modified(at)
             .unwrap();
         assert!(tree_of(&real).hit().is_none());
+    }
+
+    /// A mirror's file answered from its copy, which fails as it is
+    /// read: told once, as the copy's (dropped), its bytes sent counted
+    /// once.
+    #[tokio::test]
+    async fn cache_mirror_copy_that_fails_is_told_once() {
+        let f = fixture(1, 1 << 20);
+        let log = Logged::default();
+        let _on = log.on();
+        let tree = f.app.cfg.default_storage().join("trees/m");
+        std::fs::create_dir_all(&tree).unwrap();
+        let file = tree.join("hello.txt");
+        std::fs::write(&file, "hello 1.0.0").unwrap();
+        let real = std::fs::canonicalize(&file).unwrap();
+        let r = tree_of(&real);
+        f.area().missed(r.key, &r.src, r.expect, 11, Instant::now());
+        f.wait(|| lock(&f.area().index).filling.is_empty());
+        let r = tree_of(&real);
+        let copy = r.hit().unwrap().to_path_buf();
+        let body = futures_util::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"hello")),
+            Err(std::io::Error::other("Input/output error")),
+        ]);
+        let resp = Response::builder()
+            .header(header::CONTENT_LENGTH, "11")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let resp = watch_answer(
+            resp,
+            "GET /m/hello.txt".into(),
+            copy.clone(),
+            Some(r),
+            "m".into(),
+        );
+        let (got, failed) = drain(resp).await;
+        assert_eq!((got.as_slice(), failed), (&b"hello"[..], true));
+        let want = format!(
+            "GET /m/hello.txt: the answer ended after 5 of 11 bytes: reading the read cache's copy {}: Input/output error; the copy is dropped",
+            copy.display()
+        );
+        assert_eq!(log.of("hello.txt"), [(tracing::Level::WARN, want)]);
+        assert!(!copy.exists());
+        assert_eq!(f.held(), 0);
+        assert_eq!(f.area().counts.bytes.load(Ordering::Relaxed), 5);
     }
 
     fn tree_of(real: &Path) -> Read {

@@ -1001,13 +1001,14 @@ fn openapi_describes_what_the_api_sends() {
     let (st, _) = a.check(a.req("get", &export));
     assert_eq!(st, 200);
     a.ok("get", "/api/v1/repos/mir/export", None, 409);
-    // Its signed state.
+    // Its signed state; none of a mirror that keeps no versions.
     let (st, v) = a.check(a.req("get", "/api/v1/repos/web/state"));
     assert_eq!(st, 200, "{v}");
     assert!(
         v.as_str().unwrap().contains("BEGIN PGP SIGNED MESSAGE"),
         "{v}"
     );
+    a.ok("get", "/api/v1/repos/mir/state", None, 404);
 
     a.ok("delete", "/api/v1/repos/b", None, 204);
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
