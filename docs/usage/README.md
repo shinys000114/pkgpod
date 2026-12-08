@@ -889,7 +889,10 @@ first has and the second has not (OLD) and the other way round (NEW),
 rebuilt with other content). A deb mirror's syncs are compared by the
 Packages and Sources they hold differently, within bounds of time and
 size past which a diff is refused, to be compared by path
-([deb](deb.md#versions-of-a-mirror)). `pkgpod versions --graph` (`GET
+([deb](deb.md#versions-of-a-mirror)). Four diffs by package run at
+once, two for one client (every caller who has not logged in being
+one): another is answered 503 with `Retry-After`, a diff by path
+never. `pkgpod versions --graph` (`GET
 /api/v1/repos/<repo>/lineage`) draws the versions kept, each on the one
 it was made from (a hotfix beside the current line), the current one
 and the detached ones marked, each with the chain of where it came

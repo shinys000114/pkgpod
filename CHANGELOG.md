@@ -342,8 +342,9 @@ lineage (`pkgpod versions --graph`, `GET
 it came from step by step across promotes, rollbacks, hotfixes and
 imports, as far as the caller reads), diffs by path or by package
 (`pkgpod diff --packages`, `diff?by=package`: each package's versions
-one side has and the other not), a version exported as one tar to
-serve with any web server where pkgpod is not (`pkgpod export
+one side has and the other not; four at once, two for one client,
+another answered 503 with `Retry-After`), a version exported as one
+tar to serve with any web server where pkgpod is not (`pkgpod export
 REPO@LABEL -o x.tar`, `GET /api/v1/repos/<repo>/export?version=`, read:
 the tree its snapshot address serves, deb's Release files and
 `key.asc` as made there, and `toc.json` first, each file's path, size

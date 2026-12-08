@@ -1768,20 +1768,42 @@ pub(crate) struct ByQ {
     by: Option<String>,
 }
 
+/// How many diffs by package run at once, whoever asks (one client:
+/// half): a mirror's reads its indexes for up to half a minute.
+pub(crate) const PACKAGE_DIFFS: usize = 4;
+/// How long one answered 503 for [`PACKAGE_DIFFS`] is asked to wait.
+const PACKAGE_DIFF_RETRY: &str = "5";
+/// The diffs by package running, given back as each ends (it runs on,
+/// past a client that left).
+static PACKAGE_DIFFING: places::Places = places::Places::new();
+
 /// [`diff`] by path (the default), or by package (`?by=package`): for
 /// each package and the place its clients pick it from, the versions
 /// one version has and the other has not ([`pkgpod_engine::Engine::package_diff`]).
+/// Past [`PACKAGE_DIFFS`] diffs by package running, or half of them
+/// the caller's client's ([`places`]), one more is answered 503 with
+/// `Retry-After` at once.
 pub(crate) async fn versions_diff(
     State(app): St,
     Who(c): Who,
     Path(repo): Path<String>,
     Query(q): Query<DiffQ>,
     Query(by): Query<ByQ>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     match by.by.as_deref() {
-        None | Some("path") => diff(State(app), Who(c), Path(repo), Query(q)).await,
+        None | Some("path") => Ok(diff(State(app), Who(c), Path(repo), Query(q))
+            .await?
+            .into_response()),
         Some("package") => {
-            blocking(&app, move |app| {
+            let Some(place) = PACKAGE_DIFFING.take(&c, PACKAGE_DIFFS) else {
+                let words = format!(
+                    "diffs by package run now ({PACKAGE_DIFFS} at once, half for one client): \
+                     ask again later, or compare by path"
+                );
+                return Ok(places::busy(&words, PACKAGE_DIFF_RETRY));
+            };
+            let found = blocking(&app, move |app| {
+                let _place = place;
                 let r = app.repo_for(&c, &repo, Role::Read)?;
                 let a = app.engine.resolve(&repo, &q.from)?;
                 let b = match &q.to {
@@ -1799,7 +1821,8 @@ pub(crate) async fn versions_diff(
                     "total_packages": rows.len(),
                 })))
             })
-            .await
+            .await?;
+            Ok(found.into_response())
         }
         Some(_) => Err(Error::field("by", "by: path or package")),
     }
@@ -4056,5 +4079,77 @@ mod tests {
         reads.insert("corp".into(), true);
         let three = shown_checks(&app, &c, json!({"deps": {"from": ["corp"]}}), &mut reads);
         assert_eq!(three["deps"]["from"], json!(["corp"]), "{three}");
+    }
+
+    /// Diffs by package run four at once, two for one client: past them
+    /// one is answered 503 with Retry-After at once, while a diff by path
+    /// is not held back; a place given back is taken again.
+    #[tokio::test]
+    async fn package_diffs_run_four_at_once_two_for_one_client() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "r".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"visibility": "public"}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        for v in ["1.0.0", "1.1.0"] {
+            let body = format!("hello {v}");
+            let (sha256, size) = r.store().put_bytes(body.as_bytes()).unwrap();
+            let up = Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let p = json!({ "path": format!("hello/{v}/hello.txt") });
+            app.engine.upload(&r, &up, &p, "test").unwrap();
+        }
+        let user = |name: &str| Caller {
+            user: Some(crate::auth::User {
+                id: 1,
+                name: name.into(),
+                admin: false,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        };
+        let ask = |c: Caller, by: &str| {
+            let q = DiffQ {
+                from: "1".into(),
+                to: Some("2".into()),
+            };
+            let by = ByQ {
+                by: Some(by.into()),
+            };
+            versions_diff(
+                State(app.clone()),
+                Who(c),
+                Path("r".into()),
+                Query(q),
+                Query(by),
+            )
+        };
+        let (alice, bob) = (user("alice"), user("bob"));
+        let mine = PACKAGE_DIFFING.take(&alice, PACKAGE_DIFFS).unwrap();
+        let ok = ask(alice.clone(), "package").await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let _mine2 = PACKAGE_DIFFING.take(&alice, PACKAGE_DIFFS).unwrap();
+        let busy = ask(alice.clone(), "package").await.unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "5");
+        let _theirs = [
+            PACKAGE_DIFFING.take(&bob, PACKAGE_DIFFS).unwrap(),
+            PACKAGE_DIFFING.take(&bob, PACKAGE_DIFFS).unwrap(),
+        ];
+        let anon = ask(Caller::anonymous(), "package").await.unwrap();
+        assert_eq!(anon.status(), StatusCode::SERVICE_UNAVAILABLE, "four held");
+        let by_path = ask(Caller::anonymous(), "path").await.unwrap();
+        assert_eq!(by_path.status(), StatusCode::OK);
+        drop(mine);
+        let again = ask(Caller::anonymous(), "package").await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK, "one given back");
     }
 }
