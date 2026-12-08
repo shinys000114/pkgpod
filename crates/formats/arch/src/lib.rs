@@ -494,7 +494,13 @@ impl Format for Arch {
                     "Where a repository is under the source: $repo/os/$arch (Arch Linux), $arch/$repo (Arch Linux ARM).",
                 ),
             ];
-            v.extend(pkgpod_engine::settings::mirror_common());
+            // No lag_alert_hours: the lag watch asks deb mirrors'
+            // upstreams alone how far ahead they are.
+            v.extend(
+                pkgpod_engine::settings::mirror_common()
+                    .into_iter()
+                    .filter(|f| f.name != "lag_alert_hours"),
+            );
             return v;
         }
         vec![
@@ -790,6 +796,26 @@ impl Format for Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its mirrors offer no lag_alert_hours, which nothing would read
+    /// (the lag watch asks deb mirrors' upstreams alone): set, it is
+    /// refused as a setting they do not have.
+    #[test]
+    fn mirror_settings_have_no_lag_alert_hours() {
+        let fields = Arch.settings(Kind::Mirror);
+        let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
+        for n in ["versions", "keep_versions", "keep_days"] {
+            assert!(names.contains(&n), "{n}: {names:?}");
+        }
+        assert!(!names.contains(&"lag_alert_hours"), "{names:?}");
+        let set = json!({"lag_alert_hours": 2});
+        let e = pkgpod_engine::settings::check(&fields, &set).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unknown setting \"lag_alert_hours\""),
+            "{e}"
+        );
+    }
 
     fn pkg(info: &str, compress: &str) -> Vec<u8> {
         let mut b = tar::Builder::new(Vec::new());

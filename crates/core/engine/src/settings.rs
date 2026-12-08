@@ -260,7 +260,9 @@ pub fn mirror_common() -> Vec<Field> {
 /// What every mirror keeps of its syncs, whatever its format: each
 /// sync's tree as a version where `versions` is on, and for how long;
 /// and how far behind its upstream it may fall before it is told as
-/// late. Formats whose mirrors have settings of their own add these.
+/// late (`lag_alert_hours`: the lag watch asks deb mirrors' upstreams
+/// alone, so the other formats leave it out). Formats whose mirrors
+/// have settings of their own add these.
 pub fn mirror_kept() -> Vec<Field> {
     vec![
         Field::bool(

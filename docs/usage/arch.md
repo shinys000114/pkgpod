@@ -40,6 +40,27 @@ stays signed by the old one until the end: clients add and sign
 `key.asc` again meanwhile, every key in it (as below; see [Rotating a
 key](deb.md#rotating-a-key)).
 
+Mirror, besides `description`, `urls` and `visibility`:
+
+| Setting | Console | Default | Meaning |
+| --- | --- | --- | --- |
+| `source` | Source | empty | The upstream: `http(s)://host/archlinux/` (its repositories below are followed through their databases: packages and databases) or `rsync://host/archlinux/` (the whole tree, ISOs too). |
+| `repos` | Repos | none | Repositories to mirror (http; needed there): `core`, `extra`, `multilib`. |
+| `architectures` | Architectures | none | Architectures (http; needed there): `x86_64`; `aarch64` for Arch Linux ARM. |
+| `layout` | Layout | `$repo/os/$arch` | Where a repository is under the source: `$repo/os/$arch` (Arch Linux), `$arch/$repo` (Arch Linux ARM). |
+| `schedule` | Schedule | empty | When to sync, as cron (`0 */6 * * *`); empty: only when asked. |
+| `prune` | Prune | false | Delete files upstream no longer lists (otherwise only reported). |
+| `max_delete` | Most deletions | 10000 | Delete nothing when more files than this would go. |
+| `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
+| `parallel` | Parallel | 8 | Parallel downloads (http). |
+| `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](deb.md#versions-of-a-mirror)). |
+| `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
+| `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
+
+A mirror has no `lag_alert_hours`, refused when set: the lag watch asks
+only deb mirrors' upstreams how far ahead they are ([mirror
+status](../operations.md#mirror-status-and-lag)).
+
 ## Creating a repository
 
 In the console (server admins): New repository, Arch. With the CLI:

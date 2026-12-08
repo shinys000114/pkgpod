@@ -47,6 +47,27 @@ is rotated to another, `key.asc` holds both keys and repomd.xml stays
 signed by the old one until the end: clients import `key.asc` again
 meanwhile (see [Rotating a key](deb.md#rotating-a-key)).
 
+Mirror, besides `description`, `urls` and `visibility`:
+
+| Setting | Console | Default | Meaning |
+| --- | --- | --- | --- |
+| `source` | Source | empty | The upstream: `http(s)://host/rocky/9/` (its repositories below are followed through their `repodata/`: packages and metadata) or `rsync://host/module/path/` (the whole tree, installer images too). |
+| `repos` | Repos | none | Repositories under an http(s) source, each a directory with `repodata/` (`BaseOS/x86_64/os`, `AppStream/x86_64/os`); empty: the source itself is one. |
+| `keyring` | Keyring | empty | The upstream's public key(s), armored; each `repodata/repomd.xml.asc` is checked against them (http). Empty: not checked. |
+| `allow_older` | Allow older | false | Take a `repomd.xml` older than the one served (an upstream that went back on purpose); otherwise that repository fails (http). |
+| `schedule` | Schedule | empty | When to sync, as cron (`0 */6 * * *`); empty: only when asked. |
+| `prune` | Prune | false | Delete files upstream no longer lists (otherwise only reported). |
+| `max_delete` | Most deletions | 10000 | Delete nothing when more files than this would go. |
+| `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
+| `parallel` | Parallel | 8 | Parallel downloads (http). |
+| `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](deb.md#versions-of-a-mirror)). |
+| `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
+| `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
+
+A mirror has no `lag_alert_hours`, refused when set: the lag watch asks
+only deb mirrors' upstreams how far ahead they are ([mirror
+status](../operations.md#mirror-status-and-lag)).
+
 ## Creating a repository
 
 In the console (server admins): New repository, RPM. With the CLI:

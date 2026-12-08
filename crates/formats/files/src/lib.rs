@@ -105,7 +105,9 @@ fn bool_of(v: &Value, k: &str) -> bool {
 }
 
 /// Settings of a files mirror, then what every mirror keeps of its
-/// syncs ([`pkgpod_engine::settings::mirror_kept`]).
+/// syncs ([`pkgpod_engine::settings::mirror_kept`]) but
+/// `lag_alert_hours`: the lag watch asks deb mirrors' upstreams alone
+/// how far ahead they are.
 pub fn mirror_settings() -> Vec<Field> {
     let mut v = vec![
         Field::address(
@@ -135,7 +137,11 @@ pub fn mirror_settings() -> Vec<Field> {
         Field::int("bwlimit", 0, "Bandwidth limit in KiB/s; 0: none.").at_most(u32::MAX as i64),
         Field::int("parallel", 4, "Listings and downloads at once (http).").at_most(1000),
     ];
-    v.extend(pkgpod_engine::settings::mirror_kept());
+    v.extend(
+        pkgpod_engine::settings::mirror_kept()
+            .into_iter()
+            .filter(|f| f.name != "lag_alert_hours"),
+    );
     v
 }
 
@@ -992,6 +998,26 @@ fn link(e: &mut Edit, path: &str, to: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its mirrors offer no lag_alert_hours, which nothing would read
+    /// (the lag watch asks deb mirrors' upstreams alone): set, it is
+    /// refused as a setting they do not have.
+    #[test]
+    fn mirror_settings_have_no_lag_alert_hours() {
+        let fields = Files.settings(Kind::Mirror);
+        let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
+        for n in ["versions", "keep_versions", "keep_days"] {
+            assert!(names.contains(&n), "{n}: {names:?}");
+        }
+        assert!(!names.contains(&"lag_alert_hours"), "{names:?}");
+        let set = json!({"lag_alert_hours": 2});
+        let e = pkgpod_engine::settings::check(&fields, &set).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unknown setting \"lag_alert_hours\""),
+            "{e}"
+        );
+    }
 
     #[test]
     fn numbers_out_of_range_are_refused() {

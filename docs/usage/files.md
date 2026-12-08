@@ -39,7 +39,10 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](#mirrors)). |
 | `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
 | `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
-| `lag_alert_hours` | Lag alert hours | 24 | No effect on a files mirror: the lag watch asks only deb mirrors' upstreams how far ahead they are ([mirror status](../operations.md#mirror-status-and-lag)). |
+
+A files mirror has no `lag_alert_hours`, refused when set: the lag
+watch asks only deb mirrors' upstreams how far ahead they are ([mirror
+status](../operations.md#mirror-status-and-lag)).
 
 Group: `members`, `deploy`, `reserve`, `block`, `release`, `description`,
 `urls`, `visibility` (see [Groups](#groups)).

@@ -461,3 +461,37 @@ fn ipk_feeds_with_opkg() {
     let (ok, out) = opkg("main", install);
     assert!(ok && out.ends_with("first"), "{out}");
 }
+
+/// Only deb mirrors are watched for lag: an rpm, arch, apk or files
+/// mirror has no lag_alert_hours, and one made or changed with it is
+/// refused as a setting it does not have.
+#[test]
+fn mirror_lag_alert_hours_is_deb_mirrors_alone() {
+    let s = Server::start();
+    let refused = |r: Result<String, String>| {
+        let e = r.unwrap_err();
+        assert!(e.contains("unknown setting \"lag_alert_hours\""), "{e}");
+    };
+    let source = "source=rsync://127.0.0.1:9/m/";
+    for (name, format) in [
+        ("rm", "rpm"),
+        ("am", "arch"),
+        ("km", "apk"),
+        ("fm", "files"),
+    ] {
+        let made = format!("repo create {name} -f {format} -k mirror -s {source}");
+        refused(s.try_pkgpod(&format!("{made} -s lag_alert_hours=2")));
+        s.pkgpod(&made);
+        refused(s.try_pkgpod(&format!("repo set {name} lag_alert_hours=2")));
+        let shown = s.json(&["repo", "show", name]);
+        assert!(
+            shown["settings"].get("lag_alert_hours").is_none(),
+            "{shown}"
+        );
+    }
+    s.mkrepo(&format!(
+        "dm -f deb -k mirror -s {source} -s lag_alert_hours=2"
+    ));
+    let shown = s.json(&["repo", "show", "dm"]);
+    assert_eq!(shown["settings"]["lag_alert_hours"], 2, "{shown}");
+}

@@ -649,7 +649,13 @@ impl Format for Rpm {
                     "Take a repomd.xml older than the one served (an upstream that went back on purpose); otherwise that repository fails (http).",
                 ),
             ];
-            v.extend(pkgpod_engine::settings::mirror_common());
+            // No lag_alert_hours: the lag watch asks deb mirrors'
+            // upstreams alone how far ahead they are.
+            v.extend(
+                pkgpod_engine::settings::mirror_common()
+                    .into_iter()
+                    .filter(|f| f.name != "lag_alert_hours"),
+            );
             return v;
         }
         vec![
@@ -884,6 +890,26 @@ mod tests {
 
     fn read(data: &[u8], time: i64) -> Result<Package> {
         read_package(data, data.len() as u64, Digest::of(data), time)
+    }
+
+    /// Its mirrors offer no lag_alert_hours, which nothing would read
+    /// (the lag watch asks deb mirrors' upstreams alone): set, it is
+    /// refused as a setting they do not have.
+    #[test]
+    fn mirror_settings_have_no_lag_alert_hours() {
+        let fields = Rpm.settings(Kind::Mirror);
+        let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
+        for n in ["versions", "keep_versions", "keep_days"] {
+            assert!(names.contains(&n), "{n}: {names:?}");
+        }
+        assert!(!names.contains(&"lag_alert_hours"), "{names:?}");
+        let set = json!({"lag_alert_hours": 2});
+        let e = pkgpod_engine::settings::check(&fields, &set).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unknown setting \"lag_alert_hours\""),
+            "{e}"
+        );
     }
 
     /// As createrepo_c wrote them for the fixtures (but the file time).

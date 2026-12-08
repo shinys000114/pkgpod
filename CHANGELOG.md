@@ -64,6 +64,8 @@ scripts see (each is described below):
   fields.
 - The console's `/` is the Overview; the list of repositories is at
   `/repos`.
+- An RPM, Arch, Alpine or files mirror has no `lag_alert_hours` (the
+  lag watch asks deb mirrors' upstreams alone): naming it is refused.
 
 Formats:
 
