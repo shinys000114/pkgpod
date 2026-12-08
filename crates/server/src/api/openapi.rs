@@ -2204,7 +2204,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "The versions.", array(sref("Version"))),
         op("get", "/api/v1/repos/{repo}/versions/{seq}", "version", "One version.")
             .reply(200, "The version.", sref("Version")),
-        op("get", "/api/v1/repos/{repo}/diff", "versions_diff", "Changes between versions ?from=&to=, by path, or with ?by=package by package.")
+        op("get", "/api/v1/repos/{repo}/diff", "versions_diff", "Changes between versions ?from=&to=, by path, or with ?by=package by package. Four diffs by package run at once, two for one client (every caller not logged in is one): another is answered 503 with Retry-After; a diff by path is never held back.")
             .query_required("from", "Number or label.")
             .query("to", string(), "Number or label; default: the current version.")
             .query("by", json!({"type": "string", "enum": ["path", "package"]}), "path (the default): the paths that changed; package: for each package and place, the versions one has and the other has not.")

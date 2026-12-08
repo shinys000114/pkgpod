@@ -15,7 +15,7 @@
 //! rotated since is followed and no old key is needed. So are a
 //! re-signed mirror's versions (one that keeps its syncs): the
 //! upstream's Release its version holds, checked against the keyring as
-//! the version was made ([`checked_releases`], recorded with it), so
+//! the version was made (`checked_releases()`, recorded with it), so
 //! that a keyring changed since (the upstream's key rotated, the old
 //! one dropped) still serves the syncs kept; one not recorded so is
 //! checked against the keyring as it is now.
@@ -233,7 +233,7 @@ impl Resigner {
     /// (`files`: its InRelease, Release and Release.gpg, those there):
     /// one the version recorded as checked as it was made (`checked`,
     /// by its sha256: the file its text is taken from, its InRelease
-    /// where there is one, [`checked_releases`]) is not checked again;
+    /// where there is one, `checked_releases()`) is not checked again;
     /// another is checked against `keyring` as the tree's are (a version
     /// made before the keyring was set, or whose files did not check
     /// then). Without its `Valid-Until`, signed with `key` as it is now,

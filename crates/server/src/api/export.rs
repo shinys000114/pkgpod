@@ -25,9 +25,9 @@
 //! the first byte (a large version's first byte comes once its table is
 //! made). The tar is written as it is sent, from a blocking task: a
 //! file of the store that cannot be read whole ends the answer in an
-//! error, never in a tar that looks whole. [`AT_ONCE`] exports run at
+//! error, never in a tar that looks whole. `AT_ONCE` exports run at
 //! once, half of them at most for one client (every caller not logged
-//! in being one, [`super::places`]); one more is answered 503.
+//! in being one, `places`); one more is answered 503.
 
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Read, Seek, Write};

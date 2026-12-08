@@ -8,16 +8,17 @@
 //! pages, settings and listeners, its signing keys' files, each hosted
 //! repository's current state tree (a line per entry, with when its
 //! catalog row came in) and the versions of its files it keeps, each
-//! proxy's cache rows, the names each repository has held. Not in a dump, on purpose: sessions, jobs and
-//! their logs, formats' state of their repositories (as OCI's uploads),
-//! webhook deliveries, publish tokens, proxies' upstream secrets (given
-//! again after an import), versions before the current one and the
-//! labels on them (a protected one only when asked: the export is
-//! refused otherwise), a mirror's versions and labels (of one that keeps
-//! its syncs), the paths that held each blob (an import holds
-//! those of the tree it takes in), the OIDC tokens exchanged (the API
-//! tokens trust rules gave), login locks, the server's own markers;
-//! API tokens, downloads and the audit log only when asked.
+//! proxy's cache rows, the names each repository has held. Not in a
+//! dump, on purpose: sessions, jobs and their logs, formats' state of
+//! their repositories (as OCI's uploads), webhook deliveries, publish
+//! tokens, proxies' upstream secrets (given again after an import),
+//! versions before the current one and the labels on them (a protected
+//! one only when asked: the export is refused otherwise), a mirror's
+//! versions and labels (of one that keeps its syncs), the paths that
+//! held each blob (an import holds those of the tree it takes in), the
+//! OIDC tokens exchanged and the API tokens trust rules gave for them,
+//! login locks, the server's own markers; API tokens, downloads and the
+//! audit log only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
