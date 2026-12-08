@@ -16,6 +16,11 @@
 //! over the changed indexes of the component together, and one that
 //! only some of them list is looked for in those that did not change.
 //!
+//! An index that gives a package's file by its SHA512 alone (Ubuntu's
+//! newest) is compared by that; the file's sha256, which a package of
+//! the diff is told by, is then the version's tree's, of the path the
+//! index gives.
+//!
 //! A large archive's indexes are tens of MiB each, so a diff is bounded
 //! ([`diff`]): at most [`MAX_DIFFERING`] packages differ, an index lists
 //! at most [`MAX_INDEX_PACKAGES`], and it is over within [`DIFF_TIME`];
@@ -39,9 +44,21 @@ use crate::bounded::{Line, read_line};
 const FORMS: [&str; 3] = [".xz", ".gz", ""];
 
 /// A package as an index lists it, of no place: its name, version,
-/// architecture where it names one, and its file's sha256 (a source
+/// architecture where it names one, and its file's sum (a source
 /// package's, its .dsc's).
-type Stanza = (String, String, Option<String>, Option<Digest>);
+type Stanza = (String, String, Option<String>, Option<FileSum>);
+
+/// A package's file as an index gives it: its sha256, else its SHA512
+/// and the file's path in the tree (its sha256 the tree's).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum FileSum {
+    Sha256(Digest),
+    Sha512 { sha512: String, path: String },
+}
+
+/// The sha256 of the file at a path of a version's tree, where there is
+/// one.
+type Lookup<'a> = &'a dyn Fn(&str) -> Result<Option<Digest>>;
 
 /// The most packages two versions may differ by, compared so: a diff of
 /// more is no list anyone reads through (the API shows the first 2000).
@@ -202,13 +219,15 @@ fn diff_within(
             continue;
         }
         bounds.in_time()?;
+        // Kept by the component's directories alone: a file its index
+        // gives by SHA512 is that content, whichever tree it is read of.
         let key = (ids, dir.clone());
         let lock = || FOUND.lock().unwrap_or_else(|e| e.into_inner());
         let kept = lock().get(&key);
         let found = match kept {
             Some(f) => f,
             None => {
-                let f = Arc::new(component(objects, store, &dir, ids, bounds)?);
+                let f = Arc::new(component(objects, store, &dir, ids, roots, bounds)?);
                 lock().put(key, f.clone());
                 f
             }
@@ -232,16 +251,25 @@ fn too_many(bounds: &Bounds) -> Error {
     ))
 }
 
-/// What versions of component `dir` (its directory in each, `ids`)
-/// differ by ([`diff`]).
+/// What versions of component `dir` (its directory in each, `ids`; of
+/// the trees `roots`) differ by ([`diff`]).
 fn component(
     objects: &Objects,
     store: &Store,
     dir: &str,
     ids: [Option<Digest>; 2],
+    roots: [&Digest; 2],
     bounds: &Bounds,
 ) -> Result<Found> {
     let place = dir.strip_prefix("dists/").unwrap_or(dir);
+    let sha256_of = |side: usize, path: &str| -> Result<Option<Digest>> {
+        bounds.in_time()?;
+        Ok(match objects.resolve(roots[side], path)? {
+            Some(Entry::Blob { sha256, .. }) => Some(sha256),
+            _ => None,
+        })
+    };
+    let (old, new): (Lookup, Lookup) = (&|p| sha256_of(0, p), &|p| sha256_of(1, p));
     let trees: Vec<Option<Arc<Tree>>> = ids
         .iter()
         .map(|id| id.map(|id| objects.get(&id)).transpose())
@@ -299,11 +327,11 @@ fn component(
         let [a, b] = sets;
         let gone: Vec<Stanza> = a.iter().filter(|s| !b.contains(*s)).cloned().collect();
         let came: Vec<Stanza> = b.iter().filter(|s| !a.contains(*s)).cloned().collect();
-        out[0].extend(listed(place, name, &gone));
-        out[1].extend(listed(place, name, &came));
-        if out[0].len() + out[1].len() > bounds.differing {
+        if out[0].len() + out[1].len() + gone.len() + came.len() > bounds.differing {
             return Err(too_many(bounds));
         }
+        out[0].extend(listed(place, name, &gone, old)?);
+        out[1].extend(listed(place, name, &came, new)?);
     }
     let [a, b] = all;
     let mut gone: BTreeSet<Stanza> = a.difference(&b).cloned().collect();
@@ -327,11 +355,11 @@ fn component(
     }
     let gone: Vec<Stanza> = gone.into_iter().collect();
     let came: Vec<Stanza> = came.into_iter().collect();
-    out[0].extend(listed(place, "binary-all", &gone));
-    out[1].extend(listed(place, "binary-all", &came));
-    if out[0].len() + out[1].len() > bounds.differing {
+    if out[0].len() + out[1].len() + gone.len() + came.len() > bounds.differing {
         return Err(too_many(bounds));
     }
+    out[0].extend(listed(place, "binary-all", &gone, old)?);
+    out[1].extend(listed(place, "binary-all", &came, new)?);
     Ok(out)
 }
 
@@ -404,27 +432,32 @@ fn read_index(
 /// The packages `stanzas` of the index of directory `dir`
 /// (`binary-<arch>` or `source`) of component `place`
 /// (`<dist>/<component>`): a binary one at its own architecture, else
-/// the directory's.
-fn listed(place: &str, dir: &str, stanzas: &[Stanza]) -> Vec<Indexed> {
+/// the directory's; one the index gives by SHA512 alone with the sha256
+/// `sha256_of` its path (of the tree the index is of).
+fn listed(place: &str, dir: &str, stanzas: &[Stanza], sha256_of: Lookup) -> Result<Vec<Indexed>> {
     let source = dir == "source";
     let own = dir.strip_prefix("binary-").unwrap_or(dir);
-    stanzas
-        .iter()
-        .map(|(name, version, arch, sha256)| {
-            let arch = match arch {
-                _ if source => "source".to_string(),
-                Some(a) => a.clone(),
-                None => own.to_string(),
-            };
-            Indexed {
-                place: format!("{place} {arch}"),
-                name: name.clone(),
-                version: version.clone(),
-                arch: Some(arch),
-                sha256: *sha256,
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(stanzas.len());
+    for (name, version, arch, sum) in stanzas {
+        let arch = match arch {
+            _ if source => "source".to_string(),
+            Some(a) => a.clone(),
+            None => own.to_string(),
+        };
+        let sha256 = match sum {
+            Some(FileSum::Sha256(d)) => Some(*d),
+            Some(FileSum::Sha512 { path, .. }) => sha256_of(path)?,
+            None => None,
+        };
+        out.push(Indexed {
+            place: format!("{place} {arch}"),
+            name: name.clone(),
+            version: version.clone(),
+            arch: Some(arch),
+            sha256,
+        });
+    }
+    Ok(out)
 }
 
 /// The package a paragraph of an index names, read a line at a time.
@@ -434,8 +467,13 @@ struct Para {
     version: Option<String>,
     arch: Option<String>,
     sha: Option<Digest>,
-    /// Inside a `Sources`' `Checksums-Sha256`.
-    sums: bool,
+    sha512: Option<String>,
+    /// Its file (`Filename`; a source package's .dsc, in `Directory`).
+    file: Option<String>,
+    dir: Option<String>,
+    /// Inside a `Sources`' `Checksums-Sha256` (256) or
+    /// `Checksums-Sha512` (512).
+    sums: Option<u16>,
 }
 
 impl Para {
@@ -443,15 +481,19 @@ impl Para {
     fn line(&mut self, line: &str, source: bool) {
         if line.starts_with([' ', '\t']) {
             let mut w = line.split_whitespace();
-            if self.sums
+            if let Some(sums) = self.sums
                 && let (Some(h), Some(_), Some(f)) = (w.next(), w.next(), w.next())
                 && f.ends_with(".dsc")
             {
-                self.sha = h.parse::<Digest>().ok();
+                match sums {
+                    256 => self.sha = h.parse::<Digest>().ok(),
+                    _ => self.sha512 = Some(h.to_ascii_lowercase()),
+                }
+                self.file = Some(f.to_string());
             }
             return;
         }
-        self.sums = false;
+        self.sums = None;
         let Some((k, v)) = line.split_once(':') else {
             return;
         };
@@ -461,16 +503,30 @@ impl Para {
             "version" => self.version = Some(v.to_string()),
             "architecture" if !source => self.arch = Some(v.to_string()),
             "sha256" if !source => self.sha = v.parse::<Digest>().ok(),
-            "checksums-sha256" if source => self.sums = true,
+            "sha512" if !source => self.sha512 = Some(v.to_ascii_lowercase()),
+            "filename" if !source => self.file = Some(v.to_string()),
+            "directory" if source => self.dir = Some(v.to_string()),
+            "checksums-sha256" if source => self.sums = Some(256),
+            "checksums-sha512" if source => self.sums = Some(512),
             _ => {}
         }
     }
 
     /// The paragraph's package ([`Stanza`]), the next one started; none
-    /// without a name and a version.
+    /// without a name and a version. Its file by its sha256 where the
+    /// index gives one, else by its SHA512 and path.
     fn take(&mut self) -> Option<Stanza> {
         let p = std::mem::take(self);
-        Some((p.name?, p.version?, p.arch, p.sha))
+        let path = match p.dir {
+            Some(d) => p.file.map(|f| format!("{d}/{f}")),
+            None => p.file,
+        };
+        let sum = match (p.sha, p.sha512, path) {
+            (Some(d), _, _) => Some(FileSum::Sha256(d)),
+            (None, Some(sha512), Some(path)) => Some(FileSum::Sha512 { sha512, path }),
+            _ => None,
+        };
+        Some((p.name?, p.version?, p.arch, sum))
     }
 }
 
@@ -730,6 +786,124 @@ mod tests {
         assert!(e.contains("more than 2 packages differ"), "{e}");
     }
 
+    /// Indexes that give files by SHA512 alone (Ubuntu's newest): a
+    /// package rebuilt (the same version, another SHA512) differs, its
+    /// sha256 each version's tree's of the path the index gives; a
+    /// source package's, its .dsc's.
+    #[test]
+    fn mirror_diff_reads_sha512_only_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(pkgpod_base::db::Db::open(&dir.path().join("t.db")).unwrap());
+        pkgpod_engine::schema::migrate(&db).unwrap();
+        let objects = Objects::new(db);
+        let store = Store::new(dir.path().join("store"));
+        let deb = "pool/main/h/hello/hello_1.0.0_amd64.deb";
+        let dsc = "pool/main/h/hello/hello_1.0.0.dsc";
+        let packages = |body: &str| {
+            let h = crate::hash::hash_bytes(body.as_bytes());
+            format!(
+                "Package: hello\nVersion: 1.0.0\nArchitecture: amd64\nFilename: {deb}\n\
+                 Size: {}\nSHA512: {}\n",
+                h.size, h.sha512
+            )
+        };
+        let sources = |body: &str| {
+            let h = crate::hash::hash_bytes(body.as_bytes());
+            format!(
+                "Package: hello\nVersion: 1.0.0\nChecksums-Sha512:\n {} {} hello_1.0.0.dsc\n\
+                 Directory: pool/main/h/hello\n",
+                h.sha512, h.size
+            )
+        };
+        let version = |body: &str| {
+            let (p, s) = (packages(body), sources(body));
+            let files = [
+                ("dists/tenacious/main/binary-amd64/Packages", p.as_str()),
+                ("dists/tenacious/main/source/Sources", s.as_str()),
+                (deb, body),
+                (dsc, body),
+            ];
+            tree(&objects, &store, &files)
+        };
+        let (a, b) = (version("hello 1.0.0"), version("hello 1.0.0 rebuilt"));
+        let far = Instant::now() + Duration::from_secs(600);
+        let bounds = Bounds {
+            differing: 100,
+            index_packages: 100,
+            deadline: far,
+        };
+        let changed: Vec<String> = objects
+            .diff(&a, &b)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        let [gone, came] = diff_within(&objects, &store, [&a, &b], &changed, &bounds).unwrap();
+        let sha = |body: &str| Some(Digest::of(body.as_bytes()));
+        let rows = |side: &[Indexed]| {
+            let mut v: Vec<(String, Option<Digest>)> =
+                side.iter().map(|p| (p.place.clone(), p.sha256)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            rows(&gone),
+            [
+                ("tenacious/main amd64".to_string(), sha("hello 1.0.0")),
+                ("tenacious/main source".to_string(), sha("hello 1.0.0")),
+            ]
+        );
+        assert_eq!(
+            rows(&came),
+            [
+                (
+                    "tenacious/main amd64".to_string(),
+                    sha("hello 1.0.0 rebuilt")
+                ),
+                (
+                    "tenacious/main source".to_string(),
+                    sha("hello 1.0.0 rebuilt")
+                ),
+            ]
+        );
+        // The same files listed by SHA256 in one and SHA512 in the
+        // other: their sha256 the same, the engine's diff says nothing
+        // changed.
+        let h = crate::hash::hash_bytes(b"hello 1.0.0");
+        let by256 = packages("hello 1.0.0").replace(
+            &format!("SHA512: {}", h.sha512),
+            &format!("SHA256: {}", h.sha256),
+        );
+        let c = tree(
+            &objects,
+            &store,
+            &[
+                ("dists/tenacious/main/binary-amd64/Packages", &by256),
+                (deb, "hello 1.0.0"),
+            ],
+        );
+        let d = tree(
+            &objects,
+            &store,
+            &[
+                (
+                    "dists/tenacious/main/binary-amd64/Packages",
+                    &packages("hello 1.0.0"),
+                ),
+                (deb, "hello 1.0.0"),
+            ],
+        );
+        let changed: Vec<String> = objects
+            .diff(&c, &d)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        let [gone, came] = diff_within(&objects, &store, [&c, &d], &changed, &bounds).unwrap();
+        assert_eq!(rows(&gone), rows(&came));
+        assert_eq!(gone[0].sha256, sha("hello 1.0.0"));
+    }
+
     /// An index's packages: a binary one at its own architecture (an
     /// `all` one in an architecture's index too), its .deb's sum; a
     /// source one at `source`, its .dsc's; a paragraph without a name or
@@ -742,7 +916,14 @@ mod tests {
              Description: hi\n there\n\nPackage: doc\nVersion: 2:1.1\n\
              Architecture: all\n\nPackage: broken\n\n"
         );
-        let got = listed("stable/main", "binary-amd64", &parse(&packages, false));
+        let none: Lookup = &|_| Ok(None);
+        let got = listed(
+            "stable/main",
+            "binary-amd64",
+            &parse(&packages, false),
+            none,
+        )
+        .unwrap();
         let want = [
             ("stable/main amd64", "hello", "1.0", "amd64", Some(&sum)),
             ("stable/main all", "doc", "2:1.1", "all", None),
@@ -761,7 +942,7 @@ mod tests {
             "Package: hello\nVersion: 1.0\nArchitecture: any\nChecksums-Sha256:\n \
              {sum} 10 hello_1.0.tar.xz\n {dsc} 20 hello_1.0.dsc\nFormat: 3.0 (native)\n"
         );
-        let got = listed("stable/main", "source", &parse(&sources, true));
+        let got = listed("stable/main", "source", &parse(&sources, true), none).unwrap();
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
             (got[0].place.as_str(), got[0].arch.as_deref()),

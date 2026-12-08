@@ -623,27 +623,46 @@ pub(crate) fn release_of(dir: &std::path::Path) -> Option<String> {
     }
 }
 
-/// The SHA256 lines of a Release: path -> (sha256, size).
+/// The SHA256 lines of a Release, or its SHA512 lines where it has no
+/// SHA256 table (Ubuntu's newest list SHA512 alone): path -> (hash,
+/// size), the hash's length saying which ([`sum_of`]).
 pub(crate) fn release_sums(text: &str) -> BTreeMap<String, (String, u64)> {
-    let mut out = BTreeMap::new();
-    let mut inside = false;
+    let mut tables: [BTreeMap<String, (String, u64)>; 2] = Default::default();
+    let (mut has_sha256, mut inside) = (false, None);
     for line in text.lines() {
         if !line.starts_with([' ', '\t']) {
-            inside = line.trim_end() == "SHA256:";
+            inside = ["SHA256:", "SHA512:"]
+                .iter()
+                .position(|t| line.trim_end() == *t);
+            has_sha256 |= inside == Some(0);
             continue;
         }
-        if !inside {
+        let Some(i) = inside else {
             continue;
-        }
+        };
         let mut w = line.split_whitespace();
         if let (Some(sha), Some(size), Some(path)) = (w.next(), w.next(), w.next()) {
-            out.insert(
+            tables[i].insert(
                 path.to_string(),
                 (sha.to_ascii_lowercase(), size.parse().unwrap_or(0)),
             );
         }
     }
-    out
+    let [sha256, sha512] = tables;
+    if has_sha256 { sha256 } else { sha512 }
+}
+
+/// The hash of `bytes` of the kind `sum` is ([`release_sums`]): its
+/// SHA512 where `sum` is one (128 hex digits), else its sha256.
+fn sum_of(sum: &str, bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    match sum.len() {
+        128 => sha2::Sha512::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        _ => Digest::of(bytes).hex(),
+    }
 }
 
 fn release_list(text: &str, field: &str) -> Vec<String> {
@@ -707,7 +726,7 @@ pub(crate) fn mirror_indexes(
                     let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
                     // Read in the middle of a sync: not what the
                     // Release says, so not kept under its sum.
-                    if Digest::of(&bytes).hex() != *sha {
+                    if sum_of(sha, &bytes) != *sha {
                         return Err(format!("{path} changed since its Release"));
                     }
                     unpack(&path, bytes)
@@ -1436,6 +1455,28 @@ mod tests {
         assert!(err.contains("larger than"), "{err}");
         let err = unpack_at_most("Packages", text.into_bytes(), n - 1).unwrap_err();
         assert!(err.contains("larger than"), "{err}");
+    }
+
+    /// A Release that lists SHA512 alone (Ubuntu's newest): its files
+    /// by those lines, each checked by its SHA512; one with both, by its
+    /// SHA256 lines.
+    #[test]
+    fn deps_release_sums_of_a_sha512_only_release() {
+        let packages = b"Package: hello\n";
+        let h = crate::hash::hash_bytes(packages);
+        let rel = format!(
+            "Origin: x\nSHA512:\n {} 15 main/binary-amd64/Packages\n",
+            h.sha512.to_uppercase()
+        );
+        let s = release_sums(&rel);
+        let (sha, size) = &s["main/binary-amd64/Packages"];
+        assert_eq!((sha, *size), (&h.sha512, 15));
+        assert_eq!(sum_of(sha, packages), h.sha512);
+        assert_ne!(sum_of(sha, b"Package: acme\n"), h.sha512);
+        assert_eq!(sum_of(&h.sha256, packages), h.sha256);
+        let both = format!("SHA256:\n {} 15 Packages\n{rel}", h.sha256);
+        assert_eq!(release_sums(&both)["Packages"].0, h.sha256);
+        assert_eq!(release_sums(&both).len(), 1);
     }
 
     #[test]
