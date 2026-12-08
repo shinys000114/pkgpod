@@ -837,3 +837,142 @@ fn apt_mirror_without_prune_keeps_what_upstream_dropped_unchecked() {
     assert!(!dest.join("dists/stable/Release").exists());
     assert_eq!(read(&dest.join(packages)), read(&up.root.join(packages)));
 }
+
+/// With prune off, an index the Release lists that the upstream no
+/// longer ships, an old copy of it here, costs one more index pass
+/// once: the state remembers it as the check marked it, and the syncs
+/// after keep it (warned of) without that pass while it is so. Changed
+/// here, it is checked and run for again; shipped again, it is
+/// received, checked and forgotten.
+#[test]
+fn apt_mirror_without_prune_remembers_an_index_upstream_no_longer_ships() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let state = dest.with_extension("state").join("unshipped.tsv");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.keyring = Some(keyring(&up));
+    m.delete = false;
+    ok(&m, &dest);
+    let plain = "dists/stable/main/binary-amd64/Packages";
+    let shipped = read(&up.root.join(plain));
+    std::fs::remove_file(up.root.join(plain)).unwrap();
+    std::fs::write(dest.join(plain), "an old index").unwrap();
+    let warned = format!(
+        "1 file(s) not as listed that the upstream no longer has are kept \
+         (prune is off) and not checked: {plain}"
+    );
+    let (r, _) = ok(&m, &dest);
+    assert_eq!((r.reruns, r.passes.len()), (1, 3), "{r:#?}");
+    assert_eq!(r.warnings, [warned.as_str()]);
+    let remembered = std::fs::read_to_string(&state).unwrap();
+    assert!(
+        remembered.ends_with(&format!("\t{plain}\n")),
+        "{remembered}"
+    );
+    for _ in 0..2 {
+        let (r, _) = ok(&m, &dest);
+        assert_eq!((r.reruns, r.passes.len()), (0, 2), "{r:#?}");
+        assert_eq!(r.warnings, [warned.as_str()]);
+    }
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), remembered);
+
+    // Changed here since the check marked it: checked again.
+    std::fs::write(dest.join(plain), "another old index").unwrap();
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 1, "{r:#?}");
+    assert_eq!(r.warnings, [warned.as_str()]);
+    assert_ne!(std::fs::read_to_string(&state).unwrap(), remembered);
+
+    // Shipped again: received and checked, and no longer remembered.
+    std::fs::write(up.root.join(plain), &shipped).unwrap();
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    assert!(r.warnings.is_empty(), "{r:#?}");
+    assert_eq!(read(&dest.join(plain)), shipped);
+    assert!(!state.exists());
+}
+
+fn inode(p: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap())
+}
+
+/// With hard links (the default), a file rsync makes a link of another
+/// it sent is received as much as that one: two pool files, links of
+/// one file upstream, that change between syncs are both received, so
+/// both are checked against their index; and an index that is a link
+/// of its by-hash file, found stale here and received again by the
+/// rerun either way, is checked again, not kept as one the upstream no
+/// longer ships.
+#[test]
+fn apt_mirror_takes_files_made_hard_links_as_received() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    let comps =
+        |deb: &std::path::PathBuf| [("main", vec![deb.clone()]), ("contrib", vec![deb.clone()])];
+    up.publish("stable", &["amd64"], &comps(&a));
+    let (main, contrib) = (up.pool_of("main", &a), up.pool_of("contrib", &a));
+    assert_eq!(inode(&up.root.join(&main)), inode(&up.root.join(&contrib)));
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.keyring = Some(keyring(&up));
+    m.delete = false;
+    assert!(m.hard_links);
+    let received = |r: &RsyncReport| -> Vec<String> {
+        let mut got: Vec<String> = r.passes.iter().flat_map(|p| p.received.clone()).collect();
+        got.retain(|f| f.starts_with("pool/"));
+        got.sort();
+        got
+    };
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(received(&r), [contrib.clone(), main.clone()], "{r:#?}");
+    assert_eq!(inode(&dest.join(&main)), inode(&dest.join(&contrib)));
+
+    // Another build under the same name: both links change.
+    std::thread::sleep(Duration::from_millis(1100));
+    let b = up.deb("aa", "1.0", "amd64", "b");
+    up.publish("stable", &["amd64"], &comps(&b));
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(received(&r), [contrib.clone(), main.clone()], "{r:#?}");
+    for p in [&main, &contrib] {
+        assert_eq!(read(&dest.join(p)), read(&b));
+    }
+
+    // An index and its by-hash file, one file upstream and here.
+    let index = "dists/stable/main/binary-amd64/Packages.gz";
+    let by_hash = format!(
+        "dists/stable/main/binary-amd64/by-hash/SHA256/{}",
+        pkgpod_base::Digest::of(&read(&up.root.join(index))).hex()
+    );
+    std::fs::create_dir_all(up.root.join(&by_hash).parent().unwrap()).unwrap();
+    std::fs::hard_link(up.root.join(index), up.root.join(&by_hash)).unwrap();
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(inode(&dest.join(index)), inode(&dest.join(&by_hash)));
+    assert!(r.warnings.is_empty(), "{r:#?}");
+    // Not what the Release lists here, its size and time kept: the
+    // check marks it, and the rerun receives it, sent or linked.
+    let good = read(&dest.join(index));
+    let t = std::fs::metadata(dest.join(index))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let mut bad = good.clone();
+    bad[good.len() - 1] ^= 1;
+    std::fs::write(dest.join(index), &bad).unwrap();
+    let f = std::fs::File::options().write(true).open(dest.join(index));
+    f.unwrap().set_modified(t).unwrap();
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 1, "{r:#?}");
+    assert!(r.passes[2].received.iter().any(|f| f == index), "{r:#?}");
+    assert!(r.warnings.is_empty(), "{r:#?}");
+    assert_eq!(read(&dest.join(index)), good);
+}

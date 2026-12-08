@@ -12,6 +12,9 @@
 //! changed meanwhile, or a check fails, pass 2 runs again, at most
 //! [`RERUNS`] times. Then, with a trace set,
 //! `project/trace/<host>` and `_hierarchy` are written ([`crate::trace`]).
+//! What a pass received is read from rsync's itemized output: a file
+//! sent (`>f`), or, with `hard_links`, a file made a link of another
+//! (`hf`), whose content may be new as well.
 //! `tree` mode is one pass with deletes, for plain trees such as cloud
 //! images.
 
@@ -154,7 +157,7 @@ pub struct Pass {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     /// The files it received (relative to the tree), as rsync itemized
-    /// them.
+    /// them: sent, or made a hard link of another file.
     #[serde(skip)]
     pub received: Vec<String>,
     /// How many files it asked for rsync said are not there (or
@@ -382,7 +385,12 @@ enum Checked {
 /// Release and Release.gpg it serves no more beside InRelease), or files
 /// a check found stale that the rerun did not receive again (an index
 /// the Release lists that the upstream no longer ships, an old copy of
-/// it here): kept as they are, they are told in a warning.
+/// it here): kept as they are, they are told in a warning. Those files
+/// are remembered in the state ([`UNSHIPPED`]): a later sync that finds
+/// one of them not as listed again, still as the check marked it (not
+/// received since), keeps it at once, without running pass 2 again for
+/// it, since its own pass 2 would have received it had the upstream
+/// shipped it again.
 fn checked(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -400,6 +408,9 @@ fn checked(
     // after did not receive again, without deletes: gone upstream, kept.
     let mut marked: Vec<String> = Vec::new();
     let mut unshipped: BTreeSet<String> = BTreeSet::new();
+    // Kept so by a sync before. With deletes, pass 2 deleted them.
+    let was = load_unshipped(ctx.state);
+    let mut remembered = if delete { HashMap::new() } else { was.clone() };
     for rerun in 0..=RERUNS {
         if rerun > 0 {
             report.reruns = rerun;
@@ -420,6 +431,10 @@ fn checked(
             .iter()
             .flat_map(|p| p.received.iter().map(String::as_str))
             .collect();
+        // Still as the check that marked them left them.
+        remembered.retain(|rel, at| {
+            !received.contains(rel.as_str()) && stamp_of(&ctx.dest.join(rel)) == Some(*at)
+        });
         // First, while it is quick to: checking a large tree may take
         // long, and an upstream that moved on meanwhile is no fault of
         // the tree.
@@ -428,6 +443,7 @@ fn checked(
         let again = read_again(m, ctx, &files)?;
         let mut problems: Vec<String> = again.error.into_iter().collect();
         let mut stale = Vec::new();
+        let mut waived = Vec::new();
         for f in again.changed {
             problems.push(format!("{f} changed upstream during the sync"));
             stale.push(f);
@@ -452,12 +468,15 @@ fn checked(
                 ctx,
                 &received,
                 &skip,
+                &|rel| remembered.contains_key(rel),
                 cache.as_deref_mut(),
                 &mut verified,
             )?;
-            (problems, stale) = (found.problems, found.stale);
+            (problems, stale, waived) = (found.problems, found.stale, found.waived);
         }
         if problems.is_empty() {
+            unshipped.extend(waived);
+            save_unshipped(ctx, &unshipped, &was);
             let mut kept: Vec<String> = kept.into_iter().collect();
             kept.sort();
             let unshipped: Vec<String> = unshipped.into_iter().collect();
@@ -617,6 +636,77 @@ struct Found {
     problems: Vec<String>,
     /// The files that are not what was listed (to receive again).
     stale: Vec<String>,
+    /// Index files not as listed that it was told to waive: kept, the
+    /// upstream no longer ships them.
+    waived: Vec<String>,
+}
+
+/// The state file of the files a sync of an apt tree without deletes
+/// found not as listed and the upstream no longer ships: a line each,
+/// its size, its time in nanoseconds (as the check that marked it stale
+/// left it) and its path in the tree, tab-separated.
+const UNSHIPPED: &str = "unshipped.tsv";
+
+/// A file's size and time (nanoseconds since 1970).
+type Stamp = (u64, i128);
+
+fn stamp_of(p: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
+    Some((
+        m.len(),
+        i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+    ))
+}
+
+/// The files [`UNSHIPPED`] names, with their stamps then; none without
+/// a state, or where it cannot be read.
+fn load_unshipped(state: Option<&Path>) -> HashMap<String, Stamp> {
+    let Some(text) = state.and_then(|s| std::fs::read_to_string(s.join(UNSHIPPED)).ok()) else {
+        return HashMap::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.splitn(3, '\t');
+            let (size, time) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+            Some((it.next()?.to_string(), (size, time)))
+        })
+        .collect()
+}
+
+/// Writes `files` (relative to the tree), as they are now, to
+/// [`UNSHIPPED`] where that is not what it said (`was`); none removes
+/// it. A file not written only costs a sync one more index pass: told
+/// in the log, not failed.
+fn save_unshipped(ctx: &Ctx, files: &BTreeSet<String>, was: &HashMap<String, Stamp>) {
+    let Some(state) = ctx.state else {
+        return;
+    };
+    let now: BTreeMap<&str, Stamp> = files
+        .iter()
+        .filter_map(|f| Some((f.as_str(), stamp_of(&ctx.dest.join(f))?)))
+        .collect();
+    if now.len() == was.len() && now.iter().all(|(f, at)| was.get(*f) == Some(at)) {
+        return;
+    }
+    let path = state.join(UNSHIPPED);
+    let written = if now.is_empty() {
+        std::fs::remove_file(&path)
+    } else {
+        let tmp = state.join(format!(".{UNSHIPPED}.{}.tmp", std::process::id()));
+        let text: String = now
+            .iter()
+            .map(|(f, (size, time))| format!("{size}\t{time}\t{f}\n"))
+            .collect();
+        std::fs::create_dir_all(state)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+    };
+    if let Err(e) = written {
+        (ctx.log)(&format!(
+            "the files kept unchecked were not remembered: {e}"
+        ));
+    }
 }
 
 /// Checks an apt tree as rsync left it: each dist's Release files (the
@@ -624,12 +714,15 @@ struct Found {
 /// Release alike), every index file there that its Release lists, and
 /// the files `received` in this run that its package lists name. The
 /// files `skip` names are taken as not there (a dist none of whose
-/// Release files is left is not checked).
+/// Release files is left is not checked); an index file not as listed
+/// that `waive` names is no problem, but [`Found::waived`].
+#[allow(clippy::too_many_arguments)]
 fn check_tree(
     m: &RsyncMirror,
     ctx: &Ctx,
     received: &HashSet<&str>,
     skip: &dyn Fn(&str) -> bool,
+    waive: &dyn Fn(&str) -> bool,
     cache: Option<&mut HashCache>,
     verified: &mut Verified,
 ) -> Result<Found, Error> {
@@ -678,6 +771,7 @@ fn check_tree(
     };
     let mut problems = Vec::new();
     let mut stale = Vec::new();
+    let mut waived = Vec::new();
     // Package lists checked: (path in the tree, its variant, Sources).
     let mut lists: Vec<(String, &str, bool)> = Vec::new();
     for d in find_dists(&ctx.dest.join("dists")) {
@@ -725,6 +819,10 @@ fn check_tree(
                 None => hashed(&at, entry.size, &entry.sha256)?,
                 Some(_) => entry.matches_file(&ctx.dest.join(&at), ctx.cancel)?,
             };
+            if !ok && waive(&at) {
+                waived.push(at);
+                continue;
+            }
             if !ok {
                 problems.push(format!("{at} is not what its Release lists"));
                 stale.push(at);
@@ -767,7 +865,11 @@ fn check_tree(
         .filter(|p| !p.starts_with("dists/") && !skip(p))
         .collect();
     if pool.is_empty() {
-        return Ok(Found { problems, stale });
+        return Ok(Found {
+            problems,
+            stale,
+            waived,
+        });
     }
     let mut want: HashMap<String, (u64, String)> = HashMap::new();
     for (at, ext, sources) in &lists {
@@ -818,7 +920,11 @@ fn check_tree(
             .map(|p| format!("{p} is not what its index lists")),
     );
     stale.extend(bad);
-    Ok(Found { problems, stale })
+    Ok(Found {
+        problems,
+        stale,
+        waived,
+    })
 }
 
 /// What [`read_again`] found.
@@ -981,7 +1087,10 @@ fn run_pass(
         "--delay-updates",
         "--no-motd",
         "--outbuf=L",
-        "--itemize-changes",
+        // Itemized, as --itemize-changes, but no " => <file>" after the
+        // path of a file made a hard link of another: a path that holds
+        // those characters could not be told from it.
+        "--out-format=%i %n",
         "--info=stats2",
         "--no-human-readable",
     ])
@@ -1042,12 +1151,7 @@ fn run_pass(
             let (stats, errors, received, missing) = (&stats, &errors, &received, &missing);
             s.spawn(move || {
                 for line in BufReader::new(r).lines().map_while(Result::ok) {
-                    // A file received: ">f" and nine more flags, a space,
-                    // its path.
-                    if !err
-                        && line.starts_with(">f")
-                        && let Some(path) = line.get(12..).filter(|_| line.get(11..12) == Some(" "))
-                    {
+                    if !err && let Some(path) = brought(&line) {
                         received.lock().unwrap().push(path.to_string());
                     }
                     let line = m.said(line);
@@ -1103,6 +1207,19 @@ fn run_pass(
         }
     }
     Ok(pass)
+}
+
+/// The file a line of a pass's itemized output says the pass brought
+/// to the tree (relative to it): one received, `>f` and nine more
+/// flags, a space, its path; or, with `--hard-links`, one made a link
+/// of another file (`hf`): its content is then that file's, which may
+/// be new too (the file rsync sent of a group of links, the others
+/// linked to it, as Debian's by-hash files are of their indexes).
+fn brought(line: &str) -> Option<&str> {
+    if !(line.starts_with(">f") || line.starts_with("hf")) || line.get(11..12) != Some(" ") {
+        return None;
+    }
+    line.get(12..).filter(|p| !p.is_empty())
 }
 
 /// Waits for rsync; on cancel sends its process group SIGTERM (then
@@ -1186,6 +1303,44 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+
+    /// What a pass brought to the tree, from its itemized lines: a file
+    /// received, and, with hard links, one made a link of another (its
+    /// content may be new, as rsync sends one file of a group of links);
+    /// not a directory, a symlink, a deletion or a line of its stats.
+    #[test]
+    fn mirror_pass_brought_files_received_and_relinked() {
+        for (line, path) in [
+            (
+                ">f+++++++++ pool/main/a/aa_1.0_amd64.deb",
+                Some("pool/main/a/aa_1.0_amd64.deb"),
+            ),
+            (
+                ">f.st...... dists/stable/InRelease",
+                Some("dists/stable/InRelease"),
+            ),
+            (
+                "hf+++++++++ pool/contrib/a/aa_1.0_amd64.deb",
+                Some("pool/contrib/a/aa_1.0_amd64.deb"),
+            ),
+            (
+                "hf..t...... dists/stable/main/binary-amd64/Packages.gz",
+                Some("dists/stable/main/binary-amd64/Packages.gz"),
+            ),
+            ("hf          by => hash", Some("by => hash")),
+            (">f+++++++++ a name with spaces", Some("a name with spaces")),
+            (".d..t...... dists/stable/", None),
+            ("cd+++++++++ pool/new/", None),
+            ("cL+++++++++ dists/latest", None),
+            ("*deleting   pool/main/o/old_1.0_all.deb", None),
+            (".f..t...... unchanged", None),
+            (">f+++++++++ ", None),
+            (">f", None),
+            ("Number of regular files transferred: 2", None),
+        ] {
+            assert_eq!(brought(line), path, "{line}");
+        }
+    }
 
     /// A stale file is marked a second before its time, with the
     /// nanoseconds of the marking: two markings of files of one time are
