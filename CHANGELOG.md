@@ -162,10 +162,13 @@ Formats:
   ones by those lists, mirrors by their dists' Contents files (with
   versions from their Packages), at most 200 hits in 20 seconds, four
   searches at once and two for one client, every caller who has not
-  logged in being one (another is answered 503 with `Retry-After`).
-  Packages uploaded before have no list until their dist is published
-  again: the first publish after the upgrade reads each of them once
-  (a stored file not of its sha256 is marked damaged, not listed).
+  logged in being one (another is answered 503 with `Retry-After`), a
+  mirror's Contents line past 64 KiB passed over. Packages uploaded
+  before have no list until their dist is published again: the first
+  publish after the upgrade reads each of them once (a stored file not
+  of its sha256 is marked damaged, not listed). A data.tar is listed
+  up to 8 GiB inflated, an xz one within 128 MiB of memory; a dist's
+  Contents files are built again only where their packages changed.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that

@@ -20,7 +20,7 @@
 //! packages' versions from its Packages indexes).
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,6 +29,7 @@ use pkgpod_base::store::Store;
 use pkgpod_engine::{Engine, RepoInfo, Result};
 use serde::Serialize;
 
+use crate::bounded::Line;
 use crate::deb::Listing;
 
 /// The side file of a package's blob that holds its files: their paths
@@ -54,42 +55,63 @@ pub fn keep(store: &Store, sha: &Digest, listing: &Listing) -> Result<()> {
     Ok(())
 }
 
-/// The files of package blob `sha`, a line each, or why there are none
-/// (not read, or not readable now); None where none was kept. A list
-/// that cannot be read now is told by the package's sha256 and the
-/// side file's path in the store, not by where the store lies on the
-/// disk.
-pub(crate) fn text_of(store: &Store, sha: &Digest) -> Option<std::result::Result<String, String>> {
+/// What a package blob's side file holds ([`read_kept`]).
+pub(crate) enum Kept {
+    /// Its files, a line each.
+    Files(String),
+    /// Why they were not read (a `no list:` side file).
+    Unlisted(String),
+    /// Why the side file cannot be read now, or is none that [`keep`]
+    /// wrote (cut short by a crash): it is read from the package again
+    /// ([`ensure`], [`for_contents`]).
+    Unreadable(String),
+}
+
+/// What package blob `sha`'s side file holds; None where it has none.
+/// A list that cannot be read now is told by the package's sha256 and
+/// the side file's path in the store, not by where the store lies on
+/// the disk.
+pub(crate) fn read_kept(store: &Store, sha: &Digest) -> Option<Kept> {
     let unread = |e: &dyn std::fmt::Display| {
         let side = store.side_path(sha, SIDE);
         let member = side.strip_prefix(store.root()).unwrap_or(&side);
-        format!(
+        Kept::Unreadable(format!(
             "the file list of package {} ({} in the store): {e}",
             sha.hex(),
             member.display()
-        )
+        ))
     };
     let data = match store.read_side(sha, SIDE) {
         Ok(Some(d)) => d,
         Ok(None) => return None,
-        Err(pkgpod_base::Error::IoAt { source, .. }) => return Some(Err(unread(&source))),
-        Err(e) => return Some(Err(unread(&e))),
+        Err(pkgpod_base::Error::IoAt { source, .. }) => return Some(unread(&source)),
+        Err(e) => return Some(unread(&e)),
     };
     if !data.starts_with(&[0x1f, 0x8b]) {
         let why = String::from_utf8_lossy(&data);
-        let why = why.trim();
-        return Some(Err(why
-            .strip_prefix("no list: ")
-            .unwrap_or(why)
-            .to_string()));
+        return Some(match why.trim().strip_prefix("no list:") {
+            Some(why) => Kept::Unlisted(why.trim().to_string()),
+            None if data.is_empty() => unread(&"empty"),
+            None => unread(&"not a list of files"),
+        });
     }
     let mut text = String::new();
     Some(
-        flate2::read::GzDecoder::new(&data[..])
-            .read_to_string(&mut text)
-            .map(|_| text)
-            .map_err(|e| unread(&e)),
+        match flate2::read::GzDecoder::new(&data[..]).read_to_string(&mut text) {
+            Ok(_) => Kept::Files(text),
+            Err(e) => unread(&e),
+        },
     )
+}
+
+/// The files of package blob `sha`, a line each, or why there are none
+/// (not read, or not readable now: [`read_kept`]); None where none was
+/// kept.
+pub(crate) fn text_of(store: &Store, sha: &Digest) -> Option<std::result::Result<String, String>> {
+    read_kept(store, sha).map(|k| match k {
+        Kept::Files(text) => Ok(text),
+        Kept::Unlisted(why) | Kept::Unreadable(why) => Err(why),
+    })
 }
 
 /// The files of package blob `sha` ([`Listing`]); None where none were
@@ -99,14 +121,21 @@ pub fn files_of(store: &Store, sha: &Digest) -> Option<Listing> {
     text_of(store, sha).map(|t| t.map(|t| t.lines().map(String::from).collect()))
 }
 
+/// The length of package blob `sha`'s side file, where it has one: an
+/// empty one, which a crash may leave of one being written, is none.
+pub(crate) fn side_len(store: &Store, sha: &Digest) -> Option<u64> {
+    let m = std::fs::metadata(store.side_path(sha, SIDE)).ok()?;
+    (!m.is_file() || m.len() > 0).then_some(m.len())
+}
+
 /// Makes sure package blob `sha` has its files kept: read from the
-/// package in the store where none were. Nothing is kept of a blob the
-/// store does not have, has marked damaged, or cannot read now; one
-/// whose bytes, read through, are not of its sha256 is marked damaged
-/// instead (as a check marks it), so that the copy that replaces it is
-/// read.
+/// package in the store where none were ([`side_len`]). Nothing is kept
+/// of a blob the store does not have, has marked damaged, or cannot read
+/// now (an error of the disk: read again next time); one whose bytes,
+/// read through, are not of its sha256 is marked damaged instead (as a
+/// check marks it), so that the copy that replaces it is read.
 pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
-    if store.side_path(sha, SIDE).exists() || store.damaged(sha) {
+    if side_len(store, sha).is_some() || store.damaged(sha) {
         return Ok(());
     }
     let path = store.path(sha);
@@ -115,6 +144,7 @@ pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
     };
     let (listing, got) = match crate::deb::read_deb_listed(BufReader::new(f)) {
         Ok((info, l)) => (l, info.hashes.sha256),
+        Err(e) if of_the_disk(&e) => return Ok(()),
         // Not read as a package (a damaged blob often is not): hashed
         // alone.
         Err(e) => {
@@ -132,6 +162,37 @@ pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
         return Ok(());
     }
     keep(store, sha, &listing)
+}
+
+/// Whether reading a package failed on the disk under it (an error of
+/// the system's), not on its bytes: a later read may get past it.
+fn of_the_disk(e: &crate::Error) -> bool {
+    match e {
+        crate::Error::Io(e) | crate::Error::IoAt { source: e, .. } => e.raw_os_error().is_some(),
+        _ => false,
+    }
+}
+
+/// The files of package blob `sha` a dist's Contents lists: those kept
+/// ([`ensure`]); where its side file cannot be read (cut short by a
+/// crash), read from the package again, once. None: it has no list.
+pub(crate) fn for_contents(store: &Store, sha: &Digest) -> Result<Option<String>> {
+    match read_kept(store, sha) {
+        Some(Kept::Files(text)) => return Ok(Some(text)),
+        Some(Kept::Unlisted(_)) => return Ok(None),
+        Some(Kept::Unreadable(_)) => {
+            let side = store.side_path(sha, SIDE);
+            if side.is_file() {
+                let _ = std::fs::remove_file(&side);
+            }
+        }
+        None => {}
+    }
+    ensure(store, sha)?;
+    Ok(match read_kept(store, sha) {
+        Some(Kept::Files(text)) => Some(text),
+        _ => None,
+    })
 }
 
 /// A package's name as a Contents file qualifies it: `<section>/<name>`
@@ -209,9 +270,16 @@ pub struct Search<'a> {
     pub late: bool,
 }
 
-/// How many lines of a Contents file are read between looks at the
-/// clock.
+/// How many lines, or bytes, of a Contents file are read between looks
+/// at the clock.
 const LINES_PER_LOOK: u32 = 8192;
+const BYTES_PER_LOOK: u64 = 4 << 20;
+/// The longest line of a Contents file read: a path (4 KiB at most) and
+/// the packages that hold it. A longer one is passed over.
+const MAX_LINE: usize = 64 << 10;
+/// The most of a Contents file read, uncompressed: Debian's largest
+/// inflate to around a gigabyte. What follows is not looked through.
+const MAX_CONTENTS: u64 = 4 << 30;
 
 impl<'a> Search<'a> {
     /// A search of the paths `matches` takes (relative, as Contents
@@ -393,8 +461,10 @@ impl<'a> Search<'a> {
     /// Reads Contents file `file` (compressed as `ext` says) of mirror
     /// `r`'s dist `d`, of component `comp` (None: of every one, each
     /// package's from its qualified name) and architecture `arch`. One
-    /// that stops being readable (changed by a sync) is read so far.
-    /// False once the search is done.
+    /// that stops being readable (changed by a sync) is read so far, one
+    /// larger than [`MAX_CONTENTS`] up to there; a line longer than
+    /// [`MAX_LINE`] is passed over (the clock looked at as it is). False
+    /// once the search is done.
     fn contents_file(
         &mut self,
         r: &RepoInfo,
@@ -409,21 +479,33 @@ impl<'a> Search<'a> {
         };
         let inner: Box<dyn Read> = match ext {
             ".gz" => Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(f))),
-            ".xz" => Box::new(liblzma::read::XzDecoder::new(BufReader::new(f))),
+            ".xz" => match crate::bounded::xz(BufReader::new(f)) {
+                Ok(x) => Box::new(x),
+                Err(_) => return true,
+            },
             _ => Box::new(f),
         };
-        let mut lines = BufReader::with_capacity(256 << 10, inner);
+        let mut lines = BufReader::with_capacity(256 << 10, inner.take(MAX_CONTENTS));
         let mut line = Vec::new();
-        let mut n = 0u32;
+        let (mut n, mut looked) = (0u32, 0u64);
         loop {
-            line.clear();
-            match lines.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => return true,
-                Ok(_) => {}
+            let read = {
+                let mut late = || self.is_late();
+                crate::bounded::read_line(&mut lines, &mut line, MAX_LINE, &mut late)
+            };
+            match read {
+                Ok(Line::End) | Err(_) => return true,
+                Ok(Line::Stopped) => return false,
+                Ok(Line::Long) => continue,
+                Ok(Line::Whole) => {}
             }
             n += 1;
-            if n.is_multiple_of(LINES_PER_LOOK) && self.done() {
-                return false;
+            let at = MAX_CONTENTS - lines.get_ref().limit();
+            if n.is_multiple_of(LINES_PER_LOOK) || at - looked >= BYTES_PER_LOOK {
+                looked = at;
+                if self.done() {
+                    return false;
+                }
             }
             let Some((path, pkgs)) = split_line(&line) else {
                 continue;
@@ -630,6 +712,49 @@ mod tests {
             assert_eq!(s.hits[0].version, version);
             assert_eq!(s.late, version.is_empty());
         }
+    }
+
+    /// A mirror's Contents line longer than the bound is passed over, the
+    /// lines after it read; a deadline that passes inside it stops the
+    /// search there, late.
+    #[test]
+    fn contents_mirror_lines_past_the_bound_are_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = RepoInfo {
+            id: 1,
+            name: "debian".into(),
+            format: "deb".into(),
+            kind: pkgpod_engine::Kind::Mirror,
+            storage: "main".into(),
+            storage_path: dir.path().into(),
+            settings: serde_json::json!({}),
+            current: None,
+            created: 0,
+        };
+        let at = r.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(at.join("main")).unwrap();
+        let text = format!(
+            "usr/bin/{} misc/acme\nusr/bin/hello utils/hello\n",
+            "a".repeat(MAX_LINE)
+        );
+        let file = at.join("main/Contents-amd64.gz");
+        std::fs::write(&file, crate::index::gzip(text.as_bytes()).unwrap()).unwrap();
+        let release = "SHA256:\n 00 1 main/Contents-amd64.gz\n";
+        std::fs::write(at.join("Release"), release).unwrap();
+        let any = |_: &str| true;
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let mut s = Search::new(&any, None, None, 10, later);
+        s.mirror(&r).unwrap();
+        let paths: Vec<(&str, &str)> = s
+            .hits
+            .iter()
+            .map(|h| (h.path.as_str(), h.package.as_str()))
+            .collect();
+        assert_eq!(paths, [("usr/bin/hello", "hello")]);
+        assert!(!s.late);
+        let mut s = Search::new(&any, None, None, 10, Instant::now());
+        assert!(!s.contents_file(&r, "stable", Some("main"), "amd64", &file, ".gz"));
+        assert!(s.hits.is_empty() && s.late);
     }
 
     /// ensure() keeps the files of a package whose bytes are of its

@@ -522,7 +522,8 @@ fn unpack_at_most(name: &str, bytes: Vec<u8>, max: u64) -> std::result::Result<S
     let big = || format!("{name}: larger than {max} bytes uncompressed");
     let mut out = String::new();
     let r = if name.ends_with(".xz") {
-        liblzma::read::XzDecoder::new(&bytes[..])
+        crate::bounded::xz(&bytes[..])
+            .map_err(|e| format!("{name}: {e}"))?
             .take(max + 1)
             .read_to_string(&mut out)
     } else if name.ends_with(".gz") {

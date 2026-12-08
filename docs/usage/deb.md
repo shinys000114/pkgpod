@@ -295,17 +295,23 @@ under `dists/` or `pool/`, `key.asc` itself, and paths with empty,
 
 As a `.deb` is uploaded, pkgpod reads the paths of its data.tar (what
 is not a directory) and keeps them beside the package in the store,
-for its dists' Contents files and the search below. A package whose
-data.tar is compressed otherwise than gzip, xz or zstd (bzip2, lzma),
-holds more than a million files or 64 MiB of paths, or does not read
-as a tar, is taken all the same, without a list (the upload says so);
-it is then in no Contents file and not found.
+for its dists' Contents files and the search below. The upload
+inflates its data.tar to do so while the repository takes no other
+change: about a minute for 8 GiB. A package whose data.tar is
+compressed otherwise than gzip, xz or zstd (bzip2, lzma), inflates to
+more than 8 GiB, needs more than 128 MiB of memory to decompress (an
+xz dictionary larger than `xz -9`'s), holds more than a million files
+or 64 MiB of paths, or does not read as a tar, is taken all the same,
+without a list (the upload says so); it is then in no Contents file
+and not found. The same package uploaded again is not read again.
 
 Each dist publishes `<component>/Contents-<arch>.gz` for every
 architecture it publishes (and `all`), listed in its Release, as
 Debian's archive does: a line for each file, its path and the packages
 that hold it (`<section>/<name>`), architecture-independent packages
-in every architecture's file as in `Packages`. apt-file reads them:
+in every architecture's file as in `Packages`. A version builds only
+those whose packages changed (or their lists: one read again); the
+others are the previous version's. apt-file reads them:
 
 ```sh
 sudo apt install apt-file && sudo apt update
@@ -341,7 +347,10 @@ mirrors, by name, at most 200 hits and 20 seconds (the versions from
 once, two of them at most for one client (a user; every caller who has
 not logged in is one together, so they never hold every place): another
 is answered 503 with `Retry-After`.
-Mirrors' installer (udeb) Contents are not searched.
+Mirrors' installer (udeb) Contents are not searched. A mirror's
+Contents file is read to 4 GiB uncompressed, a line longer than 64
+KiB passed over, an xz one needing more than 128 MiB of memory not at
+all.
 
 ```sh
 pkgpod contents usr/bin/hello

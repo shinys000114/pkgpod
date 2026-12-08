@@ -227,7 +227,12 @@ pub fn release_text(
 
 /// gzip at the best level, as an index member.
 pub fn gzip(data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gzip_at(data, flate2::Compression::best().level())
+}
+
+/// gzip at `level` (0-9).
+pub fn gzip_at(data: &[u8], level: u32) -> Result<Vec<u8>, Error> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
     e.write_all(data)?;
     Ok(e.finish()?)
 }

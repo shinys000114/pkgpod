@@ -1008,3 +1008,98 @@ fn contents_of_a_dist_by_architecture_and_of_packages_kept_before() {
     assert!(side.is_file());
     assert_eq!(contents("amd64").len(), 2, "{:?}", contents("amd64"));
 }
+
+/// The lines of dist noble's Contents file of `arch`, white space
+/// folded.
+fn contents_of(f: &Fx, arch: &str) -> Vec<String> {
+    let gz = f
+        .served(&format!("dists/noble/main/Contents-{arch}.gz"))
+        .unwrap();
+    let mut text = String::new();
+    use std::io::Read as _;
+    flate2::read::GzDecoder::new(&gz[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    text.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A version builds only the Contents files whose packages, or their
+/// lists, changed: the others are the previous version's (a list
+/// changed in place without its length is not seen), and one built
+/// again reads the lists as they are now.
+#[test]
+fn contents_are_built_again_only_where_their_packages_changed() {
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64", "arm64"]}),
+    )
+    .unwrap();
+    let hello = build_deb(f.dir.path(), "hello", "1.0.0", "amd64", "xz", "");
+    let tool = build_deb(f.dir.path(), "tool", "1.0.0", "all", "gzip", "");
+    f.upload(&hello, json!({})).unwrap();
+    f.upload(&tool, json!({})).unwrap();
+    let both = [
+        "usr/share/hello/marker misc/hello",
+        "usr/share/tool/marker misc/tool",
+    ];
+    assert_eq!(contents_of(&f, "amd64"), both);
+    let r = f.e.repo("ppa").unwrap();
+    let sha = r.store().put_file(&hello).unwrap().0;
+    let side = r.store().side_path(&sha, pkgpod_deb::contents::SIDE);
+    let len = std::fs::metadata(&side).unwrap().len() as usize;
+    // hello's list said otherwise, at the same length: amd64's Contents
+    // is not built again for a package of arm64.
+    let same = format!("no list: {}\n", "x".repeat(len - 10));
+    std::fs::write(&side, &same).unwrap();
+    let world = build_deb(f.dir.path(), "world", "1.0.0", "arm64", "gzip", "");
+    f.upload(&world, json!({})).unwrap();
+    assert_eq!(contents_of(&f, "amd64"), both);
+    assert_eq!(
+        contents_of(&f, "arm64"),
+        [
+            "usr/share/tool/marker misc/tool",
+            "usr/share/world/marker misc/world"
+        ]
+    );
+    // Of another length: built again, of the list as it is.
+    std::fs::write(&side, "no list: gone\n").unwrap();
+    let acme = build_deb(f.dir.path(), "acme", "1.0.0", "arm64", "gzip", "");
+    f.upload(&acme, json!({})).unwrap();
+    assert_eq!(
+        contents_of(&f, "amd64"),
+        ["usr/share/tool/marker misc/tool"]
+    );
+}
+
+/// A list cut short (empty, or not whole, as a crash may leave one) is
+/// read from the package again: an empty one as the dist is published,
+/// one that cannot be read as its Contents is built.
+#[test]
+fn contents_lists_cut_short_are_read_again() {
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64"]}),
+    )
+    .unwrap();
+    let hello = build_deb(f.dir.path(), "hello", "1.0.0", "amd64", "xz", "");
+    f.upload(&hello, json!({})).unwrap();
+    let r = f.e.repo("ppa").unwrap();
+    let sha = r.store().put_file(&hello).unwrap().0;
+    let side = r.store().side_path(&sha, pkgpod_deb::contents::SIDE);
+    let listed = Some(Ok(vec!["usr/share/hello/marker".to_string()]));
+    for (cut, next) in [(&b""[..], "tool"), (&[0x1f, 0x8b, 8, 0][..], "acme")] {
+        std::fs::write(&side, cut).unwrap();
+        let deb = build_deb(f.dir.path(), next, "1.0.0", "all", "gzip", "");
+        f.upload(&deb, json!({})).unwrap();
+        assert_eq!(pkgpod_deb::contents::files_of(&r.store(), &sha), listed);
+        let lines = contents_of(&f, "amd64");
+        assert!(
+            lines.contains(&"usr/share/hello/marker misc/hello".to_string()),
+            "{lines:?}"
+        );
+    }
+}

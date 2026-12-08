@@ -120,7 +120,8 @@ pub type Listing = std::result::Result<Vec<String>, String>;
 /// Reads a `.deb` from any reader (consumed to the end), and lists the
 /// files of its data.tar on the way ([`Listing`]). A data.tar not
 /// listed is no error: the package is read as [`read_deb_from`] reads
-/// it.
+/// it. An error of the reader itself (of the disk under it, which a
+/// later read may get past) is the read's, not the list's.
 pub fn read_deb_listed<R: Read>(r: R) -> Result<(DebInfo, Listing), Error> {
     let (info, files) = read_deb_inner(r, true)?;
     Ok((
@@ -156,7 +157,11 @@ fn read_deb_inner<R: Read>(r: R, list: bool) -> Result<(DebInfo, Option<Listing>
             }
             _ if list && (id == "data.tar" || id.starts_with("data.tar.")) => {
                 let compression = id.strip_prefix("data.tar").unwrap_or_default();
-                files = Some(list_data_tar(compression, &mut entry));
+                files = Some(match list_data_tar(compression, &mut entry) {
+                    Ok(files) => Ok(files),
+                    Err(NotListed::Bytes(why)) => Err(why),
+                    Err(NotListed::Disk(e)) => return Err(e.into()),
+                });
                 // What the listing left (it stops at a problem, or at
                 // the end of the tar) goes to the hasher.
                 io::copy(&mut entry, &mut io::sink())?;
@@ -284,7 +289,7 @@ fn decompressor<'a, R: Read + 'a>(ext: &str, r: R) -> Result<Box<dyn Read + 'a>,
     Ok(match ext {
         "" => Box::new(r),
         ".gz" => Box::new(flate2::read::GzDecoder::new(r)),
-        ".xz" => Box::new(liblzma::read::XzDecoder::new(r)),
+        ".xz" => Box::new(crate::bounded::xz(r)?),
         ".zst" => Box::new(zstd::stream::read::Decoder::new(r)?),
         other => {
             return Err(Error::Format(format!(
@@ -303,20 +308,51 @@ const MAX_FILES: usize = 1_000_000;
 /// path is at most 4096 bytes; a pax header may hold more, its xattrs).
 const MAX_EXTENSION: u64 = 1 << 20;
 /// Most bytes data.tar is read to, uncompressed: a package that inflates
-/// to more is not listed.
-const MAX_DATA_TAR: u64 = 64 << 30;
+/// to more is not listed. It is read as it is uploaded, while the
+/// repository takes no other change: Debian's largest packages inflate
+/// to a few GiB, and reading 8 takes about a minute.
+const MAX_DATA_TAR: u64 = 8 << 30;
+
+/// Why data.tar was not listed ([`list_data_tar`]).
+#[derive(Debug)]
+enum NotListed {
+    /// Its bytes: why ([`Listing`]).
+    Bytes(String),
+    /// The disk under them (an error of the system's), which a later
+    /// read may get past.
+    Disk(io::Error),
+}
+
+impl From<String> for NotListed {
+    fn from(why: String) -> Self {
+        NotListed::Bytes(why)
+    }
+}
+
+impl From<&str> for NotListed {
+    fn from(why: &str) -> Self {
+        NotListed::Bytes(why.to_string())
+    }
+}
 
 /// The files of data.tar (compressed as `ext` says) as [`Listing`]
 /// says, or why not. Its entries are read raw, so that a GNU long name
 /// or a pax header is read only so far ([`MAX_EXTENSION`]) whatever size
 /// it claims; each names the entry after it.
-fn list_data_tar(ext: &str, r: impl Read) -> Listing {
+fn list_data_tar(ext: &str, r: impl Read) -> Result<Vec<String>, NotListed> {
     if !matches!(ext, "" | ".gz" | ".xz" | ".zst") {
-        return Err(format!("data.tar{ext} is not read"));
+        return Err(format!("data.tar{ext} is not read").into());
     }
-    let r = decompressor(ext, r).map_err(|e| e.to_string())?;
+    let bad = |e: io::Error| match e.raw_os_error() {
+        Some(_) => NotListed::Disk(e),
+        None => NotListed::Bytes(format!("data.tar: {e}")),
+    };
+    let r = match decompressor(ext, r) {
+        Ok(r) => r,
+        Err(Error::Io(e)) => return Err(bad(e)),
+        Err(e) => return Err(e.to_string().into()),
+    };
     let mut tar = tar::Archive::new(r.take(MAX_DATA_TAR + 1));
-    let bad = |e: io::Error| format!("data.tar: {e}");
     let mut out = Vec::new();
     let mut listed = 0u64;
     // The name the last extension gave the next entry.
@@ -324,7 +360,7 @@ fn list_data_tar(ext: &str, r: impl Read) -> Listing {
     for entry in tar.entries().map_err(bad)?.raw(true) {
         let mut entry = entry.map_err(bad)?;
         let kind = entry.header().entry_type();
-        let mut extension = || -> std::result::Result<Vec<u8>, String> {
+        let mut extension = || -> std::result::Result<Vec<u8>, NotListed> {
             let mut v = Vec::new();
             (&mut entry)
                 .take(MAX_EXTENSION + 1)
@@ -385,16 +421,14 @@ fn list_data_tar(ext: &str, r: impl Read) -> Listing {
             return Err(format!(
                 "more than {MAX_FILES} files or {} MiB of paths",
                 MAX_LISTED >> 20
-            ));
+            )
+            .into());
         }
         out.push(path.to_string());
     }
     // Cut at the bound, the tar may seem to end there.
     if tar.into_inner().limit() == 0 {
-        return Err(format!(
-            "data.tar inflates to more than {} GiB",
-            MAX_DATA_TAR >> 30
-        ));
+        return Err(format!("data.tar inflates to more than {} GiB", MAX_DATA_TAR >> 30).into());
     }
     out.sort();
     out.dedup();
@@ -652,10 +686,14 @@ mod tests {
         // read: no list, and why.
         let big = vec![b'n'; (MAX_EXTENSION + 2) as usize];
         let t = tar_of(&[("././@LongLink", tar::EntryType::GNULongName, &big)]);
-        let err = list_data_tar("", &t[..]).unwrap_err();
+        let why = |r: Result<Vec<String>, NotListed>| match r.unwrap_err() {
+            NotListed::Bytes(why) => why,
+            NotListed::Disk(e) => panic!("{e}"),
+        };
+        let err = why(list_data_tar("", &t[..]));
         assert!(err.contains("larger than 1 MiB"), "{err}");
         assert_eq!(
-            list_data_tar(".bz2", &t[..]).unwrap_err(),
+            why(list_data_tar(".bz2", &t[..])),
             "data.tar.bz2 is not read"
         );
         // In a package: listed, or the package read all the same.
@@ -672,6 +710,54 @@ mod tests {
         let (info, files) = read_deb_listed(&ar[..]).unwrap();
         assert_eq!(info.hashes.size, ar.len() as u64);
         assert_eq!(files.unwrap_err(), "data.tar.bz2 is not read");
+    }
+
+    /// A reader that fails as a disk does once `left` bytes are read.
+    struct Failing<'a> {
+        data: &'a [u8],
+        left: usize,
+    }
+
+    impl Read for Failing<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            let n = buf.len().min(self.left).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    /// A listing that fails on the disk under the package fails the
+    /// read (a later one may list it); one that fails on its bytes is
+    /// the package's: read, without a list.
+    #[test]
+    fn contents_listing_fails_on_the_disk_not_on_the_bytes() {
+        let control = tar_of(&[(
+            "./control",
+            tar::EntryType::Regular,
+            b"Package: x\nVersion: 1\nArchitecture: all\n",
+        )]);
+        let data = tar_of(&[("./usr/bin/x", tar::EntryType::Regular, &[b'x'; 4096])]);
+        let binary: (&str, &[u8]) = ("debian-binary", b"2.0\n");
+        let ar = ar_of(&[binary, ("control.tar", &control), ("data.tar", &data)]);
+        let at = ar.len() - 1024;
+        let err = read_deb_listed(Failing {
+            data: &ar,
+            left: at,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(e) if e.raw_os_error() == Some(5)),
+            "{err}"
+        );
+        let ar = ar_of(&[binary, ("control.tar", &control), ("data.tar.xz", b"no xz")]);
+        let (info, files) = read_deb_listed(&ar[..]).unwrap();
+        assert_eq!(info.name(), "x");
+        assert!(files.unwrap_err().starts_with("data.tar: "));
     }
 
     #[test]

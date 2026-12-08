@@ -49,7 +49,8 @@ use time::OffsetDateTime;
 use crate::control::parse_paragraph;
 use crate::hash::{Hashes, hash_bytes};
 use crate::index::{
-    IndexFile, IndexPackage, ReleaseMeta, component_release, gzip, packages_text, release_text, xz,
+    IndexFile, IndexPackage, ReleaseMeta, component_release, gzip, gzip_at, packages_text,
+    release_text, xz,
 };
 use crate::pool::{Layout, pool_dir};
 use crate::version;
@@ -787,9 +788,23 @@ impl Deb {
     }
 
     fn ingest_deb(&self, cx: &Cx, up: &Upload, p: &Value, e: &mut Edit) -> Result<String> {
+        use crate::contents::Kept;
+        // Its files, beside it in the store (for its dists' Contents and
+        // the search of files): listed from its data.tar as it is read,
+        // unless kept already (the same package uploaded before).
+        let (kept, why_not) = match crate::contents::read_kept(cx.store, &up.sha256) {
+            Some(Kept::Files(_)) => (true, None),
+            Some(Kept::Unlisted(why)) => (true, Some(why)),
+            _ => (false, None),
+        };
         // Errors name the upload, not the store's path of it.
-        let f = std::fs::File::open(cx.store.path(&up.sha256))?;
-        let (info, listing) = crate::deb::read_deb_listed(std::io::BufReader::new(f))
+        let f = std::io::BufReader::new(std::fs::File::open(cx.store.path(&up.sha256))?);
+        let read = if kept {
+            crate::deb::read_deb_from(f).map(|i| (i, None))
+        } else {
+            crate::deb::read_deb_listed(f).map(|(i, l)| (i, Some(l)))
+        };
+        let (info, listing) = read
             .and_then(|(i, l)| i.check_fields().map(|_| (i, l)))
             .map_err(|x| {
                 Error::Invalid(format!(
@@ -801,9 +816,9 @@ impl Deb {
         if info.hashes.sha256 != up.sha256.hex() {
             return Err(Error::Corrupt("uploaded file changed while read".into()));
         }
-        // Its files, beside it in the store (for its dists' Contents and
-        // the search of files).
-        crate::contents::keep(cx.store, &up.sha256, &listing)?;
+        if let Some(listing) = &listing {
+            crate::contents::keep(cx.store, &up.sha256, listing)?;
+        }
         let defs = dists(e)?;
         if defs.is_empty() {
             return Err(Error::Invalid(format!(
@@ -864,10 +879,13 @@ impl Deb {
             e.put(&format!("dists/{d}/{comp}/{filename}"), entry.clone())?;
             placed.push(format!("{d}/{comp}"));
         }
-        let unlisted = match &listing {
-            Ok(_) => String::new(),
-            Err(why) => format!(" (its files not listed: {why})"),
+        let why_not = match &listing {
+            Some(l) => l.as_ref().err().cloned(),
+            None => why_not,
         };
+        let unlisted = why_not
+            .map(|why| format!(" (its files not listed: {why})"))
+            .unwrap_or_default();
         Ok(format!(
             "added {} {} ({arch}) to {}{unlisted}",
             meta.package,
@@ -1714,7 +1732,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             view.put(&format!("dists/{name}"), old)?;
             continue;
         }
-        let gen_dist = generate_dist(
+        let (gen_dist, contents) = generate_dist(
             cx, name, def, &pkgs, &srcs, valid_days, &snapshots, &signed_by,
         )?;
         for (rel, data) in gen_dist {
@@ -1727,6 +1745,10 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
         view.put(
             &format!("dists/{name}/_inputs"),
             Entry::Value { value: inputs },
+        )?;
+        view.put(
+            &format!("dists/{name}/{CONTENTS_KEYS}"),
+            Entry::Value { value: contents },
         )?;
     }
     // The keys to check the signatures with, next to what they sign.
@@ -1868,8 +1890,12 @@ pub fn mirror_snapshots(settings: &Value) -> Option<String> {
         .flatten()
 }
 
-/// The files of `dists/<name>/`, relative to it; `signed_by`: the keys
-/// that sign them.
+/// The files of a dist, by their paths under it, and what each holds.
+type DistFiles = Vec<(String, Vec<u8>)>;
+
+/// The files of `dists/<name>/`, relative to it, and the keys of its
+/// Contents files ([`CONTENTS_KEYS`]); `signed_by`: the keys that sign
+/// them.
 #[allow(clippy::too_many_arguments)]
 fn generate_dist(
     cx: &PublishCx,
@@ -1880,7 +1906,7 @@ fn generate_dist(
     valid_days: i64,
     snapshots: &Option<String>,
     signed_by: &[String],
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<(DistFiles, Value)> {
     let settings = &cx.repo.settings;
     let pick = |own: &str, repo: &str| {
         if own.is_empty() {
@@ -1934,6 +1960,7 @@ fn generate_dist(
     archs.retain(|a| a != "all");
     archs.push("all".into());
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut contents = serde_json::Map::new();
     let mut files = Vec::new();
     let mut add = |out: &mut Vec<(String, Vec<u8>)>,
                    rel: String,
@@ -1997,31 +2024,53 @@ fn generate_dist(
         }
         // The files of its packages by architecture, as Packages lists
         // them, for apt-file: those kept at their upload, or read now
-        // (once) of a package taken in before.
-        let mut lists: BTreeMap<Digest, String> = BTreeMap::new();
+        // (once) of a package taken in before. A Contents file of the
+        // packages, and lists, the previous version's had is that one
+        // again ([`contents_key`]), not built anew.
+        let named = |p: &Pkg| crate::contents::qualified(p.ip.control.get("Section"), p.ip.name());
+        let key_of = |sel: &[&Pkg]| {
+            contents_key(sel.iter().map(|p| {
+                (
+                    named(p),
+                    p.sha256,
+                    crate::contents::side_len(cx.store, &p.sha256),
+                )
+            }))
+        };
         for p in &in_comp {
             crate::contents::ensure(cx.store, &p.sha256)?;
-            if let Some(Ok(t)) = crate::contents::text_of(cx.store, &p.sha256) {
-                lists.insert(p.sha256, t);
-            }
         }
+        let mut lists: BTreeMap<Digest, Option<String>> = BTreeMap::new();
         for arch in &archs {
-            let sel: Vec<(String, &str)> = in_comp
+            let sel: Vec<&Pkg> = in_comp
                 .iter()
                 .filter(|p| p.ip.architecture() == arch || p.ip.architecture() == "all")
-                .filter_map(|p| {
-                    let name = crate::contents::qualified(p.ip.control.get("Section"), p.ip.name());
-                    Some((name, lists.get(&p.sha256)?.as_str()))
-                })
+                .copied()
                 .collect();
-            let text = crate::contents::contents_text(sel.iter().map(|(n, t)| (n.as_str(), *t)));
-            add(
-                &mut out,
-                format!("{comp}/Contents-{arch}.gz"),
-                gzip(text.as_bytes())?,
-                true,
-                true,
-            );
+            let rel = format!("{comp}/Contents-{arch}.gz");
+            let mut key = key_of(&sel);
+            let data = match prev_contents(cx, name, &rel, &key) {
+                Some(data) => data,
+                None => {
+                    for p in &sel {
+                        if let std::collections::btree_map::Entry::Vacant(v) = lists.entry(p.sha256)
+                        {
+                            v.insert(crate::contents::for_contents(cx.store, &p.sha256)?);
+                        }
+                    }
+                    let texts: Vec<(String, &str)> = sel
+                        .iter()
+                        .filter_map(|p| Some((named(p), lists.get(&p.sha256)?.as_deref()?)))
+                        .collect();
+                    let text =
+                        crate::contents::contents_text(texts.iter().map(|(n, t)| (n.as_str(), *t)));
+                    // A list read again meanwhile has its new length.
+                    key = key_of(&sel);
+                    gzip_at(text.as_bytes(), CONTENTS_GZIP)?
+                }
+            };
+            contents.insert(rel.clone(), Value::String(key));
+            add(&mut out, rel, data, true, true);
         }
     }
     // Sources for every component once the dist has source packages, so
@@ -2078,7 +2127,56 @@ fn generate_dist(
         ));
     }
     out.push(("Release".into(), release.into_bytes()));
-    Ok(out)
+    Ok((out, Value::Object(contents)))
+}
+
+/// Where a dist's view keeps the keys of its Contents files
+/// ([`contents_key`]), by their paths under the dist.
+const CONTENTS_KEYS: &str = "_contents";
+
+/// The gzip level of Contents files: they are large (a dist of some
+/// thousands of packages lists millions of paths), and the best level
+/// takes several times as long for a few percent.
+const CONTENTS_GZIP: u32 = 6;
+
+/// What a Contents file is built of: each package's qualified name, its
+/// sha256 and the length of its kept list (none: not listed), whatever
+/// their order. A package listed again (one taken in before, a list cut
+/// short) changes its key.
+fn contents_key(packages: impl IntoIterator<Item = (String, Digest, Option<u64>)>) -> String {
+    let mut lines: Vec<String> = packages
+        .into_iter()
+        .map(|(name, sha, len)| {
+            let len = len.map_or("-".to_string(), |n| n.to_string());
+            format!("{name} {} {len}\n", sha.hex())
+        })
+        .collect();
+    lines.sort_unstable();
+    Digest::of(lines.concat().as_bytes()).hex()
+}
+
+/// The Contents file `rel` of dist `name` in the previous version's
+/// view, where it was built of what `key` says ([`contents_key`]).
+fn prev_contents(cx: &PublishCx, name: &str, rel: &str, key: &str) -> Option<Vec<u8>> {
+    let prev = cx.prev_view?;
+    let keys = cx
+        .objects
+        .resolve(&prev, &format!("dists/{name}/{CONTENTS_KEYS}"))
+        .ok()??;
+    let Entry::Value { value } = keys else {
+        return None;
+    };
+    if value.get(rel)?.as_str()? != key {
+        return None;
+    }
+    let file = cx
+        .objects
+        .resolve(&prev, &format!("dists/{name}/{rel}"))
+        .ok()??;
+    let Entry::Blob { sha256, .. } = file else {
+        return None;
+    };
+    cx.store.read(&sha256).ok()
 }
 
 #[cfg(test)]
