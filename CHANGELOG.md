@@ -109,12 +109,16 @@ Formats:
   again (at most twice) when it changed (its `Date:` or the files it
   lists; another signature of the same Release is no change). An
   rsync mirror with `prune` off keeps the Release files upstream no
-  longer has, left out of the checks and warned of. A mirror with an
-  address
-  writes ftpsync's trace after a sync that went well:
+  longer has, and the files a check found wrong that the index pass
+  run again did not receive (an index its Release lists that upstream
+  no longer ships), left out of the checks and warned of. A mirror with
+  an address writes ftpsync's trace after a sync that went well:
   `project/trace/<host>` (Date, Date-Started, the upstream's Archive
   serial, Creator, Running on host, Upstream-mirror by its host name
-  alone) and `project/trace/_hierarchy`.
+  alone) and `project/trace/_hierarchy` (of the upstream's, only lines
+  of four host-like names, at most 32, none of a text over 64 KiB; an
+  rsync pass never copies the upstream's files of those names over
+  ours).
   A hosted repository with an address (`urls`) has `Snapshots:
   <first address>@@SNAPSHOTID@/` in its Release files, published again
   when its addresses change, for `apt update --snapshot` and deb822
@@ -146,7 +150,9 @@ Formats:
   many needs nothing meets and the first 20). A `deps_from` repository
   is shown, and read by a check, only for who may read it: to others the
   settings and the checks count it (`hidden`), and a change they make is
-  checked without it.
+  checked without it; a repository admin who may not read one keeps it
+  when saving the settings, and one that names it is refused as for a
+  repository not there (`no repository <name>`), stored or not.
   A `.deb`'s files are read from its data.tar as it is uploaded and kept
   beside it in the store (not in the tree); each dist publishes
   `<component>/Contents-<arch>.gz` of them, listed in its Release, for
@@ -154,9 +160,11 @@ Formats:
   `repo`, `dist`, `arch`) says which packages hold a file, or files a
   glob matches, in the deb repositories the caller may read: hosted
   ones by those lists, mirrors by their dists' Contents files (with
-  versions from their Packages), at most 200 hits in 20 seconds.
+  versions from their Packages), at most 200 hits in 20 seconds, four
+  searches at once (another is answered 503 with `Retry-After`).
   Packages uploaded before have no list until their dist is published
-  again: the first publish after the upgrade reads each of them once.
+  again: the first publish after the upgrade reads each of them once
+  (a stored file not of its sha256 is marked damaged, not listed).
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that
@@ -261,7 +269,9 @@ Formats:
 - **Terraform/OpenTofu**: the provider and module registry protocols;
   `/.well-known/terraform.json` at a host's root names the repository
   serving it; each provider version's SHA256SUMS is signed (binary
-  detached) with the repository's key; the packages, sums and module
+  detached) with the repository's key, and the registry lists the keys
+  that signed it, kept with the version, so a labelled version made
+  before a key changed is still checked; the packages, sums and module
   archives the clients fetch without a token are reached by short-lived
   signed URLs.
 - **Ansible Galaxy**: Galaxy's API v3 for collections: publishing (the
@@ -636,15 +646,17 @@ given.
 The console also: makes a Debian repository with all its dists (a
 group a line) or one like another; shows How to use for a chosen dist,
 group or branch, with a package the repository has and, on request, a
-token made for it; downloads, filters, sorts and looks into packages,
-and removes or promotes several at once; finds repositories; takes
+token made for it; downloads, filters and sorts packages, and removes
+or promotes several at once; finds repositories; takes
 dropped files to upload, with progress; compares ticked versions and
 lists labels' addresses; has an Activity tab, a live sync view, a
 Schedules page, who has access and why, storage use (proxies' caches
 counted, up to 100,000 files each, saying when one was too large to
-count whole), the server at a glance with its jobs and recent log, a
-light/dark switch and keyboard tabs. A page it cannot show is an error
-page in its frame, with the error's status; the badges card, as the
+count whole), the server's Status (the jobs queued or running, each
+check with what fixes it, the jobs that ended last), its jobs and
+recent log, a light/dark switch and keyboard tabs.
+A page it cannot show is an error page in its frame, with the error's
+status; the badges card, as the
 cache card, says why a change failed and keeps its buttons; an error
 of a poll (the job lists, every 5 s) is said in the note at the page's
 foot, not over a result, and goes when a poll is answered again. A
@@ -667,18 +679,23 @@ a storage offline, a failed collection, scrub or audit check, a
 failing webhook). Its first page is the Overview: quick links, today
 in one sentence, what needs you, the mirrors, the disks and the week's
 new versions; the repositories are listed at `/repos`, by kind, each
-with its status. Search finds a file by its sha256, as `pkgpod blob`.
-Mirrors (`/mirrors`) shows how each mirror stands, as a host's page.
+with its status. Search finds a file by its sha256, as `pkgpod blob`,
+and its Files in packages the deb packages that hold a path or a glob,
+as `pkgpod contents`. Mirrors (`/mirrors`) shows how each mirror
+stands, as a host's page, and links each host's `mirrors.json`.
 A package has a page (`/r/<repo>/p/<name>`): how to install it, its
 files and the versions that brought them, for deb what it depends on
-and what depends on it, and where it came from. The Versions tab, of
+and what depends on it and its Files (those its upload listed), and
+where it came from. The Versions tab, of
 mirrors that keep their syncs too, has the labels in a band (pinned or
 rolling, `label_path`'s first), the versions with their lineage, a
 hotfix marked not current, and one version in detail: how it was made
 and where that came from, its addresses, what it changed by package,
 its dependency check, Export and Label. How to use gives a deb
 repository's commands in ways to pick (step by step, one deb822 file,
-pinned to a snapshot by a time or a label) and the signing key's
+pinned to a snapshot by a time or a label; a mirror that keeps its
+syncs with apt's `Acquire::Snapshots::URI::Override` setting where
+its Release has a Label or an Origin) and the signing key's
 fingerprints; Server, Signing keys shows a running rotation, with
 Cancel rotation.
 
@@ -690,7 +707,8 @@ repomd.xml.asc, pacman signatures) and checking upstream signatures run
 in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
 rotates a key: meanwhile deb Release files (hosted, at snapshot
 addresses too, and re-signed mirrors), terraform providers' sums (the
-registry lists both keys) and repositories' signed state are signed by
+registry lists the keys that signed each version's) and repositories'
+signed state are signed by
 both keys, every `key.asc` holds both and a deb Release names both in
 `Signed-By:`; rpm and arch repositories stay signed by
 the old key, their clients importing `key.asc` again meanwhile (`key
@@ -815,7 +833,8 @@ Operations:
   no mirror's versions. A re-signed one with an address names its
   snapshots in the Release files it signs (`Snapshots: <first
   address>@@SNAPSHOTID@/`, where the upstream's Release has an Origin
-  or a Label), so `apt update --snapshot` reads its syncs with nothing
+  or a Label; `repo show` and the doctor warn of a dist whose has
+  neither), so `apt update --snapshot` reads its syncs with nothing
   set on the client; a re-signed mirror's Release no longer carries
   the upstream's `Signed-By`, with which apt would refuse the next. A
   sync is exported as a hosted version is (`pkgpod export
@@ -851,7 +870,7 @@ Operations:
   or an import (a scheduled sync is skipped). Reads, deletes and
   yanks, labels, promotions, collections, logins, a running sync and
   proxies' caching go on. The storage list gives each storage's
-  `used`, `free` and `state`, and the console's overview one figure
+  `used`, `free` and `state`, and the console's Overview one figure
   per filesystem (the data directory's too).
 - Read cache: a storage on slow disks may have one on a faster disk
   (`pkgpod settings --storage-cache hdd=/var/cache/pkgpod:500`). Blobs
@@ -867,7 +886,8 @@ Operations:
   damaged or missing) or `failed`, what each counted, and when one last
   went well and last failed. A
   collection a broken version stops is no longer only a log line: the
-  console's overview marks the last one failed, with why.
+  console's Overview (what needs you) and the Server page's Status mark
+  the last one failed, with why.
 - Garbage collection lets commits go on: it marks what stays without
   the lock commits take, and removes in short rounds, marking first
   what was committed meanwhile; a large directory changed in one file
@@ -898,8 +918,10 @@ Operations:
   database, its schema and `quick_check`, the storages' marks, the
   disks, signing keys and their expiry, signing keys and mirrors'
   keyrings by apt's signature policy (SHA-1 self-signatures, SHA-224,
-  version 3 keys and DSA fail; Brainpool and RSA under 3072 bits warn
-  until apt refuses them in 2028 and 2030), TLS files, the listeners'
+  version 3 keys, DSA and RSA under 2048 bits fail; Brainpool and RSA
+  under 3072 bits warn until apt refuses them in 2028 and 2030), deb
+  repositories whose `Snapshots:` line apt would ignore (above), TLS
+  files, the listeners'
   addresses, the limit of open files, the kernel's clock, the last
   runs, the settings); `pkgpod doctor` from any host (the server
   reached and its certificate, the CLI's and the server's versions,
@@ -908,7 +930,8 @@ Operations:
   storages, long jobs, upstreams, logins through a proxy
   `trusted_proxies` does not list, failing webhooks). A failure exits
   1, a warning only with `--strict`; `--json` prints the report. The
-  console's Server overview shows its quick checks.
+  console's Server page, Status, shows its quick checks, each with what
+  fixes it.
 - Webhook event `server`, for webhooks of every repository: the
   server's own alerts (a disk past a threshold or below them again, a
   scrub's problems, a failed garbage collection), each change of a
@@ -963,7 +986,8 @@ Operations:
   names), written every few seconds and when the server stops, kept a
   year by default (`pkgpod settings --downloads-days`). `pkgpod
   downloads <repo>`, `GET /api/v1/repos/<repo>/downloads`, and the
-  console's overview and package list show them.
+  console's Overview (today's), package list and package pages show
+  them.
 - A repository's status (`pkgpod status <repo> [--package]`, `GET
   /api/v1/repos/<repo>/status`): its version, packages, downloads, a
   mirror's last sync, a package's latest version in the format's order.

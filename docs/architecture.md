@@ -90,7 +90,8 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   are given (`fetch.rs`), rsync (`rsync.rs`, which runs the rsync
   program against the address the Egress checked, its environment
   cleared), plain trees from HTTP directory listings
-  (`files.rs`), the known hashes of received files (`cache.rs`), and a
+  (`files.rs`), the known hashes of received files (`cache.rs`),
+  Debian's trace files (`trace.rs`), and a
   registry client for importing OCI images and for OCI proxies
   (`oci.rs`).
 - **One crate per format**: `pkgpod-deb`, `pkgpod-files`, `pkgpod-oci`,
@@ -588,7 +589,9 @@ answers, from a copy or not (`cache::Watched`): an answer that ends
 before the length it says is logged, a read error or a file ending
 short as a warning with the file and why (a copy so is dropped), a
 client gone as info, once a minute for each store
-(`serving::proxy::tell`).
+(`serving::proxy::tell`). `serve_mirror` watches a mirror's tree file
+so too (`cache::watch_answer`), a client gone told once a minute for
+each mirror.
 
 ## Mirrors
 
@@ -603,13 +606,28 @@ archives by their Release files and dnf repositories by `repomd.xml`,
 signatures checked against the `keyring` if one is set; Arch and
 Alpine repositories by their databases and indexes, whose signatures
 their clients check; plain trees by their directory listings), which
-for deb also read a directory on the server. Indexes are switched in
-only after the files they name are in place, so a failed run leaves
-the old state. A deb mirror with `resign` serves its Release files
-signed with the server's key instead of the upstream's
+for deb also read a directory on the server. The HTTP engines switch
+indexes in only after the files they name are in place, so a failed
+run leaves the old state. A deb mirror with `resign` serves its
+Release files signed with the server's key instead of the upstream's
 (`jobs/resign.rs`).
 Packages of a deb mirror can be promoted into a hosted repository
 (`jobs/promote.rs`).
+
+rsync writes in place, so an rsync deb mirror is checked after its two
+passes (`rsync::checked`): the upstream's Release files read again,
+their signature against the `keyring`, every index against its Release
+and each pool file received against the indexes; while a check fails
+or the upstream changed, the index pass runs again, at most
+`rsync::RERUNS` times, and then the sync fails, the tree left as rsync
+left it. After a sync that went well a deb mirror with an address
+writes ftpsync's trace and `_hierarchy` (`trace.rs`; neither pass
+copies the upstream's files of those names). `serving/mirrors.rs`
+answers each host's `mirrors.json` from the mirrors' last syncs and
+measures (`rows`), and its hourly lag watch (`watch`) compares each deb
+mirror with a schedule with its upstream (the archive serial of its
+trace, else its dists' Release dates): `pkgpod_mirror_behind_seconds`
+and the `mirror-lag` webhook event.
 
 A mirror with `versions` (`RepoInfo::versioned_mirror`) keeps each
 sync that went well as a version of the engine's
@@ -846,6 +864,30 @@ proxy failed. A group is read through: its readers read every member
 through it (a group is read as open as its least open member:
 `pkgpod_proto::gate::visibility`, which the server asks as
 `serving::visibility`), and downloads count on the member.
+
+A member may be pinned at one of its labels: listed `name@label`
+(`group::member_entry`; neither a name nor a label holds an `@`), a
+hosted member or a mirror that keeps its syncs as versions
+(`RepoInfo::versioned_mirror`), in a group of a format that pins
+(`Format::pins`, its `groups` but for OCI's, whose registry reads its
+members' current versions itself). `check_group` refuses a repository
+listed twice, pinned or not, a pin in a group whose format pins none,
+of a member of another kind or at a label the member has not (one from
+a dump is taken in, and read as a member not there), and a pinned
+deploy member; whatever reads the member as a repository (its rights,
+its visibility, its leaving the group) reads the name. The group reads
+a pinned member as of the version its label names, the label read
+again as each request is answered, so moving the label moves the group
+(`serving/group.rs`, `pinned`): a label not there (a dump may lack
+one) or a mirror set back to `versions=false` leaves the member
+unread, never read as of its current version. A pinned mirror is read
+from its store at the label's address, never from its received tree:
+its names (`has`) and listings (`entries_of`, links followed) are the
+version's (`mirror_pin`). A label a group pins is not removed
+(`group::pinning`, 409): the refusal names the pinning groups the
+caller may read and counts the others (`pinned_by`), and an entry is
+named with its label only to who may see the member (`sees_member`,
+below).
 
 A write to a group goes to its deploy member where it has one
 (`Engine::deploy_of`; `group::from_write`), at the member's own route,
@@ -1193,7 +1235,8 @@ reading in readyz, doctor, `/metrics` and the console alike.
   database read only, whether a server runs or not),
   `doctor::running` for `GET /api/v1/doctor` (`api/doctor.rs`: the
   running server's own state, and a `HEAD` to each upstream) and
-  `doctor::quick` for the console's Server overview. `pkgpod doctor`
+  `doctor::quick` for the console's Status (the Server page's first
+  tab) and what needs attention. `pkgpod doctor`
   (`crates/cli/src/doctor.rs`) adds what its own host sees and, for a
   server admin, the API's report.
 - `metrics.rs`: `/metrics`, read from the others: a repository's

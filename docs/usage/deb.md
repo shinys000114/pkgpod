@@ -101,7 +101,9 @@ The other formats that main signs get both keys for those days too:
 - **terraform**: each provider's `SHA256SUMS.sig` is signed by both,
   and the download answer lists both keys (`gpg_public_keys`); the
   client checks the sums with the one that signed them, so nothing is
-  asked of clients.
+  asked of clients. Each version keeps the keys that signed its sums,
+  and the registry lists those: a labelled version signed before the
+  end is still checked after it.
 - **rpm and arch**: their clients refuse a signature by a key they do
   not hold (pacman wants every signature good; rpm's own parser takes
   one), so `repomd.xml.asc`, the databases and the packages stay
@@ -317,7 +319,10 @@ their dist is published again. The first version a pkgpod with
 Contents makes of a repository publishes every dist anew (its next
 change, or `pkgpod repo republish <repo>`), and reads each such
 package of them once: that publish takes as long as reading them.
-`pkgpod admin import` publishes the dists it takes in so too.
+`pkgpod admin import` publishes the dists it takes in so too. A stored
+file found then not to be its sha256 is marked damaged, as a check
+marks it, and gets no list until a good copy replaces it
+([Scrub](../operations.md#scrub)) and its dist is published again.
 
 **Which package has a file**: `pkgpod contents <path>` (`GET
 /api/v1/contents?path=`) looks through the deb repositories you may

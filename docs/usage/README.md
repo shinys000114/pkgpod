@@ -648,7 +648,11 @@ a reader of a public one too, a proxy's row on a host page says `proxy`
 of `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
 `{"source": true}`), and the console's repository page, How to use,
 Settings and Sync tabs leave it out, as a mirror's syncs leave out what
-can name the source ([Jobs](#jobs-syncs-and-imports)). What a proxy
+can name the source ([Jobs](#jobs-syncs-and-imports)). A deb
+repository's `deps_from` names a repository only to who may read it
+(to others it counts them, `hidden.deps_from`), and a name the caller
+may not read, sent in a change of the settings, is refused as one not
+there ([deb](deb.md#dependencies)). What a proxy
 answers its clients names no upstream, the same to everyone: the note
 at its address (npm, pypi, cargo, go and maven proxies) says what it is
 and where its cache is listed, and when its upstream could not be asked

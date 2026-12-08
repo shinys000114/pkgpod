@@ -772,8 +772,9 @@ the pool's.
 `pkgpod storage list` shows each storage's use, free bytes and state
 (`-` for one not read; `--json`, as the API's `GET /api/v1/storages`,
 gives `used`, `free` (bytes free to the server) and `state`, null
-there), and the console's Server overview one figure per filesystem,
-marked from `warn` on. `/readyz` is `degraded` while one is past a
+there), and the console's Overview one figure per filesystem (to
+server admins) and its Server page, Status, a check of each, marked
+from `warn` on. `/readyz` is `degraded` while one is past a
 threshold, doctor warns at `warn` and fails at `refuse`, and
 `/metrics` has each filesystem's figures ([Monitoring](#monitoring)).
 Each time a filesystem's state changes (and as the server starts, for
@@ -1303,8 +1304,9 @@ Each has when it ended and how long it took, its outcome (`ok`;
 missing; `failed`: not run to its end), what it counted (versions, tree
 objects, blobs and bytes removed; audit rows read, the first broken one,
 rows pruned; the scrub's below), who ran it, and when one last went well
-and last failed. The console's Server overview and doctor show each (a
-failure when it failed or found problems), and `/metrics` the
+and last failed. The console's Server page, Status, and doctor show
+each (a failure when it failed or found problems; the console's
+Overview lists it under what needs you), and `/metrics` the
 collection's and the scrub's ([Monitoring](#monitoring)). A version that
 cannot be read whole (a tree object gone) stops a collection before it
 removes any file: it is kept `failed` with why, logged as an error and
@@ -1668,8 +1670,8 @@ What tells you how the server is doing:
   collection), each change at once, the same state again once a day
   at most, to a chat or push hook without Prometheus
   ([Webhooks](usage/README.md#webhooks));
-- the console's Server overview and the server's log ([Logs and the
-  overview](#logs-and-the-overview)), the audit log ([The audit
+- the console's Server page and the server's log ([Logs and the
+  Status tab](#logs-and-the-status-tab)), the audit log ([The audit
   log](#the-audit-log)), a repository's status and its badges ([Status
   and badges](#status-and-badges)).
 
@@ -1987,9 +1989,11 @@ it knows:
   address are the proxy's, or off. Set the proxy in `trusted_proxies`;
 - webhooks whose last delivery failed.
 
-The console's Server overview shows doctor's quick checks: the disks,
-the storages offline, the last runs and the clock ([Logs and the
-overview](#logs-and-the-overview)).
+The console's Server page, Status, shows doctor's quick checks (the
+disks, the storages offline, the last runs and the clock) and the
+read caches, each with what fixes it, and its Run every check runs
+`GET /api/v1/doctor` ([Logs and the Status
+tab](#logs-and-the-status-tab)).
 
 ### Cutover checklist
 
@@ -2106,7 +2110,7 @@ another (`caught-up`) once it is not behind any more. An upstream that
 does not answer leaves what was found before. A mirror without a
 schedule, synced only when asked, is not asked about.
 
-### Logs and the overview
+### Logs and the Status tab
 
 The server logs to standard output (the journal: `journalctl -u
 pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
@@ -2122,14 +2126,19 @@ requests refused past the limit, errors, failed logins), not a line per
 request: turn on the access log of the reverse proxy in front (Caddy
 keeps none without a `log` directive).
 
-The Server page's Overview lists recent changes (who did what), with
-counts at a glance (listeners, signing keys, jobs running and failed,
-errors and warnings logged since the start) and doctor's quick checks:
-the free space of each disk as last read, the storages offline, the
-last garbage collection, scrub and audit check, and whether the
-kernel's clock is synchronized, each in red when broken, in amber when
-it is to be looked at, with what fixes it on hovering it.
-`GET /api/v1/audit` gives the last 500 changes (server admins).
+The console's Server page (Status in its menu) opens on its Status
+tab, drawn again every 15 seconds: the jobs queued or running (each
+with its log and Stop), then every check it tells without asking
+anything outside, the worst first (the listeners, the signing keys,
+syncs and imports running and failed in the last day, the errors and
+warnings logged since the start, and doctor's quick checks: the free
+space of each disk as last read, the storages offline, the last
+garbage collection, scrub and audit check, whether the kernel's clock
+is synchronized; then each read cache), each in red when broken, in
+amber when it is to be looked at, opening to what fixes it and where,
+and the jobs that ended last. Its Audit log tab lists the newest 200
+changes (who did what); `GET /api/v1/audit` gives the last 500
+(server admins).
 
 ## Download statistics
 
