@@ -228,8 +228,8 @@ repositories `keep_versions`, `keep_days`, `label_path`,
 formats that have them, and the format's own. A mirror's format gives
 how it syncs (rpm, arch and apk `settings::mirror_common`, deb and
 files rows of their own) and adds what every mirror keeps of its
-syncs, `settings::mirror_kept`: `versions`, `keep_versions`,
-`keep_days`, `lag_alert_hours`. The console builds its forms from the
+syncs, `settings::mirror_kept`: `versions`, `versions_copy`,
+`keep_versions`, `keep_days`, `lag_alert_hours`. The console builds its forms from the
 same schema the API checks against.
 
 A change of a repository's settings (the API's `PATCH`, which the
@@ -633,14 +633,18 @@ A mirror with `versions` (`RepoInfo::versioned_mirror`) keeps each
 sync that went well as a version of the engine's
 (`jobs/mirror_version.rs`): its tree is read into a state tree, the
 files the sync changed hard-linked into the repository's store as
-blobs (copied where the link is refused: another filesystem, a union
-filesystem's other branch), and committed by `Engine::commit_sync`
-with the origin `sync`; nothing where nothing changed. Only what
-changed is read: a file of the size and time of the current version's
-entry is that entry, another is looked up in the mirror's hash cache
-(the http engine puts the sums its indexes give there), else hashed,
-and what a first version hashed is kept in the mirror's state as it
-goes, so a sync stopped meanwhile goes on. Such a version has no view
+blobs, and committed by `Engine::commit_sync` with the origin `sync`;
+nothing where nothing changed. A link refused (another filesystem, a
+union filesystem's other branch; one is tried before the tree is read)
+fails the version, unless `versions_copy` has such files copied while
+the storage takes new bytes (`ops::disk`). Only what changed is read: a
+file of the size and time (to the nanosecond) of the current version's
+entry is that entry, another is looked up in the ingest's own hash
+cache and the mirror's (the http engine puts the sums its indexes give
+there), else hashed. The ingest's cache keeps every file of the current
+version and what a first version hashed as it goes (saved at doubling
+intervals), so a sync stopped meanwhile goes on, and a mirror whose
+versions went (an import) hashes nothing again. Such a version has no view
 and no catalog rows; the current files are still served from the tree,
 the earlier ones from the store (`serving::tree_route`), and retention,
 labels, diffs, groups' pins, export and garbage collection take them as

@@ -795,29 +795,50 @@ still holds takes its space once, in both. What a sync deletes or
 replaces stays in the store while a kept version names it, so the disk
 holds the mirror's tree plus what it changed within `keep_days` (30 by
 default; labelled versions for as long as they are labelled): for a
-Debian archive, a few GiB a day. The tree objects of its versions go
-into the database, a row per directory a sync changed (a first version
-writes the whole tree's, some tens of thousands for a Debian archive).
-`du` counts a linked file once per filesystem; `du -s trees/<repo>
-store` gives the two together.
+Debian archive, a few GiB a day. `du` counts a linked file once per
+filesystem; `du -s trees/<repo> store` gives the two together.
 
-Hard links need the tree and the store on one filesystem. On two (a
-storage whose `trees/` is another mount), or a union filesystem
-(mergerfs) that keeps them on other branches, each file is copied into
-the store instead, taking its space twice; the job's log says so once
-per sync (`cannot be linked into the store`). Try a sync of a small
-mirror on that storage first.
+Hard links need the tree and the store on one filesystem. Before it
+reads the tree, a sync tries one link from the tree into the store; on
+two filesystems (a storage whose `trees/` is another mount), or a union
+filesystem (mergerfs) whose branches refuse the link, that link or any
+later one fails the sync's version: the sync itself is kept, and the
+job fails with `no version made: <file> cannot be hard-linked into the
+store (...)`. Put `trees/` and `store/` on one filesystem, or set
+`versions_copy=true`: each file that cannot be linked is then copied,
+taking its space twice (the job's log says so once per sync), and only
+while the storage takes new bytes: past `disk_refuse_percent` ([Disk
+space](#disk-space)) a copy fails the version, as an upload is
+refused. Try a sync of a small mirror on that storage first.
 
-The first version of a large tree reads every file once (on disks,
-hours for a Debian archive): the job's log says how far it got every
-half minute, and a sync stopped meanwhile (a restart) goes on from
-there, as what was hashed is kept in `state/<mirror>/versions/`. Turn
-versions on for a large mirror as for its first sync: alone, and
-[measured](#measuring-a-large-sync). Later syncs read only the files
-that changed. The files of versioned mirrors are in the garbage
-collection's marks and the daily [scrub](#scrub), whose reads grow with
-them. The collection takes only the store's name of a linked file,
-never the tree's.
+What it costs, at the first version and at each sync after:
+
+- The first version reads every file once (on disks, hours for a
+  Debian archive); the job's log says how far it got every half
+  minute. What it hashed is kept in `state/<mirror>/versions/hashes.tsv`
+  (a line per file, about 150 bytes), written whole a minute after the
+  reading starts, then at intervals that double up to half an hour: a
+  sync stopped meanwhile (a restart) goes on from the last save. The
+  job holds a map of every file it read and, as it commits, the list
+  of the version's files: a few hundred bytes per file, hundreds of MiB
+  for a million files. Turn versions on for a large mirror as for its
+  first sync: alone, and [measured](#measuring-a-large-sync).
+- Each sync after looks at every file of the tree (a `stat` each, as
+  rsync does) and hashes only those whose size or time (to the
+  nanosecond) is not their entry's in the current version; it reads
+  `hashes.tsv` whole, and writes it whole again when a file changed.
+  The tree objects of its versions go into the database, a row per
+  directory a sync changed (a first version writes the whole tree's,
+  some tens of thousands for a Debian archive).
+- `hashes.tsv` keeps every file of the current version: a mirror whose
+  versions are gone while its tree and `state/` stay (an export and
+  import, which carry no mirror's versions, with its storage taken over
+  in place) makes its next version without hashing a file again.
+
+The files of versioned mirrors are in the garbage collection's marks
+and the daily [scrub](#scrub), whose reads grow with them. The
+collection takes only the store's name of a linked file, never the
+tree's.
 
 ### A storage offline
 

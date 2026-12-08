@@ -258,7 +258,9 @@ pub fn mirror_common() -> Vec<Field> {
 }
 
 /// What every mirror keeps of its syncs, whatever its format: each
-/// sync's tree as a version where `versions` is on, and for how long;
+/// sync's tree as a version where `versions` is on (its files copied
+/// where they cannot be linked only with `versions_copy`), and for how
+/// long;
 /// and how far behind its upstream it may fall before it is told as
 /// late (`lag_alert_hours`: the lag watch asks deb mirrors' upstreams
 /// alone, so the other formats leave it out). Formats whose mirrors
@@ -269,6 +271,11 @@ pub fn mirror_kept() -> Vec<Field> {
             "versions",
             false,
             "Keep each sync's tree as a version (its changed files linked into the repository's store): earlier syncs are served at @<number>/, @<label>/ and @<time>/, and are labelled, compared and kept as a hosted repository's versions are. The current files are served from the tree as before; a path's first segment that starts with @ is a version's address.",
+        ),
+        Field::bool(
+            "versions_copy",
+            false,
+            "With versions: copy into the store the files that cannot be hard-linked there (the tree and the store on other filesystems, or a union filesystem's branches that refuse the link), taking their space twice, while the disk takes new bytes. Otherwise such a file fails the sync's version, with why.",
         ),
         Field::int(
             "keep_versions",
@@ -775,6 +782,7 @@ mod tests {
     fn mirror_versions_are_off_and_kept_by_age() {
         let v = check(&mirror_common(), &json!({})).unwrap();
         assert_eq!(v["versions"], false);
+        assert_eq!(v["versions_copy"], false);
         assert_eq!(v["keep_versions"], 0);
         assert_eq!(v["keep_days"], 30);
         assert_eq!(v["lag_alert_hours"], 24);

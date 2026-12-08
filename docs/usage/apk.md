@@ -46,6 +46,7 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
 | `parallel` | Parallel | 8 | Parallel downloads (http). |
 | `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](deb.md#versions-of-a-mirror)). |
+| `versions_copy` | Versions copy | false | With `versions`: copy into the store the files that cannot be hard-linked there (another filesystem, a union filesystem's branches), taking their space twice, while the disk takes new bytes; otherwise such a file fails the version (see [Versioned mirrors](../operations.md#versioned-mirrors)). |
 | `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
 | `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
 

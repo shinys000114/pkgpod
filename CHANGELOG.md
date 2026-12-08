@@ -818,8 +818,10 @@ Operations:
   queue. A failed rsync pass reports rsync's first error line.
 - A mirror with `versions=true` keeps each sync that went well as a
   version: the files the sync changed are hard-linked from its tree into
-  the repository's store (copied, and logged once, where the store is
-  on another filesystem or a union filesystem's branch), and the tree
+  the repository's store (where the store refuses the link, as on
+  another filesystem or a union filesystem's branch, the version fails
+  and says why, unless `versions_copy=true` copies such files while the
+  disk takes new bytes), and the tree
   is committed with the sync (and the upstream's archive serial) as its
   origin; a sync that changed nothing makes none. The current files are
   still served from the tree; earlier syncs from the store at `@<n>/`,
@@ -829,8 +831,10 @@ Operations:
   `keep_days`, 30) and the collection as for a hosted repository, which
   never touches the tree. The first version hashes the whole tree once,
   resumed by the next sync where a sync stopped, its progress in the
-  job's log; later ones read only the files that changed. A dump holds
-  no mirror's versions. A re-signed one with an address names its
+  job's log; later ones look at every file and hash only those whose
+  size or time (to the nanosecond) changed. A dump holds no mirror's
+  versions; a mirror taken in again with its tree and state in place
+  hashes nothing again. A re-signed one with an address names its
   snapshots in the Release files it signs (`Snapshots: <first
   address>@@SNAPSHOTID@/`, where the upstream's Release has an Origin
   or a Label; `repo show` and the doctor warn of a dist whose has

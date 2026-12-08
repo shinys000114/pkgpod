@@ -3,25 +3,34 @@
 //! A versioned mirror's syncs (its setting `versions`): after each sync
 //! that went well, its received tree is read into a version of the
 //! engine's, as a hosted repository's state. The files the sync changed
-//! go into the repository's store as hard links of the tree's files (a
-//! copy where the tree and the store are on other filesystems, or a
-//! union filesystem's branches refuse the link), and the tree is
-//! committed with the sync as its origin ([`Engine::commit_sync`]);
-//! no version where nothing changed. The current files are still served
-//! from the tree; earlier versions from the store.
+//! go into the repository's store as hard links of the tree's files,
+//! and the tree is committed with the sync as its origin
+//! ([`Engine::commit_sync`]); no version where nothing changed. The
+//! current files are still served from the tree; earlier versions from
+//! the store.
+//!
+//! A file that cannot be linked (the tree and the store on other
+//! filesystems, or a union filesystem's branches that refuse the link)
+//! fails the version, with why, unless the mirror is told to copy such
+//! files (`versions_copy`), which takes their space twice: one link is
+//! tried before the tree is read, so a storage that takes none fails at
+//! once. A copy is made only while the storage takes new bytes (the
+//! disk's gate, `disk_refuse_percent`).
 //!
 //! Only what changed is read. A file of the size and time (to the
-//! second) the current version's entry has is that entry; another is
-//! looked up in the mirror's hash cache (the http engine puts there the
-//! sums its indexes give, the rsync checks the indexes they hashed),
-//! else hashed. A file whose content is the entry's after all (an index
-//! the engine wrote again) keeps the entry, its time too: no version is
-//! made of times alone. So the first version of a tree hashes every
-//! file once; what it hashed is kept in a cache of its own as that goes
-//! (`versions/hashes.tsv` in the mirror's state), and a sync stopped
-//! meanwhile goes on from there the next time. Once a version holds
-//! them, that cache keeps only the files whose times are not their
-//! entries'. The job's log tells how far it got.
+//! nanosecond) the current version's entry has is that entry; another
+//! is looked up in the mirror's hash cache (the http engine puts there
+//! the sums its indexes give, the rsync checks the indexes they hashed),
+//! then in the ingest's own, else hashed. A file whose content is the
+//! entry's after all (an index the engine wrote again) keeps the entry,
+//! its time too: no version is made of times alone. So the first
+//! version of a tree hashes every file once; what it hashed is kept in
+//! a cache of its own as that goes (`versions/hashes.tsv` in the
+//! mirror's state, saved at growing intervals), and a sync stopped
+//! meanwhile goes on from there the next time. That cache keeps every
+//! file of the current version: a mirror whose versions are gone (a
+//! dump holds none) hashes nothing again where its tree and state are
+//! still in place. The job's log tells how far it got.
 //!
 //! What the engines keep for themselves (partial files, rsync's
 //! temporary files) and what serving hides is left out, as is what a
@@ -49,9 +58,13 @@ use crate::App;
 
 /// How often the log tells how far reading the tree got.
 const SAY: Duration = Duration::from_secs(30);
-/// How often what was hashed is saved, so a sync stopped meanwhile does
-/// not hash it again.
+/// How long after it starts what was hashed is saved first, so a sync
+/// stopped meanwhile does not hash it again; each save waits twice as
+/// long as the one before, up to [`SAVE_MOST`]: the cache is written
+/// whole each time, and grows as the reading goes.
 const SAVE: Duration = Duration::from_secs(60);
+/// The longest wait between two saves of what was hashed.
+const SAVE_MOST: Duration = Duration::from_secs(30 * 60);
 /// Tree objects stored at once.
 const OBJECTS: usize = 1024;
 
@@ -107,6 +120,20 @@ pub(crate) fn ingest(
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<i64>, String> {
+    read_in(app, r, serial, actor, cancel, log, true)
+}
+
+/// [`ingest`]; without `links`, every link is refused, as a storage
+/// whose tree and store are on other filesystems refuses them.
+fn read_in(
+    app: &App,
+    r: &RepoInfo,
+    serial: Option<String>,
+    actor: &str,
+    cancel: &AtomicBool,
+    log: &(dyn Fn(&str) + Sync),
+    links: bool,
+) -> Result<Option<i64>, String> {
     // Its current version as it is now.
     let r = &match app.engine.repo(&r.name) {
         Ok(now) if now.id == r.id => now,
@@ -118,21 +145,26 @@ pub(crate) fn ingest(
     let disk = MirrorFs::open(&dir).map_err(|e| e.to_string())?;
     let cur = app.engine.current(r).map_err(|e| e.to_string())?;
     let base = cur.as_ref().map(|v| v.seq);
+    let room = || app.disk.takes(&r.storage).map_err(|e| e.to_string());
+    let mut link = Linker::new(&dir, r.store(), log, &room);
+    link.links = links;
+    link.copies = r.setting_bool("versions_copy");
+    link.probe()?;
+    let cache = HashCache::load(&state.join("versions"));
     if cur.is_none() {
         log(
             "versions: the first version reads the whole tree, each file hashed once; stopped, the next sync goes on from where it got",
         );
     }
-    let link = Linker::new(&dir, r.store(), log);
     let mut walk = Walk {
         tree: &dir,
         objects: app.engine.objects(),
         link: &link,
         engines: HashCache::load(&state),
-        cache: HashCache::load(&state.join("versions")),
-        noisy: HashSet::new(),
+        cache,
+        files: HashSet::new(),
         disk: &disk,
-        files: app.registry.tree(&r.format).plain,
+        plain: app.registry.tree(&r.format).plain,
         own: own_files(r),
         cancel,
         log,
@@ -142,13 +174,14 @@ pub(crate) fn ingest(
         bytes: 0,
         said: Instant::now(),
         saved: Instant::now(),
+        save_every: SAVE,
     };
     let walked = walk
         .dir("", cur.as_ref().map(|v| v.root))
         .and_then(|root| walk.store_objects().map(|()| root));
     let (looked, hashed, bytes) = (walk.looked, walk.hashed, walk.bytes);
     let mut cache = walk.cache;
-    let noisy = walk.noisy;
+    let files = walk.files;
     let save = |cache: &mut HashCache| cache.save(&disk).map_err(|e| e.to_string());
     let root = match walked {
         Ok(root) => root.unwrap_or_else(tree::empty),
@@ -184,8 +217,8 @@ pub(crate) fn ingest(
             return Err(e.to_string());
         }
     };
-    // The version holds the rest, its entries' times the files'.
-    cache.retain(|rel| noisy.contains(rel));
+    // Every file of the tree, for a reading with no version to go by.
+    cache.retain(|rel| files.contains(rel));
     save(&mut cache)?;
     match &v {
         Some(v) => log(&format!("versions: version {} made", v.seq)),
@@ -213,13 +246,19 @@ fn own_files(r: &RepoInfo) -> Vec<String> {
 }
 
 /// Puts a mirror's files into its store, each as its blob: a hard link
-/// of the tree's file, or a copy where it cannot be linked.
+/// of the tree's file; a copy where it cannot be linked only when told
+/// (`versions_copy`), and while the storage takes new bytes.
 struct Linker<'a> {
     tree: PathBuf,
     store: Store,
     log: &'a (dyn Fn(&str) + Sync),
+    /// Whether the storage takes new bytes now (the disk's gate).
+    room: &'a dyn Fn() -> Result<(), String>,
     /// Whether a link is tried: one refused, as tests refuse each.
     links: bool,
+    /// Whether a file that cannot be linked is copied (`versions_copy`);
+    /// otherwise it fails the version.
+    copies: bool,
     /// A link was refused and the log said so: once.
     told: AtomicBool,
     linked: AtomicU64,
@@ -227,16 +266,76 @@ struct Linker<'a> {
 }
 
 impl<'a> Linker<'a> {
-    fn new(tree: &Path, store: Store, log: &'a (dyn Fn(&str) + Sync)) -> Self {
+    fn new(
+        tree: &Path,
+        store: Store,
+        log: &'a (dyn Fn(&str) + Sync),
+        room: &'a dyn Fn() -> Result<(), String>,
+    ) -> Self {
         Linker {
             tree: tree.to_path_buf(),
             store,
             log,
+            room,
             links: true,
+            copies: false,
             told: AtomicBool::new(false),
             linked: AtomicU64::new(0),
             copied: AtomicU64::new(0),
         }
+    }
+
+    fn link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.links {
+            std::fs::hard_link(from, to)
+        } else {
+            Err(std::io::Error::other("links refused"))
+        }
+    }
+
+    /// Tries one link of a file of the tree into the store (its `tmp`,
+    /// removed at once), before the tree is read: a storage that takes
+    /// none fails the version now, not after a walk. One that takes it
+    /// may still refuse others (a union filesystem's branches): each
+    /// link is checked as it is made. Nothing to try in a tree with no
+    /// file.
+    fn probe(&self) -> Result<(), String> {
+        let Some(from) = first_file(&self.tree, &mut 4096) else {
+            return Ok(());
+        };
+        let tmp = self.store.root().join("tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let to = tmp.join(format!(".link-probe-{}-{nanos}", std::process::id()));
+        match self.link(&from, &to) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&to);
+                Ok(())
+            }
+            Err(e) => {
+                let rel = from.strip_prefix(&self.tree).unwrap_or(&from);
+                self.refused(&rel.to_string_lossy(), &e)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// A link of the tree's file at `rel` was refused (`e`): an error
+    /// unless such files are copied, which the log then says, once.
+    fn refused(&self, rel: &str, e: &std::io::Error) -> pkgpod_engine::Result<()> {
+        if !self.copies {
+            return Err(pkgpod_engine::Error::Invalid(format!(
+                "{rel} cannot be hard-linked into the store ({e}): the tree and the store are on other filesystems, or a union filesystem's branches refuse the link; put them on one, or set versions_copy=true to copy such files, taking their space twice"
+            )));
+        }
+        if !self.told.swap(true, Ordering::Relaxed) {
+            (self.log)(&format!(
+                "versions: {rel} cannot be linked into the store ({e}): files that cannot are copied (versions_copy), taking their space twice"
+            ));
+        }
+        Ok(())
     }
 
     /// Puts blob `d`, the tree's file at `rel`, into the store, unless
@@ -254,30 +353,42 @@ impl<'a> Linker<'a> {
             let to = self.store.path(d);
             let dir = to.parent().expect("a blob's path has a parent");
             std::fs::create_dir_all(dir).map_err(|e| pkgpod_base::Error::io(dir, e))?;
-            let linked = if self.links {
-                std::fs::hard_link(&from, &to)
-            } else {
-                Err(std::io::Error::other("links refused"))
-            };
-            match linked {
+            match self.link(&from, &to) {
                 Ok(()) => {
                     self.linked.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-                Err(e) => {
-                    if !self.told.swap(true, Ordering::Relaxed) {
-                        (self.log)(&format!(
-                            "versions: {rel} cannot be linked into the store ({e}): files that cannot are copied, taking their space twice (the tree and the store on other filesystems, or a union filesystem's branches)"
-                        ));
-                    }
-                }
+                Err(e) => self.refused(rel, &e)?,
             }
         }
+        // New bytes: refused, as an upload is, while the storage's disk
+        // (or the data directory's) is past disk_refuse_percent.
+        (self.room)().map_err(|e| {
+            pkgpod_engine::Error::Invalid(format!("{rel} is not copied into the store: {e}"))
+        })?;
         self.store.put_copy(&from, d)?;
         self.copied.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// The first regular file found under `dir`, looking at `budget`
+/// entries at most.
+fn first_file(dir: &Path, budget: &mut usize) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        match e.file_type() {
+            Ok(t) if t.is_file() => return Some(e.path()),
+            Ok(t) if t.is_dir() => dirs.push(e.path()),
+            _ => {}
+        }
+    }
+    dirs.into_iter().find_map(|d| first_file(&d, budget))
 }
 
 /// A walk of a mirror's received tree into tree objects.
@@ -287,14 +398,15 @@ struct Walk<'a> {
     link: &'a Linker<'a>,
     /// The mirror's engines' hash cache, read.
     engines: HashCache,
-    /// The hashes this reading made, for the next where it stops, and
-    /// those of the files whose times are not their entries'.
+    /// The ingest's own: the sha256 of every file of the current
+    /// version, and of those this reading hashed (for the next where it
+    /// stops).
     cache: HashCache,
-    /// The files whose content is their entry's, their times not.
-    noisy: HashSet<String>,
+    /// The files of the tree, by path: what the cache keeps.
+    files: HashSet<String>,
     disk: &'a MirrorFs,
     /// A files mirror's: dot-files are served, so kept.
-    files: bool,
+    plain: bool,
     /// What the mirror writes of its own syncs.
     own: Vec<String>,
     cancel: &'a AtomicBool,
@@ -306,6 +418,8 @@ struct Walk<'a> {
     bytes: u64,
     said: Instant,
     saved: Instant,
+    /// How long after the last save the next is made.
+    save_every: Duration,
 }
 
 impl Walk<'_> {
@@ -330,7 +444,7 @@ impl Walk<'_> {
             let Ok(n) = d.map_err(unread)?.file_name().into_string() else {
                 continue;
             };
-            if !crate::serving::mirror_hidden(self.files, &n) && tree::check_segment(&n).is_ok() {
+            if !crate::serving::mirror_hidden(self.plain, &n) && tree::check_segment(&n).is_ok() {
                 names.push(n);
             }
         }
@@ -389,8 +503,8 @@ impl Walk<'_> {
 
     /// The entry of the tree's file at `rel` (`path`, of metadata
     /// `md`), where the current version has `had`: that one where the
-    /// file has its size and time, or its content; else a new one, its
-    /// blob put into the store.
+    /// file has its size and time (to the nanosecond), or its content;
+    /// else a new one, its blob put into the store.
     fn file(
         &mut self,
         rel: &str,
@@ -400,39 +514,49 @@ impl Walk<'_> {
     ) -> Result<Entry, String> {
         use std::os::unix::fs::MetadataExt;
         self.looked += 1;
-        let (size, mtime) = (md.len(), md.mtime());
+        self.files.insert(rel.to_string());
+        let (size, mtime, nsec) = (md.len(), md.mtime(), md.mtime_nsec());
         let was = match had {
             Some(Entry::Blob { sha256, size, meta }) => {
-                Some((*sha256, *size, meta.get("mtime").and_then(Value::as_i64)))
+                let at = |k: &str| meta.get(k).and_then(Value::as_i64);
+                Some((*sha256, *size, at("mtime"), at("mtime_nsec")))
             }
             _ => None,
         };
-        if let Some((_, s, Some(t))) = was
-            && (s, t) == (size, mtime)
+        if let Some((_, s, Some(t), Some(n))) = was
+            && (s, t, n) == (size, mtime, nsec)
         {
             self.progress();
             return Ok(had.expect("a blob").clone());
         }
         let sha = self.sha(rel, path, size)?;
-        if let Some((d, s, _)) = was
+        if let Some((d, s, _, _)) = was
             && (d, s) == (sha, size)
         {
-            self.noisy.insert(rel.to_string());
             return Ok(had.expect("a blob").clone());
         }
         self.link.put(rel, &sha).map_err(|e| e.to_string())?;
-        Ok(Entry::blob(sha, size, json!({ "mtime": mtime })))
+        Ok(Entry::blob(
+            sha,
+            size,
+            json!({ "mtime": mtime, "mtime_nsec": nsec }),
+        ))
     }
 
     /// The sha256 of the tree's file at `rel` (`path`, of `size` bytes):
-    /// a cache's while the file is as it was, else hashed now.
+    /// a cache's while the file is as it was, else hashed now. Kept in
+    /// the ingest's own cache either way.
     fn sha(&mut self, rel: &str, path: &Path, size: u64) -> Result<Digest, String> {
-        let known = self
-            .engines
-            .get(rel, path)
-            .or_else(|| self.cache.get(rel, path))
-            .and_then(|h| h.parse::<Digest>().ok());
-        if let Some(d) = known {
+        if let Some(h) = self.cache.get(rel, path).map(String::from)
+            && let Ok(d) = h.parse::<Digest>()
+        {
+            self.progress();
+            return Ok(d);
+        }
+        if let Some(h) = self.engines.get(rel, path).map(String::from)
+            && let Ok(d) = h.parse::<Digest>()
+        {
+            self.cache.put(rel, path, &h);
             self.progress();
             return Ok(d);
         }
@@ -443,9 +567,10 @@ impl Walk<'_> {
         self.cache.put(rel, path, &h);
         self.hashed += 1;
         self.bytes += size;
-        if self.saved.elapsed() >= SAVE {
+        if self.saved.elapsed() >= self.save_every {
             self.cache.save(self.disk).map_err(|e| e.to_string())?;
             self.saved = Instant::now();
+            self.save_every = (self.save_every * 2).min(SAVE_MOST);
         }
         self.progress();
         h.parse::<Digest>().map_err(|e| e.to_string())
@@ -683,10 +808,13 @@ mod tests {
         assert!(app.engine.versions("m").unwrap().len() == 1);
     }
 
-    /// Where the store takes no link, each file is copied, and the log
-    /// says so once.
+    /// Where the store takes no link, the version fails at once (one
+    /// link tried before the tree is read), saying why and what to set;
+    /// with versions_copy, each file is copied, the log saying so once,
+    /// while the disk takes new bytes: past disk_refuse_percent, a copy
+    /// fails the version. A copy of other bytes is refused.
     #[test]
-    fn mirror_ingest_copies_what_cannot_be_linked() {
+    fn versioned_mirror_fails_or_copies_what_cannot_be_linked() {
         let (_d, app) = app();
         let r = mirror(&app);
         let tree = r.tree_dir();
@@ -694,20 +822,156 @@ mod tests {
         put(&tree, "b.txt", "two");
         let lines = Mutex::new(Vec::new());
         let log = |l: &str| lines.lock().unwrap().push(l.to_string());
-        let mut link = Linker::new(&tree, r.store(), &log);
-        link.links = false;
+        let said = || lines.lock().unwrap().join("\n");
+        let cancel = AtomicBool::new(false);
+        let e = read_in(&app, &r, None, "test", &cancel, &log, false).unwrap_err();
+        assert!(
+            e.contains(" cannot be hard-linked into the store (links refused)"),
+            "{e}"
+        );
+        assert!(e.contains("set versions_copy=true"), "{e}");
+        assert!(!said().contains("looked at"), "{}", said());
+        assert!(app.engine.versions("m").unwrap().is_empty());
+        assert!(!r.store().has(&Digest::of(b"one")));
+
+        let r = app
+            .engine
+            .update_settings("m", &json!({"versions_copy": true}))
+            .unwrap();
+        let v = read_in(&app, &r, None, "test", &cancel, &log, false).unwrap();
+        assert_eq!(v, Some(1));
+        assert!(
+            said().contains("0 linked into the store, 2 copied"),
+            "{}",
+            said()
+        );
+        let told = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("cannot be linked into the store"))
+            .count();
+        assert_eq!(told, 1, "{}", said());
         let one = Digest::of(b"one");
-        link.put("a.txt", &one).unwrap();
-        link.put("b.txt", &Digest::of(b"two")).unwrap();
-        let said = lines.lock().unwrap().clone();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].contains("cannot be linked"), "{said:?}");
-        assert_eq!(link.copied.load(Ordering::Relaxed), 2);
         let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
         assert_ne!(ino(&r.store().path(&one)), ino(&tree.join("a.txt")));
+
+        // The disk past disk_refuse_percent: no copy, no version.
+        let avail = crate::ops::disk::tests::fake(&app);
+        *avail.lock().unwrap() = (10, 10);
+        app.disk.sample(&app);
+        put(&tree, "c.txt", "three");
+        let e = read_in(&app, &r, None, "test", &cancel, &log, false).unwrap_err();
+        assert!(
+            e.contains("c.txt is not copied into the store: the disk of storage main is 99% full"),
+            "{e}"
+        );
+        assert!(!r.store().has(&Digest::of(b"three")));
+        assert_eq!(app.engine.versions("m").unwrap().len(), 1);
+        *avail.lock().unwrap() = (500, 500);
+        app.disk.sample(&app);
+        let v = read_in(&app, &r, None, "test", &cancel, &log, false).unwrap();
+        assert_eq!(v, Some(2));
+
         // A wrong sum is refused, nothing stored.
+        let room = || Ok(());
+        let mut link = Linker::new(&tree, r.store(), &log, &room);
+        link.links = false;
+        link.copies = true;
         assert!(link.put("a.txt", &Digest::of(b"other")).is_err());
         assert!(!r.store().has(&Digest::of(b"other")));
+    }
+
+    /// A file replaced by another of its size within the same second is
+    /// read again: its entry's time is compared to the nanosecond.
+    #[test]
+    fn versioned_mirror_compares_times_to_the_nanosecond() {
+        let (_d, app) = app();
+        let r = mirror(&app);
+        let tree = r.tree_dir();
+        let at = |body: &str, ns: u32| {
+            put(&tree, "a.txt", body);
+            let t = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, ns);
+            let f = std::fs::File::options()
+                .append(true)
+                .open(tree.join("a.txt"));
+            f.unwrap().set_modified(t).unwrap();
+        };
+        let cancel = AtomicBool::new(false);
+        let log = |_: &str| {};
+        at("one", 100);
+        assert_eq!(
+            ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
+            Some(1)
+        );
+        at("two", 900);
+        assert_eq!(
+            ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
+            Some(2)
+        );
+        assert_eq!(body(&app, &r, 2, "a.txt").as_deref(), Some("two"));
+        let v = app.engine.version("m", 2).unwrap();
+        let Some(Entry::Blob { meta, .. }) =
+            app.engine.objects().resolve(&v.root, "a.txt").unwrap()
+        else {
+            panic!("a.txt is no file");
+        };
+        assert_eq!(meta, json!({"mtime": 1_700_000_000, "mtime_nsec": 900}));
+    }
+
+    /// A mirror whose versions are gone (a dump holds none: taken in
+    /// again, its tree and state in place) reads its tree into a first
+    /// version again without hashing a file: the ingest's cache keeps
+    /// every file of the current version. A file gone from the tree
+    /// goes from the cache.
+    #[test]
+    fn versioned_mirror_hashes_nothing_again_after_its_versions_went() {
+        let (_d, app) = app();
+        let r = mirror(&app);
+        let tree = r.tree_dir();
+        put(&tree, "a.txt", "one");
+        put(&tree, "b.txt", "two");
+        put(&tree, "z/c.txt", "three");
+        let lines = Mutex::new(Vec::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let said = || lines.lock().unwrap().join("\n");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
+            Some(1)
+        );
+        assert!(
+            said().contains("3 file(s) looked at, 3 hashed"),
+            "{}",
+            said()
+        );
+        std::fs::remove_file(tree.join("b.txt")).unwrap();
+        put(&tree, "d.txt", "four");
+        assert_eq!(
+            ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
+            Some(2)
+        );
+        let cached =
+            std::fs::read_to_string(r.storage_path.join("state/m/versions/hashes.tsv")).unwrap();
+        let paths: Vec<&str> = cached
+            .lines()
+            .filter_map(|l| l.rsplit('\t').next())
+            .collect();
+        assert_eq!(paths, ["a.txt", "d.txt", "z/c.txt"]);
+
+        app.engine.delete_repo("m").unwrap();
+        let r = mirror(&app);
+        lines.lock().unwrap().clear();
+        assert_eq!(
+            ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
+            Some(1)
+        );
+        assert!(
+            said().contains("3 file(s) looked at, 0 hashed"),
+            "{}",
+            said()
+        );
+        assert_eq!(body(&app, &r, 1, "d.txt").as_deref(), Some("four"));
     }
 
     /// A link names its target from the tree's top; one that leads out

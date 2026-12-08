@@ -154,6 +154,7 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `ignore_missing` | Missing files allowed | none | Pool files the indexes list but upstream does not serve, accepted as missing. |
 | `allow_older` | Allow older | false | Take an upstream Release older than the one served (an upstream that went back on purpose); otherwise that dist fails (http). |
 | `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](#versions-of-a-mirror)). |
+| `versions_copy` | Versions copy | false | With `versions`: copy into the store the files that cannot be hard-linked there (another filesystem, a union filesystem's branches), taking their space twice, while the disk takes new bytes; otherwise such a file fails the version (see [Versioned mirrors](../operations.md#versioned-mirrors)). |
 | `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
 | `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
 | `lag_alert_hours` | Lag alert hours | 24 | How far behind its upstream, in hours, a scheduled mirror may fall before it is told as late (0: never). |
@@ -769,8 +770,9 @@ takes no upload, rollback or hotfix: what it holds is the upstream's.
 The first version reads the whole tree and hashes each file once
 (hours for a large archive on disks; a sync stopped meanwhile goes on
 from there), later ones only what changed; where the store cannot link
-the tree's files they are copied, taking their space twice. See
-[the disk it takes](../operations.md#versioned-mirrors). A dump (`admin
+the tree's files the version fails, unless `versions_copy=true` copies
+them, taking their space twice. See [the disk and the time it
+takes](../operations.md#versioned-mirrors). A dump (`admin
 export`) holds no mirror's versions or labels: the tree is served again
 where it lies, and the next sync makes a version.
 
