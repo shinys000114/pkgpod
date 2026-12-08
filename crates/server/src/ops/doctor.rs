@@ -767,7 +767,7 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
         }
         checked += 1;
         let fix = format!(
-            "the upstream's key: put its current key in the keyring (pkgpod repo set {name} keyring=\"$(cat KEY.asc)\"), or ask the upstream to replace it"
+            "the upstream's key: add its new key to the keyring, keeping the old one while syncs it signed are kept (pkgpod repo set {name} keyring=\"$(cat OLD.asc NEW.asc)\"), or ask the upstream to replace it"
         );
         match pkgpod_deb::verify::Keyring::from_bytes(text.as_bytes()) {
             Ok(ring) => out.extend(
@@ -784,6 +784,54 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
         out.push(Item::ok(
             "keyring",
             format!("{checked} mirror keyring(s), none that apt's signature policy refuses"),
+        ));
+    }
+    out
+}
+
+/// Every mirror whose `schedule` this build does not read (one kept
+/// from before, or an import's): it never syncs by its schedule, and
+/// the scheduler warns of it once per start. Read from the database,
+/// the server running or not.
+fn schedules(db: &Db) -> Vec<Item> {
+    let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
+        let mut st =
+            c.prepare("SELECT name, settings FROM repos WHERE kind = 'mirror' ORDER BY name")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    });
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![Item::fail(
+                "schedule",
+                format!("the mirrors do not read: {e}"),
+                "pkgpod admin check",
+            )];
+        }
+    };
+    let mut out = Vec::new();
+    let mut read = 0;
+    for (name, settings) in rows {
+        let settings: Value = serde_json::from_str(&settings).unwrap_or_default();
+        let expr = settings["schedule"].as_str().unwrap_or("").trim();
+        if expr.is_empty() {
+            continue;
+        }
+        match crate::jobs::cron::Cron::parse(expr) {
+            Ok(_) => read += 1,
+            Err(e) => {
+                let said = format!("its schedule does not read, so it never syncs by it: {e}");
+                let fix = format!(
+                    "pkgpod repo set {name} schedule=\"0 */6 * * *\" (five fields: minute hour day month weekday)"
+                );
+                out.push(Item::fail("schedule", said, fix).of(&name));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Item::ok(
+            "schedule",
+            format!("{read} mirror schedule(s), each read"),
         ));
     }
     out
@@ -1150,6 +1198,7 @@ pub fn offline(path: &Path) -> Vec<Item> {
     let now = pkgpod_base::now();
     out.extend(keys(&k, now));
     out.extend(keyrings(&db, now));
+    out.extend(schedules(&db));
     out.extend(snapshots(&db));
     out.extend(last_runs(&db, now));
     out.extend(stored_settings(&db));
@@ -1367,6 +1416,7 @@ fn here(app: &App) -> Vec<Item> {
     }
     out.extend(keys(&app.keys, now));
     out.extend(keyrings(&app.db, now));
+    out.extend(schedules(&app.db));
     out.extend(snapshots(&app.db));
     out.extend(last_runs(&app.db, now));
     out.extend(long_jobs(app, now));
@@ -1928,6 +1978,47 @@ mod tests {
         assert_eq!(items[0].level, Level::Ok);
         let ok = "1 mirror keyring(s), none that apt's signature policy refuses";
         assert_eq!(items[0].said, ok);
+    }
+
+    /// A mirror whose schedule this build does not read (one kept from
+    /// before) fails, named, with the fix, in both doctors; one it reads
+    /// passes.
+    #[test]
+    fn doctor_fails_a_mirror_schedule_it_does_not_read() {
+        let (_d, app, cfg) = data();
+        for name in ["good", "old"] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Mirror,
+                storage: None,
+                settings: json!({"source": "http://127.0.0.1:9/", "schedule": "@daily"}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let items = schedules(&app.db);
+        assert_eq!(items.len(), 1, "{items:#?}");
+        assert_eq!(items[0].said, "2 mirror schedule(s), each read");
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = json_set(settings, '$.schedule', '0 25 * * *')
+                     WHERE name = 'old'",
+                    [],
+                )
+            })
+            .unwrap();
+        let check = |items: &[Item]| {
+            let s = find(items, "schedule", "old");
+            assert_eq!(s.level, Level::Fail, "{s:?}");
+            assert!(s.said.contains("never syncs by it"), "{s:?}");
+            let fix = s.remedy.as_deref().unwrap();
+            assert!(fix.contains("pkgpod repo set old schedule="), "{fix}");
+            let other = items.iter().filter(|i| i.id == "schedule" && i.of != "old");
+            assert_eq!(other.count(), 0, "{items:#?}");
+        };
+        check(&schedules(&app.db));
+        check(&offline(&cfg));
     }
 
     /// The running server's own: a storage whose mark went since it

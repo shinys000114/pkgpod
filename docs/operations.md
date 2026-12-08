@@ -1648,7 +1648,7 @@ them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 A sync measures what it takes, for sizing the machine before a large
 mirror's first sync, or a mirror's versions turned on: its report
 (`pkgpod job <id> --json`, `GET /api/v1/jobs/<id>`) has `measure`, and
-its log a `measured:` line:
+its log a `measured:` line (and a `the tree:` line after a good sync):
 
 - `seconds` it ran, and `samples`: memory is read every five seconds;
 - `rss_peak`: the most resident memory of the server's process,
@@ -1659,10 +1659,14 @@ its log a `measured:` line:
 - `children_rss_peak`: the most its own processes held together
   (rsync and the receiver it forks), read from
   `/proc/<pid>/task/<tid>/children`;
-- `tree_files` and `tree_bytes`: the mirror's tree after a sync that
-  ran to its end (failed or not), its regular files and their bytes.
-  The tree is walked once more for it, mostly from the cache rsync
-  just filled. The mirror status's `size` is the last good sync's.
+- `tree_files` and `tree_bytes`: the mirror's tree after a good sync,
+  its regular files and their bytes, a file under several names (hard
+  links) once, and `tree_walked`, when the tree was walked for them.
+  A walk reads every directory and file's metadata, so it is done at
+  most once a day, after the sync gave its slot on the storage back,
+  one at a time in the server; the syncs between carry the last walk's
+  figures (the log says how old). The mirror status's `size` is the
+  last good sync's.
 
 A value that cannot be read (not Linux, cgroup v1, no
 `CONFIG_PROC_CHILDREN`) is left out. For a first sync of a large
@@ -1990,7 +1994,12 @@ checks:
   again with `'*'` for the subkeys, then `pkgpod key import <name> FILE
   --replace`); an algorithm only by another key ([`pkgpod key
   rotate`](#signing-keys)). A mirror's keyring is the upstream's key:
-  put its current one in;
+  add its new one, keeping the old while syncs it signed are kept (a
+  re-signed mirror's kept syncs are checked against the keyring when
+  asked for, and answer 503 once no key of it signed them);
+- each mirror's `schedule` reads (one kept from before this build's
+  reading, or an import's, fails: it never syncs by it, and the server
+  warns of it once as it starts);
 - each hosted deb repository with `urls` but neither `origin` nor
   `label`: a warning, as apt ignores the `Snapshots:` line of its
   Release files (see [deb](usage/deb.md#snapshots)); and each re-signed
@@ -2161,9 +2170,14 @@ upstream has a newer state is behind since that state was made (as it
 says; else since the watch found it). Once that is longer than the
 mirror's `lag_alert_hours` (default 24; 0: never told), a `mirror-lag`
 webhook event (`behind`) goes to the webhooks that take it, once, and
-another (`caught-up`) once it is not behind any more. An upstream that
-does not answer leaves what was found before. A mirror without a
-schedule, synced only when asked, is not asked about.
+another (`caught-up`) once it is not behind any more. While no webhook
+takes it, it is not told: a webhook added later gets `behind` at the
+next round. An upstream that does not answer, or a mirror's tree
+without its trace and Release files for a while, leaves what was found
+before (and `behind` told stays told). The upstream's file is read
+over rsync up to 16 MiB; a larger one is an error of the watch, as an
+unreadable one is. A mirror without a schedule, synced only when
+asked, is not asked about.
 
 ### Logs and the Status tab
 

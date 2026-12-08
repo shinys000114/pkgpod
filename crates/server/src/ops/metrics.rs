@@ -787,10 +787,34 @@ impl Drop for Sampler {
     }
 }
 
-/// The regular files under `root` and their bytes, links not followed;
-/// None once `cancel` is set.
+/// How long a mirror's tree as walked stands for it: a good sync walks
+/// it again once the last walk is this old.
+const TREE_EVERY: i64 = 86_400;
+
+/// A walk of a mirror's tree runs: one at a time in the server.
+static WALKING: AtomicBool = AtomicBool::new(false);
+
+/// A mirror's tree as last walked: its regular files and their bytes,
+/// and when.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Walked {
+    files: u64,
+    bytes: u64,
+    at: i64,
+}
+
+/// The server's `state` row of mirror `id`'s last walk.
+fn walked_row(id: i64) -> String {
+    format!("tree_walked:{id}")
+}
+
+/// The regular files under `root` and their bytes, links not followed,
+/// a file under several names (hard links: a Debian archive's by-hash)
+/// once; None once `cancel` is set.
 fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
     let (mut files, mut bytes) = (0, 0);
+    let mut seen = std::collections::HashSet::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(d) = dirs.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -800,10 +824,12 @@ fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
             match e.file_type() {
                 Ok(t) if t.is_dir() => dirs.push(e.path()),
                 Ok(t) if t.is_file() => {
-                    if let Ok(m) = e.metadata() {
-                        files += 1;
-                        bytes += m.len();
+                    let Ok(m) = e.metadata() else { continue };
+                    if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+                        continue;
                     }
+                    files += 1;
+                    bytes += m.len();
                 }
                 _ => {}
             }
@@ -812,19 +838,79 @@ fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
     Some((files, bytes))
 }
 
-/// Runs job `work` of kind `kind` on repository `r`; a sync measured as
-/// it runs (to size a large first sync, D17): its report gets
-/// `measure`, said in its log too: `seconds` it took, the peaks of
-/// memory sampled every five seconds (`samples`) while it ran, of the
-/// whole server (`rss_peak`, its cgroup's `cgroup_anon_peak` and
-/// `cgroup_file_peak`: other jobs running then count too) and of its
-/// own child processes (`children_rss_peak`: rsync), each left out
-/// where it does not read; and after one that ended, the mirror's tree:
-/// `tree_files` and `tree_bytes`. Other kinds run as they are.
-pub fn measured(
-    kind: &str,
+/// Mirror `r`'s tree after a good sync, for its report's `measure`
+/// (`tree_files`, `tree_bytes`, `tree_walked`: when) and its log. The
+/// tree is walked (after the sync gave its slot back) only where its
+/// last walk is a day old and no other walk runs in the server; else
+/// the last walk's figures stand, none before the first.
+pub fn tree_measured(
+    app: &App,
     r: &RepoInfo,
     cancel: &AtomicBool,
+    log: &dyn Fn(&str),
+    rep: &mut Value,
+) {
+    let row = walked_row(r.id);
+    let get = || {
+        crate::auth::keys::get_state(&app.db, &row)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Walked>(&v).ok())
+    };
+    let now = pkgpod_base::now();
+    let last = get();
+    let due = last
+        .as_ref()
+        .is_none_or(|w| w.at > now || now - w.at >= TREE_EVERY);
+    let (mut walked, mut now_walked) = (last, false);
+    if due
+        && WALKING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let size = tree_size(&r.tree_dir(), cancel);
+        WALKING.store(false, Ordering::Release);
+        if let Some((files, bytes)) = size {
+            let w = Walked {
+                files,
+                bytes,
+                at: now,
+            };
+            let v = serde_json::to_string(&w).expect("json");
+            if let Err(e) = crate::auth::keys::set_state(&app.db, &row, Some(&v)) {
+                tracing::warn!("{}: its tree's size: {e}", r.name);
+            }
+            (walked, now_walked) = (Some(w), true);
+        }
+    }
+    let Some(w) = walked else { return };
+    let m = &mut rep["measure"];
+    m["tree_files"] = json!(w.files);
+    m["tree_bytes"] = json!(w.bytes);
+    m["tree_walked"] = json!(w.at);
+    let when = if now_walked {
+        "walked now".to_string()
+    } else {
+        format!("as walked {} s ago", now - w.at)
+    };
+    log(&format!(
+        "the tree: {} in {} files ({when})",
+        crate::serving::human(w.bytes),
+        w.files
+    ));
+}
+
+/// Runs job `work` of kind `kind`; a sync measured as it runs (to size
+/// a large first sync, D17): its report gets `measure`, said in its log
+/// too: `seconds` it took, the peaks of memory sampled every five
+/// seconds (`samples`) while it ran, of the whole server (`rss_peak`,
+/// its cgroup's `cgroup_anon_peak` and `cgroup_file_peak`: other jobs
+/// running then count too) and of its own child processes
+/// (`children_rss_peak`: rsync), each left out where it does not read.
+/// A mirror's tree is [`tree_measured`] after. Other kinds run as they
+/// are.
+pub fn measured(
+    kind: &str,
     log: &(dyn Fn(&str) + Sync),
     work: impl FnOnce() -> std::result::Result<(bool, String, Value), String>,
 ) -> std::result::Result<(bool, String, Value), String> {
@@ -850,30 +936,15 @@ pub fn measured(
             m[k] = json!(v);
         }
     }
-    let tree = match (&res, r.kind) {
-        (Ok(_), Kind::Mirror) => tree_size(&r.tree_dir(), cancel),
-        _ => None,
-    };
-    if let Some((files, bytes)) = tree {
-        m["tree_files"] = json!(files);
-        m["tree_bytes"] = json!(bytes);
-    }
     let h = |k: &str| m[k].as_u64().map_or("-".to_string(), crate::serving::human);
-    let mut line = format!(
+    log(&format!(
         "measured: {} s; memory at most: the server {}, its rsync {}, the cgroup's anonymous {} and page cache {}",
         m["seconds"],
         h("rss_peak"),
         h("children_rss_peak"),
         h("cgroup_anon_peak"),
         h("cgroup_file_peak")
-    );
-    if let Some((files, bytes)) = tree {
-        line.push_str(&format!(
-            "; the tree {} in {files} files",
-            crate::serving::human(bytes)
-        ));
-    }
-    log(&line);
+    ));
     res.map(|(ok, s, mut rep)| {
         if !rep.is_object() {
             rep = json!({});
@@ -1064,9 +1135,11 @@ mod tests {
     }
 
     /// A sync is measured as it runs: its report gets `measure` (how
-    /// long, the memory peaks, the tree's files and bytes) and its log
-    /// a line; one that failed to run keeps its error; a job of another
-    /// kind runs as it is.
+    /// long, the memory peaks) and its log a line; one that failed to
+    /// run keeps its error; a job of another kind runs as it is. A
+    /// mirror's tree after a good sync is walked once a day: a file
+    /// under two names counted once, the last walk's figures standing
+    /// meanwhile and where a walk is cancelled.
     #[test]
     fn mirror_status_a_sync_is_measured() {
         use serde_json::json;
@@ -1086,32 +1159,63 @@ mod tests {
         std::fs::create_dir_all(tree.join("a/b")).unwrap();
         std::fs::write(tree.join("a/one"), "hello").unwrap();
         std::fs::write(tree.join("a/b/two"), "1.0").unwrap();
+        std::fs::hard_link(tree.join("a/one"), tree.join("a/b/again")).unwrap();
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let said = || lines.lock().unwrap().last().cloned().unwrap();
         let cancel = AtomicBool::new(false);
         let done = || Ok((true, "done".to_string(), json!({"pool_files": 2})));
-        let (ok, said, rep) = measured("sync", &r, &cancel, &log, done).unwrap();
-        assert!(ok && said == "done", "{said}");
+        let (ok, words, mut rep) = measured("sync", &log, done).unwrap();
+        assert!(ok && words == "done", "{words}");
         assert_eq!(rep["pool_files"], 2, "{rep}");
         let m = &rep["measure"];
-        assert_eq!((&m["tree_files"], &m["tree_bytes"]), (&json!(2), &json!(8)));
         assert!(
             m["seconds"].is_u64() && m["samples"].as_u64() >= Some(1),
             "{m}"
         );
+        assert!(m.get("tree_files").is_none(), "no walk in the sync: {m}");
         if Path::new("/proc/self/status").exists() {
             assert!(m["rss_peak"].as_u64() > Some(0), "{m}");
         }
-        let said = lines.lock().unwrap().clone();
-        assert_eq!(said.len(), 1, "{said:?}");
-        let line = &said[0];
-        assert!(line.starts_with("measured: ") && line.ends_with("; the tree 8 B in 2 files"));
+        assert!(said().starts_with("measured: "), "{}", said());
+
+        let tree_of = |rep: &mut Value| {
+            tree_measured(&app, &r, &cancel, &log, rep);
+            let m = &rep["measure"];
+            (m["tree_files"].as_u64(), m["tree_bytes"].as_u64())
+        };
+        assert_eq!(tree_of(&mut rep), (Some(2), Some(8)));
+        assert!(rep["measure"]["tree_walked"].is_i64(), "{rep}");
+        assert_eq!(said(), "the tree: 8 B in 2 files (walked now)");
+        // Within a day the walk stands.
+        std::fs::write(tree.join("a/three"), "acme").unwrap();
+        let mut next = json!({"measure": {}});
+        assert_eq!(tree_of(&mut next), (Some(2), Some(8)));
+        assert!(said().contains("as walked"), "{}", said());
+        // A day after, walked again.
+        let age = |by: i64| {
+            let row = walked_row(r.id);
+            let v = crate::auth::keys::get_state(&app.db, &row)
+                .unwrap()
+                .unwrap();
+            let mut w: Walked = serde_json::from_str(&v).unwrap();
+            w.at -= by;
+            let v = serde_json::to_string(&w).unwrap();
+            crate::auth::keys::set_state(&app.db, &row, Some(&v)).unwrap();
+        };
+        age(TREE_EVERY);
+        assert_eq!(tree_of(&mut json!({"measure": {}})), (Some(3), Some(12)));
+        // A walk cancelled: the last stands.
+        age(TREE_EVERY);
+        cancel.store(true, Ordering::Relaxed);
+        std::fs::write(tree.join("a/four"), "hello").unwrap();
+        assert_eq!(tree_of(&mut json!({"measure": {}})), (Some(3), Some(12)));
+
         let other = || Ok((true, "imported".to_string(), Value::Null));
-        let (_, _, rep) = measured("import", &r, &cancel, &log, other).unwrap();
+        let (_, _, rep) = measured("import", &log, other).unwrap();
         assert_eq!(rep, Value::Null);
-        let failed = measured("sync", &r, &cancel, &log, || Err("no source".into()));
+        let failed = measured("sync", &log, || Err("no source".into()));
         assert_eq!(failed.unwrap_err(), "no source");
-        assert!(!lines.lock().unwrap()[1].contains("the tree"), "{lines:?}");
     }
 
     /// The memory of a job's processes is that of each process its

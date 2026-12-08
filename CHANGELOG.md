@@ -818,9 +818,11 @@ Operations:
 - Mirrors sync when asked or on their `schedule` (cron, read as Vixie
   cron reads it, where summer time begins and ends too; a step larger
   than its field's range, or a schedule that matches no day of any
-  year, is refused). The console's Schedules page and
-  `pkgpod schedule` show every mirror's schedule, next and last sync,
-  and the syncs of the next 24 hours with what each will wait for;
+  year, is refused; one kept from before that the scheduler does not
+  read is warned of once, and doctor fails it). The console's
+  Schedules page and `pkgpod schedule` show every mirror's schedule,
+  next and last sync, and the syncs of the next 24 hours with what
+  each will wait for;
   `pkgpod schedule pause` stops scheduled syncs until resumed. At most
   `syncs_per_storage` syncs (2) run at once on one storage; the others
   queue. A failed rsync pass reports rsync's first error line.
@@ -936,7 +938,8 @@ Operations:
   keyrings by apt's signature policy (SHA-1 self-signatures, SHA-224,
   version 3 keys, DSA and RSA under 2048 bits fail; Brainpool and RSA
   under 3072 bits warn until apt refuses them in 2028 and 2030), deb
-  repositories whose `Snapshots:` line apt would ignore (above), TLS
+  repositories whose `Snapshots:` line apt would ignore (above),
+  mirrors' schedules that do not read, TLS
   files, the listeners'
   addresses, the limit of open files, the kernel's clock, the last
   runs, the settings); `pkgpod doctor` from any host (the server
@@ -959,12 +962,15 @@ Operations:
   fields (status, last update, last start and end, next schedule, size,
   upstream), the upstream's host name alone below Write. An hourly lag
   watch asks each deb mirror with a schedule where its upstream stands
-  (its trace's archive serial, one file over rsync or a GET, else its
-  dists' Release dates): `pkgpod_mirror_behind_seconds`, the `behind`
-  field, and a `mirror-lag` webhook event past the mirror's
-  `lag_alert_hours` (24) and once it caught up. A sync's report
-  `measure`s it: how long, its tree's files and bytes, and the memory
-  peaks of the server, its cgroup and its rsync while it ran.
+  (its trace's archive serial, one file of 16 MiB at most over rsync
+  or a GET, else its dists' Release dates):
+  `pkgpod_mirror_behind_seconds`, the `behind` field, and a
+  `mirror-lag` webhook event past the mirror's `lag_alert_hours` (24),
+  to a webhook added after the lag was found too, and once it caught
+  up. A sync's report `measure`s it: how long, and the memory peaks of
+  the server, its cgroup and its rsync while it ran; after a good sync
+  its tree's files and bytes (a file under several names once), walked
+  at most once a day, past the sync's slot, one walk at a time.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its

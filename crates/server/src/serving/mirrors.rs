@@ -584,10 +584,17 @@ fn upstream_mark(
 fn check(app: &App, r: &RepoInfo, was: &Lag, now: i64) -> Lag {
     let upstream = upstream_host(r, r.setting_str("source").trim());
     let Some((by, ours)) = our_mark(r, &upstream) else {
-        // Nothing to compare (never synced): not known.
+        // Nothing to compare: never synced, not known; a tree without
+        // its trace and Release files for a while (what was found
+        // stands, and whether it was told, else it is told again).
+        let error = was
+            .upstream
+            .is_some()
+            .then(|| "the mirror's tree has no trace or Release files to compare".to_string());
         return Lag {
             checked: now,
-            ..Default::default()
+            error,
+            ..was.clone()
         };
     };
     let up = match upstream_mark(app, r, by, &upstream) {
@@ -626,7 +633,9 @@ fn check(app: &App, r: &RepoInfo, was: &Lag, now: i64) -> Lag {
 
 /// The `mirror-lag` event `lag` calls for, `was` what was found before:
 /// `behind` once it is behind past `lag_alert_hours`, `caught-up` once
-/// it is not behind after that. Marks it told, or not.
+/// it is not behind after that. Marks it told once a hook has it (one
+/// added later hears of a lag found before it), and not once caught
+/// up; one that could not be queued is told at the next round.
 fn tell(app: &App, r: &RepoInfo, lag: &mut Lag, now: i64) -> Result<usize> {
     let limit = alert_after(r);
     let behind = lag.behind(now);
@@ -635,12 +644,13 @@ fn tell(app: &App, r: &RepoInfo, lag: &mut Lag, now: i64) -> Result<usize> {
         Some(0) if lag.told => "caught-up",
         _ => return Ok(0),
     };
-    lag.told = state == "behind";
     let serial = |m: &Option<Mark>| m.as_ref().and_then(|m| m.serial.clone());
     let payload = json!({"event": "mirror-lag", "repo": r.name, "state": state,
         "behind": behind, "limit": limit, "since": lag.since,
         "serial": serial(&lag.ours), "upstream_serial": serial(&lag.upstream), "time": now});
-    crate::ops::webhooks::mirror_lag(app, &r.name, &payload)
+    let n = crate::ops::webhooks::mirror_lag(app, &r.name, &payload)?;
+    lag.told = state == "behind" && n > 0;
+    Ok(n)
 }
 
 /// One round of the watch at `now`: each deb mirror with a schedule
@@ -985,5 +995,73 @@ mod tests {
         let lag = &lags(&app)[&r.id];
         assert_eq!(lag.since, Some(later), "{lag:?}");
         assert!(lag.error.as_deref().unwrap().contains("503"), "{lag:?}");
+    }
+
+    /// A lag found while no hook takes `mirror-lag` is told to one
+    /// added after, once; a tree briefly without its Release files keeps
+    /// what was found, and that it was told.
+    #[test]
+    fn mirror_status_lag_told_once_a_hook_has_it() {
+        use crate::ops::webhooks;
+        let day = |t: i64| {
+            jiff::Timestamp::from_second(t)
+                .unwrap()
+                .strftime("%a, %d %b %Y %H:%M:%S UTC")
+                .to_string()
+        };
+        let (_d, app) = app();
+        let now = pkgpod_base::now();
+        let made = now - 25 * 3600;
+        let up_release = release(&day(made));
+        let up = stub(move |_, path, c| match path {
+            "/dists/stable/Release" => reply(c, "200 OK", up_release.as_bytes()),
+            _ => reply(c, "404 Not Found", b""),
+        });
+        let r = deb_mirror(&app, "debian", &up, json!({"schedule": "0 */6 * * *"}));
+        let tree = r.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(&tree).unwrap();
+        let ours = release(&day(made - 36 * 3600));
+        std::fs::write(tree.join("Release"), &ours).unwrap();
+        check_all(&app, now).unwrap();
+        assert!(!lags(&app)[&r.id].told, "no hook had it");
+
+        webhooks::put_hook(
+            &app,
+            webhooks::Hook {
+                name: "lag".into(),
+                url: "http://127.0.0.1:9/hook".into(),
+                kind: "json".into(),
+                secret: None,
+                has_secret: false,
+                events: vec!["mirror-lag".into()],
+                repos: Vec::new(),
+                active: true,
+                template: String::new(),
+                content_type: String::new(),
+                created: 0,
+                last: None,
+            },
+        )
+        .unwrap();
+        let at = pkgpod_base::now() + 60;
+        check_all(&app, at).unwrap();
+        let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["payload"]["state"], "behind");
+        assert!(lags(&app)[&r.id].told);
+
+        // Its Release gone for a round: found before, told before.
+        std::fs::remove_file(tree.join("Release")).unwrap();
+        check_all(&app, at + 60).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert!(lag.told && lag.since == Some(made), "{lag:?}");
+        assert!(
+            lag.error.as_deref().unwrap().contains("no trace"),
+            "{lag:?}"
+        );
+        std::fs::write(tree.join("Release"), &ours).unwrap();
+        check_all(&app, at + 120).unwrap();
+        assert_eq!(webhooks::deliveries(&app, "lag", 10).unwrap().len(), 1);
+        assert_eq!(lags(&app)[&r.id].error, None);
     }
 }

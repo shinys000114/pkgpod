@@ -733,7 +733,11 @@ the sync changed are hard-linked from the mirror's tree into the
 repository's store, and the tree becomes the version, its origin the
 sync and the upstream's archive serial (`pkgpod versions`). A sync that
 changed nothing makes none. What the mirror writes of each sync, its
-trace and `_hierarchy`, is in no version.
+trace and `_hierarchy`, is in no version. On a large mirror the first
+version reads the whole tree (hours for a Debian archive) and every
+later sync walks it once more: see what it takes in disk, memory and
+writes ([Versioned mirrors](../operations.md#versioned-mirrors)) before
+turning it on.
 
 The current files are served from the tree as before. Earlier syncs
 are served from the store at the snapshot addresses a hosted

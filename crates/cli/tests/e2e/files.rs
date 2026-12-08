@@ -965,6 +965,11 @@ impl Held {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|(m, _)| m == method).count()
     }
+
+    /// The requests it had, in order: their method and path.
+    fn requests(&self) -> Vec<(String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
 }
 
 /// Waits until files proxy `repo` keeps `path`.
@@ -1086,7 +1091,12 @@ fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.headers()["content-length"], "11");
     }
-    assert_eq!((up.asked("HEAD"), up.asked("GET")), (3, 0));
+    assert_eq!(
+        (up.asked("HEAD"), up.asked("GET")),
+        (3, 0),
+        "the upstream had: {:?}",
+        up.requests()
+    );
     assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.txt"));
     let (st, got) = get(&s.url("/fp/a.txt"), None);
     assert_eq!((st, got.as_str()), (200, "hello head\n"));

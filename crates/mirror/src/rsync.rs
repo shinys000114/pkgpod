@@ -1255,9 +1255,14 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> Result<i32, Error> {
     }
 }
 
+/// The most [`read_file`] reads of a file: a trace or a Release is a
+/// few KiB, a Debian archive's largest some hundreds.
+pub const READ_MAX: u64 = 16 << 20;
+
 /// One file of the source, `rel` below it, read for a check between
 /// syncs (where the upstream stands): its bytes, or None where the
-/// source has no such file. It goes through `scratch` (made, and the
+/// source has no such file; one larger than [`READ_MAX`] is an error,
+/// neither received nor read. It goes through `scratch` (made, and the
 /// file removed after), rsync held to the mirror's timeouts.
 pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Vec<u8>>, Error> {
     crate::safe_rel(rel)?;
@@ -1270,6 +1275,7 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
         .source
         .command(&m.rsync)
         .args(["--no-motd", "--times", "--no-perms"])
+        .arg(format!("--max-size={READ_MAX}"))
         .arg(format!("--timeout={}", m.io_timeout))
         .arg(format!("--contimeout={}", m.connect_timeout))
         .arg(format!("{source}{sep}{rel}"))
@@ -1279,8 +1285,22 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| Error::Config(format!("running {}: {e}", m.rsync.display())))?;
+    let larger = || Error::Upstream(format!("{rel} is larger than {} MiB", READ_MAX >> 20));
     let read = match out.status.code() {
-        Some(0) => Ok(Some(std::fs::read(&to)?)),
+        // Skipped, larger than the most: no file.
+        Some(0) => match std::fs::File::open(&to) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                f.take(READ_MAX + 1).read_to_end(&mut b)?;
+                if b.len() as u64 > READ_MAX {
+                    Err(larger())
+                } else {
+                    Ok(Some(b))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(larger()),
+            Err(e) => Err(e.into()),
+        },
         // No such file (or another file error: told as none).
         Some(23) => Ok(None),
         c => {

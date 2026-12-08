@@ -49,6 +49,9 @@ pub struct Jobs {
     /// The server is stopping: no job starts, and those running are
     /// cancelled and recorded as stopped by the server.
     stopping: AtomicBool,
+    /// The schedules the scheduler could not read, by mirror id: each
+    /// warned of once (until it changes), not every minute.
+    unread: Mutex<HashMap<i64, String>>,
     /// Tests: called with a repository's name once its job's running
     /// entry is removed.
     #[cfg(test)]
@@ -1099,10 +1102,16 @@ pub(crate) fn start_again(
                         )
                     });
             }
-            let res = crate::ops::metrics::measured(&kind2, &r, &cancel, &log, || {
-                work(&app2, &r, &cancel, &log)
-            });
+            let mut res =
+                crate::ops::metrics::measured(&kind2, &log, || work(&app2, &r, &cancel, &log));
             drop(ticket);
+            // Its tree, walked rarely, past the slot.
+            if let Ok((true, _, rep)) = &mut res
+                && kind2 == "sync"
+                && r.kind == pkgpod_engine::Kind::Mirror
+            {
+                crate::ops::metrics::tree_measured(&app2, &r, &cancel, &log, rep);
+            }
             match res {
                 Ok((true, s, rep)) => ("ok", s, rep),
                 Ok((false, s, rep)) => ("failed", s, rep),
@@ -1759,6 +1768,7 @@ fn start_due(app: &Arc<App>, tz: &jiff::tz::TimeZone, from: jiff::Timestamp, to:
     let Ok(repos) = app.engine.repos() else {
         return;
     };
+    let mut unread = HashMap::new();
     for r in repos.into_iter().filter(|r| r.kind == Kind::Mirror) {
         let expr = r.setting_str("schedule").trim().to_string();
         if expr.is_empty() {
@@ -1767,8 +1777,34 @@ fn start_due(app: &Arc<App>, tz: &jiff::tz::TimeZone, from: jiff::Timestamp, to:
         match cron::Cron::parse(&expr) {
             Ok(c) if c.first_run(tz, from, to).is_some() => scheduled_sync(app, &r),
             Ok(_) => {}
-            Err(e) => tracing::warn!("{}: schedule {expr:?}: {e}", r.name),
+            Err(e) => {
+                unread.insert(r.id, (r.name.clone(), expr, e));
+            }
         }
+    }
+    // Said once (pkgpod admin doctor lists them).
+    for (name, expr, e) in app.jobs.newly_unread(unread) {
+        tracing::warn!("{name}: schedule {expr:?}: {e}; it does not sync by it");
+    }
+}
+
+/// A mirror's schedule not read: its name, the schedule, why.
+type Unread = (String, String, String);
+
+impl Jobs {
+    /// Of the schedules not read now (`now`, by mirror id), those not
+    /// warned of yet, or changed since; the others are forgotten.
+    fn newly_unread(&self, now: HashMap<i64, Unread>) -> Vec<Unread> {
+        let mut warned = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        warned.retain(|id, _| now.contains_key(id));
+        let mut new = Vec::new();
+        for (id, (name, expr, e)) in now {
+            if warned.get(&id) != Some(&expr) {
+                warned.insert(id, expr.clone());
+                new.push((name, expr, e));
+            }
+        }
+        new
     }
 }
 
@@ -3066,5 +3102,22 @@ mod tests {
         start_due(&app, &utc, at("12:29:00"), at("12:30:00"));
         all_ended(&app);
         assert_eq!((syncs(&due), syncs(&later)), (1, 1));
+    }
+
+    /// A schedule the scheduler does not read (kept from before) is
+    /// warned of once, not each minute; again once it changes, and
+    /// after it was mended and broken again.
+    #[test]
+    fn scheduler_warns_once_of_a_schedule_it_does_not_read() {
+        let (_d, app) = app();
+        let one = |expr: &str| {
+            HashMap::from([(7, ("m".to_string(), expr.to_string(), "why".to_string()))])
+        };
+        let warned = |now| app.jobs.newly_unread(now).len();
+        assert_eq!(warned(one("61 * * * *")), 1);
+        assert_eq!(warned(one("61 * * * *")), 0, "once");
+        assert_eq!(warned(one("62 * * * *")), 1, "changed");
+        assert_eq!(warned(HashMap::new()), 0, "mended");
+        assert_eq!(warned(one("62 * * * *")), 1, "broken again");
     }
 }

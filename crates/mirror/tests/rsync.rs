@@ -742,14 +742,19 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
 }
 
 /// One file of the source read for the mirror status's lag watch: its
-/// bytes, none where there is no such file, a refused path or a source
-/// that does not answer an error.
+/// bytes, none where there is no such file, a refused path, one larger
+/// than the most read (not received) or a source that does not answer
+/// an error.
 #[test]
 fn mirror_status_reads_one_file_of_the_source() {
     let up = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(up.path().join("project/trace")).unwrap();
     let trace = "Date: Fri, 04 Dec 2026 01:05:07 +0000\nArchive serial: 2026120401\n";
     std::fs::write(up.path().join("project/trace/master"), trace).unwrap();
+    let big = std::fs::File::create(up.path().join("project/trace/big")).unwrap();
+    big.set_len(pkgpod_mirror::rsync::READ_MAX + 1).unwrap();
+    let most = std::fs::File::create(up.path().join("project/trace/most")).unwrap();
+    most.set_len(pkgpod_mirror::rsync::READ_MAX).unwrap();
     let Some(d) = Daemon::start(up.path()) else {
         return;
     };
@@ -760,6 +765,10 @@ fn mirror_status_reads_one_file_of_the_source() {
     assert_eq!(got.as_deref(), Some(trace.as_bytes()));
     assert_eq!(read("project/trace/gone").unwrap(), None);
     assert!(read("../etc/passwd").is_err());
+    let e = read("project/trace/big").unwrap_err().to_string();
+    assert!(e.contains("larger than 16 MiB"), "{e}");
+    let most = read("project/trace/most").unwrap().unwrap();
+    assert_eq!(most.len() as u64, pkgpod_mirror::rsync::READ_MAX);
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     drop(d);
     let mut gone = m.clone();
