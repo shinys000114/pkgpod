@@ -138,6 +138,8 @@ pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
     {
         return Ok(k.signed);
     }
+    #[cfg(test)]
+    tests::before_signing(&r.name);
     let _one = SIGNING.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..SIGN_TRIES {
         // Signed meanwhile, by the request before.
@@ -169,6 +171,8 @@ pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
             .as_slice()
             .clearsign(text.as_bytes())
             .map_err(pkgpod_engine::Error::from)?;
+        #[cfg(test)]
+        tests::signed(&r.name);
         let k = Kept {
             serial,
             said: digest.clone(),
@@ -351,6 +355,32 @@ mod tests {
     use super::*;
     use crate::serving::status::tests::repo;
 
+    /// How many times a state was signed, by repository name (of every
+    /// test of the process: a test counts those of a name of its own).
+    static SIGNED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn signed(repo: &str) {
+        let mut n = SIGNED.lock().unwrap_or_else(|e| e.into_inner());
+        *n.entry(repo.to_string()).or_default() += 1;
+    }
+
+    fn signings(repo: &str) -> usize {
+        let n = SIGNED.lock().unwrap_or_else(|e| e.into_inner());
+        n.get(repo).copied().unwrap_or(0)
+    }
+
+    /// Where the requests for a repository's state that found the one
+    /// kept old wait for each other before one signs, by name.
+    static HELD: Mutex<BTreeMap<String, Arc<std::sync::Barrier>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn before_signing(repo: &str) {
+        let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = held.get(repo).cloned() {
+            drop(held);
+            b.wait();
+        }
+    }
+
     /// The state verifies with the repository's key and says its labels
     /// and current version; asked again unchanged it is the one kept; a
     /// change gives a higher serial, and the earlier state is then
@@ -406,11 +436,13 @@ mod tests {
 
     /// A state kept an hour asked for by many at once is signed anew
     /// once: each is answered the one kept, under the serial it had
-    /// (what it says did not change), issued now.
+    /// (what it says did not change), issued now. Signatures made in
+    /// the same second may be the same bytes, so the signings are
+    /// counted.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_state_asked_at_once_is_signed_once() {
         let (_d, app) = crate::serving::proxy::tests::app();
-        let r = repo(&app, "acme", Kind::Hosted, json!({}));
+        let r = repo(&app, "signed-once", Kind::Hosted, json!({}));
         app.keys
             .generate("main", "pkgpod test <test@example.invalid>", false)
             .unwrap();
@@ -419,14 +451,15 @@ mod tests {
         let s1 = verify(
             document(&app, &r).unwrap().as_bytes(),
             &key,
-            "acme",
+            "signed-once",
             now,
             None,
         )
         .unwrap()["serial"]
             .as_i64()
             .unwrap();
-        let name = row("acme");
+        assert_eq!(signings("signed-once"), 1);
+        let name = row("signed-once");
         let raw = crate::auth::keys::get_state(&app.db, &name)
             .unwrap()
             .unwrap();
@@ -435,12 +468,19 @@ mod tests {
         let aged = serde_json::to_string(&k).unwrap();
         crate::auth::keys::set_state(&app.db, &name, Some(&aged)).unwrap();
 
+        // Each has found the one kept old before any signs.
+        let at_once = Arc::new(std::sync::Barrier::new(8));
+        let mut held = HELD.lock().unwrap();
+        held.insert("signed-once".into(), at_once);
+        drop(held);
         let all: Vec<String> = std::thread::scope(|s| {
             let asks: Vec<_> = (0..8)
                 .map(|_| s.spawn(|| document(&app, &r).unwrap()))
                 .collect();
             asks.into_iter().map(|a| a.join().unwrap()).collect()
         });
+        HELD.lock().unwrap().remove("signed-once");
+        assert_eq!(signings("signed-once"), 2, "signed once more");
         assert!(all.iter().all(|d| *d == all[0]), "one signing");
         let kept = crate::auth::keys::get_state(&app.db, &name)
             .unwrap()
@@ -448,7 +488,7 @@ mod tests {
         let kept: Kept = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept.signed, all[0]);
         assert!(kept.issued > k.issued, "issued anew");
-        let v = verify(all[0].as_bytes(), &key, "acme", now, Some(s1)).unwrap();
+        let v = verify(all[0].as_bytes(), &key, "signed-once", now, Some(s1)).unwrap();
         assert_eq!(v["serial"].as_i64().unwrap(), s1, "{v}");
     }
 

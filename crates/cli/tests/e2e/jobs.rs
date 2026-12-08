@@ -364,42 +364,39 @@ impl RsyncDaemon {
             root.display()
         );
         std::fs::write(&conf, text).unwrap();
-        // The port can be taken before rsync binds it: wait for its
-        // greeting, and try another if it died.
-        for _ in 0..10 {
-            let port = free_port();
-            let mut child = Command::new("rsync")
-                .args(["--daemon", "--no-detach", "--address=127.0.0.1"])
-                .arg(format!("--port={port}"))
-                .arg(format!("--config={}", conf.display()))
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap();
-            for _ in 0..100 {
-                if child.try_wait().unwrap().is_some() {
-                    break;
-                }
-                let greets =
-                    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut c| {
-                        use std::io::Read;
-                        let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0u8; 8];
-                        c.read_exact(&mut buf).is_ok() && &buf == b"@RSYNCD:"
-                    });
-                if greets {
-                    let url = format!("rsync://127.0.0.1:{port}/up/");
-                    return RsyncDaemon {
-                        child,
-                        url,
-                        _dir: dir,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        // The port is this process's own (free_port): wait for rsync's
+        // greeting there.
+        let port = free_port();
+        let mut child = Command::new("rsync")
+            .args(["--daemon", "--no-detach", "--address=127.0.0.1"])
+            .arg(format!("--port={port}"))
+            .arg(format!("--config={}", conf.display()))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if let Some(st) = child.try_wait().unwrap() {
+                panic!("the rsync daemon ended: {st}");
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            let greets = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut c| {
+                use std::io::Read;
+                let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 8];
+                c.read_exact(&mut buf).is_ok() && &buf == b"@RSYNCD:"
+            });
+            if greets {
+                let url = format!("rsync://127.0.0.1:{port}/up/");
+                return RsyncDaemon {
+                    child,
+                    url,
+                    _dir: dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("rsync daemon did not start");
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the rsync daemon did not greet in 10 s");
     }
 }
 

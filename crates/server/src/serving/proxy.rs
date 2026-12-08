@@ -3207,11 +3207,13 @@ pub(crate) mod tests {
 
     /// What a client of the server reads of GET `path` (of `range`, if
     /// given): the status, the length the answer says, the bytes it had,
-    /// and whether the body ended in an error.
+    /// and whether the body ended in an error. `headed` is called once
+    /// the answer's head is here, before its body is read.
     async fn read_cut(
         app: &Arc<App>,
         path: &str,
         range: Option<&str>,
+        headed: impl FnOnce(),
     ) -> (u16, Option<String>, Vec<u8>, bool) {
         use futures_util::StreamExt;
         use tower::ServiceExt;
@@ -3230,6 +3232,7 @@ pub(crate) mod tests {
             .headers()
             .get(header::CONTENT_LENGTH)
             .map(|v| v.to_str().unwrap().to_string());
+        headed();
         let mut body = resp.into_body().into_data_stream();
         let mut got = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(30), async {
@@ -3249,7 +3252,12 @@ pub(crate) mod tests {
     /// (the connection closed short of the length it said) cuts its
     /// client's answer off, and the server's log says so each time, of
     /// a range too: the proxy, what was asked of which upstream, how far
-    /// it came, and why. Nothing is kept.
+    /// it came, and why. Nothing is kept, and the fetch has left the
+    /// flight table by the time its client is cut off.
+    ///
+    /// The upstream cuts each answer off once its client has the head:
+    /// a client that looks only after the fetch failed is answered 502
+    /// (the fetch's failure), not the upstream's head.
     #[tokio::test(flavor = "multi_thread")]
     async fn files_fetch_a_file_its_upstream_cuts_off_is_logged_each_time() {
         use std::io::Write;
@@ -3258,31 +3266,32 @@ pub(crate) mod tests {
         let (_d, app) = app();
         let body: Vec<u8> = (0..(256u32 << 10)).map(|i| (i % 251) as u8).collect();
         let n = body.len();
+        let (cut, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
         let up = stub(move |_, _, c| {
             let _ = write!(
                 c,
                 "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
             );
             let _ = c.write_all(&body[..n / 2]);
+            let _ = c.flush();
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
         });
         proxy_repo(&app, "fcut", "files", &up);
-        let (st, len, got, broke) = read_cut(&app, "/fcut/a.bin", None).await;
+        let headed = || cut.send(()).unwrap();
+        let (st, len, got, broke) = read_cut(&app, "/fcut/a.bin", None, headed).await;
         assert_eq!((st, len), (200, Some(n.to_string())));
         assert!(
             broke && got.len() <= n / 2,
             "{} bytes, cut: {broke}",
             got.len()
         );
-        // The first fetch ends a little after its client is cut off: a
-        // request before that follows it, failed, and is answered 502.
-        let t = std::time::Instant::now();
-        while app.fetch.census().flights > 0 {
-            assert!(t.elapsed() < Duration::from_secs(20), "its fetch goes on");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Out of the table before its end is told: the next request
+        // starts its own fetch.
+        assert_eq!(app.fetch.census().flights, 0);
         let (first, last) = (n - 100, n - 1);
         let range = format!("bytes={first}-{last}");
-        let (st, _, part, broke) = read_cut(&app, "/fcut/a.bin", Some(&range)).await;
+        let (st, _, part, broke) = read_cut(&app, "/fcut/a.bin", Some(&range), headed).await;
         assert_eq!((st, part.len(), broke), (206, 0, true));
         let want = [
             format!(

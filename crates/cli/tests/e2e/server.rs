@@ -715,7 +715,9 @@ fn drain_skip_a_429_and_http2_refusals() {
 /// names no path of the store (the log has it), whoever takes the body
 /// in: the tree's PUT, the API's upload, gems, helm, PyPI and the
 /// registry, whole or in parts. Here a file is where the store starts
-/// its files, then where an uploaded blob's directory goes.
+/// its files, then where an uploaded blob's directory goes (a blob of
+/// its own: the helm repository's index, dated, is in a directory of
+/// the store that changes with the second).
 #[test]
 fn store_error_is_a_500_that_names_no_path() {
     let s = Server::start();
@@ -766,9 +768,17 @@ fn store_error_is_a_500_that_names_no_path() {
     let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
     assert_eq!(r.status().as_u16(), 202);
     let loc = r.headers()["location"].to_str().unwrap().to_string();
-    let hex = pkgpod_deb::hash::hash_bytes(b"hello").sha256;
+    let (blob, hex) = (0..)
+        .map(|i| {
+            let b = format!("hello {i}");
+            let hex = pkgpod_deb::hash::hash_bytes(b.as_bytes()).sha256;
+            (b, hex)
+        })
+        .find(|(_, hex)| !store.join(&hex[..2]).exists())
+        .unwrap();
     std::fs::write(store.join(&hex[..2]), "").unwrap();
-    let (st, body) = send(c.put(s.url(&format!("{loc}?digest={hello}"))).body("hello"));
+    let put = c.put(s.url(&format!("{loc}?digest=sha256:{hex}")));
+    let (st, body) = send(put.body(blob));
     names_none("registry in parts", st, &body);
     assert!(body.contains("UNKNOWN"), "{body}");
 }

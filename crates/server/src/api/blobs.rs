@@ -109,3 +109,76 @@ pub(crate) async fn blob(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Caller;
+    use pkgpod_engine::{Kind, NewRepo};
+
+    /// A blob held at more paths of one repository than are listed:
+    /// [`PER_REPO`] of them, the earliest first, and `more` counts the
+    /// others of that repository; one of a few paths lists them all and
+    /// is not in `more`; one the caller may not read is in neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blobs_api_lists_50_paths_of_a_repository_and_counts_the_rest() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let body = b"hello 1.0.0";
+        for (name, vis, paths) in [
+            ("acme", "public", 53),
+            ("hello", "public", 2),
+            ("corp", "private", 4),
+        ] {
+            let n = NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings: serde_json::json!({"visibility": vis}),
+            };
+            let r = app.engine.create_repo(n, "test").unwrap();
+            let (sha256, size) = r.store().put_bytes(body).unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            for i in 0..paths {
+                let p = json!({"path": format!("docs/{i:02}/hello.txt")});
+                app.engine.upload(&r, &up, &p, "test").unwrap();
+            }
+        }
+        let d = Digest::of(body);
+        let got = blob(
+            State(app.clone()),
+            Who(Caller::anonymous()),
+            Path(format!("sha256:{}", d.hex())),
+        )
+        .await
+        .unwrap()
+        .0;
+        let seen = got["seen"].as_array().unwrap();
+        let of = |repo: &str| -> Vec<&str> {
+            seen.iter()
+                .filter(|s| s["repo"] == repo)
+                .map(|s| s["path"].as_str().unwrap())
+                .collect()
+        };
+        let acme = of("acme");
+        let first: Vec<String> = (0..PER_REPO)
+            .map(|i| format!("docs/{i:02}/hello.txt"))
+            .collect();
+        assert_eq!(acme, first, "{got}");
+        assert_eq!(of("hello"), ["docs/00/hello.txt", "docs/01/hello.txt"]);
+        assert!(of("corp").is_empty(), "{got}");
+        assert_eq!(got["more"], json!([{"repo": "acme", "paths": 3}]), "{got}");
+        // Every path of acme listed held it from the version that put it
+        // there (the first, made with it, is empty); the current
+        // version holds them all.
+        let held = seen.iter().filter(|s| s["repo"] == "acme");
+        for (i, s) in held.enumerate() {
+            assert_eq!(s["version"], i as i64 + 2, "{s}");
+            assert_eq!(s["current"], true, "{s}");
+        }
+    }
+}
