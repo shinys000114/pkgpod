@@ -755,6 +755,8 @@ fn mirror_status_reads_one_file_of_the_source() {
     big.set_len(pkgpod_mirror::rsync::READ_MAX + 1).unwrap();
     let most = std::fs::File::create(up.path().join("project/trace/most")).unwrap();
     most.set_len(pkgpod_mirror::rsync::READ_MAX).unwrap();
+    // Debian links its Release files from dists/<dist>/.
+    std::os::unix::fs::symlink("master", up.path().join("project/trace/link")).unwrap();
     let Some(d) = Daemon::start(up.path()) else {
         return;
     };
@@ -766,7 +768,11 @@ fn mirror_status_reads_one_file_of_the_source() {
     assert_eq!(read("project/trace/gone").unwrap(), None);
     assert!(read("../etc/passwd").is_err());
     let e = read("project/trace/big").unwrap_err().to_string();
-    assert!(e.contains("larger than 16 MiB"), "{e}");
+    assert!(e.contains("not a file of at most 16 MiB"), "{e}");
+    let e = read("project/trace").unwrap_err().to_string();
+    assert!(e.contains("project/trace is not a file"), "{e}");
+    let got = read("project/trace/link").unwrap();
+    assert_eq!(got.as_deref(), Some(trace.as_bytes()));
     let most = read("project/trace/most").unwrap().unwrap();
     assert_eq!(most.len() as u64, pkgpod_mirror::rsync::READ_MAX);
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
@@ -1032,4 +1038,38 @@ fn apt_mirror_takes_files_made_hard_links_as_received() {
     assert!(r.passes[2].received.iter().any(|f| f == index), "{r:#?}");
     assert!(r.warnings.is_empty(), "{r:#?}");
     assert_eq!(read(&dest.join(index)), good);
+}
+
+/// Debian's archives keep a dist's Release files in `zzz-dists/` and
+/// link them from `dists/<dist>/`, and name dists by links (`stable`):
+/// the Release files read again at the end are the files the links
+/// name, so the sync is good and writes its trace.
+#[test]
+fn apt_mirror_reads_release_files_that_are_links_again() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("trixie", &["amd64"], &[("main", vec![a])]);
+    let kept = up.root.join("zzz-dists/trixie");
+    std::fs::create_dir_all(&kept).unwrap();
+    for name in ["InRelease", "Release", "Release.gpg"] {
+        let at = up.root.join("dists/trixie").join(name);
+        if !at.exists() {
+            continue;
+        }
+        std::fs::rename(&at, kept.join(name)).unwrap();
+        std::os::unix::fs::symlink(format!("../../zzz-dists/trixie/{name}"), &at).unwrap();
+    }
+    std::os::unix::fs::symlink("trixie", up.root.join("dists/stable")).unwrap();
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    assert!(dest.join("project/trace/mirror.example").is_file());
+    assert!(dest.join("dists/stable/InRelease").is_file());
 }

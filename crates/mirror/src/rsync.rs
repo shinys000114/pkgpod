@@ -972,11 +972,14 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
     std::fs::create_dir_all(&scratch)?;
     (ctx.log)("rsync again: the upstream's Release files");
     let list: String = asked.iter().map(|p| format!("{p}\n")).collect();
+    // The files links name, not the links: Debian's dists keep their
+    // Release files in zzz-dists/ and link them from dists/<dist>/, whose
+    // targets are not among those asked for.
     let pass = run_pass(
         m,
         ctx,
         "again",
-        &["--files-from=-".to_string()],
+        &["--files-from=-".to_string(), "--copy-links".to_string()],
         false,
         &scratch,
         Some(list),
@@ -1008,6 +1011,19 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
             }
             again
         }
+        // Exited well, but not every file asked for came as a file.
+        0 | 23 | 24 => Again {
+            error: Some(format!(
+                "the upstream's Release files could not be read again: rsync exited {} but {} of them did not come as files ({}, ...)",
+                pass.exit_code,
+                absent - pass.missing,
+                asked
+                    .iter()
+                    .find(|p| !scratch.join(p).is_file())
+                    .unwrap_or(&"")
+            )),
+            ..Default::default()
+        },
         c => Again {
             error: Some(format!(
                 "the upstream's Release files could not be read again: rsync exited {c} ({}){}",
@@ -1286,7 +1302,8 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
     let out = m
         .source
         .command(&m.rsync)
-        .args(["--no-motd", "--times", "--no-perms"])
+        // The file a link names (Debian links its Release files).
+        .args(["--no-motd", "--times", "--no-perms", "--copy-links"])
         .arg(format!("--max-size={READ_MAX}"))
         .arg(format!("--timeout={}", m.io_timeout))
         .arg(format!("--contimeout={}", m.connect_timeout))
@@ -1299,7 +1316,6 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
         .map_err(|e| Error::Config(format!("running {}: {e}", m.rsync.display())))?;
     let larger = || Error::Upstream(format!("{rel} is larger than {} MiB", READ_MAX >> 20));
     let read = match out.status.code() {
-        // Skipped, larger than the most: no file.
         Some(0) => match std::fs::File::open(&to) {
             Ok(f) => {
                 let mut b = Vec::new();
@@ -1310,7 +1326,11 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
                     Ok(Some(b))
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(larger()),
+            // Skipped: larger than the most, or not a file (a directory).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Upstream(format!(
+                "{rel} is not a file of at most {} MiB",
+                READ_MAX >> 20
+            ))),
             Err(e) => Err(e.into()),
         },
         // No such file (or another file error: told as none).
