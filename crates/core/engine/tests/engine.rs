@@ -4135,6 +4135,7 @@ fn sync_version(
         "synced",
         "server",
         ensure,
+        &|p| p.contains("by-hash/"),
     )?;
     Ok(v.map(|v| v.seq))
 }
@@ -4272,6 +4273,126 @@ fn mirror_retention_and_gc_free_only_old_versions_blobs() {
     for v in e.versions("m").unwrap() {
         e.objects().walk(&v.served(), "").unwrap();
     }
+}
+
+/// A blob linked from a versioned mirror's tree that a plan finds in
+/// the store (an upload, an import, a promote of the same bytes) is
+/// kept for the grace period from then, though its time stays the
+/// tree file's (an upstream's): a collection meanwhile leaves it.
+#[test]
+fn versioned_mirror_linked_blob_kept_for_a_plan_outlives_a_collection() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({"keep_days": 0}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let store = m.store();
+    let tree = m.tree_dir();
+    std::fs::write(tree.join("b.txt"), "two").unwrap();
+    let two = Digest::of(b"two");
+    std::fs::create_dir_all(store.path(&two).parent().unwrap()).unwrap();
+    std::fs::hard_link(tree.join("b.txt"), store.path(&two)).unwrap();
+    let mut ed = Edit::new(e.objects(), pkgpod_engine::tree::empty());
+    ed.put("b.txt", Entry::blob(two, 3, Value::Null)).unwrap();
+    let root = ed.finish().unwrap();
+    assert_eq!(sync_version(&e, "m", root, None, none).unwrap(), Some(1));
+    let next = synced(&e, &m, &[("b.txt", "three")]);
+    assert_eq!(sync_version(&e, "m", next, None, none).unwrap(), Some(2));
+    gc_age(&e, &store);
+    let old = std::fs::metadata(tree.join("b.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(store.keep(&two));
+    e.gc(Duration::from_secs(3600), false).unwrap();
+    assert!(store.has(&two), "kept for its grace period");
+    assert_eq!(
+        std::fs::metadata(tree.join("b.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        old
+    );
+    e.gc(Duration::ZERO, false).unwrap();
+    assert!(!store.has(&two));
+    assert_eq!(std::fs::read_to_string(tree.join("b.txt")).unwrap(), "two");
+}
+
+/// A versioned mirror's sync records only the paths it is told to (its
+/// format's content-named ones, by-hash), in batches: a first version
+/// of more than a batch records each. A collection forgets a mirror's
+/// rows of the blobs it removes, never a hosted repository's.
+#[test]
+fn versioned_mirror_records_by_hash_paths_alone_and_gc_forgets_them() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({"keep_days": 0}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let by_hash = |n: usize| format!("dists/x/by-hash/SHA256/{n:05}");
+    let n = 4096 + 10;
+    // One content but the last's: stored once.
+    let mut files: Vec<(String, String)> = (0..n)
+        .map(|i| (by_hash(i), String::from("index")))
+        .collect();
+    files[n - 1].1 = "index last".into();
+    files.push(("a.txt".into(), "one".into()));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    let first = synced(&e, &m, &refs);
+    assert_eq!(sync_version(&e, "m", first, None, none).unwrap(), Some(1));
+    assert!(e.seen(&Digest::of(b"one")).unwrap().is_empty());
+    let rows: i64 = e
+        .db()
+        .read(|c| c.query_row("SELECT count(*) FROM seen", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(rows, n as i64);
+    let last = e.seen(&Digest::of(b"index last")).unwrap();
+    assert_eq!(
+        (
+            last[0].repo.as_str(),
+            last[0].path.as_str(),
+            last[0].version
+        ),
+        ("m", by_hash(n - 1).as_str(), 1)
+    );
+
+    // A hosted repository's row of a blob gone stays.
+    hosted(&e, "h");
+    e.update_settings("h", &json!({"keep_versions": 0, "keep_days": 0}))
+        .unwrap();
+    upload(&e, "h", "f/a_1", "hosted one");
+    upload(&e, "h", "f/a_1", "hosted two");
+    let second = synced(
+        &e,
+        &m,
+        &[
+            ("a.txt", "one"),
+            ("dists/x/by-hash/SHA256/new", "index new"),
+        ],
+    );
+    assert_eq!(sync_version(&e, "m", second, None, none).unwrap(), Some(2));
+    gc_age(&e, &m.store());
+    e.gc(Duration::ZERO, false).unwrap();
+    assert!(!m.store().has(&Digest::of(b"index")));
+    let rows: Vec<(String, String)> = e
+        .db()
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT r.name, s.path FROM seen s JOIN repos r ON r.id = s.repo ORDER BY 1, 2",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    let want = [
+        ("h", "_index"),
+        ("h", "_index"),
+        ("h", "f/a_1"),
+        ("h", "f/a_1"),
+        ("m", "dists/x/by-hash/SHA256/new"),
+    ]
+    .map(|(r, p)| (r.to_string(), p.to_string()));
+    assert_eq!(rows, want);
+    assert!(!m.store().has(&Digest::of(b"hosted one")));
 }
 
 /// A mirror that keeps its syncs as versions is pinned at one of its

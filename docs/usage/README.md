@@ -998,8 +998,11 @@ held it there and when, whether the current version holds it, and the
 versions kept that do, with their labels: which environments shipped
 this build. Every version's served tree is recorded as it is made
 (deb's pool and its indexes too), and the record stays after the
-file, the version or the label goes. A file no repository you may
-read has held is not found (404).
+file, the version or the label goes. A mirror that keeps its syncs
+records only the files named by their content (deb's by-hash indexes,
+rpm's repodata), and forgets those the garbage collection removed: its
+other files are not found here. A file no repository you may read has
+held is not found (404).
 
 ```sh
 pkgpod blob 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824

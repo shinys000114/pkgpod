@@ -376,7 +376,11 @@ rolling labels nor `replaced`, so `resolve_at` never finds it.
 
 Each commit records in **`seen`** every path of the served tree that
 holds a blob it did not hold before, with the version and its time;
-the rows stay when the path, the version or the blob goes.
+the rows stay when the path, the version or the blob goes. A
+versioned mirror's sync records only the paths its format names by
+their content (`TreeRules::content_named`: deb's by-hash, rpm's
+repodata), in batches of `seen::BATCH` written before the version, and
+the garbage collection forgets mirrors' rows of the blobs it removes.
 `Engine::seen` answers where a blob appeared (`GET
 /api/v1/blobs/<sha256>`), `Engine::holding` which kept versions hold
 it, and `Engine::held_before` the by-hash name a version asked lacks,

@@ -14,6 +14,13 @@
 //! ([`Store::mark_damaged`]): every check after takes it as damaged,
 //! and the next write of its content replaces it and drops the mark.
 //!
+//! A blob's time is when it was stored, or stored again, or kept to be
+//! named ([`Store::keep`]): garbage collection's grace period goes by
+//! it ([`Store::time`]). A blob with other names (a versioned mirror's
+//! file, linked from its received tree) keeps the tree file's time,
+//! which the mirror's engines compare with the upstream's: its own is
+//! a mark beside it, `<sha256>.kept`, whose time is the later one.
+//!
 //! A blob may have side files beside it, `<sha256>.<ext>` ([`SIDES`]):
 //! what was read of it once and is kept to be read again (the files a
 //! Debian package holds). They go when the blob goes, and are never
@@ -110,6 +117,58 @@ impl Store {
         }
     }
 
+    /// Where blob `d`'s mark of being kept is, beside it: its time is
+    /// the blob's, for one with other names ([`Store::time`]).
+    fn kept_path(&self, d: &Digest) -> PathBuf {
+        let h = d.hex();
+        self.root.join(&h[..2]).join(format!("{h}.kept"))
+    }
+
+    /// Marks blob `d` as new, so garbage collection keeps it for its
+    /// grace period (a change that names it may not be committed yet):
+    /// its file's time is set to now, or for one with other names (a
+    /// versioned mirror's file, whose time is its tree's) its mark's.
+    fn touch(&self, d: &Digest) {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(f) = fs::File::options().append(true).open(self.path(d)) else {
+            return;
+        };
+        match f.metadata() {
+            Ok(m) if m.nlink() == 1 => {
+                let _ = f.set_modified(SystemTime::now());
+            }
+            Ok(_) => {
+                let k = self.kept_path(d);
+                if let Ok(f) = fs::File::options().create(true).append(true).open(&k) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// When blob `d` was last stored, stored again or kept
+    /// ([`Store::keep`]), as garbage collection's grace period goes by:
+    /// none where it is not there.
+    pub fn time(&self, d: &Digest) -> Option<SystemTime> {
+        let md = fs::metadata(self.path(d)).ok()?;
+        Some(self.time_of(d, &md))
+    }
+
+    /// [`Store::time`] of blob `d`, of metadata `md`: its file's time,
+    /// or for one with other names its mark's where that is later.
+    fn time_of(&self, d: &Digest, md: &fs::Metadata) -> SystemTime {
+        use std::os::unix::fs::MetadataExt;
+        let t = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if md.nlink() <= 1 {
+            return t;
+        }
+        match fs::metadata(self.kept_path(d)).and_then(|m| m.modified()) {
+            Ok(k) => t.max(k),
+            Err(_) => t,
+        }
+    }
+
     /// Whether blob `d` is there whole as far as the store tells without
     /// reading it: a file of length `len` ([`whole`]) not marked damaged.
     fn there(&self, d: &Digest, len: u64) -> bool {
@@ -117,15 +176,16 @@ impl Store {
     }
 
     /// Whether the store has `d`, not marked damaged; if so, its time is
-    /// set to now, so garbage collection's grace period covers it until
-    /// it is named by a version (an old blob nothing names any more,
-    /// found here and about to be named, is not collected in between).
-    /// One marked damaged is not there to whoever would copy or fetch it
-    /// in: the copy replaces it and drops the mark.
+    /// set to now ([`Store::time`]), so garbage collection's grace period
+    /// covers it until it is named by a version (an old blob nothing
+    /// names any more, found here and about to be named, is not collected
+    /// in between), one linked from a mirror's tree too. One marked
+    /// damaged is not there to whoever would copy or fetch it in: the
+    /// copy replaces it and drops the mark.
     pub fn keep(&self, d: &Digest) -> bool {
         let p = self.path(d);
         if p.is_file() && !self.damaged(d) {
-            touch(&p);
+            self.touch(d);
             true
         } else {
             false
@@ -163,7 +223,7 @@ impl Store {
         }
         let to = self.path(&d);
         if self.there(&d, inc.len) {
-            touch(&to);
+            self.touch(&d);
             return Ok((d, inc.len));
         }
         let dir = to.parent().expect("blob path has a parent");
@@ -185,7 +245,7 @@ impl Store {
     pub fn put_bytes(&self, data: &[u8]) -> Result<(Digest, u64)> {
         let d = Digest::of(data);
         if self.there(&d, data.len() as u64) {
-            touch(&self.path(&d));
+            self.touch(&d);
             return Ok((d, data.len() as u64));
         }
         let mut inc = self.incoming()?;
@@ -234,7 +294,7 @@ impl Store {
         let d = Digest(h.finalize().into());
         let to = self.path(&d);
         if self.there(&d, len) {
-            touch(&to);
+            self.touch(&d);
             let _ = fs::remove_file(src);
             return Ok((d, len));
         }
@@ -244,7 +304,9 @@ impl Store {
         // New in the store, whatever time the staged copy has (an
         // upstream's): garbage collection's grace period starts now. Set
         // before the move, so there is no moment with the old time.
-        touch(src);
+        if let Ok(f) = fs::File::options().append(true).open(src) {
+            let _ = f.set_modified(SystemTime::now());
+        }
         // Its bytes on the disk before it has its name (see commit).
         fs::File::open(src)
             .and_then(|f| f.sync_all())
@@ -270,14 +332,15 @@ impl Store {
         fs::read(&p).map_err(|e| Error::io(&p, e))
     }
 
-    /// Removes blob `d`, its mark of damage and its side files.
+    /// Removes blob `d`, its marks (of damage, of being kept) and its
+    /// side files.
     pub fn remove(&self, d: &Digest) -> Result<()> {
         let p = self.path(d);
         match fs::remove_file(&p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(&p, e)),
             _ => {
-                for ext in SIDES {
-                    let s = self.side_path(d, ext);
+                let sides = SIDES.iter().map(|ext| self.side_path(d, ext));
+                for s in sides.chain([self.kept_path(d)]) {
                     if let Err(e) = fs::remove_file(&s)
                         && e.kind() != io::ErrorKind::NotFound
                     {
@@ -320,8 +383,8 @@ impl Store {
         }
     }
 
-    /// Every blob in the store with its modification time (marks of
-    /// damage are none).
+    /// Every blob in the store with its time ([`Store::time`]; marks and
+    /// side files are none).
     pub fn list(&self) -> Result<Vec<(Digest, SystemTime)>> {
         let mut out = Vec::new();
         let rd = match fs::read_dir(&self.root) {
@@ -342,10 +405,10 @@ impl Store {
                 let Ok(d) = f.file_name().to_string_lossy().parse::<Digest>() else {
                     continue;
                 };
-                let t = f
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let t = match f.metadata() {
+                    Ok(md) => self.time_of(&d, &md),
+                    Err(_) => SystemTime::UNIX_EPOCH,
+                };
                 out.push((d, t));
             }
         }
@@ -364,20 +427,6 @@ fn whole(p: &Path, len: u64) -> bool {
 fn sync_dir(dir: &Path) {
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
-    }
-}
-
-/// Marks a blob stored again as new, so garbage collection keeps it for
-/// its grace period (a change that names it may not be committed yet).
-/// Not one with other names (a versioned mirror's file, linked from its
-/// received tree): its time is the tree file's too, which the mirror's
-/// engines compare with the upstream's.
-fn touch(p: &Path) {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(f) = fs::File::options().append(true).open(p)
-        && f.metadata().is_ok_and(|m| m.nlink() == 1)
-    {
-        let _ = f.set_modified(SystemTime::now());
     }
 }
 
@@ -460,10 +509,11 @@ mod tests {
     }
 
     /// A blob linked from a versioned mirror's tree is the tree's file:
-    /// stored again, its time (the upstream's, which the mirror's rsync
-    /// compares) stays.
+    /// stored again or kept, its time (the upstream's, which the
+    /// mirror's rsync compares) stays, and its mark's is the blob's for
+    /// garbage collection's grace period; the mark goes with the blob.
     #[test]
-    fn a_mirror_linked_blob_keeps_its_time() {
+    fn a_versioned_mirror_linked_blob_keeps_its_time_and_gets_a_grace() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::new(dir.path().join("store"));
         let tree = dir.path().join("tree-file");
@@ -478,7 +528,13 @@ mod tests {
         let d = Digest::of(b"mirrored");
         fs::create_dir_all(s.path(&d).parent().unwrap()).unwrap();
         fs::hard_link(&tree, s.path(&d)).unwrap();
+        let recent = |t: SystemTime| t > SystemTime::now() - std::time::Duration::from_secs(60);
+        assert_eq!(s.time(&d), Some(old));
+        assert_eq!(s.list().unwrap(), [(d, old)]);
         assert!(s.keep(&d));
+        assert_eq!(fs::metadata(&tree).unwrap().modified().unwrap(), old);
+        assert!(recent(s.time(&d).unwrap()));
+        assert!(recent(s.list().unwrap()[0].1));
         assert_eq!(s.put_bytes(b"mirrored").unwrap().0, d);
         assert_eq!(fs::metadata(&tree).unwrap().modified().unwrap(), old);
         // Alone in the store again (the tree's file replaced), it is
@@ -486,7 +542,16 @@ mod tests {
         fs::remove_file(&tree).unwrap();
         assert!(s.keep(&d));
         let t = fs::metadata(s.path(&d)).unwrap().modified().unwrap();
-        assert!(t > SystemTime::now() - std::time::Duration::from_secs(60));
+        assert!(recent(t));
+        assert_eq!(s.time(&d), Some(t));
+        s.remove(&d).unwrap();
+        assert_eq!(s.time(&d), None);
+        assert!(
+            fs::read_dir(s.path(&d).parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

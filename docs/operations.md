@@ -830,6 +830,12 @@ What it costs, at the first version and at each sync after:
   The tree objects of its versions go into the database, a row per
   directory a sync changed (a first version writes the whole tree's,
   some tens of thousands for a Debian archive).
+- In the database, each version records only its files named by their
+  content (deb's by-hash indexes, rpm's repodata), which a snapshot
+  address may ask of an earlier version: some thousands of rows a sync
+  for a Debian archive, written in batches before the version, so a
+  first version holds the database's writer briefly at a time. The
+  garbage collection forgets the rows of the files it removes.
 - `hashes.tsv` keeps every file of the current version: a mirror whose
   versions are gone while its tree and `state/` stay (an export and
   import, which carry no mirror's versions, with its storage taken over
@@ -838,7 +844,10 @@ What it costs, at the first version and at each sync after:
 The files of versioned mirrors are in the garbage collection's marks
 and the daily [scrub](#scrub), whose reads grow with them. The
 collection takes only the store's name of a linked file, never the
-tree's.
+tree's. A linked file keeps its tree's time (the upstream's, which the
+sync compares); when an upload, an import or a promotion finds the
+same bytes in the store, the file's mark beside it, `<sha256>.kept`,
+gives it the grace period from then.
 
 ### A storage offline
 

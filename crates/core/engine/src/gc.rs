@@ -7,8 +7,9 @@
 //! and what formats say those blobs reference; the blobs of files'
 //! versions ([`crate::history`]). A mirror's received tree is no part
 //! of it: only the store is swept, and a blob linked from a tree loses
-//! only its store's name. Objects
-//! and blobs younger than the grace period stay too, since a computed
+//! only its store's name, and mirrors' rows of it in [`crate::seen`].
+//! Objects and blobs younger than the grace period stay too (a blob's
+//! time as [`Store::time`] tells, a linked one's too), since a computed
 //! plan may name them before it is applied.
 //!
 //! Commits go on while a collection runs. It marks what stays without
@@ -199,24 +200,34 @@ impl Engine {
                 if self.offline(&name).is_some() {
                     break;
                 }
+                let mut removed = Vec::new();
                 for d in round {
                     if m.keeps_blob(d) {
                         continue;
                     }
                     // Stored again since the listing (an upload of the
-                    // same bytes, a proxy's fetch, which takes no lock):
-                    // not garbage until the grace period is over.
+                    // same bytes, a proxy's fetch, which takes no lock),
+                    // or kept to be named: not garbage until the grace
+                    // period is over.
                     let Ok(md) = std::fs::metadata(store.path(d)) else {
                         continue;
                     };
-                    if md.modified().is_ok_and(|t| t >= young) {
+                    if store.time(d).is_some_and(|t| t >= young) {
                         continue;
                     }
                     rep.blobs += 1;
                     rep.bytes += md.len();
                     if !dry_run {
                         store.remove(d)?;
+                        removed.push(*d);
                     }
+                }
+                // No kept version names them: a mirror's rows of them
+                // answer nothing more (`crate::seen`). Under the lock,
+                // so no commit that names one again comes between.
+                if !removed.is_empty() {
+                    self.db()
+                        .write(|tx| crate::seen::forget_mirrors(tx, &removed))?;
                 }
             }
         }

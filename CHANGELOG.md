@@ -834,7 +834,9 @@ Operations:
   job's log; later ones look at every file and hash only those whose
   size or time (to the nanosecond) changed. A dump holds no mirror's
   versions; a mirror taken in again with its tree and state in place
-  hashes nothing again. A re-signed one with an address names its
+  hashes nothing again. Its versions record only their by-hash names
+  (rpm: repodata) for the blob search and earlier snapshots' indexes,
+  forgotten as the collection removes the files. A re-signed one with an address names its
   snapshots in the Release files it signs (`Snapshots: <first
   address>@@SNAPSHOTID@/`, where the upstream's Release has an Origin
   or a Label; `repo show` and the doctor warn of a dist whose has

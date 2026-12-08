@@ -118,7 +118,9 @@ CREATE INDEX labels_version ON labels(version);
 -- the version that first held it there (its number, and when it was
 -- made) on; kept when the path, the version or the blob goes: where
 -- and when a blob appeared, and what a kept version's by-hash names
--- were. Written by the engine as versions are committed.
+-- were. Written by the engine as versions are committed; of a
+-- versioned mirror's, only the paths named by their content, dropped
+-- when garbage collection removes their blob.
 CREATE TABLE seen (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     path TEXT NOT NULL,

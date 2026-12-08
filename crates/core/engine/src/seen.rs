@@ -6,6 +6,18 @@
 //! kept when the path, the version or the blob goes: they answer which
 //! repositories had a file and since when (the blob API), and which
 //! blob a kept version's path named (its by-hash names).
+//!
+//! A versioned mirror's syncs ([`crate::Engine::commit_sync`]) record
+//! only the paths its format names by their content (deb's by-hash
+//! names, rpm's repodata): what a snapshot address may ask of an
+//! earlier version ([`Engine::held_before`]), and nothing of the rest of
+//! an archive, a row per file and per sync. They are written in batches
+//! of [`BATCH`] before the version is, each its own transaction, so a
+//! first version holds the database's writer only that long at a time
+//! (a version not written after all leaves rows its next try writes
+//! again, which name no version kept). The rows of a blob garbage
+//! collection removed go ([`forget_mirrors`]): no kept version holds
+//! it.
 
 use pkgpod_base::Digest;
 use rusqlite::{Transaction, params};
@@ -44,6 +56,42 @@ pub(crate) fn record(
         if let Some(Entry::Blob { sha256, .. }) = &c.new {
             put.execute(params![repo, c.path, sha256, seq, added])?;
         }
+    }
+    Ok(())
+}
+
+/// Rows a mirror's sync writes in one transaction at most.
+pub(crate) const BATCH: usize = 4096;
+
+/// Records the blobs a mirror's sync puts at `paths` (path, blob), in
+/// version `seq` of repository `repo` made at `added`, where a path had
+/// not held the blob before; nothing for a repository deleted since.
+pub(crate) fn record_paths(
+    tx: &Transaction,
+    repo: i64,
+    seq: i64,
+    added: i64,
+    paths: &[(&str, &Digest)],
+) -> rusqlite::Result<()> {
+    let mut put = tx.prepare_cached(
+        "INSERT OR IGNORE INTO seen (repo, path, sha256, version, added)
+         SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?1)",
+    )?;
+    for (path, sha256) in paths {
+        put.execute(params![repo, path, sha256, seq, added])?;
+    }
+    Ok(())
+}
+
+/// Forgets mirrors' rows of the blobs `gone`, which garbage collection
+/// removed: no kept version holds them. A hosted repository's stay.
+pub(crate) fn forget_mirrors(tx: &Transaction, gone: &[Digest]) -> rusqlite::Result<()> {
+    let mut del = tx.prepare_cached(
+        "DELETE FROM seen WHERE sha256 = ?1
+           AND repo IN (SELECT id FROM repos WHERE kind = 'mirror')",
+    )?;
+    for d in gone {
+        del.execute([d])?;
     }
     Ok(())
 }

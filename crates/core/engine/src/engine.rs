@@ -271,6 +271,10 @@ pub(crate) struct Detach {
 /// received tree), into the mirror's store again ([`Engine::commit_sync`]).
 pub type Ensure<'a> = &'a dyn Fn(&str, &Digest) -> Result<()>;
 
+/// A versioned mirror's sync as [`Engine::commit_sync`] commits it:
+/// what puts its blobs back, and which of its paths are recorded.
+type SyncWith<'a> = (Ensure<'a>, &'a dyn Fn(&str) -> bool);
+
 /// What an applied change did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
@@ -1084,6 +1088,10 @@ impl Engine {
     /// held, each blob the change names that the store has not is put
     /// there again by `ensure(path, sha256)`, before the version is
     /// written.
+    ///
+    /// Of the paths it changed, only those `recorded` takes (the ones
+    /// its format names by their content) are recorded ([`crate::seen`]),
+    /// in batches before the version is written.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_sync(
         &self,
@@ -1094,6 +1102,7 @@ impl Engine {
         summary: &str,
         actor: &str,
         ensure: Ensure<'_>,
+        recorded: &dyn Fn(&str) -> bool,
     ) -> Result<Option<Version>> {
         if !r.versioned_mirror() {
             return Err(Error::Invalid(format!(
@@ -1116,7 +1125,7 @@ impl Engine {
             None,
             None,
             &made,
-            Some(ensure),
+            Some((ensure, recorded)),
         )?;
         drop(g);
         if v.is_some() {
@@ -1138,9 +1147,11 @@ impl Engine {
     /// ([`crate::seen`]). It becomes the current version: the one before
     /// is replaced, and the rolling labels follow it; one `made` detaches
     /// is made on the version its label names instead, gets its own
-    /// label, and changes none of that, nor the catalog. With `ensure`,
-    /// a versioned mirror's sync ([`Engine::commit_sync`]): the blobs it
-    /// names are put back where missing, and it is written lean.
+    /// label, and changes none of that, nor the catalog. With `sync`
+    /// (ensure, recorded), a versioned mirror's sync
+    /// ([`Engine::commit_sync`]): the blobs it names are put back where
+    /// missing, only the paths `recorded` takes are recorded, and it is
+    /// written lean.
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -1153,7 +1164,7 @@ impl Engine {
         via: Option<&group::Via>,
         provenance: Option<&Value>,
         made: &Made,
-        ensure: Option<Ensure<'_>>,
+        sync: Option<SyncWith<'_>>,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -1166,7 +1177,9 @@ impl Engine {
             }
             now
         };
-        let sync = ensure.is_some();
+        let ensure = sync.map(|(e, _)| e);
+        let recorded = sync.map(|(_, r)| r);
+        let sync = sync.is_some();
         if sync && !r.versioned_mirror() {
             return Err(Error::Conflict(format!(
                 "{} keeps no versions now (versions)",
@@ -1301,6 +1314,23 @@ impl Engine {
         {
             return Ok(None);
         }
+        // A mirror's paths before its version: a large first version
+        // holds the writer a batch at a time.
+        if let Some(recorded) = recorded {
+            let rows: Vec<(&str, &Digest)> = changes
+                .iter()
+                .filter_map(|c| match &c.new {
+                    Some(Entry::Blob { sha256, .. }) if recorded(&c.path) => {
+                        Some((c.path.as_str(), sha256))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for batch in rows.chunks(crate::seen::BATCH) {
+                self.db
+                    .write(|tx| crate::seen::record_paths(tx, r.id, seq, created, batch))?;
+            }
+        }
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let provenance = provenance.map(Value::to_string);
         let checks = made.checks.as_ref().map(Value::to_string);
@@ -1392,12 +1422,13 @@ impl Engine {
                     )?;
                 }
             }
-            crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
             // A mirror's catalog, names and files' versions are none of
-            // its versions' (its packages are its received tree's).
+            // its versions' (its packages are its received tree's), and
+            // its paths are recorded already.
             if sync {
                 return Ok::<_, Error>(id);
             }
+            crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
             // The current version's alone: the files kept as versions,
             // and the catalog (what search, cleanup and downloads read).
             let current = made.detach.is_none();

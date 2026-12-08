@@ -207,9 +207,13 @@ fn read_in(
         None => "synced".to_string(),
     };
     let ensure = |path: &str, d: &Digest| link.put(path, d);
+    // Of its paths, those a snapshot address may ask of an earlier
+    // version (serving's `kept_from_earlier`) are recorded.
+    let named = app.registry.tree(&r.format).content_named;
+    let recorded = |path: &str| named.is_some_and(|f| f(path));
     let v = match app
         .engine
-        .commit_sync(r, base, root, serial, &summary, actor, &ensure)
+        .commit_sync(r, base, root, serial, &summary, actor, &ensure, &recorded)
     {
         Ok(v) => v,
         Err(e) => {
