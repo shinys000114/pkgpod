@@ -15,9 +15,9 @@
 //! labels on them (a protected one only when asked: the export is
 //! refused otherwise), a mirror's versions and labels (of one that keeps
 //! its syncs), the paths that held each blob (an import holds
-//! those of the tree it takes in), the OIDC tokens exchanged, login
-//! locks, the server's own markers; tokens, downloads and the audit log
-//! only when asked.
+//! those of the tree it takes in), the OIDC tokens exchanged (the API
+//! tokens trust rules gave), login locks, the server's own markers;
+//! API tokens, downloads and the audit log only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -307,9 +307,12 @@ const SERVER: &[(&str, &str)] = &[
     ),
 ];
 
+/// The API tokens a dump made with `--tokens` carries: those of users
+/// and logins. One a trust rule gave is not (the rule is made again
+/// from the dump, and a CI job exchanges its OIDC token anew).
 const TOKENS: &str =
     "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.expires, k.created, k.used
-     FROM tokens k JOIN users u ON u.id = k.user ORDER BY k.id";
+     FROM tokens k JOIN users u ON u.id = k.user WHERE k.kind != 'trust' ORDER BY k.id";
 
 /// Tables a dump carries (some only in part, or when asked) and tables
 /// it leaves out on purpose; every table of the schema is one or the
@@ -547,7 +550,11 @@ pub fn export(
         server.insert("tokens".into(), Value::Array(rows(&c, TOKENS)?));
     }
     // How many there are, in any case: an import says to make them again.
-    let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
+    let tokens: i64 = c.query_row(
+        "SELECT count(*) FROM tokens WHERE kind != 'trust'",
+        [],
+        |r| r.get(0),
+    )?;
     write_json(&to.join("server.json"), &server)?;
     let keys = copy_files(app.keys.dir(), &to.join("keys"))?
         + copy_files(&app.cfg.data_dir.join("rsa"), &to.join("rsa"))?;
@@ -1232,6 +1239,20 @@ pub(super) mod tests {
         let lost = Digest::of(b"lost");
         std::fs::remove_file(Store::new(slow.join("store")).path(&lost)).unwrap();
 
+        // A token the trust rule gave: not in the dump, nor counted.
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires,
+                       created, claims)
+                     SELECT u.id, 'ci', zeroblob(32), 'trust', r.id, '[\"tree\"]', 'write',
+                       4000000000, 5, '{}'
+                     FROM users u, trust_rules r WHERE u.name = 'alice' AND r.name = 'ci'",
+                    [],
+                )
+            })
+            .unwrap();
+
         let to = d.path().join("dump");
         let opt = ExportOptions {
             blobs: Blobs::Copy,
@@ -1302,6 +1323,14 @@ pub(super) mod tests {
         assert_eq!(s["host_pages"][0]["header"], "# Hello");
         assert_eq!(s["tokens"][0]["user"], "alice");
         assert_eq!(s["tokens"][0]["hash"].as_str().unwrap().len(), 64);
+        let kinds: Vec<&Value> = s["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["kind"])
+            .collect();
+        assert_eq!(kinds, [&json!("user")], "{}", s["tokens"]);
+        assert_eq!(dump["counts"]["tokens"], 1, "{}", dump["counts"]);
         assert_eq!(s["keys"][0]["name"], "main");
         assert!(
             s["listeners"]

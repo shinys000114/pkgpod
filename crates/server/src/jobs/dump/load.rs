@@ -780,18 +780,14 @@ fn grants(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize
 /// role, entries and times; an expired one stays expired. An entry is
 /// read as `token create` reads it, and one this build refuses, or of a
 /// repository not taken in, is dropped (a warning each). Left out, with
-/// a warning each: a token a trust rule gave (the rule is made again),
-/// one whose user is not here, one this build cannot read, and one
-/// left with no entry of those it had (it would name every repository
-/// of its user). How many it took in.
+/// a warning each: one whose user is not here, one this build cannot
+/// read (a dump has no token a trust rule gave, which is no user's or
+/// login's kind), and one left with no entry of those it had (it would
+/// name every repository of its user). How many it took in.
 fn take_tokens(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize> {
     app.db.write(|tx| {
-        let (mut n, mut given) = (0, 0);
+        let mut n = 0;
         for t in rows(server, "tokens") {
-            if t.get("kind").and_then(Value::as_str) == Some("trust") {
-                given += 1;
-                continue;
-            }
             let who = format!(
                 "API token {} of {}",
                 t.get("name").and_then(Value::as_str).unwrap_or("?"),
@@ -815,11 +811,6 @@ fn take_tokens(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<
                     "{who} is left out: a token of its hash is here already"
                 ));
             }
-        }
-        if given > 0 {
-            warnings.push(format!(
-                "{given} token(s) trust rules gave are not taken in: a CI job exchanges its OIDC token again once its rule is made again"
-            ));
         }
         Ok::<_, Error>(n)
     })
@@ -853,13 +844,14 @@ fn kept_token(
     let kind = match s("kind") {
         Some("user") => TokenKind::User,
         Some("login") => TokenKind::Login,
-        k => return Ok(Err(format!("its kind {k:?} is not one this pkgpod knows"))),
+        Some(k) => return Ok(Err(format!("its kind {k} is not one this pkgpod knows"))),
+        None => return Ok(Err("it has no kind".into())),
     };
     let Some(role) = s("role").and_then(|r| Role::parse(r).ok()) else {
-        return Ok(Err(format!(
-            "its role {:?} is not one this pkgpod knows",
-            s("role")
-        )));
+        return Ok(Err(match s("role") {
+            Some(r) => format!("its role {r} is not one this pkgpod knows"),
+            None => "it has no role".into(),
+        }));
     };
     let Some(created) = t.get("created").and_then(Value::as_i64) else {
         return Ok(Err("it says not when it was made".into()));
@@ -1532,8 +1524,9 @@ mod tests {
     /// user, with its entries (a prefix entry as it was) and its times;
     /// an expired one stays expired. An entry of a repository not taken
     /// in, or one this build refuses, is dropped; a token left with
-    /// none, a trust rule's, one of a user not in the dump and one of a
-    /// hash here already are left out. Each is said.
+    /// none, one of a kind this build does not take (a trust rule's,
+    /// which no dump carries), one of a user not in the dump and one of
+    /// a hash here already are left out. Each is said.
     #[test]
     fn dump_tokens_are_taken_in_and_work_with_their_secrets() {
         use crate::auth::{Role, TokenKind};
@@ -1626,11 +1619,11 @@ mod tests {
         );
         assert_eq!(
             w[4],
-            "API token again of alice is left out: a token of its hash is here already"
+            "API token ci of alice is left out: its kind trust is not one this pkgpod knows"
         );
-        assert!(
-            w[5].starts_with("1 token(s) trust rules gave are not taken in"),
-            "{w:?}"
+        assert_eq!(
+            w[5],
+            "API token again of alice is left out: a token of its hash is here already"
         );
         assert!(
             !rep.remake.iter().any(|m| m.contains("API token")),

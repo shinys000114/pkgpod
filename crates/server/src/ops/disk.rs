@@ -14,10 +14,11 @@
 //! at or past `disk_warn_percent`) or refuse (at or past
 //! `disk_refuse_percent`), 0 turning either off. Each storage's reading
 //! is in the engine's storage list (`GET /api/v1/storages`), and the
-//! console's Server overview has one figure per filesystem; whether new
-//! bytes may go to a storage is [`Disks::takes`]'s to say. Each change
-//! of a filesystem's state is told once: a line in the log, an audit row
-//! (`disk`, of the server) and the webhook event `server`
+//! Status tab of the console's Server page has one figure per
+//! filesystem; whether new bytes may go to a storage is
+//! [`Disks::takes`]'s to say. Each change of a filesystem's state is
+//! told once: a line in the log, an audit row (`disk`, of the server)
+//! and the webhook event `server`
 //! ([`crate::ops::webhooks::Alert::Disk`]).
 
 use std::collections::BTreeMap;

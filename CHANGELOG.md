@@ -799,7 +799,8 @@ Operations:
   of a development build taken as `visibility` `public` or `private`,
   with a warning), each tree reported the same as
   exported or not; trust rules are made again, as it prints, and so
-  are API tokens unless the dump carries them (`--tokens`): those it
+  are API tokens unless the dump carries them (`--tokens`, all but
+  those trust rules gave, which CI jobs get again): those it
   carries are taken in, each working with its secret as before (an
   entry of a repository not taken in dropped, a token left with none
   of its entries left out, each said). A dump carries the package

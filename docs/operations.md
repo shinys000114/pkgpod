@@ -1151,7 +1151,8 @@ files 0600). Rows are written by name, not by id:
   webhooks with their secrets and templates, host pages, settings,
   listeners, badge tokens, keys; API tokens with `--tokens` (their
   hashes, which an import takes in: each works with its secret as
-  before);
+  before), but not those trust rules gave (a CI job exchanges its
+  OIDC token again once its rule is made again);
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, its upstream generation,
@@ -1252,9 +1253,9 @@ one stays expired). An entry is read as `token create` reads it: one
 it refuses, or of a repository not taken in, is dropped (`API token
 <name> of <user> drops entry <entry>: why`), and a token left with
 none of its entries is left out (it would name every repository of its
-user), as is one of a user not in the dump and one a trust rule gave
-(a CI job exchanges its OIDC token again once the rule is made again),
-each with a warning. A repository's
+user), as is one of a user not in the dump and one of a kind it does
+not take (a dump carries no token a trust rule gave), each with a
+warning. A repository's
 `"public": true` or `false`, which the development builds before the
 schema baseline wrote in place of `visibility`, is taken as
 `visibility` `public` or `private`, with a warning (`<repo>: setting
