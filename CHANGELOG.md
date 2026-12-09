@@ -72,6 +72,13 @@ scripts see (each is described below):
   before apart as `files` (a mirror's: the pool files its last good
   sync counted). `GET /api/v1/schedules` gives each mirror's last good
   sync's end as `synced`.
+- `/metrics`' `pkgpod_repository_packages` counts package names, as a
+  status does, and none for a mirror or a group;
+  `pkgpod_repository_files` counts the files. A sync job's tree figures
+  (`measure.tree_*`, the mirror's `synced.bytes`) come once its tree is
+  walked, after the job has ended. Each mirror's console listing is
+  read once more after the update, in the background or at its next
+  sync.
 
 Formats:
 
@@ -714,9 +721,17 @@ page (`/r/<repo>/p/<name>`): its install line, its files, its versions
 here, for deb what it depends on and what depends on it, and the same
 package in the repositories you read, with how it got there (a
 version loaded from a dump says it was imported from one, and when).
-A deb mirror's Packages tab, How to install, search by name and a
-package's Depends and Used by read a listing of its packages made once
-as each sync ends, not its indexes in the request. A files
+A mirror's Packages tab (deb, RPM, Arch, Alpine), and a deb mirror's
+How to install, search by name and a package's Depends and Used by,
+read a listing of its packages made once as each sync ends (or once in
+the background), never its indexes in the request; listings are kept
+in memory at about their files' size, up to 192 MiB in all. A deb
+mirror's dist shows with its other names (`trixie (stable)`), newest
+first, and at first the mirror's first dist, else stable, else the
+newest; How to install names only the components it keeps an index
+of. A package page says a mirror's dists short (`debian: trixie,
+bookworm, bullseye and 4 more`), and Used by's mirror rows give the
+relation as written (`Depends: hello (>= 1.0)`). A files
 repository's changes are listed by path (by folder when many), its
 folders have no size, and a files proxy speaks of files. Tables break
 names at their parts (`/`, `-`, `_`, `.`), not inside words; removing
@@ -1073,13 +1088,17 @@ Operations:
   it ran; after a good sync its tree's files and bytes (a file under
   several names once, as far as 262 144 such files are remembered; a
   versioned mirror's files are not, for the store's name alone),
-  walked at most once a day, past the sync's slot, one walk at a time.
+  walked at most once a day, after the sync's job has ended (so the job
+  is not held running while it is walked), one walk at a time. An rsync
+  sync looks for `.rsync-partial` directories only after a run that may
+  have left them (one interrupted, or with a pass that did not exit 0).
   A mirror's last good sync is kept with its repository (`repos.synced`,
   and in its dump), not read from its jobs, which are pruned after
   `jobs_days`: `mirrors.json`, a repository's status, the mirror gauges
   of `/metrics` and `pkgpod schedule list` say it, and a mirror is
   said never synced only where its tree serves nothing. Its state
-  directory goes with the repository.
+  directory goes with the repository (the lag watch no longer makes a
+  deleted mirror's again).
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its
@@ -1242,7 +1261,8 @@ Operations:
     when the upstream has not answered in 5 s, as metadata is; a file
     not kept yet is passed to the client while it is stored.
 - `/metrics` on the management listener for Prometheus: repositories
-  (those the caller may read), versions, packages, whether each is
+  (those the caller may read), versions, packages (names) and files,
+  whether each is
   offline, mirrors' syncs, files served and downloads since start; to
   server admins the server's own: storages offline, each disk's size,
   free bytes, use and state, the requests in flight, refused and the
