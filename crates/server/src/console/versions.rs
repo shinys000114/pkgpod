@@ -167,6 +167,28 @@ pub struct Changes {
     pub path_total: usize,
     /// In words: `2 added · 1 changed`.
     pub counts: String,
+    /// By path only, as so many diffs by package run now.
+    pub busy: bool,
+}
+
+/// Whether two versions are compared by package too: not for who has
+/// not logged in (by path alone), else in a place among the diffs by
+/// package that run at once ([`api::package_diff_place`]), by path
+/// while none is free.
+pub(crate) enum ByPackage {
+    Not,
+    Busy,
+    In(crate::api::places::Place<'static>),
+}
+
+impl ByPackage {
+    /// A place for caller `c`, if one is free.
+    fn of(c: &Caller) -> ByPackage {
+        match api::package_diff_place(c) {
+            Some(p) => ByPackage::In(p),
+            None => ByPackage::Busy,
+        }
+    }
 }
 
 impl Changes {
@@ -505,9 +527,15 @@ fn detail_of(
     let parent_kept = parent.is_some_and(kept);
     let changes = match parent.filter(|p| kept(*p)) {
         // By path alone to who has not logged in: by package, a
-        // mirror's reads its indexes, which the API runs a few of at
-        // once.
-        Some(p) => changes_between(app, &r.name, p, seq, !c.is_anonymous())?,
+        // mirror's reads its indexes, which run a few at once.
+        Some(p) => {
+            let by = if c.is_anonymous() {
+                ByPackage::Not
+            } else {
+                ByPackage::of(c)
+            };
+            changes_between(app, &r.name, p, seq, by)?
+        }
         None => Changes::default(),
     };
     // Its time names it unless a later version (not a hotfix) was made
@@ -625,16 +653,24 @@ fn step(app: &App, c: &Caller, st: &Value) -> Step {
 }
 
 /// What version `b` of repository `name` changed against version `a`:
-/// by package, and by path. Blocking.
-fn changes_between(app: &App, name: &str, a: i64, b: i64, by_package: bool) -> Result<Changes> {
+/// by package as `by` lets it, and by path. Blocking.
+fn changes_between(app: &App, name: &str, a: i64, b: i64, by: ByPackage) -> Result<Changes> {
     // Versions of a mirror too far apart to compare by package (its
     // format refuses: too many differ, or it takes too long) are shown
     // by path.
-    let mut pkgs = match by_package.then(|| app.engine.package_diff(name, a, b)) {
+    let (busy, place) = match by {
+        ByPackage::Not => (false, None),
+        ByPackage::Busy => (true, None),
+        ByPackage::In(p) => (false, Some(p)),
+    };
+    // Its place held while it runs.
+    let mut pkgs = match place {
+        Some(_held) => match app.engine.package_diff(name, a, b) {
+            Ok(pkgs) => pkgs,
+            Err(e) if e.is_client() => Vec::new(),
+            Err(e) => return Err(e.into()),
+        },
         None => Vec::new(),
-        Some(Ok(pkgs)) => pkgs,
-        Some(Err(e)) if e.is_client() => Vec::new(),
-        Some(Err(e)) => return Err(e.into()),
     };
     // Files without versions (a files repository's) are its paths.
     if pkgs
@@ -692,6 +728,7 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64, by_package: bool) -> R
             })
             .collect(),
         counts,
+        busy,
     })
 }
 
@@ -840,7 +877,7 @@ pub(crate) async fn diff_part(
         Ok((
             a.seq,
             b.seq,
-            changes_between(app, &repo, a.seq, b.seq, true)?,
+            changes_between(app, &repo, a.seq, b.seq, ByPackage::of(&c))?,
         ))
     })
     .await;
@@ -892,6 +929,46 @@ mod tests {
         let cut = lanes(&[(5, Some(3)), (4, Some(9)), (3, None)]);
         assert!(cut[1][1].dot && !cut[1][1].down, "{cut:?}");
         assert!(cut[1][0].up && cut[1][0].down && cut[2][0].up, "{cut:?}");
+    }
+
+    /// While no diff by package is free, two versions are compared by
+    /// path, and the comparison says so; who has not logged in is shown
+    /// paths, and nothing said.
+    #[test]
+    fn console_compares_by_path_while_package_diffs_are_busy() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        for v in ["1.0.0", "1.1.0"] {
+            let (sha256, size) = r
+                .store()
+                .put_bytes(format!("hello {v}").as_bytes())
+                .unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let p = json!({ "path": format!("hello/{v}/hello.txt") });
+            app.engine.upload(&r, &up, &p, "test").unwrap();
+        }
+        let busy = changes_between(&app, "acme", 1, 2, ByPackage::Busy).unwrap();
+        assert!(busy.busy && busy.pkg_total == 0 && busy.path_total == 1);
+        let not = changes_between(&app, "acme", 1, 2, ByPackage::Not).unwrap();
+        assert!(!not.busy && not.path_total == 1);
+        let page = ChangesPart {
+            title: String::new(),
+            changes: busy,
+        }
+        .render()
+        .unwrap();
+        assert!(page.contains("By path only"), "{page}");
     }
 
     #[test]

@@ -224,6 +224,10 @@ pub struct Filter {
     /// under its name after its rights were checked.
     #[serde(skip)]
     pub repo_id: Option<i64>,
+    /// Only jobs of the repositories of these ids (those a caller may
+    /// read), so that a limit counts no other's.
+    #[serde(skip)]
+    pub repo_ids: Option<Vec<i64>>,
     /// sync, import
     #[serde(default)]
     pub kind: Option<String>,
@@ -265,6 +269,10 @@ fn find_query(f: &Filter, limit: usize) -> (String, Vec<rusqlite::types::Value>)
     if let Some(id) = f.repo_id {
         conds.push("j.repo = ?");
         p.push(id.into());
+    }
+    if let Some(ids) = &f.repo_ids {
+        conds.push("j.repo IN (SELECT value FROM json_each(?))");
+        p.push(serde_json::json!(ids).to_string().into());
     }
     if let Some(k) = some(&f.kind) {
         conds.push("j.kind = ?");
@@ -2186,6 +2194,14 @@ mod tests {
             ..Filter::default()
         };
         assert!(ids(other).is_empty());
+        // Of a few repositories (a reader's), and of none.
+        let some = |v: Vec<i64>| Filter {
+            repo_ids: Some(v),
+            ..Filter::default()
+        };
+        assert_eq!(ids(some(vec![h.id])), [4, 2]);
+        assert_eq!(ids(some(vec![a.id, h.id])), [5, 4, 3, 2, 1]);
+        assert!(ids(some(Vec::new())).is_empty());
         assert_eq!(list(&app.db, Some(h.id), 50).unwrap().len(), 2);
         assert_eq!(list(&app.db, None, 2).unwrap().len(), 2);
         // The active ones by their partial index, a repository's by its.

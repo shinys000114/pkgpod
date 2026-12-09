@@ -5,7 +5,8 @@
 //!
 //! A server admin sees everything: every job, the whole audit log, sign
 //! ins too. Anyone else sees the repositories they may read: their jobs
-//! as a repository's jobs are shown ([`crate::jobs::Job::shown_to`]),
+//! (the newest of theirs) as a repository's jobs are shown
+//! ([`crate::jobs::Job::shown_to`]),
 //! and what was done to those they may change as their own Activity
 //! shows it ([`api::repo_audit`]); nothing of the server, its people or
 //! its sign-ins.
@@ -72,7 +73,12 @@ pub(crate) fn seen(app: &App, c: &Caller) -> Result<Seen> {
         }
         mine.insert(r.name.clone(), (r, role));
     }
-    let jobs = jobs::find(&app.db, &jobs::Filter::default(), JOB_ROWS)?
+    // The newest of theirs, not theirs of the server's newest.
+    let f = jobs::Filter {
+        repo_ids: Some(mine.values().map(|(r, _)| r.id).collect()),
+        ..Default::default()
+    };
+    let jobs = jobs::find(&app.db, &f, JOB_ROWS)?
         .into_iter()
         .filter_map(|j| {
             let (r, role) = mine.get(&j.repo)?;
@@ -656,6 +662,38 @@ mod tests {
         let s = seen(&app, &admin).unwrap();
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 4 && *stop));
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 3 && !*stop));
+    }
+
+    /// A reader's jobs are looked for among those of the repositories
+    /// it may read, not among the server's newest: many newer jobs of
+    /// another repository hide none of them.
+    #[test]
+    fn activity_finds_a_readers_jobs_past_the_servers_newest() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let other = repo(&app, "other", Kind::Hosted, json!({}));
+        let dev = caller(app.auth.create_user("dev", "dev-password", false).unwrap());
+        app.auth.grant("acme", "user:dev", Role::Read).unwrap();
+        app.db
+            .write(|tx| {
+                let mut st = tx.prepare(
+                    "INSERT INTO jobs (id, repo, kind, state, actor, created, started, finished)
+                     VALUES (?1, ?2, 'sync', 'ok', 'ann', ?1, ?1, ?1)",
+                )?;
+                st.execute(params![1, acme.id])?;
+                for id in 2..=(JOB_ROWS as i64 + 100) {
+                    st.execute(params![id, other.id])?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let ids: Vec<i64> = seen(&app, &dev)
+            .unwrap()
+            .jobs
+            .iter()
+            .map(|(j, _)| j.id)
+            .collect();
+        assert_eq!(ids, [1]);
     }
 
     /// The page's facets: none of What is all but sign-ins, which only

@@ -145,7 +145,8 @@ fn console_hosted_page_by_role() {
 
 /// Remove… in the list asks first, then removes at once: the answer
 /// says what it made to the toast, with Undo, which goes back to the
-/// version before and says so; without `apply` it is a plan, as before.
+/// version before and says so, unless a change came after it; without
+/// `apply` it is a plan, as before.
 #[test]
 fn console_remove_answers_with_undo() {
     let s = Server::start();
@@ -174,7 +175,7 @@ fn console_remove_answers_with_undo() {
     assert_eq!(t["pkgpod-toast"]["post"], "/c/r/acme/rollback", "{t}");
     assert_eq!(
         t["pkgpod-toast"]["values"],
-        serde_json::json!({"version": "3", "apply": "1"}),
+        serde_json::json!({"version": "3", "apply": "1", "if_current": "4"}),
         "{t}"
     );
     assert_eq!(t["pkgpod-reload"], true, "{t}");
@@ -183,7 +184,7 @@ fn console_remove_answers_with_undo() {
     // Undo, as the toast posts it.
     let r = wr
         .post("/c/r/acme/rollback")
-        .form(&[("version", "3"), ("apply", "1")])
+        .form(&[("version", "3"), ("apply", "1"), ("if_current", "4")])
         .send()
         .unwrap();
     let trigger = r.headers()["hx-trigger"].to_str().unwrap().to_string();
@@ -198,6 +199,32 @@ fn console_remove_answers_with_undo() {
     let no = rd.send("/c/r/acme/remove", &[("path", "b.txt"), ("apply", "1")]);
     assert!(no.contains("write"), "{no}");
     assert_eq!(s.json(&["versions", "acme"])[0]["seq"], 5);
+    // Another change after the removal (within the toast's seconds): its
+    // Undo is refused, and changes nothing.
+    let r = wr
+        .post("/c/r/acme/remove")
+        .form(&[("path", "b.txt"), ("apply", "1")])
+        .send()
+        .unwrap();
+    let trigger = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    let t: serde_json::Value = serde_json::from_str(&trigger).unwrap();
+    let undo = &t["pkgpod-toast"]["values"];
+    assert_eq!(undo["if_current"], "6", "{t}");
+    s.cli_upload_text("c.txt", "c", "acme");
+    let form: Vec<(&str, &str)> = ["version", "apply", "if_current"]
+        .iter()
+        .map(|k| (*k, undo[*k].as_str().unwrap()))
+        .collect();
+    let r = wr.post("/c/r/acme/rollback").form(&form).send().unwrap();
+    let trigger = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    let t: serde_json::Value = serde_json::from_str(&trigger).unwrap();
+    assert_eq!(
+        t["pkgpod-toast"], "Not undone: a change came after v6.",
+        "{t}"
+    );
+    assert_eq!(s.json(&["versions", "acme"])[0]["seq"], 7);
+    assert_eq!(get(&s.url("/acme/c.txt"), wauth), (200, "c".to_string()));
+    assert_eq!(get(&s.url("/acme/b.txt"), wauth).0, 404);
 }
 
 /// A package's page: the line that installs it and Set up in the head;

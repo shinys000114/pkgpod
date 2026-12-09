@@ -196,8 +196,9 @@ fn apply_q(apply: bool) -> ApplyQ {
 
 /// The answer to a change applied at once (`outcome`, [`api::outcome_json`]):
 /// a line saying `done` and the version it made, to the toast, with Undo
-/// (going back to the version it was made from) and the open tab drawn
-/// again; a change that made no version says so, without Undo.
+/// (going back to the version it was made from, while the one it made is
+/// the current one) and the open tab drawn again; a change that made no
+/// version says so, without Undo.
 async fn done_with_undo(app: &Arc<App>, repo: &str, outcome: &Value, done: &str) -> Response {
     let Some(made) = outcome["version"].as_i64() else {
         return msg(true, "Nothing changed: those were not there.");
@@ -215,7 +216,7 @@ async fn done_with_undo(app: &Arc<App>, repo: &str, outcome: &Value, done: &str)
             "text": text,
             "label": "Undo",
             "post": format!("/c/r/{}/rollback", crate::serving::percent_encode(repo)),
-            "values": {"version": back.to_string(), "apply": "1"},
+            "values": {"version": back.to_string(), "apply": "1", "if_current": made.to_string()},
         }),
         None => json!({ "text": text }),
     };
@@ -253,8 +254,11 @@ pub(crate) async fn rollback(
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let back = form_get(&form, "version").to_string();
+    // An Undo's: the version it undoes, which must still be the current.
+    let if_current = form_get(&form, "if_current").trim().parse::<i64>().ok();
     let req = api::RollbackReq {
         version: back.clone(),
+        if_current,
     };
     let apply = applied(&form);
     let res = api::rollback(
@@ -282,7 +286,12 @@ pub(crate) async fn rollback(
         Ok(Json(p)) => plan_part(p),
         Err(e) => {
             if apply {
-                let text = told(e);
+                let text = match if_current {
+                    Some(made) if e.status() == StatusCode::CONFLICT => {
+                        format!("Not undone: a change came after v{made}.")
+                    }
+                    _ => told(e),
+                };
                 let mut r = msg(false, text.clone());
                 triggered(&mut r, json!({ "pkgpod-toast": text }));
                 return r;

@@ -1829,6 +1829,12 @@ const PACKAGE_DIFF_RETRY: &str = "5";
 /// past a client that left).
 static PACKAGE_DIFFING: places::Places = places::Places::new();
 
+/// A place among the diffs by package for caller `c`, if one is free
+/// ([`PACKAGE_DIFFS`]): the console's comparisons take theirs here too.
+pub(crate) fn package_diff_place(c: &Caller) -> Option<places::Place<'static>> {
+    PACKAGE_DIFFING.take(c, PACKAGE_DIFFS)
+}
+
 /// [`diff`] by path (the default), or by package (`?by=package`): for
 /// each package and the place its clients pick it from, the versions
 /// one version has and the other has not ([`pkgpod_engine::Engine::package_diff`]).
@@ -2249,6 +2255,10 @@ pub(crate) async fn cleanup_all(State(app): St, Who(c): Who) -> Result<Json<Valu
 #[serde(deny_unknown_fields)]
 pub(crate) struct RollbackReq {
     pub(crate) version: String,
+    /// The console's Undo: only while version `if_current` is the
+    /// current one (not over a change made after it).
+    #[serde(skip)]
+    pub(crate) if_current: Option<i64>,
 }
 
 pub(crate) async fn rollback(
@@ -2265,6 +2275,14 @@ pub(crate) async fn rollback(
         let reads = deps_reads(app, &c, &repo);
         let by = Actor::reading(c.name(), &reads);
         let plan = app.engine.plan_rollback(&repo, v.seq, by)?;
+        // Applied, it is refused if the current version moves on.
+        if let Some(want) = req.if_current
+            && plan.base != Some(want)
+        {
+            return Err(Error::Conflict(format!(
+                "{repo} is no longer at version {want}"
+            )));
+        }
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
     .await

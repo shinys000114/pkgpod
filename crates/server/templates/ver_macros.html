@@ -2,6 +2,7 @@
 {# What a version changed against another (Changes): by package where
    the format says its packages, else by path. #}
 {% macro changes(c) %}
+{% if c.busy %}<p class="muted small">By path only: many comparisons by package run now. Open it again shortly to see packages.</p>{% endif %}
 {% if c.pkg_total > 0 %}
 <ul class="chg">{% for p in c.pkgs %}<li><span class="sign" data-sign="{{ p.sign }}">{{ p.sign }}</span><b>{{ p.package }}</b> <span class="mono">{{ p.versions }}</span><span class="muted small push-right">{{ p.place }}</span></li>{% endfor %}</ul>
 {% if c.pkg_more() > 0 %}<p class="muted small">… and {{ c.pkg_more() }} more packages</p>{% endif %}
