@@ -145,8 +145,10 @@ pub struct Keys {
     rsa: Mutex<Option<Arc<crate::auth::rsa_key::RsaKey>>>,
     /// The server's usign key (beside the RSA key, made on first use).
     usign: Mutex<Option<Arc<crate::auth::usign_key::UsignKey>>>,
-    /// Keys read, by name, with the fingerprint they were read for.
-    loaded: Mutex<HashMap<String, Arc<PgpKey>>>,
+    /// Keys read, by name; and how many times a key was kept or
+    /// removed, so that a key read from its file as another is kept in
+    /// its place is not held as read ([`Keys::signer`]).
+    loaded: Mutex<(u64, HashMap<String, Arc<PgpKey>>)>,
     /// When each key that has an end stops signing, and when that was
     /// read ([`Keys::ending_before`]); none after a key is kept or removed.
     ends: Mutex<Option<(i64, Ends)>>,
@@ -249,7 +251,7 @@ impl Keys {
             rsa_dir: rsa_dir.to_path_buf(),
             rsa: Mutex::new(None),
             usign: Mutex::new(None),
-            loaded: Mutex::new(HashMap::new()),
+            loaded: Mutex::new((0, HashMap::new())),
             ends: Mutex::new(None),
         }
     }
@@ -493,10 +495,7 @@ impl Keys {
                 params![name, key.fingerprint(), key.uid()],
             )
         })?;
-        self.loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+        self.forget(name);
         *self.ends.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if get_setting(&self.db, DEFAULT_KEY.name)?.is_none() {
             set_setting(&self.db, DEFAULT_KEY.name, Some(name))?;
@@ -540,10 +539,7 @@ impl Keys {
         }
         let _ = std::fs::remove_file(self.file(name));
         let _ = std::fs::remove_file(self.pass_file(name));
-        self.loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+        self.forget(name);
         *self.ends.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if get_setting(&self.db, DEFAULT_KEY.name)?.as_deref() == Some(name) {
             set_setting(&self.db, DEFAULT_KEY.name, None)?;
@@ -564,16 +560,25 @@ impl Keys {
         }
     }
 
-    /// The key `name`, read once.
+    /// Key `name` is read again from its file at its next use: it was
+    /// kept anew or removed.
+    fn forget(&self, name: &str) {
+        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        l.0 += 1;
+        l.1.remove(name);
+    }
+
+    /// The key `name`, read once. One read while a key is kept (its
+    /// file read before it is written, held after it is forgotten) is
+    /// not held: the next use reads the file again.
     fn signer(&self, name: &str) -> Result<Arc<PgpKey>> {
-        if let Some(k) = self
-            .loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-        {
-            return Ok(k.clone());
-        }
+        let changes = {
+            let l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = l.1.get(name) {
+                return Ok(k.clone());
+            }
+            l.0
+        };
         let k = self.get(name)?;
         let data = std::fs::read(self.file(name)).map_err(|_| {
             // Keys made before pkgpod kept its own were in <data_dir>/gnupg.
@@ -590,10 +595,10 @@ impl Keys {
             PgpKey::from_bytes(&data, pass.as_deref())
                 .map_err(|e| own_key(format!("key {name}: {e}")))?,
         );
-        self.loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), key.clone());
+        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if l.0 == changes {
+            l.1.insert(name.to_string(), key.clone());
+        }
         Ok(key)
     }
 

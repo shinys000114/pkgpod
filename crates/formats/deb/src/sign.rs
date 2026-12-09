@@ -67,12 +67,33 @@ impl PgpKey {
 
     /// A secret key as `gpg --export-secret-keys --armor` writes it (or
     /// binary); `passphrase` when it has one. It must be able to sign.
+    /// One whose secrets gpg wrote with a leading zero octet is read as
+    /// written without it ([`unpadded`]); a refusal says why the armor
+    /// (or the binary, as its first octet says it is) did not read.
     pub fn from_bytes(data: &[u8], passphrase: Option<&str>) -> Result<PgpKey, Error> {
-        let key = match SignedSecretKey::from_armor_single(data) {
-            Ok((k, _)) => k,
-            Err(_) => SignedSecretKey::from_bytes(data)
-                .map_err(|e| err(format!("not an OpenPGP secret key: {e}")))?,
+        let binary = data
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| b & 0x80 != 0);
+        let read = if binary {
+            SignedSecretKey::from_bytes(data).or_else(|e| {
+                let again = unpadded(data).and_then(|b| SignedSecretKey::from_bytes(&b[..]).ok());
+                again.ok_or(e)
+            })
+        } else {
+            SignedSecretKey::from_armor_single(data)
+                .map(|(k, _)| k)
+                .or_else(|e| {
+                    let mut bin = Vec::new();
+                    let again =
+                        std::io::Read::read_to_end(&mut pgp::armor::Dearmor::new(data), &mut bin)
+                            .ok()
+                            .and_then(|_| unpadded(&bin))
+                            .and_then(|b| SignedSecretKey::from_bytes(&b[..]).ok());
+                    again.ok_or(e)
+                })
         };
+        let key = read.map_err(|e| err(format!("not an OpenPGP secret key: {e}")))?;
         let k = PgpKey {
             key,
             passphrase: passphrase.map(String::from),
@@ -243,6 +264,118 @@ pub fn armored_public_keys<K: Borrow<PgpKey>>(keys: &[K]) -> Result<Vec<u8>, Err
     }
 }
 
+/// An OpenPGP packet: its tag, the packet whole (header and body), and
+/// its body.
+type Packet<'a> = (u8, &'a [u8], &'a [u8]);
+
+/// OpenPGP packets `data` holds; None where one is not whole or has a
+/// partial length (no key packet has).
+fn packets(data: &[u8]) -> Option<Vec<Packet<'_>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let n = |at: std::ops::Range<usize>| -> Option<usize> {
+        Some(data.get(at)?.iter().fold(0, |n, b| n << 8 | *b as usize))
+    };
+    while i < data.len() {
+        let h = data[i];
+        let (tag, len, head) = match (h & 0x80 != 0, h & 0x40 != 0) {
+            (false, _) => return None,
+            (true, true) => match n(i + 1..i + 2)? {
+                l @ 0..=191 => (h & 0x3f, l, 2),
+                l @ 192..=223 => (h & 0x3f, ((l - 192) << 8) + n(i + 2..i + 3)? + 192, 3),
+                255 => (h & 0x3f, n(i + 2..i + 6)?, 6),
+                _ => return None,
+            },
+            (true, false) => match h & 3 {
+                0 => ((h >> 2) & 0x0f, n(i + 1..i + 2)?, 2),
+                1 => ((h >> 2) & 0x0f, n(i + 1..i + 3)?, 3),
+                2 => ((h >> 2) & 0x0f, n(i + 1..i + 5)?, 5),
+                _ => return None,
+            },
+        };
+        let whole = data.get(i..i + head + len)?;
+        out.push((tag, whole, &whole[head..]));
+        i += head + len;
+    }
+    Some(out)
+}
+
+/// A transferable secret key (binary) with each secret of its v4 ECDH,
+/// ECDSA and EdDSA keys unprotected and written with leading zero
+/// octets (gpg keeps an Ed25519 secret 32 octets long, one key in 256
+/// beginning with a zero) written as rpgp writes it, without them, and
+/// its checksum summed again; None where none is so, or a packet does
+/// not read. rpgp sums a secret as it would write it and refuses such a
+/// key otherwise ("Invalid checksum"). A secret whose checksum is not
+/// the one written is left as it is, refused.
+fn unpadded(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut changed = false;
+    for (tag, whole, body) in packets(data)? {
+        match (tag, unpadded_secret(body)) {
+            (5 | 7, Some(b)) => {
+                changed = true;
+                out.push(0xc0 | tag);
+                out.push(0xff);
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                out.extend_from_slice(&b);
+            }
+            _ => out.extend_from_slice(whole),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// A secret key packet's body `b` as [`unpadded`] writes it, where it
+/// changes.
+fn unpadded_secret(b: &[u8]) -> Option<Vec<u8>> {
+    let mpi_len = |at: usize| -> Option<usize> {
+        let bits = (*b.get(at)? as usize) << 8 | *b.get(at + 1)? as usize;
+        Some(2 + bits.div_ceil(8))
+    };
+    // Version 4: its time, its algorithm, then its public part (a
+    // curve's OID, its point, ECDH's KDF parameters).
+    if b.first() != Some(&4) {
+        return None;
+    }
+    let mut i = 7 + *b.get(6)? as usize;
+    i += mpi_len(i)?;
+    match b.get(5)? {
+        18 => i += 1 + *b.get(i)? as usize,
+        19 | 22 => {}
+        _ => return None,
+    }
+    // Unprotected (S2K usage 0): its secrets, then their checksum.
+    if *b.get(i)? != 0 {
+        return None;
+    }
+    let secrets = b.get(i + 1..b.len().checked_sub(2)?)?;
+    let sum = |s: &[u8]| s.iter().fold(0u16, |n, x| n.wrapping_add(*x as u16));
+    if sum(secrets).to_be_bytes() != b[b.len() - 2..] {
+        return None;
+    }
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < secrets.len() {
+        let bits = (*secrets.get(at)? as usize) << 8 | *secrets.get(at + 1)? as usize;
+        let len = bits.div_ceil(8);
+        let v = secrets.get(at + 2..at + 2 + len)?;
+        let v = &v[v.iter().take_while(|x| **x == 0).count()..];
+        let bits = v
+            .first()
+            .map_or(0, |f| (v.len() - 1) * 8 + 8 - f.leading_zeros() as usize);
+        out.extend_from_slice(&(bits as u16).to_be_bytes());
+        out.extend_from_slice(v);
+        at += 2 + len;
+    }
+    if out == secrets {
+        return None;
+    }
+    let mut body = b[..=i].to_vec();
+    body.extend_from_slice(&out);
+    body.extend_from_slice(&sum(&out).to_be_bytes());
+    Some(body)
+}
+
 /// The primary fingerprints of `keys` (as `Signed-By:` names them).
 pub fn fingerprints<K: Borrow<PgpKey>>(keys: &[K]) -> Vec<String> {
     keys.iter().map(|k| k.borrow().fingerprint()).collect()
@@ -378,6 +511,80 @@ mod tests {
         );
         let none: [PgpKey; 0] = [];
         assert!(none.clearsign(text).is_err() && none.detach_sign(text).is_err());
+    }
+
+    /// Bytes as they are, as a packet would write itself.
+    struct Raw<'a>(&'a [u8]);
+
+    impl Serialize for Raw<'_> {
+        fn to_writer<W: std::io::Write>(&self, w: &mut W) -> pgp::errors::Result<()> {
+            w.write_all(self.0)?;
+            Ok(())
+        }
+        fn write_len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    /// Key `bin` (binary) with its primary's Ed25519 secret written as
+    /// gpg writes it, 32 octets with the leading zeros it may have, its
+    /// checksum summed so; None where it has none (a key in 256 has).
+    fn as_gpg_writes(bin: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for (tag, whole, b) in packets(bin)? {
+            if tag != 5 {
+                out.extend_from_slice(whole);
+                continue;
+            }
+            let mut i = 7 + b[6] as usize;
+            i += 2 + ((b[i] as usize) << 8 | b[i + 1] as usize).div_ceil(8);
+            let len = ((b[i + 1] as usize) << 8 | b[i + 2] as usize).div_ceil(8);
+            if len == 32 {
+                return None;
+            }
+            let mut s = vec![1u8, 0];
+            s.resize(2 + 32 - len, 0);
+            s.extend_from_slice(&b[i + 3..i + 3 + len]);
+            let sum = s.iter().fold(0u16, |n, x| n.wrapping_add(*x as u16));
+            let mut body = b[..=i].to_vec();
+            body.extend_from_slice(&s);
+            body.extend_from_slice(&sum.to_be_bytes());
+            out.extend_from_slice(&[0xc5, 0xff]);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+        }
+        Some(out)
+    }
+
+    /// gpg keeps an Ed25519 secret 32 octets long, beginning with a zero
+    /// in one key of 256, which rpgp alone refuses (it sums the secret as
+    /// it would write it, "Invalid checksum"): such a key reads, armored
+    /// or binary, as itself. One whose checksum is wrong does not, and
+    /// says why.
+    #[test]
+    fn a_secret_gpg_wrote_beginning_with_a_zero_reads() {
+        let (k, bin) = (0..20_000)
+            .find_map(|_| {
+                let k = PgpKey::generate("acme <acme@example.invalid>").ok()?;
+                let bin = as_gpg_writes(&k.key.to_bytes().ok()?)?;
+                Some((k, bin))
+            })
+            .expect("a secret beginning with a zero");
+        let rpgp = SignedSecretKey::from_bytes(&bin[..]).unwrap_err();
+        assert!(rpgp.to_string().contains("checksum"), "{rpgp}");
+        let text = armored(&[Raw(&bin)], BlockType::PrivateKey).unwrap();
+        for data in [&bin, &text] {
+            let read = PgpKey::from_bytes(data, None).unwrap();
+            assert_eq!(read.fingerprint(), k.fingerprint());
+            assert_eq!(read.armored_public().unwrap(), k.armored_public().unwrap());
+        }
+        // Its checksum off by one: refused, the armor's reason said.
+        let mut bad = bin.clone();
+        let at = packets(&bin).unwrap()[0].1.len() - 1;
+        bad[at] ^= 1;
+        let bad = armored(&[Raw(&bad)], BlockType::PrivateKey).unwrap();
+        let e = PgpKey::from_bytes(&bad, None).unwrap_err().to_string();
+        assert!(e.contains("checksum") && !e.contains("header"), "{e}");
     }
 
     /// A key gpg made to expire in a day: its expiry, read from its
