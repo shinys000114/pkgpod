@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! How to use a repository: its clients' commands, with its address.
+//! How to install from a repository: its clients' commands, with its
+//! address.
 
 use super::*;
 
@@ -2262,6 +2263,62 @@ mod tests {
                 .any(|(_, t)| t.contains("https://pkg.example.org/dm/ stable main")),
             "{said:?}"
         );
+    }
+
+    /// How to install says the commands first where reading needs no
+    /// token (a public repository), the token after them for uploads or
+    /// private repositories; before them where reading needs one; never
+    /// on the primary button; under one heading.
+    #[tokio::test]
+    async fn console_use_puts_the_token_where_it_is_needed() {
+        let (_d, app) = app();
+        let shown = |r: RepoInfo| {
+            let app = app.clone();
+            async move {
+                let res = use_render(&app, &admin(), &r, "", "", "pkg.example.org", None);
+                let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&body).into_owned()
+            }
+        };
+        let public = repo(
+            &app,
+            "pub",
+            "files",
+            Kind::Hosted,
+            json!({"visibility": "public"}),
+        );
+        let private = repo(&app, "priv", "files", Kind::Hosted, json!({}));
+        let p = shown(public).await;
+        let (ways, token) = (
+            p.find("class=\"ways").unwrap(),
+            p.find("token-fill").unwrap(),
+        );
+        assert!(ways < token, "{p}");
+        assert!(
+            p.contains("For uploads or private repositories, put a token in these commands."),
+            "{p}"
+        );
+        let q = shown(private).await;
+        let (ways, token) = (
+            q.find("class=\"ways").unwrap(),
+            q.find("token-fill").unwrap(),
+        );
+        assert!(
+            token < ways && q.contains("Reading it needs a token"),
+            "{q}"
+        );
+        for page in [&p, &q] {
+            assert!(
+                page.contains("<button class=\"btn small\" type=\"submit\">Make a token for "),
+                "{page}"
+            );
+            assert!(
+                page.contains("<h2>How to install</h2>") && !page.contains("How to use"),
+                "{page}"
+            );
+        }
     }
 
     /// A mirror's snapshots are asked of it by apt's setting keyed by

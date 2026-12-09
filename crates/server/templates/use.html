@@ -1,19 +1,25 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="card">
-  <div class="card-head"><h2>How to use</h2><span class="hint">commands for this repository's clients, with its address</span></div>
-  {% if guest %}
-  <p class="card-body muted small">Public: no token needed to read.</p>
-  {% else if token_note.is_empty() %}
+{# How to install a repository (UsePart): its commands, by way; a token
+   to put in them, before them where reading needs one, else after them
+   (for uploads or private repositories). Its heading is the drawer's
+   own there (How to install), so the drawer hides it. #}
+{% macro token_form(lead) %}
   <form class="card-body token-fill" hx-post="/c/r/{{ repo }}/use-token" hx-target="#use-result">
     <input type="hidden" name="place" value="{{ place }}">
-    <span class="muted small">Put a token in these commands:</span>
+    <span class="muted small">{{ lead }}</span>
     {% if can_write %}<label class="check"><input type="checkbox" name="write"> may upload</label>{% endif %}
     <select name="days" aria-label="Expires"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">a year</option><option value="0">never expires</option></select>
-    <button type="submit">Make a token for {{ repo }}</button>
-    {% if !public_url.is_empty() %}<span class="muted small push-right">public: no token needed to read</span>{% endif %}
+    <button class="btn small" type="submit">Make a token for {{ repo }}</button>
   </form>
   <div id="use-result" class="card-body results"></div>
-  {% else %}<div class="card-body"><p class="notice warn">{{ token_note }}</p></div>{% endif %}
+{% endmacro %}
+<div class="card use-card">
+  <div class="card-head use-head"><h2>How to install</h2><span class="hint">commands for this repository's clients, with its address</span></div>
+  {% if guest %}
+  <p class="card-body muted small">Public: no token needed to read.</p>
+  {% else if !token_note.is_empty() %}<div class="card-body"><p class="notice warn">{{ token_note }}</p></div>
+  {% else if public_url.is_empty() %}{% call token_form("Reading it needs a token: put one in these commands.") %}{% endcall %}
+  {% endif %}
   {% if dists.len() > 1 %}<div class="card-body dist-switch"><span class="muted small">For the {{ noun }}</span>{% for (d, on) in dists %} <button type="button" class="link{% if on %} on{% endif %}" hx-get="/r/{{ repo }}/use?dist={{ d|urlencode }}" hx-target="#tab"{% if on %} aria-pressed="true"{% endif %}>{{ d }}</button>{% endfor %}</div>{% endif %}
   <div class="card-body use">
   <div class="ways{% if ways.len() == 1 %} one{% endif %}"{% if ways.len() > 1 %} role="radiogroup" aria-label="How"{% endif %}>
@@ -41,6 +47,7 @@
   </div>{% endfor %}
   {% if ways.is_empty() && aside.is_empty() %}<p class="empty">Nothing to say for this repository yet.</p>{% endif %}
   </div>
+  {% if !guest && token_note.is_empty() && !public_url.is_empty() %}{% call token_form("Public: no token needed to read. For uploads or private repositories, put a token in these commands.") %}{% endcall %}{% endif %}
   {% if key.is_some() || !public_url.is_empty() %}
   <div class="card-body use-key">
     {% if let Some((name, fprs)) = key %}<span><span class="muted">Signing key</span> <b>{{ name }}</b> · {% for f in fprs %}<span class="mono">{{ f }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span> <a href="{{ key_url }}">key.asc</a>{% endif %}

@@ -1366,3 +1366,7 @@ ul.checks > li > form { margin: 0; }
 .top .guest-login { flex: none; }
 /* The version and the source, said in the name menu to who logged in. */
 .guest-foot { margin: 32px 0 0; text-align: center; }
+
+/* == C6 lane i == */
+/* How to install in a drawer: the drawer's own heading names it. */
+.drawer .use-head { display: none; }
