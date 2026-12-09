@@ -242,7 +242,8 @@
       }
       if (!f || f === el || f.length !== undefined && !f.tagName) return;
       if (f.type === "checkbox") {
-        f.checked = v === true;
+        // A switch; or a choice of one, ticked when its value is listed.
+        f.checked = Array.isArray(v) ? v.indexOf(f.value) >= 0 : v === true;
       } else if (Array.isArray(v)) {
         f.value = v.join(", ");
       } else {
@@ -333,7 +334,10 @@
     streamLogs(ev.detail.elt);
   });
   // A form with data-sparse sends only the fields changed in it (an
-  // unticked box as false): an operation keeps what it is not given.
+  // unticked switch as false, a choice of several with none ticked as
+  // one empty value): an operation keeps what it is not given. What was
+  // changed is sent again until the server says it is saved (an
+  // HX-Trigger "pkgpod-saved"), or the form is reset.
   document.addEventListener("htmx:configRequest", function (ev) {
     var form = ev.detail.elt;
     if (!form || !form.hasAttribute || !form.hasAttribute("data-sparse")) return;
@@ -348,14 +352,33 @@
     });
     Object.keys(groups).forEach(function (n) {
       var g = groups[n];
+      var boxes = g.els.filter(function (el) { return el.type === "checkbox"; });
+      // A switch has no value of its own; a choice's box has one.
+      var none = boxes.length === g.els.length && !boxes.some(function (b) { return b.checked; });
+      var off = null;
+      if (none && boxes.length === 1 && !boxes[0].hasAttribute("value")) off = "false";
+      else if (none) off = "";
       if (!g.dirty) {
         if (fd) fd.delete(n);
         if (p) delete p[n];
-      } else if (g.els.length === 1 && g.els[0].type === "checkbox" && !g.els[0].checked) {
-        if (fd) fd.set(n, "false");
-        if (p) p[n] = "false";
+      } else if (off !== null) {
+        if (fd) fd.set(n, off);
+        if (p) p[n] = off;
       }
     });
+  });
+  function sparseClean(form) {
+    if (!form || !form.hasAttribute || !form.hasAttribute("data-sparse")) return;
+    Array.prototype.forEach.call(form.elements, function (el) {
+      delete el.dataset.dirty;
+    });
+  }
+  document.addEventListener("pkgpod-saved", function (ev) {
+    var t = ev.target;
+    sparseClean(t && t.tagName === "FORM" ? t : t && t.closest && t.closest("form"));
+  });
+  document.addEventListener("reset", function (ev) {
+    sparseClean(ev.target);
   });
   function bytes(s) {
     var m = /^([0-9.]+)\s*(B|KiB|MiB|GiB|TiB)?$/.exec(s.trim());
@@ -1426,4 +1449,30 @@
   }, { passive: true });
   document.addEventListener("htmx:afterSettle", setInSight);
   document.addEventListener("DOMContentLoaded", setInSight);
+
+  // == lane g: paths, writes, cost, polish ==
+
+  // A repository's settings saved (its answer's pkgpod-saved): the page's
+  // head (its description, who can read it, its links) and its address
+  // line drawn again from the page as it is now; htmx's parts in them
+  // (a mirror's schedule, Sync now) work again.
+  function gHeadAgain() {
+    if (!document.querySelector("main > .head")) return;
+    fetch(location.href, { credentials: "same-origin", cache: "no-store" })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (html) {
+        if (!html) return;
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        ["main > .head", "main > .addr"].forEach(function (sel) {
+          var now = document.querySelector(sel);
+          var then = doc.querySelector(sel);
+          if (!now || !then) return;
+          var fresh = document.importNode(then, true);
+          now.replaceWith(fresh);
+          if (window.htmx) window.htmx.process(fresh);
+        });
+      })
+      .catch(function () {});
+  }
+  document.addEventListener("pkgpod-saved", gHeadAgain);
 })();

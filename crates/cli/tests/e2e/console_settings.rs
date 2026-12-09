@@ -503,3 +503,42 @@ fn console_group_admin_keeps_a_member_it_cannot_read() {
         "{v}"
     );
 }
+
+/// A save says so to the page (pkgpod-saved), which then draws its
+/// head again from the repository's page, where the new description and
+/// who can read it are; a refused save says nothing of the kind.
+#[test]
+fn console_settings_save_has_the_head_drawn_again() {
+    let s = Server::start();
+    s.add_repo("fl files");
+    let boss = Console::admin(&s, "boss");
+    let (t, _, said) = sent(
+        &boss,
+        "/c/r/fl/settings",
+        &[
+            ("_sparse", "1"),
+            ("description", "Hello packages"),
+            ("visibility", "public"),
+        ],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    let t: serde_json::Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(t["pkgpod-saved"], true, "{t}");
+    let page = boss.text("/r/fl?tab=settings");
+    let head = page
+        .split("<div class=\"head\">")
+        .nth(1)
+        .and_then(|h| h.split("<div class=\"acts\">").next())
+        .unwrap_or_default();
+    assert!(
+        head.contains("Hello packages.") && head.contains("Public: anyone can install them"),
+        "{head}"
+    );
+    let (t, _, said) = sent(
+        &boss,
+        "/c/r/fl/settings",
+        &[("_sparse", "1"), ("keep_days", "abc")],
+    );
+    assert!(said.contains("data-field=\"keep_days\""), "{said}");
+    assert!(!t.contains("pkgpod-saved"), "{t}");
+}

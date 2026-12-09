@@ -1274,14 +1274,20 @@ pub(crate) async fn settings_save(
     )
     .await
     {
-        // A new version only when what is published changed.
-        Ok(_) => match seq(&app) {
-            Some(n) if Some(n) != before => msg(
-                true,
-                format!("Saved. What is published changed: version {n}."),
-            ),
-            _ => msg(true, "Saved."),
-        },
+        // A new version only when what is published changed. Saved: the
+        // form's changes are sent no more, and the page's head (its
+        // description, who can read it) is drawn again.
+        Ok(_) => {
+            let mut r = match seq(&app) {
+                Some(n) if Some(n) != before => msg(
+                    true,
+                    format!("Saved. What is published changed: version {n}."),
+                ),
+                _ => msg(true, "Saved."),
+            };
+            triggered(&mut r, json!({ "pkgpod-saved": true }));
+            r
+        }
         Err(e) => refused(e, &fields),
     }
 }
@@ -1685,5 +1691,30 @@ mod tests {
             at(Error::Forbidden("addresses: server admins".into())),
             None
         );
+    }
+
+    /// What a sparse form sends (app.js): a field not sent is kept; a
+    /// choice of several sent as one empty value (none ticked) is
+    /// emptied, ticked ones are those; a switch sent off is off.
+    #[test]
+    fn sparse_forms_keep_what_they_do_not_send_and_empty_a_choice() {
+        let fields = [
+            Field::multi("dists", vec!["main".into(), "next".into()], ""),
+            Field::bool("replace", false, ""),
+        ];
+        let sent = |v: &[(&str, &str)]| -> Value {
+            let v: Vec<(String, String)> = v
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            form_values(&fields, &v, true).unwrap()
+        };
+        assert_eq!(sent(&[]), json!({}));
+        assert_eq!(sent(&[("dists", "")]), json!({"dists": []}));
+        assert_eq!(
+            sent(&[("dists", ""), ("dists", "next")]),
+            json!({"dists": ["next"]})
+        );
+        assert_eq!(sent(&[("replace", "false")]), json!({"replace": false}));
     }
 }
