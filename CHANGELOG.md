@@ -62,8 +62,8 @@ scripts see (each is described below):
   deb mirror is checked after its passes and may fail while its
   upstream changes under it. A deb mirror's trace is in ftpsync's
   fields.
-- The console's `/` is the Overview; the list of repositories is at
-  `/repos`.
+- The console's `/` is the list of repositories (as `/repos` is),
+  with what needs you above it; there is no Overview page.
 - An RPM, Arch, Alpine or files mirror has no `lag_alert_hours` (the
   lag watch asks deb mirrors' upstreams alone): naming it is refused.
 
@@ -659,71 +659,89 @@ they come and are read from there, not held in memory. A backslash in
 a files path or a Debian upload's `path`, and an `@` first segment of
 the latter, are refused.
 
-The console gives each repository one page: its address, state at a
-glance and tabs for its contents, versions, how its clients use it
-(commands with its address, to copy), uploads and changes, and settings.
-A new Debian repository can be made with its first dist, and a signing
-key from the same form when the server has none. Forms offer what the
-repository already has (dists, components, packages, paths, keys), and
-picking a dist or listener to change fills in its settings; changing a
-dist (`dist-set`, from the console or the command) changes only what is
-given.
+The console has a bar on top: Repositories, Activity, People (server
+admins, and team admins for their teams), Server (server admins), a
+search box (`/` goes to it), a bell with what needs you and a menu
+with your account, your tokens, the theme and Log out; a notice for
+the whole server (a disk past its warning, a storage offline) is a
+band under it. Its first page, `/` (and `/repos`), lists the
+repositories by kind and format, each with its state in a sentence (a
+mirror's last sync and how far behind it is, why one failed in plain
+words; whether a proxy is used or its upstream does not answer; what a
+group reads, in order) and its address to copy, under what needs you
+(a failed sync, a failing proxy, a token ending within a week; for
+server admins failed upkeep and webhooks); an empty server offers the
+four ways to start instead.
 
-The console also: makes a Debian repository with all its dists (a
-group a line) or one like another; shows How to use for a chosen dist,
-group or branch, with a package the repository has and, on request, a
-token made for it; downloads, filters and sorts packages, and removes
-or promotes several at once; finds repositories; takes
-dropped files to upload, with progress; compares ticked versions and
-lists labels' addresses; has an Activity tab, a live sync view, a
-Schedules page, who has access and why, storage use (proxies' caches
-counted, up to 100,000 files each, saying when one was too large to
-count whole), the server's Status (the jobs queued or running, each
-check with what fixes it, the jobs that ended last), its jobs and
-recent log, a light/dark switch and keyboard tabs.
+Each repository has one page by its kind. Its head says what it is (a
+hosted one's description, what a mirror copies and how often, what a
+proxy caches, which repositories a group reads) and who may install
+from it; How to install, Upload and More changes… (the format's
+operations, import, promote) open in drawers. Its tabs: Packages
+(Files for a files repository), with a selection to copy to another
+repository, move to another release (deb) or remove, which says the
+version it makes and offers Undo; Versions, with labels (each with its
+pinned address) and Go back to this; a mirror's Syncs, each with its
+result in plain words and its log in a drawer (what it fetched, what
+clients get now, Allow these and sync again), Sync now off while one
+runs, with Stop, and the page following a running sync; a proxy's
+Packages (what is kept, by name, with pin, unpin, evict and fetch now)
+and Requests (its last 100 requests to the upstream since the server
+started, to those shown the upstream); a group's Members, moved up or
+down where the engine takes the order, where uploads through it go,
+and Where would NAME come from?; and Settings for its admins. Settings
+are in sections by kind (Basics, Who can use it, Upstream, What to
+copy, Schedule, Freshness, Offline, Members, Keeping versions,
+Signing, Advanced, Copy or delete); a save sends only the fields
+changed and says a refusal under its field, a changed address warns
+that clients using the old one stop, keeping versions previews how
+many would go, an upstream's password is set, replaced or removed
+there and never shown, and grants change in place. A package has a
+page (`/r/<repo>/p/<name>`): its install line, its files, its versions
+here, for deb what it depends on and what depends on it, and the same
+package in the repositories you read, with how it got there.
+
+A new repository is four questions (what it holds, where its packages
+come from, which upstream or members, its name and who may read it),
+with Debian, Ubuntu and Ubuntu ports mirrors and the formats'
+registries to pick, and a team's set at once (a hosted repository, a
+proxy and a group reading both; none is left made when one fails).
+Search lists a package name once with where it is found, filtered by
+format, kind and repository (`GET /api/v1/search` takes `format=` and
+`kind=`), goes to the file a sha256 names, and finds the deb packages
+that hold a path. Activity (`/activity`) has what runs now, what comes
+in the next 24 hours and what happened, by repository, kind and who;
+others than server admins see only the repositories they read, and no
+sign-ins, people or server settings. People (`/people`) lists people,
+teams and tokens, each with what it can do in each repository and why;
+it invites, makes a token (shown once) and lets team admins manage
+their teams. Server is in sections: Health (the checks that need you),
+Addresses (with each host's `mirrors.json`), Signing keys (a running
+rotation, with Cancel rotation), Storage (disk use by repository, and
+upkeep: cleanup, a full check and a backup, which run as the server's
+own jobs, `POST /api/v1/check` and `POST /api/v1/backup`, a backup
+into a new dated directory under `backup_dir`), Webhooks and
+publishing, Jobs, Logs and the audit log.
+
+A public repository's pages (the list, its page, its packages, How to
+install, search) are read without logging in, with no one's name, no
+upstream, no job and no change offered; a repository that is not
+public and one that does not exist are alike to such a viewer, sent to
+log in and back. `public_pages` (`own`, the default, or `console`)
+sends a browser at a public hosted repository's address to its console
+page where `console_url` is set.
+
 A page it cannot show is an error page in its frame, with the error's
-status; the badges card, as the
-cache card, says why a change failed and keeps its buttons; an error
-of a poll (the job lists, every 5 s) is said in the note at the page's
-foot, not over a result, and goes when a poll is answered again. A
-job's page shows its state as it changes (a queued job starting)
-while its log streams, a line longer than a read in pieces. Browse offers downloads for files only. A
-private repository's badge token is shown to its admins only. The
-login page says where the first admin's password is kept only until
-the first login to the console. Every answer of the management
-listener (the API's and its 404 too) has `X-Content-Type-Options:
-nosniff` and `Referrer-Policy: same-origin`, its pages also
-`no-store` and a Content-Security-Policy. Over https (TLS, or
+status. A private repository's badge token is shown to its admins
+only. The login page says where the first admin's password is kept
+only until the first login to the console. Every answer of the
+management listener (the API's and its 404 too) has
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`,
+its pages also `no-store` and a Content-Security-Policy that runs only
+the console's own script and style. Over https (TLS, or
 `X-Forwarded-Proto: https`) the session cookie is
 `__Host-pkgpod_session`, `Secure`, which no other host or plain http
 page can set in its place.
-
-Every console page has a side menu (a drawer on a narrow screen), a
-search box and what needs its viewer (a mirror whose sync failed, a
-token ending within a week; for server admins a disk past its warning,
-a storage offline, a failed collection, scrub or audit check, a
-failing webhook). Its first page is the Overview: quick links, today
-in one sentence, what needs you, the mirrors, the disks and the week's
-new versions; the repositories are listed at `/repos`, by kind, each
-with its status. Search finds a file by its sha256, as `pkgpod blob`,
-and its Files in packages the deb packages that hold a path or a glob,
-as `pkgpod contents`. Mirrors (`/mirrors`) shows how each mirror
-stands, as a host's page, and links each host's `mirrors.json`.
-A package has a page (`/r/<repo>/p/<name>`): how to install it, its
-files and the versions that brought them, for deb what it depends on
-and what depends on it and its Files (those its upload listed), and
-where it came from. The Versions tab, of
-mirrors that keep their syncs too, has the labels in a band (pinned or
-rolling, `label_path`'s first), the versions with their lineage, a
-hotfix marked not current, and one version in detail: how it was made
-and where that came from, its addresses, what it changed by package,
-its dependency check, Export and Label. How to use gives a deb
-repository's commands in ways to pick (step by step, one deb822 file,
-pinned to a snapshot by a time or a label; a mirror that keeps its
-syncs with apt's `Acquire::Snapshots::URI::Override` setting where
-its Release has a Label or an Origin) and the signing key's
-fingerprints; Server, Signing keys shows a running rotation, with
-Cancel rotation.
 
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
@@ -924,8 +942,8 @@ Operations:
   or an import (a scheduled sync is skipped). Reads, deletes and
   yanks, labels, promotions, collections, logins, a running sync and
   proxies' caching go on. The storage list gives each storage's
-  `used`, `free` and `state`, and the console's Overview one figure
-  per filesystem (the data directory's too).
+  `used`, `free` and `state`, and the console's Server page, Storage,
+  each filesystem's (the data directory's too).
 - Read cache: a storage on slow disks may have one on a faster disk
   (`pkgpod settings --storage-cache hdd=/var/cache/pkgpod:500`). Blobs
   and mirrors' tree files read twice within 10 minutes (under 1 MiB, at
@@ -940,8 +958,8 @@ Operations:
   damaged or missing) or `failed`, what each counted, and when one last
   went well and last failed. A
   collection a broken version stops is no longer only a log line: the
-  console's Overview (what needs you) and the Server page's Status mark
-  the last one failed, with why.
+  console's what needs you and the Server page's Health mark the last
+  one failed, with why.
 - Garbage collection lets commits go on: it marks what stays without
   the lock commits take, and removes in short rounds, marking first
   what was committed meanwhile; a large directory changed in one file
@@ -989,7 +1007,7 @@ Operations:
   storages, long jobs, upstreams, logins through a proxy
   `trusted_proxies` does not list, failing webhooks). A failure exits
   1, a warning only with `--strict`; `--json` prints the report. The
-  console's Server page, Status, shows its quick checks, each with what
+  console's Server page, Health, shows its quick checks, each with what
   fixes it.
 - Webhook event `server`, for webhooks of every repository: the
   server's own alerts (a disk past a threshold or below them again, a
@@ -1052,8 +1070,7 @@ Operations:
   names), written every few seconds and when the server stops, kept a
   year by default (`pkgpod settings --downloads-days`). `pkgpod
   downloads <repo>`, `GET /api/v1/repos/<repo>/downloads`, and the
-  console's Overview (today's), package list and package pages show
-  them.
+  console's repository and package pages show them.
 - A repository's status (`pkgpod status <repo> [--package]`, `GET
   /api/v1/repos/<repo>/status`): its version, packages, downloads, a
   mirror's last sync, a package's latest version in the format's order.
@@ -1062,7 +1079,7 @@ Operations:
   public repositories; an internal or private one's need its badge
   token (`pkgpod badge <repo> --new`), which shows its badges and
   nothing else. The
-  console's Settings tab has the Markdown for them.
+  console's Settings, Advanced, has the Markdown for them.
 - Cleanup rules for Debian, npm, Cargo, Helm and Go repositories (the
   formats whose version order pkgpod has as their clients do, and whose
   versions leave nothing behind): keep the newest N versions of each
@@ -1132,11 +1149,22 @@ Operations:
   upstream and URLs its own metadata named are
   fetched, and a file whose digest is not the one its metadata gives is
   refused and not kept. The cache is managed by hand (`pkgpod cache
-  <repo> list|pin|unpin|evict|prefetch`, the console's Cache tab), with
+  <repo> list|pin|unpin|evict|prefetch|forget-lists`, the console's
+  Packages tab of a proxy), with
   a size limit (`max_mib`) that evicts the least recently used unpinned
   files; a pinned file or tag stays served when the upstream drops it.
   The cache is forgotten when the upstream changes (what a fetch from
-  the old one brings in after that is not kept). In a group after
+  the old one brings in after that is not kept); `forget-lists` drops
+  its kept metadata alone, asked again, the files staying. `offline`
+  keeps a proxy from asking its upstream at all: what is kept is
+  served, a name never fetched fails as when the upstream is down. How
+  its upstream answers is kept in memory (since when it fails, how
+  often, why, its last 100 requests) and on `/metrics`
+  (`pkgpod_proxy_upstream_failures_total`,
+  `pkgpod_proxy_upstream_failing_since_timestamp_seconds`,
+  `pkgpod_proxy_upstream_last_success_timestamp_seconds`). A proxy's
+  or a mirror's upstream is shown to those who may write it, and with
+  `show_upstream` to those who may read it too. In a group after
   hosted repositories, a proxy answers for what they do not have.
   A proxy of a private registry logs in with an upstream secret
   (below). Per format:
