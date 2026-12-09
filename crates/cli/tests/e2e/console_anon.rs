@@ -336,10 +336,11 @@ fn console_anon_without_a_public_repository_logs_in() {
 /// list, a repository's page and its tabs, a package's page, how to
 /// install and search, every link answering. No page names who made a
 /// version, what a proxy or a mirror fetches from (though they show
-/// it to readers), a private repository, or a group that reads one;
-/// none has a control that changes anything, and the only way to a
-/// page that asks to log in is Log in. A server admin is shown each
-/// of those (what the test looks for is there).
+/// it to readers), a private repository, or a group that reads one,
+/// nor says a sync failed or a group's member fails, nor points to
+/// Settings; none has a control that changes anything, and the only
+/// way to a page that asks to log in is Log in. A server admin is
+/// shown each of those (what the test looks for is there).
 #[test]
 fn console_anon_reads_public_repositories_and_nothing_more() {
     let s = Server::start();
@@ -368,6 +369,13 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
         s.url("/nothing-upstream-here/")
     ));
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
+    // A group of a mirror whose sync failed and of the proxy.
+    s.add_repo(&format!(
+        "fmir files mirror source=http://127.0.0.1:{dead}/files/ visibility=public \
+         show_upstream=true"
+    ));
+    assert!(s.cli(&["sync", "fmir", "--wait"]).is_err());
+    s.add_repo("allgrp files group members=pub,fmir,pxy visibility=public");
     // The proxy's upstream fails once asked.
     let (st, _) = get(&s.url("/pxy/x.bin"), None);
     assert!(st >= 500, "{st}");
@@ -386,10 +394,19 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
         boss.text("/"),
         boss.text("/r/pxy"),
         boss.text("/r/mir"),
+        boss.text("/r/allgrp/members"),
         boss.text("/search?q=hello"),
     ]
     .join("\n");
-    for x in secret.iter().chain(&["not answering"]) {
+    let told = [
+        "not answering",
+        "Sync failed",
+        "1 member failing",
+        "Its last sync failed",
+        "id=\"d-log\"",
+        "Settings gives",
+    ];
+    for x in secret.iter().chain(&told) {
         assert!(seen.contains(x), "{x}: not shown to a server admin either");
     }
 
@@ -461,6 +478,13 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
             "me-menu",
             "class=\"band",
             "not answering",
+            "Sync failed",
+            "sync failed",
+            "failing",
+            "id=\"d-log\"",
+            "r-log-open",
+            "Settings gives",
+            "in Settings",
         ] {
             if body.contains(x) {
                 bad.push(format!("{path}: has {x}"));
@@ -478,6 +502,9 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
         "/r/opengrp",
         "/r/pxy",
         "/r/mir",
+        "/r/fmir",
+        "/r/allgrp",
+        "/r/allgrp/members",
         "/r/pub/use",
         "/r/pub/versions",
     ] {

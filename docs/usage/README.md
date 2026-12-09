@@ -1738,12 +1738,13 @@ members; a package's page and Search (by name or sha256; not files
 inside packages) find what they hold, and files download. Their pages
 name no one who made a version, no upstream (whatever a repository's
 `show_upstream`) or whether it answers, not where an import came from,
-no other repository than public ones, and of a mirror's syncs only how
-the last ended and when the next is (as its host's page does); nothing
-on them changes anything. The top bar has Repositories, the search box
-and Log in, which comes back to the page after. Every other page, a
-repository that is not public and one that is not there ask to log in
-alike; nothing of a session, cookie or CSRF token is made for them.
+no other repository than public ones, and of a mirror's syncs only when
+the last good one ended and when the next is (not one that failed or
+runs, on a group's Members tab too); nothing on them changes anything.
+The top bar has Repositories, the search box and Log in, which comes
+back to the page after. Every other page, a repository that is not
+public and one that is not there ask to log in alike; nothing of a
+session, cookie or CSRF token is made for them.
 
 Its first page (`/`, and `/repos`) lists the repositories you may
 read, with what needs you above them. It filters by kind (a tab each,

@@ -253,9 +253,14 @@ fn kind_title(k: Kind) -> &'static str {
     }
 }
 
-/// Member `m`'s state in a sentence, as `c` is shown it, at `now`.
+/// Member `m`'s state in a sentence, as `c` is shown it, at `now`: a
+/// mirror's to who has not logged in as its own page tells them, its
+/// last good sync alone ([`synced_sentence`]).
 fn member_state(app: &App, c: &Caller, m: &RepoInfo, now: i64) -> Sentence {
     match m.kind {
+        Kind::Mirror if c.is_anonymous() => {
+            synced_sentence(last_sync(app, m, Some("ok")).as_ref(), None, now)
+        }
         Kind::Hosted => match app.engine.current(m).ok().flatten() {
             Some(v) => said(format!("Updated {}", since(v.created, now)), "ok"),
             None => said("Nothing uploaded yet", ""),

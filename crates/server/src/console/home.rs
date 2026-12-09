@@ -172,11 +172,12 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
                     1 => "1 member".to_string(),
                     n => format!("{n} members"),
                 };
-                // Its proxy members whose upstream fails, counted.
-                let bad = match failing.is_empty() {
+                // Its proxy members whose upstream fails, counted of
+                // those the viewer sees (`shown`); none to who has not
+                // logged in, whom a proxy's page does not tell either.
+                let bad = match failing.is_empty() || c.is_anonymous() {
                     true => 0,
-                    false => info
-                        .setting_list("members")
+                    false => shown
                         .iter()
                         .filter_map(|m| app.engine.repo(pkgpod_engine::group::member_repo(m)).ok())
                         .filter(|m| failing.contains(&m.id) && !m.setting_bool("offline"))
@@ -400,8 +401,9 @@ fn warning_count(report: &Value) -> usize {
 
 /// Mirror `r`'s state ([`mirror_sentence`]) and its size, as of its
 /// last good sync, as caller `c` is shown them: the warnings to who
-/// is shown the sync whole ([`crate::jobs::whole_to`]). The home page's
-/// row and [`repo_syncs`] alike.
+/// is shown the sync whole ([`crate::jobs::whole_to`]); to who has not
+/// logged in, its last good sync alone ([`synced_sentence`]). The home
+/// page's row and [`repo_syncs`] alike.
 pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sentence, String) {
     let last = last_sync(app, r, None);
     let good = match &last {
@@ -413,15 +415,38 @@ pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sent
         .and_then(|j| j.report["measure"]["tree_bytes"].as_u64())
         .map(crate::serving::human)
         .unwrap_or_default();
+    let next = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
+    if c.is_anonymous() {
+        return (synced_sentence(good.as_ref(), next.as_deref(), now), size);
+    }
     let warnings = last
         .as_ref()
         .filter(|j| j.state == "ok" && whole_to(app, c, r, &j.kind))
         .map_or(0, |j| warning_count(&j.report));
-    let next = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
     (
         mirror_sentence(last.as_ref(), warnings, next.as_deref(), now),
         size,
     )
+}
+
+/// A mirror's state to who has not logged in, as its page tells them
+/// ([`super::repo_mirror`]): when its last good sync (`good`) ended,
+/// and when it syncs next (`next`); nothing of a sync that failed or
+/// runs.
+pub(crate) fn synced_sentence(
+    good: Option<&crate::jobs::Job>,
+    next: Option<&str>,
+    now: i64,
+) -> Sentence {
+    match (good, next) {
+        (Some(j), next) => {
+            let next = next.map(|n| format!(", next at {n}")).unwrap_or_default();
+            let at = since(j.finished.unwrap_or(j.created), now);
+            Sentence::plain(format!("Synced {at}{next}"), "ok")
+        }
+        (None, Some(n)) => Sentence::plain(format!("Not synced yet, first at {n}"), ""),
+        (None, None) => Sentence::plain("Not synced yet", ""),
+    }
 }
 
 /// When a schedule runs next, as short as it can be said from `now`:
@@ -660,6 +685,13 @@ mod tests {
         let ok = mirror_sentence(Some(&job("ok", now - 900, Some(now - 600))), 0, None, now);
         assert_eq!(ok.text, "Up to date");
         assert_eq!(mirror_sentence(None, 0, None, now).text, "Not synced yet");
+        // Who has not logged in: the last good sync alone.
+        let good = job("ok", now - 900, Some(now - 600));
+        assert_eq!(
+            s(synced_sentence(Some(&good), Some("18:00"), now)),
+            ("Synced 10 min ago, next at 18:00".into(), "ok", "")
+        );
+        assert_eq!(synced_sentence(None, None, now).text, "Not synced yet");
         assert_eq!(
             warning_count(&json!({"warnings": ["a", "b"], "reruns": 1})),
             3

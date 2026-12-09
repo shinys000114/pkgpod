@@ -570,7 +570,7 @@ fn package_of(
         page.used_looked = looked;
         page.used_all = all;
         page.files_place = f.extra.clone();
-        match files_of(&r.store(), &sha) {
+        match files_of(&r.store(), &sha, !caller.is_anonymous()) {
             Ok(mut files) => {
                 page.files_total = files.len();
                 files.truncate(FILES_SHOWN);
@@ -793,16 +793,19 @@ fn also_in(app: &App, caller: &Caller, r: &pkgpod_engine::RepoInfo, name: &str) 
 
 /// The files of deb package blob `sha`, as its upload listed them
 /// ([`pkgpod_deb::contents`]), or why there are none: not read at its
-/// upload, or uploaded before pkgpod read them. A list that cannot be
-/// read now is said in fixed words (its error names the store's paths)
-/// and logged.
+/// upload, or uploaded before pkgpod read them (and, where `how`, what
+/// in Settings reads them: not to who has not logged in). A list that
+/// cannot be read now is said in fixed words (its error names the
+/// store's paths) and logged.
 fn files_of(
     store: &pkgpod_base::store::Store,
     sha: &pkgpod_base::Digest,
+    how: bool,
 ) -> Result<Vec<String>, String> {
     use pkgpod_deb::contents;
     match contents::files_of(store, sha) {
         Some(Ok(files)) => Ok(files),
+        None if !how => Err("No list: uploaded before lists were kept.".into()),
         None => Err(
             "No list: uploaded before lists were kept. Publishing its dist again \
              (Republish, in Settings) reads it."
@@ -1065,9 +1068,12 @@ mod tests {
             "usr/share/doc/hello/copyright".into(),
         ];
         keep(&store, &sha(b"hello"), &Ok(files.clone())).unwrap();
-        assert_eq!(files_of(&store, &sha(b"hello")), Ok(files));
-        let none = files_of(&store, &sha(b"old")).unwrap_err();
+        assert_eq!(files_of(&store, &sha(b"hello"), true), Ok(files));
+        let none = files_of(&store, &sha(b"old"), true).unwrap_err();
         assert!(none.contains("uploaded before lists were kept"), "{none}");
+        assert!(none.contains("(Republish, in Settings)"), "{none}");
+        let guest = files_of(&store, &sha(b"old"), false).unwrap_err();
+        assert_eq!(guest, "No list: uploaded before lists were kept.");
         keep(
             &store,
             &sha(b"bz2"),
@@ -1075,13 +1081,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            files_of(&store, &sha(b"bz2")),
+            files_of(&store, &sha(b"bz2"), true),
             Err("No list: data.tar.bz2 is not read.".to_string())
         );
         store
             .put_side(&sha(b"bad"), SIDE, &[0x1f, 0x8b, 0, 0])
             .unwrap();
-        let bad = files_of(&store, &sha(b"bad")).unwrap_err();
+        let bad = files_of(&store, &sha(b"bad"), true).unwrap_err();
         assert!(bad.contains("could not be read now"), "{bad}");
         assert!(!bad.contains(&d.path().display().to_string()), "{bad}");
     }
