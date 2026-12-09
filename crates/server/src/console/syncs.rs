@@ -549,6 +549,8 @@ pub(crate) async fn job_log(
         let c = v.caller.clone();
         let part = api::blocking(&app, move |app| {
             let (j, r) = api::job_for(app, &c, id, Role::Read)?;
+            // A server's own job has no mirror: its log as any job's.
+            let Some(r) = r else { return Ok(None) };
             let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
             let log = if whole {
                 crate::jobs::log_tail(app, id, PAGE_LOG)
@@ -556,13 +558,14 @@ pub(crate) async fn job_log(
                 Default::default()
             };
             let j = j.shown_to(app, &c, &r);
-            Ok(sync_log(app, &c, &r, &j, log, whole))
+            Ok(Some(sync_log(app, &c, &r, &j, log, whole)))
         })
         .await;
-        return match part {
-            Ok(p) => render(&p),
-            Err(e) => err_part(e),
-        };
+        match part {
+            Ok(Some(p)) => return render(&p),
+            Ok(None) => {}
+            Err(e) => return err_part(e),
+        }
     }
     match job_with_log(&app, &v, id).await {
         Ok((j, log, whole)) => render(&JobLog {

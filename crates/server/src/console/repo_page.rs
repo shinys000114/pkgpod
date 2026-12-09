@@ -39,8 +39,6 @@ pub struct RepoHead {
 pub struct Stat {
     pub label: String,
     pub value: String,
-    /// ok, bad, run: a state's colour; empty: none.
-    pub state: String,
 }
 
 pub struct TabLink {
@@ -157,12 +155,11 @@ pub(crate) fn tab(id: &'static str, label: &str, part: String) -> TabLink {
     }
 }
 
-/// A number under a repository's name: its label, its value, its colour.
-pub(crate) fn stat(label: &str, value: String, state: &str) -> Stat {
+/// A number about a repository: its label, its value.
+pub(crate) fn stat(label: &str, value: String) -> Stat {
     Stat {
         label: label.to_string(),
         value,
-        state: state.to_string(),
     }
 }
 
@@ -211,8 +208,8 @@ async fn repo_page_of(
     })
     .await
     .unwrap_or(0);
-    stats.push(stat("Downloads, 30 days", downloads.to_string(), ""));
-    stats.push(stat("Your role", role.clone(), ""));
+    stats.push(stat("Downloads, 30 days", downloads.to_string()));
+    stats.push(stat("Your role", role.clone()));
     let urls = strs(&info["settings"]["urls"]);
     let routed_hint = urls.is_empty();
     let base = base_url(&app, &r, &urls, &host_of(&headers));

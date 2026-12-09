@@ -71,7 +71,10 @@ pub(crate) fn mirror_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let mut v = if listed {
         // deb's list has its own Files toggle; the others' do not.
         let files = if r.format == "deb" { "" } else { "Files" };
-        vec![tab("packages", "Packages", list), tab("browse", files, tree)]
+        vec![
+            tab("packages", "Packages", list),
+            tab("browse", files, tree),
+        ]
     } else {
         vec![tab("browse", "Files", tree)]
     };

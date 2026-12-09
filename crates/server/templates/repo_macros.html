@@ -1,11 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# What every kind's repository page draws alike (`h`: RepoHead): its
-   numbers, its addresses, its tabs and the open tab. #}
-{% macro stats(h) %}
-<div class="stats">
-  {% for st in h.stats %}<div class="stat"><span class="k">{{ st.label }}</span><span class="v{% if !st.state.is_empty() %} st-{{ st.state }}{% endif %}">{{ st.value }}</span></div>{% endfor %}
-</div>
-{% endmacro %}
+   addresses, its tabs and the open tab. #}
 {% macro addrs(h) %}
 <div class="addrs">
   {% for u in h.urls %}<span class="chip"><span class="mono copy-src">{{ u }}</span><button class="copy icon" type="button" aria-label="Copy the address">Copy</button></span>{% endfor %}

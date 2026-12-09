@@ -215,13 +215,8 @@ pub(crate) fn settings_hints(app: &App) -> pkgpod_engine::FormHints {
 }
 
 /// A submitted form as JSON by the schema: unchecked boxes are false,
-/// checked choices a list, JSON fields parsed. Names not in the schema
-/// are left out.
-pub(crate) fn form_json(fields: &[Field], form: &[(String, String)]) -> Result<Value> {
-    form_values(fields, form, false)
-}
-
-/// The fields a form sent, by the schema; with `sparse`, a field not sent
+/// checked choices a list, JSON fields parsed, names not in the schema
+/// left out. With `sparse`, a field not sent
 /// is left out (an unticked box too, unless sent as `false`), so an
 /// operation leaves what it was not given as it is.
 pub(crate) fn form_values(
