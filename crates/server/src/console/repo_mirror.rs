@@ -35,8 +35,10 @@ pub struct SyncNotice {
 pub struct MirrorView {
     /// What it copies and who may install from it, in sentences.
     pub what: String,
-    /// How often it syncs, in a sentence (to who may not change it).
+    /// How often it syncs, in a sentence (to who may not change it),
+    /// and its schedule as cron (a detail, in its title).
     pub schedule: String,
+    pub cron: String,
     /// To its admins: the schedules to pick from (the expression, its
     /// words, chosen), and what follows the choice (`; next sync at
     /// 16:00.`).
@@ -199,29 +201,39 @@ pub(crate) fn day_clock(t: i64, now: i64) -> String {
 }
 
 /// The schedules a mirror's admin picks from on its page, for schedule
-/// `expr` (its minute and hour kept): every 6 hours, every 12 hours,
-/// every day, only when asked, and the one it has when it is none of
-/// those, each (expression, words, chosen); and another (`custom`).
+/// `expr` (its minute and first hour kept): every 6 hours, every 12
+/// hours, every day, only when asked, and the one it has when it is
+/// none of those, each (expression, words as [`cron_words`] says them,
+/// chosen); and another (`custom`). One is chosen where it runs when
+/// `expr` does, however written (`0 0,6,12,18 * * *` is every 6 hours).
 pub(crate) fn schedule_presets(expr: &str) -> Vec<(String, String, bool)> {
     let expr = expr.trim();
-    let f: Vec<&str> = expr.split_whitespace().collect();
-    let num = |i: usize, hi: u32| {
-        f.get(i)
-            .and_then(|x| x.parse::<u32>().ok())
-            .filter(|x| *x <= hi)
+    let runs = day_times(expr);
+    // Its minute, its first hour, and its hour where it runs once a day;
+    // none: every 6 or 12 hours from midnight, every day at 03:00.
+    let (m, first, once) = match &runs {
+        Some((mins, hours, _)) if mins.len() == 1 && !hours.is_empty() => {
+            (mins[0], hours[0], (hours.len() == 1).then_some(hours[0]))
+        }
+        _ => (0, 0, None),
     };
-    let m = num(0, 59).unwrap_or(0);
-    let h = num(1, 23).unwrap_or(3);
+    let from = format!("{first:02}:{m:02}");
+    let daily = format!("{:02}:{m:02}", once.unwrap_or(3));
     let mut out: Vec<(String, String, bool)> = [
-        (format!("{m} */6 * * *"), "every 6 hours"),
-        (format!("{m} */12 * * *"), "every 12 hours"),
-        (format!("{m} {h} * * *"), "every day"),
-        (String::new(), "only when asked"),
+        sched_expr("6h", &from),
+        sched_expr("12h", &from),
+        sched_expr("day", &daily),
+        Some(String::new()),
     ]
     .into_iter()
-    .map(|(e, w)| {
-        let on = e == expr;
-        (e, w.to_string(), on)
+    .map(|e| {
+        let e = e.unwrap_or_default();
+        let on = e == expr || (!e.is_empty() && runs.is_some() && day_times(&e) == runs);
+        let words = match e.as_str() {
+            "" => "only when asked".to_string(),
+            e => cron_words(e),
+        };
+        (e, words, on)
     })
     .collect();
     if !out.iter().any(|x| x.2) {
@@ -567,6 +579,7 @@ fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
             running,
             notice,
             failed,
+            cron: expr,
             ..MirrorView::default()
         },
         size,
@@ -650,9 +663,14 @@ mod tests {
     fn console_mirror_schedule_presets() {
         let p = schedule_presets("15 */6 * * *");
         let on: Vec<&str> = p.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect();
-        assert_eq!(on, ["every 6 hours"]);
-        assert_eq!(p[1].0, "15 */12 * * *");
-        assert_eq!(p[2].0, "15 3 * * *");
+        assert_eq!(on, ["at 00:15, 06:15, 12:15, 18:15"]);
+        assert_eq!(
+            p[1],
+            ("15 */12 * * *".into(), "at 00:15, 12:15".into(), false)
+        );
+        assert_eq!(p[2], ("15 3 * * *".into(), "daily at 03:15".into(), false));
+        let p = schedule_presets("0 */6 * * *");
+        assert_eq!(p[0].1, "every 6 hours: 00, 06, 12, 18");
         assert_eq!(p.last().unwrap().0, "custom");
         let p = schedule_presets("30 4 * * *");
         assert!(p[2].2 && p[2].0 == "30 4 * * *", "{p:?}");
@@ -663,6 +681,23 @@ mod tests {
         );
         let p = schedule_presets("");
         assert!(p.iter().any(|x| x.1 == "only when asked" && x.2), "{p:?}");
+        for none in ["", "0 4 1 * *"] {
+            let p = schedule_presets(none);
+            let at = |i: usize| (p[i].0.as_str(), p[i].1.as_str());
+            let i = usize::from(!none.is_empty());
+            assert_eq!(at(i), ("0 */6 * * *", "every 6 hours: 00, 06, 12, 18"));
+            assert_eq!(at(i + 1), ("0 */12 * * *", "every 12 hours: 00, 12"));
+            assert_eq!(at(i + 2), ("0 3 * * *", "daily at 03:00"));
+        }
+        // Chosen by when it runs, however written.
+        let p = schedule_presets("0 0,6,12,18 * * *");
+        assert!(p[0].2 && p[0].0 == "0 */6 * * *", "{p:?}");
+        let p = schedule_presets("30 1,7,13,19 * * *");
+        assert!(p[0].2 && p[0].0 == "30 1/6 * * *", "{p:?}");
+        let p = schedule_presets("0 4,16 * * *");
+        assert!(p[1].2 && p[1].0 == "0 4/12 * * *", "{p:?}");
+        let p = schedule_presets("0 4,5 * * *");
+        assert_eq!(p[0], ("0 4,5 * * *".into(), "at 04:00, 05:00".into(), true));
     }
 
     #[test]

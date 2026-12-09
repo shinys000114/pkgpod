@@ -56,8 +56,9 @@ pub struct HomeRow {
     /// Who may read it, as enforced: public, internal or private.
     pub visibility: String,
     /// Its description; a mirror without one, what it copies and how
-    /// often.
+    /// often (its schedule as cron in `sub_title`, a detail).
     pub sub: String,
+    pub sub_title: String,
     /// Its first address, to copy.
     pub copy: String,
     pub state: Sentence,
@@ -119,7 +120,15 @@ async fn home_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respon
 /// to `c`), reached at `host`. Blocking: its database reads.
 fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<HomeRow>> {
     let now = pkgpod_base::now();
-    let counts = app.engine.catalog_counts()?;
+    // Each repository's package names and files, as its page counts them.
+    let counts: HashMap<String, (i64, i64)> = app.db.read(|c| {
+        let mut st = c.prepare(
+            "SELECT r.name, COUNT(DISTINCT c.name), COUNT(c.path) FROM repos r
+             LEFT JOIN catalog c ON c.repo = r.id GROUP BY r.id",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()
+    })?;
     let cached = app.engine.cache_counts()?;
     // Storages offline, and why (said to server admins).
     let offline: HashMap<String, String> = app
@@ -143,14 +152,19 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
         };
         let (name, format) = (info.name.clone(), info.format.clone());
         let mut sub = s(&r["settings"]["description"]);
+        let mut sub_title = String::new();
         let (mut state, contents) = match info.kind {
             Kind::Hosted => (
                 hosted_sentence(r["updated"].as_i64(), &s(&r["updated_by"]), now),
-                count_words(&format, counts.get(&name).copied().unwrap_or(0)),
+                {
+                    let (names, files) = counts.get(&name).copied().unwrap_or_default();
+                    held_words(&format, names, files)
+                },
             ),
             Kind::Mirror => {
                 if sub.is_empty() {
                     sub = mirror_blurb(app, c, &info);
+                    sub_title = info.setting_str("schedule").trim().to_string();
                 }
                 mirror_row(app, c, &info, now)
             }
@@ -229,6 +243,7 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
             // As it is read: a group's as its least open member.
             visibility: s(r.get("effective_visibility").unwrap_or(&r["visibility"])),
             sub,
+            sub_title,
             state,
             follow,
             contents,
@@ -246,6 +261,18 @@ fn kind_title(k: Kind) -> &'static str {
         Kind::Mirror => "Mirror",
         Kind::Proxy => "Proxy",
         Kind::Group => "Group",
+    }
+}
+
+/// What a hosted repository holds, as its page says it: a files
+/// repository's files, a registry's images, else its packages by name
+/// (one package in 22 files is 1 package), grouped by thousands.
+pub(crate) fn held_words(format: &str, names: i64, files: i64) -> String {
+    match format {
+        "files" if files > 0 => many(files, "file", "files"),
+        _ if names == 0 || files == 0 => count_words(format, 0),
+        "oci" => many(names, "image", "images"),
+        _ => many(names, "package", "packages"),
     }
 }
 
@@ -474,25 +501,36 @@ fn mirror_blurb(app: &App, c: &Caller, r: &RepoInfo) -> String {
     }
 }
 
-/// A schedule in words: `every 6 h`, `every day at 04:00`, `every
-/// Monday at 04:00`, `every 15 min`; one it does not say plainly, as
-/// written.
+/// When schedule `expr` runs in a day, where it goes by the time of
+/// day and the weekday alone: its minutes, its hours and its weekdays
+/// (bit 0: Sunday; 0x7f: every day).
+pub(crate) fn day_times(expr: &str) -> Option<(Vec<u32>, Vec<u32>, u8)> {
+    let (m, h, days) = crate::jobs::cron::Cron::parse(expr.trim()).ok()?.times()?;
+    let set = |bits: u64, of: u32| (0..of).filter(|i| bits & (1 << i) != 0).collect();
+    Some((set(m, 60), set(u64::from(h), 24), days))
+}
+
+/// The step `n` of `v` (in order, in `0..of`) where it is every `n`
+/// from its first, round the whole of `of`: `0, 6, 12, 18` of 24 is 6.
+pub(crate) fn spaced(v: &[u32], of: u32) -> Option<u32> {
+    let k = v.len() as u32;
+    if k < 2 || !of.is_multiple_of(k) {
+        return None;
+    }
+    let n = of / k;
+    let even = v.iter().zip(0..).all(|(x, i)| *x == v[0] + i * n);
+    (v[0] < n && even).then_some(n)
+}
+
+/// A schedule in words, the one way every page says it: `every 6
+/// hours: 00, 06, 12, 18`, `daily at 02:00`, `at 01:30, 07:30, 13:30,
+/// 19:30`, `every Monday at 04:00`, `every hour`, `every 15 minutes`;
+/// one it does not say plainly (by the day of the month, say), as
+/// written. Pages give the cron itself as a detail.
 pub(crate) fn cron_words(expr: &str) -> String {
     let e = expr.trim();
-    if crate::jobs::cron::Cron::parse(e).is_err() {
+    let Some((mins, hours, days)) = day_times(e) else {
         return e.to_string();
-    }
-    let e5 = match e {
-        "@hourly" => "0 * * * *",
-        "@daily" | "@midnight" => "0 0 * * *",
-        "@weekly" => "0 0 * * 0",
-        e => e,
-    };
-    let num = |s: &str, hi: u32| s.parse::<u32>().ok().filter(|v| *v <= hi);
-    let step = |s: &str, of: u32| {
-        s.strip_prefix("*/")
-            .and_then(|n| n.parse::<u32>().ok())
-            .filter(|n| *n > 0 && of.is_multiple_of(*n))
     };
     const DAYS: [&str; 7] = [
         "Sunday",
@@ -503,41 +541,38 @@ pub(crate) fn cron_words(expr: &str) -> String {
         "Friday",
         "Saturday",
     ];
-    let f: Vec<&str> = e5.split_whitespace().collect();
-    match f[..] {
-        [m, "*", "*", "*", "*"] if num(m, 59).is_some() => "every hour".into(),
-        [m, "*", "*", "*", "*"] if step(m, 60).is_some() => match step(m, 60) {
-            Some(1) => "every minute".into(),
-            Some(n) => format!("every {n} min"),
-            None => e.to_string(),
+    let list = |f: &dyn Fn(&u32) -> String| hours.iter().map(f).collect::<Vec<_>>().join(", ");
+    let in_day = match (&mins[..], hours.len()) {
+        (m, 24) if m.len() == 60 => "every minute".to_string(),
+        ([0], 24) => "every hour".to_string(),
+        ([m], 24) => format!("every hour at :{m:02}"),
+        (m, 24) => match spaced(m, 60) {
+            Some(n) => format!("every {n} minutes"),
+            None => return e.to_string(),
         },
-        [m, h, "*", "*", "*"] if num(m, 59).is_some() && step(h, 24).is_some() => {
-            match step(h, 24) {
-                Some(1) => "every hour".into(),
-                Some(n) => format!("every {n} h"),
-                None => e.to_string(),
+        ([m], 1) => format!("at {:02}:{m:02}", hours[0]),
+        ([0], k) if k <= 8 && spaced(&hours, 24).is_some() => {
+            format!("every {} hours: {}", 24 / k, list(&|h| format!("{h:02}")))
+        }
+        ([m], k) if k <= 8 => format!("at {}", list(&|h| format!("{h:02}:{m:02}"))),
+        ([m], k) => match spaced(&hours, 24) {
+            Some(n) => format!("every {n} hours from {:02}:{m:02}", hours[0]),
+            None => format!("{k} times a day, from {:02}:{m:02}", hours[0]),
+        },
+        _ => return e.to_string(),
+    };
+    let one_time = mins.len() == 1 && hours.len() == 1;
+    match days {
+        0x7f if one_time => format!("daily {in_day}"),
+        0x7f => in_day,
+        d if d.count_ones() == 1 => {
+            let day = DAYS[d.trailing_zeros() as usize];
+            match one_time {
+                true => format!("every {day} {in_day}"),
+                false => format!("{in_day}, on {day}s"),
             }
         }
-        // Every n hours from hour a (a/n, a < n): as the settings make it.
-        [m, h, "*", "*", "*"] => {
-            let from = h.split_once('/').and_then(|(a, n)| {
-                let (a, n) = (num(a, 23)?, n.parse::<u32>().ok()?);
-                (n > 1 && a < n && 24 % n == 0).then_some((a, n))
-            });
-            match (num(m, 59), num(h, 23), from) {
-                (Some(m), Some(h), _) => format!("every day at {h:02}:{m:02}"),
-                (Some(m), None, Some((a, n))) => format!("every {n} h from {a:02}:{m:02}"),
-                _ => e.to_string(),
-            }
-        }
-        [m, h, "*", "*", dow] => match (num(m, 59), num(h, 23)) {
-            (Some(m), Some(h)) if dow == "*" => format!("every day at {h:02}:{m:02}"),
-            (Some(m), Some(h)) => match num(dow, 7) {
-                Some(d) => format!("every {} at {h:02}:{m:02}", DAYS[d as usize % 7]),
-                None => e.to_string(),
-            },
-            _ => e.to_string(),
-        },
+        0x3e => format!("{in_day}, on weekdays"),
         _ => e.to_string(),
     }
 }
@@ -572,24 +607,54 @@ pub(crate) async fn repo_syncs(State(app): St, v: Viewer) -> Result<Response> {
 mod tests {
     use super::*;
 
+    /// Home counts what a repository's page counts: packages by name,
+    /// a files repository's files, a registry's images.
+    #[test]
+    fn console_home_counts_as_the_page_does() {
+        assert_eq!(held_words("deb", 1, 22), "1 package");
+        assert_eq!(held_words("pypi", 1204, 3000), "1,204 packages");
+        assert_eq!(held_words("files", 2310, 2310), "2,310 files");
+        assert_eq!(held_words("files", 1, 1), "1 file");
+        assert_eq!(held_words("oci", 2, 5), "2 images");
+        assert_eq!(held_words("npm", 0, 0), "empty");
+        assert_eq!(held_words("files", 0, 0), "empty");
+    }
+
     #[test]
     fn schedules_in_words() {
-        assert_eq!(cron_words("0 */6 * * *"), "every 6 h");
-        assert_eq!(cron_words("15 */1 * * *"), "every hour");
-        assert_eq!(cron_words("0 4 * * *"), "every day at 04:00");
-        assert_eq!(cron_words("30 18 * * 1"), "every Monday at 18:30");
-        assert_eq!(cron_words("0 3 * * 7"), "every Sunday at 03:00");
-        assert_eq!(cron_words("@daily"), "every day at 00:00");
-        assert_eq!(cron_words("@hourly"), "every hour");
-        assert_eq!(cron_words("*/15 * * * *"), "every 15 min");
-        assert_eq!(cron_words("30 4/6 * * *"), "every 6 h from 04:30");
-        assert_eq!(cron_words("0 1/12 * * *"), "every 12 h from 01:00");
-        assert_eq!(cron_words("0 7/6 * * *"), "0 7/6 * * *");
-        // Not said plainly: as written.
-        assert_eq!(cron_words("0 */5 * * *"), "0 */5 * * *");
-        assert_eq!(cron_words("0 4,16 * * *"), "0 4,16 * * *");
-        assert_eq!(cron_words("0 4 1 * *"), "0 4 1 * *");
-        assert_eq!(cron_words(" not a schedule "), "not a schedule");
+        // As the owner asked them said, whichever way the cron is written.
+        for (cron, words) in [
+            ("0 0,6,12,18 * * *", "every 6 hours: 00, 06, 12, 18"),
+            ("0 */6 * * *", "every 6 hours: 00, 06, 12, 18"),
+            ("0 2 * * *", "daily at 02:00"),
+            ("30 1,7,13,19 * * *", "at 01:30, 07:30, 13:30, 19:30"),
+            ("30 1/6 * * *", "at 01:30, 07:30, 13:30, 19:30"),
+            ("0 1/12 * * *", "every 12 hours: 01, 13"),
+            ("15 */1 * * *", "every hour at :15"),
+            ("@hourly", "every hour"),
+            ("@daily", "daily at 00:00"),
+            ("*/15 * * * *", "every 15 minutes"),
+            ("* * * * *", "every minute"),
+            ("30 18 * * 1", "every Monday at 18:30"),
+            ("0 3 * * 7", "every Sunday at 03:00"),
+            ("0 */6 * * 1", "every 6 hours: 00, 06, 12, 18, on Mondays"),
+            ("0 9 * * 1-5", "at 09:00, on weekdays"),
+            ("0 4,16 * * *", "every 12 hours: 04, 16"),
+            ("0 4,5 * * *", "at 04:00, 05:00"),
+            ("0 7/6 * * *", "at 07:00, 13:00, 19:00"),
+            ("0 */5 * * *", "at 00:00, 05:00, 10:00, 15:00, 20:00"),
+            ("0 */2 * * *", "every 2 hours from 00:00"),
+            ("0 0-9 * * *", "10 times a day, from 00:00"),
+            // Not said plainly: as written.
+            ("0 4 1 * *", "0 4 1 * *"),
+            ("0 4 * 1 *", "0 4 * 1 *"),
+            ("0,30 4 * * *", "0,30 4 * * *"),
+            ("7,8 * * * *", "7,8 * * * *"),
+            ("0 4 * * 1,3", "0 4 * * 1,3"),
+            (" not a schedule ", "not a schedule"),
+        ] {
+            assert_eq!(cron_words(cron), words, "{cron}");
+        }
     }
 
     fn job(state: &str, started: i64, finished: Option<i64>) -> crate::jobs::Job {

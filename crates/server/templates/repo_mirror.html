@@ -11,7 +11,7 @@
   <div>
     <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span><span class="kind">Mirror</span></h1>
     <p class="what">{{ x.what }}</p>
-    <p class="what r-sched">{% if x.can_admin %}Refreshed: <select class="in" name="schedule" aria-label="Schedule" hx-post="/c/schedules/{{ h.name }}" hx-trigger="change" hx-target="#m-sync-result">{% for (e, w, on) in x.presets %}<option value="{{ e }}"{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select><span class="r-cron" hidden> <input class="in" id="m-cron" name="schedule" value="{{ x.custom }}" placeholder="0 */6 * * *" aria-label="Schedule, as cron" autocomplete="off" spellcheck="false"> <button class="btn small" type="button" hx-post="/c/schedules/{{ h.name }}" hx-include="#m-cron" hx-target="#m-sync-result">Save</button></span>{{ x.next }}{% else %}{{ x.schedule }}{% endif %}</p>
+    <p class="what r-sched"{% if !x.cron.is_empty() %} title="{{ x.cron }}"{% endif %}>{% if x.can_admin %}Refreshed: <select class="in" name="schedule" aria-label="Schedule" hx-post="/c/schedules/{{ h.name }}" hx-trigger="change" hx-target="#m-sync-result">{% for (e, w, on) in x.presets %}<option value="{{ e }}"{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select><span class="r-cron" hidden> <input class="in" id="m-cron" name="schedule" value="{{ x.custom }}" placeholder="0 */6 * * *" aria-label="Schedule, as cron" autocomplete="off" spellcheck="false"> <button class="btn small" type="button" hx-post="/c/schedules/{{ h.name }}" hx-include="#m-cron" hx-target="#m-sync-result">Save</button></span>{{ x.next }}{% else %}{{ x.schedule }}{% endif %}</p>
     {% if !x.meta.is_empty() %}<p class="meta">{{ x.meta }}</p>{% endif %}
   </div>
   <div class="acts">

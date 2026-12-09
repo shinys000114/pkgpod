@@ -57,7 +57,7 @@ fn console_home_says_each_kind_in_a_sentence() {
     }
     let mir = row(&home, "mir");
     for want in [
-        "<span class=\"sub\">Copy of 127.0.0.1, every 6 h</span>",
+        "<span class=\"sub\" title=\"0 */6 * * *\">Copy of 127.0.0.1, every 6 hours: 00, 06, 12, 18</span>",
         "<span class=\"kind\">Mirror</span>",
         "data-sync=\"mir\"><span class=\"state bad\">Sync failed ",
         "</span> <a href=\"/jobs/",
@@ -103,13 +103,42 @@ fn console_home_says_each_kind_in_a_sentence() {
     let home = ann.text("/");
     let mir = row(&home, "mir");
     assert!(
-        mir.contains("<span class=\"sub\">Mirror, every 6 h</span>"),
+        mir.contains(
+            "<span class=\"sub\" title=\"0 */6 * * *\">Mirror, every 6 hours: 00, 06, 12, 18</span>"
+        ),
         "{mir}"
     );
     assert!(
         !home.contains("127.0.0.1:9/") && !home.contains("Copy of"),
         "{home}"
     );
+}
+
+/// Home counts what the repository's own page counts: packages by name
+/// (two versions of one are 1 package), a files repository's files.
+#[test]
+fn console_home_counts_packages_by_name() {
+    if !pkgpod_deb::testutil::have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    s.add_repo("alp deb sign=false");
+    s.pkgpod("op alp dist-set name=noble -y");
+    for v in ["1.0", "1.1"] {
+        let deb = pkgpod_deb::testutil::build_deb(s.dir.path(), "hello", v, "all", "gzip", "");
+        s.pkgpod(&format!("upload alp {} -s dists=noble", deb.display()));
+    }
+    s.add_repo("web files");
+    s.cli_upload_text("a.txt", "hello", "web");
+    s.cli_upload_text("b.txt", "hello", "web");
+    let boss = Console::admin(&s, "boss");
+    let home = boss.text("/");
+    let alp = row(&home, "alp");
+    assert!(alp.contains("data-contents>1 package</td>"), "{alp}");
+    let web = row(&home, "web");
+    assert!(web.contains("data-contents>2 files</td>"), "{web}");
+    let page = boss.text("/r/alp");
+    assert!(page.contains("\">1 package, "), "{page}");
 }
 
 /// An empty server: a server admin is offered four ways to start; a

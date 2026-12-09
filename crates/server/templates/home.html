@@ -43,7 +43,7 @@
   <thead><tr><th>Repository</th><th>Kind</th><th>State</th><th class="num hide-s">Contents</th></tr></thead>
   <tbody>
   {% for r in rows %}<tr data-kind="{{ r.kind }}" data-format="{{ r.format }}" data-find="{{ r.name }} {{ r.sub }} {{ r.format_title }}">
-    <td><a class="name" href="/r/{{ r.name }}">{{ r.name }}</a><button type="button" class="copyx" data-copy="{{ r.copy }}" aria-label="Copy the address of {{ r.name }}">copy address</button>{% if r.visibility != "private" %} <span class="tag">{{ r.visibility }}</span>{% endif %}{% if !r.sub.is_empty() %}<span class="sub">{{ r.sub }}</span>{% endif %}</td>
+    <td><a class="name" href="/r/{{ r.name }}">{{ r.name }}</a><button type="button" class="copyx" data-copy="{{ r.copy }}" aria-label="Copy the address of {{ r.name }}">copy address</button>{% if r.visibility != "private" %} <span class="tag">{{ r.visibility }}</span>{% endif %}{% if !r.sub.is_empty() %}<span class="sub"{% if !r.sub_title.is_empty() %} title="{{ r.sub_title }}"{% endif %}>{{ r.sub }}</span>{% endif %}</td>
     <td><span class="fmt fmt-{{ r.format }}">{{ r.format_title }}</span><span class="kind">{{ r.kind_title }}</span></td>
     <td{% if r.follow %} data-sync="{{ r.name }}"{% endif %}><span class="state{% if !r.state.state.is_empty() %} {{ r.state.state }}{% endif %}">{{ r.state.text }}</span>{% if !r.state.link.is_empty() %} <a href="{{ r.state.href }}">{{ r.state.link }}</a>{% endif %}</td>
     <td class="num hide-s" data-contents>{{ r.contents }}</td>

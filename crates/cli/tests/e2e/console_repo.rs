@@ -313,7 +313,7 @@ fn console_mirror_failed_says_why_in_plain_words() {
         ", or sync now.</p>".to_string(),
         format!("<a class=\"btn small r-log\" href=\"/jobs/{job}\">See the log</a>"),
         "hx-post=\"/c/r/mir/sync\" hx-target=\"#m-sync-result\">Sync now</button>".to_string(),
-        "<option value=\"0 */6 * * *\" selected>every 6 hours</option>".to_string(),
+        "<option value=\"0 */6 * * *\" selected>every 6 hours: 00, 06, 12, 18</option>".to_string(),
         "id=\"tab\" hx-get=\"/r/mir/jobs\"".to_string(),
     ] {
         assert!(page.contains(&want), "{want}: {page}");
@@ -327,7 +327,11 @@ fn console_mirror_failed_says_why_in_plain_words() {
         ("refused", false),
         (up.as_str(), false),
         (">Sync now</button>", false),
-        ("Refreshed every 6 h; next sync at ", true),
+        (
+            "Refreshed every 6 hours: 00, 06, 12, 18; next sync at ",
+            true,
+        ),
+        ("title=\"0 */6 * * *\">Refreshed every 6 hours", true),
         ("<select", false),
     ] {
         assert_eq!(page.contains(want), shown, "{want}: {page}");

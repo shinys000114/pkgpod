@@ -196,6 +196,24 @@ impl Cron {
         }
     }
 
+    /// When in a day it runs, where it goes by the time of day and the
+    /// weekday alone (every day of every month, or some weekdays): its
+    /// minutes (bit n: minute n), hours (bit n: hour n) and weekdays (bit
+    /// 0: Sunday; all seven: every day). None for one that goes by the
+    /// day of the month or the month.
+    pub fn times(&self) -> Option<(u64, u32, u8)> {
+        const MONTHS: u16 = 0x1ffe;
+        const DATES: u32 = 0xffff_fffe;
+        if self.month != MONTHS || self.dom != DATES {
+            return None;
+        }
+        let days = match self.dom_any || self.dow_any {
+            true => self.dow,
+            false => 0x7f,
+        };
+        Some((self.minute, self.hour, days))
+    }
+
     fn hour_matches(&self, h: i8) -> bool {
         self.hour & (1 << h as u32) != 0
     }

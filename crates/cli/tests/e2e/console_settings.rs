@@ -162,7 +162,7 @@ fn console_settings_sections_by_kind() {
         &[("every", "day"), ("at", "04:30")],
     );
     assert!(t.contains("Saved the schedule."), "{t}");
-    assert!(said.contains("Synced every day at 04:30. Next: "), "{said}");
+    assert!(said.contains("Synced daily at 04:30. Next: "), "{said}");
     assert_eq!(
         s.json(&["repo", "show", "mir"])["settings"]["schedule"],
         "30 4 * * *"

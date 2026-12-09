@@ -402,22 +402,10 @@ pub struct Sched {
     pub next: String,
 }
 
-/// Schedule `expr` as [`Sched`] reads it.
+/// Schedule `expr` as [`Sched`] reads it: by when it runs, however
+/// written (`0 0,6,12,18 * * *` is every 6 hours from 00:00).
 pub(crate) fn sched_of(expr: &str) -> Sched {
     let expr = expr.trim();
-    let f: Vec<&str> = expr.split_whitespace().collect();
-    let num = |s: &str, hi: u32| s.parse::<u32>().ok().filter(|v| *v <= hi);
-    // An hour field of every n hours: */n, or a/n from hour a < n.
-    let every = |h: &str, n: u32| -> Option<u32> {
-        let (from, step) = h.split_once('/')?;
-        if step.parse::<u32>().ok()? != n {
-            return None;
-        }
-        match from {
-            "*" => Some(0),
-            a => num(a, n - 1),
-        }
-    };
     let mut s = Sched {
         every: "custom",
         at: "03:00".into(),
@@ -428,24 +416,24 @@ pub(crate) fn sched_of(expr: &str) -> Sched {
         },
         next: next_runs(expr),
     };
-    match f[..] {
-        [] => {
-            s.every = "never";
-            s.custom.clear();
+    if expr.is_empty() {
+        s.every = "never";
+        s.custom.clear();
+        return s;
+    }
+    if let Some((mins, hours, 0x7f)) = day_times(expr)
+        && let [m] = mins[..]
+    {
+        let every = match (hours.len(), spaced(&hours, 24)) {
+            (1, _) => Some("day"),
+            (_, Some(6)) => Some("6h"),
+            (_, Some(12)) => Some("12h"),
+            _ => None,
+        };
+        if let Some(w) = every {
+            s.every = w;
+            s.at = format!("{:02}:{m:02}", hours[0]);
         }
-        [m, h, "*", "*", "*"] => {
-            if let Some(m) = num(m, 59) {
-                let found = [("6h", 6), ("12h", 12)]
-                    .into_iter()
-                    .find_map(|(w, n)| every(h, n).map(|a| (w, a)))
-                    .or_else(|| num(h, 23).map(|a| ("day", a)));
-                if let Some((w, a)) = found {
-                    s.every = w;
-                    s.at = format!("{a:02}:{m:02}");
-                }
-            }
-        }
-        _ => {}
     }
     s
 }
@@ -1644,6 +1632,23 @@ mod tests {
         let s = sched_of("0 4 * * 1");
         assert_eq!((s.every, s.custom.as_str()), ("custom", "0 4 * * 1"));
         assert_eq!(s.words, "Synced every Monday at 04:00.");
+        // Read by when it runs, however written; said in words.
+        let s = sched_of("0 0,6,12,18 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("6h", "00:00"));
+        assert_eq!(s.words, "Synced every 6 hours: 00, 06, 12, 18.");
+        let s = sched_of("30 1,7,13,19 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("6h", "01:30"));
+        assert_eq!(s.words, "Synced at 01:30, 07:30, 13:30, 19:30.");
+        let s = sched_of("0 2 * * *");
+        assert_eq!(
+            (s.every, s.words.as_str()),
+            ("day", "Synced daily at 02:00.")
+        );
+        let s = sched_of("0 4,5 * * *");
+        assert_eq!(
+            (s.every, s.words.as_str()),
+            ("custom", "Synced at 04:00, 05:00.")
+        );
         assert_eq!(sched_expr("6h", "16:00").unwrap(), "0 4/6 * * *");
         assert_eq!(sched_expr("6h", "00:15").unwrap(), "15 */6 * * *");
         assert_eq!(sched_expr("12h", "13:45").unwrap(), "45 1/12 * * *");
