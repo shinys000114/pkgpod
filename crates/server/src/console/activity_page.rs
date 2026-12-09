@@ -115,8 +115,8 @@ pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static
         "sync" | "import" | "republish" | jobs::CHECK | jobs::BACKUP if job_end => None,
         "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
         "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
-        "repo settings" | "repo delete" | "grant" | "revoke" | "label" | "unlabel"
-        | "badge token" => Some(SETTINGS),
+        "repo create" | "repo settings" | "repo delete" | "grant" | "revoke" | "label"
+        | "unlabel" | "badge token" | "upstream secret" => Some(SETTINGS),
         _ if kind == "repo" => Some(UPLOADS),
         _ => Some(SETTINGS),
     }
@@ -130,6 +130,7 @@ fn verb(action: &str) -> (&str, bool) {
         "push" => "pushed to",
         "publish" => "published to",
         "delete" => "deleted from",
+        "file version delete" => "deleted a file's version in",
         "remove" | "removed" => "removed from",
         "yank" => "yanked in",
         "unlist" => "unlisted in",
@@ -139,7 +140,9 @@ fn verb(action: &str) -> (&str, bool) {
         "cleanup held" => "held back a cleanup of",
         "scrub" => "checked",
         "sync cancel" => "stopped a sync of",
+        "repo create" => "made",
         "repo settings" => "changed the settings of",
+        "upstream secret" => "changed the upstream password of",
         "repo delete" => "deleted",
         "grant" => "gave rights on",
         "revoke" => "took rights away on",
@@ -192,7 +195,7 @@ fn verb(action: &str) -> (&str, bool) {
 /// The word on an audit row's right.
 fn tag_of(action: &str, what: &str) -> String {
     match (what, action) {
-        (UPLOADS, "delete" | "remove" | "removed" | "yank" | "unlist")
+        (UPLOADS, "delete" | "remove" | "removed" | "yank" | "unlist" | "file version delete")
         | (UPLOADS, "cleanup" | "cleanup failed" | "cleanup held") => "removal".into(),
         (UPLOADS, _) => "upload".into(),
         (SIGNINS, _) => "sign-in".into(),
@@ -697,5 +700,30 @@ mod tests {
         assert_eq!(what_of("yank", "repo", ""), Some(UPLOADS));
         assert_eq!(what_of("grant", "repo", "user:bob write"), Some(SETTINGS));
         assert_eq!(what_of("key delete", "key", ""), Some(SETTINGS));
+    }
+
+    /// A repository made, an upstream password set: words and a tag of
+    /// their own, not the audit's raw action under "upload".
+    #[test]
+    fn every_kind_of_change_is_said_in_words() {
+        for (action, words, what, tag) in [
+            ("repo create", "made", SETTINGS, "settings"),
+            (
+                "upstream secret",
+                "changed the upstream password of",
+                SETTINGS,
+                "settings",
+            ),
+            (
+                "file version delete",
+                "deleted a file's version in",
+                UPLOADS,
+                "removal",
+            ),
+        ] {
+            let w = what_of(action, "repo", "").unwrap();
+            assert_eq!((verb(action).0, w), (words, what), "{action}");
+            assert_eq!(tag_of(action, w), tag, "{action}");
+        }
     }
 }
