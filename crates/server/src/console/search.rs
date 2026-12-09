@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Search across repositories: packages by part of their name, a row a
-//! name with where it is found, narrowed by format, kind and repository;
+//! name with where it is found (a deb mirror's from its listing, read
+//! as a sync ended), narrowed by format, kind and repository;
 //! a file by its sha256 (straight to it where one file has it, else
 //! where and when it appeared); and which packages hold a file of a path
 //! (`/search?in=files`, the deb repositories' Contents as
@@ -65,12 +66,14 @@ pub struct Chip {
     pub options: Vec<(String, String)>,
 }
 
-/// A repository a package is found in: its kind said, how many versions.
+/// A repository a package is found in: its kind said, how many versions
+/// (a mirror's: in how many dists).
 pub struct FoundIn {
     pub repo: String,
     pub href: String,
     pub kind: &'static str,
     pub versions: usize,
+    pub dists: usize,
 }
 
 /// A package name of one format, and where it is found.
@@ -97,6 +100,8 @@ pub struct SearchRows {
     /// A group or a proxy to install a name through (proxies list only
     /// what they fetched); empty: none the viewer reads.
     pub hint: String,
+    /// Deb mirrors not looked through: their listings are being made.
+    pub preparing: Vec<String>,
 }
 
 #[derive(Template)]
@@ -219,10 +224,11 @@ pub(crate) fn sha256_asked(q: &str) -> Option<String> {
 }
 
 /// The rows of a search by name in the repositories the caller reads
-/// (of the format asked): the catalog's (hosted repositories) and the
-/// proxies' caches, a row a name of a format, newest version first
-/// found; the groups the caller reads that have a member of the row in
-/// it; then only where the kind and repository asked are. Blocking.
+/// (of the format asked): the catalog's (hosted repositories), the
+/// proxies' caches and the deb mirrors' listings, a row a name of a
+/// format, newest version first found; the groups the caller reads
+/// that have a member of the row in it; then only where the kind and
+/// repository asked are. Blocking.
 fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     let q = a.q.trim();
     if q.is_empty() {
@@ -257,9 +263,45 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     } else {
         api::search_cached(app, q, &proxies, LIMIT + 1)?
     };
-    let more = hits.len() > LIMIT || cached.len() > LIMIT;
+    let mut more = hits.len() > LIMIT || cached.len() > LIMIT;
     hits.truncate(LIMIT);
     cached.truncate(LIMIT);
+    // A deb mirror's names, a row a version, from its listing; how many
+    // dists each is in. One not listed yet is said.
+    let mut dists: HashMap<(String, String), usize> = HashMap::new();
+    let mut preparing = Vec::new();
+    for m in repos
+        .iter()
+        .filter(|r| r.kind == Kind::Mirror && r.format == "deb")
+    {
+        let Some(x) = crate::jobs::mirror_index::listing(app, m) else {
+            preparing.push(m.name.clone());
+            continue;
+        };
+        for (n, i) in x.matching(q).enumerate() {
+            if n == LIMIT {
+                more = true;
+                break;
+            }
+            let name = x.name(i).to_string();
+            dists.insert((name.clone(), m.name.clone()), x.dists_of(i).len());
+            let mut seen: Vec<&str> = Vec::new();
+            for f in x.files(i) {
+                if !seen.contains(&f.version) {
+                    seen.push(f.version);
+                    cached.push(pkgpod_engine::Found {
+                        repo: m.name.clone(),
+                        format: m.format.clone(),
+                        path: String::new(),
+                        name: name.clone(),
+                        version: f.version.to_string(),
+                        extra: String::new(),
+                        size: f.size,
+                    });
+                }
+            }
+        }
+    }
     let kinds: HashMap<&str, Kind> = repos.iter().map(|r| (r.name.as_str(), r.kind)).collect();
     // By (name, format), in the order found (by name), each repository's
     // versions.
@@ -319,14 +361,19 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             .into_iter()
             .map(|(repo, versions)| {
                 let kind = kinds.get(repo.as_str()).copied().unwrap_or(Kind::Hosted);
+                let at = crate::serving::percent_encode(&repo);
                 FoundIn {
-                    href: if kind == Kind::Hosted {
-                        pkg_href(&repo, &name)
-                    } else {
-                        format!("/r/{}", crate::serving::percent_encode(&repo))
+                    href: match kind {
+                        Kind::Hosted => pkg_href(&repo, &name),
+                        Kind::Mirror => format!("/r/{at}?tab=packages"),
+                        _ => format!("/r/{at}"),
                     },
                     kind: kind_said(kind),
                     versions: versions.len(),
+                    dists: dists
+                        .get(&(name.clone(), repo.clone()))
+                        .copied()
+                        .unwrap_or(0),
                     repo,
                 }
             })
@@ -343,6 +390,7 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
                     href: format!("/r/{}", crate::serving::percent_encode(g)),
                     kind: "Group",
                     versions: 0,
+                    dists: 0,
                 });
             }
         }
@@ -367,12 +415,19 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
         });
     }
     let formats = out.iter().any(|r| r.format != out[0].format);
+    // The format a proxy is named for: the one asked, else the rows'
+    // one; none for rows of several, or none.
+    let format = match (a.format.as_str(), out.first()) {
+        ("", Some(r)) if !formats => r.format.clone(),
+        (f, _) => f.to_string(),
+    };
     Ok(SearchRows {
         asked: true,
+        hint: install_through(app, c, &format, &groups)?,
         rows: out,
         more,
         formats,
-        hint: install_through(app, c, &a.format, &groups)?,
+        preparing,
     })
 }
 
@@ -389,20 +444,24 @@ fn kind_said(k: Kind) -> &'static str {
     }
 }
 
-/// What a name a proxy has not fetched yet is installed through: a
-/// group the caller reads that reads a proxy, else a proxy it reads (of
-/// `format`, when one is asked); empty: none.
+/// What a name of `format` a proxy has not fetched yet is installed
+/// through: a group the caller reads that reads a proxy of it, else a
+/// proxy of it the caller reads; empty: none, or no format known, or
+/// files (a package's name is no file's path).
 fn install_through(
     app: &App,
     c: &Caller,
     format: &str,
     groups: &[(String, String, Vec<String>)],
 ) -> Result<String> {
+    if format.is_empty() || format == "files" {
+        return Ok(String::new());
+    }
     let proxies: Vec<pkgpod_engine::RepoInfo> = app
         .engine
         .repos()?
         .into_iter()
-        .filter(|r| r.kind == Kind::Proxy && (format.is_empty() || r.format == format))
+        .filter(|r| r.kind == Kind::Proxy && r.format == format)
         .collect();
     let group = groups
         .iter()
@@ -419,13 +478,14 @@ fn install_through(
 
 /// The filters above the rows: format, kind and repository, each set or
 /// a menu of the values among the repositories the caller reads (those
-/// that list packages: no mirror).
+/// that list packages: of mirrors, the deb ones).
 fn chips_of(app: &App, c: &Caller, a: &SearchArgs) -> Result<Vec<Chip>> {
     let mut repos: Vec<pkgpod_engine::RepoInfo> = app
         .engine
         .repos()?
         .into_iter()
-        .filter(|r| r.kind != Kind::Mirror && crate::serving::role(app, c, r).is_some())
+        .filter(|r| r.kind != Kind::Mirror || r.format == "deb")
+        .filter(|r| crate::serving::role(app, c, r).is_some())
         .collect();
     repos.sort_by(|x, y| x.name.cmp(&y.name));
     let titles: HashMap<String, String> = app
@@ -754,6 +814,67 @@ pub(crate) async fn contents_rows(State(app): St, v: Viewer, Query(q): Query<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search by name looks through the deb mirrors the caller reads
+    /// (their listings), a row a name with the dists it is in; the hint
+    /// names a proxy of the format searched (or of the rows found),
+    /// never a files proxy, else none.
+    #[test]
+    fn console_search_looks_in_readable_mirrors() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let pkg = |n: &str, v: &str| format!("Package: {n}\nVersion: {v}\nArchitecture: amd64\n\n");
+        let text = format!("{}{}", pkg("bash", "5.2-1"), pkg("bash", "5.1-2"));
+        crate::jobs::mirror_index::test_mirror(&app, "debian", "public", &text);
+        crate::jobs::mirror_index::test_mirror(&app, "secret", "private", &pkg("bash-x", "1.0"));
+        let n = pkgpod_engine::NewRepo {
+            name: "images".into(),
+            format: "files".into(),
+            kind: Kind::Proxy,
+            storage: None,
+            settings: json!({"upstream": "http://127.0.0.1:9/", "visibility": "public"}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let ask = |q: &str, format: &str| SearchArgs {
+            q: q.into(),
+            format: format.into(),
+            ..SearchArgs::default()
+        };
+        let rows = name_rows(&app, &Caller::anonymous(), &ask("bas", "")).unwrap();
+        let names: Vec<&str> = rows.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["bash"]);
+        let f = &rows.rows[0].found[0];
+        assert_eq!(
+            (
+                f.repo.as_str(),
+                f.kind,
+                f.href.as_str(),
+                f.dists,
+                f.versions
+            ),
+            ("debian", "Mirror", "/r/debian?tab=packages", 1, 2)
+        );
+        assert_eq!(rows.rows[0].newest, "5.2-1");
+        assert!(rows.hint.is_empty(), "{}", rows.hint);
+        let rows = name_rows(&app, &admin, &ask("bas", "")).unwrap();
+        let names: Vec<&str> = rows.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["bash", "bash-x"]);
+        let by_kind = SearchArgs {
+            kind: "hosted".into(),
+            ..ask("bas", "")
+        };
+        assert!(name_rows(&app, &admin, &by_kind).unwrap().rows.is_empty());
+        for format in ["", "files", "deb"] {
+            let none = name_rows(&app, &admin, &ask("zzz", format)).unwrap();
+            assert!(none.rows.is_empty() && none.hint.is_empty(), "{format}");
+        }
+        let chips = chips_of(&app, &admin, &ask("bas", "")).unwrap();
+        let repos: Vec<&str> = chips[2].options.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(repos, ["debian", "images", "secret"]);
+    }
 
     #[test]
     fn console_search_knows_a_sha256() {

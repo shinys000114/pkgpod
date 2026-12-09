@@ -548,11 +548,25 @@ fn console_mirror_state_outlives_its_jobs() {
     synced(false);
 }
 
+/// A deb mirror's Packages tab once its listing is read (in the
+/// background, at its first view; a sync reads it as it ends).
+pub(crate) fn listed(c: &Console, path: &str) -> String {
+    for _ in 0..300 {
+        let page = c.text(path);
+        if !page.contains("Listing is being prepared") {
+            return page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("{path}: no listing in 30 s");
+}
+
 /// A deb mirror's Packages offer the dists, components and
 /// architectures it keeps an index of, not every one its upstream's
-/// Release lists; whatever is asked, the answer names no server path,
-/// to who has not logged in too, and an index that cannot be read is a
-/// fixed note.
+/// Release lists, from a listing read once (not in the request: until
+/// it is read the tab says so and asks again); whatever is asked, the
+/// answer names no server path, to who has not logged in too, and an
+/// index that cannot be read is a fixed note.
 #[test]
 fn console_mirror_packages_offer_what_it_keeps() {
     let s = Server::start();
@@ -572,7 +586,15 @@ fn console_mirror_packages_offer_what_it_keeps() {
     .unwrap();
     std::fs::write(tree.join("main/binary-i386/Packages.xz"), "not xz").unwrap();
     let ui = Console::admin(&s, "ui");
-    let page = ui.text("/r/dm/packages");
+    let first = ui.text("/r/dm/packages?arch=amd64");
+    let again = "hx-get=\"/r/dm/packages?q=&amp;dist=&amp;component=&amp;arch=amd64\" hx-trigger=\"load delay:3s\"";
+    assert!(
+        first.contains("Listing is being prepared")
+            && first.contains(again)
+            && !first.contains("hello"),
+        "{first}"
+    );
+    let page = listed(&ui, "/r/dm/packages");
     assert!(
         page.contains("<option selected>amd64</option>")
             && page.contains("<option>i386</option>")
@@ -598,7 +620,7 @@ fn console_mirror_packages_offer_what_it_keeps() {
     let (st, bad) = anon("/r/dm/packages?arch=i386");
     assert_eq!(st, 200, "{bad}");
     assert!(
-        bad.contains("This mirror does not keep stable main i386.")
+        bad.contains("This mirror&#39;s index of stable main i386 could not be read.")
             && !bad.contains(&data)
             && !bad.contains("binary-"),
         "{bad}"

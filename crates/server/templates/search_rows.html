@@ -1,7 +1,9 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# A search by name: a row a package (of a format), its newest version,
-   the repositories it is found in with their kinds; a group where a
-   member it reads has it. The page's, and /search/rows'. #}
+   the repositories it is found in with their kinds (a mirror's dists);
+   a group where a member it reads has it. The page's, and
+   /search/rows'. #}
+{% if !r.preparing.is_empty() %}<p class="empty-hint">Not looked through yet, their lists being prepared: {% for m in r.preparing %}{{ m }}{% if !loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
 {% if !r.asked %}<p class="empty-hint">Type part of a package name, or a file's sha256.</p>
 {% else if r.rows.is_empty() %}<p class="empty-hint">Nothing matches.{% if !r.hint.is_empty() %} Proxies list only what has been fetched: if a name is missing, try installing it through {{ r.hint }}.{% endif %}</p>
 {% else %}<table class="table" id="search-hits">
@@ -9,7 +11,7 @@
   <tbody>{% for n in r.rows %}<tr>
     <td>{% if n.href.is_empty() %}<span class="name">{{ n.name }}</span>{% else %}<a class="name" href="{{ n.href }}">{{ n.name }}</a>{% endif %}{% if r.formats %} <span class="fmt fmt-{{ n.format }}">{{ n.format_title }}</span>{% endif %}</td>
     <td>{% if !n.newest.is_empty() %}<code>{{ n.newest }}</code>{% endif %}</td>
-    <td>{% for f in n.found %}<a href="{{ f.href }}">{{ f.repo }}</a> <span class="kind">{{ f.kind }}{% if f.versions > 1 %}, {{ f.versions }} versions{% endif %}</span>{% if !loop.last %}, {% endif %}{% endfor %}</td>
+    <td>{% for f in n.found %}<a href="{{ f.href }}">{{ f.repo }}</a> <span class="kind">{{ f.kind }}{% if f.dists > 0 %}, {{ f.dists }} dist{% if f.dists != 1 %}s{% endif %}{% else if f.versions > 1 %}, {{ f.versions }} versions{% endif %}</span>{% if !loop.last %}, {% endif %}{% endfor %}</td>
   </tr>{% endfor %}</tbody>
 </table>
 {% if r.more %}<p class="empty-hint">More match than are shown: give more of the name, or a filter.</p>{% endif %}

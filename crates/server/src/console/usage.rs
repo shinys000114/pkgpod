@@ -97,8 +97,35 @@ pub(crate) fn with_names(
     lines
 }
 
+/// A deb mirror's dists and components, and what it keeps an index of:
+/// from its listing (read as a sync ended), else, while it has none,
+/// from its tree's Release files.
+fn mirror_dists(app: &App, r: &pkgpod_engine::RepoInfo) -> (Vec<String>, Vec<String>) {
+    match crate::jobs::mirror_index::listing(app, r) {
+        Some(x) => {
+            let (dists, comps, _) = x.tree_index();
+            (dists, comps)
+        }
+        None => {
+            let (dists, comps, _) = crate::jobs::mirror_pkgs::tree_index(&r.tree_dir());
+            (dists, comps)
+        }
+    }
+}
+
 /// The dist people use: one with packages, else the first.
 pub(crate) fn deb_default_dist(app: &App, r: &pkgpod_engine::RepoInfo, dists: &[String]) -> String {
+    // A mirror's: one it keeps an index of, as its listing says.
+    if r.kind == Kind::Mirror
+        && let Some(x) = crate::jobs::mirror_index::listing(app, r)
+    {
+        return dists
+            .iter()
+            .find(|d| x.places.iter().any(|p| p.dist == **d))
+            .or(dists.first())
+            .cloned()
+            .unwrap_or_default();
+    }
     let root = app.engine.current(r).ok().flatten().map(|v| v.root);
     let has_packages = |d: &str| {
         root.and_then(|root| {
@@ -123,7 +150,7 @@ pub(crate) fn deb_default_dist(app: &App, r: &pkgpod_engine::RepoInfo, dists: &[
 /// arch one's repositories (what its clients name in their addresses).
 pub(crate) fn usage_places(app: &App, r: &pkgpod_engine::RepoInfo) -> Vec<String> {
     if r.format == "deb" && r.kind == Kind::Mirror {
-        return crate::jobs::mirror_pkgs::tree_index(&r.tree_dir()).0;
+        return mirror_dists(app, r).0;
     }
     if r.kind == Kind::Mirror {
         // A dnf mirror's repositories, as set; others have none to pick.
@@ -1122,7 +1149,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "deb" && r.kind == Kind::Mirror {
-        let (dists, comps, _) = crate::jobs::mirror_pkgs::tree_index(&r.tree_dir());
+        let (dists, comps) = mirror_dists(app, r);
         let dist = dists
             .iter()
             .find(|d| *d == want)
@@ -1349,7 +1376,14 @@ impl AptSource {
     /// Of deb repository `r`, its dist `want` (else the default).
     pub(crate) fn of(app: &App, r: &pkgpod_engine::RepoInfo, want: &str) -> AptSource {
         if r.kind == Kind::Mirror {
-            let (dists, comps, _) = crate::jobs::mirror_pkgs::tree_index(&r.tree_dir());
+            let listing = crate::jobs::mirror_index::listing(app, r);
+            let (dists, comps) = match &listing {
+                Some(x) => {
+                    let (dists, comps, _) = x.tree_index();
+                    (dists, comps)
+                }
+                None => mirror_dists(app, r),
+            };
             let dist = dists
                 .iter()
                 .find(|d| *d == want)
@@ -1357,13 +1391,27 @@ impl AptSource {
                 .cloned()
                 .unwrap_or_else(|| "<dist>".into());
             let resign = r.setting_bool("resign");
-            let rel = release_head(&r.tree_dir().join("dists").join(&dist));
-            let field = |k: &str| {
-                rel.lines()
-                    .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
-                    .map(|v| v.trim().to_string())
-                    .unwrap_or_default()
-            };
+            // What its Release says of itself, as its listing has it;
+            // read from the tree only while it has none.
+            let said = listing
+                .as_ref()
+                .and_then(|x| x.dists.iter().find(|d| d.name == dist).cloned());
+            let said = said.unwrap_or_else(|| {
+                let rel = release_head(&r.tree_dir().join("dists").join(&dist));
+                let field = |k: &str| {
+                    rel.lines()
+                        .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+                        .map(|v| v.trim().to_string())
+                        .unwrap_or_default()
+                };
+                crate::jobs::mirror_index::Dist {
+                    origin: field("Origin"),
+                    label: field("Label"),
+                    valid_until: !field("Valid-Until").is_empty(),
+                    named: pkgpod_deb::format::release_named(rel.as_bytes()),
+                    ..Default::default()
+                }
+            });
             return AptSource {
                 comps: if comps.is_empty() {
                     "main".into()
@@ -1376,11 +1424,11 @@ impl AptSource {
                 } else {
                     "<the upstream's key>".into()
                 },
-                origin: field("Origin"),
-                label: field("Label"),
-                keeps_valid_until: !resign && !field("Valid-Until").is_empty(),
+                keeps_valid_until: !resign && said.valid_until,
                 own_snapshots: pkgpod_deb::format::mirror_snapshots(&r.settings).is_some()
-                    && pkgpod_deb::format::release_named(rel.as_bytes()),
+                    && said.named,
+                origin: said.origin,
+                label: said.label,
                 dist,
             };
         }
@@ -2083,15 +2131,11 @@ pub(crate) async fn use_part(
         Ok(r) => r,
         Err(e) => return v.part_err(e),
     };
-    use_render(
-        &app,
-        &v.caller,
-        &r,
-        &q.dist,
-        &q.at,
-        &host_of(&headers),
-        None,
-    )
+    // It reads the repository's versions and files: off the runtime.
+    let (caller, host) = (v.caller.clone(), host_of(&headers));
+    tokio::task::spawn_blocking(move || use_render(&app, &caller, &r, &q.dist, &q.at, &host, None))
+        .await
+        .unwrap_or_else(|_| err_part(Error::Invalid(panicked())))
 }
 
 /// Makes a token for this repository only (read, or write when asked and
@@ -2137,15 +2181,14 @@ pub(crate) async fn use_token(
                     "never expires".into()
                 }
             );
-            to_tab(use_render(
-                &app,
-                &v.caller,
-                &r,
-                form_get(&form, "place"),
-                "",
-                &host_of(&headers),
-                Some((&token, note)),
-            ))
+            let (caller, host) = (v.caller.clone(), host_of(&headers));
+            let place = form_get(&form, "place").to_string();
+            let shown = tokio::task::spawn_blocking(move || {
+                use_render(&app, &caller, &r, &place, "", &host, Some((&token, note)))
+            })
+            .await
+            .unwrap_or_else(|_| err_part(Error::Invalid(panicked())));
+            to_tab(shown)
         }
         Err(e) => err_part(e),
     }
@@ -2196,6 +2239,29 @@ mod tests {
             }),
             scope: None,
         }
+    }
+
+    /// A deb mirror's How to install is said from its listing (read as
+    /// a sync ended): its dists, components and what its Release says,
+    /// with no file of its tree read.
+    #[test]
+    fn console_use_of_a_mirror_reads_its_listing() {
+        let (_d, app) = app();
+        let pkg = "Package: hello\nVersion: 1.0\nArchitecture: amd64\n\n";
+        let r = crate::jobs::mirror_index::test_mirror(&app, "dm", "public", pkg);
+        std::fs::remove_dir_all(r.tree_dir()).unwrap();
+        assert_eq!(usage_places(&app, &r), ["stable"]);
+        let src = AptSource::of(&app, &r, "");
+        assert_eq!(
+            (src.dist.as_str(), src.comps.as_str(), src.origin.as_str()),
+            ("stable", "main", "Acme")
+        );
+        let said = lines(&app, &r);
+        assert!(
+            said.iter()
+                .any(|(_, t)| t.contains("https://pkg.example.org/dm/ stable main")),
+            "{said:?}"
+        );
     }
 
     /// A mirror's snapshots are asked of it by apt's setting keyed by

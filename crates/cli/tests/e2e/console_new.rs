@@ -501,14 +501,28 @@ fn console_new_search_rows_by_name_with_filters() {
     assert!(hit(&page, "hello").contains("npmjs"), "{page}");
     let theirs = rd.get("/search?q=hello&repo=web").send().unwrap();
     assert_ne!(theirs.status().as_u16(), 200);
-    // Nothing found: where a name not fetched yet would be.
-    let none = boss.text("/search?q=zzzz");
+    // Nothing found: where a name not fetched yet would be, of the
+    // format searched (or of the rows found); never a files proxy, and
+    // none where no format is known.
+    s.add_repo(&format!(
+        "images files proxy upstream={up}/ visibility=public"
+    ));
+    let none = boss.text("/search?q=zzzz&format=npm");
     assert!(
         none.contains("Nothing matches. Proxies list only what has been fetched: if a name is missing, try installing it through npm-all."),
         "{none}"
     );
-    let none = rd.text("/search/rows?q=zzzz");
+    let none = rd.text("/search/rows?q=zzzz&format=npm");
     assert!(none.contains("try installing it through npmjs."), "{none}");
+    for ask in ["/search?q=zzzz", "/search?q=zzzz&format=files"] {
+        let none = boss.text(ask);
+        assert!(
+            none.contains("Nothing matches.") && !none.contains("try installing"),
+            "{ask}: {none}"
+        );
+    }
+    let npm = boss.text("/search?q=hello-tool");
+    assert!(npm.contains("try installing it through npm-all."), "{npm}");
 }
 
 /// A sha256 one current file has goes to it; one several paths had

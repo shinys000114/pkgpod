@@ -105,6 +105,9 @@ pub(crate) struct PackagePage {
     /// Packages looked at for Used by, and whether that was all of them.
     pub(crate) used_looked: usize,
     pub(crate) used_all: bool,
+    /// The users in mirrors not shown, past [`USED_FROM_MIRRORS`]:
+    /// `and 1,204 more in debian`.
+    pub(crate) used_more: String,
     pub(crate) details: Vec<(String, String)>,
     pub(crate) labels: Vec<String>,
     pub(crate) provenance: Vec<(String, String)>,
@@ -157,6 +160,9 @@ const PKG_ROWS: usize = 200;
 
 /// At most this many packages read for Used by.
 const USED_BY_LOOK: usize = 3000;
+
+/// At most this many users in mirrors shown in Used by.
+const USED_FROM_MIRRORS: usize = 50;
 
 /// At most this many paths in the Files tab (a kernel's headers hold
 /// tens of thousands).
@@ -439,6 +445,7 @@ fn package_of(
         used_by: Vec::new(),
         used_looked: 0,
         used_all: true,
+        used_more: String::new(),
         details: Vec::new(),
         labels: Vec::new(),
         provenance: Vec::new(),
@@ -526,6 +533,8 @@ fn package_of(
     let base = base_url(app, &r, &urls, host);
     let mut details = Vec::new();
     if deb {
+        // The deb mirrors its viewer reads, for Depends and Used by.
+        let mirrors = mirror_listings(app, caller);
         if let Some(c) = control_of(&meta) {
             let (first, rest) = description(c.get("Description").unwrap_or(""));
             page.summary = first;
@@ -544,7 +553,7 @@ fn package_of(
                     page.relations.push(Relation {
                         field,
                         text: rel.to_string(),
-                        found: found_where(app, &r, &relation_names(rel), &readable),
+                        found: found_where(app, &r, &relation_names(rel), &readable, &mirrors),
                     });
                 }
             }
@@ -565,7 +574,8 @@ fn package_of(
                 details.push(("Section".to_string(), section.join(" · ")));
             }
         }
-        let (used, looked, all) = used_by(app, caller, &r, name);
+        let (mut used, looked, all) = used_by(app, caller, &r, name);
+        page.used_more = used_in_mirrors(&mirrors, name, &mut used);
         page.used_by = used;
         page.used_looked = looked;
         page.used_all = all;
@@ -895,14 +905,40 @@ fn readable_ids(app: &App, caller: &Caller, format: &str) -> Vec<i64> {
         .collect()
 }
 
+/// The deb mirrors `caller` reads that have a listing (read as a sync
+/// ended; one that has none yet is made in the background), by name.
+fn mirror_listings(
+    app: &App,
+    caller: &Caller,
+) -> Vec<(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)> {
+    let mut out: Vec<_> = app
+        .engine
+        .repos()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| o.kind == Kind::Mirror && o.format == "deb")
+        .filter(|o| crate::serving::role(app, caller, o) >= Some(Role::Read))
+        .filter_map(|o| Some((o.name.clone(), crate::jobs::mirror_index::listing(app, &o)?)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// A mirror's Packages tab, where a name of it is shown.
+fn mirror_href(mirror: &str) -> String {
+    format!("/r/{}?tab=packages", crate::serving::percent_encode(mirror))
+}
+
 /// The packages of `names` in the repositories of `readable` (those of
 /// `r`'s format its viewer reads), `r` first: (address, `version in
-/// repo`), one per name.
+/// repo`), one per name; and in the mirrors of `mirrors` (those its
+/// viewer reads): `name in debian, trixie`.
 fn found_where(
     app: &App,
     r: &pkgpod_engine::RepoInfo,
     names: &[String],
     readable: &[i64],
+    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let f = app.engine.format(&r.format).ok();
@@ -927,8 +963,59 @@ fn found_where(
             };
             out.push((pkg_href(&h.repo, &h.name), words));
         }
+        for (m, x) in mirrors {
+            if let Some(i) = x.find(n) {
+                let words = format!("{n} in {m}, {}", x.dists_of(i).join(", "));
+                out.push((mirror_href(m), words));
+            }
+        }
     }
     out
+}
+
+/// The packages of `mirrors` whose relations name `name`, after `used`
+/// (the hosted ones'), [`USED_FROM_MIRRORS`] at most; how many more
+/// there are, in words (empty: none).
+fn used_in_mirrors(
+    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)],
+    name: &str,
+    used: &mut Vec<UsedBy>,
+) -> String {
+    let mut shown = 0;
+    let mut more: Vec<String> = Vec::new();
+    for (m, x) in mirrors {
+        let Some(i) = x.find(name) else { continue };
+        let mut left = 0usize;
+        for (j, relation) in x.used_by(i) {
+            if shown >= USED_FROM_MIRRORS {
+                left += 1;
+                continue;
+            }
+            shown += 1;
+            used.push(UsedBy {
+                href: mirror_href(m),
+                name: x.name(j).to_string(),
+                version: x
+                    .files(j)
+                    .next()
+                    .map(|f| f.version.to_string())
+                    .unwrap_or_default(),
+                repo: format!("{m}, {}", x.dists_of(j).join(", ")),
+                relation: relation.to_string(),
+            });
+        }
+        if left > 0 {
+            more.push(format!(
+                "{} more in {m}",
+                super::repo_hosted::thousands(left as i64)
+            ));
+        }
+    }
+    if more.is_empty() {
+        String::new()
+    } else {
+        format!("And {}.", more.join(", "))
+    }
 }
 
 /// The deb packages of the hosted repositories `caller` reads whose
@@ -1198,6 +1285,7 @@ mod tests {
                 &web,
                 &["foo".into(), "bar".into()],
                 &readable_ids(&app, c, "deb"),
+                &mirror_listings(&app, c),
             )
         };
         let at = |repo: &str, words: &str| vec![(format!("/r/{repo}/p/foo"), words.to_string())];
@@ -1205,5 +1293,62 @@ mod tests {
         assert_eq!(found(&admin), at("hid", "foo 2.0 in hid"));
         put(&web, "foo", "0.1");
         assert_eq!(found(&admin), at("web", "foo 0.1 here"));
+        // In the mirrors the viewer reads too, from their listings: a
+        // name a hosted one has not ("bar") as well.
+        let pkg = |n: &str| format!("Package: {n}\nVersion: 1.0\nArchitecture: all\n\n");
+        let both = format!("{}{}", pkg("foo"), pkg("bar"));
+        crate::jobs::mirror_index::test_mirror(&app, "debian", "public", &both);
+        crate::jobs::mirror_index::test_mirror(&app, "secret", "private", &pkg("bar"));
+        let mirror = |m: &str, n: &str| {
+            (
+                format!("/r/{m}?tab=packages"),
+                format!("{n} in {m}, stable"),
+            )
+        };
+        let mut want = at("web", "foo 0.1 here");
+        want.extend([mirror("debian", "foo"), mirror("debian", "bar")]);
+        assert_eq!(found(&anon), want);
+        let all = found(&admin);
+        assert!(all.contains(&mirror("secret", "bar")), "{all:?}");
+    }
+
+    /// Used by names the packages of the mirrors the viewer reads whose
+    /// relations name it, a number of them, then how many more.
+    #[test]
+    fn console_package_used_by_in_mirrors() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let mut text = String::from("Package: hello\nVersion: 1.0\nArchitecture: all\n\n");
+        for i in 0..USED_FROM_MIRRORS + 3 {
+            text.push_str(&format!(
+                "Package: user-{i:03}\nVersion: 1.0\nArchitecture: amd64\nDepends: libc6, hello (>= 1.0)\n\n"
+            ));
+        }
+        text.push_str("Package: zz-tool\nVersion: 2.0\nArchitecture: amd64\nSuggests: hello\n\n");
+        crate::jobs::mirror_index::test_mirror(&app, "debian", "public", &text);
+        crate::jobs::mirror_index::test_mirror(&app, "secret", "private", &text);
+        let mut used = Vec::new();
+        let more = used_in_mirrors(
+            &mirror_listings(&app, &Caller::anonymous()),
+            "hello",
+            &mut used,
+        );
+        assert_eq!(used.len(), USED_FROM_MIRRORS);
+        assert_eq!(more, "And 4 more in debian.");
+        let u = &used[0];
+        assert_eq!(
+            (u.href.as_str(), u.name.as_str(), u.version.as_str()),
+            ("/r/debian?tab=packages", "user-000", "1.0")
+        );
+        assert_eq!(
+            (u.repo.as_str(), u.relation.as_str()),
+            ("debian, stable", "Depends")
+        );
+        let mut none = Vec::new();
+        let more = used_in_mirrors(
+            &mirror_listings(&app, &Caller::anonymous()),
+            "nothing",
+            &mut none,
+        );
+        assert!(none.is_empty() && more.is_empty());
     }
 }

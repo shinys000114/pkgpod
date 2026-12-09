@@ -11,6 +11,7 @@ pub mod cleanup;
 pub(crate) mod cron;
 pub mod dump;
 pub mod import;
+pub(crate) mod mirror_index;
 pub(crate) mod mirror_pkgs;
 pub(crate) mod mirror_version;
 pub mod promote;
@@ -840,8 +841,10 @@ fn sync_job(
         actor,
         retry_of,
         Box::new(move |app, r, cancel, log| {
-            let synced = sync(app, r, cancel, log)?;
-            mirror_version::after_sync(app, r, synced, &by, cancel, log)
+            let synced = sync(app, r, cancel, log);
+            // What the console lists of it, read once, however it went.
+            mirror_index::refresh(r, cancel, log);
+            mirror_version::after_sync(app, r, synced?, &by, cancel, log)
         }),
     )
 }

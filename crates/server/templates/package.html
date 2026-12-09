@@ -35,7 +35,6 @@
     <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td><a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a></td></tr>{% endif %}{% endfor %}</tbody>
   </table>
   <dl class="dl">
-    {% for x in relations %}{% if x.field == "Depends" || x.field == "Pre-Depends" %}<dt>{{ x.field }}</dt><dd><code>{{ x.text }}</code>{% for (href, words) in x.found %} · <a href="{{ href }}">{{ words }}</a>{% endfor %}{% if x.found.is_empty() %} · <span class="kind">not in a repository you read</span>{% endif %}</dd>{% endif %}{% endfor %}
     {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
     <dt>Downloads</dt><dd>{{ downloads }} in 30 days</dd>
     <dt>Labels</dt><dd>{% if labels.is_empty() %}<span class="kind">none</span>{% else %}{% for l in labels %}<span class="lbl">{{ l }}</span>{% endfor %}{% endif %}</dd>
@@ -49,13 +48,14 @@
   <h2 class="sec">Depends on</h2>
   {% if relations.is_empty() %}<p class="empty-hint">It depends on nothing.</p>{% else %}
   <table class="table">
-    <tbody>{% for x in relations %}<tr><td class="kind">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="kind">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for x in relations %}<tr><td class="kind">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}; {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="kind">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
   </table>{% endif %}
   <h2 class="sec">Used by</h2>
   {% if used_by.is_empty() %}<p class="empty-hint">No package you may read names it.</p>{% else %}
   <table class="table">
     <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <code>{{ u.version }}</code></td><td class="mono">{{ u.relation }}</td><td class="kind">{{ u.repo }}</td></tr>{% endfor %}</tbody>
   </table>{% endif %}
+  {% if !used_more.is_empty() %}<p class="empty-hint">{{ used_more }}</p>{% endif %}
   {% if !used_all %}<p class="empty-hint">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
   <h2 class="sec">What it holds</h2>
   {% if !files_none.is_empty() %}<p class="empty-hint">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty-hint">It holds no files.</p>{% else %}

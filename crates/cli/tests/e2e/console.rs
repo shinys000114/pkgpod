@@ -964,7 +964,7 @@ fn console_lists_fit_and_addresses_reach() {
         "Package: hello\nVersion: 1.0\nArchitecture: amd64\nFilename: pool/main/h/hello_1.0_amd64.deb\nSize: 4\n\n",
     )
     .unwrap();
-    let mp = ui.text("/r/dm/packages");
+    let mp = crate::console_repo::listed(&ui, "/r/dm/packages");
     assert!(mp.contains("id=\"mpk-q\"") && mp.contains("hello"), "{mp}");
 }
 
@@ -2635,8 +2635,18 @@ fn console_use_pins_a_versioned_mirror_with_apt() {
         &[&format!("keyring={up_key}")],
     );
     s.pkgpod("sync mir --wait");
+    // Its Packages tab as each sync ended: listed then, not asked to
+    // wait while it is read.
+    let adm = Console::admin(&s, "adm");
+    let listed = |v: &str| {
+        let page = adm.text("/r/mir/packages");
+        let row = format!("<td class=\"name\">hello</td><td><code>{v}</code></td>");
+        assert!(page.contains(&row), "{v}: {page}");
+    };
+    listed("1.0");
     upload("1.1");
     s.pkgpod("sync mir --wait");
+    listed("1.1");
     // The syncs an hour apart, a month ago.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2663,7 +2673,6 @@ fn console_use_pins_a_versioned_mirror_with_apt() {
         "{rel}"
     );
 
-    let adm = Console::admin(&s, "adm");
     let used = adm.text(&format!("/r/mir/use?at={t1}"));
     let conf = format!(
         "Acquire::Snapshots::URI::Override::Label::AcmeArchive &#34;{mir}@@SNAPSHOTID@/&#34;;"

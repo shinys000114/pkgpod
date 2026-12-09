@@ -1,7 +1,8 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A deb mirror's packages (MirrorPackages), from its own indexes: by
-   dist, component and architecture; those checked copied into one of
-   the viewer's own repositories. #}
+{# A deb mirror's packages (MirrorPackages), from its listing (read from
+   its own indexes after each sync): by dist, component and
+   architecture; those checked copied into one of the viewer's own
+   repositories. While it has none, a note that asks again. #}
 <div class="bar r-bar" id="mpk">
   {% if !dists.is_empty() %}<form class="r-filters" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="change, input from:find input[name=q] delay:300ms">
     <input class="filter" type="search" id="mpk-q" name="q" value="{{ q }}" placeholder="Filter packages" aria-label="Filter packages" autocomplete="off" spellcheck="false">
@@ -11,7 +12,8 @@
   </form>{% endif %}
   <div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="true">Packages</button><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/tree?path=" hx-target="#tab">Files</button></div>
 </div>
-{% if !note.is_empty() %}<p class="empty-hint">{{ note }}</p>
+{% if preparing %}<p class="empty-hint" hx-get="/r/{{ repo }}/packages?q={{ q|urlencode }}&amp;dist={{ dist|urlencode }}&amp;component={{ comp|urlencode }}&amp;arch={{ arch|urlencode }}" hx-trigger="load delay:3s" hx-target="#tab">{{ note }}</p>
+{% else if !note.is_empty() %}<p class="empty-hint">{{ note }}</p>
 {% else if rows.is_empty() %}<p class="empty-hint">No package matches.</p>
 {% else %}
 {% if !targets.is_empty() %}<form hx-post="/c/r/{{ repo }}/promote" hx-target="#mpk-result">{% endif %}

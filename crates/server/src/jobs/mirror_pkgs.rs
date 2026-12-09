@@ -40,7 +40,7 @@ pub(crate) fn tree_index(tree: &FsPath) -> (Vec<String>, Vec<String>, Vec<String
 
 /// The dists of a received apt tree: those with a `Release` or an
 /// `InRelease`, sorted.
-fn dist_names(tree: &FsPath) -> Vec<String> {
+pub(crate) fn dist_names(tree: &FsPath) -> Vec<String> {
     let mut dists: Vec<String> = std::fs::read_dir(tree.join("dists"))
         .map(|rd| {
             rd.flatten()
@@ -126,8 +126,8 @@ fn stamp(path: &FsPath) -> Result<Stamp, String> {
 }
 
 /// Indexes read, the last few kept while unchanged: a filter typed
-/// letter by letter, and viewers of a few dists or architectures at
-/// once, read each one once.
+/// letter by letter, and viewers of a few indexes at once, read each
+/// one once.
 const KEPT: usize = 4;
 
 /// Indexes read, as each was when it was ([`KEPT`]).
@@ -153,62 +153,6 @@ fn keep_read(c: &Kept, s: Stamp, v: Arc<Vec<Pkg>>) {
         g.remove(0);
     }
     g.push((s, v));
-}
-
-/// A deb mirror's `Packages` index in `dir` (any compression), by name;
-/// the last few read kept while unchanged ([`KEPT`]). Its errors name
-/// server paths: for the log.
-pub(crate) fn load(dir: &FsPath) -> Result<Arc<Vec<Pkg>>, String> {
-    static C: OnceLock<Kept> = OnceLock::new();
-    let c = C.get_or_init(|| Mutex::new(Vec::new()));
-    let (path, ext) = ["xz", "gz", ""]
-        .iter()
-        .map(|e| {
-            let p = if e.is_empty() {
-                dir.join("Packages")
-            } else {
-                dir.join(format!("Packages.{e}"))
-            };
-            (p, *e)
-        })
-        .find(|(p, _)| p.is_file())
-        .ok_or_else(|| format!("no Packages index in {}", dir.display()))?;
-    let st = stamp(&path)?;
-    if let Some(v) = kept_read(c, &st) {
-        return Ok(v);
-    }
-    let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = pkgpod_mirror::release::decompress(ext, &data)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut out = Vec::new();
-    for para in text.split("\n\n") {
-        let mut p = Pkg {
-            name: String::new(),
-            version: String::new(),
-            arch: String::new(),
-            size: 0,
-            filename: String::new(),
-        };
-        for line in para.lines() {
-            if let Some((k, v)) = line.split_once(": ") {
-                match k {
-                    "Package" => p.name = v.to_string(),
-                    "Version" => p.version = v.to_string(),
-                    "Architecture" => p.arch = v.to_string(),
-                    "Size" => p.size = v.trim().parse().unwrap_or(0),
-                    "Filename" => p.filename = v.to_string(),
-                    _ => {}
-                }
-            }
-        }
-        if !p.name.is_empty() {
-            out.push(p);
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| b.version.cmp(&a.version)));
-    let v = Arc::new(out);
-    keep_read(c, st, v.clone());
-    Ok(v)
 }
 
 /// The text of a `Packages` index in `dir` (any compression), if any.
@@ -558,26 +502,31 @@ mod tests {
     /// Four indexes are kept while unchanged, the one used least lately
     /// going for a fifth; one written again is read again.
     #[test]
-    fn packages_indexes_read_are_kept_while_unchanged() {
-        let d = tempfile::tempdir().unwrap();
-        let dir = |n: usize| d.path().join(format!("binary-a{n}"));
-        let write = |n: usize, version: &str| {
-            std::fs::create_dir_all(dir(n)).unwrap();
-            let p = format!("Package: hello\nVersion: {version}\nArchitecture: a{n}\n\n");
-            std::fs::write(dir(n).join("Packages"), p).unwrap();
-        };
-        for n in 0..5 {
-            write(n, "1.0.0");
+    fn indexes_read_are_kept_while_unchanged() {
+        let c: Kept = Mutex::new(Vec::new());
+        let at = |n: u64| (PathBuf::from(format!("i{n}")), SystemTime::UNIX_EPOCH, n);
+        let read = |n: u64| Arc::new(Vec::<Pkg>::with_capacity(n as usize));
+        let first: Vec<_> = (0..4).map(read).collect();
+        for (n, v) in first.iter().enumerate() {
+            keep_read(&c, at(n as u64), v.clone());
         }
-        let first: Vec<_> = (0..4).map(|n| load(&dir(n)).unwrap()).collect();
         // Used again, the first is kept over the second.
-        assert!(Arc::ptr_eq(&load(&dir(0)).unwrap(), &first[0]));
-        load(&dir(4)).unwrap();
-        assert!(Arc::ptr_eq(&load(&dir(0)).unwrap(), &first[0]));
-        assert!(Arc::ptr_eq(&load(&dir(3)).unwrap(), &first[3]));
-        assert!(!Arc::ptr_eq(&load(&dir(1)).unwrap(), &first[1]));
-        // Written again: read again.
-        write(3, "1.0.10");
-        assert_eq!(load(&dir(3)).unwrap()[0].version, "1.0.10");
+        assert!(Arc::ptr_eq(&kept_read(&c, &at(0)).unwrap(), &first[0]));
+        keep_read(&c, at(4), read(4));
+        assert!(Arc::ptr_eq(&kept_read(&c, &at(0)).unwrap(), &first[0]));
+        assert!(Arc::ptr_eq(&kept_read(&c, &at(3)).unwrap(), &first[3]));
+        assert!(kept_read(&c, &at(1)).is_none());
+        // Written again (another size): not the one kept, which goes.
+        let again = (PathBuf::from("i3"), SystemTime::UNIX_EPOCH, 9);
+        assert!(kept_read(&c, &again).is_none());
+        keep_read(&c, again.clone(), read(9));
+        assert_eq!(
+            c.lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.0 == again.0)
+                .count(),
+            1
+        );
     }
 }
