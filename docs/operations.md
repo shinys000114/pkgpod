@@ -135,8 +135,8 @@ What is in the database, and the commands that change it:
 | Requests served at once | `pkgpod settings --max-requests <n>` (see [Requests at once](#requests-at-once)) | - |
 | Days the scrub takes to read every file | `pkgpod settings --scrub-days <n>` (see [Scrub](#scrub)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
-| Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
-| Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
+| Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | People; a repository's members |
+| Tokens | `pkgpod token list\|create\|delete` | My tokens (the name menu) |
 | Repositories | `pkgpod repo create\|set\|show\|delete` | Repositories |
 
 `pkgpod settings` shows every server setting, and `pkgpod settings
@@ -772,8 +772,7 @@ the pool's.
 `pkgpod storage list` shows each storage's use, free bytes and state
 (`-` for one not read; `--json`, as the API's `GET /api/v1/storages`,
 gives `used`, `free` (bytes free to the server) and `state`, null
-there), and the console's Overview one figure per filesystem (to
-server admins) and its Server page, Status, a check of each, marked
+there), and the console's Server page, Status, a check of each, marked
 from `warn` on. `/readyz` is `degraded` while one is past a
 threshold, doctor warns at `warn` and fails at `refuse`, and
 `/metrics` has each filesystem's figures ([Monitoring](#monitoring)).
@@ -1382,7 +1381,7 @@ objects, blobs and bytes removed; audit rows read, the first broken one,
 rows pruned; the scrub's below), who ran it, and when one last went well
 and last failed. The console's Server page, Status, and doctor show
 each (a failure when it failed or found problems; the console's
-Overview lists it under what needs you), and `/metrics` the
+band under its top bar says it to server admins), and `/metrics` the
 collection's and the scrub's ([Monitoring](#monitoring)). A version that
 cannot be read whole (a tree object gone) stops a collection before it
 removes any file: it is kept `failed` with why, logged as an error and
@@ -2251,7 +2250,7 @@ requests refused past the limit, errors, failed logins), not a line per
 request: turn on the access log of the reverse proxy in front (Caddy
 keeps none without a `log` directive).
 
-The console's Server page (Status in its menu) opens on its Status
+The console's Server page (Server in its top bar) opens on its Status
 tab, drawn again every 15 seconds: the jobs queued or running (each
 with its log and Stop), then every check it tells without asking
 anything outside, the worst first (the listeners, the signing keys,

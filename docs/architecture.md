@@ -1261,7 +1261,7 @@ reading in readyz, doctor, `/metrics` and the console alike.
   `doctor::running` for `GET /api/v1/doctor` (`api/doctor.rs`: the
   running server's own state, and a `HEAD` to each upstream) and
   `doctor::quick` for the console's Status (the Server page's first
-  tab) and what needs attention. `pkgpod doctor`
+  tab) and the band of what needs attention. `pkgpod doctor`
   (`crates/cli/src/doctor.rs`) adds what its own host sees and, for a
   server admin, the API's report.
 - `metrics.rs`: `/metrics`, read from the others: a repository's

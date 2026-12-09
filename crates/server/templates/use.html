@@ -11,7 +11,7 @@
     {% if !public_url.is_empty() %}<span class="muted small push-right">public: no token needed to read</span>{% endif %}
   </form>
   <div id="use-result" class="card-body results"></div>
-  {% else %}<div class="card-body"><p class="notice">{{ token_note }}</p></div>{% endif %}
+  {% else %}<div class="card-body"><p class="notice warn">{{ token_note }}</p></div>{% endif %}
   {% if dists.len() > 1 %}<div class="card-body dist-switch"><span class="muted small">For the {{ noun }}</span>{% for (d, on) in dists %} <button type="button" class="link{% if on %} on{% endif %}" hx-get="/r/{{ repo }}/use?dist={{ d|urlencode }}" hx-target="#tab"{% if on %} aria-pressed="true"{% endif %}>{{ d }}</button>{% endfor %}</div>{% endif %}
   <div class="card-body use">
   <div class="ways{% if ways.len() == 1 %} one{% endif %}"{% if ways.len() > 1 %} role="radiogroup" aria-label="How"{% endif %}>

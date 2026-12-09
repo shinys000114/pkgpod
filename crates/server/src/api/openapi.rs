@@ -305,6 +305,13 @@ fn schemas() -> Value {
                         nullable("integer", "When the current version was made."),
                     ),
                     (
+                        "updated_by",
+                        nullable(
+                            "string",
+                            "Who made the current version; \"\" to an anonymous caller.",
+                        ),
+                    ),
+                    (
                         "visibility",
                         visibility(
                             "Its own visibility, as set (settings.visibility): who may read it without a grant.",
@@ -353,6 +360,7 @@ fn schemas() -> Value {
                     "created",
                     "version",
                     "updated",
+                    "updated_by",
                     "visibility",
                     "role",
                 ],

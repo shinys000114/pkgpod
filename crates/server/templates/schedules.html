@@ -4,7 +4,7 @@
 {% block main %}
 <div class="page-head">
   <div class="title"><h1>Schedules</h1><p class="sub">When each mirror syncs, as cron in the server's time zone ({{ time_zone }}, now {{ now }}). A schedule is the mirror's own setting: changed here or on its Settings tab, it is the same.</p></div>
-  {% if s.admin && !paused %}<div class="actions"><button type="button" hx-post="/c/schedules/pause" hx-vals='{"paused": "true"}' hx-target="#schedules-result" hx-confirm="No scheduled sync starts until they are resumed (syncs asked for still run). Pause all schedules?">Pause all</button></div>{% endif %}
+  <div class="actions"><a class="button" href="/mirrors">Mirror status</a>{% if s.admin && !paused %}<button type="button" hx-post="/c/schedules/pause" hx-vals='{"paused": "true"}' hx-target="#schedules-result" hx-confirm="No scheduled sync starts until they are resumed (syncs asked for still run). Pause all schedules?">Pause all</button>{% endif %}</div>
 </div>
 <div id="schedules-result"></div>
 {% if paused %}<div class="callout warn sched-paused"><span><b>Schedules are paused.</b> No scheduled sync starts; the mirrors keep their schedules, and syncs asked for still run.</span>{% if s.admin %} <button type="button" hx-post="/c/schedules/pause" hx-vals='{"paused": "false"}' hx-target="#schedules-result">Resume</button>{% endif %}</div>{% endif %}

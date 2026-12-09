@@ -3,7 +3,7 @@
 {% block title %}Account · pkgpod{% endblock %}
 {% block main %}
 <div class="page-head"><div class="title"><h1>{{ s.user }}</h1><p class="sub">Your password and the tokens programs use (apt, CI, the pkgpod command).</p></div></div>
-<div class="card">
+<div class="card" id="tokens">
   <div class="card-head"><h2>Tokens</h2><span class="hint">a token is a password for programs; give it only the repositories and rights it needs</span></div>
   {% if tokens.is_empty() %}<p class="empty">No tokens.</p>{% else %}
   <div class="table-wrap"><table><thead><tr><th>Name</th><th>Repositories</th><th>Role</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>

@@ -1,0 +1,55 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# The home page: what needs the viewer of its repositories, then the
+   repositories with each one's state in a sentence; on a server without
+   any, where to start. app.js filters the rows and follows the mirrors'
+   syncs (/c/repos/syncs). #}
+{% extends "base.html" %}
+{% block title %}Repositories · pkgpod{% endblock %}
+{% block main %}
+{% let mine = s.strip() %}
+{% if !mine.is_empty() %}
+<section class="attention" id="attention" aria-labelledby="attention-h">
+  <h2 id="attention-h">Needs you · {{ mine.len() }}</h2>
+  <ul>{% for n in mine %}<li><span><b>{{ n.subject }}</b> {{ n.text }}</span><a href="{{ n.href }}">{{ n.action }}</a></li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if rows.is_empty() %}
+<div class="head">
+  <div><h1>Repositories</h1>
+  {% if s.admin %}<p class="what">Nothing here yet. What do you want this server to do first?</p>
+  {% else %}<p class="what">Nothing is shared with you yet. A server admin, or a repository's admin, can give you access.</p>{% endif %}</div>
+</div>
+{% if s.admin %}<div class="cards">
+  <a class="card" href="/new?preset=hosted"><b>Host your own packages</b><span>A place your CI uploads .deb, Python or npm packages, or plain files, and your machines install from.</span></a>
+  <a class="card" href="/new?preset=mirror"><b>Mirror a Linux distribution</b><span>Keep a local copy of Debian or Ubuntu, refreshed on a schedule, so installs stay fast and work offline.</span></a>
+  <a class="card" href="/new?preset=proxy"><b>Cache PyPI, npm or Docker Hub</b><span>Fetch from the public registry the first time someone asks, then serve it from here.</span></a>
+  <a class="card" href="/new?preset=team"><b>Set up a format for the team</b><span>Your own packages, a cache of the public registry, and one address that reads both.</span></a>
+</div>{% endif %}
+{% else %}
+<div class="head">
+  <div><h1>Repositories</h1>{% if mirrors %}<span class="meta"><a href="/mirrors">Mirror status</a></span>{% endif %}</div>
+  {% if s.admin %}<div class="acts"><a class="btn primary" href="/new">New repository</a></div>{% endif %}
+</div>
+<div class="bar" id="repo-filter">
+  {% if !kinds.is_empty() %}<div class="seg" role="group" aria-label="Kind">
+    <button type="button" data-kind="" aria-pressed="true">All<small>{{ rows.len() }}</small></button>
+    {% for (k, label, n) in kinds %}<button type="button" data-kind="{{ k }}" aria-pressed="false">{{ label }}<small>{{ n }}</small></button>{% endfor %}
+  </div>{% endif %}
+  {% if formats.len() > 1 %}<select class="filter" id="repo-format" aria-label="Format"><option value="">All formats</option>{% for (id, t, n) in formats %}<option value="{{ id }}">{{ t }} ({{ n }})</option>{% endfor %}</select>{% endif %}
+  <input class="filter" type="search" id="repo-q" placeholder="Filter by name" aria-label="Filter by name" autocomplete="off" spellcheck="false">
+  <span class="count repo-count"></span>
+</div>
+<table class="table" id="repo-list">
+  <thead><tr><th>Repository</th><th>Kind</th><th>State</th><th class="num hide-s">Contents</th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr data-kind="{{ r.kind }}" data-format="{{ r.format }}" data-find="{{ r.name }} {{ r.sub }} {{ r.format_title }}">
+    <td><a class="name" href="/r/{{ r.name }}">{{ r.name }}</a><button type="button" class="copyx" data-copy="{{ r.copy }}" aria-label="Copy the address of {{ r.name }}">copy address</button>{% if r.visibility != "private" %} <span class="tag">{{ r.visibility }}</span>{% endif %}{% if !r.sub.is_empty() %}<span class="sub">{{ r.sub }}</span>{% endif %}</td>
+    <td><span class="fmt fmt-{{ r.format }}">{{ r.format_title }}</span><span class="kind">{{ r.kind_title }}</span></td>
+    <td{% if r.follow %} data-sync="{{ r.name }}"{% endif %}><span class="state{% if !r.state.state.is_empty() %} {{ r.state.state }}{% endif %}">{{ r.state.text }}</span>{% if !r.state.link.is_empty() %} <a href="{{ r.state.href }}">{{ r.state.link }}</a>{% endif %}</td>
+    <td class="num hide-s" data-contents>{{ r.contents }}</td>
+  </tr>{% endfor %}
+  </tbody>
+</table>
+<p class="empty-hint repo-none" hidden>No repository matches. <a href="/search">Search packages</a> instead.</p>
+{% endif %}
+{% endblock %}

@@ -664,23 +664,36 @@ impl Engine {
         })?)
     }
 
-    /// Every proxy's cached files: how many, and their bytes, by name.
-    pub fn cache_counts(&self) -> Result<std::collections::HashMap<String, (u64, u64)>> {
-        Ok(self.db().read(|c| {
+    /// Every proxy's cached files: how many, their bytes, and when one
+    /// was last served (0: never), by name.
+    pub fn cache_counts(&self) -> Result<std::collections::HashMap<String, (u64, u64, i64)>> {
+        let mut v = self.db().read(|c| {
             let mut st = c.prepare(
-                "SELECT r.name, COUNT(*), COALESCE(SUM(c.size), 0) FROM cache c
-                 JOIN repos r ON r.id = c.repo WHERE c.kind = 'file' GROUP BY r.id",
+                "SELECT r.name, COUNT(*), COALESCE(SUM(c.size), 0), COALESCE(MAX(c.used), 0)
+                 FROM cache c JOIN repos r ON r.id = c.repo WHERE c.kind = 'file' GROUP BY r.id",
             )?;
             let v = st
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64),
+                        (
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, i64>(3)?,
+                        ),
                     ))
                 })?
                 .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
             Ok::<_, rusqlite::Error>(v)
-        })?)
+        })?;
+        // Uses not written yet count too.
+        let u = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        for ((repo, _), t) in &u.at {
+            if let Some(e) = v.get_mut(repo) {
+                e.2 = e.2.max(*t);
+            }
+        }
+        Ok(v)
     }
 
     /// Bytes of files and of everything cached.

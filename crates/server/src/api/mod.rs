@@ -465,6 +465,8 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "created": r.created,
         "version": cur.as_ref().map(|v| v.seq),
         "updated": cur.as_ref().map(|v| v.created),
+        // Who made it, to logged-in readers only ([`shown_version`]).
+        "updated_by": cur.as_ref().map(|v| if c.is_anonymous() { "" } else { v.actor.as_str() }),
         "visibility": pkgpod_proto::Visibility::of(r).as_str(),
         "role": crate::serving::role(app, c, r),
     });

@@ -24,8 +24,9 @@
 //!   [`UPSTREAM_WAIT`] at most; warnings only), password logins through
 //!   a proxy `trusted_proxies` does not list, and failing webhooks.
 //! - the console's Server page, its Status tab ([`quick`]), and the
-//!   admins' notices on the overview: the disks, the storages offline,
-//!   the last runs and the clock, read without a request out.
+//!   band of the server's matters under its top bar: the disks, the
+//!   storages offline, the last runs and the clock, read without a
+//!   request out.
 //!
 //! `pkgpod doctor` adds what its own host finds (the server reached,
 //! TLS, the versions, its token's expiry, the clocks' difference) and,

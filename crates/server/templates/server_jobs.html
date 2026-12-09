@@ -5,7 +5,7 @@
 {% include "server_tabs.html" %}
 <div id="server-result"></div>
 <div class="card">
-  <div class="card-head"><h2>Jobs</h2><span class="hint">every repository's syncs, imports and republishes, newest first; a job's page has its log</span></div>
+  <div class="card-head"><h2>Jobs</h2><span class="hint">every repository's syncs, imports and republishes, newest first; a job's page has its log</span><a class="button small" href="/schedules">Schedules</a></div>
   <form class="toolbar jobs-filter" method="get" action="/admin/server/jobs">
     <select name="repo" aria-label="Repository"><option value="">all repositories</option>{% for r in repos %}<option{% if *r == repo %} selected{% endif %}>{{ r }}</option>{% endfor %}</select>
     <select name="kind" aria-label="Kind"><option value="">every kind</option><option value="sync"{% if kind == "sync" %} selected{% endif %}>syncs</option><option value="import"{% if kind == "import" %} selected{% endif %}>imports</option><option value="republish"{% if kind == "republish" %} selected{% endif %}>republishes</option></select>

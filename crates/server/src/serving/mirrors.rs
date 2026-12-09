@@ -138,7 +138,7 @@ pub fn upstream_shown(app: &App, caller: &Caller, r: &RepoInfo) -> String {
 
 /// The host name of mirror `r`'s source `source` (no port, path or
 /// user); empty for a directory on the server.
-fn upstream_host(r: &RepoInfo, source: &str) -> String {
+pub(crate) fn upstream_host(r: &RepoInfo, source: &str) -> String {
     match Address::parse(source, Use::MirrorSource { format: &r.format }) {
         Ok(Address::Http(a)) => a.host().to_string(),
         Ok(Address::Rsync(a)) => a.host().to_string(),

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What needs the viewer ([`attention()`]), read for every page's frame:
+//! what is the server's in a band under the top bar, what is a
+//! repository's or the viewer's own on the home page.
+
+use pkgpod_engine::RepoInfo;
+
+use super::*;
+
+/// Something that needs the viewer: a sync that failed, a disk filling
+/// up, a token about to end.
+#[derive(Clone, Debug)]
+pub struct Notice {
+    /// bad or warn: its colour.
+    pub level: &'static str,
+    /// What it is about (said in bold), and what is wrong.
+    pub subject: String,
+    pub text: String,
+    /// Where it is seen whole or put right, and that link's words.
+    pub href: String,
+    pub action: &'static str,
+    /// The server's (a disk, a check, a webhook, a signing key): in the
+    /// band on every page. Else a repository's or the viewer's own: on
+    /// the home page's list, counted by the bell.
+    pub wide: bool,
+}
+
+/// The newest sync of mirror `r`, in state `state` when given.
+pub(crate) fn last_sync(app: &App, r: &RepoInfo, state: Option<&str>) -> Option<crate::jobs::Job> {
+    let f = crate::jobs::Filter {
+        repo_id: Some(r.id),
+        kind: Some("sync".into()),
+        state: state.map(String::from),
+        ..Default::default()
+    };
+    crate::jobs::find(&app.db, &f, 1).ok()?.into_iter().next()
+}
+
+/// How long ago `t` was, in words: `12 min ago`.
+pub(crate) fn ago(t: i64, now: i64) -> String {
+    if t > now {
+        return "just now".into();
+    }
+    format!("{} ago", took(now - t))
+}
+
+/// How long ago `t` was, roughly: `just now`, `12 min ago`, `3 h ago`,
+/// `yesterday`, `5 days ago`.
+pub(crate) fn since(t: i64, now: i64) -> String {
+    match now - t {
+        d if d < 60 => "just now".into(),
+        d if d < 3600 => format!("{} min ago", d / 60),
+        d if d < 86400 => format!("{} h ago", d / 3600),
+        d if d < 2 * 86400 => "yesterday".into(),
+        d => format!("{} days ago", d / 86400),
+    }
+}
+
+/// How soon a signing key's end is said in the band.
+const KEY_SOON: i64 = 30 * 86400;
+
+/// What needs caller `c`, worst first: the mirrors it reads whose last
+/// sync failed (the cause as the job is shown to it), its own tokens
+/// that end within a week; for a server admin, too, doctor's quick
+/// checks that fail (a disk at its warning threshold as well), webhooks
+/// whose last delivery failed and signing keys that end within 30 days
+/// (their ends read at most every five minutes, [`crate::auth::keys::Keys::ending_before`]).
+/// Nothing of the server, nor of a
+/// repository it may not read, to anyone else. What does not read is
+/// left out: the frame is drawn on error pages too. Blocking (its
+/// database reads): [`Viewer`]'s frame runs it on the blocking threads.
+pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
+    #[cfg(test)]
+    ATTENTION_READS.with(|n| n.set(n.get() + 1));
+    let now = pkgpod_base::now();
+    let mut out = Vec::new();
+    for r in app.engine.repos().unwrap_or_default() {
+        if r.kind != Kind::Mirror || crate::serving::role(app, c, &r).is_none() {
+            continue;
+        }
+        let Some(j) = last_sync(app, &r, None).filter(|j| j.state == "failed") else {
+            continue;
+        };
+        let at = ago(j.finished.unwrap_or(j.created), now);
+        let text = if crate::jobs::whole_to(app, c, &r, &j.kind) && !j.summary.is_empty() {
+            format!("sync failed {at}: {}", j.summary)
+        } else {
+            format!("sync failed {at}")
+        };
+        out.push(Notice {
+            level: "bad",
+            subject: r.name.clone(),
+            text,
+            href: format!("/jobs/{}", j.id),
+            action: "See why",
+            wide: false,
+        });
+    }
+    if c.is_admin() {
+        use crate::ops::doctor::Level;
+        for i in crate::ops::doctor::quick(app) {
+            let level = match (i.id.as_str(), i.level) {
+                (_, Level::Fail) => "bad",
+                ("disk", Level::Warn) => "warn",
+                _ => continue,
+            };
+            let (subject, href) = match i.id.as_str() {
+                "disk" => (format!("Disk {}", i.of), "/admin/server/storage"),
+                "storage" if i.of.is_empty() => ("Storages".into(), "/admin/server/storage"),
+                "storage" => (format!("Storage {}", i.of), "/admin/server/storage"),
+                "gc" => ("Garbage collection".into(), "/admin/server/storage"),
+                "scrub" => ("Scrub".into(), "/admin/server/storage"),
+                "audit" => ("Audit check".into(), "/admin/server"),
+                other => (other.to_string(), "/admin/server"),
+            };
+            let text = match &i.remedy {
+                Some(r) => format!("{}; {r}", i.said),
+                None => i.said.clone(),
+            };
+            out.push(Notice {
+                level,
+                subject,
+                text,
+                href: href.into(),
+                action: "Open",
+                wide: true,
+            });
+        }
+        for h in crate::ops::webhooks::hooks(app).unwrap_or_default() {
+            let last = h.last.as_ref();
+            if !h.active || last.is_none_or(|l| l["state"] != "failed") {
+                continue;
+            }
+            let at = last
+                .and_then(|l| l["time"].as_i64())
+                .map(|t| format!(" {}", ago(t, now)))
+                .unwrap_or_default();
+            out.push(Notice {
+                level: "warn",
+                subject: format!("Webhook {}", h.name),
+                text: format!("its last delivery failed{at}"),
+                href: "/admin/server/publishing".into(),
+                action: "Open",
+                wide: true,
+            });
+        }
+        for (name, t) in app.keys.ending_before(now + KEY_SOON) {
+            let (level, text) = if t <= now {
+                (
+                    "bad",
+                    format!("expired on {}: clients refuse what it signs", day(t)),
+                )
+            } else {
+                let days = (t - now + 86399) / 86400;
+                let s = if days == 1 { "" } else { "s" };
+                ("warn", format!("expires in {days} day{s}, on {}", day(t)))
+            };
+            out.push(Notice {
+                level,
+                subject: format!("Signing key {name}"),
+                text,
+                href: "/admin/server/keys".into(),
+                action: "Keys",
+                wide: true,
+            });
+        }
+    }
+    let soon = now + 7 * 86400;
+    for t in app.auth.tokens(Some(c.name())).unwrap_or_default() {
+        let Some(e) = t.expires.filter(|e| *e > now && *e <= soon) else {
+            continue;
+        };
+        if t.kind != "user" {
+            continue;
+        }
+        let days = (e - now + 86399) / 86400;
+        out.push(Notice {
+            level: "warn",
+            subject: t.name.clone(),
+            text: format!(
+                "your token ends in {days} day{} ({})",
+                if days == 1 { "" } else { "s" },
+                when(Some(e))
+            ),
+            href: "/account#tokens".into(),
+            action: "Tokens",
+            wide: false,
+        });
+    }
+    out.sort_by_key(|n| n.level != "bad");
+    out
+}
+
+/// Day `t` as the server's clock has it: `2026-12-09`.
+fn day(t: i64) -> String {
+    when(Some(t))
+        .split(' ')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The reads of [`attention()`] on this thread: a test's check of
+    /// where they run.
+    pub(crate) static ATTENTION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page's frame reads what needs the viewer on the blocking
+    /// threads, never on the thread that runs the page; a second frame
+    /// of the page has what the first read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn console_attention_is_read_off_the_async_threads() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let admin = app.auth.users().unwrap().into_iter().next();
+        assert!(admin.as_ref().is_some_and(|u| u.admin));
+        let v = Viewer {
+            caller: Caller {
+                user: admin,
+                scope: None,
+            },
+            s: Shell::anon(),
+            app: app.clone(),
+            attn: std::sync::OnceLock::new(),
+        };
+        let before = ATTENTION_READS.with(std::cell::Cell::get);
+        let s = v.shell("repos").await;
+        assert_eq!(s.section, "repos");
+        assert!(v.attn.get().is_some(), "not read");
+        let again = v.shell("repos").await;
+        assert_eq!(again.attention.len(), s.attention.len());
+        assert_eq!(ATTENTION_READS.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn times_ago_in_words() {
+        assert_eq!(ago(100, 130), "30 s ago");
+        assert_eq!(ago(0, 720), "12 min ago");
+        assert_eq!(ago(0, 7500), "2 h 5 min ago");
+        assert_eq!(ago(10, 5), "just now");
+        assert_eq!(since(100, 130), "just now");
+        assert_eq!(since(0, 720), "12 min ago");
+        assert_eq!(since(0, 7500), "2 h ago");
+        assert_eq!(since(0, 86400 + 5), "yesterday");
+        assert_eq!(since(0, 5 * 86400 + 5), "5 days ago");
+    }
+}

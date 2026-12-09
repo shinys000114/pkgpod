@@ -1673,25 +1673,34 @@ pkgpod import images https://registry.example.org --image team/app:1.0 --platfor
 ## The web console
 
 The console is at the management listener's `/`. Every page has the
-menu at the side (a drawer behind the top bar's button on a narrow
-screen), a search box in the top bar, and what needs you: under the
-menu and as a count in the top bar. What needs you is what you may
-read: a mirror whose last sync failed, your own tokens that end within
-a week; for server admins also a disk at its warning threshold, an
-offline storage, a failed garbage collection, scrub or audit check,
-and a webhook whose last delivery failed. Light or dark follows the
-system unless the theme button says otherwise (this browser only).
+top bar: Repositories, Activity (every repository's jobs for server
+admins, the mirrors' schedules for others), People and Server (server
+admins), a search box (`/` goes to it), a bell counting what needs you
+of your repositories and your own, and your name's menu (your account
+and tokens, Teams, the theme, Log out, the version and the source). On
+a phone the menu is a row that scrolls sideways. What needs you is what
+you may read: a mirror whose last sync failed, your own tokens that
+end within a week. For server admins, what is the server's is in a
+band under the top bar on every page: a disk at its warning threshold,
+an offline storage, a failed garbage collection, scrub or audit check,
+a webhook whose last delivery failed, a signing key that ends within
+30 days (read again every five minutes at most). Light or dark follows
+the system unless the theme button says otherwise (this browser only).
 
-Its first page, the Overview (`/`), has a search box, links to common
-tasks, today in one sentence (downloads, new versions and mirror syncs
-since 00:00 UTC), the whole list of what needs you, the mirrors with
-their last and next sync, the disks (server admins) and the versions
-made this week. Repositories (`/repos`) lists the repositories you may
-read, by kind (a tab each, with how many) and found by format or
-name, each with its contents, its status (a mirror's last sync and why
-it failed, an offline storage), its address and Copy and Open; server
-admins make new ones from its New repository page (a format and kind, a
-name, then the settings). Search finds
+Its first page (`/`, and `/repos`) lists the repositories you may
+read, with what needs you above them. It filters by kind (a tab each,
+with how many), by format (when there are two or more) and by name.
+Each row has its description (a mirror without one says the host it
+copies, to who may see its upstream, and how often), its format and
+kind, its state in a sentence (a hosted repository's last change and
+who made it; a mirror's last sync, linked to its job when it failed or
+warned, and its next; when a proxy last served; what a group reads, in
+order) followed as syncs run, and its contents (how many packages or
+members; a mirror's or a proxy's size). Copy on a row copies its
+address. On a server without repositories, server admins get four ways
+to start (`/new?preset=`); others are told nothing is shared yet.
+Server admins make new ones from its New repository page (a format and
+kind, a name, then the settings). Search finds
 packages across repositories by part of their name, and a file by its
 sha256 (`sha256:` before it or not): each path of a repository you may
 read that held it, from which version and when, whether the current
@@ -1702,7 +1711,7 @@ in the deb repositories you may read: each with its version,
 repository, dist and architecture, a hosted repository's package
 linked to its page; at most 200, saying when there are more, and
 naming the repositories not looked through in time. Mirrors
-(`/mirrors`, from the Overview's Mirrors card)
+(`/mirrors`, Mirror status on the first page and on Schedules)
 shows how each mirror you may read stands, as a host's page does: its
 last sync (linked to its job), its last good one, how far its upstream
 is ahead, its next run, its size and its upstream (whole to who may
@@ -1713,9 +1722,9 @@ on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
 your tokens and password; Teams the teams you are in, with their roles,
 and for a team you are an admin of what it reaches and the buttons to
-change its members (a server admin has them in Users & teams);
-server admins also have Syncs & jobs (every repository's jobs,
-filtered), Users & teams (users, teams, grants on `*`) and Status, in
+change its members (a server admin has them in People);
+server admins also have Activity (every repository's jobs,
+filtered), People (users, teams, grants on `*`) and Server, in
 sections: Status, Jobs, Logs (the server's recent events), Listeners &
 hosts (serving listeners, host pages), Storage (storages, storage use,
 garbage collection, download statistics), Signing keys (with a

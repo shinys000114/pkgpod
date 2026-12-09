@@ -147,7 +147,16 @@ pub struct Keys {
     usign: Mutex<Option<Arc<crate::auth::usign_key::UsignKey>>>,
     /// Keys read, by name, with the fingerprint they were read for.
     loaded: Mutex<HashMap<String, Arc<PgpKey>>>,
+    /// When each key that has an end stops signing, and when that was
+    /// read ([`Keys::ending_before`]); none after a key is kept or removed.
+    ends: Mutex<Option<(i64, Ends)>>,
 }
+
+/// Keys that stop signing (name, when).
+type Ends = Vec<(String, i64)>;
+
+/// How long [`Keys::ending_before`] goes by what it read.
+const ENDS_KEPT: i64 = 300;
 
 pub fn get_setting(db: &Db, name: &str) -> Result<Option<String>> {
     Ok(db.read(|c| {
@@ -241,6 +250,7 @@ impl Keys {
             rsa: Mutex::new(None),
             usign: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
+            ends: Mutex::new(None),
         }
     }
 
@@ -487,6 +497,7 @@ impl Keys {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
+        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if get_setting(&self.db, DEFAULT_KEY.name)?.is_none() {
             set_setting(&self.db, DEFAULT_KEY.name, Some(name))?;
         }
@@ -533,6 +544,7 @@ impl Keys {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
+        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if get_setting(&self.db, DEFAULT_KEY.name)?.as_deref() == Some(name) {
             set_setting(&self.db, DEFAULT_KEY.name, None)?;
         }
@@ -618,6 +630,31 @@ impl Keys {
     /// secret key file says.
     pub fn expires(&self, name: &str) -> Result<Option<i64>> {
         Ok(self.signer(name)?.expires())
+    }
+
+    /// The keys that stop signing before `until` (name, when), soonest
+    /// first, for the console's band on every page: what was read at
+    /// most five minutes ago, or since a key was last kept or removed. A
+    /// key whose secret file is missing or does not read is left out
+    /// (doctor says why); its first read parses each key file once.
+    pub fn ending_before(&self, until: i64) -> Vec<(String, i64)> {
+        let now = pkgpod_base::now();
+        let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = ends.as_ref().is_some_and(|(at, _)| now - at < ENDS_KEPT);
+        if !fresh {
+            let mut v: Ends = self
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|k| !k.missing)
+                .filter_map(|k| Some((k.name.clone(), self.expires(&k.name).ok()??)))
+                .collect();
+            v.sort_by_key(|e| e.1);
+            *ends = Some((now, v));
+        }
+        ends.iter()
+            .flat_map(|(_, v)| v.iter().filter(|e| e.1 < until).cloned())
+            .collect()
     }
 
     /// The public key `name` (the default when `None`) alone, armored.

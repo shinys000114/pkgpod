@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The console's few behaviours: the menu drawer, copy buttons, the open
-// tab, and filling a form in from what was picked (a dist's settings when
-// its name is).
+// The console's behaviours. First the kit's, which any page uses by its
+// markup: drawers ([data-drawer]), modals ([data-modal]), menus
+// ([data-pop]), the toast (pkgpod.toast, or a pkgpod-toast HX-Trigger),
+// "/" to search, rows' copy buttons (button.copyx). Then the pages' own:
+// copy buttons, the open tab, filling a form in from what was picked (a
+// dist's settings when its name is), the home page's filter and syncs.
+// At the end, a section for each piece of work on the console.
 (function () {
   "use strict";
   // The theme: as the system has it, or as chosen here (this browser
@@ -28,36 +32,150 @@
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(getTheme());
   });
-  // The menu on a narrow screen: a drawer the top bar's button opens;
-  // a click beside it, a link in it, or Escape closes it.
-  function drawer(open) {
-    var app = document.querySelector(".app");
-    var btn = document.querySelector(".menu-btn");
-    if (!app || !btn) return;
-    app.classList.toggle("nav-open", open);
-    btn.setAttribute("aria-expanded", open ? "true" : "false");
-    var scrim = document.querySelector(".scrim");
-    if (scrim) scrim.hidden = !open;
-    if (open) {
-      var first = document.querySelector(".side .nav a");
-      if (first) first.focus();
+  // Whether a key goes to what is typed in.
+  function typing(el) {
+    return !!(el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)));
+  }
+  // Drawers and modals: [data-drawer=ID] opens aside.drawer#ID,
+  // [data-modal=ID] opens .modal#ID, over the scrim. A drawer with
+  // data-src loads it once (into its [data-body], else itself). Escape,
+  // the scrim or a [data-close] in it closes it; the focus goes back to
+  // what opened it.
+  var layer = null;
+  var opener = null;
+  function scrim(on) {
+    var sc = document.getElementById("scrim");
+    if (sc) sc.classList.toggle("on", on);
+  }
+  function openLayer(el, from) {
+    if (!el) return;
+    if (layer) closeLayer();
+    layer = el;
+    opener = from || document.activeElement;
+    el.classList.add("on");
+    scrim(true);
+    var src = el.getAttribute("data-src");
+    if (src && !el.hasAttribute("data-loaded") && window.htmx) {
+      el.setAttribute("data-loaded", "");
+      window.htmx.ajax("GET", src, { target: el.querySelector("[data-body]") || el, swap: "innerHTML" });
     }
+    var first = el.querySelector("[autofocus], input, select, textarea, button, a[href]");
+    if (first) first.focus();
+  }
+  function closeLayer() {
+    if (!layer) return;
+    layer.classList.remove("on");
+    layer = null;
+    scrim(false);
+    if (opener && opener.focus) opener.focus();
+    opener = null;
+  }
+  // Menus: [data-pop=ID] shows #ID (one at a time); a click outside it
+  // or Escape hides it.
+  var popped = null;
+  function pop(btn) {
+    var menu = document.getElementById(btn.getAttribute("data-pop"));
+    var open = popped && popped.menu === menu;
+    unpop();
+    if (!menu || open) return;
+    menu.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    popped = { menu: menu, btn: btn };
+  }
+  function unpop() {
+    if (!popped) return;
+    popped.menu.hidden = true;
+    popped.btn.setAttribute("aria-expanded", "false");
+    popped = null;
+  }
+  // The toast: a line at the bottom for a few seconds, with an action
+  // (label) that posts values to post, as htmx would.
+  var toastTimer = null;
+  function toast(text, opt) {
+    var box = document.getElementById("toast");
+    if (!box || !text) return;
+    opt = opt || {};
+    var line = document.createElement("span");
+    line.textContent = text;
+    var parts = [line];
+    if (opt.label && opt.post) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.textContent = opt.label;
+      b.addEventListener("click", function () {
+        box.classList.remove("on");
+        if (window.htmx) {
+          window.htmx.ajax("POST", opt.post, { source: document.body, values: opt.values || {}, swap: "none" });
+        }
+      });
+      parts.push(b);
+    }
+    box.replaceChildren.apply(box, parts);
+    box.classList.add("on");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { box.classList.remove("on"); }, opt.label ? 8000 : 4000);
+  }
+  window.pkgpod = window.pkgpod || {};
+  window.pkgpod.toast = toast;
+  // An answer's HX-Trigger: {"pkgpod-toast": "text"}, or {"pkgpod-toast":
+  // {"text": ..., "label": ..., "post": ..., "values": {...}}}.
+  document.body ? listenToast() : document.addEventListener("DOMContentLoaded", listenToast);
+  function listenToast() {
+    document.body.addEventListener("pkgpod-toast", function (ev) {
+      var d = ev.detail || {};
+      toast(d.text || d.value, d);
+    });
   }
   document.addEventListener("click", function (ev) {
-    if (!ev.target.closest) return;
-    if (ev.target.closest(".menu-btn")) {
-      var app = document.querySelector(".app");
-      drawer(!(app && app.classList.contains("nav-open")));
-    } else if (ev.target.closest(".scrim") || ev.target.closest(".app.nav-open .side a")) {
-      drawer(false);
+    var t = ev.target;
+    if (!t.closest) return;
+    var p = t.closest("[data-pop]");
+    if (p) {
+      ev.preventDefault();
+      pop(p);
+      return;
+    }
+    if (popped && !popped.menu.contains(t)) unpop();
+    var d = t.closest("[data-drawer], [data-modal]");
+    if (d) {
+      ev.preventDefault();
+      openLayer(document.getElementById(d.getAttribute("data-drawer") || d.getAttribute("data-modal")), d);
+      return;
+    }
+    if (layer && (t.id === "scrim" || t.closest("[data-close]") && layer.contains(t))) {
+      ev.preventDefault();
+      closeLayer();
+      return;
+    }
+    // A row's copy button: its data-copy, said in a toast too.
+    var cx = t.closest("button.copyx");
+    if (cx) {
+      copy(cx.getAttribute("data-copy") || "", function () {
+        var label = cx.textContent;
+        cx.textContent = "copied";
+        setTimeout(function () { cx.textContent = label; }, 1400);
+        toast("Copied " + cx.getAttribute("data-copy"));
+      });
     }
   });
   document.addEventListener("keydown", function (ev) {
-    var app = document.querySelector(".app.nav-open");
-    if (ev.key === "Escape" && app) {
-      drawer(false);
-      var btn = document.querySelector(".menu-btn");
-      if (btn) btn.focus();
+    if (ev.key === "Escape") {
+      if (popped) {
+        var b = popped.btn;
+        unpop();
+        b.focus();
+      } else if (layer) {
+        closeLayer();
+      }
+      return;
+    }
+    // "/" goes to the search box.
+    if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !typing(ev.target)) {
+      var q = document.querySelector(".top-search input");
+      if (q) {
+        ev.preventDefault();
+        q.focus();
+      }
     }
   });
   // Tabs: arrow keys, Home and End move between them and open the one
@@ -297,19 +415,20 @@
     var out = form.querySelector(".pick-count");
     if (out) out.textContent = String(n);
   });
-  // Repositories found by name, description or format.
+  // The home page's rows found by kind, format, and name or words of
+  // their description.
   function filterRepos() {
     var q = document.getElementById("repo-q");
+    if (!q) return;
     var f = document.getElementById("repo-format");
-    var tab = document.querySelector('.tabs.kinds .tab[aria-selected="true"]');
-    var k = tab ? tab.getAttribute("data-kind") : "";
-    if (!q || !f) return;
+    var kb = document.querySelector('#repo-filter .seg [aria-pressed="true"]');
+    var k = kb ? kb.getAttribute("data-kind") : "";
     var words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
     var shown = 0, all = 0;
-    document.querySelectorAll("table.repos tbody tr").forEach(function (tr) {
+    document.querySelectorAll("#repo-list tbody tr").forEach(function (tr) {
       all++;
       var text = (tr.getAttribute("data-find") || "").toLowerCase();
-      var ok = (!f.value || tr.getAttribute("data-format") === f.value) &&
+      var ok = (!f || !f.value || tr.getAttribute("data-format") === f.value) &&
         (!k || tr.getAttribute("data-kind") === k) &&
         words.every(function (w) { return text.indexOf(w) >= 0; });
       tr.hidden = !ok;
@@ -323,16 +442,24 @@
   document.addEventListener("input", function (ev) {
     if (ev.target.id === "repo-q" || ev.target.id === "repo-format") filterRepos();
   });
-  // Mirrors' sync states on the list follow the jobs: every 10 s while
-  // one runs, every minute otherwise, not while the tab is hidden. Only
-  // a cell whose state changed is touched, so nothing flickers and the
-  // filter stays as it is.
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest("#repo-filter .seg [data-kind]");
+    if (!b) return;
+    b.parentElement.querySelectorAll("[data-kind]").forEach(function (o) {
+      o.setAttribute("aria-pressed", o === b ? "true" : "false");
+    });
+    filterRepos();
+  });
+  // Mirrors' states on the home page follow their syncs: every 10 s
+  // while one runs, every minute otherwise, not while the tab is hidden.
+  // Only a cell whose state changed is touched, so nothing flickers and
+  // the filter stays as it is.
   document.addEventListener("DOMContentLoaded", function followSyncs() {
     if (!document.querySelector("td[data-sync]")) return;
     var timer = null;
     function later() {
       clearTimeout(timer);
-      var busy = document.querySelector("td[data-sync].st-run");
+      var busy = document.querySelector("td[data-sync] .state.run");
       timer = setTimeout(poll, busy ? 10000 : 60000);
     }
     function poll() {
@@ -344,40 +471,22 @@
           document.querySelectorAll("td[data-sync]").forEach(function (td) {
             var st = all[td.getAttribute("data-sync")];
             if (!st) return;
-            var key = [st.state, st.content, st.when, st.job, st.good].join("|");
+            var key = [st.state, st.text, st.href, st.link, st.contents].join("|");
             if (td.getAttribute("data-shown") === key) return;
             td.setAttribute("data-shown", key);
-            td.classList.remove("st-ok", "st-bad", "st-run");
-            if (st.state) td.classList.add("st-" + st.state);
-            var dot = document.createElement("span");
-            dot.className = "dot" + (st.state ? " dot-" + st.state : "");
-            dot.setAttribute("aria-hidden", "true");
-            var a = document.createElement("a");
-            a.href = "/jobs/" + st.job;
-            var at = document.createElement("span");
-            at.className = "nowrap";
-            at.textContent = st.when;
-            a.append(st.content + " ", at);
-            var parts = [dot, a];
-            if (st.cause) {
-              var why = document.createElement("div");
-              why.className = "muted small cause";
-              why.textContent = st.cause;
-              parts.push(why);
+            var said = document.createElement("span");
+            said.className = "state" + (st.state ? " " + st.state : "");
+            said.textContent = st.text;
+            var parts = [said];
+            if (st.link) {
+              var a = document.createElement("a");
+              a.href = st.href;
+              a.textContent = st.link;
+              parts.push(" ", a);
             }
             td.replaceChildren.apply(td, parts);
-            // Its Contents cell: when the last good sync ended.
-            var cell = td.parentElement && td.parentElement.querySelector("td.contents");
-            if (cell) {
-              if (st.good) {
-                var at2 = document.createElement("div");
-                at2.className = "muted small nowrap";
-                at2.textContent = st.good;
-                cell.replaceChildren("last good sync", at2);
-              } else {
-                cell.replaceChildren("no good sync yet");
-              }
-            }
+            var cell = td.parentElement && td.parentElement.querySelector("td[data-contents]");
+            if (cell) cell.textContent = st.contents;
           });
         })
         .catch(function () {})
@@ -468,7 +577,7 @@
       if (!box) {
         box = document.createElement("div");
         box.id = "answer-note";
-        box.className = "toast";
+        box.className = "answer-note";
         box.title = "Click to close";
         box.addEventListener("click", function () { box.remove(); });
         document.body.appendChild(box);
@@ -575,7 +684,16 @@
         t.removeAttribute("aria-selected");
       });
       tab.setAttribute("aria-selected", "true");
-      if (tab.parentElement.classList.contains("kinds")) filterRepos();
     }
   });
+
+  // == lane r: hosted, mirror, package ==
+
+  // == lane x: proxy, group ==
+
+  // == lane n: new repository, search ==
+
+  // == lane a: people, activity, server ==
+
+  // == C3: settings ==
 })();

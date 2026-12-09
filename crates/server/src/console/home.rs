@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The home page (`/`, and `/repos`): the repositories the viewer may
+//! read, each one's state in a sentence, and above them what needs the
+//! viewer of theirs ([`attention()`]); on a server without any, where to
+//! start.
+
+use pkgpod_engine::RepoInfo;
+
+use super::*;
+
+/// A repository's state on the home page: a sentence, its colour (ok,
+/// warn, run, bad; empty: none), and a link to see more (none when the
+/// link's words are empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sentence {
+    pub text: String,
+    pub state: &'static str,
+    pub href: String,
+    pub link: &'static str,
+}
+
+impl Sentence {
+    fn plain(text: impl Into<String>, state: &'static str) -> Sentence {
+        Sentence {
+            text: text.into(),
+            state,
+            href: String::new(),
+            link: "",
+        }
+    }
+
+    fn linked(
+        text: impl Into<String>,
+        state: &'static str,
+        href: String,
+        link: &'static str,
+    ) -> Sentence {
+        Sentence {
+            text: text.into(),
+            state,
+            href,
+            link,
+        }
+    }
+}
+
+/// A repository on the home page.
+pub struct HomeRow {
+    pub name: String,
+    pub format: String,
+    pub format_title: String,
+    /// hosted, mirror, proxy, group; and as the Kind column says it.
+    pub kind: String,
+    pub kind_title: &'static str,
+    /// Who may read it, as enforced: public, internal or private.
+    pub visibility: String,
+    /// Its description; a mirror without one, what it copies and how
+    /// often.
+    pub sub: String,
+    /// Its first address, to copy.
+    pub copy: String,
+    pub state: Sentence,
+    /// Its state follows its syncs on the page (a mirror whose storage
+    /// is online).
+    pub follow: bool,
+    /// How many packages, how many members; a mirror's or a proxy's size.
+    pub contents: String,
+}
+
+#[derive(Template)]
+#[template(path = "home.html")]
+pub(crate) struct HomePage {
+    pub(crate) s: Shell,
+    pub(crate) rows: Vec<HomeRow>,
+    /// The kinds in the list (kind, its tab's name, how many), for its
+    /// tabs.
+    pub(crate) kinds: Vec<(String, String, usize)>,
+    /// The formats in the list (id, title, how many), for its filter
+    /// when there are two or more.
+    pub(crate) formats: Vec<(String, String, usize)>,
+    /// Whether one is a mirror: the list links the mirrors' status.
+    pub(crate) mirrors: bool,
+}
+
+pub(crate) async fn home(st: St, v: Viewer, headers: HeaderMap) -> Response {
+    let s = v.shell("repos").await;
+    page(s, home_of(st, v, headers).await)
+}
+
+async fn home_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Response> {
+    let list = json_of(api::repos(State(app.clone()), v.who()).await)?;
+    let (c, host) = (v.caller.clone(), host_of(&headers));
+    let rows = api::blocking(&app, move |app| home_rows(app, &c, &list, &host)).await?;
+    let mut kinds: Vec<(String, String, usize)> = Vec::new();
+    let mut formats: Vec<(String, String, usize)> = Vec::new();
+    for r in &rows {
+        match kinds.iter_mut().find(|k| k.0 == r.kind) {
+            Some(k) => k.2 += 1,
+            None => kinds.push((r.kind.clone(), kind_tab(&r.kind), 1)),
+        }
+        match formats.iter_mut().find(|f| f.0 == r.format) {
+            Some(f) => f.2 += 1,
+            None => formats.push((r.format.clone(), r.format_title.clone(), 1)),
+        }
+    }
+    kinds.sort_by_key(|k| kind_rank(&k.0));
+    formats.sort_by_key(|f| f.1.to_lowercase());
+    Ok(render(&HomePage {
+        s: v.shell("repos").await,
+        mirrors: rows.iter().any(|r| r.kind == "mirror"),
+        rows,
+        kinds,
+        formats,
+    }))
+}
+
+/// The rows of `list` (the repositories as [`api::repos`] shows them
+/// to `c`), reached at `host`. Blocking: its database reads.
+fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<HomeRow>> {
+    let now = pkgpod_base::now();
+    let counts = app.engine.catalog_counts()?;
+    let cached = app.engine.cache_counts()?;
+    // Storages offline, and why (said to server admins).
+    let offline: HashMap<String, String> = app
+        .engine
+        .storage_list()?
+        .into_iter()
+        .filter_map(|s| Some((s.name, s.offline?)))
+        .collect();
+    let titles: HashMap<String, String> = app
+        .engine
+        .formats()
+        .map(|f| (f.id().to_string(), f.title().to_string()))
+        .collect();
+    let origin = serving_origin(app, host);
+    let mut rows = Vec::new();
+    for r in list.as_array().into_iter().flatten() {
+        let Ok(info) = app.engine.repo(&s(&r["name"])) else {
+            continue;
+        };
+        let (name, format) = (info.name.clone(), info.format.clone());
+        let mut sub = s(&r["settings"]["description"]);
+        let (mut state, contents) = match info.kind {
+            Kind::Hosted => (
+                hosted_sentence(r["updated"].as_i64(), &s(&r["updated_by"]), now),
+                count_words(&format, counts.get(&name).copied().unwrap_or(0)),
+            ),
+            Kind::Mirror => {
+                if sub.is_empty() {
+                    sub = mirror_blurb(app, c, &info);
+                }
+                mirror_row(app, c, &info, now)
+            }
+            Kind::Proxy => {
+                let (n, bytes, used) = cached.get(&name).copied().unwrap_or_default();
+                let kept = match n {
+                    0 => "nothing kept".to_string(),
+                    _ => format!("{} kept", crate::serving::human(bytes)),
+                };
+                (proxy_sentence(used, now), kept)
+            }
+            Kind::Group => {
+                // Those the viewer may see, and how many others.
+                let shown = strs(&r["settings"]["members"]);
+                let hidden = r["hidden"]["members"].as_u64().unwrap_or(0) as usize;
+                let n = shown.len() + hidden;
+                let members = match n {
+                    0 => "no members".to_string(),
+                    1 => "1 member".to_string(),
+                    n => format!("{n} members"),
+                };
+                (group_sentence(&shown, hidden), members)
+            }
+        };
+        let mut follow = info.kind == Kind::Mirror;
+        if offline.contains_key(&info.storage) {
+            follow = false;
+            state = if c.is_admin() {
+                Sentence::linked(
+                    "Storage offline",
+                    "bad",
+                    "/admin/server/storage".into(),
+                    "See why",
+                )
+            } else {
+                Sentence::plain("Storage offline, back when a server admin brings it", "bad")
+            };
+        }
+        rows.push(HomeRow {
+            copy: strs(&r["settings"]["urls"])
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{origin}/{name}/")),
+            format_title: titles
+                .get(&format)
+                .cloned()
+                .unwrap_or_else(|| format.clone()),
+            kind: info.kind.as_str().to_string(),
+            kind_title: kind_title(info.kind),
+            // As it is read: a group's as its least open member.
+            visibility: s(r.get("effective_visibility").unwrap_or(&r["visibility"])),
+            sub,
+            state,
+            follow,
+            contents,
+            format,
+            name,
+        });
+    }
+    Ok(rows)
+}
+
+/// A kind as the Kind column says it.
+fn kind_title(k: Kind) -> &'static str {
+    match k {
+        Kind::Hosted => "Hosted",
+        Kind::Mirror => "Mirror",
+        Kind::Proxy => "Proxy",
+        Kind::Group => "Group",
+    }
+}
+
+/// A hosted repository's state: when its current version was made and
+/// by whom.
+pub(crate) fn hosted_sentence(updated: Option<i64>, by: &str, now: i64) -> Sentence {
+    match updated {
+        None => Sentence::plain("Nothing uploaded yet", ""),
+        Some(t) if by.is_empty() => Sentence::plain(format!("Updated {}", since(t, now)), "ok"),
+        Some(t) => Sentence::plain(format!("Updated {} by {by}", since(t, now)), "ok"),
+    }
+}
+
+/// A proxy's state: when it last served what it keeps (`used`, 0:
+/// never).
+pub(crate) fn proxy_sentence(used: i64, now: i64) -> Sentence {
+    match used {
+        0 => Sentence::plain("Not used yet", ""),
+        t => Sentence::plain(format!("Used {}", since(t, now)), "ok"),
+    }
+}
+
+/// A group's state: the members it reads, in order, as far as the
+/// viewer may see them (`hidden` more it may not).
+pub(crate) fn group_sentence(shown: &[String], hidden: usize) -> Sentence {
+    let more = match hidden {
+        0 => String::new(),
+        n if shown.is_empty() => {
+            return Sentence::plain(
+                format!(
+                    "Reads {n} repositor{} you may not see",
+                    if n == 1 { "y" } else { "ies" }
+                ),
+                "",
+            );
+        }
+        n => format!(", and {n} more"),
+    };
+    let text = match shown {
+        [] => "Reads nothing yet".to_string(),
+        [one] => format!("Reads {one}"),
+        [rest @ .., last] => format!("Reads {}, then {last}", rest.join(", ")),
+    };
+    Sentence::plain(format!("{text}{more}"), "")
+}
+
+/// A mirror's state in a sentence, from its last sync `last` (with
+/// `warnings` as the viewer is shown them) and when it syncs `next`.
+pub(crate) fn mirror_sentence(
+    last: Option<&crate::jobs::Job>,
+    warnings: usize,
+    next: Option<&str>,
+    now: i64,
+) -> Sentence {
+    let Some(j) = last else {
+        return Sentence::plain(
+            match next {
+                Some(n) => format!("Not synced yet, first at {n}"),
+                None => "Not synced yet".into(),
+            },
+            "",
+        );
+    };
+    let job = format!("/jobs/{}", j.id);
+    let ended = since(j.finished.unwrap_or(j.created), now);
+    match j.state.as_str() {
+        "running" => Sentence::linked(
+            format!(
+                "Syncing, started {}",
+                since(j.started.unwrap_or(j.created), now)
+            ),
+            "run",
+            job,
+            "Watch",
+        ),
+        "queued" => Sentence::linked("Sync queued", "run", job, "Watch"),
+        "ok" if warnings > 0 => Sentence::linked(
+            format!(
+                "Up to date, {warnings} warning{}",
+                if warnings == 1 { "" } else { "s" }
+            ),
+            "warn",
+            job,
+            "See it",
+        ),
+        "ok" => Sentence::plain(
+            match next {
+                Some(n) => format!("Up to date, next at {n}"),
+                None => "Up to date".into(),
+            },
+            "ok",
+        ),
+        "cancelled" => Sentence::linked(format!("Sync cancelled {ended}"), "bad", job, "See why"),
+        "stopped" => Sentence::linked(
+            format!("Sync stopped with the server {ended}"),
+            "bad",
+            job,
+            "See why",
+        ),
+        _ => Sentence::linked(format!("Sync failed {ended}"), "bad", job, "See why"),
+    }
+}
+
+/// What a sync's report warns of: its warnings, and the upstream that
+/// published again while it ran.
+fn warning_count(report: &Value) -> usize {
+    report["warnings"].as_array().map_or(0, Vec::len)
+        + usize::from(report["reruns"].as_u64().unwrap_or(0) > 0)
+}
+
+/// Mirror `r`'s state ([`mirror_sentence`]) and its size, as of its
+/// last good sync, as caller `c` is shown them: the warnings to who
+/// is shown the sync whole ([`crate::jobs::whole_to`]). The home page's
+/// row and [`repo_syncs`] alike.
+pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sentence, String) {
+    let last = last_sync(app, r, None);
+    let good = match &last {
+        Some(j) if j.state == "ok" => last.clone(),
+        _ => last_sync(app, r, Some("ok")),
+    };
+    let size = good
+        .as_ref()
+        .and_then(|j| j.report["measure"]["tree_bytes"].as_u64())
+        .map(crate::serving::human)
+        .unwrap_or_default();
+    let warnings = last
+        .as_ref()
+        .filter(|j| j.state == "ok" && crate::jobs::whole_to(app, c, r, &j.kind))
+        .map_or(0, |j| warning_count(&j.report));
+    let next = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
+    (
+        mirror_sentence(last.as_ref(), warnings, next.as_deref(), now),
+        size,
+    )
+}
+
+/// When a schedule runs next, as short as it can be said from `now`:
+/// `18:00` today, `Thu 04:00` within the week, else the date.
+fn next_words(t: &jiff::ZonedDateTime, now: i64) -> String {
+    let today = jiff::Timestamp::from_second(now)
+        .map(|n| n.to_zoned_datetime(t.time_zone().clone()).date())
+        .ok();
+    let days = today.map_or(i64::MAX, |d| (t.date() - d).get_days() as i64);
+    match days {
+        0 => t.strftime("%H:%M").to_string(),
+        1..=6 => t.strftime("%a %H:%M").to_string(),
+        _ => t.strftime("%Y-%m-%d %H:%M").to_string(),
+    }
+}
+
+/// A mirror's line under its name when it has no description: the host
+/// it copies (to who may see its upstream, [`crate::serving::sees_upstream`])
+/// and how often.
+fn mirror_blurb(app: &App, c: &Caller, r: &RepoInfo) -> String {
+    let host = if crate::serving::sees_upstream(app, c, r) {
+        crate::serving::mirrors::upstream_host(r, r.setting_str("source").trim())
+    } else {
+        String::new()
+    };
+    let what = match host.as_str() {
+        "" => "Mirror".to_string(),
+        h => format!("Copy of {h}"),
+    };
+    match r.setting_str("schedule").trim() {
+        "" => format!("{what}, synced when asked"),
+        e => format!("{what}, {}", cron_words(e)),
+    }
+}
+
+/// A schedule in words: `every 6 h`, `every day at 04:00`, `every
+/// Monday at 04:00`, `every 15 min`; one it does not say plainly, as
+/// written.
+pub(crate) fn cron_words(expr: &str) -> String {
+    let e = expr.trim();
+    if crate::jobs::cron::Cron::parse(e).is_err() {
+        return e.to_string();
+    }
+    let e5 = match e {
+        "@hourly" => "0 * * * *",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        e => e,
+    };
+    let num = |s: &str, hi: u32| s.parse::<u32>().ok().filter(|v| *v <= hi);
+    let step = |s: &str, of: u32| {
+        s.strip_prefix("*/")
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n > 0 && of.is_multiple_of(*n))
+    };
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let f: Vec<&str> = e5.split_whitespace().collect();
+    match f[..] {
+        [m, "*", "*", "*", "*"] if num(m, 59).is_some() => "every hour".into(),
+        [m, "*", "*", "*", "*"] if step(m, 60).is_some() => match step(m, 60) {
+            Some(1) => "every minute".into(),
+            Some(n) => format!("every {n} min"),
+            None => e.to_string(),
+        },
+        [m, h, "*", "*", "*"] if num(m, 59).is_some() && step(h, 24).is_some() => {
+            match step(h, 24) {
+                Some(1) => "every hour".into(),
+                Some(n) => format!("every {n} h"),
+                None => e.to_string(),
+            }
+        }
+        [m, h, "*", "*", dow] => match (num(m, 59), num(h, 23)) {
+            (Some(m), Some(h)) if dow == "*" => format!("every day at {h:02}:{m:02}"),
+            (Some(m), Some(h)) => match num(dow, 7) {
+                Some(d) => format!("every {} at {h:02}:{m:02}", DAYS[d as usize % 7]),
+                None => e.to_string(),
+            },
+            _ => e.to_string(),
+        },
+        _ => e.to_string(),
+    }
+}
+
+/// The mirrors' states the viewer may read, by name ([`mirror_row`]),
+/// for the home page to follow without reloading.
+pub(crate) async fn repo_syncs(State(app): St, v: Viewer) -> Result<Response> {
+    let c = v.caller.clone();
+    let out = api::blocking(&app, move |app| {
+        let now = pkgpod_base::now();
+        let mut out = serde_json::Map::new();
+        for r in app.engine.repos()? {
+            if r.kind != Kind::Mirror || crate::serving::role(app, &c, &r).is_none() {
+                continue;
+            }
+            let (st, size) = mirror_row(app, &c, &r, now);
+            out.insert(
+                r.name.clone(),
+                json!({"text": st.text, "state": st.state, "href": st.href, "link": st.link, "contents": size}),
+            );
+        }
+        Ok(Value::Object(out))
+    })
+    .await?;
+    let mut r = axum::Json(out).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_in_words() {
+        assert_eq!(cron_words("0 */6 * * *"), "every 6 h");
+        assert_eq!(cron_words("15 */1 * * *"), "every hour");
+        assert_eq!(cron_words("0 4 * * *"), "every day at 04:00");
+        assert_eq!(cron_words("30 18 * * 1"), "every Monday at 18:30");
+        assert_eq!(cron_words("0 3 * * 7"), "every Sunday at 03:00");
+        assert_eq!(cron_words("@daily"), "every day at 00:00");
+        assert_eq!(cron_words("@hourly"), "every hour");
+        assert_eq!(cron_words("*/15 * * * *"), "every 15 min");
+        // Not said plainly: as written.
+        assert_eq!(cron_words("0 */5 * * *"), "0 */5 * * *");
+        assert_eq!(cron_words("0 4,16 * * *"), "0 4,16 * * *");
+        assert_eq!(cron_words("0 4 1 * *"), "0 4 1 * *");
+        assert_eq!(cron_words(" not a schedule "), "not a schedule");
+    }
+
+    fn job(state: &str, started: i64, finished: Option<i64>) -> crate::jobs::Job {
+        crate::jobs::Job {
+            id: 7,
+            repo: "hello".into(),
+            kind: "sync".into(),
+            state: state.into(),
+            actor: "scheduler".into(),
+            retry_of: None,
+            created: started,
+            started: Some(started),
+            finished,
+            summary: String::new(),
+            report: Value::Null,
+        }
+    }
+
+    #[test]
+    fn rows_in_a_sentence() {
+        let now = 1_000_000;
+        let s = |x: Sentence| (x.text, x.state, x.link);
+        assert_eq!(
+            s(hosted_sentence(Some(now - 7200), "ci-bot", now)),
+            ("Updated 2 h ago by ci-bot".into(), "ok", "")
+        );
+        assert_eq!(hosted_sentence(None, "", now).text, "Nothing uploaded yet");
+        assert_eq!(
+            s(proxy_sentence(now - 300, now)),
+            ("Used 5 min ago".into(), "ok", "")
+        );
+        assert_eq!(proxy_sentence(0, now).text, "Not used yet");
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            group_sentence(&names(&["a", "b"]), 0).text,
+            "Reads a, then b"
+        );
+        assert_eq!(
+            group_sentence(&names(&["a", "b", "c"]), 0).text,
+            "Reads a, b, then c"
+        );
+        assert_eq!(
+            group_sentence(&names(&["a"]), 2).text,
+            "Reads a, and 2 more"
+        );
+        assert_eq!(
+            group_sentence(&[], 1).text,
+            "Reads 1 repository you may not see"
+        );
+        assert_eq!(group_sentence(&[], 0).text, "Reads nothing yet");
+
+        let failed = mirror_sentence(
+            Some(&job("failed", now - 11000, Some(now - 10800))),
+            0,
+            None,
+            now,
+        );
+        assert_eq!(
+            s(failed.clone()),
+            ("Sync failed 3 h ago".into(), "bad", "See why")
+        );
+        assert_eq!(failed.href, "/jobs/7");
+        let running = mirror_sentence(Some(&job("running", now - 720, None)), 0, None, now);
+        assert_eq!(
+            s(running),
+            ("Syncing, started 12 min ago".into(), "run", "Watch")
+        );
+        let warned = mirror_sentence(
+            Some(&job("ok", now - 900, Some(now - 600))),
+            1,
+            Some("18:00"),
+            now,
+        );
+        assert_eq!(
+            s(warned),
+            ("Up to date, 1 warning".into(), "warn", "See it")
+        );
+        let next = mirror_sentence(
+            Some(&job("ok", now - 900, Some(now - 600))),
+            0,
+            Some("18:00"),
+            now,
+        );
+        assert_eq!(s(next), ("Up to date, next at 18:00".into(), "ok", ""));
+        let ok = mirror_sentence(Some(&job("ok", now - 900, Some(now - 600))), 0, None, now);
+        assert_eq!(ok.text, "Up to date");
+        assert_eq!(mirror_sentence(None, 0, None, now).text, "Not synced yet");
+        assert_eq!(
+            warning_count(&json!({"warnings": ["a", "b"], "reruns": 1})),
+            3
+        );
+    }
+}

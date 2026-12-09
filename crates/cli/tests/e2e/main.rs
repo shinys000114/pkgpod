@@ -14,6 +14,7 @@ mod conan;
 mod conda;
 mod console;
 mod console_admin;
+mod console_home;
 mod console_new;
 mod console_proxy;
 mod console_repo;

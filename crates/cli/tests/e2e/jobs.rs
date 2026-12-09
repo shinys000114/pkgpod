@@ -1236,23 +1236,27 @@ fn deb_mirror_of_a_hosted_repository() {
     let page = logs.text(&format!("/jobs/{failed}"));
     let offered = page.contains("1 file(s) gone upstream</h2>") && page.contains("Allow these");
     assert!(offered, "{page}");
-    // The list names each mirror's last sync and links its job; the
-    // states it follows without reloading say the same.
+    // The list says each mirror's last sync in a sentence and links a
+    // failed one's job; the states it follows without reloading say the
+    // same.
     let list = logs.text("/repos");
-    let named = list.contains(&format!("<a href=\"/jobs/{failed}\">sync failed · "));
+    let named = list.contains("<span class=\"state bad\">Sync failed ")
+        && list.contains(&format!("</span> <a href=\"/jobs/{failed}\">See why</a>"));
     assert!(named, "{list}");
-    let ok = list.contains("<a href=\"/jobs/") && list.contains(">synced · ");
-    assert!(ok, "{list}");
+    assert!(list.contains("\">Up to date"), "{list}");
     let syncs: Value = serde_json::from_str(&logs.text("/c/repos/syncs")).unwrap();
     assert_eq!(syncs["mir2"]["state"], "bad", "{syncs}");
-    assert_eq!(syncs["mir2"]["job"], failed, "{syncs}");
-    let when = syncs["mir"]["when"].as_str().unwrap();
-    let ok = syncs["mir"]["content"] == "synced ·" && when.len() == 16;
+    assert_eq!(syncs["mir2"]["href"], format!("/jobs/{failed}"), "{syncs}");
+    let failed_text = syncs["mir2"]["text"].as_str().unwrap();
+    assert!(failed_text.starts_with("Sync failed "), "{syncs}");
+    let ok = syncs["mir"]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Up to date");
     assert!(ok, "{syncs}");
-    // The Contents cell follows as well: when the last good sync ended
+    // The Contents cell follows as well: the size of the last good sync
     // (none for mir2, whose only sync failed).
-    assert_eq!(syncs["mir"]["good"], when, "{syncs}");
-    assert!(syncs["mir2"]["good"].is_null(), "{syncs}");
+    assert_eq!(syncs["mir2"]["contents"], "", "{syncs}");
     assert!(syncs.get("ppa").is_none(), "{syncs}");
     let allowed = logs.send(&format!("/c/jobs/{failed}/allow-missing"), &[]);
     assert!(allowed.contains("Allowed 1 file(s)"), "{allowed}");

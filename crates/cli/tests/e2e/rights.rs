@@ -695,11 +695,18 @@ fn visibility_surface_console_shows_how_it_is_read() {
         ("tools", &[]),
         ("pkgs", &["group", "internal"]),
     ] {
-        let row = tags(&index, &format!("href=\"/r/{r}\">"), "</div>");
-        assert_eq!(row, want, "{r}");
+        // The list's row: its visibility by its name, its kind in a
+        // column of its own.
+        let shown: Vec<&str> = want.iter().copied().filter(|t| *t != "group").collect();
+        let row = tags(&index, &format!("href=\"/r/{r}\">"), "</td>");
+        assert_eq!(row, shown, "{r}");
         let head = tags(&con.page(&format!("/r/{r}")), "<h1>", "</h1>");
         assert_eq!(head, want, "{r}");
     }
+    assert!(
+        index.contains("<span class=\"kind\">Group</span>"),
+        "{index}"
+    );
     let form = con.page("/r/pkgs/settings");
     let own =
         form.contains("<option selected>public</option>") && !form.contains("name=\"public\"");

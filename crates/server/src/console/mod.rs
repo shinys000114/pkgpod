@@ -30,10 +30,11 @@ use crate::{App, Error, Result};
 type St = State<Arc<App>>;
 
 mod account;
+mod attention;
 mod forms;
+mod home;
 pub(crate) mod login;
 mod mirrors;
-mod overview;
 mod package;
 mod packages;
 mod people;
@@ -57,10 +58,11 @@ mod usage;
 mod versions;
 
 pub(crate) use account::*;
+pub(crate) use attention::*;
 pub(crate) use forms::*;
+pub(crate) use home::*;
 pub(crate) use login::*;
 pub(crate) use mirrors::*;
-pub(crate) use overview::*;
 pub(crate) use package::*;
 pub(crate) use packages::*;
 pub(crate) use people::*;
@@ -108,8 +110,8 @@ fn js_path() -> &'static str {
 
 pub fn router() -> Router<Arc<App>> {
     Router::new()
-        .route("/", get(overview_page))
-        .route("/repos", get(index))
+        .route("/", get(home))
+        .route("/repos", get(home))
         .route("/mirrors", get(mirrors_page))
         .route("/new", get(new_repo_page))
         .route("/login", get(login_page).post(login))
@@ -276,7 +278,7 @@ pub struct Viewer {
     caller: Caller,
     s: Shell,
     app: Arc<App>,
-    /// What needs the viewer ([`attention`]), read once, when a page's
+    /// What needs the viewer ([`attention()`]), read once, when a page's
     /// frame is first drawn (never for a part, a poll or a change).
     attn: std::sync::OnceLock<Vec<Notice>>,
 }
@@ -291,8 +293,9 @@ pub struct Shell {
     pub js: &'static str,
     pub section: &'static str,
     pub version: &'static str,
-    /// What needs the viewer, worst first: the sidebar's box, the top
-    /// bar's count, the Overview's card.
+    /// What needs the viewer, worst first: the server's in the band
+    /// under the top bar, the rest on the home page and in the bell's
+    /// count ([`Notice::wide`]).
     pub attention: Vec<Notice>,
 }
 
@@ -310,39 +313,42 @@ impl Shell {
         }
     }
 
-    /// The section's name, as the sidebar and the top bar say it.
-    pub fn title(&self) -> &'static str {
-        section_title(self.section)
+    /// The top bar's entry of the section: repos, activity, people,
+    /// server; none for the viewer's own pages and search.
+    pub fn nav(&self) -> &'static str {
+        match self.section {
+            "repos" | "mirrors" => "repos",
+            "jobs" | "schedules" => "activity",
+            "people" => "people",
+            "server" => "server",
+            _ => "",
+        }
     }
 
-    /// Whether something that needs the viewer is bad (not a warning).
-    pub fn attention_bad(&self) -> bool {
-        self.attention.iter().any(|n| n.level == "bad")
+    /// Where Activity leads: every job to a server admin, the mirrors'
+    /// schedules to others.
+    pub fn activity_href(&self) -> &'static str {
+        if self.admin {
+            "/admin/server/jobs"
+        } else {
+            "/schedules"
+        }
     }
 
-    /// The first few of [`Shell::attention`], for the sidebar.
-    pub fn attention_first(&self) -> &[Notice] {
-        &self.attention[..self.attention.len().min(SIDE_NOTICES)]
+    /// What needs the viewer of its repositories or its own: the home
+    /// page's list, the bell's count.
+    pub fn strip(&self) -> Vec<&Notice> {
+        self.attention.iter().filter(|n| !n.wide).collect()
     }
-}
 
-/// At most this many notices in the sidebar; the Overview has all.
-const SIDE_NOTICES: usize = 4;
+    /// What of the server needs the viewer: the band on every page.
+    pub fn band(&self) -> Vec<&Notice> {
+        self.attention.iter().filter(|n| n.wide).collect()
+    }
 
-/// A section's name, as the sidebar says it.
-pub(crate) fn section_title(section: &str) -> &'static str {
-    match section {
-        "overview" => "Overview",
-        "repos" => "Repositories",
-        "mirrors" => "Mirrors",
-        "search" => "Search",
-        "jobs" => "Syncs & jobs",
-        "schedules" => "Schedules",
-        "people" => "Users & teams",
-        "teams" => "Teams",
-        "account" => "Account & tokens",
-        "server" => "Server",
-        _ => "pkgpod",
+    /// Whether something in the band is bad (not a warning).
+    pub fn band_bad(&self) -> bool {
+        self.band().iter().any(|n| n.level == "bad")
     }
 }
 
@@ -549,17 +555,6 @@ mod tests {
         assert_eq!(panicked(), "internal error");
     }
 
-    #[test]
-    fn addresses_break_between_path_segments() {
-        assert_eq!(
-            url_pieces("https://mirror.example.org/ubuntu-ports/"),
-            ["https://mirror.example.org/", "ubuntu-ports/"]
-        );
-        assert_eq!(url_pieces("http://h.example"), ["http://h.example"]);
-        assert_eq!(url_pieces("/team/ppa/"), ["/", "team/", "ppa/"]);
-        assert_eq!(url_pieces(""), [""]);
-    }
-
     /// The AGPL asks a server used over a network to offer its source:
     /// every console page links to it, beside the version.
     #[test]
@@ -573,25 +568,25 @@ mod tests {
         assert!(html.contains(&link), "no source link in:\n{html}");
     }
 
-    /// The frame: the menu by role, what needs the viewer in the sidebar
-    /// and the top bar, a drawer button for narrow screens, a search
-    /// box; no inline style or script (the CSP refuses them).
+    /// The frame: the top bar's menu by role with the section marked, a
+    /// search box, the bell counting what needs the viewer of its
+    /// repositories, the server's matters in a band, the name menu; no
+    /// inline style or script (the CSP refuses them).
     #[test]
     fn frame_menus_and_attention() {
-        let notice = Notice {
-            tag: "mirror",
-            level: "bad",
-            subject: "hello".into(),
+        let notice = |wide: bool, level: &'static str, subject: &str| Notice {
+            level,
+            subject: subject.into(),
             text: "sync failed 2 min ago".into(),
-            short: "sync failed".into(),
             href: "/jobs/7".into(),
-            action: "Open job",
+            action: "See why",
+            wide,
         };
-        let frame = |admin: bool, attention: Vec<Notice>| {
+        let frame = |admin: bool, section: &'static str, attention: Vec<Notice>| {
             let s = Shell {
                 user: "ann".into(),
                 admin,
-                section: "repos",
+                section,
                 attention,
                 ..Shell::anon()
             };
@@ -603,28 +598,63 @@ mod tests {
             .render()
             .unwrap()
         };
-        let admin = frame(true, vec![notice.clone()]);
+        let admin = frame(
+            true,
+            "repos",
+            vec![
+                notice(false, "bad", "hello"),
+                notice(true, "warn", "Signing key main"),
+            ],
+        );
         for want in [
-            "<aside class=\"side\">",
-            "href=\"/repos\" aria-current=\"page\"",
-            "href=\"/admin/server/jobs\"",
-            "href=\"/admin/server\"",
-            "class=\"menu-btn\"",
+            "<header class=\"top\">",
+            "<a href=\"/\" aria-current=\"page\">Repositories</a>",
+            "<a href=\"/admin/server/jobs\">Activity</a>",
+            "<a href=\"/admin/people\">People</a>",
+            "<a href=\"/admin/server\">Server</a>",
             "<form class=\"top-search\" method=\"get\" action=\"/search\"",
-            "<b>Repositories</b>",
-            "Needs attention · 1",
-            "<a class=\"attn-bad\" href=\"/jobs/7\">hello sync failed</a>",
-            "<a class=\"attn-pill bad\" href=\"/#attention\">1 needs attention</a>",
+            "<a class=\"bell\" href=\"/#attention\"",
+            "<span>1</span></a>",
+            "<div class=\"band\" role=\"status\"><p><b>Signing key main</b>",
+            "data-pop=\"me-menu\"",
+            "<a href=\"/account\">My account</a>",
+            "<a href=\"/account#tokens\">My tokens</a>",
+            "hx-post=\"/logout\"",
+            "class=\"item theme-switch\"",
         ] {
             assert!(admin.contains(want), "{want}: {admin}");
         }
-        let user = frame(false, Vec::new());
-        assert!(user.contains("href=\"/teams\""), "{user}");
-        for not in ["/admin/", "Needs attention", "attn-pill"] {
+        // What is a repository's is on the home page, not in the band.
+        assert!(!admin.contains("<b>hello</b>"), "{admin}");
+        let user = frame(false, "schedules", Vec::new());
+        for want in [
+            "<a href=\"/schedules\" aria-current=\"page\">Activity</a>",
+            "<a href=\"/teams\">Teams</a>",
+        ] {
+            assert!(user.contains(want), "{want}: {user}");
+        }
+        for not in [
+            "/admin/",
+            "class=\"bell\"",
+            "class=\"band",
+            "menu-btn",
+            "class=\"side\"",
+        ] {
             assert!(!user.contains(not), "{not}: {user}");
         }
-        for page in [&admin, &user] {
+        let bad = frame(true, "server", vec![notice(true, "bad", "disk /srv")]);
+        assert!(bad.contains("<div class=\"band bad\""), "{bad}");
+        assert!(bad.contains("<a href=\"/admin/server\" aria-current=\"page\">Server</a>"));
+        for page in [&admin, &user, &bad] {
             assert!(!page.contains(" style=") && !page.contains("<script>"));
+            // No handler attribute (onclick=, onload=, ...).
+            let handler = page.match_indices(" on").any(|(i, _)| {
+                let rest = &page[i + 3..];
+                let word = rest.trim_start_matches(|c: char| c.is_ascii_lowercase());
+                word.len() < rest.len() && word.starts_with('=')
+            });
+            assert!(!handler, "{page}");
+            assert!(page.contains("</script>\n<script src=\""));
         }
     }
 

@@ -1120,7 +1120,7 @@ fn console_errors_stay_in_place() {
             st == 404
                 && ty.starts_with("text/html")
                 && body.contains(says)
-                && body.contains("<aside class=\"side\">"),
+                && body.contains("<header class=\"top\">"),
             "{p}: {st} {ty} {body}"
         );
     }
@@ -1152,7 +1152,7 @@ fn console_errors_stay_in_place() {
         "/new",
     ] {
         let (st, ty, body) = page(&rd, p);
-        let framed = ty.starts_with("text/html") && body.contains("<aside class=\"side\">");
+        let framed = ty.starts_with("text/html") && body.contains("<header class=\"top\">");
         assert!(st == 403 && framed, "{p}: {st} {ty} {body}");
     }
     // A label named twice: the second says so beside the form; the
@@ -1679,12 +1679,13 @@ fn console_copy_access_usage_and_glance() {
     );
 }
 
-/// The Overview at `/` and the repository list at `/repos`, for a
-/// server admin and for a user who reads only some repositories: each
-/// sees what is theirs to see, and every page's frame says what needs
-/// them (a mirror's failed sync, a token about to end).
+/// The home page at `/` (and `/repos`), for a server admin and for a
+/// user who reads only some repositories: each sees what is theirs to
+/// see, its kinds and formats to filter by, a sentence of each one's
+/// state, and above them what needs them (a mirror's failed sync, a
+/// token about to end); every page's bell counts it.
 #[test]
-fn console_overview_and_repos_for_an_admin_and_a_user() {
+fn console_home_for_an_admin_and_a_user() {
     let s = Server::start();
     s.add_repo("web files");
     s.cli_upload_text("hello.txt", "hello", "web");
@@ -1706,42 +1707,41 @@ fn console_overview_and_repos_for_an_admin_and_a_user() {
         assert_eq!(st, 200, "{p}: {body}");
         body
     };
-    // A server admin: every mirror, the disks, the new versions.
+    // A server admin: every repository, both failed syncs.
     let home = page(&boss, "/");
     for want in [
-        "href=\"/\" aria-current=\"page\"",
-        "<h1>Overview</h1>",
-        "Today (UTC): ",
+        "<a href=\"/\" aria-current=\"page\">Repositories</a>",
+        "<h1>Repositories</h1>",
         "id=\"attention\"",
         "<b>mir</b> sync failed",
         "<b>hid</b> sync failed",
-        "<h2>Mirrors</h2>",
-        "<h2>Storage</h2>",
-        "href=\"/r/web?tab=versions\">web @",
-        "href=\"/new\"",
+        "<a class=\"bell\" href=\"/#attention\"",
+        "<span>2</span></a>",
+        "<a class=\"btn primary\" href=\"/new\">New repository</a>",
         "action=\"/search\"",
+        "data-kind=\"\" aria-pressed=\"true\">All<small>3</small>",
+        "data-kind=\"hosted\" aria-pressed=\"false\">Hosted<small>1</small>",
+        "data-kind=\"mirror\" aria-pressed=\"false\">Mirrors<small>2</small>",
+        "id=\"repo-format\"",
+        "<option value=\"deb\">",
+        "data-sync=\"hid\"",
+        "<span class=\"state bad\">Sync failed ",
+        ">See why</a>",
+        "<span class=\"state ok\">Updated ",
+        "<td class=\"num hide-s\" data-contents>1 file</td>",
+        "class=\"copyx\" data-copy=\"",
+        "<a href=\"/mirrors\">Mirror status</a>",
     ] {
         assert!(home.contains(want), "{want}: {home}");
     }
+    // The same list at /repos.
     let list = page(&boss, "/repos");
-    for want in [
-        "href=\"/repos\" aria-current=\"page\"",
-        "data-kind=\"\" aria-selected=\"true\">All <span class=\"count\">3</span>",
-        "data-kind=\"hosted\">Hosted <span class=\"count\">1</span>",
-        "data-kind=\"mirror\">Mirrors <span class=\"count\">2</span>",
-        "data-sync=\"hid\"",
-        ">sync failed · <span class=\"nowrap\">",
-        "no good sync yet",
-        "<span class=\"copy-src\" hidden>",
-        "<a class=\"button small\" href=\"/r/web\">Open</a>",
-    ] {
-        assert!(list.contains(want), "{want}: {list}");
-    }
-    // The frame of any page names what needs the viewer.
+    assert!(list.contains("data-sync=\"hid\""), "{list}");
+    // Any page's bell counts what needs the viewer; the list is home's.
     let search = page(&boss, "/search");
-    let told = search.contains("Needs attention · ")
-        && search.contains(">mir sync failed</a>")
-        && search.contains("need attention</a>");
+    let told = search.contains("<a class=\"bell\" href=\"/#attention\"")
+        && search.contains("<span>2</span></a>")
+        && !search.contains("id=\"attention\"");
     assert!(told, "{search}");
     // A plain user: the repositories it reads, its own token; nothing of
     // the server's, nor of a mirror it does not read.
@@ -1749,31 +1749,28 @@ fn console_overview_and_repos_for_an_admin_and_a_user() {
     for want in [
         "<b>mir</b> sync failed",
         "<b>laptop</b> your token ends in 3 days",
-        "href=\"/r/web?tab=versions\">web @",
-        "href=\"/teams\"",
+        "href=\"/r/web\"",
+        "href=\"/r/mir\"",
+        "data-kind=\"mirror\" aria-pressed=\"false\">Mirrors<small>1</small>",
+        "<a href=\"/schedules\">Activity</a>",
+        "<a href=\"/teams\">Teams</a>",
+        // Its upstream is not the reader's to see.
+        "<span class=\"sub\">Mirror, synced when asked</span>",
     ] {
         assert!(home.contains(want), "{want}: {home}");
     }
     let list = page(&ann, "/repos");
-    for want in [
-        "href=\"/r/web\"",
-        "href=\"/r/mir\"",
-        "data-kind=\"mirror\">Mirrors <span class=\"count\">1</span>",
-    ] {
-        assert!(list.contains(want), "{want}: {list}");
-    }
     let account = page(&ann, "/account");
-    let told = account.contains("Needs attention · 2") && account.contains("2 need attention");
-    assert!(told, "{account}");
+    assert!(account.contains("<span>2</span></a>"), "{account}");
+    assert!(account.contains("id=\"tokens\""), "{account}");
     for (p, body) in [("/", &home), ("/repos", &list), ("/account", &account)] {
         for not in [
             "<b>hid</b>",
             "/r/hid",
             "data-sync=\"hid\"",
-            "hid sync failed",
             "/admin/",
-            "<h2>Storage</h2>",
-            "href=\"/new\"",
+            "href=\"/new",
+            "127.0.0.1:9/",
         ] {
             assert!(!body.contains(not), "{p}: {not}: {body}");
         }
@@ -1781,9 +1778,9 @@ fn console_overview_and_repos_for_an_admin_and_a_user() {
 }
 
 /// The console's frame and stylesheet: a dark theme (the system's, or
-/// as chosen), a drawer menu below 900px and pages that fit a phone; no
-/// page loads a script or a style from another origin, nor has one
-/// inline (the CSP would refuse it).
+/// as chosen), the top bar's menu a row that scrolls below 820px, and
+/// pages that fit a phone; no page loads a script or a style from
+/// another origin, nor has one inline (the CSP would refuse it).
 #[test]
 fn console_frame_dark_phone_and_one_origin() {
     let s = Server::start();
@@ -1812,12 +1809,18 @@ fn console_frame_dark_phone_and_one_origin() {
         "@media (prefers-color-scheme: dark)",
         ":root:not([data-theme=\"light\"])",
         ":root[data-theme=\"dark\"]",
-        "@media (max-width: 900px)",
-        ".app.nav-open .side",
+        "@media (max-width: 820px)",
+        ".top .nav { order: 3; width: 100%; overflow-x: auto; }",
         "@media (max-width: 600px)",
         "@media (max-width: 640px)",
+        "/* == legacy: pages not yet migrated ==",
+        "/* == lane r: hosted, mirror, package == */",
+        "/* == C3: settings == */",
     ] {
         assert!(style.contains(want), "{want} not in the stylesheet");
+    }
+    for not in [".app.nav-open", ".menu-btn", ".side "] {
+        assert!(!style.contains(not), "{not} in the stylesheet");
     }
     for not in ["@import", "url(", "//"] {
         let found = style
@@ -1826,7 +1829,17 @@ fn console_frame_dark_phone_and_one_origin() {
         assert!(found.is_none(), "{not}: {found:?}");
     }
     let script = fetch(&js);
-    assert!(script.contains("nav-open") && !script.contains("://"));
+    for want in [
+        "data-drawer",
+        "data-modal",
+        "data-pop",
+        "pkgpod-toast",
+        "button.copyx",
+        "// == lane a",
+    ] {
+        assert!(script.contains(want), "{want} not in the script");
+    }
+    assert!(!script.contains("nav-open") && !script.contains("://"));
     let anon = reqwest::blocking::Client::new();
     let login = anon.get(format!("{}/login", s.api)).send().unwrap();
     let login = (login.headers().clone(), login.text().unwrap());
@@ -1876,7 +1889,7 @@ fn console_frame_dark_phone_and_one_origin() {
         }
         if p != "/login" {
             assert!(
-                html.contains("class=\"menu-btn\" aria-controls=\"menu\""),
+                html.contains("<header class=\"top\">") && !html.contains("menu-btn"),
                 "{p}"
             );
         }
@@ -2426,10 +2439,10 @@ fn console_mirror_status_hides_the_upstream_path_from_anonymous_viewers() {
     let boss = Console::admin(&s, "boss");
     let list = boss.text("/mirrors");
     assert!(list.contains(&format!(">{acme}</td>")), "{list}");
-    // The Overview's Mirrors card leads there.
+    // The home page leads there.
     let home = reader.text("/");
     assert!(
-        home.contains("<a class=\"hint\" href=\"/mirrors\">Status</a>"),
+        home.contains("<a href=\"/mirrors\">Mirror status</a>"),
         "{home}"
     );
 }

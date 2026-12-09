@@ -46,7 +46,7 @@ fn put_back(s: &Server, objects: &[Object]) {
 
 /// A garbage collection is kept as the last run, with what it removed
 /// and who ran it; a dry run is none. One a broken version stops is
-/// kept failed, with why, and the console's overview shows it so; one
+/// kept failed, with why, and the console's Server page shows it so; one
 /// that goes well after keeps when the last one failed.
 #[test]
 fn runs_gc_kept_failed_or_not() {

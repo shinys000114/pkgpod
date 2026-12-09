@@ -243,7 +243,7 @@ fn files_proxy_shared_and_grouped() {
     );
     // The repository list says what a proxy keeps and a group reads.
     let home = Browser::admin(&s, "ops", "ops-password").page("/repos");
-    assert!(home.contains(" files kept · "), "{home}");
+    assert!(home.contains(" kept</td>"), "{home}");
     assert!(home.contains("2 members"), "{home}");
 }
 
