@@ -43,7 +43,7 @@ pub(crate) const JOBS_PAGE: usize = 100;
 
 /// Every repository's syncs and imports, filtered, newest first.
 pub(crate) async fn server_jobs(st: St, v: Viewer, f: Query<crate::jobs::Filter>) -> Response {
-    let s = v.shell("jobs").await;
+    let s = v.shell("server").await;
     page(s, server_jobs_of(st, v, f).await)
 }
 
@@ -86,7 +86,7 @@ async fn server_jobs_of(
         .collect::<Vec<_>>()
         .join("&");
     Ok(render(&ServerJobsPage {
-        s: v.shell("jobs").await,
+        s: v.shell("server").await,
         tab: "jobs",
         data_dir: app.cfg.data_dir.display().to_string(),
         management: app.cfg.listen.clone(),

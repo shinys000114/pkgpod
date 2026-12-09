@@ -494,7 +494,7 @@ the CI examples in the console. By default that is the address each
 request names (its `Host`, and the scheme a proxy reports in
 `X-Forwarded-Proto`), which is right for whoever asks but is only
 what the request says. Set the public address once (a server setting, kept with the others
-in the database: the console's Server page, Listeners & hosts, or the
+in the database: the console's Server page, Addresses, or the
 CLI) and it is named whatever a request says; these answers are never
 kept by caches (`no-store`):
 
@@ -677,7 +677,7 @@ without its files. `--empty` takes it anyway (API: `"empty": true`),
 and the repositories start without their files.
 `storage delete` refuses a storage that holds repositories; `main`
 cannot be removed. The console's Server page, Storage, counts what
-each repository takes (Storage use).
+each repository takes (Disk use by repository).
 
 Changing a storage's path does not move its files. To move one: stop the
 server, move the directory with its mark, start the server and run
@@ -1763,8 +1763,8 @@ What tells you how the server is doing:
   collection), each change at once, the same state again once a day
   at most, to a chat or push hook without Prometheus
   ([Webhooks](usage/README.md#webhooks));
-- the console's Server page and the server's log ([Logs and the
-  Status tab](#logs-and-the-status-tab)), the audit log ([The audit
+- the console's Server page and the server's log ([Logs and
+  Health](#logs-and-health)), the audit log ([The audit
   log](#the-audit-log)), a repository's status and its badges ([Status
   and badges](#status-and-badges)).
 
@@ -2109,11 +2109,10 @@ it knows:
   address are the proxy's, or off. Set the proxy in `trusted_proxies`;
 - webhooks whose last delivery failed.
 
-The console's Server page, Status, shows doctor's quick checks (the
+The console's Server page, Health, shows doctor's quick checks (the
 disks, the storages offline, the last runs and the clock) and the
 read caches, each with what fixes it, and its Run every check runs
-`GET /api/v1/doctor` ([Logs and the Status
-tab](#logs-and-the-status-tab)).
+`GET /api/v1/doctor` ([Logs and Health](#logs-and-health)).
 
 ### Cutover checklist
 
@@ -2238,7 +2237,7 @@ to 16 MiB; a larger one is an error of the watch, as an unreadable one
 is. A mirror without a schedule, synced only when asked, is not asked
 about.
 
-### Logs and the Status tab
+### Logs and Health
 
 The server logs to standard output (the journal: `journalctl -u
 pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
@@ -2254,17 +2253,18 @@ requests refused past the limit, errors, failed logins), not a line per
 request: turn on the access log of the reverse proxy in front (Caddy
 keeps none without a `log` directive).
 
-The console's Server page (Server in its top bar) opens on its Status
-tab, drawn again every 15 seconds: the jobs queued or running (each
-with its log and Stop), then every check it tells without asking
-anything outside, the worst first (the listeners, the signing keys,
+The console's Server page (Server in its top bar) opens on Health,
+drawn again every 15 seconds: how many checks need you, then every
+check it tells without asking anything outside, the worst first (the
+listeners, the signing keys,
 syncs and imports running and failed in the last day, the errors and
 warnings logged since the start, and doctor's quick checks: the free
 space of each disk as last read, the storages offline, the last
 garbage collection, scrub and audit check, whether the kernel's clock
 is synchronized; then each read cache), each in red when broken, in
-amber when it is to be looked at, opening to what fixes it and where,
-and the jobs that ended last. Its Audit log tab lists the newest 200
+amber when it is to be looked at, with what fixes it and where; the
+jobs queued, running and ended are in Activity. Its Audit log lists
+the newest 200
 changes (who did what); `GET /api/v1/audit` gives the last 500
 (server admins).
 

@@ -184,7 +184,12 @@ fn mirror_rows(app: &App, c: &Caller) -> Result<Vec<MirrorStatusRow>> {
 /// their addresses, and for those without one the serving listener as
 /// the console is reached at `host`; each only where its list, as `c`
 /// gets it, has one of them.
-fn status_json(app: &App, c: &Caller, host: &str, names: &[String]) -> Vec<(String, String)> {
+pub(crate) fn status_json(
+    app: &App,
+    c: &Caller,
+    host: &str,
+    names: &[String],
+) -> Vec<(String, String)> {
     let Ok(table) = app.routes() else {
         return Vec::new();
     };

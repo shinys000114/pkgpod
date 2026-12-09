@@ -252,3 +252,98 @@ fn people_rights_a_token_once_and_a_team_admin() {
         assert!(refused, "{who}: {theirs}");
     }
 }
+
+/// The Server's sections down the side, each at its own address; in
+/// Storage what each repository takes when counted, and the upkeep: a
+/// full check and a backup started from the console run as jobs and
+/// end ok, the backup into a new directory of the backup directory set
+/// there, and offered only once one is set. Addresses link each host's
+/// mirrors.json.
+#[test]
+fn server_sections_disk_use_and_upkeep() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.cli_upload_text("a.txt", "a", "hello");
+    s.add_repo("mir deb mirror source=http://127.0.0.1:9/ dists=noble");
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let boss = Console::admin(&s, "boss");
+    for (p, name, has) in [
+        ("/admin/server", "Health", "Run every check"),
+        ("/admin/server/serving", "Addresses", "Serving listeners"),
+        (
+            "/admin/server/keys",
+            "Signing keys",
+            "signed with the default key",
+        ),
+        ("/admin/server/storage", "Storage", "Disk use by repository"),
+        (
+            "/admin/server/publishing",
+            "Webhooks and publishing",
+            "Trusted publishing",
+        ),
+        ("/admin/server/jobs", "Jobs", "Keep ended jobs"),
+        ("/admin/server/logs", "Logs", "journalctl"),
+        ("/admin/server/audit", "Audit log", "who changed what"),
+    ] {
+        let page = boss.text(p);
+        let here = format!("<a href=\"{p}\" aria-current=\"page\">{name}</a>");
+        let ok = page.contains(&here) && page.contains(has);
+        assert!(ok, "{p}: {page}");
+        assert_eq!(page.matches("aria-current=\"page\"").count(), 2, "{p}");
+    }
+    let serving = boss.text("/admin/server/serving");
+    assert!(serving.contains("mirrors.json of "), "{serving}");
+    let usage = boss.text("/admin/usage");
+    let row = "<a href=\"/r/hello\">hello</a>";
+    let counted = usage.contains("Counted at ") && usage.contains(row);
+    assert!(counted && usage.contains("Count again"), "{usage}");
+
+    // No backup directory: the backup is not offered, and says why.
+    let storage = boss.text("/admin/server/storage");
+    for want in [
+        "disabled>Make a backup…</button><span class=\"why-off\">Set a backup directory in Storage first</span>",
+        "pkgpod admin backup DIR",
+        "None made yet.",
+        "hx-post=\"/c/check\"",
+    ] {
+        assert!(storage.contains(want), "{want}: {storage}");
+    }
+    assert!(!storage.contains("hx-post=\"/c/backup\""), "{storage}");
+
+    let job_of = |said: &str, what: &str| -> i64 {
+        let at = said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+        let n = said[at + what.len()..].split('.').next().unwrap();
+        n.trim().parse().unwrap_or_else(|_| panic!("{said}"))
+    };
+    let said = boss.send("/c/check", &[]);
+    let check = job_of(&said, "Full check started: job ");
+    assert_eq!(ended(&s, admin, check)["state"], "ok");
+    let storage = boss.text("/admin/server/storage");
+    let done = format!("<a href=\"/jobs/{check}\">Its job</a>");
+    let ok =
+        storage.contains("<span class=\"state ok\">Full check</span>") && storage.contains(&done);
+    assert!(ok, "{storage}");
+
+    let root = s.dir.path().join("backups");
+    let dir = root.display().to_string();
+    boss.send("/c/settings", &[("backup_dir", &dir)]);
+    let storage = boss.text("/admin/server/storage");
+    let set =
+        storage.contains(&format!("value=\"{dir}\"")) && storage.contains("hx-post=\"/c/backup\"");
+    assert!(set, "{storage}");
+    let said = boss.send("/c/backup", &[]);
+    let backup = job_of(&said, "Backup started: job ");
+    assert_eq!(ended(&s, admin, backup)["state"], "ok");
+    let made: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    let storage = boss.text("/admin/server/storage");
+    let done = format!("<a href=\"/jobs/{backup}\">Its job</a>");
+    let ok = storage.contains("<span class=\"state ok\">Backup</span>") && storage.contains(&done);
+    assert!(ok, "{storage}");
+    // Both in Activity, as the server's.
+    let act = boss.text("/activity");
+    for want in ["Full check", "Backup"] {
+        assert!(act.contains(want), "{want}: {act}");
+    }
+}

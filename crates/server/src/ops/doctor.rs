@@ -23,7 +23,7 @@
 //!   whether proxies' and mirrors' upstreams answer (a `HEAD` each,
 //!   [`UPSTREAM_WAIT`] at most; warnings only), password logins through
 //!   a proxy `trusted_proxies` does not list, and failing webhooks.
-//! - the console's Server page, its Status tab ([`quick`]), and the
+//! - the console's Server page, its Health ([`quick`]), and the
 //!   band of the server's matters under its top bar: the disks, the
 //!   storages offline, the last runs and the clock, read without a
 //!   request out.
@@ -1556,7 +1556,7 @@ pub async fn running(app: &Arc<App>) -> Vec<Item> {
 
 // ---- the console ----
 
-/// The console's quick checks, on the Server page's Status tab and in
+/// The console's quick checks, on the Server page's Health and in
 /// the admins' notices: the disks as last read, the storages offline,
 /// the last runs and the kernel's clock. Blocking (it reads the
 /// database), and nothing more.

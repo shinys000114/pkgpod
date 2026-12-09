@@ -1,0 +1,6 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Checks, each a line: how it stands, what it sees and what fixes it, where that is done. #}
+<ul class="checks">
+  {% for c in checks %}<li><span class="state {{ c.state }}">{{ c.name }}</span><span class="d">{{ c.text }}{% if !c.remedy.is_empty() && c.state != "ok" %}<span class="fix">{{ c.remedy }}</span>{% endif %}</span>{% if !c.action.is_empty() && c.state != "ok" %}<a class="btn small" href="{{ c.href }}">{{ c.action }}</a>{% else %}<span></span>{% endif %}</li>
+  {% endfor %}
+</ul>

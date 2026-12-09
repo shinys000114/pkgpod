@@ -6,14 +6,19 @@ use super::*;
 
 pub struct UsageRow {
     pub name: String,
-    pub format: String,
     pub title: String,
     /// hosted, mirror, proxy, group, ...
     pub kind: &'static str,
-    /// What its current version uses, and all its versions (or a
-    /// mirror's tree on disk, a proxy's cache).
+    /// What all its versions take (each file once), a mirror's tree on
+    /// disk, a proxy's cache; and what its current version takes, of a
+    /// versioned repository.
+    pub size: String,
     pub now: String,
-    pub all: String,
+    /// Its files, and the storage they are on (empty for a group).
+    pub files: String,
+    pub disk: String,
+    /// The size in bytes, to sort by.
+    pub bytes: u64,
 }
 
 /// One figure at a glance, linking to where it is seen whole.
@@ -177,7 +182,10 @@ pub(crate) fn plural(n: usize, one: &str) -> String {
 #[derive(Template)]
 #[template(path = "usage.html")]
 pub(crate) struct UsagePart {
+    /// The largest first.
     pub(crate) rows: Vec<UsageRow>,
+    /// When it was counted, the time of day.
+    pub(crate) counted: String,
     pub(crate) total: String,
     pub(crate) unique: String,
     pub(crate) saved: String,
@@ -203,20 +211,27 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
         let mut everyone: HashMap<pkgpod_base::Digest, u64> = HashMap::new();
         let (mut mirrors, mut hosted, mut capped) = (0u64, 0u64, false);
         for r in app2.engine.repos()? {
-            let row = |now: String, all: String| UsageRow {
+            let row = |bytes: u64, now: String, files: usize| UsageRow {
                 name: r.name.clone(),
-                format: r.format.clone(),
                 title: app2
                     .engine
                     .format(&r.format)
                     .map_or_else(|_| r.format.clone(), |f| f.title().to_string()),
                 kind: r.kind.as_str(),
+                size: crate::serving::human(bytes),
                 now,
-                all,
+                files: files.to_string(),
+                disk: r.storage.clone(),
+                bytes,
             };
             if r.kind == Kind::Group {
                 // It holds nothing: its members' are theirs.
-                rows.push(row(String::new(), String::new()));
+                rows.push(UsageRow {
+                    size: String::new(),
+                    files: String::new(),
+                    disk: String::new(),
+                    ..row(0, String::new(), 0)
+                });
                 continue;
             }
             if r.kind == Kind::Proxy {
@@ -230,13 +245,14 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
                     }
                 }
                 let bytes: u64 = blobs.values().sum();
+                let files = blobs.len();
                 hosted += bytes;
                 everyone.extend(blobs);
-                rows.push(row(crate::serving::human(bytes), String::new()));
+                rows.push(row(bytes, String::new(), files));
                 continue;
             }
             if r.kind == Kind::Mirror {
-                let (mut n, mut bytes) = (0u64, 0u64);
+                let (mut n, mut bytes, mut files) = (0u64, 0u64, 0usize);
                 let mut stack = vec![r.tree_dir()];
                 while let Some(d) = stack.pop() {
                     let Ok(rd) = std::fs::read_dir(&d) else {
@@ -251,6 +267,7 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
                         match e.file_type() {
                             Ok(t) if t.is_dir() => stack.push(e.path()),
                             Ok(t) if t.is_file() => {
+                                files += 1;
                                 bytes += e.metadata().map(|m| m.len()).unwrap_or(0)
                             }
                             _ => {}
@@ -258,7 +275,7 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
                     }
                 }
                 mirrors += bytes;
-                rows.push(row(crate::serving::human(bytes), String::new()));
+                rows.push(row(bytes, String::new(), files));
                 continue;
             }
             let sum = |roots: &[pkgpod_base::Digest]| -> Result<HashMap<pkgpod_base::Digest, u64>> {
@@ -287,17 +304,17 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
             let now = sum(&cur)?;
             let every = sum(&all)?;
             let bytes: u64 = every.values().sum();
+            let files = every.len();
             hosted += bytes;
             everyone.extend(every);
-            rows.push(row(
-                crate::serving::human(now.values().sum()),
-                crate::serving::human(bytes),
-            ));
+            rows.push(row(bytes, crate::serving::human(now.values().sum()), files));
         }
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
         // A blob two repositories have is stored once.
         let unique: u64 = everyone.values().sum();
         Ok(UsagePart {
             rows,
+            counted: when(Some(pkgpod_base::now())),
             total: crate::serving::human(unique + mirrors),
             unique: crate::serving::human(unique),
             saved: crate::serving::human(hosted.saturating_sub(unique)),
@@ -628,7 +645,7 @@ pub(crate) struct ServerPage {
     /// The section shown: status, serving, storage, keys, publishing,
     /// audit.
     pub(crate) tab: &'static str,
-    /// The Status tab's part ([`StatusPart`]), drawn.
+    /// Health's part ([`StatusPart`]), drawn.
     pub(crate) status: String,
     pub(crate) listener_prefill: String,
     pub(crate) listeners: Vec<ListenerRow>,
@@ -655,19 +672,171 @@ pub(crate) struct ServerPage {
     pub(crate) hook_prefill: String,
     pub(crate) hooks: Vec<HookRow>,
     pub(crate) hosts: Vec<HostRow>,
+    /// (address, host) of each host's `mirrors.json`.
+    pub(crate) mirror_json: Vec<(String, String)>,
+    /// Storage's upkeep: the last cleanup, full check and backup.
+    pub(crate) gc: Upkeep,
+    pub(crate) scrub: Upkeep,
+    pub(crate) backup: Upkeep,
+    /// Where backups go ("": not set).
+    pub(crate) backup_dir: String,
 }
 
-/// The Server pages' sections other than Status (jobs and logs have
+/// The Server pages' sections other than Health (jobs and logs have
 /// their own pages).
 pub(crate) const SERVER_TABS: [&str; 5] = ["serving", "storage", "keys", "publishing", "audit"];
+
+/// A line of Storage's upkeep: how its last run went, in words, and
+/// the job that runs it now or ran it last.
+#[derive(Default)]
+pub struct Upkeep {
+    /// ok, bad, run, or nothing.
+    pub state: &'static str,
+    pub words: String,
+    pub job: Option<i64>,
+}
+
+/// The last run of `task` (the daily run's, or one asked for) in
+/// words, and the newest job of `kind` (none for a cleanup, which runs
+/// in the request): running, or how it ended. Blocking.
+fn upkeep_of(app: &App, task: crate::ops::runs::Task, kind: Option<&str>) -> Upkeep {
+    use crate::ops::runs::Outcome;
+    let job = kind.and_then(|k| {
+        let f = crate::jobs::Filter {
+            kind: Some(k.to_string()),
+            ..Default::default()
+        };
+        crate::jobs::find(&app.db, &f, 1).ok()?.into_iter().next()
+    });
+    if let Some(j) = job
+        .as_ref()
+        .filter(|j| j.state == "running" || j.state == "queued")
+    {
+        return Upkeep {
+            state: "run",
+            words: format!(
+                "Running now, since {}.",
+                when(j.started.or(Some(j.created)))
+            ),
+            job: Some(j.id),
+        };
+    }
+    let run = crate::ops::runs::last(&app.db, task).ok().flatten();
+    let (state, words) = match run {
+        None => (
+            "",
+            "None yet: the daily run does one, from an hour after the start.".to_string(),
+        ),
+        Some(r) => {
+            let at = when(Some(r.time));
+            match r.outcome {
+                Outcome::Ok if r.detail.is_empty() => ("ok", format!("Last at {at}: ok.")),
+                Outcome::Ok => ("ok", format!("Last at {at}: {}.", r.detail)),
+                Outcome::Problems => (
+                    "bad",
+                    format!("Last at {at}, found problems: {}.", r.detail),
+                ),
+                Outcome::Failed => ("bad", format!("Last at {at}, failed: {}.", r.detail)),
+            }
+        }
+    };
+    Upkeep {
+        state,
+        words,
+        job: job.map(|j| j.id),
+    }
+}
+
+/// The last backup's job in words: none, running, or how it ended.
+/// Blocking.
+fn backup_upkeep(app: &App) -> Upkeep {
+    let f = crate::jobs::Filter {
+        kind: Some(crate::jobs::BACKUP.to_string()),
+        ..Default::default()
+    };
+    let Some(j) = crate::jobs::find(&app.db, &f, 1)
+        .ok()
+        .and_then(|l| l.into_iter().next())
+    else {
+        return Upkeep {
+            state: "",
+            words: "None made yet.".into(),
+            job: None,
+        };
+    };
+    let summary = j.summary.lines().next().unwrap_or("").trim().to_string();
+    let (state, words) = match j.state.as_str() {
+        "running" | "queued" => (
+            "run",
+            format!(
+                "Running now, since {}.",
+                when(j.started.or(Some(j.created)))
+            ),
+        ),
+        "ok" => (
+            "ok",
+            format!(
+                "Last at {}: {}.",
+                when(j.finished),
+                if summary.is_empty() { "ok" } else { &summary }
+            ),
+        ),
+        st => (
+            "bad",
+            format!(
+                "Last at {}, {st}{}.",
+                when(j.finished.or(j.started)),
+                if summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {summary}")
+                }
+            ),
+        ),
+    };
+    Upkeep {
+        state,
+        words,
+        job: Some(j.id),
+    }
+}
+
+/// Starts a full check of every stored file, a job of the server's.
+pub(crate) async fn server_check(State(app): St, v: Viewer) -> Response {
+    match api::check_all(State(app), v.who()).await {
+        Ok((_, Json(j))) => msg(
+            true,
+            format!(
+                "Full check started: job {}. Activity shows how it goes.",
+                s(&j["job"])
+            ),
+        ),
+        Err(e) => err_part(e),
+    }
+}
+
+/// Starts a backup into a new directory of `backup_dir`, a job of the
+/// server's.
+pub(crate) async fn server_backup(State(app): St, v: Viewer) -> Response {
+    match api::backup_start(State(app), v.who()).await {
+        Ok((_, Json(j))) => msg(
+            true,
+            format!(
+                "Backup started: job {}. Activity shows how it goes.",
+                s(&j["job"])
+            ),
+        ),
+        Err(e) => err_part(e),
+    }
+}
 
 pub(crate) async fn server_page(State(app): St, v: Viewer, headers: HeaderMap) -> Response {
     let s = v.shell("server").await;
     page(s, server_tab_page(app, v, headers, "status").await)
 }
 
-/// One check of the Status tab: how it stands, in words, what fixes
-/// it and where that is done.
+/// One check of Health: how it stands, in words, what fixes it and
+/// where that is done.
 pub struct Check {
     pub name: String,
     /// ok, warn, bad, run, or info.
@@ -678,62 +847,53 @@ pub struct Check {
     pub action: &'static str,
 }
 
-/// A job queued or running, as the Status tab shows it.
-pub struct JobCard {
-    pub id: i64,
-    pub kind: String,
-    pub repo: String,
-    pub state: String,
-    pub started: String,
-    pub actor: String,
-    /// How far its log says it got, in words; empty when it says not.
-    pub progress: String,
-}
-
-/// A recent job, a row of the Status tab.
-pub struct JobLine {
-    pub id: i64,
-    pub kind: String,
-    pub repo: String,
-    pub actor: String,
-    pub state: String,
-    pub started: String,
-    pub took: String,
-    pub summary: String,
-}
-
-/// The Status tab's part, drawn again every 15 seconds: the jobs
-/// running, the checks that read nothing from outside (doctor's quick
-/// ones, the listeners, keys, read caches, jobs and log), the recent
-/// jobs.
+/// Health's part, drawn again every 15 seconds: the checks that read
+/// nothing from outside (doctor's quick ones, the listeners, keys, read
+/// caches, jobs and log), those that need someone first. The jobs
+/// running and ended are in Activity.
 #[derive(Template)]
 #[template(path = "server_status.html")]
 pub(crate) struct StatusPart {
-    pub(crate) running: Vec<JobCard>,
     pub(crate) checks: Vec<Check>,
-    pub(crate) passing: usize,
-    /// bad, warn or ok: the worst of the checks.
-    pub(crate) worst: &'static str,
-    pub(crate) recent: Vec<JobLine>,
+    /// How many need someone: not ok, nor a note.
+    pub(crate) needing: usize,
     pub(crate) version: &'static str,
     pub(crate) up: String,
 }
 
-/// Where a check's page is, in words.
+/// Where a check's page is, in words: the section's name.
 fn action_of(href: &str) -> &'static str {
     match href.split('?').next().unwrap_or("") {
-        "/admin/server/serving" => "Listeners & hosts",
+        "/admin/server/serving" => "Addresses",
         "/admin/server/keys" => "Signing keys",
         "/admin/server/storage" => "Storage",
         "/admin/server/jobs" => "Jobs",
         "/admin/server/logs" => "Logs",
-        "/admin/server/publishing" => "CI & webhooks",
+        "/admin/server/publishing" => "Webhooks and publishing",
         _ => "",
     }
 }
 
-/// The checks of `items` (doctor's findings) as the Status tab lists
-/// them, each linked where it is seen whole.
+/// How many of `checks` need someone: those neither ok nor a note.
+fn needing(checks: &[Check]) -> usize {
+    checks
+        .iter()
+        .filter(|c| c.state == "bad" || c.state == "warn")
+        .count()
+}
+
+/// The worst first, in the order they came.
+fn worst_first(checks: &mut [Check]) {
+    checks.sort_by_key(|c| match c.state {
+        "bad" => 0,
+        "warn" => 1,
+        _ => 2,
+    });
+}
+
+/// The checks of `items` (doctor's findings) as Health lists them, each
+/// linked where it is seen whole. An upstream's key apt warns of is a
+/// note: its maintainers renew it, not this server's admins.
 fn checks_of(items: Vec<crate::ops::doctor::Item>) -> Vec<Check> {
     use crate::ops::doctor::Level;
     items
@@ -748,12 +908,15 @@ fn checks_of(items: Vec<crate::ops::doctor::Item>) -> Vec<Check> {
                 _ => "",
             };
             Check {
-                name: match i.of.as_str() {
-                    "" => i.id.clone(),
-                    of => format!("{} {of}", i.id),
+                name: match (i.id.as_str(), i.of.as_str()) {
+                    ("keyring", "") => "upstream keys".to_string(),
+                    ("keyring", of) => format!("upstream key of {of}"),
+                    (_, "") => i.id.clone(),
+                    (id, of) => format!("{id} {of}"),
                 },
                 state: match i.level {
                     Level::Ok => "ok",
+                    Level::Warn if i.id == "keyring" => "info",
                     Level::Warn => "warn",
                     Level::Fail => "bad",
                 },
@@ -766,7 +929,7 @@ fn checks_of(items: Vec<crate::ops::doctor::Item>) -> Vec<Check> {
         .collect()
 }
 
-/// The Status tab's part. Blocking.
+/// Health's part. Blocking.
 pub(crate) fn status_part_of(app: &App) -> StatusPart {
     let mut checks: Vec<Check> = server_glance(app, &listener_rows(app), &key_rows(app))
         .into_iter()
@@ -784,75 +947,17 @@ pub(crate) fn status_part_of(app: &App) -> StatusPart {
         c.name = c.name.replacen("cache", "Read cache", 1);
     }
     checks.extend(cache);
-    // The worst first, in the order they came.
-    let rank = |s: &str| match s {
-        "bad" => 0,
-        "warn" => 1,
-        _ => 2,
-    };
-    checks.sort_by_key(|c| rank(c.state));
-    let passing = checks.iter().filter(|c| rank(c.state) == 2).count();
-    let worst = match checks.first().map(|c| c.state) {
-        Some("bad") => "bad",
-        Some("warn") => "warn",
-        _ => "ok",
-    };
-    let f = crate::jobs::Filter {
-        state: Some("active".to_string()),
-        ..Default::default()
-    };
-    let running = crate::jobs::find(&app.db, &f, 20)
-        .unwrap_or_default()
-        .into_iter()
-        .rev()
-        .map(|j| JobCard {
-            progress: if j.state == "running" {
-                live_job(app, &j, false).at
-            } else {
-                String::new()
-            },
-            id: j.id,
-            kind: j.kind,
-            repo: j.repo,
-            state: j.state,
-            started: j
-                .started
-                .map(|t| ago(t, pkgpod_base::now()))
-                .unwrap_or_else(|| "not yet".into()),
-            actor: j.actor,
-        })
-        .collect();
-    let recent = crate::jobs::list(&app.db, None, 8)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|j| j.finished.is_some())
-        .map(|j| JobLine {
-            took: match (j.started, j.finished) {
-                (Some(a), Some(b)) if b >= a => took(b - a),
-                _ => String::new(),
-            },
-            started: when(j.started.or(Some(j.created))),
-            summary: j.summary.lines().next().unwrap_or("").to_string(),
-            id: j.id,
-            kind: j.kind,
-            repo: j.repo,
-            actor: j.actor,
-            state: j.state,
-        })
-        .collect();
+    worst_first(&mut checks);
     StatusPart {
-        running,
-        passing,
-        worst,
+        needing: needing(&checks),
         checks,
-        recent,
         version: pkgpod_base::version(),
         up: took(pkgpod_base::now() - app.started),
     }
 }
 
-/// The Status tab's part alone (what the tab asks for again every 15
-/// seconds), to server admins.
+/// Health's part alone (what Health asks for again every 15 seconds),
+/// to server admins.
 pub(crate) async fn server_status(State(app): St, v: Viewer) -> Response {
     if let Err(e) = app.require_admin(&v.caller) {
         return err_part(e);
@@ -867,7 +972,7 @@ pub(crate) async fn server_status(State(app): St, v: Viewer) -> Response {
 #[template(path = "server_doctor.html")]
 pub(crate) struct DoctorPart {
     pub(crate) checks: Vec<Check>,
-    pub(crate) passing: usize,
+    pub(crate) needing: usize,
 }
 
 /// Every check of the running server, as `GET /api/v1/doctor` makes
@@ -877,13 +982,9 @@ pub(crate) async fn server_doctor(State(app): St, v: Viewer) -> Response {
         return err_part(e);
     }
     let mut checks = checks_of(crate::ops::doctor::running(&app).await);
-    checks.sort_by_key(|c| match c.state {
-        "bad" => 0,
-        "warn" => 1,
-        _ => 2,
-    });
+    worst_first(&mut checks);
     render(&DoctorPart {
-        passing: checks.iter().filter(|c| c.state == "ok").count(),
+        needing: needing(&checks),
         checks,
     })
 }
@@ -1039,7 +1140,36 @@ pub(crate) async fn server_tab_page(
     } else {
         Vec::new()
     };
-    let repo_names = app.engine.repos()?.into_iter().map(|r| r.name).collect();
+    let repos = app.engine.repos()?;
+    let mirror_json = if tab == "serving" {
+        let names: Vec<String> = repos
+            .iter()
+            .filter(|r| r.kind == Kind::Mirror)
+            .map(|r| r.name.clone())
+            .collect();
+        let (app2, c, host) = (app.clone(), v.caller.clone(), host_of(&headers));
+        tokio::task::spawn_blocking(move || super::mirrors::status_json(&app2, &c, &host, &names))
+            .await
+            .map_err(|_| Error::Invalid(panicked()))?
+    } else {
+        Vec::new()
+    };
+    let (gc, scrub, backup) = if tab == "storage" {
+        let app2 = app.clone();
+        tokio::task::spawn_blocking(move || {
+            use crate::ops::runs::Task;
+            (
+                upkeep_of(&app2, Task::Gc, None),
+                upkeep_of(&app2, Task::Scrub, Some(crate::jobs::CHECK)),
+                backup_upkeep(&app2),
+            )
+        })
+        .await
+        .map_err(|_| Error::Invalid(panicked()))?
+    } else {
+        Default::default()
+    };
+    let repo_names = repos.into_iter().map(|r| r.name).collect();
     Ok(render(&ServerPage {
         s: v.shell("server").await,
         tab,
@@ -1089,5 +1219,12 @@ pub(crate) async fn server_tab_page(
         },
         hooks,
         hosts,
+        mirror_json,
+        gc,
+        scrub,
+        backup,
+        backup_dir: crate::ops::settings::BACKUP_DIR
+            .text(&app.db)
+            .unwrap_or_default(),
     }))
 }

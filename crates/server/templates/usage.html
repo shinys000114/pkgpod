@@ -1,10 +1,8 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="usage">
-  <p class="muted small">Hosted repositories and proxies' caches: {{ unique }} stored ({{ saved }} saved by keeping each file once); with mirrors' trees {{ total }}.{% if capped %} Some mirror trees or proxy caches were too large to count whole: their sizes are at least these.{% endif %}</p>
-  <div class="table-wrap"><table class="sortable">
-    <thead><tr><th>Repository</th><th>Format</th><th class="num">Current version</th><th class="num">All its versions</th></tr></thead>
-    <tbody>
-    {% for r in rows %}<tr><td><a href="/r/{{ r.name }}">{{ r.name }}</a></td><td><span class="fmt fmt-{{ r.format }}">{{ r.title }}</span></td><td class="num">{% if r.kind == "group" %}<span class="muted">—</span>{% else %}{{ r.now }}{% endif %}</td><td class="num">{% if r.kind == "mirror" %}<span class="muted">mirror tree</span>{% else if r.kind == "proxy" %}<span class="muted">proxy cache</span>{% else if r.kind == "group" %}<span class="muted">a group: holds nothing</span>{% else %}{{ r.all }}{% endif %}</td></tr>{% endfor %}
-    </tbody>
-  </table></div>
-</div>
+<p class="empty-hint">Counted at {{ counted }}. Hosted repositories and proxies' caches: {{ unique }} stored ({{ saved }} saved by keeping each file once); with mirrors' trees {{ total }}.{% if capped %} Some mirror trees or proxy caches were too large to count whole: their sizes are at least these.{% endif %} <button class="link" type="button" hx-get="/admin/usage" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
+<table class="table usage">
+  <thead><tr><th>Repository</th><th class="num">Size</th><th class="num hide-s">Files</th><th class="hide-s">Disk</th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr><td><a href="/r/{{ r.name }}">{{ r.name }}</a> <span class="muted small">{{ r.title }}{% if r.kind == "mirror" %}, mirror tree{% else if r.kind == "proxy" %}, proxy cache{% else if r.kind == "group" %}, a group: holds nothing{% endif %}</span></td><td class="num">{% if r.kind == "group" %}<span class="muted">—</span>{% else %}{{ r.size }}{% if !r.now.is_empty() && r.now != r.size %}<div class="muted small">{{ r.now }} in the current version</div>{% endif %}{% endif %}</td><td class="num hide-s">{{ r.files }}</td><td class="hide-s">{{ r.disk }}</td></tr>{% endfor %}
+  </tbody>
+</table>

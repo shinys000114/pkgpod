@@ -1,35 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# The Status tab's part, asked for again every 15 seconds. #}
-<div id="status" class="status" hx-get="/admin/server/status" hx-trigger="every 15s" hx-swap="outerHTML">
-  {% for j in running %}<section class="card job-card">
-    <span class="badge run">{{ j.state }}</span>
-    <span class="job-what"><b>{{ j.kind }} {{ j.repo }}</b> <span class="hint">· {% if j.state == "running" %}started {{ j.started }}{% else %}waiting{% endif %} · by {{ j.actor }}</span>{% if !j.progress.is_empty() %}<span class="hint job-progress">{{ j.progress }}</span>{% endif %}</span>
-    <a class="button small" href="/jobs/{{ j.id }}">Log</a>
-    <button type="button" class="danger small" hx-post="/c/jobs/{{ j.id }}/cancel" hx-target="#server-result" hx-confirm="Stop job {{ j.id }} ({{ j.kind }} {{ j.repo }})?">Stop</button>
-  </section>{% endfor %}
-  <section class="card checks">
-    <div class="checks-head">
-      <span class="mark mark-{{ worst }}" aria-hidden="true">{% if worst == "ok" %}✓{% else %}!{% endif %}</span>
-      <div class="checks-title">
-        <b>{% if worst == "ok" %}Every check passes{% else %}{{ checks.len() - passing }} check{% if checks.len() - passing != 1 %}s need{% else %} needs{% endif %} attention{% endif %}</b>
-        <span class="hint">{{ passing }} of {{ checks.len() }} pass · pkgpod {{ version }} · up {{ up }}</span>
-      </div>
-      <span class="badge ok">live · every 15 s</span>
-    </div>
-    {% for c in checks %}<details class="check check-{{ c.state }}"><summary><span class="dot" aria-hidden="true"></span><b>{{ c.name }}</b><span class="check-text">{{ c.text }}</span></summary><div class="check-more">{% if !c.remedy.is_empty() %}<span>{{ c.remedy }}</span> {% endif %}{% if !c.action.is_empty() %}<a href="{{ c.href }}">{{ c.action }}</a>{% endif %}{% if c.remedy.is_empty() && c.action.is_empty() %}<span class="muted">Nothing to do.</span>{% endif %}</div>
-    </details>{% endfor %}
-  </section>
-  <section class="card">
-    <div class="card-head"><h2>Recent jobs</h2><a class="hint" href="/admin/server/jobs">All jobs</a></div>
-    {% if recent.is_empty() %}<p class="empty">No job has ended yet.</p>{% else %}
-    <div class="table-wrap"><table>
-      <thead><tr><th>Job</th><th>Started</th><th class="num">Took</th><th>Result</th></tr></thead>
-      <tbody>{% for j in recent %}<tr>
-        <td class="nowrap"><b>{{ j.kind }} {{ j.repo }}</b> <span class="muted small">by {{ j.actor }}</span></td>
-        <td class="nowrap">{{ j.started }}</td>
-        <td class="num">{{ j.took }}</td>
-        <td><span class="badge {% if j.state == "ok" %}ok{% else %}bad{% endif %}">{{ j.state }}</span> <span class="summary-line">{{ j.summary }}</span> · <a href="/jobs/{{ j.id }}">log</a></td>
-      </tr>{% endfor %}</tbody>
-    </table></div>{% endif %}
-  </section>
+{# Health's part, asked for again every 15 seconds. #}
+<div id="status" hx-get="/admin/server/status" hx-trigger="every 15s" hx-swap="outerHTML">
+  <h2 class="sec first">{% if needing == 0 %}Every check passes{% else %}{{ needing }} of {{ checks.len() }} checks need{% if needing == 1 %}s{% endif %} you{% endif %}</h2>
+  <p class="empty-hint">pkgpod {{ version }}, up {{ up }}. Checked again every 15 seconds. What runs and ran is in <a href="/activity">Activity</a>.</p>
+  {% include "server_checks.html" %}
 </div>

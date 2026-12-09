@@ -231,6 +231,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/activity", get(activity_page))
         .route("/people", get(people_page))
         .route("/people/rights", get(rights_part))
+        .route("/c/check", post(server_check))
+        .route("/c/backup", post(server_backup))
 }
 
 /// The management listener's headers, on every answer (the router's,

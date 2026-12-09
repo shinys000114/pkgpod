@@ -1,0 +1,22 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# The Server pages: the head, their sections down the side (`tab` names the one shown), and the section. #}
+{% extends "base.html" %}
+{% block main %}
+<div class="head"><div><h1>Server</h1><p class="what">{% if !console_url.is_empty() %}At <a href="{{ console_url }}">{{ console_url }}</a>. {% endif %}Data in <span class="mono">{{ data_dir }}</span>; the console and the API listen on <span class="mono">{{ management }}</span> (the configuration file).</p></div></div>
+<div class="srv">
+  <nav class="toc" aria-label="Server sections">
+    <a href="/admin/server"{% if tab == "status" %} aria-current="page"{% endif %}>Health</a>
+    <a href="/admin/server/serving"{% if tab == "serving" %} aria-current="page"{% endif %}>Addresses</a>
+    <a href="/admin/server/keys"{% if tab == "keys" %} aria-current="page"{% endif %}>Signing keys</a>
+    <a href="/admin/server/storage"{% if tab == "storage" %} aria-current="page"{% endif %}>Storage</a>
+    <a href="/admin/server/publishing"{% if tab == "publishing" %} aria-current="page"{% endif %}>Webhooks and publishing</a>
+    <a href="/admin/server/jobs"{% if tab == "jobs" %} aria-current="page"{% endif %}>Jobs</a>
+    <a href="/admin/server/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>Logs</a>
+    <a href="/admin/server/audit"{% if tab == "audit" %} aria-current="page"{% endif %}>Audit log</a>
+  </nav>
+  <div class="srv-main">
+    <div id="server-result"></div>
+    {% block section %}{% endblock %}
+  </div>
+</div>
+{% endblock %}

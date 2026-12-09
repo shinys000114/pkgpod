@@ -412,6 +412,10 @@ fn console_changes_need_their_rights() {
             "/c/r/:repo=px/cache/:action=forget-lists",
             "kept files stay",
         ),
+        // lane a: the server's upkeep jobs (no backup directory set:
+        // refused once the rights are checked).
+        ch(ServerAdmin, "/c/check", "Full check started"),
+        ch(ServerAdmin, "/c/backup", "no backup directory"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -637,10 +641,10 @@ fn server_sections_jobs_and_logs() {
     };
     for (p, has) in [
         ("/admin/server", "Every check"),
-        ("/admin/server/status", "Recent jobs"),
+        ("/admin/server/status", "hx-trigger=\"every 15s\""),
         ("/admin/server/audit", "Audit log"),
         ("/admin/server/serving", "Serving listeners"),
-        ("/admin/server/storage", "Garbage collection"),
+        ("/admin/server/storage", "<h2 class=\"sec\">Upkeep</h2>"),
         ("/admin/server/keys", "Signing keys"),
         ("/admin/server/publishing", "Trusted publishing"),
         ("/admin/server/jobs", "Keep ended jobs"),
@@ -650,8 +654,8 @@ fn server_sections_jobs_and_logs() {
         assert!(st == 200 && body.contains(has), "{p}: {st} {body}");
     }
     let overview = ops.text("/admin/server");
-    let failed = r#"<b>Syncs and imports</b><span class="check-text">0 running, 1 failed in the last day</span></summary><div class="check-more"><a href="/admin/server/jobs?state=failed">Jobs</a>"#;
-    let bad = r#"<details class="check check-bad"><summary><span class="dot" aria-hidden="true"></span><b>Syncs and imports</b>"#;
+    let failed = r#"<span class="d">0 running, 1 failed in the last day</span><a class="btn small" href="/admin/server/jobs?state=failed">Jobs</a>"#;
+    let bad = r#"<li><span class="state bad">Syncs and imports</span>"#;
     assert!(
         overview.contains(failed) && overview.contains(bad),
         "{overview}"
@@ -1052,7 +1056,9 @@ fn console_offers_what_the_kind_has() {
         row.unwrap_or_else(|| panic!("{name}: {usage}")).to_string()
     };
     let p = row("p");
-    let counted = p.contains("2.9 KiB") && p.contains("proxy cache") && p.contains(">Files</span>");
+    let counted = p.contains("2.9 KiB")
+        && p.contains(", proxy cache")
+        && p.contains("<td class=\"num hide-s\">1</td><td class=\"hide-s\">main</td>");
     assert!(counted, "{p}");
     let g = row("g");
     assert!(g.contains("group") && !g.contains("0 B"), "{g}");
@@ -2055,11 +2061,11 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
     assert!(anon.url().path().ends_with("/login"), "{}", anon.url());
 }
 
-/// The server's Status to server admins: the jobs running, every check
-/// it can tell without asking anything outside (each with what fixes
-/// it), the recent jobs, drawn again every 15 seconds; every check of
-/// doctor when asked; the audit log in a tab of its own. None of it to
-/// anyone else.
+/// The server's Health to server admins: every check it can tell
+/// without asking anything outside (each with what fixes it), those
+/// that need someone first, drawn again every 15 seconds; every check
+/// of doctor when asked; the audit log in a section of its own. None of
+/// it to anyone else.
 #[test]
 fn console_server_status_checks_jobs_and_audit() {
     let s = Server::start();
@@ -2069,16 +2075,14 @@ fn console_server_status_checks_jobs_and_audit() {
     let ops = Console::admin(&s, "ops");
     let status = ops.text("/admin/server");
     for want in [
-        "<a class=\"tab\" href=\"/admin/server\" aria-selected=\"true\">Status</a>",
+        "<a href=\"/admin/server\" aria-current=\"page\">Health</a>",
         "hx-get=\"/admin/server/status\" hx-trigger=\"every 15s\"",
-        "<span class=\"mark mark-bad\" aria-hidden=\"true\">!</span>",
-        "need attention</b>",
-        "<b>Listeners</b>",
-        "<b>Free in storage main",
-        "<b>Read cache</b>",
-        "<h2>Recent jobs</h2>",
-        "<b>sync mir</b>",
-        "<span class=\"badge bad\">failed</span>",
+        " you</h2>",
+        "<span class=\"state bad\">Syncs and imports</span>",
+        "\">Listeners</span>",
+        "\">Free in storage main",
+        "\">Read cache",
+        "What runs and ran is in <a href=\"/activity\">Activity</a>",
         "hx-get=\"/admin/server/doctor\"",
     ] {
         assert!(status.contains(want), "{want}: {status}");
@@ -2087,7 +2091,7 @@ fn console_server_status_checks_jobs_and_audit() {
     let alone = part.trim_start().starts_with("<div id=\"status\"") && !part.contains("<aside");
     assert!(alone, "{part}");
     let doctor = ops.text("/admin/server/doctor");
-    let all = doctor.contains("<b>integrity</b>") && doctor.contains("<b>schema</b>");
+    let all = doctor.contains("\">integrity</span>") && doctor.contains("\">schema</span>");
     assert!(all, "{doctor}");
     let audit = ops.text("/admin/server/audit");
     let ok = audit.contains("<h2>Audit log</h2>") && audit.contains("repo create");
@@ -2101,7 +2105,10 @@ fn console_server_status_checks_jobs_and_audit() {
     ] {
         let (st, body) = console_page(&dev, p);
         let refused = st == 403 || body.contains("server admin");
-        assert!(refused && !body.contains("check-text"), "{p}: {st} {body}");
+        assert!(
+            refused && !body.contains("class=\"checks\""),
+            "{p}: {st} {body}"
+        );
     }
 }
 

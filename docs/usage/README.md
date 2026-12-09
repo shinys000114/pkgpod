@@ -819,7 +819,8 @@ under it.
 
 Server admins give a host's page a title and Markdown above and below
 the list (rendered as a files repository's `.HEADER.md`: tables, links,
-images; raw HTML shown as text). In the console: Server, Host pages.
+images; raw HTML shown as text). In the console: Server, Addresses,
+Host pages.
 
 A hosted repository's own address (`https://pkg.example.org/ppa/`)
 shows its page to whoever may read it: its name, format, version and
@@ -1338,7 +1339,7 @@ pkgpod trust add release --github org/app --workflow release.yml --repos ppa
 ```
 
 `--read-only` gives a token that only reads. In the console: Server,
-CI & webhooks (the repositories ticked from a list; picking a rule's
+Webhooks and publishing (the repositories ticked from a list; picking a rule's
 name fills the form to change it), and a repository's Settings tab
 lists the rules for it and adds one for it alone (its admins: one
 without a user). To anyone but a server admin, a rule names only the
@@ -1415,8 +1416,8 @@ after a restart of the server keeps them too.
 
 What happens on the server can be sent to other services as it
 happens: a deploy after a publish, a chat line when a sync fails.
-Server admins set webhooks (CLI, API, or the console: Server, CI &
-webhooks, every repository or those ticked; a repository's Settings
+Server admins set webhooks (CLI, API, or the console: Server, Webhooks
+and publishing, every repository or those ticked; a repository's Settings
 tab lists those that send for it and adds one for it alone):
 
 ```sh
@@ -1774,20 +1775,28 @@ password, lock someone out, change teams and give rights on every
 repository there; a team's admins see their teams and the people in
 them, and add or take out members (by name); anyone else sees the
 teams they are in. Make a token, there, makes one of yours and shows
-it once. Server admins also have Server, in
-sections: Status, Jobs, Logs (the server's recent events), Listeners &
-hosts (serving listeners, host pages), Storage (storages, storage use,
-garbage collection, download statistics), Signing keys (with a
-running rotation, and Cancel rotation), CI & webhooks
-(trusted publishing, webhooks) and Audit log (who changed what, the
-newest 200). Status, drawn again every 15 seconds, has the jobs queued
-or running (each with its log and Stop), every check the server tells
-without asking anything outside (listeners, signing keys, each disk
-and storage, the last garbage collection, scrub and audit check, the
-clock, failed jobs, what was logged, the read caches), the worst first,
-each opening to what fixes it and where, and the jobs that ended last;
-Run every check runs what `pkgpod doctor` asks of the running server
-(the database read whole, TLS files, keys' expiry, upstreams).
+it once. Server admins also have Server, its sections down the side,
+each at its own address: Health (`/admin/server`), Addresses (the
+console's address, serving listeners, each host's `mirrors.json`,
+host pages), Signing keys (with a running rotation, and Cancel
+rotation), Storage (storages, disk use by repository, upkeep, download
+statistics), Webhooks and publishing (trusted publishing, webhooks),
+Jobs, Logs (the server's recent events) and Audit log (who changed
+what, the newest 200). Health, drawn again every 15 seconds, says how
+many checks need you and lists every check the server tells without
+asking anything outside (listeners, signing keys, each disk and
+storage, the last garbage collection, scrub and audit check, the
+clock, failed jobs, what was logged, the read caches), those that need
+you first, each with what fixes it and where; Run every check runs
+what `pkgpod doctor` asks of the running server (the database read
+whole, TLS files, keys' expiry, upstreams), an upstream's key apt
+warns of a note only. Storage's disk use counts, when asked, what each
+repository takes, its files and the storage they are on. Its upkeep
+has the last cleanup (Run now), the last full check (Check all now
+reads every stored file, as a job) and the last backup: Make a backup
+writes one, as a job, into a new directory, named by its time, of the
+backup directory set there (`backup_dir`); none set, it is not offered
+and `pkgpod admin backup DIR` makes one from a terminal.
 
 A package's page (`/r/<repository>/p/<name>`, from its name in
 Packages or Search; `?v=<version>` for another version, also picked

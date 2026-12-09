@@ -1,6 +1,3 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="checks">
-  <p class="card-body muted small">{{ passing }} of {{ checks.len() }} pass.</p>
-  {% for c in checks %}<details class="check check-{{ c.state }}"><summary><span class="dot" aria-hidden="true"></span><b>{{ c.name }}</b><span class="check-text">{{ c.text }}</span></summary><div class="check-more">{% if !c.remedy.is_empty() %}<span class="mono-wrap">{{ c.remedy }}</span> {% endif %}{% if !c.action.is_empty() %}<a href="{{ c.href }}">{{ c.action }}</a>{% endif %}{% if c.remedy.is_empty() && c.action.is_empty() %}<span class="muted">Nothing to do.</span>{% endif %}</div>
-  </details>{% endfor %}
-</div>
+<p class="empty-hint">{% if needing == 0 %}Every check passes{% else %}{{ needing }} of {{ checks.len() }} checks need{% if needing == 1 %}s{% endif %} you{% endif %}. An upstream's key is a note only: its maintainers renew it.</p>
+{% include "server_checks.html" %}

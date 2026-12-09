@@ -1,16 +1,13 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{% extends "base.html" %}
+{% extends "server_base.html" %}
 {% block title %}Server · pkgpod{% endblock %}
-{% block main %}
-{% include "server_tabs.html" %}
-<div id="server-result"></div>
+{% block section %}
 {% if tab == "status" %}
 {{ status|safe }}
-<section class="card">
-  <div class="card-head"><h2>Every check</h2><span class="hint">what <code>pkgpod doctor</code> asks of the running server: also its database read whole, the TLS files, the keys' expiry and whether every upstream answers (a few seconds)</span>
-    <button type="button" hx-get="/admin/server/doctor" hx-target="#doctor" hx-indicator="#doctor">Run every check</button></div>
-  <div id="doctor"><p class="empty">Run when asked.</p></div>
-</section>
+<h2 class="sec">Every check</h2>
+<p class="empty-hint">What <code>pkgpod doctor</code> asks of the running server: also its database read whole, the TLS files, the keys' expiry and whether every upstream answers. It takes a few seconds.</p>
+<p><button class="btn" type="button" hx-get="/admin/server/doctor" hx-target="#doctor" hx-indicator="#doctor">Run every check</button></p>
+<div id="doctor"></div>
 {% else if tab == "audit" %}
 <div class="card">
   <div class="card-head"><h2>Audit log</h2><span class="hint">who changed what, the newest 200 (<code>GET /api/v1/audit</code> has 500)</span></div>
@@ -51,6 +48,10 @@
   </form>
   </details>
 </div>
+{% if !mirror_json.is_empty() %}<div class="card" id="mirror-status">
+  <div class="card-head"><h2>Mirror status</h2><span class="hint">how each mirror stands, for a mirror site's status page: <a href="/mirrors">Mirrors</a> here, and as JSON in tunasync's fields at each host that lists one</span></div>
+  <ul class="card-body plain-list">{% for (href, host) in mirror_json %}<li><a class="mono" href="{{ href }}">mirrors.json of {{ host }}</a></li>{% endfor %}</ul>
+</div>{% endif %}
 <div class="card" id="hosts">
   <div class="card-head"><h2>Host pages</h2><span class="hint">what a host's root shows when no repository has it: its repositories, how they stand and how to use them, with a title and Markdown above and below</span></div>
   {% if hosts.is_empty() %}<p class="empty">No host: repositories without addresses are reached at /&lt;name&gt;/ on every serving listener.</p>{% else %}
@@ -85,21 +86,29 @@
   </form>
   <div class="result"></div></div>
 </div>
-<div class="card">
-  <div class="card-head"><h2>Storage use</h2><span class="hint">what each repository's versions take, and what keeping each file once saves</span>
-    <button type="button" hx-get="/admin/usage" hx-target="#usage" hx-indicator="#usage">Count</button></div>
-  <div id="usage" class="card-body"><p class="muted small">Counted when asked: large mirrors take a while.</p></div>
-</div>
-<div class="card">
-  <div class="card-head"><h2>Garbage collection</h2><span class="hint">runs daily; removes versions retention does not keep, then what no kept version uses</span></div>
-  <div class="card-body">
+<h2 class="sec">Disk use by repository</h2>
+<div id="usage"><p class="empty-hint">Counted when asked: large mirrors take a while. <button class="btn small" type="button" hx-get="/admin/usage" hx-target="#usage" hx-indicator="#usage">Count</button></p></div>
+<h2 class="sec">Upkeep</h2>
+<ul class="checks" id="upkeep">
+  <li><span class="state {{ gc.state }}">Cleanup</span><span class="d">{{ gc.words }} Removes the versions retention does not keep, then the files no kept version uses.</span><form hx-post="/c/gc" hx-target="#upkeep-result" hx-confirm="Run a cleanup now? It removes what no kept version uses, older than a day."><input type="hidden" name="grace_hours" value="24"><input type="hidden" name="dry_run" value="0"><button class="btn small" type="submit">Run now</button></form></li>
+  <li><span class="state {{ scrub.state }}">Full check</span><span class="d">{{ scrub.words }}{% if let Some(j) = scrub.job %} <a href="/jobs/{{ j }}">Its job</a>.{% endif %} The daily run reads a share of the files; this reads them all.</span>{% if scrub.state == "run" %}<span></span>{% else %}<button class="btn small" type="button" hx-post="/c/check" hx-target="#upkeep-result">Check all now</button>{% endif %}</li>
+  <li><span class="state {{ backup.state }}">Backup</span><span class="d">{{ backup.words }}{% if let Some(j) = backup.job %} <a href="/jobs/{{ j }}">Its job</a>.{% endif %}</span>{% if backup_dir.is_empty() %}<span><button class="btn small" type="button" disabled>Make a backup…</button><span class="why-off">Set a backup directory in Storage first</span></span>{% else if backup.state == "run" %}<span></span>{% else %}<button class="btn small" type="button" hx-post="/c/backup" hx-target="#upkeep-result" hx-confirm="Make a backup now, into a new directory of {{ backup_dir }}?">Make a backup…</button>{% endif %}</li>
+</ul>
+<div id="upkeep-result"></div>
+<form class="bar" hx-post="/c/settings" hx-target="#upkeep-result">
+  <label for="backup-dir"><b>Backup directory</b></label>
+  <input class="in" id="backup-dir" name="backup_dir" value="{{ backup_dir }}" placeholder="/srv/backups" autocomplete="off" spellcheck="false">
+  <button class="btn small" type="submit">Save</button>
+</form>
+<p class="empty-hint">Each backup goes into a new directory there, named by its time: the database, the keys, the jobs' logs and every storage's files, not the mirrors' trees (they sync again). Outside the data directory and the storages. From a terminal, into any directory:</p>
+<div class="cmd"><span class="copy-src">pkgpod admin backup DIR</span><button type="button" class="copy">Copy</button></div>
+<details class="more"><summary>Count a cleanup first, or keep more</summary>
   <form class="inline" hx-post="/c/gc" hx-target="next .result">
     Keep what is younger than <input type="number" name="grace_hours" value="24" size="4"> hours
-    <button type="submit" name="dry_run" value="1" title="Only count what would go">Count</button> <button type="submit" class="danger" name="dry_run" value="0">Collect</button>
+    <button type="submit" name="dry_run" value="1" title="Only count what would go">Count</button> <button type="submit" class="danger" name="dry_run" value="0">Run now</button>
   </form>
   <div class="result"></div>
-  </div>
-</div>
+</details>
 <div class="card">
   <div class="card-head"><h2>Download statistics</h2><span class="hint">files served whole are counted by package and day</span></div>
   <div class="card-body">

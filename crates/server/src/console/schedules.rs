@@ -637,7 +637,13 @@ pub(crate) async fn settings_save_server(
         (Ok(d), Ok(n), Ok(j)) => (d, n, j),
         _ => return msg(false, "A whole number, please."),
     };
-    let req = Change(
+    // The backup directory only where the form has it (Storage's
+    // upkeep): empty unsets it.
+    let backup = form
+        .iter()
+        .any(|(k, _)| k == "backup_dir")
+        .then(|| form_get(&form, "backup_dir").trim().to_string());
+    let mut req = Change(
         [
             (&settings::DOWNLOADS_DAYS, days),
             (&settings::SYNCS_PER_STORAGE, syncs),
@@ -647,7 +653,11 @@ pub(crate) async fn settings_save_server(
         .filter_map(|(s, v)| Some((s, Val::Count(v?))))
         .collect(),
     );
+    if let Some(dir) = backup.clone() {
+        req.0.push((&settings::BACKUP_DIR, Val::Text(dir)));
+    }
     match api::settings_patch(State(app), v.who(), Json(req)).await {
+        Ok(_) if backup.is_some() => refresh(),
         Ok(Json(r)) => msg(
             true,
             if jobs.is_some() {
@@ -674,7 +684,7 @@ pub(crate) async fn settings_save_server(
     }
 }
 
-/// The console's public address (Listeners & hosts) or the action's
+/// The console's public address (Addresses) or the action's
 /// place (beside the CI example).
 pub(crate) async fn settings_save_ci(
     State(app): St,
