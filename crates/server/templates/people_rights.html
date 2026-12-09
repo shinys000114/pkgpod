@@ -30,6 +30,6 @@
 {% if rows.is_empty() %}<p class="empty-hint">No repositories{% if hidden %} you can read{% endif %} yet.</p>{% else %}
 <table class="table">
   <thead><tr><th>Repository</th><th>Can</th><th>Because</th></tr></thead>
-  <tbody>{% for r in rows %}<tr><td><a href="/r/{{ r.repo }}">{{ r.repo }}</a></td><td>{% if r.can == "Nothing" %}<span class="kind">Nothing</span>{% else %}{{ r.can }}{% endif %}</td><td class="kind">{{ r.because }}</td></tr>{% endfor %}</tbody>
+  <tbody>{% for r in rows %}<tr><td><a href="/r/{{ r.repo }}">{{ r.repo }}</a></td><td>{% if r.can == "Nothing" %}<span class="kind">Nothing</span>{% else %}{{ r.can }}{% endif %}{% if !r.only.is_empty() %} <span class="sub">to {{ r.only }}</span>{% endif %}</td><td class="kind">{{ r.because }}</td></tr>{% endfor %}</tbody>
 </table>{% endif %}
 {% if hidden %}<p class="empty-hint">Only the repositories you can read are listed.</p>{% endif %}

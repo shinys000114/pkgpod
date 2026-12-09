@@ -70,6 +70,10 @@ pub struct RightRow {
     pub repo: String,
     /// Manage, Upload, Read or Nothing.
     pub can: &'static str,
+    /// Where it uploads, when a token writes only under some paths of
+    /// a files repository ("monthly/ and status/"); empty: anywhere.
+    pub only: String,
+    /// Why, in one clause: what decides `can`.
     pub because: String,
 }
 
@@ -83,11 +87,54 @@ pub(crate) fn can_words(role: Option<Role>) -> &'static str {
     }
 }
 
+/// The repositories a token names, each once, in its order: what it
+/// is for.
+fn token_repos(entries: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for e in entries {
+        let r = crate::auth::entry_repo(e);
+        if !v.iter().any(|x| x == r) {
+            v.push(r.to_string());
+        }
+    }
+    v
+}
+
+/// What a token is for, in words: "every repository its user may use",
+/// or its repositories, those it names by paths with them ("storage
+/// (monthly/ and status/), dockerhub and git").
+pub(crate) fn token_for_words(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return "every repository its user may use".into();
+    }
+    let named: Vec<String> = token_repos(entries)
+        .into_iter()
+        .map(|r| {
+            let paths: Vec<String> = entries
+                .iter()
+                .filter_map(|e| e.split_once(':'))
+                .filter(|(x, _)| *x == r)
+                .map(|(_, p)| p.to_string())
+                .collect();
+            let whole = entries.contains(&r);
+            match whole || paths.is_empty() {
+                true => r,
+                false => format!("{r} ({})", and_words(&paths)),
+            }
+        })
+        .collect();
+    and_words(&named)
+}
+
 /// What `who` can do on each of `repos` (with their effective
-/// visibilities), as it is enforced, and why: [`access_rows`] turned
-/// round, from one subject to every repository. A team can do what its
-/// grants give its members. A grant through a team names the team
-/// where the viewer is shown it (`sees_team`), else says it is another.
+/// visibilities), as it is enforced, and why in one clause: what
+/// decides it. [`access_rows`] turned round, from one subject to every
+/// repository. A team can do what its grants give its members. A grant
+/// through a team names the team where the viewer is shown it
+/// (`sees_team`), else says it is another. A token can do what its
+/// user can within its limits; where it names a files repository by
+/// paths alone, it uploads there (`only`), as a write checks them
+/// ([`App::fenced_write`]).
 pub(crate) fn rights_of(
     app: &App,
     who: &Subject,
@@ -121,98 +168,127 @@ pub(crate) fn rights_of(
             .collect(),
         None => Vec::new(),
     };
+    let only_for = scope
+        .as_ref()
+        .map(|s| and_words(&token_repos(&s.repos)))
+        .unwrap_or_default();
     let mut out = Vec::new();
     for (r, vis) in repos {
         let here = |g: &&Grant| g.repo == r.name || g.repo == "*";
-        let mut why: Vec<String> = Vec::new();
-        let role = match (who, user) {
+        // Why the user (or team) itself has `role` here: the grant that
+        // gives it, else what anyone has.
+        let given = |role: Option<Role>, subject: &str| -> String {
+            let Some(role) = role else {
+                return String::new();
+            };
+            for g in grants.iter().filter(here).filter(|g| g.role >= role) {
+                if g.subject == subject {
+                    return grant_words(g, "");
+                }
+                if let Some(t) = g.subject.strip_prefix("team:")
+                    && in_teams.contains(&t)
+                {
+                    let to = match sees_team(t) {
+                        true => format!("team {t}"),
+                        false => "another team of theirs".to_string(),
+                    };
+                    return grant_words(g, &to);
+                }
+            }
+            match vis {
+                v if v.is_public() => "public: anyone can read it".into(),
+                Visibility::Internal => "internal: anyone signed in can read it".into(),
+                _ => String::new(),
+            }
+        };
+        let (role, only, because) = match (who, user) {
             (Subject::Team(t), _) => {
-                let subject = format!("team:{}", t.name);
-                let mine: Vec<&Grant> = grants
+                let role = grants
                     .iter()
                     .filter(here)
-                    .filter(|g| g.subject == subject)
-                    .collect();
-                for g in &mine {
-                    why.push(grant_words(g, ""));
-                }
-                mine.iter().map(|g| g.role).max()
+                    .find(|g| g.subject == format!("team:{}", t.name))
+                    .map(|g| g.role);
+                (
+                    role,
+                    String::new(),
+                    given(role, &format!("team:{}", t.name)),
+                )
             }
+            (_, Some(u)) if u.disabled => (None, String::new(), "locked out".into()),
             (_, Some(u)) => {
-                let caller = Caller {
-                    user: Some(u.clone()),
-                    scope: scope.clone(),
-                };
-                let role = if u.disabled {
-                    None
-                } else {
-                    app.auth.role(&caller, &r.name, *vis)
-                };
-                if u.disabled {
-                    why.push("locked out".into());
-                } else if u.admin {
-                    why.push("server admin".into());
-                }
                 let me = format!("user:{}", u.name);
-                for g in grants.iter().filter(here) {
-                    if g.subject == me {
-                        why.push(grant_words(g, ""));
-                    } else if let Some(t) = g.subject.strip_prefix("team:")
-                        && in_teams.contains(&t)
-                    {
-                        let via = match sees_team(t) {
-                            true => format!("team {t}"),
-                            false => "through another team".to_string(),
+                let mine = |role: Option<Role>| match u.admin {
+                    true => "server admin".to_string(),
+                    false => given(role, &me),
+                };
+                let alone = Caller {
+                    user: Some(u.clone()),
+                    scope: None,
+                };
+                let theirs = app.auth.role(&alone, &r.name, *vis);
+                match &scope {
+                    None => (theirs, String::new(), mine(theirs)),
+                    Some(s) => {
+                        let caller = Caller {
+                            user: Some(u.clone()),
+                            scope: Some(s.clone()),
                         };
-                        why.push(grant_words(g, &via));
+                        let role = app.auth.role(&caller, &r.name, *vis);
+                        let fenced = app.fenced_write(&caller, r);
+                        if !caller.in_scope(&r.name) {
+                            let why = match role {
+                                Some(_) => "public: anyone can read it".to_string(),
+                                None => format!("this token is for {only_for} only"),
+                            };
+                            (role, String::new(), why)
+                        } else if let Some(f) = fenced {
+                            let paths: Vec<String> = f.prefixes().to_vec();
+                            let why = "this token is for these folders only".to_string();
+                            (Some(Role::Write), and_words(&paths), why)
+                        } else if caller.fence(&r.name).is_some() && theirs > role {
+                            let why = "this token names only some of its paths, so it only reads";
+                            (role, String::new(), why.to_string())
+                        } else if theirs > role && role.is_some() {
+                            let why = match s.role {
+                                Role::Read => "this token is limited to reading",
+                                _ => "this token is limited to uploading",
+                            };
+                            (role, String::new(), why.to_string())
+                        } else {
+                            (role, String::new(), mine(role))
+                        }
                     }
                 }
-                if !u.disabled && vis.is_public() {
-                    why.push("it is public".into());
-                } else if !u.disabled && *vis == Visibility::Internal {
-                    why.push("it is internal".into());
-                }
-                if let Some(s) = &scope {
-                    if !caller.in_scope(&r.name) {
-                        why = vec!["the token is not for it".into()];
-                    } else if role.is_some() && s.role < Role::Admin {
-                        why.push(format!(
-                            "the token can {} at most",
-                            can_words(Some(s.role)).to_lowercase()
-                        ));
-                    }
-                }
-                role
             }
-            (_, None) => None,
+            (_, None) => (None, String::new(), String::new()),
         };
         out.push(RightRow {
             repo: r.name.clone(),
             can: can_words(role),
-            because: why.join("; "),
+            only,
+            because,
         });
     }
     Ok(out)
 }
 
-/// Why a grant counts: what it gives, here or on every repository, and
-/// through which team (`via`; empty: given to the subject itself).
-fn grant_words(g: &Grant, via: &str) -> String {
-    let can = can_words(Some(g.role));
+/// Why a grant counts, to whom (`to`; empty: the subject itself), and
+/// where: "given here", "given to team web on every repository".
+fn grant_words(g: &Grant, to: &str) -> String {
     let on = if g.repo == "*" {
         "on every repository"
     } else {
-        "given here"
+        "here"
     };
-    match via {
-        "" => format!("{can} {on}"),
-        via => format!("{can} {on}, {via}"),
+    match to {
+        "" => format!("given {on}"),
+        to => format!("given to {to} {on}"),
     }
 }
 
 /// What `rows` come to, in a few words: the most they give and where
-/// ("Upload to acme, hello", "Read everything"), and how many
-/// repositories they give less.
+/// ("Upload to acme, hello", "Read everything", "Upload to storage
+/// (monthly/)"), and how many repositories they give less.
 pub(crate) fn can_summary(rows: &[RightRow]) -> String {
     let rank = |c: &str| match c {
         "Manage" => 3,
@@ -223,10 +299,13 @@ pub(crate) fn can_summary(rows: &[RightRow]) -> String {
     let Some(top) = rows.iter().map(|r| rank(r.can)).max().filter(|t| *t > 0) else {
         return "Nothing".into();
     };
-    let at: Vec<&str> = rows
+    let at: Vec<String> = rows
         .iter()
         .filter(|r| rank(r.can) == top)
-        .map(|r| r.repo.as_str())
+        .map(|r| match r.only.as_str() {
+            "" => r.repo.clone(),
+            only => format!("{} ({only})", r.repo),
+        })
         .collect();
     let verb = match top {
         3 => "Manage",
@@ -691,11 +770,7 @@ fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<Righ
         Subject::Token(t, _) => {
             part.kind = "token";
             part.token_id = t.id;
-            let repos = if t.repos.is_empty() {
-                "every repository its user may use".to_string()
-            } else {
-                t.repos.join(", ")
-            };
+            let repos = token_for_words(&t.repos);
             let until = match t.expires {
                 Some(e) => format!(", until {}", when(Some(e))),
                 None => String::new(),
@@ -878,60 +953,49 @@ mod tests {
         assert_eq!(
             rows(&Subject::User(dev.clone())),
             want(&[
-                (
-                    "acme",
-                    "Upload",
-                    "Upload given here, team web; Read on every repository"
-                ),
-                (
-                    "hello",
-                    "Manage",
-                    "Manage given here; Read on every repository; it is public"
-                ),
-                ("inner", "Read", "Read on every repository; it is internal"),
-                (
-                    "secret",
-                    "Upload",
-                    "Upload given here; Read on every repository"
-                ),
+                ("acme", "Upload", "given to team web here"),
+                ("hello", "Manage", "given here"),
+                ("inner", "Read", "given on every repository"),
+                ("secret", "Upload", "given here"),
             ])
         );
         let all = rows(&Subject::User(ops.clone()));
         assert!(
             all.iter()
-                .all(|(_, c, b)| *c == "Manage" && b.starts_with("server admin")),
+                .all(|(_, c, b)| *c == "Manage" && b == "server admin"),
             "{all:?}"
         );
         assert_eq!(
             rows(&Subject::Team(app.auth.team("web").unwrap())),
             want(&[
-                ("acme", "Upload", "Upload given here"),
+                ("acme", "Upload", "given here"),
                 ("hello", "Nothing", ""),
                 ("inner", "Nothing", ""),
                 ("secret", "Nothing", ""),
             ])
         );
         // A token for acme alone, read at most.
-        let t = TokenInfo {
+        let token = |repos: &[&str], role: Role| TokenInfo {
             id: 1,
             user: "dev".into(),
             name: "ci".into(),
             kind: "user".into(),
-            repos: vec!["acme".into()],
-            role: Role::Read,
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            role,
             expires: None,
             created: 0,
             used: None,
         };
-        let tok = rows(&Subject::Token(t, dev.clone()));
-        assert_eq!(tok[0].1, "Read");
-        assert!(tok[0].2.ends_with("the token can read at most"), "{tok:?}");
-        // hello is public: anyone reads it, a token not for it too.
-        assert_eq!(tok[1].1, "Read");
-        assert_eq!(tok[1].2, "the token is not for it");
+        let tok = rows(&Subject::Token(token(&["acme"], Role::Read), dev.clone()));
         assert_eq!(
-            tok[2],
-            ("inner".into(), "Nothing", "the token is not for it".into())
+            tok,
+            want(&[
+                ("acme", "Read", "this token is limited to reading"),
+                // hello is public: anyone reads it, a token not for it too.
+                ("hello", "Read", "public: anyone can read it"),
+                ("inner", "Nothing", "this token is for acme only"),
+                ("secret", "Nothing", "this token is for acme only"),
+            ])
         );
         let mut locked = dev.clone();
         locked.disabled = true;
@@ -945,22 +1009,16 @@ mod tests {
         // may read; of the team they lead; of no one else. A team the
         // admin is not in is not named to them: dev is.
         app.auth.create_team("qa", Some("dev")).unwrap();
-        app.auth.grant("hello", "team:qa", Role::Write).unwrap();
+        app.auth.grant("inner", "team:qa", Role::Write).unwrap();
         let part = rights_part_of(&app, &caller(&lead), "lead", "user:dev").unwrap();
         let shown: Vec<&str> = part.rows.iter().map(|r| r.repo.as_str()).collect();
         assert_eq!(shown, ["acme", "hello", "inner"]);
         assert!(part.hidden);
-        assert_eq!(
-            part.rows[0].because,
-            "Upload given here, team web; Read on every repository"
-        );
-        assert_eq!(
-            part.rows[1].because,
-            "Manage given here; Upload given here, through another team; \
-             Read on every repository; it is public"
-        );
+        assert_eq!(part.rows[0].because, "given to team web here");
+        assert_eq!(part.rows[2].can, "Upload");
+        assert_eq!(part.rows[2].because, "given to another team of theirs here");
         let own = rights_part_of(&app, &caller(&dev), "dev", "user:dev").unwrap();
-        assert!(own.rows[1].because.contains("team qa"), "{:?}", own.rows);
+        assert_eq!(own.rows[2].because, "given to team qa here");
         assert!(rights_part_of(&app, &caller(&lead), "lead", "team:web").is_ok());
         // Anyone else, a token not theirs and one not there alike.
         let (_, theirs) = app
@@ -1001,11 +1059,108 @@ mod tests {
         assert!(e.is_some_and(|e| e.told().contains("nobody")));
     }
 
+    /// A token that names a files repository by paths alone uploads
+    /// there and nowhere else in it, as a write checks them: said with
+    /// those paths, and why in one clause; a repository of another
+    /// format named by paths it reads; what it is not for, said so.
+    #[test]
+    fn a_token_for_paths_uploads_there() {
+        let (_d, app) = app();
+        let files = |name: &str, settings: Value| {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        };
+        files("storage", json!({}));
+        files("docs", json!({"visibility": "public"}));
+        repo(&app, "acme", Kind::Hosted, json!({}));
+        repo(&app, "npmx", Kind::Hosted, json!({}));
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        for r in ["storage", "acme", "npmx", "docs"] {
+            app.auth.grant(r, "user:dev", Role::Write).unwrap();
+        }
+        let entries = ["storage:monthly/", "storage:status/", "acme", "npmx:x/"];
+        let t = TokenInfo {
+            id: 1,
+            user: "dev".into(),
+            name: "jenkins".into(),
+            kind: "user".into(),
+            repos: entries.iter().map(|e| e.to_string()).collect(),
+            role: Role::Write,
+            expires: None,
+            created: 0,
+            used: None,
+        };
+        let ops = Caller {
+            user: Some(app.auth.create_user("ops", "ops-password", true).unwrap()),
+            scope: None,
+        };
+        let repos = readable(&app, &ops).unwrap();
+        let got = rights_of(&app, &Subject::Token(t.clone(), dev), &repos, &|_| true).unwrap();
+        let got: Vec<(&str, &str, &str, &str)> = got
+            .iter()
+            .map(|r| (r.repo.as_str(), r.can, r.only.as_str(), r.because.as_str()))
+            .collect();
+        let only = "this token is for storage, acme and npmx only";
+        assert_eq!(
+            got,
+            [
+                ("acme", "Upload", "", "given here"),
+                ("docs", "Read", "", "public: anyone can read it"),
+                (
+                    "npmx",
+                    "Read",
+                    "",
+                    "this token names only some of its paths, so it only reads"
+                ),
+                (
+                    "storage",
+                    "Upload",
+                    "monthly/ and status/",
+                    "this token is for these folders only"
+                ),
+            ]
+        );
+        let rows = rights_of(
+            &app,
+            &Subject::Token(t.clone(), app.auth.user("dev").unwrap()),
+            &repos,
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            can_summary(&rows),
+            "Upload to acme, storage (monthly/ and status/); read 2 more"
+        );
+        assert_eq!(
+            token_for_words(&t.repos),
+            "storage (monthly/ and status/), acme and npmx (x/)"
+        );
+        // Not for a private repository: said so.
+        repo(&app, "secret", Kind::Hosted, json!({}));
+        let repos = readable(&app, &ops).unwrap();
+        let rows = rights_of(
+            &app,
+            &Subject::Token(t, app.auth.user("dev").unwrap()),
+            &repos,
+            &|_| true,
+        )
+        .unwrap();
+        let secret = rows.iter().find(|r| r.repo == "secret").unwrap();
+        assert_eq!((secret.can, secret.because.as_str()), ("Nothing", only));
+    }
+
     #[test]
     fn what_rights_come_to_in_words() {
         let row = |repo: &str, can: &'static str| RightRow {
             repo: repo.into(),
             can,
+            only: String::new(),
             because: String::new(),
         };
         assert_eq!(can_summary(&[]), "Nothing");

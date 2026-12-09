@@ -252,7 +252,7 @@ fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
         "Make a member",
         "Make an admin",
         "name=\"user\" placeholder=\"user name\"",
-        "<td><a href=\"/r/web\">web</a></td><td>Read</td><td class=\"kind\">Read given here</td>",
+        "<td><a href=\"/r/web\">web</a></td><td>Read</td><td class=\"kind\">given here</td>",
     ] {
         assert!(team.contains(want), "{want}: {team}");
     }

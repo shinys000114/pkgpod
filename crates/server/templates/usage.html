@@ -1,8 +1,14 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<p class="empty-hint">Counted at {{ counted }}. Hosted repositories and proxies' caches: {{ unique }} stored ({{ saved }} saved by keeping each file once); with mirrors' trees {{ total }}.{% if capped %} Some mirror trees or proxy caches were too large to count whole: their sizes are at least these.{% endif %} <button class="link" type="button" hx-get="/admin/usage" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
+{# Storage's disk use: a count running (asked for again until it ends),
+   why it failed, or its result. #}
+{% if !failed.is_empty() %}<p class="error">The count failed: {{ failed }} <button class="link" type="button" hx-get="/admin/usage?again=1" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
+{% else if !counting.is_empty() %}<p class="empty-hint" hx-get="/admin/usage?poll=1" hx-trigger="load delay:2s" hx-target="#usage"><span class="state run">Counting since {{ counting }}.</span> Large mirrors take a while: the count shows here when it ends, and it goes on if you leave.</p>
+{% else %}
+<p class="empty-hint">Counted at {{ counted }}. Hosted repositories and proxies' caches: {{ unique }} stored ({{ saved }} saved by keeping each file once); with mirrors' trees {{ total }}.{% if capped %} Some mirror trees or proxy caches were too large to count whole: their sizes are at least these.{% endif %} <button class="link" type="button" hx-get="/admin/usage?again=1" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
 <table class="table usage">
   <thead><tr><th>Repository</th><th class="num">Size</th><th class="num hide-s">Files</th><th class="hide-s">Disk</th></tr></thead>
   <tbody>
   {% for r in rows %}<tr><td><a href="/r/{{ r.name }}">{{ r.name }}</a> <span class="muted small">{{ r.title }}{% if r.kind == "mirror" %}, mirror tree{% else if r.kind == "proxy" %}, proxy cache{% else if r.kind == "group" %}, a group: holds nothing{% endif %}</span></td><td class="num">{% if r.kind == "group" %}<span class="muted">—</span>{% else %}{{ r.size }}{% if !r.now.is_empty() && r.now != r.size %}<div class="muted small">{{ r.now }} in the current version</div>{% endif %}{% endif %}</td><td class="num hide-s">{{ r.files }}</td><td class="hide-s">{{ r.disk }}</td></tr>{% endfor %}
   </tbody>
 </table>
+{% endif %}

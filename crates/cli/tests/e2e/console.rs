@@ -1058,7 +1058,7 @@ fn console_offers_what_the_kind_has() {
     let r = r.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.bytes().unwrap().len(), 3000);
-    let usage = ki.text("/admin/usage");
+    let usage = usage_counted(&ki, "/admin/usage");
     let row = |name: &str| {
         let mut rows = usage.split("<tr>");
         let row = rows.find(|r| r.contains(&format!("<a href=\"/r/{name}\">")));
@@ -1082,8 +1082,14 @@ fn console_offers_what_the_kind_has() {
          SELECT (SELECT id FROM repos WHERE name = 'p'), 'many/' || i, 'file',
              randomblob(32), 1, '', '', '', 0, 0, 0, '', '', i, 0 FROM n;",
     );
-    let usage = ki.text("/admin/usage");
+    // The count kept is shown until counted again.
     let large = "Some mirror trees or proxy caches were too large to count whole";
+    let kept = ki.text("/admin/usage");
+    assert!(
+        kept.contains("Counted at ") && !kept.contains(large),
+        "{kept}"
+    );
+    let usage = usage_counted(&ki, "/admin/usage?again=1");
     assert!(usage.contains(large), "{usage}");
     // Job pages, of jobs as syncs and imports leave them (a sync that
     // found files gone upstream, one waiting for a slot): written here,
@@ -1701,7 +1707,7 @@ fn console_copy_access_usage_and_glance() {
     let row = "<td>Person, in boards</td><td>Upload to bsp</td>";
     assert!(people.contains(row), "{people}");
     let drawer = adm.text("/people/rights?subject=user:dev");
-    let row = "<td><a href=\"/r/bsp\">bsp</a></td><td>Upload</td><td class=\"kind\">Upload given here, team boards</td>";
+    let row = "<td><a href=\"/r/bsp\">bsp</a></td><td>Upload</td><td class=\"kind\">given to team boards here</td>";
     assert!(drawer.contains(row), "{drawer}");
     // The server at a glance; storage counted when asked.
     let server = adm.text("/admin/server");
@@ -1711,7 +1717,7 @@ fn console_copy_access_usage_and_glance() {
             && server.contains("Last garbage collection"),
         "{server}"
     );
-    let usage = adm.text("/admin/usage");
+    let usage = usage_counted(&adm, "/admin/usage");
     assert!(
         usage.contains("<a href=\"/r/bsp2\">bsp2</a>")
             && usage.contains("saved by keeping each file once"),
@@ -3049,4 +3055,18 @@ fn console_mirrors_page_links_each_host_s_mirrors_json() {
         body.contains("\"name\": \"far\"") && !body.contains("hush"),
         "{body}"
     );
+}
+
+/// Storage's disk use asked for at `path` (`/admin/usage`, with
+/// `?again=1` to count again), as the part asks again while the count
+/// runs in the background: the count's result.
+pub(crate) fn usage_counted(c: &Console, path: &str) -> String {
+    let t = Instant::now();
+    let mut usage = c.text(path);
+    while usage.contains("Counting since") {
+        assert!(t.elapsed() < Duration::from_secs(60), "{usage}");
+        std::thread::sleep(Duration::from_millis(100));
+        usage = c.text("/admin/usage?poll=1");
+    }
+    usage
 }

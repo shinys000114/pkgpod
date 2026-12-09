@@ -122,24 +122,6 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
             "/admin/server/jobs"
         },
     );
-    let logged = crate::ops::logs::read(0, "warn", "", usize::MAX).entries;
-    let errors = logged.iter().filter(|e| e.level == "error").count();
-    add(
-        "Logged since the start".to_string(),
-        format!(
-            "{}, {}",
-            plural(errors, "error"),
-            plural(logged.len() - errors, "warning")
-        ),
-        if errors > 0 {
-            "bad"
-        } else if logged.is_empty() {
-            "ok"
-        } else {
-            ""
-        },
-        "/admin/server/logs?level=warn",
-    );
     // Doctor's quick checks, after the listeners and keys: each
     // filesystem (storages on one, and the data directory, share it),
     // the storages offline, the last runs, the clock; what fixes one,
@@ -171,7 +153,66 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
         });
     }
     g.splice(2..2, checks);
+    // What was logged, a problem while it may still be one.
+    let logged = crate::ops::logs::read(0, "warn", "", usize::MAX).entries;
+    let errors: Vec<i64> = logged
+        .iter()
+        .filter(|e| e.level == "error")
+        .map(|e| e.time / 1000)
+        .collect();
+    let bad_now = g.iter().any(|x| x.state == "bad");
+    let (value, state) = logged_words(
+        &errors,
+        logged.len() - errors.len(),
+        bad_now,
+        pkgpod_base::now(),
+    );
+    g.push(Glance {
+        label: "Logged since the start".to_string(),
+        value,
+        state,
+        href: "/admin/server/logs?level=warn",
+        remedy: String::new(),
+    });
     g
+}
+
+/// How long an error logged stays a problem of its own: after that, it
+/// is past unless another check is bad.
+const ERROR_CURRENT_SECS: i64 = 600;
+
+/// What was logged since the start in words, and how it stands: the
+/// errors' times (seconds, oldest first) and the warnings; whether
+/// another check is bad now (`bad_now`). An error is a problem (bad)
+/// while another check is bad, or for [`ERROR_CURRENT_SECS`] after the
+/// last one; else it is said as past, when it was and cleared (an
+/// offline storage adopted again, say), and needs no one.
+fn logged_words(
+    errors: &[i64],
+    warnings: usize,
+    bad_now: bool,
+    now: i64,
+) -> (String, &'static str) {
+    let warned = plural(warnings, "warning");
+    let Some(last) = errors.last() else {
+        let state = if warnings == 0 { "ok" } else { "" };
+        return (format!("0 errors, {warned}"), state);
+    };
+    if bad_now || now - last < ERROR_CURRENT_SECS {
+        return (
+            format!("{}, {warned}", plural(errors.len(), "error")),
+            "bad",
+        );
+    }
+    let at = clock_words(*last, now);
+    let past = match errors.len() {
+        1 => format!("1 error at {at}, cleared"),
+        n => format!("{n} errors, the last at {at}, cleared"),
+    };
+    match warnings {
+        0 => (past, ""),
+        _ => (format!("{past}; {warned}"), ""),
+    }
 }
 
 /// A count in words: `1 error`, `2 errors`.
@@ -179,7 +220,7 @@ pub(crate) fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-#[derive(Template)]
+#[derive(Template, Default)]
 #[template(path = "usage.html")]
 pub(crate) struct UsagePart {
     /// The largest first.
@@ -190,143 +231,229 @@ pub(crate) struct UsagePart {
     pub(crate) unique: String,
     pub(crate) saved: String,
     pub(crate) capped: bool,
+    /// Since when a count runs (the time of day): the part says so and
+    /// asks again until it ends; empty: a count's result.
+    pub(crate) counting: String,
+    /// Why the count failed (then nothing else is set).
+    pub(crate) failed: String,
 }
 
 /// At most this many of a proxy's cached files are counted in Storage
 /// use: each is read as a whole row, and all are held until counted.
 const USAGE_CACHE_ROWS: usize = 100_000;
 
-/// What each repository's content takes: its current version's blobs, all
-/// its versions' (each blob counted once), a mirror's tree, a proxy's
-/// cache; across hosted repositories and caches, what the shared store
-/// saves. Counted when asked.
-pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
+/// Disk use counts, a server's (by its data directory) one at a time:
+/// since when one runs, and the last one's part, or why it failed.
+#[derive(Default)]
+struct Counts {
+    running: Option<i64>,
+    last: Option<std::result::Result<String, String>>,
+}
+
+fn counts() -> std::sync::MutexGuard<'static, HashMap<std::path::PathBuf, Counts>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Counts>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct UsageQ {
+    /// Count again, though a count is kept.
+    #[serde(default)]
+    pub(crate) again: String,
+    /// The page asking again while a count runs: it starts none, and
+    /// a count that failed is shown, not tried again.
+    #[serde(default)]
+    pub(crate) poll: String,
+}
+
+/// How long a request waits for the count it starts: a small server's
+/// is shown at once, a large one's when it ends (the part asks again).
+const USAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Storage's disk use: the last count, or one started in the background
+/// (none kept, or asked `again`) and shown if it ends within
+/// [`USAGE_WAIT`]; while one runs, a part that says so and asks again
+/// until it ends. A count of large mirrors' trees takes minutes, never
+/// a request's.
+pub(crate) async fn usage_part(State(app): St, v: Viewer, Query(q): Query<UsageQ>) -> Response {
     if let Err(e) = app.require_admin(&v.caller) {
         return err_part(e);
     }
-    let app2 = app.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<UsagePart> {
-        let objects = app2.engine.objects();
-        let mut rows = Vec::new();
-        let mut everyone: HashMap<pkgpod_base::Digest, u64> = HashMap::new();
-        let (mut mirrors, mut hosted, mut capped) = (0u64, 0u64, false);
-        for r in app2.engine.repos()? {
-            let row = |bytes: u64, now: String, files: usize| UsageRow {
-                name: r.name.clone(),
-                title: app2
-                    .engine
-                    .format(&r.format)
-                    .map_or_else(|_| r.format.clone(), |f| f.title().to_string()),
-                kind: r.kind.as_str(),
-                size: crate::serving::human(bytes),
-                now,
-                files: files.to_string(),
-                disk: r.storage.clone(),
-                bytes,
+    let key = app.cfg.data_dir.clone();
+    let again = !q.again.is_empty() && q.again != "0";
+    let poll = !q.poll.is_empty();
+    let start = {
+        let mut all = counts();
+        let c = all.entry(key.clone()).or_default();
+        let start = c.running.is_none()
+            && match &c.last {
+                None => true,
+                Some(Ok(_)) => again,
+                Some(Err(_)) => again || !poll,
             };
-            if r.kind == Kind::Group {
-                // It holds nothing: its members' are theirs.
-                rows.push(UsageRow {
-                    size: String::new(),
-                    files: String::new(),
-                    disk: String::new(),
-                    ..row(0, String::new(), 0)
-                });
-                continue;
-            }
-            if r.kind == Kind::Proxy {
-                // What it keeps is in the shared store, as hosted files.
-                let mut blobs = HashMap::new();
-                let cached = app2.engine.cache_list(&r.name, "", USAGE_CACHE_ROWS + 1)?;
-                capped |= cached.len() > USAGE_CACHE_ROWS;
-                for c in cached.into_iter().take(USAGE_CACHE_ROWS) {
-                    if let Some(sha) = c.sha256 {
-                        blobs.insert(sha, c.size);
-                    }
-                }
-                let bytes: u64 = blobs.values().sum();
-                let files = blobs.len();
-                hosted += bytes;
-                everyone.extend(blobs);
-                rows.push(row(bytes, String::new(), files));
-                continue;
-            }
-            if r.kind == Kind::Mirror {
-                let (mut n, mut bytes, mut files) = (0u64, 0u64, 0usize);
-                let mut stack = vec![r.tree_dir()];
-                while let Some(d) = stack.pop() {
-                    let Ok(rd) = std::fs::read_dir(&d) else {
-                        continue;
-                    };
-                    for e in rd.flatten() {
-                        n += 1;
-                        if n > 500_000 {
-                            capped = true;
-                            break;
-                        }
-                        match e.file_type() {
-                            Ok(t) if t.is_dir() => stack.push(e.path()),
-                            Ok(t) if t.is_file() => {
-                                files += 1;
-                                bytes += e.metadata().map(|m| m.len()).unwrap_or(0)
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                mirrors += bytes;
-                rows.push(row(bytes, String::new(), files));
-                continue;
-            }
-            let sum = |roots: &[pkgpod_base::Digest]| -> Result<HashMap<pkgpod_base::Digest, u64>> {
-                let mut seen = HashSet::new();
-                let mut blobs = HashMap::new();
-                for root in roots {
-                    objects.reach(root, &mut seen, &mut |e| {
-                        if let Entry::Blob { sha256, size, .. } = e {
-                            blobs.insert(*sha256, *size);
-                        }
-                    })?;
-                }
-                Ok(blobs)
-            };
-            let cur: Vec<_> = app2
-                .engine
-                .current(&r)?
-                .map(|v| vec![v.root, v.served()])
-                .unwrap_or_default();
-            let all: Vec<_> = app2
-                .engine
-                .versions(&r.name)?
-                .into_iter()
-                .flat_map(|v| [v.root, v.served()])
-                .collect();
-            let now = sum(&cur)?;
-            let every = sum(&all)?;
-            let bytes: u64 = every.values().sum();
-            let files = every.len();
-            hosted += bytes;
-            everyone.extend(every);
-            rows.push(row(bytes, crate::serving::human(now.values().sum()), files));
+        if start {
+            c.running = Some(pkgpod_base::now());
         }
-        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
-        // A blob two repositories have is stored once.
-        let unique: u64 = everyone.values().sum();
-        Ok(UsagePart {
-            rows,
-            counted: when(Some(pkgpod_base::now())),
-            total: crate::serving::human(unique + mirrors),
-            unique: crate::serving::human(unique),
-            saved: crate::serving::human(hosted.saturating_sub(unique)),
-            capped,
-        })
-    })
-    .await;
-    match res {
-        Ok(Ok(u)) => render(&u),
-        Ok(Err(e)) => err_part(e),
-        Err(_) => msg(false, panicked()),
+        start
+    };
+    if start {
+        let (app2, key2) = (app.clone(), key.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            // It runs no more however it ends, a panic too.
+            struct Ended(std::path::PathBuf);
+            impl Drop for Ended {
+                fn drop(&mut self) {
+                    counts().entry(self.0.clone()).or_default().running = None;
+                }
+            }
+            let _ended = Ended(key2.clone());
+            let last = match count_usage(&app2) {
+                Ok(u) => u.render().map_err(|e| format!("template: {e}")),
+                Err(e) => Err(told(e)),
+            };
+            counts().entry(key2).or_default().last = Some(last);
+        });
+        let _ = tokio::time::timeout(USAGE_WAIT, task).await;
     }
+    let all = counts();
+    let c = all.get(&key);
+    match (c.and_then(|c| c.running), c.and_then(|c| c.last.clone())) {
+        (Some(t), _) => render(&UsagePart {
+            counting: when(Some(t)),
+            ..UsagePart::default()
+        }),
+        (None, Some(Ok(html))) => Html(html).into_response(),
+        (None, Some(Err(e))) => render(&UsagePart {
+            failed: e,
+            ..UsagePart::default()
+        }),
+        (None, None) => msg(false, panicked()),
+    }
+}
+
+/// What each repository's content takes: its current version's blobs, all
+/// its versions' (each blob counted once), a mirror's tree, a proxy's
+/// cache; across hosted repositories and caches, what the shared store
+/// saves ([`usage_part`]). Blocking.
+fn count_usage(app: &App) -> Result<UsagePart> {
+    let objects = app.engine.objects();
+    let mut rows = Vec::new();
+    let mut everyone: HashMap<pkgpod_base::Digest, u64> = HashMap::new();
+    let (mut mirrors, mut hosted, mut capped) = (0u64, 0u64, false);
+    for r in app.engine.repos()? {
+        let row = |bytes: u64, now: String, files: usize| UsageRow {
+            name: r.name.clone(),
+            title: app
+                .engine
+                .format(&r.format)
+                .map_or_else(|_| r.format.clone(), |f| f.title().to_string()),
+            kind: r.kind.as_str(),
+            size: crate::serving::human(bytes),
+            now,
+            files: files.to_string(),
+            disk: r.storage.clone(),
+            bytes,
+        };
+        if r.kind == Kind::Group {
+            // It holds nothing: its members' are theirs.
+            rows.push(UsageRow {
+                size: String::new(),
+                files: String::new(),
+                disk: String::new(),
+                ..row(0, String::new(), 0)
+            });
+            continue;
+        }
+        if r.kind == Kind::Proxy {
+            // What it keeps is in the shared store, as hosted files.
+            let mut blobs = HashMap::new();
+            let cached = app.engine.cache_list(&r.name, "", USAGE_CACHE_ROWS + 1)?;
+            capped |= cached.len() > USAGE_CACHE_ROWS;
+            for c in cached.into_iter().take(USAGE_CACHE_ROWS) {
+                if let Some(sha) = c.sha256 {
+                    blobs.insert(sha, c.size);
+                }
+            }
+            let bytes: u64 = blobs.values().sum();
+            let files = blobs.len();
+            hosted += bytes;
+            everyone.extend(blobs);
+            rows.push(row(bytes, String::new(), files));
+            continue;
+        }
+        if r.kind == Kind::Mirror {
+            let (mut n, mut bytes, mut files) = (0u64, 0u64, 0usize);
+            let mut stack = vec![r.tree_dir()];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    n += 1;
+                    if n > 500_000 {
+                        capped = true;
+                        break;
+                    }
+                    match e.file_type() {
+                        Ok(t) if t.is_dir() => stack.push(e.path()),
+                        Ok(t) if t.is_file() => {
+                            files += 1;
+                            bytes += e.metadata().map(|m| m.len()).unwrap_or(0)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            mirrors += bytes;
+            rows.push(row(bytes, String::new(), files));
+            continue;
+        }
+        let sum = |roots: &[pkgpod_base::Digest]| -> Result<HashMap<pkgpod_base::Digest, u64>> {
+            let mut seen = HashSet::new();
+            let mut blobs = HashMap::new();
+            for root in roots {
+                objects.reach(root, &mut seen, &mut |e| {
+                    if let Entry::Blob { sha256, size, .. } = e {
+                        blobs.insert(*sha256, *size);
+                    }
+                })?;
+            }
+            Ok(blobs)
+        };
+        let cur: Vec<_> = app
+            .engine
+            .current(&r)?
+            .map(|v| vec![v.root, v.served()])
+            .unwrap_or_default();
+        let all: Vec<_> = app
+            .engine
+            .versions(&r.name)?
+            .into_iter()
+            .flat_map(|v| [v.root, v.served()])
+            .collect();
+        let now = sum(&cur)?;
+        let every = sum(&all)?;
+        let bytes: u64 = every.values().sum();
+        let files = every.len();
+        hosted += bytes;
+        everyone.extend(every);
+        rows.push(row(bytes, crate::serving::human(now.values().sum()), files));
+    }
+    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    // A blob two repositories have is stored once.
+    let unique: u64 = everyone.values().sum();
+    Ok(UsagePart {
+        rows,
+        counted: when(Some(pkgpod_base::now())),
+        total: crate::serving::human(unique + mirrors),
+        unique: crate::serving::human(unique),
+        saved: crate::serving::human(hosted.saturating_sub(unique)),
+        capped,
+        ..UsagePart::default()
+    })
 }
 
 // ---- server ----
@@ -1233,4 +1360,33 @@ pub(crate) async fn server_tab_page(
             .text(&app.db)
             .unwrap_or_default(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An error logged is a problem while another check is bad or for a
+    /// while after it, then said as past, needing no one.
+    #[test]
+    fn logged_errors_are_past_once_cleared() {
+        let now = 1_800_000_000;
+        let w = |errors: &[i64], warnings, bad_now| logged_words(errors, warnings, bad_now, now);
+        assert_eq!(w(&[], 0, false), ("0 errors, 0 warnings".into(), "ok"));
+        assert_eq!(w(&[], 2, false), ("0 errors, 2 warnings".into(), ""));
+        assert_eq!(
+            w(&[now - 60], 0, false),
+            ("1 error, 0 warnings".into(), "bad")
+        );
+        let at = clock_words(now - 3600, now);
+        assert_eq!(
+            w(&[now - 3600], 1, false),
+            (format!("1 error at {at}, cleared; 1 warning"), "")
+        );
+        assert_eq!(
+            w(&[now - 7200, now - 3600], 0, false),
+            (format!("2 errors, the last at {at}, cleared"), "")
+        );
+        assert_eq!(w(&[now - 3600], 0, true).1, "bad");
+    }
 }

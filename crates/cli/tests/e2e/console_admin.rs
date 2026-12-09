@@ -167,8 +167,8 @@ fn people_rights_a_token_once_and_a_team_admin() {
     let dev = boss.text("/people/rights?subject=user:dev");
     for want in [
         "<h2>What dev can do</h2>",
-        "<td><a href=\"/r/hello\">hello</a></td><td>Upload</td><td class=\"kind\">Upload given here</td>",
-        "<td><a href=\"/r/acme\">acme</a></td><td>Read</td><td class=\"kind\">Read given here, team web</td>",
+        "<td><a href=\"/r/hello\">hello</a></td><td>Upload</td><td class=\"kind\">given here</td>",
+        "<td><a href=\"/r/acme\">acme</a></td><td>Read</td><td class=\"kind\">given to team web here</td>",
         "Reset password…",
         "Lock out…",
         "hx-post=\"/c/teams/web/members\"",
@@ -216,7 +216,7 @@ fn people_rights_a_token_once_and_a_team_admin() {
     let drawer = boss.text(&format!("/people/rights?subject=token:{id}"));
     assert!(!drawer.contains(&tok), "{drawer}");
     assert!(drawer.contains("it can upload at most"), "{drawer}");
-    let row = "<td><a href=\"/r/acme\">acme</a></td><td><span class=\"kind\">Nothing</span></td><td class=\"kind\">the token is not for it</td>";
+    let row = "<td><a href=\"/r/acme\">acme</a></td><td><span class=\"kind\">Nothing</span></td><td class=\"kind\">this token is for hello only</td>";
     assert!(drawer.contains(row), "{drawer}");
 
     // The team's admin: its people, not the others; what they can do
@@ -371,7 +371,7 @@ fn server_sections_disk_use_and_upkeep() {
     }
     let serving = boss.text("/admin/server/serving");
     assert!(serving.contains("mirrors.json of "), "{serving}");
-    let usage = boss.text("/admin/usage");
+    let usage = crate::console::usage_counted(&boss, "/admin/usage");
     let row = "<a href=\"/r/hello\">hello</a>";
     let counted = usage.contains("Counted at ") && usage.contains(row);
     assert!(counted && usage.contains("Count again"), "{usage}");

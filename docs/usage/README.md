@@ -1811,10 +1811,12 @@ jobs, settings and rights, sign-ins) and by who, in the address.
 People (`/people`; `/teams` and `/admin/people` lead there) lists
 people, teams and tokens with what each the viewer may open can do and,
 for server admins, when each last signed in or was used; a name opens
-what they can do in each repository and why (server admin, given here,
-on every repository, a team's grant, the team named to its members
-and server admins, the repository's visibility, a token's limits), of
-the repositories the viewer may read alone. Server admins
+what they can do in each repository and why, in one clause (server
+admin, given here, on every repository, a team's grant, the team named
+to its members and server admins, the repository's visibility, a
+token's limits), of the repositories the viewer may read alone. A
+token for paths of a files repository (`storage:monthly/`) uploads
+there: Upload to monthly/, on that repository only. Server admins
 see everyone and every token, invite people, add teams, reset a
 password, lock someone out, change teams and give rights on every
 repository there; a team's admins see their teams and the people in
@@ -1834,11 +1836,16 @@ many checks need you and lists every check the server tells without
 asking anything outside (listeners, signing keys, each disk and
 storage, the last garbage collection, scrub and audit check, the
 clock, failed jobs, what was logged, the read caches), those that need
-you first, each with what fixes it and where; Run every check runs
+you first (errors logged since the start need you while another check
+is bad or for 10 minutes after the last; then they are said as past,
+`1 error at 17:52, cleared`), each with what fixes it and where; Run every check runs
 what `pkgpod doctor` asks of the running server (the database read
 whole, TLS files, keys' expiry, upstreams), an upstream's key apt
 warns of a note only. Storage's disk use counts, when asked, what each
-repository takes, its files and the storage they are on. Its upkeep
+repository takes, its files and the storage they are on: the count
+runs in the background and shows when it ends, also if the page was
+left meanwhile; the last count stays until Count again (until the
+server restarts). Its upkeep
 has the last cleanup (Run now), the last full check (Check all now
 reads every stored file, as a job) and the last backup: Make a backup
 writes one, as a job, into a new directory, named by its time, of the
