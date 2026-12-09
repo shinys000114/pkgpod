@@ -433,6 +433,72 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
     Ok(rep)
 }
 
+/// A backup directory as the setting `backup_dir` takes it: a whole
+/// path, without `..` or control characters, kept without a trailing
+/// slash.
+pub(crate) fn check_dir(v: &str) -> Result<String> {
+    let v = v.trim();
+    let bad = |why: &str| Err(Error::Invalid(format!("backup_dir {v:?}: {why}")));
+    if !v.starts_with('/') {
+        return bad("a whole path, from /");
+    }
+    if v.chars().any(char::is_control) {
+        return bad("no control characters");
+    }
+    if Path::new(v)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return bad("no ..");
+    }
+    let p: PathBuf = Path::new(v).components().collect();
+    Ok(p.display().to_string())
+}
+
+/// The server's backup directory (`backup_dir`), where a backup asked
+/// for of the server goes ([`into_dir`]): refused when not set, and in
+/// the data directory or a storage, which a backup copies.
+pub fn backup_dir(app: &App) -> Result<PathBuf> {
+    let Some(dir) = crate::ops::settings::BACKUP_DIR.text(&app.db) else {
+        return Err(Error::Invalid(
+            "no backup directory: set backup_dir first (pkgpod settings --backup-dir DIR), or run pkgpod admin backup DIR".into(),
+        ));
+    };
+    let dir = PathBuf::from(dir);
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut held = vec![app.cfg.data_dir.clone()];
+    held.extend(storages(&app.db)?.into_iter().map(|(_, p)| p));
+    for h in held {
+        if dir.starts_with(&h) || real(&dir).starts_with(real(&h)) {
+            return Err(Error::Invalid(format!(
+                "backup_dir {} is in {}, which a backup copies: set one outside the data directory and the storages",
+                dir.display(),
+                h.display()
+            )));
+        }
+    }
+    Ok(dir)
+}
+
+/// A backup of `app` without the mirrors' trees into a new directory
+/// in `root`, named by the time (`pkgpod-20261209-031500`, a number
+/// after it when that is taken): the directory and what was copied.
+pub fn into_dir(app: &App, root: &Path, log: &mut dyn FnMut(&str)) -> Result<(PathBuf, Report)> {
+    let stamp = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string();
+    let mut to = root.join(format!("pkgpod-{stamp}"));
+    let mut n = 1;
+    while to.exists() {
+        n += 1;
+        to = root.join(format!("pkgpod-{stamp}-{n}"));
+    }
+    log(&format!("into {}", to.display()));
+    let rep = backup(app, &to, false, log)?;
+    Ok((to, rep))
+}
+
 /// Restores a backup into the empty data directory `data_dir`.
 pub fn restore(from: &Path, data_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<Report> {
     let mut rep = Report::default();
@@ -485,6 +551,44 @@ pub fn restore(from: &Path, data_dir: &Path, log: &mut dyn FnMut(&str)) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The backup directory: a whole path, kept plain; none in the data
+    /// directory or a storage; each backup in a new directory of it.
+    #[test]
+    fn backups_go_into_new_directories_of_backup_dir() {
+        assert_eq!(check_dir(" /srv//backups/ ").unwrap(), "/srv/backups");
+        for bad in ["backups", "/srv/../etc", "/srv/a\nb"] {
+            assert!(check_dir(bad).is_err(), "{bad}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::config::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            backup_dir(&app)
+                .unwrap_err()
+                .to_string()
+                .contains("backup_dir")
+        );
+        let set = |p: &Path| {
+            let v = check_dir(&p.display().to_string()).unwrap();
+            crate::auth::keys::set_setting(&app.db, "backup_dir", Some(&v)).unwrap();
+        };
+        set(&d.path().join("data").join("backups"));
+        assert!(backup_dir(&app).is_err(), "in the data directory");
+        let root = d.path().join("backups");
+        set(&root);
+        assert_eq!(backup_dir(&app).unwrap(), root);
+        let (a, _) = into_dir(&app, &root, &mut |_| {}).unwrap();
+        let (b, _) = into_dir(&app, &root, &mut |_| {}).unwrap();
+        assert!(
+            a != b && a.starts_with(&root) && b.starts_with(&root),
+            "{a:?} {b:?}"
+        );
+        assert!(a.join("pkgpod.db").is_file() && b.join("pkgpod.db").is_file());
+    }
 
     #[test]
     fn the_backup_database_stands_alone() {

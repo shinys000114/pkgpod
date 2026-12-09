@@ -849,6 +849,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/jobs/{id}/log", get(job_log))
         .route("/api/v1/jobs/{id}/cancel", post(job_cancel))
         .route("/api/v1/gc", post(gc))
+        .route("/api/v1/check", post(check_all))
+        .route("/api/v1/backup", post(backup_start))
         .route("/api/v1/cleanup", post(cleanup_all))
         .route("/api/v1/audit", get(audit))
         .route("/api/v1/blobs/{sha256}", get(blobs::blob))
@@ -3809,6 +3811,71 @@ pub(crate) async fn gc(
     .await
 }
 
+/// Starts a full check (server admin): every blob of every storage
+/// online read through for its sha256, as the daily scrub reads a share
+/// of them, its run kept as the scrub's; a job of the server's own
+/// ([`crate::jobs::start_server`]), one at a time. Problems found end
+/// it failed, with what they are.
+pub(crate) async fn check_all(State(app): St, Who(c): Who) -> Result<(StatusCode, Json<Value>)> {
+    app.require_admin(&c)?;
+    let app2 = app.clone();
+    let id = blocking(&app, move |_| {
+        let actor = c.name().to_string();
+        crate::jobs::start_server(
+            &app2,
+            crate::jobs::CHECK,
+            c.name(),
+            Box::new(move |app, log| {
+                log("reading every blob of every storage online through, checking its sha256");
+                let run = crate::ops::daily::scrub_all(app, &actor);
+                let ok = run.outcome == crate::ops::runs::Outcome::Ok;
+                Ok((ok, run.detail.clone(), json!(run)))
+            }),
+        )
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
+}
+
+/// Starts a backup (server admin) into a new directory of the server's
+/// backup directory (`backup_dir`, refused when not set), without the
+/// mirrors' received trees: a job of the server's own, one at a time.
+pub(crate) async fn backup_start(State(app): St, Who(c): Who) -> Result<(StatusCode, Json<Value>)> {
+    app.require_admin(&c)?;
+    let app2 = app.clone();
+    let id = blocking(&app, move |app| {
+        let root = crate::jobs::backup::backup_dir(app)?;
+        crate::jobs::backup::refuse_offline(app, "backed up")?;
+        crate::jobs::start_server(
+            &app2,
+            crate::jobs::BACKUP,
+            c.name(),
+            Box::new(move |app, log| {
+                let mut say = |m: &str| log(m);
+                let (to, rep) = crate::jobs::backup::into_dir(app, &root, &mut say)
+                    .map_err(|e| e.to_string())?;
+                for w in &rep.warnings {
+                    log(&format!("warning: {w}"));
+                }
+                let mut said = format!(
+                    "{} files ({}) into {}",
+                    rep.files,
+                    crate::serving::human(rep.bytes),
+                    to.display()
+                );
+                if !rep.warnings.is_empty() {
+                    said += &format!("; {} warning(s), in the log", rep.warnings.len());
+                }
+                let mut report = json!(rep);
+                report["dir"] = json!(to.display().to_string());
+                Ok((true, said, report))
+            }),
+        )
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
+}
+
 pub(crate) async fn audit(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     blocking(&app, |app| Ok(Json(json!(app.auth.audit_log(500)?)))).await
@@ -3938,10 +4005,10 @@ pub(crate) async fn all_jobs(
     }
     // A filter nothing can match is a mistake, not an empty list.
     if let Some(k) = given(&q.kind)
-        && !["sync", "import", "republish"].contains(&k)
+        && !["sync", "import", "republish", "check", "backup"].contains(&k)
     {
         return Err(Error::Invalid(format!(
-            "kind {k:?}: sync, import or republish"
+            "kind {k:?}: sync, import, republish, check or backup"
         )));
     }
     if let Some(st) = given(&q.state)
@@ -3978,21 +4045,30 @@ pub(crate) async fn all_jobs(
 /// job the caller is shown is [`crate::jobs::whole_to`]'s. Ids are
 /// sequential, so a job of a repository the caller may not read is
 /// answered as an id of no job (`no job N`; to an anonymous caller 401,
-/// for both): else its id would name the repository to anyone.
+/// for both): else its id would name the repository to anyone. A job
+/// of the server's own (a full check, a backup: no repository, None)
+/// is a server admin's alone, and answered so to anyone else: its log
+/// names the server's directories.
 pub(crate) fn job_for(
     app: &App,
     c: &Caller,
     id: i64,
     need: Role,
-) -> Result<(crate::jobs::Job, RepoInfo)> {
+) -> Result<(crate::jobs::Job, Option<RepoInfo>)> {
     let none = |e: Error| match e.status() {
         StatusCode::NOT_FOUND if c.is_anonymous() => Error::Unauthorized,
         StatusCode::NOT_FOUND => Error::NotFound(format!("no job {id}")),
         _ => e,
     };
     let j = crate::jobs::get(&app.db, id).map_err(none)?;
+    if j.repo.is_empty() {
+        if !c.is_admin() {
+            return Err(none(Error::NotFound(String::new())));
+        }
+        return Ok((j, None));
+    }
     let r = app.repo_for(c, &j.repo, need).map_err(none)?;
-    Ok((j, r))
+    Ok((j, Some(r)))
 }
 
 #[derive(Deserialize, Default)]
@@ -4021,11 +4097,11 @@ pub(crate) async fn job(
             .unwrap_or(crate::jobs::LOG_PART)
             .clamp(1, crate::jobs::LOG_PART);
         let part = match q.from {
-            _ if !crate::jobs::whole_to(app, &c, &r, &j.kind) => Default::default(),
+            _ if !crate::jobs::whole_of(app, &c, r.as_ref(), &j.kind) => Default::default(),
             Some(from) => crate::jobs::log_from(app, id, from, max),
             None => crate::jobs::log_tail(app, id, max),
         };
-        let mut v = json!(j.shown_to(app, &c, &r));
+        let mut v = json!(j.shown_as(app, &c, r.as_ref()));
         v["log"] = json!(part.text);
         v["log_from"] = json!(part.from);
         v["log_next"] = json!(part.next);
@@ -4040,16 +4116,16 @@ pub(crate) async fn job(
 pub(crate) async fn job_log(State(app): St, Who(c): Who, Path(id): Path<i64>) -> Result<Response> {
     blocking(&app, move |app| {
         let (j, r) = job_for(app, &c, id, Role::Read)?;
-        if crate::jobs::whole_to(app, &c, &r, &j.kind) {
-            Ok(())
-        } else if c.is_anonymous() {
+        match r {
+            // The server's own: to a server admin, whole.
+            None => Ok(()),
+            Some(_) if crate::jobs::whole_of(app, &c, r.as_ref(), &j.kind) => Ok(()),
             // Another job's log is shown to logged-in readers.
-            Err(Error::Unauthorized)
-        } else {
-            Err(Error::Forbidden(format!(
+            Some(_) if c.is_anonymous() => Err(Error::Unauthorized),
+            Some(r) => Err(Error::Forbidden(format!(
                 "job {id}: a sync's log is shown to those who may sync {}",
                 r.name
-            )))
+            ))),
         }
     })
     .await?;
@@ -4079,7 +4155,14 @@ pub(crate) async fn job_cancel(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
-        let (_, r) = job_for(app, &c, id, Role::Write)?;
+        let (j, r) = job_for(app, &c, id, Role::Write)?;
+        // A check or a backup runs to its end.
+        let Some(r) = r else {
+            return Err(Error::Conflict(format!(
+                "job {id} cannot be stopped: a {} runs to its end",
+                j.kind
+            )));
+        };
         // Only a job of the repository checked, and its row that
         // repository's: written while it is there, never in the Activity
         // of one made again under its name.

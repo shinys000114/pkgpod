@@ -176,12 +176,13 @@ CREATE TABLE audit (
 CREATE INDEX audit_target ON audit(target, id);
 CREATE INDEX audit_repo ON audit(repo, id);
 -- Jobs (a sync, an import, ...) of a repository (`repo`, its engine
--- id: they go with it) and how each ended: 'stopped' when the server
+-- id: they go with it), or of the server's own (`repo` NULL: a full
+-- check, a backup), and how each ended: 'stopped' when the server
 -- stopped under it; `retry_of` is the job it runs again. An id is never
 -- given again, a removed job's neither.
 CREATE TABLE jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    repo INTEGER REFERENCES repos(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'ok', 'failed', 'cancelled',
                                          'stopped')),

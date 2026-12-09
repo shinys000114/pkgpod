@@ -19,7 +19,7 @@
     <tbody>
     {% for j in rows %}<tr>
       <td class="num"><a href="/jobs/{{ j.id }}">{{ j.id }}</a></td>
-      <td class="nowrap"><a href="/r/{{ j.repo }}">{{ j.repo }}</a> <span class="muted small">{{ j.kind }}</span></td>
+      <td class="nowrap">{% if j.repo.is_empty() %}the server{% else %}<a href="/r/{{ j.repo }}">{{ j.repo }}</a>{% endif %} <span class="muted small">{{ j.kind }}</span></td>
       <td><span class="badge {% if j.state == "ok" %}ok{% else if j.state == "running" || j.state == "queued" %}run{% else %}bad{% endif %}">{{ j.state }}</span></td>
       <td class="nowrap">{{ j.started }}<div class="muted small">by {{ j.actor }}</div></td>
       <td class="nowrap">{{ j.took }}</td>

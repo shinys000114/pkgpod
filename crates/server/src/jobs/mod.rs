@@ -3,7 +3,8 @@
 //! Jobs: mirror syncs, imports and republishes, run in the background
 //! with a log, one at a time per repository; syncs are started by hand
 //! or by a mirror's schedule, imports by hand, republishes by the
-//! server ([`republish`]).
+//! server ([`republish`]). The server's own jobs, a full check and a
+//! backup, are of no repository ([`start_server`]).
 
 pub mod backup;
 pub mod cleanup;
@@ -68,12 +69,13 @@ pub struct Jobs {
 
 /// A job running here: its id, its cancel, whether a caller cancelled
 /// it (not the server's stop alone), and its repository as the job's
-/// start found it (that one, not another made again under its name).
+/// start found it (that one, not another made again under its name;
+/// none for a job of the server's own, [`start_server`]).
 struct Running {
     id: i64,
     cancel: Arc<AtomicBool>,
     asked: Arc<AtomicBool>,
-    repo: RepoInfo,
+    repo: Option<RepoInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -126,7 +128,24 @@ pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool 
     }
 }
 
+/// [`whole_to`] of a job of repository `r`, or of the server's own
+/// (None, [`start_server`]): those are shown to server admins alone,
+/// whole ([`crate::api::job_for`]).
+pub(crate) fn whole_of(app: &App, c: &Caller, r: Option<&RepoInfo>, kind: &str) -> bool {
+    r.is_none_or(|r| whole_to(app, c, r, kind))
+}
+
 impl Job {
+    /// [`Job::shown_to`] of a job of repository `r`, or of the server's
+    /// own (None): that one as it is, to the server admins who alone
+    /// are shown it.
+    pub(crate) fn shown_as(self, app: &App, c: &Caller, r: Option<&RepoInfo>) -> Job {
+        match r {
+            Some(r) => self.shown_to(app, c, r),
+            None => self,
+        }
+    }
+
     /// This job of repository `r` as caller `c` is shown it: whole, or
     /// ([`whole_to`]) with [`hidden`]'s words for its summary and no
     /// report. Its state and times are shown to all who may read `r`, who
@@ -143,12 +162,14 @@ impl Job {
     }
 }
 
-/// A job's columns, its repository by name: of `jobs j JOIN repos r`
+/// A job's columns, its repository by name ("" for a job of the
+/// server's own, [`start_server`]): of `jobs j LEFT JOIN repos r`
 /// ([`FROM`]).
-const COLS: &str = "j.id, r.name, j.kind, j.state, j.actor, j.created, j.started, j.finished, \
-                    j.summary, j.report, j.retry_of";
-/// Jobs with their repositories, which they go with.
-const FROM: &str = "jobs j JOIN repos r ON r.id = j.repo";
+const COLS: &str = "j.id, ifnull(r.name, ''), j.kind, j.state, j.actor, j.created, j.started, \
+                    j.finished, j.summary, j.report, j.retry_of";
+/// Jobs with their repositories, which they go with (a repository's
+/// delete takes its jobs); the server's own have none.
+const FROM: &str = "jobs j LEFT JOIN repos r ON r.id = j.repo";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let report: Option<String> = r.get(9)?;
@@ -295,8 +316,9 @@ pub fn jobs_days(app: &App) -> i64 {
 }
 
 /// Removes ended jobs older than `jobs_days` (0: none), with their logs,
-/// keeping each repository's newest ten; and logs no job names any
-/// more. Returns (jobs removed, log bytes freed).
+/// keeping each repository's newest ten (and the server's own newest
+/// ten); and logs no job names any more. Returns (jobs removed, log
+/// bytes freed).
 pub fn prune(app: &App) -> Result<(usize, u64)> {
     let days = jobs_days(app);
     let dir = app.cfg.data_dir.join("jobs");
@@ -306,7 +328,7 @@ pub fn prune(app: &App) -> Result<(usize, u64)> {
         gone = app.db.read(|c| {
             let mut st = c.prepare(
                 "SELECT id FROM jobs j WHERE finished IS NOT NULL AND finished < ?1
-                   AND id NOT IN (SELECT id FROM jobs k WHERE k.repo = j.repo ORDER BY id DESC LIMIT ?2)",
+                   AND id NOT IN (SELECT id FROM jobs k WHERE k.repo IS j.repo ORDER BY id DESC LIMIT ?2)",
             )?;
             st.query_map(params![before, KEEP_EACH], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<i64>>>()
@@ -509,7 +531,7 @@ pub fn requeue(app: &Arc<App>) {
     let found: Result<Vec<(i64, i64, String)>> = app.db.read(|c| {
         let mut st = c.prepare(
             "SELECT j.id, j.repo, j.kind FROM jobs j
-             WHERE j.state = 'stopped'
+             WHERE j.state = 'stopped' AND j.repo IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM jobs k WHERE k.retry_of = j.id)
                AND NOT EXISTS (SELECT 1 FROM jobs k
                                WHERE k.repo = j.repo AND k.kind = j.kind AND k.id > j.id)
@@ -542,7 +564,8 @@ pub fn stops(db: &Db) -> Result<HashMap<i64, (i64, i64)>> {
     Ok(db.read(|c| {
         let mut st = c.prepare(
             "SELECT repo, sum(state = 'stopped'), sum(retry_of IS NOT NULL) FROM jobs
-             WHERE state = 'stopped' OR retry_of IS NOT NULL GROUP BY repo",
+             WHERE repo IS NOT NULL AND (state = 'stopped' OR retry_of IS NOT NULL)
+             GROUP BY repo",
         )?;
         st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<HashMap<_, _>>>()
@@ -659,15 +682,14 @@ impl Jobs {
     /// server stopping meanwhile or not: it is not run again.
     pub fn cancel(&self, id: i64, repo: &RepoInfo) -> Result<RepoInfo> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(j) = running
-            .values()
-            .find(|j| j.id == id && j.repo.id == repo.id)
-        else {
+        let Some((j, r)) = running.values().find_map(|j| {
+            let r = j.repo.as_ref().filter(|r| j.id == id && r.id == repo.id)?;
+            Some((j, r.clone()))
+        }) else {
             return Err(Error::Conflict(format!("job {id} is not running")));
         };
         j.asked.store(true, Ordering::Relaxed);
         j.cancel.store(true, Ordering::Relaxed);
-        let r = j.repo.clone();
         drop(running);
         #[cfg(test)]
         {
@@ -1034,7 +1056,7 @@ pub(crate) fn start_again(
                 id,
                 cancel: cancel.clone(),
                 asked: asked.clone(),
-                repo: r.clone(),
+                repo: Some(r.clone()),
             },
         );
         // Its place in the line, as its id is given: the jobs waiting
@@ -1045,19 +1067,8 @@ pub(crate) fn start_again(
     let actor2 = actor.to_string();
     let kind2 = kind.to_string();
     let job = move || {
-        let path = log_path(&app2, id);
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        // Emptied: what a database restored from a backup gave this
-        // id to may have left a log.
-        let file = Mutex::new(std::fs::File::create(&path).ok());
-        let log = |line: &str| {
-            let t = crate::console::when(Some(now()));
-            if let Some(f) = file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                let _ = writeln!(f, "{t} {line}");
-            }
-        };
+        let file = log_file(&app2, id);
+        let log = |line: &str| log_line(&file, line);
         log(&format!("{kind2} of {} started by {actor2}", r.name));
         tracing::info!("job {id}: {kind2} of {} started by {actor2}", r.name);
         // A job that panics ends failed, not running until the server
@@ -1146,20 +1157,7 @@ pub(crate) fn start_again(
         // Until its end is written (a full disk, say), the job stays
         // running here as it does in the database: nothing else
         // starts on the repository, and a cancel is harmless.
-        let mut pause = Duration::from_secs(1);
-        while let Err(e) = app2.db.write(|tx| {
-                tx.execute(
-                    "UPDATE jobs SET state = ?1, finished = ?2, summary = ?3, report = ?4 WHERE id = ?5",
-                    params![state, now(), summary, report.to_string(), id],
-                )
-            }) {
-                tracing::error!(
-                    "job {id}: writing its end ({state}): {e}; trying again in {}s",
-                    pause.as_secs()
-                );
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_secs(60));
-            }
+        write_end(&app2, id, state, &summary, &report);
         // Its row too, while it runs here: its repository's delete,
         // refused until it ends, comes after it.
         app2.auth.audit_repo(&actor2, &kind2, r.id, &r.name, state);
@@ -1182,6 +1180,143 @@ pub(crate) fn start_again(
             tracing::error!("job {id}: writing its end (failed): {e}");
         }
         app.jobs.end(&repo);
+        return Err(Error::Base(e.into()));
+    }
+    Ok(id)
+}
+
+/// Job `id`'s log, made (emptied: what a database restored from a
+/// backup gave this id to may have left one); None where it cannot be
+/// written, and the job runs on without it.
+fn log_file(app: &App, id: i64) -> Mutex<Option<std::fs::File>> {
+    let path = log_path(app, id);
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    Mutex::new(std::fs::File::create(&path).ok())
+}
+
+/// A line of a job's log, after the time.
+fn log_line(file: &Mutex<Option<std::fs::File>>, line: &str) {
+    let t = crate::console::when(Some(now()));
+    if let Some(f) = file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = writeln!(f, "{t} {line}");
+    }
+}
+
+/// Writes how job `id` ended, trying again (a full disk, say) until it
+/// is written.
+fn write_end(app: &App, id: i64, state: &str, summary: &str, report: &Value) {
+    let mut pause = Duration::from_secs(1);
+    while let Err(e) = app.db.write(|tx| {
+        tx.execute(
+            "UPDATE jobs SET state = ?1, finished = ?2, summary = ?3, report = ?4 WHERE id = ?5",
+            params![state, now(), summary, report.to_string(), id],
+        )
+    }) {
+        tracing::error!(
+            "job {id}: writing its end ({state}): {e}; trying again in {}s",
+            pause.as_secs()
+        );
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// What a job of the server's own runs ([`start_server`]): (all fine,
+/// summary, report) or why it failed. It logs with the function given.
+pub type ServerWork = Box<
+    dyn FnOnce(&App, &(dyn Fn(&str) + Sync)) -> std::result::Result<(bool, String, Value), String>
+        + Send,
+>;
+
+/// A full check of every blob's sha256 ([`crate::ops::daily::scrub_all`]).
+pub const CHECK: &str = "check";
+/// A backup into the server's backup directory ([`backup::into_dir`]).
+pub const BACKUP: &str = "backup";
+
+/// Starts a job of the server's own, of `kind` ([`CHECK`], [`BACKUP`]):
+/// one of each kind at a time; returns its id. It is listed with the
+/// repositories' jobs, of no repository (its `repo` is ""), and shown
+/// to server admins alone ([`crate::api::job_for`]); it runs to its end
+/// (nothing it runs can be stopped midway), and the server's stop cuts
+/// it (stopped, not run again). Its end is audited, as the server's.
+pub fn start_server(
+    app: &Arc<App>,
+    kind: &'static str,
+    actor: &str,
+    work: ServerWork,
+) -> Result<i64> {
+    let key = format!(":{kind}");
+    let id = {
+        let mut running = app.jobs.running.lock().unwrap_or_else(|e| e.into_inner());
+        if app.jobs.stopping.load(Ordering::Relaxed) {
+            return Err(Error::Conflict("the server is stopping".into()));
+        }
+        if let Some(j) = running.get(&key) {
+            return Err(Error::Conflict(format!(
+                "a {kind} is running (job {})",
+                j.id
+            )));
+        }
+        let id = app.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO jobs (repo, kind, state, actor, created, started)
+                 VALUES (NULL, ?1, 'running', ?2, ?3, ?3)",
+                params![kind, actor, now()],
+            )?;
+            Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+        })?;
+        running.insert(
+            key.clone(),
+            Running {
+                id,
+                cancel: Arc::new(AtomicBool::new(false)),
+                asked: Arc::new(AtomicBool::new(false)),
+                repo: None,
+            },
+        );
+        id
+    };
+    let (app2, actor2, key2) = (app.clone(), actor.to_string(), key.clone());
+    let job = move || {
+        let file = log_file(&app2, id);
+        let log = |line: &str| log_line(&file, line);
+        log(&format!("{kind} started by {actor2}"));
+        tracing::info!("job {id}: {kind} started by {actor2}");
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&app2, &log)));
+        let (state, summary, report) = match ended {
+            Ok(Ok((true, s, rep))) => ("ok", s, rep),
+            Ok(Ok((false, s, rep))) => ("failed", s, rep),
+            Ok(Err(e)) => ("failed", e, Value::Null),
+            Err(_) => {
+                tracing::error!("job {id}: {kind} panicked");
+                ("failed", "internal error".to_string(), Value::Null)
+            }
+        };
+        log(&format!("{state}: {summary}"));
+        if state == "failed" {
+            tracing::warn!("job {id}: {kind} failed: {summary}");
+        } else {
+            tracing::info!("job {id}: {kind}: {state}: {summary}");
+        }
+        write_end(&app2, id, state, &summary, &report);
+        app2.auth.audit(&actor2, kind, "", state);
+        app2.jobs.end(&key2);
+    };
+    if let Err(e) = app.jobs.spawn(format!("{kind}-server"), job) {
+        let why = format!("no thread for the job: {e}");
+        tracing::error!("job {id}: {kind}: {why}");
+        let ended = app.db.write(|tx| {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', finished = ?1, summary = ?2 WHERE id = ?3",
+                params![now(), why, id],
+            )
+        });
+        if let Err(e) = ended {
+            tracing::error!("job {id}: writing its end (failed): {e}");
+        }
+        app.jobs.end(&key);
         return Err(Error::Base(e.into()));
     }
     Ok(id)
@@ -2583,6 +2718,104 @@ mod tests {
                 .text
                 .contains("failed: internal error")
         );
+    }
+
+    /// A job of the server's own (a full check, a backup) is listed
+    /// with the repositories' jobs, of no repository; one of a kind runs
+    /// at a time; its end is the server's in the audit log; a stopped
+    /// one is not run again, and the counts of stops leave it out. Its
+    /// page is a server admin's alone.
+    #[test]
+    fn a_server_job_runs_once_at_a_time_and_is_listed_alone() {
+        let (_d, app) = app();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Mutex::new(rx);
+        let id = start_server(
+            &app,
+            CHECK,
+            "ann",
+            Box::new(move |_, log| {
+                log("hello");
+                let _ = rx.lock().unwrap().recv();
+                Ok((true, "all match".into(), json!({"blobs": 1})))
+            }),
+        )
+        .unwrap();
+        let again = start_server(
+            &app,
+            CHECK,
+            "ann",
+            Box::new(|_, _| Ok((true, "".into(), Value::Null))),
+        );
+        assert_eq!(again.unwrap_err().status().as_u16(), 409);
+        // Another kind is not held back.
+        let b = start_server(
+            &app,
+            BACKUP,
+            "ann",
+            Box::new(|_, _| Ok((true, "done".into(), Value::Null))),
+        )
+        .unwrap();
+        tx.send(()).unwrap();
+        let t = std::time::Instant::now();
+        while !app.jobs.idle() {
+            assert!(t.elapsed() < Duration::from_secs(20), "jobs run on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let j = get(&app.db, id).unwrap();
+        let shown = (
+            j.repo.as_str(),
+            j.kind.as_str(),
+            j.state.as_str(),
+            j.summary.as_str(),
+        );
+        assert_eq!(shown, ("", CHECK, "ok", "all match"));
+        assert!(log_tail(&app, id, LOG_PART).text.contains("hello"));
+        let all: Vec<i64> = find(&app.db, &Filter::default(), 10)
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(all, [b, id]);
+        let checks = Filter {
+            kind: Some(CHECK.into()),
+            ..Default::default()
+        };
+        assert_eq!(find(&app.db, &checks, 10).unwrap().len(), 1);
+        let audit = app.auth.audit_log(5).unwrap();
+        let ends: Vec<(&str, &str)> = audit
+            .iter()
+            .map(|a| (a["action"].as_str().unwrap(), a["kind"].as_str().unwrap()))
+            .collect();
+        assert!(
+            ends.contains(&(CHECK, "server")) && ends.contains(&(BACKUP, "server")),
+            "{audit:?}"
+        );
+        // Stopped with the server: not run again, not counted.
+        app.db
+            .write(|tx| tx.execute("UPDATE jobs SET state = 'stopped' WHERE id = ?1", [id]))
+            .unwrap();
+        requeue(&app);
+        assert!(app.jobs.idle());
+        assert!(stops(&app.db).unwrap().is_empty());
+        // Only a server admin is shown it.
+        let user = |admin: bool| Caller {
+            user: Some(crate::auth::User {
+                id: 1,
+                name: "ann".into(),
+                admin,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        };
+        let (_, r) = crate::api::job_for(&app, &user(true), id, crate::auth::Role::Read).unwrap();
+        assert!(r.is_none());
+        let e = crate::api::job_for(&app, &user(false), id, crate::auth::Role::Read).unwrap_err();
+        assert_eq!(e.status().as_u16(), 404, "{e}");
+        let e = crate::api::job_for(&app, &Caller::anonymous(), id, crate::auth::Role::Read)
+            .unwrap_err();
+        assert_eq!(e.status().as_u16(), 401, "{e}");
     }
 
     /// A job the system gives no thread ends failed, saying why, and

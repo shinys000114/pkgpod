@@ -212,6 +212,15 @@ pub static SCRUB_DAYS: Setting = Setting {
     about: "Days the daily scrub takes to read every blob through, a slice of them each day, checking its sha256 (default 30; 0: off). Every blob's presence and size are checked each day.",
 };
 
+pub static BACKUP_DIR: Setting = Setting {
+    name: "backup_dir",
+    kind: Kind::Text(crate::jobs::backup::check_dir),
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "The directory on the server a backup asked for in the console or the API (POST /api/v1/backup) is written into, each in a new directory of its own named by its time (/srv/backups); outside the data directory and the storages. Not set: none is made there (pkgpod admin backup DIR still is).",
+};
+
 pub static STORAGE_CACHE: Setting = Setting {
     name: "storage_cache",
     kind: Kind::Items(crate::ops::cache::check),
@@ -255,6 +264,7 @@ pub static LIST: &[&Setting] = &[
     &DISK_REFUSE_PERCENT,
     &MAX_REQUESTS,
     &SCRUB_DAYS,
+    &BACKUP_DIR,
     &STORAGE_CACHE,
     &DEFAULT_KEY,
     &KEY_ROTATIONS,

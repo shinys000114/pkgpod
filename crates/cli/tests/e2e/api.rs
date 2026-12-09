@@ -911,6 +911,12 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(len(&a.get("/api/v1/jobs")), 2);
     let v = a.ok("post", "/api/v1/gc", Some(json!({"dry_run": true})), 200);
     assert_eq!(v["dry_run"], true);
+    // The server's own jobs: a full check; a backup, refused while no
+    // backup directory is set.
+    let v = a.ok("post", "/api/v1/check", None, 202);
+    assert!(v["job"].is_i64(), "{v}");
+    let v = a.ok("post", "/api/v1/backup", None, 400);
+    assert!(v["error"].as_str().unwrap().contains("backup_dir"), "{v}");
     assert!(len(&a.get("/api/v1/audit")) > 10);
     let v = a.get("/api/v1/doctor");
     assert!(len(&v["items"]) > 10, "{v}");

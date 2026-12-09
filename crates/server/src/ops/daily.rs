@@ -80,9 +80,21 @@ pub fn once(app: &App) {
 /// ([`Task::Scrub`]), however it went; the run as kept. A panic is kept
 /// as a failure, then goes on. Blocking.
 pub fn scrub(app: &App) -> Run {
-    let start = Instant::now();
     let days = settings::SCRUB_DAYS.count(&app.db) as u64;
     let hash = Hash::of_day(pkgpod_base::now().div_euclid(86400), days);
+    scrub_as(app, hash, ACTOR)
+}
+
+/// The scrub of every blob's sha256 at once, by `actor` (a server
+/// admin's full check, [`crate::jobs::CHECK`]): as the daily one
+/// ([`scrub`]), its run kept as the scrub's. Blocking.
+pub fn scrub_all(app: &App, actor: &str) -> Run {
+    scrub_as(app, Hash::All, actor)
+}
+
+/// The scrub reading `hash`'s share of the blobs through, by `actor`.
+fn scrub_as(app: &App, hash: Hash, actor: &str) -> Run {
+    let start = Instant::now();
     let busy = || app.busy();
     let opt = Options {
         hash,
@@ -95,7 +107,7 @@ pub fn scrub(app: &App) -> Run {
     let got =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.engine.check_with(&opt)));
     let ended = |outcome, detail: String| {
-        Run::new(pkgpod_base::now(), start.elapsed(), ACTOR, outcome, detail)
+        Run::new(pkgpod_base::now(), start.elapsed(), actor, outcome, detail)
     };
     let run = match got {
         Ok(Ok(rep)) => {

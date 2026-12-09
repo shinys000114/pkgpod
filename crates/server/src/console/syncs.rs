@@ -244,13 +244,13 @@ async fn job_with_log(
     let c = v.caller.clone();
     api::blocking(app, move |app| {
         let (j, r) = api::job_for(app, &c, id, Role::Read)?;
-        let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
+        let whole = crate::jobs::whole_of(app, &c, r.as_ref(), &j.kind);
         let log = if whole {
             crate::jobs::log_tail(app, id, PAGE_LOG)
         } else {
             Default::default()
         };
-        Ok((j.shown_to(app, &c, &r), log, whole))
+        Ok((j.shown_as(app, &c, r.as_ref()), log, whole))
     })
     .await
 }
@@ -612,7 +612,7 @@ pub(crate) async fn job_stream(
     let c = v.caller.clone();
     let whole = match api::blocking(&app, move |app| {
         let (j, r) = api::job_for(app, &c, id, Role::Read)?;
-        Ok(crate::jobs::whole_to(app, &c, &r, &j.kind))
+        Ok(crate::jobs::whole_of(app, &c, r.as_ref(), &j.kind))
     })
     .await
     {

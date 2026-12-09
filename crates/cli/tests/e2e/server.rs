@@ -1080,6 +1080,7 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         ("disk_refuse_percent", "0", "0"),
         ("max_requests", "1000", "1000"),
         ("scrub_days", "7", "7"),
+        ("backup_dir", "/srv/backups/", "/srv/backups"),
         (
             "storage_cache",
             "main=/srv/cache//acme/:5",

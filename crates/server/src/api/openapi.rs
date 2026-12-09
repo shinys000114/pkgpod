@@ -1581,7 +1581,12 @@ fn schemas() -> Value {
                 vec![
                     ("id", integer()),
                     ("repo", string()),
-                    ("kind", text("sync, import or republish.")),
+                    (
+                        "kind",
+                        text(
+                            "sync, import or republish; check or backup for a job of the server's own, whose repo is \"\".",
+                        ),
+                    ),
                     (
                         "state",
                         json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped"]}),
@@ -2514,7 +2519,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "Newest first.", array(sref("Job"))),
         op("get", "/api/v1/jobs", "all_jobs", "Every repository's jobs, filtered (server admin).")
             .query("repo", string(), "Only this repository's.")
-            .query("kind", json!({"type": "string", "enum": ["sync", "import", "republish"]}), "Only syncs, imports or republishes.")
+            .query("kind", json!({"type": "string", "enum": ["sync", "import", "republish", "check", "backup"]}), "Only syncs, imports, republishes, full checks or backups.")
             .query("state", json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped", "active"]}), "Only in this state; active: queued or running.")
             .query("before", integer(), "Only jobs older than this one (the next page).")
             .query("limit", integer(), "At most this many (1 to 500, default 200).")
@@ -2536,6 +2541,10 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/gc", "gc", "Collect garbage {dry_run?, grace_hours?} (server admin). One collection runs at a time: asked for while another runs (the daily one), it waits for that one to end; a dry run does not wait.")
             .optional_body(sref("Gc"), "No body: collect, with 24 hours' grace.")
             .reply(200, "What was (or would be) removed.", sref("GcReport")),
+        op("post", "/api/v1/check", "check_all", "Start a full check (server admin): a job of the server's own that reads every blob of every storage online through, checking its sha256 (the daily scrub reads a share of them a day), its run kept as the scrub's; problems found end it failed. One at a time (409 while one runs); it runs to its end.")
+            .reply(202, "Started.", sref("JobStarted")),
+        op("post", "/api/v1/backup", "backup_start", "Start a backup (server admin): a job of the server's own that writes the data, without the mirrors' received trees, into a new directory of backup_dir named by the time, as pkgpod admin backup DIR does (400 when backup_dir is not set, or is in the data directory or a storage; 409 while one runs or a storage is offline); it runs to its end.")
+            .reply(202, "Started.", sref("JobStarted")),
         op("post", "/api/v1/cleanup", "cleanup_all", "Runs the daily cleanup now (server admin): ended jobs past jobs_days and their logs removed; the audit log's hash chain checked, and its rows past audit_days pruned once the chain is found whole; every repository with cleanup rules, applied unless more would go than its cleanup_max (then held).")
             .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
         op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
@@ -2880,6 +2889,8 @@ mod tests {
                                 | "badge_token_new"
                                 | "cleanup"
                                 | "cleanup_all"
+                                | "check_all"
+                                | "backup_start"
                                 | "webhook_ping"
                                 | "webhook_retry"
                                 | "storage_adopt"

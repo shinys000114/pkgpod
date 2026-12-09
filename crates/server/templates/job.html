@@ -1,10 +1,10 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
 {% block title %}Job {{ job.id }} · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><b>Job {{ job.id }}</b>{% endblock %}
+{% block crumb %}{% if repo.is_empty() %}<a href="/admin/server">Server</a>{% else %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a>{% endif %}<span class="sep" aria-hidden="true">/</span><b>Job {{ job.id }}</b>{% endblock %}
 {% block main %}
 <div class="page-head"><div class="title"><h1>Job {{ job.id }}</h1>
-  <p class="sub">{{ job.kind }} of <a href="/r/{{ repo }}">{{ repo }}</a> · by {{ job.actor }} · started {{ job.started }}</p></div></div>
+  <p class="sub">{% if repo.is_empty() %}{{ job.kind }} of the server{% else %}{{ job.kind }} of <a href="/r/{{ repo }}">{{ repo }}</a>{% endif %} · by {{ job.actor }} · started {{ job.started }}</p></div></div>
 {% if !missing.is_empty() %}
 <div class="card">
   <div class="card-head"><h2>{{ missing.len() }} file(s) gone upstream</h2></div>
