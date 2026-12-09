@@ -718,7 +718,8 @@ fn keys(k: &Keys, now: i64) -> Vec<Item> {
 }
 
 /// A finding of apt's signature policy ([`pkgpod_deb::verify::Weak`]):
-/// a failure once apt refuses it, a warning before.
+/// a failure once apt refuses it, a warning before (of a mirror's
+/// keyring, a warning always: [`keyrings`]).
 fn policy(w: &pkgpod_deb::verify::Weak, now: i64, id: &str, fix: String) -> Item {
     if w.from <= now {
         let since = match w.from {
@@ -742,7 +743,11 @@ fn policy(w: &pkgpod_deb::verify::Weak, now: i64, id: &str, fix: String) -> Item
 /// upstream's keys, of a mirror that does not sign again) by apt's
 /// signature policy: what it refuses, or will. A re-signed mirror's
 /// clients check the server's key instead, and an rpm mirror's no apt.
-/// Read from the database, the server running or not.
+/// Warnings only, even once apt refuses a key: the key is the
+/// upstream's, which the server cannot mend, and each client's apt
+/// applies its own policy (an older release's apt none). A keyring that
+/// does not read fails. Read from the database, the server running or
+/// not.
 fn keyrings(db: &Db, now: i64) -> Vec<Item> {
     let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
         let mut st = c.prepare(
@@ -773,11 +778,11 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
             "the upstream's key: add its new key to the keyring (pkgpod repo set {name} keyring=\"$(cat OLD.asc NEW.asc)\"), keeping the old one only while the upstream still signs with it (the syncs kept need neither: they were checked as they were made), or ask the upstream to replace it"
         );
         match pkgpod_deb::verify::Keyring::from_bytes(text.as_bytes()) {
-            Ok(ring) => out.extend(
-                ring.apt_policy(now)
-                    .iter()
-                    .map(|w| policy(w, now, "keyring", fix.clone()).of(&name)),
-            ),
+            Ok(ring) => out.extend(ring.apt_policy(now).iter().map(|w| {
+                let mut item = policy(w, now, "keyring", fix.clone()).of(&name);
+                item.level = Level::Warn;
+                item
+            })),
             Err(e) => {
                 out.push(Item::fail("keyring", format!("it does not read: {e}"), fix).of(&name))
             }
@@ -1970,12 +1975,13 @@ mod tests {
     }
 
     /// A deb mirror's keyring whose key's self-signature is made with
-    /// SHA-1 fails, apt refusing what that key signs since 2026-02-01,
-    /// with the mirror named and the fix, in both doctors; a key as
-    /// pkgpod makes one passes, the server's own too. The same keyring
-    /// of a re-signed deb mirror, or of an rpm mirror, is none of apt's.
+    /// SHA-1 is a warning, not a failure (the key is the upstream's),
+    /// though apt refuses what that key signs since 2026-02-01, with the
+    /// mirror named and the fix, in both doctors; a key as pkgpod makes
+    /// one passes, the server's own too. The same keyring of a re-signed
+    /// deb mirror, or of an rpm mirror, is none of apt's.
     #[test]
-    fn doctor_fails_a_sha1_signed_mirror_keyring() {
+    fn doctor_warns_of_a_sha1_signed_mirror_keyring() {
         let (_d, app, cfg) = data();
         let good = pkgpod_deb::sign::PgpKey::generate("acme <acme@example.org>").unwrap();
         let fine = String::from_utf8(good.armored_public().unwrap()).unwrap();
@@ -2017,7 +2023,11 @@ mod tests {
         let fpr = good.fingerprint();
         let check = |items: &[Item]| {
             let k = find(items, "keyring", "old");
-            assert_eq!(k.level, Level::Fail, "{k:?}");
+            assert_eq!(k.level, Level::Warn, "{k:?}");
+            let fails = items
+                .iter()
+                .filter(|i| i.id == "keyring" && i.level == Level::Fail);
+            assert_eq!(fails.count(), 0, "{items:#?}");
             let said = format!(
                 "{fpr}: its self-signature on user ID \"acme <acme@example.org>\" is made with SHA-1: apt refuses what it signs since 2026-02-01"
             );

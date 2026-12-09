@@ -976,7 +976,8 @@ Operations:
   and RSA under 2048 bits fail; Brainpool and RSA under 3072 bits warn
   until apt refuses them in 2028 and 2030; an older self-signature apt
   accepts still counts; a mirror's key is told once apt refuses all it
-  may sign with, the server's own by the key it signs with), deb
+  may sign with, and only warns, being the upstream's; the server's own
+  by the key it signs with), deb
   repositories whose `Snapshots:` line apt would ignore (above),
   mirrors' schedules that do not read, TLS
   files, the listeners'

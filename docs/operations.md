@@ -2031,7 +2031,10 @@ checks:
   bound so, and, for a primary key that does not sign, a signing
   subkey. Which key a mirror's upstream signs with is not known, so a
   key of a mirror's keyring is told only once apt refuses all it signs
-  with; the server's own keys are judged by the key pkgpod signs with
+  with, and as a warning even then: the key is the upstream's, the
+  server cannot mend it, and each client's apt applies its own policy
+  (an older release's apt none). The server's own keys are judged by
+  the key pkgpod signs with
   (the first signing subkey, else the primary key), revoked or expired
   included. Other keys'
   certifications, revocations, subkeys that do not sign, and keys
