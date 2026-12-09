@@ -1,103 +1,107 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A package's page (PackagePage): its head, the line that installs it,
+   and its tabs: Files (with what it says of itself, what it depends on,
+   what depends on it), Versions, Also in. #}
 {% extends "base.html" %}
 {% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}?tab=packages">Packages</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span>{% if choices.len() > 1 %}<button class="sw" type="button" data-pop="pop-ver" aria-haspopup="true" aria-expanded="false">{{ name }} {{ version }} ▾</button>
+<div class="pop" id="pop-ver" hidden><div class="hint">Other versions here</div>{% for (v, words, on) in choices %}<a href="{{ href }}?v={{ v|urlencode }}"{% if on %} aria-current="page"{% endif %}>{{ words }}</a>{% endfor %}</div>{% else %}<b>{{ name }} {{ version }}</b>{% endif %}{% endblock %}
 {% block main %}
-<div class="page-head">
-  <div class="title">
-    <h1>{{ name }} <span class="ver-big">{{ version }}</span>{% if latest %}<span class="tag accent">latest{% if !places.is_empty() %} in {{ places }}{% endif %}</span>{% endif %}{% if signed %}<span class="tag st-ok">signed</span>{% endif %}<span class="fmt fmt-{{ format }}">{{ format_title }}</span></h1>
-    {% if !summary.is_empty() %}<p class="sub">{{ summary }}</p>{% endif %}
-    <div class="meta">
-      {% if !published.is_empty() %}<span>Published <b>{{ published }}</b>{% if !by.is_empty() %} by <b>{{ by }}</b>{% endif %}{% if !provenance.is_empty() %} <span class="tag st-ok">from CI</span>{% endif %}</span>{% endif %}
-      {% if let Some(n) = seq %}<span>in version <a href="/r/{{ repo }}?tab=versions">@{{ n }}</a></span>{% endif %}
-      <span><b>{{ downloads }}</b> downloads in 30 days</span>
-    </div>
+<div class="head">
+  <div>
+    <h1>{{ name }} <span class="fmt fmt-{{ format }}">{{ format_title }}</span></h1>
+    {% if !summary.is_empty() %}<p class="what">{{ summary }}</p>{% endif %}
+    <p class="meta">{{ meta }}{% if !came.is_empty() %}{% if !meta.is_empty() %}, {% endif %}{{ came }}{% endif %}{% if let Some(n) = seq %} in <a href="/r/{{ repo }}?tab=versions&amp;v={{ n }}">v{{ n }}</a>{% endif %}{% if !latest %}; not the newest here{% else if choices.len() > 1 %}; the newest{% if !places.is_empty() %} in {{ places }}{% endif %}{% endif %}{% if signed %}; signed{% endif %}</p>
   </div>
-  <div class="actions">
-    {% if choices.len() > 1 %}<form class="inline" method="get" action="">
-      <label class="muted small" for="pkg-v">Version</label>
-      <select id="pkg-v" name="v">{% for (v, words, on) in choices %}<option value="{{ v }}"{% if on %} selected{% endif %}>{{ words }}</option>{% endfor %}</select>
-      <button type="submit">Show</button>
-    </form>{% endif %}
-    {% if !file.is_empty() %}<a class="button" href="/r/{{ repo }}/file?path={{ file|urlencode }}" download>Download</a>{% endif %}
+  <div class="acts">
+    <button class="btn primary" type="button" data-drawer="d-install">Install</button>
+    {% if can_write && !paths.is_empty() %}<button class="btn icon" type="button" data-pop="pop-pk" aria-label="More actions" aria-haspopup="true" aria-expanded="false">⋮</button>
+    <div class="pop" id="pop-pk" hidden>
+      <button class="item" type="button" data-modal="m-copy">Copy to another repository…</button>
+      <button class="item" type="button" data-modal="m-remove">Remove…</button>
+    </div>{% endif %}
   </div>
 </div>
-<div class="pkg-layout">
-<div class="pkg-main">
-  {% if !installs.is_empty() %}
-  <section class="card">
-    <div class="card-head"><h2>Install</h2></div>
-    <div class="card-body">
-      <div class="ways" role="radiogroup" aria-label="Install">
-        {% for w in installs %}<input type="radio" name="install" id="install-{{ w.id }}"{% if loop.first %} checked{% endif %}><label for="install-{{ w.id }}">{{ w.label }}</label>{% endfor %}
-        {% for w in installs %}<div class="way">
-          {% for st in w.steps %}<div class="code"><pre class="log">{{ st.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>{% endfor %}
-        </div>{% endfor %}
-      </div>
-      <p class="muted small">Not set up yet? <a href="/r/{{ repo }}?tab=use">Add the {{ repo }} repository first</a>.</p>
-    </div>
-  </section>
-  {% endif %}
-  <section class="card">
-    <div class="ways pkg-tabs" role="radiogroup" aria-label="{{ name }}">
-      <input type="radio" name="pkg-tab" id="pkg-tab-about" checked><label for="pkg-tab-about">About</label>
-      <input type="radio" name="pkg-tab" id="pkg-tab-versions"><label for="pkg-tab-versions">Versions <span class="count">{{ choices.len() }}</span></label>
-      {% if format == "deb" %}<input type="radio" name="pkg-tab" id="pkg-tab-deps"><label for="pkg-tab-deps">Depends on <span class="count">{{ relations.len() }}</span></label>
-      <input type="radio" name="pkg-tab" id="pkg-tab-used"><label for="pkg-tab-used">Used by <span class="count">{{ used_by.len() }}</span></label>
-      <input type="radio" name="pkg-tab" id="pkg-tab-files"><label for="pkg-tab-files">Files{% if files_none.is_empty() %} <span class="count">{{ files_total }}</span>{% endif %}</label>{% endif %}
-      <div class="way">
-        {% if about.is_empty() && summary.is_empty() %}<p class="empty">It says nothing of itself.</p>{% else %}<div class="about">{% if !summary.is_empty() %}<p><b>{{ summary }}</b></p>{% endif %}{% if !about.is_empty() %}<p class="pre-line">{{ about }}</p>{% endif %}</div>{% endif %}
-      </div>
-      <div class="way">
-        <div class="table-wrap"><table>
-          <thead><tr><th>Version</th><th>Where</th><th>Came in</th><th>By</th><th class="num">Size</th><th class="num" title="Downloads in the last 30 days">Downloads</th><th></th></tr></thead>
-          <tbody>{% for r in rows %}<tr{% if r.shown %} class="on"{% endif %}><td class="mono">{{ r.version }}</td><td class="muted mono-wrap">{{ r.place }}</td><td class="nowrap">{% if let Some(n) = r.seq %}<a href="/r/{{ repo }}?tab=versions">@{{ n }}</a> · {% endif %}{{ r.added }}</td><td>{{ r.actor }}</td><td class="num">{{ r.size }}</td><td class="num">{{ r.downloads }}</td><td class="acts"><a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>download</a></td></tr>{% endfor %}</tbody>
-        </table></div>
-      </div>
-      {% if format == "deb" %}
-      <div class="way">
-        {% if relations.is_empty() %}<p class="empty">It depends on nothing.</p>{% else %}
-        <div class="table-wrap"><table>
-          <tbody>{% for x in relations %}<tr><td class="nowrap muted">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="muted">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
-        </table></div>{% endif %}
-      </div>
-      <div class="way">
-        {% if used_by.is_empty() %}<p class="empty">No package you may read names it.</p>{% else %}
-        <div class="table-wrap"><table>
-          <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <span class="mono muted">{{ u.version }}</span></td><td class="mono">{{ u.relation }}</td><td class="muted">{{ u.repo }}</td></tr>{% endfor %}</tbody>
-        </table></div>{% endif %}
-        {% if !used_all %}<p class="muted small card-body">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
-      </div>
-      <div class="way">
-        {% if !files_none.is_empty() %}<p class="empty">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty">It holds no files.</p>{% else %}
-        <p class="muted small card-body files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out). <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.</p>
-        <pre class="log pkg-files">{% for p in files %}/{{ p }}
+{% if !install.is_empty() %}<div class="cmd r-install"><span class="copy-src">{{ install }}</span><button class="copy" type="button">Copy</button></div>{% endif %}
+<p class="empty-hint">First time on this machine? <a href="/r/{{ repo }}?tab=use" data-drawer="d-install">Set up {{ repo }} →</a></p>
+<nav class="tabs r-panels" role="tablist" aria-label="{{ name }}">
+  <button role="tab" type="button" aria-selected="true" aria-controls="pp-files">Files</button>
+  <button role="tab" type="button" aria-selected="false" aria-controls="pp-versions">Versions <small>{{ choices.len() }}</small></button>
+  <button role="tab" type="button" aria-selected="false" aria-controls="pp-also">Also in <small>{{ also.len() }}</small></button>
+</nav>
+<section id="pp-files" role="tabpanel" data-panel>
+  <table class="table">
+    <thead><tr><th>File</th><th class="hide-s">Size</th><th>sha256</th><th></th></tr></thead>
+    <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td><a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a></td></tr>{% endif %}{% endfor %}</tbody>
+  </table>
+  <dl class="dl">
+    {% for x in relations %}{% if x.field == "Depends" || x.field == "Pre-Depends" %}<dt>{{ x.field }}</dt><dd><code>{{ x.text }}</code>{% for (href, words) in x.found %} · <a href="{{ href }}">{{ words }}</a>{% endfor %}{% if x.found.is_empty() %} · <span class="kind">not in a repository you read</span>{% endif %}</dd>{% endif %}{% endfor %}
+    {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
+    <dt>Downloads</dt><dd>{{ downloads }} in 30 days</dd>
+    <dt>Labels</dt><dd>{% if labels.is_empty() %}<span class="kind">none</span>{% else %}{% for l in labels %}<span class="lbl">{{ l }}</span>{% endfor %}{% endif %}</dd>
+    {% if !origin.is_empty() %}<dt>Came from</dt><dd>{{ origin }}{% if !by.is_empty() %}, by {{ by }}{% endif %}{% if !published.is_empty() %}, {{ published }}{% endif %}</dd>{% endif %}
+    {% for (k, v) in stated %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }} <span class="kind">(stated in the package, not checked)</span></dd>{% endfor %}
+    {% for (k, v) in provenance %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }} <span class="kind">(from CI, as its job's token said)</span></dd>{% endfor %}
+  </dl>
+  {% if origin.is_empty() && provenance.is_empty() && stated.is_empty() %}<p class="empty-hint">Where it came from is not known: it came before the versions kept.</p>{% endif %}
+  {% if !about.is_empty() %}<h2 class="sec">About</h2><p class="pre-line">{{ about }}</p>{% endif %}
+  {% if format == "deb" %}
+  <h2 class="sec">Depends on</h2>
+  {% if relations.is_empty() %}<p class="empty-hint">It depends on nothing.</p>{% else %}
+  <table class="table">
+    <tbody>{% for x in relations %}<tr><td class="kind">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="kind">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>{% endif %}
+  <h2 class="sec">Used by</h2>
+  {% if used_by.is_empty() %}<p class="empty-hint">No package you may read names it.</p>{% else %}
+  <table class="table">
+    <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <code>{{ u.version }}</code></td><td class="mono">{{ u.relation }}</td><td class="kind">{{ u.repo }}</td></tr>{% endfor %}</tbody>
+  </table>{% endif %}
+  {% if !used_all %}<p class="empty-hint">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
+  <h2 class="sec">What it holds</h2>
+  {% if !files_none.is_empty() %}<p class="empty-hint">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty-hint">It holds no files.</p>{% else %}
+  <p class="empty-hint files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out). <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.</p>
+  <pre class="log pkg-files">{% for p in files %}/{{ p }}
 {% endfor %}</pre>{% endif %}
-      </div>
-      {% endif %}
-    </div>
-  </section>
+  {% endif %}
+  {% if !fields.is_empty() && fields != "null" %}<details class="more"><summary>Every field it was stored with</summary><pre class="log">{{ fields }}</pre></details>{% endif %}
+</section>
+<section id="pp-versions" role="tabpanel" data-panel hidden>
+  <table class="table">
+    <thead><tr><th>Version</th><th>{% if format == "deb" || format == "rpm" %}Release{% else %}Where{% endif %}</th>{% if format == "deb" || format == "rpm" %}<th class="hide-s">Arch</th>{% endif %}<th>Added</th><th class="num hide-s">Size</th><th class="num">Downloads, 30 days</th></tr></thead>
+    <tbody>{% for r in rows %}<tr{% if r.shown %} class="on"{% endif %}><td><a href="{{ href }}?v={{ r.version|urlencode }}"><code>{{ r.version }}</code></a></td><td>{% if format == "deb" || format == "rpm" %}{{ r.release }}{% else %}<span class="kind">{{ r.place }}</span>{% endif %}</td>{% if format == "deb" || format == "rpm" %}<td class="hide-s">{{ r.arch }}</td>{% endif %}<td title="{{ r.added }}">{% if let Some(n) = r.seq %}<a href="/r/{{ repo }}?tab=versions&amp;v={{ n }}">v{{ n }}</a>, {% endif %}{{ r.ago }}{% if !r.actor.is_empty() %} by {{ r.actor }}{% endif %}</td><td class="num hide-s">{{ r.size }}</td><td class="num">{{ r.downloads }}</td></tr>{% endfor %}</tbody>
+  </table>
+</section>
+<section id="pp-also" role="tabpanel" data-panel hidden>
+  {% if also.is_empty() %}<p class="empty-hint">No other repository you may read has {{ name }}.</p>{% else %}
+  <table class="table">
+    <thead><tr><th>Repository</th><th>Version</th><th>How it got there</th></tr></thead>
+    <tbody>{% for a in also %}<tr><td><a class="name" href="/r/{{ a.repo }}">{{ a.repo }}</a> <span class="kind">{{ a.kind }}</span></td><td><a href="{{ a.href }}"><code>{{ a.version }}</code></a></td><td>{% if a.how.is_empty() %}<span class="kind">not known</span>{% else %}{{ a.how }}{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>{% endif %}
+</section>
+
+<aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ repo }}/use">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Install from {{ repo }}</h2>
+  <p class="lead">Set the repository up once on each machine; then the line above installs {{ name }}.</p>
+  <div data-body><p class="empty">Loading…</p></div>
+</aside>
+{% if can_write && !paths.is_empty() %}
+<form id="r-pick" hidden>{% for p in paths %}<input type="hidden" name="path" value="{{ p }}">{% endfor %}</form>
+<div class="modal" id="m-remove" role="dialog" aria-modal="true" aria-labelledby="m-remove-h" data-one="{{ noun.0 }}" data-more="{{ noun.1 }}">
+  <h2 id="m-remove-h">Remove {{ name }} {{ version }} from {{ repo }}?</h2>
+  <p>This makes v{{ current + 1 }}. <b>Go back to v{{ current }}</b> on the Versions tab undoes it.</p>
+  <div id="m-remove-result"></div>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="button" hx-post="/c/r/{{ repo }}/remove" hx-include="#r-pick" hx-vals='{"apply": "1"}' hx-target="#m-remove-result">Remove</button></div>
 </div>
-<div class="pkg-side">
-  <section class="card">
-    <div class="card-head"><h2>Details</h2></div>
-    <dl class="kv card-body">
-      {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
-      <dt>Labels</dt><dd>{% if labels.is_empty() %}<span class="muted">none</span>{% else %}{% for l in labels %}<span class="tag">{{ l }}</span> {% endfor %}{% endif %}</dd>
-    </dl>
-    {% if !fields.is_empty() && fields != "null" %}<details class="card-body more"><summary>Every field it was stored with</summary><pre class="log">{{ fields }}</pre></details>{% endif %}
-  </section>
-  <section class="card">
-    <div class="card-head"><h2>Where it came from</h2></div>
-    <div class="card-body">
-      {% if !origin.is_empty() %}<p>{{ origin }}{% if !by.is_empty() %}, by {{ by }}{% endif %}</p>{% endif %}
-      {% if !provenance.is_empty() %}<p class="muted small"><span class="tag st-ok">from CI</span> as its job's token said</p>
-      <dl class="kv">{% for (k, v) in provenance %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }}</dd>{% endfor %}</dl>{% endif %}
-      {% if !stated.is_empty() %}<p class="muted small">Stated in the package, not checked</p>
-      <dl class="kv">{% for (k, v) in stated %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }}</dd>{% endfor %}</dl>{% endif %}
-      {% if origin.is_empty() && provenance.is_empty() && stated.is_empty() %}<p class="muted">Not known: it came before the versions kept.</p>{% endif %}
-    </div>
-  </section>
+<div class="modal" id="m-copy" role="dialog" aria-modal="true" aria-labelledby="m-copy-h">
+  <h2 id="m-copy-h">Copy {{ name }} {{ version }} to another repository</h2>
+  {% if others.is_empty() %}<p>There is no other {{ format_title }} repository you may upload to.</p>
+  <div class="row"><button class="btn" type="button" data-close>Close</button></div>
+  {% else %}<form hx-post="/c/r/{{ repo }}/promote" hx-include="#r-pick" hx-target="#m-copy-result">
+    <p class="sentence">Copy it into <select class="in" name="to" aria-label="Repository">{% for o in others %}<option>{{ o }}</option>{% endfor %}</select></p>
+    <div id="m-copy-result" class="results"></div>
+    <div class="row"><button class="btn" type="button" data-close>Close</button><button class="btn primary" type="submit">Show what changes</button></div>
+  </form>{% endif %}
 </div>
-</div>
+{% endif %}
 {% endblock %}

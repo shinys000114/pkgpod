@@ -100,7 +100,7 @@ pub(crate) fn count_noun(format: &str) -> &'static str {
     match format {
         "oci" => "tags",
         "files" => "files",
-        "deb" => "packages in dists",
+        "deb" => "packages",
         _ => "package versions",
     }
 }
@@ -115,7 +115,7 @@ pub(crate) fn count_words(format: &str, n: i64) -> String {
         let one = match format {
             "oci" => "tag",
             "files" => "file",
-            "deb" => "package in dists",
+            "deb" => "package",
             _ => "package version",
         };
         return format!("1 {one}");
@@ -429,6 +429,7 @@ pub(crate) async fn packages_part(
         Ok(r) if r.kind == Kind::Mirror => {
             return msg(false, "A file tree: see Browse.".to_string());
         }
+        Ok(r) if r.kind == Kind::Hosted => return hosted_packages(app, v, r, mq).await,
         _ => {}
     }
     let limit = 500;
@@ -526,5 +527,210 @@ pub(crate) async fn packages_part(
         show_version,
         show_size,
         show_downloads: true,
+    })
+}
+
+/// A package file in a hosted repository's list.
+pub struct ListRow {
+    pub name: String,
+    pub href: String,
+    pub version: String,
+    /// A deb or RPM file's release (dist), component and architecture;
+    /// another format's place in its own words (`extra`).
+    pub release: String,
+    pub component: String,
+    pub arch: String,
+    pub extra: String,
+    pub size: String,
+    pub downloads: i64,
+    /// What removing it removes; the file itself.
+    pub path: String,
+    /// A deb package as the dist operations name it
+    /// (`name_version_arch`).
+    pub spec: String,
+}
+
+#[derive(Template)]
+#[template(path = "repo_packages.html")]
+pub(crate) struct HostedPackages {
+    pub(crate) repo: String,
+    pub(crate) format: String,
+    pub(crate) rows: Vec<ListRow>,
+    /// Rows matching, before the list is cut to its limit.
+    pub(crate) total: usize,
+    pub(crate) limit_hit: bool,
+    pub(crate) can_write: bool,
+    pub(crate) q: String,
+    /// Release and component filters (deb, RPM), each with its choices;
+    /// another format's places (`at`).
+    pub(crate) dist: String,
+    pub(crate) component: String,
+    pub(crate) at: String,
+    pub(crate) dists: Vec<(String, bool)>,
+    pub(crate) comps: Vec<(String, bool)>,
+    pub(crate) wheres: Vec<(String, bool)>,
+    /// The columns' names, by format; which columns are shown.
+    pub(crate) cols: [&'static str; 3],
+    pub(crate) show_version: bool,
+    pub(crate) show_release: bool,
+    pub(crate) show_comp: bool,
+    pub(crate) show_arch: bool,
+    pub(crate) show_extra: bool,
+    pub(crate) show_size: bool,
+    /// The toggle's words: the list's and the folders'.
+    pub(crate) list_word: &'static str,
+    pub(crate) tree_word: &'static str,
+}
+
+/// A deb catalog row's place (`noble/main amd64`, `noble/main source`)
+/// as release, component and architecture; an RPM one's (`el9
+/// (x86_64)`) as release and architecture.
+pub(crate) fn place_parts(format: &str, extra: &str) -> (String, String, String) {
+    match format {
+        "deb" => {
+            let (place, arch) = extra.rsplit_once(' ').unwrap_or((extra, ""));
+            let (dist, comp) = place.rsplit_once('/').unwrap_or((place, ""));
+            (dist.into(), comp.into(), arch.into())
+        }
+        "rpm" => match extra.rsplit_once(" (") {
+            Some((dist, arch)) => (
+                dist.into(),
+                String::new(),
+                arch.trim_end_matches(')').into(),
+            ),
+            None => (extra.into(), String::new(), String::new()),
+        },
+        _ => (String::new(), String::new(), String::new()),
+    }
+}
+
+/// The list's toggle words: what the list is called, what the folders
+/// are.
+pub(crate) fn toggle_words(format: &str) -> (&'static str, &'static str) {
+    match format {
+        "files" => ("List", "Folders"),
+        "oci" => ("Images", "Files"),
+        _ => ("Packages", "Files"),
+    }
+}
+
+/// A hosted repository's package files, filtered by name and place
+/// before they are cut to the list's limit; what each was downloaded in
+/// the last 30 days; to its writers, boxes to pick them by.
+async fn hosted_packages(
+    app: Arc<App>,
+    v: Viewer,
+    r: pkgpod_engine::RepoInfo,
+    mq: MirrorQ,
+) -> Response {
+    let limit = 500;
+    if let Err(e) = app.repo_for(&v.caller, &r.name, Role::Read) {
+        return err_part(e);
+    }
+    let (_, cols, show_size) = catalog_words(&r.format);
+    let (app2, name, q) = (app.clone(), r.name.clone(), mq.q.clone());
+    let found = tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), 1_000_000))
+        .await
+        .map_err(Error::from)
+        .and_then(|x| x.map_err(Error::from));
+    let found = match found {
+        Ok(f) => f,
+        Err(e) => return err_part(e),
+    };
+    let placed = matches!(r.format.as_str(), "deb" | "rpm");
+    let parts: Vec<(String, String, String)> = found
+        .iter()
+        .map(|f| place_parts(&r.format, &f.extra))
+        .collect();
+    let choices = |all: Vec<String>, on: &str| -> Vec<(String, bool)> {
+        let mut all: Vec<String> = all.into_iter().filter(|x| !x.is_empty()).collect();
+        all.sort();
+        all.dedup();
+        all.into_iter().map(|x| (x.clone(), x == on)).collect()
+    };
+    let dists = choices(parts.iter().map(|p| p.0.clone()).collect(), &mq.dist);
+    let comps = choices(parts.iter().map(|p| p.1.clone()).collect(), &mq.component);
+    let wheres = if !placed && cols[2] == "Where" {
+        let w = choices(found.iter().map(|f| f.extra.clone()).collect(), &mq.at);
+        if w.len() > 1 && w.len() <= 80 {
+            w
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let counts = {
+        let (app2, name2) = (app.clone(), r.name.clone());
+        tokio::task::spawn_blocking(move || crate::serving::stats::by_package(&app2, &name2, 30))
+            .await
+            .ok()
+            .and_then(|x| x.ok())
+            .unwrap_or_default()
+    };
+    let mut rows: Vec<ListRow> = found
+        .iter()
+        .zip(parts)
+        .filter(|(_, p)| mq.dist.is_empty() || p.0 == mq.dist)
+        .filter(|(_, p)| mq.component.is_empty() || p.1 == mq.component)
+        .filter(|(f, _)| mq.at.is_empty() || f.extra == mq.at)
+        .map(|(f, (release, component, arch))| ListRow {
+            href: pkg_href(&r.name, &f.name),
+            spec: match arch.as_str() {
+                "" => String::new(),
+                a => format!("{}_{}_{a}", f.name, f.version),
+            },
+            downloads: counts
+                .get(&(f.name.clone(), f.version.clone()))
+                .copied()
+                .unwrap_or(0),
+            name: f.name.clone(),
+            version: f.version.clone(),
+            extra: if r.format == "oci" && f.extra.len() > 19 {
+                // A digest's first 12 hex digits tell images apart.
+                format!("{}…", &f.extra[..19])
+            } else {
+                f.extra.clone()
+            },
+            release,
+            component,
+            arch,
+            size: crate::serving::human(f.size),
+            path: package_path(&f.path),
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.release.cmp(&b.release)));
+    let total = rows.len();
+    rows.truncate(limit);
+    let can_write = !matches!(r.format.as_str(), "npm" | "go" | "maven")
+        && crate::serving::role(&app, &v.caller, &r) >= Some(Role::Write);
+    let (list_word, tree_word) = toggle_words(&r.format);
+    render(&HostedPackages {
+        limit_hit: total > limit,
+        total,
+        can_write,
+        q: mq.q,
+        show_version: r.format != "files" || rows.iter().any(|x| !x.version.is_empty()),
+        show_release: placed,
+        show_comp: placed && comps.len() > 1,
+        show_arch: placed,
+        show_extra: !placed,
+        show_size,
+        dist: mq.dist,
+        component: mq.component,
+        at: mq.at,
+        dists: if placed { dists } else { Vec::new() },
+        comps: if placed && comps.len() > 1 {
+            comps
+        } else {
+            Vec::new()
+        },
+        wheres,
+        cols,
+        rows,
+        list_word,
+        tree_word,
+        format: r.format,
+        repo: r.name,
     })
 }

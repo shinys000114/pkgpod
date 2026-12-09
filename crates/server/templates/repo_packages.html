@@ -1,0 +1,31 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A hosted repository's package files (HostedPackages): filters, the
+   Packages and Files toggle, the list, and to its writers the boxes to
+   pick rows by and the bar of what to do with them. #}
+<div class="bar r-bar">
+  <form class="r-filters" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="input delay:300ms, change">
+    <input class="filter" type="search" id="pkg-q" name="q" value="{{ q }}" placeholder="Filter {{ list_word|lower }}" aria-label="Filter {{ list_word|lower }}" autocomplete="off" spellcheck="false">
+    {% if !dists.is_empty() %}<select class="filter" id="pkg-dist" name="dist" aria-label="Release"><option value="">All releases</option>{% for (d, on) in dists %}<option{% if on %} selected{% endif %}>{{ d }}</option>{% endfor %}</select>{% endif %}
+    {% if !comps.is_empty() %}<select class="filter" id="pkg-comp" name="component" aria-label="Component"><option value="">All components</option>{% for (c, on) in comps %}<option{% if on %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>{% endif %}
+    {% if !wheres.is_empty() %}<select class="filter" id="pkg-at" name="at" aria-label="{{ cols[2] }}"><option value="">Everywhere</option>{% for (w, on) in wheres %}<option{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select>{% endif %}
+  </form>
+  <div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="true">{{ list_word }}</button><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/tree?path=" hx-target="#tab">{{ tree_word }}</button></div>
+</div>
+{% if rows.is_empty() %}<p class="empty-hint">{% if !q.is_empty() || !dist.is_empty() || !component.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet. Upload puts packages here; How to install says how to publish from a terminal.{% endif %}</p>{% else %}
+<form id="r-pick">
+<table class="table r-list sortable">
+  <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="r-all" aria-label="Select all"></th>{% endif %}<th>{{ cols[0] }}</th>{% if show_version %}<th>{{ cols[1] }}</th>{% endif %}{% if show_release %}<th>Release</th>{% endif %}{% if show_comp %}<th class="hide-s">Component</th>{% endif %}{% if show_arch %}<th class="hide-s">Arch</th>{% endif %}{% if show_extra %}<th class="hide-s">{{ cols[2] }}</th>{% endif %}{% if show_size %}<th class="num hide-s">Size</th>{% endif %}<th class="num">Downloads, 30 days</th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr>{% if can_write %}<td class="pick"><input type="checkbox" name="path" value="{{ r.path }}" data-spec="{{ r.spec }}" data-dist="{{ r.release }}" aria-label="Select {{ r.name }} {{ r.version }}"></td>{% endif %}<td><a class="name" href="{{ r.href }}">{{ r.name }}</a></td>{% if show_version %}<td><code>{{ r.version }}</code></td>{% endif %}{% if show_release %}<td>{{ r.release }}</td>{% endif %}{% if show_comp %}<td class="hide-s">{{ r.component }}</td>{% endif %}{% if show_arch %}<td class="hide-s">{{ r.arch }}</td>{% endif %}{% if show_extra %}<td class="hide-s kind">{{ r.extra }}</td>{% endif %}{% if show_size %}<td class="num hide-s">{{ r.size }}</td>{% endif %}<td class="num">{{ r.downloads }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if can_write %}<div class="selbar" id="r-selbar" role="region" aria-label="Selected {{ list_word|lower }}">
+  <span class="grow"><b data-sel>0</b> selected</span>
+  <button class="btn small" type="button" data-modal="m-copy">Copy to another repository…</button>
+  {% if format == "deb" %}<button class="btn small" type="button" data-modal="m-move">Move to another release…</button>{% endif %}
+  <button class="btn small" type="button" data-modal="m-remove">Remove…</button>
+</div>{% endif %}
+</form>
+{% if limit_hit %}<p class="empty-hint">Only the first {{ rows.len() }} of {{ total }} are shown; narrow the filter.</p>{% endif %}
+{% endif %}

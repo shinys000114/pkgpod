@@ -1,21 +1,96 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A hosted repository's page (RepoHead `h`). #}
+{# A hosted repository's page (RepoHead `h`, HostedView `x`): its head,
+   address and tabs; How to install, Upload and More changes in drawers;
+   the modals the selection bar and the Versions tab open. #}
 {% extends "base.html" %}
-{% import "repo_macros.html" as rm %}
 {% block title %}{{ h.name }} · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
-<div class="page-head">
-  <div class="title">
-    <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span>{% if h.visibility != "private" %}<span class="tag">{{ h.visibility }}</span>{% endif %}{% if !h.signed.is_empty() %}<span class="tag st-ok">signed · {{ h.signed }}</span>{% endif %}</h1>
-    {% if !h.description.is_empty() %}<p class="sub">{{ h.description }}</p>{% endif %}
+<div class="head">
+  <div>
+    <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span></h1>
+    <p class="what">{{ x.what }}</p>
+    <p class="meta" id="r-meta" data-version="{{ x.version }}">{{ x.meta }}</p>
   </div>
-  {% if !h.public_url.is_empty() || h.can_write %}<div class="actions">
-    {% if !h.public_url.is_empty() %}<a class="button" href="{{ h.public_url }}">Public page</a>{% endif %}
-    {% if h.can_write %}<a class="button primary" href="/r/{{ h.name }}?tab=actions">Upload</a>{% endif %}
-  </div>{% endif %}
+  <div class="acts">
+    <button class="btn" type="button" data-drawer="d-install">How to install</button>
+    {% if h.can_write %}<button class="btn primary" type="button" data-drawer="d-upload">Upload</button>{% endif %}
+    {% if x.can_write || !h.public_url.is_empty() %}<button class="btn icon" type="button" data-pop="pop-r-more" aria-label="More actions" aria-haspopup="true" aria-expanded="false">⋮</button>
+    <div class="pop" id="pop-r-more" hidden>
+      {% if x.can_write %}<button class="item" type="button" data-drawer="d-more">More changes…</button>{% endif %}
+      {% if !h.public_url.is_empty() %}<a href="{{ h.public_url }}">Public page</a>{% endif %}
+    </div>{% endif %}
+  </div>
 </div>
-{% call rm::stats(h) %}{% endcall %}
-{% call rm::addrs(h) %}{% endcall %}
-{% call rm::tabs(h) %}{% endcall %}
+<div class="addr"><code>{{ x.url }}</code><button class="btn small copyx" type="button" data-copy="{{ x.url }}">Copy address</button>{% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving address; Settings gives it one of its own.</span>{% endif %}</div>
+<nav class="tabs" role="tablist" aria-label="{{ h.name }}" id="r-tabs">
+  {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}"{% if t.id == "settings" %} data-sub="settings"{% endif %}>{{ t.label }}{% if !t.count.is_empty() %} <small>{{ t.count }}</small>{% endif %}</a>{% endfor %}
+  {% if x.can_write %}<a class="aside" href="/r/{{ h.name }}?tab=activity">Activity for {{ h.name }} →</a>{% endif %}
+</nav>
+{% if x.can_admin %}<nav class="r-sub" aria-label="Settings of {{ h.name }}" data-under="settings"{% if !x.settings_on %} hidden{% endif %}>
+  <a href="/r/{{ h.name }}?tab=settings" hx-get="/r/{{ h.name }}/settings" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=settings"{% if h.active == "settings" %} aria-current="page"{% endif %}>Settings</a>
+  <a href="/r/{{ h.name }}?tab=access" hx-get="/r/{{ h.name }}/access" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=access"{% if h.active == "access" %} aria-current="page"{% endif %}>Access</a>
+  <a href="/r/{{ h.name }}?tab=badges" hx-get="/r/{{ h.name }}/badges" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=badges"{% if h.active == "badges" %} aria-current="page"{% endif %}>Badges</a>
+</nav>{% endif %}
+<div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty">Loading…</p></div>
+
+<aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ h.name }}/use">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Install from {{ h.name }}</h2>
+  <p class="lead">Copy each line into a terminal on the machine that installs.</p>
+  <div data-body><p class="empty">Loading…</p></div>
+</aside>
+{% if x.can_write %}
+<aside class="drawer" id="d-upload" role="dialog" aria-modal="true" aria-label="Upload"{% if x.browser_upload %} data-src="/r/{{ h.name }}/actions?part=upload"{% endif %}>
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Upload to {{ h.name }}</h2>
+  {% if x.browser_upload %}<p class="lead">Each upload makes a new version; you can go back to the one before.</p>
+  <div data-body><p class="empty">Loading…</p></div>
+  {% else %}<p class="lead">{% if h.format == "oci" %}Images are pushed with docker or podman, not through the browser.{% else %}Packages are published with npm, not through the browser.{% endif %}</p>
+  <p><button class="btn" type="button" data-drawer="d-install">How to install has the lines</button></p>{% endif %}
+</aside>
+<aside class="drawer" id="d-more" role="dialog" aria-modal="true" aria-label="More changes" data-src="/r/{{ h.name }}/actions?part=more">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>More changes to {{ h.name }}</h2>
+  <p class="lead">Each change is shown first; nothing happens until you apply it.</p>
+  <div data-body><p class="empty">Loading…</p></div>
+</aside>
+<div class="modal" id="m-remove" role="dialog" aria-modal="true" aria-labelledby="m-remove-h" data-one="{{ x.noun.0 }}" data-more="{{ x.noun.1 }}">
+  <h2 id="m-remove-h">Remove <span data-n>0 packages</span> from {{ h.name }}?</h2>
+  <p>This makes <span data-next>v{{ x.version + 1 }}</span>. <b>Go back to <span data-cur>v{{ x.version }}</span></b> on the Versions tab undoes it.</p>
+  <div id="m-remove-result"></div>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="button" hx-post="/c/r/{{ h.name }}/remove" hx-include="#r-pick" hx-vals='{"apply": "1"}' hx-target="#m-remove-result">Remove</button></div>
+</div>
+<div class="modal" id="m-copy" role="dialog" aria-modal="true" aria-labelledby="m-copy-h">
+  <h2 id="m-copy-h">Copy <span data-n>0 packages</span> to another repository</h2>
+  {% if x.others.is_empty() %}<p>There is no other {{ h.format_title }} repository you may upload to.</p>
+  <div class="row"><button class="btn" type="button" data-close>Close</button></div>
+  {% else %}<form hx-post="/c/r/{{ h.name }}/promote" hx-include="#r-pick" hx-target="#m-copy-result">
+    <p class="sentence">Copy them into <select class="in" name="to" aria-label="Repository">{% for o in x.others %}<option>{{ o }}</option>{% endfor %}</select></p>
+    <div id="m-copy-result" class="results"></div>
+    <div class="row"><button class="btn" type="button" data-close>Close</button><button class="btn primary" type="submit">Show what changes</button></div>
+  </form>{% endif %}
+</div>
+{% if h.format == "deb" %}
+<div class="modal" id="m-move" role="dialog" aria-modal="true" aria-labelledby="m-move-h">
+  <h2 id="m-move-h">Move <span data-n>0 packages</span> to another release</h2>
+  <form hx-post="/c/r/{{ h.name }}/ops/move" hx-target="#m-move-result">
+    <input type="hidden" name="packages" value="">
+    <input type="hidden" name="from" value="">
+    <p class="sentence">From <b data-from></b> to <select class="in" name="to" aria-label="Release">{% for d in x.dists %}<option>{{ d }}</option>{% endfor %}</select></p>
+    <p class="why-off" data-why hidden></p>
+    <div id="m-move-result" class="results"></div>
+    <div class="row"><button class="btn" type="button" data-close>Close</button><button class="btn primary" type="submit">Show what changes</button></div>
+  </form>
+</div>
+{% endif %}
+{% endif %}
+{% if x.can_admin %}
+<div class="modal" id="m-plan" role="dialog" aria-modal="true" aria-labelledby="m-plan-h">
+  <h2 id="m-plan-h">Go back to an earlier version</h2>
+  <p>Going back makes a new version with what the earlier one held; the versions between stay kept.</p>
+  <div id="m-plan-result" class="results"><p class="empty">Loading…</p></div>
+  <div class="row"><button class="btn" type="button" data-close>Close</button></div>
+</div>
+{% endif %}
 {% endblock %}

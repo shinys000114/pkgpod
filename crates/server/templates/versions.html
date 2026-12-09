@@ -1,31 +1,32 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% import "ver_macros.html" as vm %}
-<section class="card ver-band">
-  <b>Labels</b>
-  {% for l in labels %}<a class="lab{% if l.kind == "rolling" %} rolling{% endif %}" href="/r/{{ repo }}?tab=versions&amp;v={{ l.seq }}" hx-get="/r/{{ repo }}/versions?v={{ l.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ l.seq }}"{% if !l.note.is_empty() %} title="{{ l.note }}"{% endif %}>{% if l.kind == "rolling" %}<span aria-hidden="true">→</span> {{ l.name }} · follows the current · @{{ l.seq }}{% else %}{{ l.name }} · pinned · @{{ l.seq }}{% endif %}{% if l.protected %} <span class="pill warn">protected</span>{% endif %}</a>{% endfor %}
-  {% if labels.is_empty() %}<span class="muted small">none yet: a label names a version, served at …/@label/</span>{% endif %}
-  {% if !path.is_empty() %}<span class="muted small">label path: {{ path }}</span>{% endif %}
-  <span class="hint push-right">{{ keep }}</span>
-</section>
-<div class="ver-layout">
-<section class="card ver-list">
-  <div class="card-head"><h2>Versions <span class="hint">newest first</span></h2><button type="button" class="ver-compare" data-repo="{{ repo }}" disabled title="Tick two versions to compare them, or one to see it against the current">Compare</button></div>
-  {% for v in rows %}<div class="vrow{% if v.on %} on{% endif %}{% if v.detached %} detached{% endif %}">
-    <input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}">
-    {% if graph %}<span class="lanes" aria-hidden="true">{% for c in v.lanes %}<i>{% if c.up %}<b class="u"></b>{% endif %}{% if c.down %}<b class="d"></b>{% endif %}{% if c.left %}<b class="l"></b>{% endif %}{% if c.right %}<b class="r"></b>{% endif %}{% if c.dot %}<b class="o"></b>{% endif %}</i>{% endfor %}</span>{% endif %}
-    <a class="vsel" href="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}" hx-get="/r/{{ repo }}/versions?v={{ v.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}"{% if v.on %} aria-current="true"{% endif %}>
-      <span class="vnum">@{{ v.seq }}</span>
-      <span class="vtext"><span class="vsum">{{ v.summary }}</span>
-        <span class="vmeta"><span class="muted small">{{ v.when }}{% if !v.actor.is_empty() %} · <span class="by">{{ v.actor }}</span>{% endif %}</span>{% if v.current %}<span class="tag accent">current</span>{% endif %}{% if v.detached %}<span class="tag warn">not current</span>{% endif %}{% for l in v.labels %}<span class="tag">{{ l }}</span>{% endfor %}</span>
-        {% if !v.provenance.is_empty() %}<span class="muted small mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</span>{% endif %}
-      </span>
-    </a>
+<div class="bar r-vbar">
+  <button type="button" class="btn small ver-compare" data-repo="{{ repo }}" disabled title="Tick two versions to compare them, or one to see it against the current">Compare the ticked</button>
+  {% if !path.is_empty() %}<span class="kind">Label path: {{ path }}</span>{% endif %}
+</div>
+<div class="vers">
+{% for v in rows %}<div class="ver vrow{% if v.on %} on{% endif %}{% if v.detached %} detached{% endif %}">
+  <span class="n"><input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}">{% if graph %}<span class="lanes" aria-hidden="true">{% for c in v.lanes %}<i>{% if c.up %}<b class="u"></b>{% endif %}{% if c.down %}<b class="d"></b>{% endif %}{% if c.left %}<b class="l"></b>{% endif %}{% if c.right %}<b class="r"></b>{% endif %}{% if c.dot %}<b class="o"></b>{% endif %}</i>{% endfor %}</span>{% endif %}<a class="vsel" href="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}" hx-get="/r/{{ repo }}/versions?v={{ v.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}"{% if v.on %} aria-current="true"{% endif %}>v{{ v.seq }}</a></span>
+  <div class="vtext">{{ v.summary }}{% if v.current %} <span class="lbl now">current</span>{% endif %}{% if v.detached %} <span class="lbl off">not current</span>{% endif %}{% for c in v.chips %} <button type="button" class="lbl" data-pop="pop-lbl-{{ v.seq }}-{{ loop.index }}" aria-haspopup="dialog" aria-expanded="false">{{ c.name }}</button>{% endfor %}
+    <span class="who">{% if !v.actor.is_empty() %}{{ v.actor }}, {% endif %}{{ v.when }}</span>
+    {% if !v.provenance.is_empty() %}<span class="who mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</span>{% endif %}
+  </div>
+  <div class="va">{% if let Some(p) = v.parent %}<button class="btn small" type="button" hx-get="/r/{{ repo }}/diff?from={{ p }}&amp;to={{ v.seq }}" hx-target="#ver-result" title="What it changed from v{{ p }}">Compare</button>{% endif %}{% if can_admin && !mirror && !v.current && !v.detached %}<button class="btn small" type="button" data-modal="m-plan" hx-post="/c/r/{{ repo }}/rollback" hx-vals='{"version": "{{ v.seq }}"}' hx-target="#m-plan-result">Go back to this</button>{% endif %}</div>
+  {% for c in v.chips %}<div class="pop lbl-pop" id="pop-lbl-{{ v.seq }}-{{ loop.index }}" role="dialog" aria-label="Label {{ c.name }}" hidden>
+    <p><b>{{ c.name }}</b> {% if c.kind == "rolling" %}follows the current version, now v{{ c.seq }}{% else %}is v{{ c.seq }}{% endif %}, {{ c.set }}.{% if c.protected %} It is protected.{% endif %}</p>
+    {% if !c.note.is_empty() %}<p class="hint">{{ c.note }}</p>{% endif %}
+    <div class="hint">Machines that should stay on it install from this address instead:</div>
+    <div class="cmd"><span class="copy-src">{{ c.url }}</span><button class="copy" type="button">Copy</button></div>
+    {% if can_admin && !c.protected %}<div class="hint"><a href="/r/{{ repo }}?tab=versions&amp;v={{ c.seq }}&amp;label={{ c.name|urlencode }}" hx-get="/r/{{ repo }}/versions?v={{ c.seq }}&amp;label={{ c.name|urlencode }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ c.seq }}">Move {{ c.name }} to another version…</a></div>{% endif %}
   </div>{% endfor %}
-  {% if rows.is_empty() %}<p class="empty">No versions kept.</p>{% endif %}
-</section>
+</div>{% endfor %}
+{% if rows.is_empty() %}<p class="empty">No versions kept.</p>{% endif %}
+</div>
+<p class="empty-hint">Every change makes a version. {% if labels.is_empty() %}A label names one, and is served at …/@label/.{% else %}A label such as <b>{{ labels[0].name }}</b> names one; click it for the address that stays on it.{% endif %} {{ keep }}</p>
+<div id="ver-result" class="results"></div>
 {% if let Some(d) = detail %}
-<section class="card ver-detail">
-  <div class="card-head"><h2>Version @{{ d.seq }} <span class="hint">· {{ d.when }}</span></h2>
+<section class="card ver-detail" id="ver-detail">
+  <div class="card-head"><h2>Version v{{ d.seq }} <span class="hint">· {{ d.when }}</span></h2>
     {% if d.current %}<span class="tag accent">current</span>{% endif %}{% if d.detached %}<span class="tag warn" title="made beside the current versions (a hotfix on a label): it never was the current version">detached · not current</span>{% endif %}
   </div>
   <div class="card-body ver-body">
@@ -67,22 +68,18 @@
         <select id="ver-with" name="from">{% for (n, first) in d.others %}<option value="{{ n }}"{% if first %} selected{% endif %}>@{{ n }}</option>{% endfor %}</select>
         <button type="submit">Compare</button>
       </form>{% endif %}
-      {% if can_write && !d.current && !mirror %}<form class="inline" hx-post="/c/r/{{ repo }}/rollback" hx-target="#ver-result"><input type="hidden" name="version" value="{{ d.seq }}"><button type="submit" class="danger">Roll back to this…</button></form>{% endif %}
+      {% if can_admin && !d.current && !d.detached && !mirror %}<button class="btn" type="button" data-modal="m-plan" hx-post="/c/r/{{ repo }}/rollback" hx-vals='{"version": "{{ d.seq }}"}' hx-target="#m-plan-result">Go back to this</button>{% endif %}
       <a class="button ver-export" href="/api/v1/repos/{{ repo|urlencode }}/export?version={{ d.seq }}" title="The files this version serves, as one tar, with a toc.json: unpacked, any web server serves it">Export @{{ d.seq }} as a tar</a>
     </div>
     {% if can_write %}
-    <details class="more"><summary>Label…</summary>
+    <details class="more"{% if !moving.is_empty() %} open{% endif %}><summary>{% if moving.is_empty() %}Label…{% else %}Move {{ moving }} to another version{% endif %}</summary>
       <form class="inline ver-label" hx-post="/c/r/{{ repo }}/labels" hx-target="#ver-result">
-        Label <input id="label-version" name="version" size="6" value="{{ d.seq }}" aria-label="version" autocomplete="off"> as <input name="name" size="14" placeholder="release-1" required autocomplete="off" autocapitalize="off" spellcheck="false"> <input name="note" size="18" placeholder="note">
+        Label <input id="label-version" name="version" size="6" value="{{ d.seq }}" aria-label="version" autocomplete="off"> as <input name="name" size="14" placeholder="release-1" required autocomplete="off" autocapitalize="off" spellcheck="false" value="{{ moving }}"> <input name="note" size="18" placeholder="note">
         {% if d.current %}<label class="check"><input type="checkbox" name="rolling"> rolling (follows the current)</label>{% endif %}
-        <label class="check"><input type="checkbox" name="force"> move if it exists</label> <button type="submit">Label</button>
+        <label class="check"><input type="checkbox" name="force"{% if !moving.is_empty() %} checked{% endif %}> move if it exists</label> <button type="submit">Label</button>
       </form>
     </details>
     {% endif %}
   </div>
-  <div id="ver-result" class="card-body results"></div>
 </section>
-{% else %}
-<section class="card ver-detail"><div id="ver-result" class="card-body results"></div></section>
 {% endif %}
-</div>

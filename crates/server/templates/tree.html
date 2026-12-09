@@ -1,4 +1,5 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{% if let Some((list, folders)) = toggle %}<div class="bar r-bar r-tree-bar"><div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/packages" hx-target="#tab">{{ list }}</button><button type="button" aria-pressed="true">{{ folders }}</button></div></div>{% endif %}
 <div class="card">
   <div class="card-head">
     <h2>{% for (seg, p) in crumbs %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ p|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab">{{ seg }}</a>{% if !loop.first %}/{% endif %}{% endfor %}</h2>

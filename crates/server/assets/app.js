@@ -688,6 +688,235 @@
   });
 
   // == lane r: hosted, mirror, package ==
+  // A repository's tabs (links that load a part into #tab): the one
+  // clicked is the open one; Settings' own links show under the bar
+  // while one of them is open. A page's own panels (a package's tabs,
+  // [aria-controls]) are shown one at a time.
+  document.addEventListener("click", function (ev) {
+    var t = ev.target.closest && ev.target.closest("#r-tabs > a[role=tab]");
+    if (t) {
+      t.parentElement.querySelectorAll("a[role=tab]").forEach(function (x) {
+        x.setAttribute("aria-selected", x === t ? "true" : "false");
+      });
+      var sub = document.querySelector(".r-sub");
+      if (sub) sub.hidden = !t.hasAttribute("data-sub");
+      return;
+    }
+    var s = ev.target.closest && ev.target.closest(".r-sub a");
+    if (s) {
+      s.parentElement.querySelectorAll("a").forEach(function (x) {
+        if (x === s) x.setAttribute("aria-current", "page");
+        else x.removeAttribute("aria-current");
+      });
+      return;
+    }
+    var p = ev.target.closest && ev.target.closest(".r-panels [role=tab][aria-controls]");
+    if (p) {
+      p.parentElement.querySelectorAll("[role=tab][aria-controls]").forEach(function (x) {
+        var on = x === p;
+        x.setAttribute("aria-selected", on ? "true" : "false");
+        var panel = document.getElementById(x.getAttribute("aria-controls"));
+        if (panel) panel.hidden = !on;
+      });
+      return;
+    }
+    // The list's two views: the one asked for is pressed.
+    var v = ev.target.closest && ev.target.closest(".r-view > button");
+    if (v) {
+      v.parentElement.querySelectorAll("button").forEach(function (x) {
+        x.setAttribute("aria-pressed", x === v ? "true" : "false");
+      });
+    }
+  });
+  // The rows picked in a repository's list (#r-pick): their count in
+  // the selection bar, shown while there are some; Select all.
+  function rPicked(form) {
+    return Array.prototype.filter.call(form.querySelectorAll("input[name=path]"), function (i) {
+      return i.type !== "checkbox" || i.checked;
+    });
+  }
+  document.addEventListener("change", function (ev) {
+    var form = ev.target.closest && ev.target.closest("#r-pick");
+    if (!form) return;
+    if (ev.target.classList.contains("r-all")) {
+      form.querySelectorAll("input[name=path]").forEach(function (c) {
+        c.checked = ev.target.checked;
+      });
+    }
+    var n = rPicked(form).length;
+    var bar = document.getElementById("r-selbar");
+    if (!bar) return;
+    bar.classList.toggle("on", n > 0);
+    var said = bar.querySelector("[data-sel]");
+    if (said) said.textContent = String(n);
+  });
+  // A modal the selection bar opens says how many rows it acts on, the
+  // version it makes, and (Move) the release they are in; it starts
+  // without the answer of its last use.
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest("[data-modal]");
+    var m = b && document.getElementById(b.getAttribute("data-modal"));
+    var form = document.getElementById("r-pick");
+    if (!m || !form) return;
+    var rows = rPicked(form);
+    var n = rows.length;
+    var one = m.getAttribute("data-one") || "package";
+    var more = m.getAttribute("data-more") || "packages";
+    m.querySelectorAll("[data-n]").forEach(function (e) {
+      e.textContent = n + " " + (n === 1 ? one : more);
+    });
+    var meta = document.getElementById("r-meta");
+    var cur = meta ? parseInt(meta.getAttribute("data-version"), 10) : NaN;
+    if (!isNaN(cur)) {
+      m.querySelectorAll("[data-cur]").forEach(function (e) { e.textContent = "v" + cur; });
+      m.querySelectorAll("[data-next]").forEach(function (e) { e.textContent = "v" + (cur + 1); });
+    }
+    m.querySelectorAll("[id$='-result']").forEach(function (r) { r.replaceChildren(); });
+    if (m.id !== "m-move") return;
+    var dists = [];
+    var specs = [];
+    rows.forEach(function (r) {
+      var d = r.getAttribute("data-dist") || "";
+      if (dists.indexOf(d) < 0) dists.push(d);
+      specs.push(r.getAttribute("data-spec") || "");
+    });
+    var f = m.querySelector("form");
+    f.elements.packages.value = specs.join(", ");
+    f.elements.from.value = dists.length === 1 ? dists[0] : "";
+    m.querySelector("[data-from]").textContent = dists.join(", ");
+    var to = f.elements.to;
+    var first = null;
+    Array.prototype.forEach.call(to.options, function (o) {
+      o.disabled = o.value === dists[0];
+      if (!o.disabled && !first) first = o;
+    });
+    if (first && to.selectedOptions[0] && to.selectedOptions[0].disabled) first.selected = true;
+    var off = "";
+    if (dists.length !== 1) off = "Pick packages of one release to move them together.";
+    else if (!first) off = "There is no other release to move them to.";
+    var why = m.querySelector("[data-why]");
+    why.textContent = off;
+    why.hidden = !off;
+    f.querySelector("button[type=submit]").disabled = !!off;
+  });
+  // What loaded #tab last, to load it again.
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var d = ev.detail;
+    var cfg = d.requestConfig;
+    if (!d.successful || !d.target || d.target.id !== "tab" || !cfg || cfg.verb !== "get") return;
+    var at = d.pathInfo && (d.pathInfo.finalRequestPath || d.pathInfo.requestPath);
+    if (at) d.target.setAttribute("data-at", at);
+  });
+  // A change done from a drawer or a modal (a plan applied, a removal,
+  // an Undo): the open tab is drawn again, and the head's numbers.
+  function rReload() {
+    var tab = document.getElementById("tab");
+    if (tab && window.htmx) {
+      var at = tab.getAttribute("data-at") || tab.getAttribute("hx-get");
+      if (at) window.htmx.ajax("GET", at, { target: "#tab", swap: "innerHTML" });
+    }
+    var meta = document.getElementById("r-meta");
+    if (!meta) return;
+    fetch(location.href, { credentials: "same-origin", cache: "no-store" })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (html) {
+        if (!html) return;
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        var m2 = doc.getElementById("r-meta");
+        if (m2) {
+          meta.textContent = m2.textContent;
+          meta.setAttribute("data-version", m2.getAttribute("data-version") || "");
+        }
+        var now = document.querySelectorAll("#r-tabs > a[role=tab]");
+        var then = doc.querySelectorAll("#r-tabs > a[role=tab]");
+        Array.prototype.forEach.call(now, function (a, i) {
+          var s1 = a.querySelector("small");
+          var s2 = then[i] && then[i].querySelector("small");
+          if (s1 && s2) s1.textContent = s2.textContent;
+        });
+      })
+      .catch(function () {});
+  }
+  document.body ? listenReload() : document.addEventListener("DOMContentLoaded", listenReload);
+  function listenReload() {
+    document.body.addEventListener("pkgpod-reload", rReload);
+  }
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var d = ev.detail;
+    var cfg = d.requestConfig;
+    var elt = (cfg && cfg.elt) || d.elt;
+    if (!d.successful || !cfg || !/^\/c\/plans\/[^/]+\/apply$/.test(cfg.path || "")) return;
+    if (!d.xhr || d.xhr.responseText.indexOf('class="plan done"') < 0) return;
+    // The element that asked is gone (its plan swapped): its layer is
+    // the one open.
+    if (document.querySelector("aside.drawer.on, .modal.on") || (elt && elt.closest && elt.closest(".drawer, .modal"))) rReload();
+  });
+  // A confirmed removal done: its modal closes (its answer is in the
+  // toast).
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var d = ev.detail;
+    var m = d.elt && d.elt.closest && d.elt.closest("#m-remove");
+    if (!m || !d.successful) return;
+    var res = document.getElementById("m-remove-result");
+    if (!res || !res.querySelector(".plan.done")) return;
+    res.replaceChildren();
+    var x = m.querySelector("[data-close]");
+    if (x) x.click();
+  });
+  // What a drawer's part answers in place of the tab (How to install's
+  // ways, a token made) goes into the drawer, not over the page under it.
+  document.addEventListener("htmx:beforeSwap", function (ev) {
+    var d = ev.detail;
+    var elt = d.requestConfig && d.requestConfig.elt;
+    var drawer = elt && elt.closest && elt.closest("aside.drawer");
+    if (!drawer || !d.target || drawer.contains(d.target)) return;
+    var body = drawer.querySelector("[data-body]");
+    if (body) d.target = body;
+  });
+  // Upload: on only once files are chosen (or dropped); then each file
+  // with the version it went into, or that it was refused (why is said
+  // under the list).
+  function rUpState(f) {
+    var input = f.querySelector("input[type=file]");
+    var n = input && input.files ? input.files.length : 0;
+    var b = f.querySelector(".r-upbtn");
+    if (b) b.disabled = n === 0;
+    var w = f.querySelector(".r-upwhy");
+    if (w) w.hidden = n > 0;
+  }
+  document.addEventListener("change", function (ev) {
+    var f = ev.target.closest && ev.target.closest(".r-upload");
+    if (f && ev.target.type === "file") rUpState(f);
+  });
+  document.addEventListener("drop", function (ev) {
+    var f = ev.target.closest && ev.target.closest(".r-upload");
+    if (f) rUpState(f);
+  });
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var f = ev.detail.elt && ev.detail.elt.closest && ev.detail.elt.closest(".r-upload");
+    if (!f) return;
+    var ul = f.querySelector(".up-results");
+    var res = f.querySelector("#up-result");
+    var input = f.querySelector("input[type=file]");
+    if (!ul || !res || !input) return;
+    var ok = !!res.querySelector(".plan.done");
+    var said = /version (\d+)/.exec(res.textContent || "");
+    ul.replaceChildren();
+    Array.prototype.forEach.call(input.files, function (file) {
+      var li = document.createElement("li");
+      var c = document.createElement("code");
+      c.textContent = file.name;
+      var s = document.createElement("span");
+      s.className = "state " + (ok ? "ok" : "bad");
+      s.textContent = ok ? (said ? "Added in v" + said[1] : "Already there: nothing changed") : "Not added";
+      li.appendChild(c);
+      li.appendChild(s);
+      ul.appendChild(li);
+    });
+    ul.hidden = !ul.children.length;
+    if (ok && said) rReload();
+  });
+
 
   // == lane x: proxy, group ==
 

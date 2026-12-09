@@ -700,8 +700,19 @@ fn visibility_surface_console_shows_how_it_is_read() {
         let shown: Vec<&str> = want.iter().copied().filter(|t| *t != "group").collect();
         let row = tags(&index, &format!("href=\"/r/{r}\">"), "</td>");
         assert_eq!(row, shown, "{r}");
-        let head = tags(&con.page(&format!("/r/{r}")), "<h1>", "</h1>");
-        assert_eq!(head, want, "{r}");
+        let page = con.page(&format!("/r/{r}"));
+        if r == "pkgs" {
+            let head = tags(&page, "<h1>", "</h1>");
+            assert_eq!(head, want, "{r}");
+        } else {
+            // A hosted one's head says who may install from it.
+            let said = match want.first() {
+                Some(&"public") => "Public: anyone can install them",
+                Some(&"internal") => "For accounts: anyone who logs in can install them",
+                _ => "Private: only people given access can install them",
+            };
+            assert!(page.contains(said), "{r}: {said}: {page}");
+        }
     }
     assert!(
         index.contains("<span class=\"kind\">Group</span>"),

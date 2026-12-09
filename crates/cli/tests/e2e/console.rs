@@ -908,7 +908,7 @@ fn console_lists_fit_and_addresses_reach() {
         !all.contains("<th>Version</th>")
             && !all.contains("pkg-sum")
             && all.matches("<tbody").count() == 1
-            && all.contains("<table class=\"sortable\">"),
+            && all.contains("<table class=\"table r-list sortable\">"),
         "{all}"
     );
     assert!(all.contains("id=\"pkg-q\""), "{all}");
@@ -1163,7 +1163,7 @@ fn console_errors_stay_in_place() {
     let target = "hx-post=\"/c/r/f/labels\" hx-target=\"#ver-result\"";
     assert!(v.contains(target), "{v}");
     let (to, body) = post("/c/r/f/labels", &[("name", "rel")]);
-    let ok = to.as_deref() == Some("#tab") && body.contains("Versions");
+    let ok = to.as_deref() == Some("#tab") && body.contains("<div class=\"vers\">");
     assert!(ok, "{to:?} {body}");
     let (to, body) = post("/c/r/f/labels", &[("name", "rel")]);
     let beside = body.contains("already has a label rel") && !body.contains("<table");
@@ -1504,19 +1504,21 @@ fn console_packages_filter_download_details_bulk() {
             ("tool-rpm-0.1-1.x86_64.rpm", "fc43"),
         ],
     );
-    // Filtered by where it is, before the rows are cut.
-    let fc = pk.text("/r/r/packages?at=fc43%20(x86_64)");
+    // Filtered by its release, before the rows are cut.
+    let fc = pk.text("/r/r/packages?dist=fc43");
     let ok = fc.contains("tool-rpm") && !fc.contains(">hello-rpm<");
     assert!(ok, "{fc}");
-    // A name with several files is folded under one row, which chooses
-    // them all; one with a single file is a row of its own.
+    // Each file a row of its own, to pick, with its release and arch.
     let all = pk.text("/r/r/packages");
-    assert!(all.contains("<option>fc43 (x86_64)</option>"), "{all}");
     assert!(
-        all.contains(r#"<tr class="pkg-sum">"#)
-            && all.contains(r#"aria-label="choose every file of hello-rpm""#)
-            && all.contains("2 versions")
-            && !all.contains("choose every file of tool-rpm"),
+        all.contains("<option>fc43</option>") && all.contains("<option>el9</option>"),
+        "{all}"
+    );
+    assert!(
+        all.contains(r#"aria-label="Select hello-rpm 1.0-1""#)
+            && all.contains(r#"aria-label="Select hello-rpm 1.1-1""#)
+            && all.contains(r#"aria-label="Select tool-rpm 0.1-1""#)
+            && all.contains("<td>fc43</td><td class=\"hide-s\">x86_64</td>"),
         "{all}"
     );
     // Downloaded through the console, as an attachment.
@@ -1533,14 +1535,15 @@ fn console_packages_filter_download_details_bulk() {
     assert_eq!(r.status().as_u16(), 404);
     // The console's own downloads are not counted; the package list and
     // the overview show what clients fetched.
-    assert!(all.contains(">Downloads</th>"), "{all}");
+    assert!(all.contains(">Downloads, 30 days</th>"), "{all}");
     let auth = Some(("pk", "pk-password"));
     assert_eq!(
         get(&s.url("/r/el9/Packages/hello-rpm-1.0-1.noarch.rpm"), auth).0,
         200
     );
     assert_eq!(s.json(&["downloads", "r"])["total"], 1);
-    assert!(pk.text("/r/r").contains("Downloads, 30 days"));
+    let head = pk.text("/r/r");
+    assert!(head.contains(", 1 download in 30 days"), "{head}");
     // Badges: a private repository's after a token is made.
     let b = pk.text("/r/r/badges");
     let ok = b.contains("Make a badge token") && !b.contains(".svg");
@@ -1561,9 +1564,9 @@ fn console_packages_filter_download_details_bulk() {
     // Its page: when each file came, its digest; the list links it.
     assert!(all.contains("href=\"/r/r/p/hello-rpm\""), "{all}");
     let d = pk.text("/r/r/p/hello-rpm?v=1.0-1");
-    let details = d.contains("<span class=\"ver-big\">1.0-1</span>")
-        && d.contains("<th>Came in</th>")
-        && d.contains(">@2</a> · ")
+    let details = d.contains(">hello-rpm 1.0-1 ▾</button>")
+        && d.contains("<th>Added</th>")
+        && d.contains(">v2</a>, ")
         && d.contains("<dt>SHA-256</dt>");
     assert!(details, "{d}");
     // Browse as served: each file's address to copy.
@@ -1615,7 +1618,15 @@ fn console_versions_labels_and_activity() {
     let a = ver.text("/r/f/activity");
     assert!(a.contains("upload") && a.contains("label"), "{a}");
     let shell = ver.text("/r/f");
-    assert!(shell.contains("/r/f/activity"), "{shell}");
+    assert!(
+        shell.contains("href=\"/r/f?tab=activity\">Activity for f →</a>"),
+        "{shell}"
+    );
+    let page = ver.text("/r/f?tab=activity");
+    assert!(
+        page.contains("id=\"tab\" hx-get=\"/r/f/activity\""),
+        "{page}"
+    );
 }
 
 #[test]
@@ -1939,18 +1950,20 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
     s.add_user("ann", &[("web", "read")]);
     let boss = Console::admin(&s, "boss");
     let ann = Console::login(&s, "ann", "ann-password");
-    // The repository's head: signed, its public page, Upload to writers.
+    // The repository's head: signed, its public page, Upload to writers;
+    // its labels on the Versions tab.
     let head = boss.text("/r/web");
     for want in [
-        "<span class=\"tag st-ok\">signed · main</span>",
+        "; signed with the key main</p>",
         ">Public page</a>",
-        "href=\"/r/web?tab=actions\">Upload</a>",
-        "<span class=\"k\">Labels</span><span class=\"v\">1 · stable @",
+        "data-drawer=\"d-upload\">Upload</button>",
     ] {
         assert!(head.contains(want), "{want}: {head}");
     }
+    let versions = boss.text("/r/web/versions");
+    assert!(versions.contains(">stable</button>"), "{versions}");
     let head = ann.text("/r/web");
-    assert!(!head.contains(">Upload</a>"), "{head}");
+    assert!(!head.contains("data-drawer=\"d-upload\""), "{head}");
     // How to use: the ways, each in the page; the key that signs.
     let fpr = s.json(&["key", "list"])[0]["fingerprint"]
         .as_str()
@@ -1981,15 +1994,16 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
         let (st, p) = console_page(c, "/r/web/p/hello");
         assert_eq!(st, 200, "{who}: {p}");
         for want in [
-            "<h1>hello <span class=\"ver-big\">1.1</span><span class=\"tag accent\">latest in noble</span>",
-            "<p class=\"sub\">test package hello</p>",
-            "sudo apt install hello</pre>",
-            "sudo apt install hello=1.1</pre>",
-            "/web/pool/main/h/hello/hello_1.1_all.deb</pre>",
-            "<option value=\"1.0\">1.0 (noble)</option>",
+            "<h1>hello ",
+            ">hello 1.1 ▾</button>",
+            "; the newest in noble",
+            "<p class=\"what\">test package hello</p>",
+            "<span class=\"copy-src\">sudo apt install hello=1.1</span>",
+            "<code>pool/main/h/hello/hello_1.1_all.deb</code>",
+            "href=\"/r/web/p/hello?v=1.0\">1.0 (noble)</a>",
             "<dt>Maintainer</dt>",
             "<dt>SHA-256</dt>",
-            "<span class=\"tag\">stable</span>",
+            "<span class=\"lbl\">stable</span>",
             "<td class=\"mono\">hello-data (&#62;= 1.0)</td><td><a href=\"/r/web/p/hello-data\">hello-data 1.0 here</a></td>",
             "not in a repository you read",
             "an upload",
@@ -2006,9 +2020,9 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
         assert_eq!(p.contains("acme-tool"), who == "boss", "{who}: {p}");
     }
     let (_, p) = console_page(&boss, "/r/web/p/hello?v=1.0");
-    let ok = p.contains("<span class=\"ver-big\">1.0</span>")
-        && !p.contains("latest in")
-        && p.contains("sudo apt install hello=1.0</pre>");
+    let ok = p.contains(">hello 1.0 ▾</button>")
+        && p.contains("; not the newest here")
+        && p.contains("<span class=\"copy-src\">sudo apt install hello=1.0</span>");
     assert!(ok, "{p}");
     // Used by names a package of another repository to who reads it.
     let (_, hello) = console_page(&boss, "/r/hid/p/acme-tool");
@@ -2105,7 +2119,7 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
     let rd = Console::login(&s, "rd", "rd-password");
     let row = |page: &str, n: i64| -> String {
         let pick = format!("class=\"ver-pick\" value=\"{n}\"");
-        page.split("<div class=\"vrow")
+        page.split("<div class=\"ver vrow")
             .find(|r| r.contains(&pick))
             .unwrap_or_else(|| panic!("no version {n}: {page}"))
             .to_string()
@@ -2114,13 +2128,13 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
         let v = c.text("/r/acme/versions");
         let (four, three) = (row(&v, 4), row(&v, 3));
         assert!(
-            four.contains("<span class=\"tag warn\">not current</span>")
+            four.contains("<span class=\"lbl off\">not current</span>")
                 && !four.contains(">current<")
-                && four.contains("<span class=\"tag\">prod-fix</span>"),
+                && four.contains(">prod-fix</button>"),
             "{four}"
         );
         assert!(
-            three.contains("<span class=\"tag accent\">current</span>"),
+            three.contains("<span class=\"lbl now\">current</span>"),
             "{three}"
         );
         assert!(
@@ -2128,13 +2142,13 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
             "{v}"
         );
         assert!(
-            v.contains("<h2>Version @3 "),
+            v.contains("<h2>Version v3 "),
             "the current one in detail: {v}"
         );
     }
     let d = adm.text("/r/acme/versions?v=4");
     for want in [
-        "<h2>Version @4 ",
+        "<h2>Version v4 ",
         "detached · not current</span>",
         "a hotfix on prod (@2) from quietsrc",
         "href=\"/r/quietsrc?tab=versions&#38;v=2\">quietsrc @2: an upload</a>",
@@ -2314,7 +2328,10 @@ fn console_label_form_makes_a_rolling_label() {
         ("rolling", "on"),
     ];
     let made = adm.send("/c/r/acme/labels", &form);
-    assert!(made.contains("follows the current · @2"), "{made}");
+    assert!(
+        made.contains("follows the current version, now v2"),
+        "{made}"
+    );
     let edge = |s: &Server| {
         let v = s.json(&["labels", "acme"]);
         (
@@ -2477,7 +2494,7 @@ fn console_versions_of_a_mirror_and_export_for_readers() {
     let export = "href=\"/api/v1/repos/m/export?version=2\"";
     let part = rd.text("/r/m/versions");
     for want in [
-        "Version @2",
+        "Version v2",
         "a mirror&#39;s sync",
         export,
         "Export @2 as a tar",
@@ -2486,7 +2503,7 @@ fn console_versions_of_a_mirror_and_export_for_readers() {
     ] {
         assert!(part.contains(want), "{want}: {part}");
     }
-    for not in ["Roll back to this", "Label…"] {
+    for not in ["Go back to this", "Label…"] {
         assert!(!part.contains(not), "{not}: {part}");
     }
     // The tar, with the session that reads.
@@ -2523,9 +2540,12 @@ fn console_versions_of_a_mirror_and_export_for_readers() {
     let wr = Console::login(&s, "wr", "wr-password");
     let part = wr.text("/r/m/versions");
     assert!(part.contains("Label…") && part.contains(export), "{part}");
-    assert!(!part.contains("Roll back to this"), "{part}");
+    assert!(!part.contains("Go back to this"), "{part}");
     let made = wr.send("/c/r/m/labels", &[("version", "1"), ("name", "first")]);
-    assert!(made.contains("first · pinned · @1"), "{made}");
+    assert!(
+        made.contains(">first</button>") && made.contains("<b>first</b> is v1, set by wr "),
+        "{made}"
+    );
     // Who may not read it: neither.
     let nobody = Console::login(&s, "nobody", "nobody-password");
     let part = nobody.text("/r/m/versions");
@@ -2763,7 +2783,7 @@ fn console_package_files_tab_lists_files_and_says_why_none() {
     let (st, p) = console_page(&boss, "/r/web/p/hello");
     assert_eq!(st, 200, "{p}");
     for want in [
-        "<input type=\"radio\" name=\"pkg-tab\" id=\"pkg-tab-files\"><label for=\"pkg-tab-files\">Files <span class=\"count\">1</span></label>",
+        "<h2 class=\"sec\">What it holds</h2>",
         "Its 1 file, in noble/main all, as its upload listed them",
         "<pre class=\"log pkg-files\">/usr/share/hello/marker\n</pre>",
         "<a href=\"/search/contents\">Which package holds a file</a>",
@@ -2788,22 +2808,22 @@ fn console_package_files_tab_lists_files_and_says_why_none() {
     for (name, want) in [
         (
             "acme",
-            "<p class=\"empty\">No list: uploaded before lists were kept. Publishing its dist again (Republish, in Settings) reads it.</p>",
+            "<p class=\"empty-hint\">No list: uploaded before lists were kept. Publishing its dist again (Republish, in Settings) reads it.</p>",
         ),
         (
             "tool",
-            "<p class=\"empty\">No list: data.tar.bz2 is not read.</p>",
+            "<p class=\"empty-hint\">No list: data.tar.bz2 is not read.</p>",
         ),
         (
             "broken",
-            "<p class=\"empty\">No list: it could not be read now (the server&#39;s log says why).</p>",
+            "<p class=\"empty-hint\">No list: it could not be read now (the server&#39;s log says why).</p>",
         ),
     ] {
         let (st, p) = console_page(&boss, &format!("/r/web/p/{name}"));
         assert_eq!(st, 200, "{name}: {p}");
         assert!(p.contains(want), "{name}: {want}: {p}");
         assert!(
-            p.contains("<label for=\"pkg-tab-files\">Files</label>"),
+            p.contains("<h2 class=\"sec\">What it holds</h2>"),
             "{name}: {p}"
         );
         let dir = s.dir.path().display().to_string();
@@ -2815,7 +2835,7 @@ fn console_package_files_tab_lists_files_and_says_why_none() {
     s.add_repo("docs files");
     s.cli_upload_text("hello.txt", "hello", "docs");
     let (st, p) = console_page(&boss, "/r/docs/p/hello.txt");
-    assert!(st == 200 && !p.contains("pkg-tab-files"), "{st} {p}");
+    assert!(st == 200 && !p.contains("What it holds"), "{st} {p}");
 }
 
 /// Search's Files in packages: which packages hold a file of a path or

@@ -1102,6 +1102,59 @@ ul.chg li:last-child { border-bottom: 0; }
 .key-rotation { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .4rem; margin-top: .3rem; font-size: 13px; }
 
 /* == lane r: hosted, mirror, package == */
+/* A repository's address to copy; Settings' own links under the tabs. */
+.addr { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.addr code { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); padding: 6px 10px; overflow-wrap: anywhere; }
+.addr .kind { font-size: 14px; }
+.r-sub { display: flex; gap: 16px; margin: -8px 0 14px; font-size: 14px; }
+.r-sub a[aria-current] { font-weight: 600; color: var(--ink); }
+/* The list's bar: filters on the left, its two views on the right. */
+.r-bar { margin-top: 0; }
+.r-bar .r-filters { display: contents; }
+.r-bar .r-view { margin-left: auto; }
+.r-list th.pick, .r-list td.pick { width: 36px; }
+.r-list code { font-size: 13px; }
+/* Versions: a row each (its number, what it did, its actions); label
+   chips, each with its popover. */
+.r-vbar { margin-top: 0; }
+.vers { border: 1px solid var(--line); border-radius: var(--r2); background: var(--paper); }
+.vers .ver { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 14px; padding: 13px 16px; border-bottom: 1px solid var(--line); position: relative; align-items: start; }
+.vers .ver:last-child { border-bottom: 0; }
+.vers .ver.on { background: var(--accent-soft); }
+.vers .ver .n { display: flex; gap: 8px; align-items: center; min-width: 72px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.vers .ver .who { display: block; color: var(--muted); font-size: 14px; }
+.vers .ver .va { display: flex; gap: 4px; align-items: start; flex-wrap: wrap; }
+.vers .ver .pop { left: 88px; top: 40px; width: min(440px, 80vw); padding: 12px 14px; white-space: normal; }
+.vers .ver .pop p { margin: 0 0 6px; }
+.lbl { display: inline-block; font: inherit; font-size: 12.5px; font-weight: 600; line-height: 1.5; padding: 1px 8px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); margin-left: 6px; border: 0; cursor: pointer; }
+span.lbl { cursor: default; }
+.lbl.now { background: var(--ok-bg); color: var(--ok); }
+.lbl.off { background: var(--warn-bg); color: var(--warn); }
+/* Upload: the drop area, the limit, each file's result. */
+.r-drop { display: block; border: 2px dashed var(--line-strong); border-radius: var(--r2); padding: 22px 18px; text-align: center; color: var(--muted); margin: 14px 0 6px; cursor: pointer; }
+.r-drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.r-drop b { display: block; color: var(--ink); }
+.r-drop input[type="file"] { margin-top: 8px; max-width: 100%; }
+.limit { font-size: 13px; color: var(--faint); margin: 0 0 12px; }
+ul.up-results { list-style: none; padding: 0; margin: 14px 0; }
+ul.up-results li { display: flex; gap: 10px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+ul.up-results li code { flex: 1; min-width: 200px; }
+.r-upload .r-upbtn { width: 100%; margin-top: 8px; }
+.r-upload .why-off { text-align: left; }
+/* Modals with a plan in them scroll. */
+#m-plan, #m-copy, #m-move { max-height: 80vh; overflow: auto; }
+/* A package: the line that installs it, its details as terms. */
+.r-install { margin-top: 18px; font-size: 14px; padding: 14px 80px 14px 16px; }
+.dl { display: grid; grid-template-columns: 150px 1fr; gap: 6px 14px; margin: 14px 0; }
+.dl dt { color: var(--muted); }
+.dl dd { margin: 0; overflow-wrap: anywhere; }
+.crumb .sw { border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; padding: 1px 4px; border-radius: 4px; }
+.crumb .sw:hover { background: var(--paper); }
+@media (max-width: 820px) {
+  .dl { grid-template-columns: 1fr; }
+  .vers .ver { grid-template-columns: 1fr; }
+  .vers .ver .pop { left: 16px; }
+}
 
 /* == lane x: proxy, group == */
 

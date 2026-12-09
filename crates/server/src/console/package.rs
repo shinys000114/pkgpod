@@ -36,6 +36,27 @@ pub struct PkgVersionRow {
     /// The file in the stored tree, to download.
     pub file: String,
     pub shown: bool,
+    /// A deb or RPM file's release and architecture.
+    pub release: String,
+    pub arch: String,
+    /// Its content's SHA-256, and where clients fetch it (a deb file's
+    /// pool path; another's path).
+    pub sha: String,
+    /// Its first and last digits: `9f2c41ab…41ab`.
+    pub sha_short: String,
+    pub served: String,
+    /// When it came, roughly (`2 days ago`).
+    pub ago: String,
+}
+
+/// The same name in another repository the viewer reads.
+pub struct AlsoIn {
+    pub repo: String,
+    pub kind: &'static str,
+    pub version: String,
+    pub href: String,
+    /// How it got there: `copied from team-ppa by ann, 2 days ago`.
+    pub how: String,
 }
 
 /// One relation of a deb package (`hello-data (= 1.0)`), with where a
@@ -102,6 +123,27 @@ pub(crate) struct PackagePage {
     pub(crate) files_none: String,
     /// Where that file is (`noble/main amd64`).
     pub(crate) files_place: String,
+    /// Its page's address (without `?v=`).
+    pub(crate) href: String,
+    /// The line that installs this version; empty where the format has
+    /// none.
+    pub(crate) install: String,
+    /// What its head says under its name: size, release, arch; and how
+    /// it came (`uploaded by ann 2 h ago`, then its version).
+    pub(crate) meta: String,
+    pub(crate) came: String,
+    /// The same name in the other repositories the viewer reads.
+    pub(crate) also: Vec<AlsoIn>,
+    /// The viewer may change the repository: copy, remove.
+    pub(crate) can_write: bool,
+    /// Repositories of its format the viewer may write into.
+    pub(crate) others: Vec<String>,
+    /// What removing this version removes (its files' paths).
+    pub(crate) paths: Vec<String>,
+    /// The repository's current version.
+    pub(crate) current: i64,
+    /// What its rows are called (one, more).
+    pub(crate) noun: (&'static str, &'static str),
 }
 
 #[derive(Deserialize, Default)]
@@ -250,10 +292,12 @@ fn package_of(
     let dist_of = |f: &pkgpod_engine::Found| -> String {
         f.extra.split('/').next().unwrap_or("").to_string()
     };
+    // A files repository's place is the file's path, said elsewhere.
+    let files_repo = r.format == "files";
     let places_of = |v: &str| -> String {
         let mut p: Vec<String> = files
             .iter()
-            .filter(|f| f.version == v)
+            .filter(|f| f.version == v && !files_repo)
             .map(|f| if deb { dist_of(f) } else { f.extra.clone() })
             .collect();
         p.sort();
@@ -262,12 +306,19 @@ fn package_of(
     };
     let choices = versions
         .iter()
-        .map(|v| {
-            let at = places_of(v);
+        .enumerate()
+        .map(|(i, v)| {
+            let mut at: Vec<String> = Some(places_of(v))
+                .filter(|x| !x.is_empty())
+                .into_iter()
+                .collect();
+            if i == 0 && versions.len() > 1 {
+                at.push("newest".into());
+            }
             let words = if at.is_empty() {
                 v.clone()
             } else {
-                format!("{v} ({at})")
+                format!("{v} ({})", at.join(", "))
             };
             (v.clone(), words, *v == version)
         })
@@ -310,11 +361,35 @@ fn package_of(
         .as_ref()
         .and_then(|(_, sha, _)| seen_of(sha))
         .map(|x| (x.version, x.added, x.path));
+    let now = pkgpod_base::now();
     let mut rows = Vec::new();
     for f in files.iter().take(PKG_ROWS) {
-        let seen = blob_of(f).and_then(|(sha, _)| seen_of(&sha));
+        let blob = blob_of(f);
+        let seen = blob.as_ref().and_then(|(sha, _)| seen_of(sha));
         let made = seen.as_ref().and_then(|x| version_of(x.version));
+        let (release, _, arch) = place_parts(&r.format, &f.extra);
+        let served = match (&blob, deb && f.version == version) {
+            (Some((sha, meta)), true) => {
+                pool_path(app, &cur, f, sha, meta).unwrap_or_else(|| f.path.clone())
+            }
+            _ => f.path.clone(),
+        };
         rows.push(PkgVersionRow {
+            release,
+            arch,
+            sha: blob.as_ref().map(|(sha, _)| sha.hex()).unwrap_or_default(),
+            sha_short: blob
+                .as_ref()
+                .map(|(sha, _)| {
+                    let h = sha.hex();
+                    format!("{}…{}", &h[..8], &h[h.len() - 4..])
+                })
+                .unwrap_or_default(),
+            served,
+            ago: seen
+                .as_ref()
+                .map(|x| since(x.added, now))
+                .unwrap_or_default(),
             version: f.version.clone(),
             place: f.extra.clone(),
             size: crate::serving::human(f.size),
@@ -369,7 +444,39 @@ fn package_of(
         files_total: 0,
         files_none: String::new(),
         files_place: String::new(),
+        href: pkg_href(&r.name, name),
+        install: String::new(),
+        meta: String::new(),
+        came: String::new(),
+        also: Vec::new(),
+        can_write: false,
+        others: Vec::new(),
+        paths: Vec::new(),
+        current: cur.seq,
+        noun: removed_noun(&r.format),
     };
+    // What the viewer may do with it: copy it, remove it.
+    let role = crate::serving::role(app, caller, &r);
+    page.can_write = role >= Some(Role::Write);
+    if page.can_write {
+        page.others = app
+            .engine
+            .repos()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.format == r.format && o.name != r.name && o.kind.versioned())
+            .filter(|o| crate::serving::role(app, caller, o) >= Some(Role::Write))
+            .map(|o| o.name)
+            .collect();
+        let mut paths: Vec<String> = files
+            .iter()
+            .filter(|f| f.version == version)
+            .map(|f| package_path(&f.path))
+            .collect();
+        paths.dedup();
+        page.paths = paths;
+    }
+    page.also = also_in(app, caller, &r, name);
     let Some((f, sha, meta)) = shown else {
         page.files_none = "Not known: its file is not in the current version.".into();
         return Ok(page);
@@ -515,6 +622,43 @@ fn package_of(
         lead: String::new(),
         steps,
     };
+    // Its head's line: size, release, arch; and how it came.
+    let shown_rows: Vec<&PkgVersionRow> = page.rows.iter().filter(|x| x.shown).collect();
+    let mut rels: Vec<String> = shown_rows
+        .iter()
+        .map(|x| x.release.clone())
+        .filter(|x| !x.is_empty())
+        .collect();
+    rels.sort();
+    rels.dedup();
+    let mut archs: Vec<String> = shown_rows
+        .iter()
+        .map(|x| x.arch.clone())
+        .filter(|x| !x.is_empty())
+        .collect();
+    archs.sort();
+    archs.dedup();
+    page.meta = [
+        crate::serving::human(f.size),
+        rels.join(", "),
+        archs.join(", "),
+    ]
+    .into_iter()
+    .filter(|x| !x.is_empty())
+    .collect::<Vec<_>>()
+    .join(", ");
+    if let Some((seq, added, _)) = &first_seen {
+        let verb = match version_of(*seq).map(|v| v.origin) {
+            Some(pkgpod_engine::Origin::Upload) => "uploaded",
+            _ => "added",
+        };
+        let by = if page.by.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", page.by)
+        };
+        page.came = format!("{verb}{by} {}", since(*added, now));
+    }
     if deb {
         page.installs.push(way(
             "apt",
@@ -556,7 +700,88 @@ fn package_of(
             ));
         }
     }
+    page.install = page
+        .installs
+        .iter()
+        .find(|w| w.id == "pin")
+        .or(page.installs.first())
+        .and_then(|w| w.steps.first())
+        .map(|s| s.text.clone())
+        .unwrap_or_default();
     Ok(page)
+}
+
+/// The packages named `name` in the repositories of `r`'s format other
+/// than `r` that `caller` reads, a row a version in each (at most 50),
+/// with how each got there: the version that first held its file there,
+/// in words ([`origin_words`]), by whom, how long ago.
+fn also_in(app: &App, caller: &Caller, r: &pkgpod_engine::RepoInfo, name: &str) -> Vec<AlsoIn> {
+    let ids: Vec<i64> = readable_ids(app, caller, &r.format)
+        .into_iter()
+        .filter(|id| *id != r.id)
+        .collect();
+    let Ok(hits) = named(app, name, &ids) else {
+        return Vec::new();
+    };
+    let now = pkgpod_base::now();
+    let mut out: Vec<AlsoIn> = Vec::new();
+    for h in hits {
+        if out.len() >= 50 {
+            break;
+        }
+        if out
+            .iter()
+            .any(|a| a.repo == h.repo && a.version == h.version)
+        {
+            continue;
+        }
+        let Ok(o) = app.engine.repo(&h.repo) else {
+            continue;
+        };
+        let how = app
+            .engine
+            .current(&o)
+            .ok()
+            .flatten()
+            .and_then(
+                |cur| match app.engine.objects().resolve(&cur.root, &h.path) {
+                    Ok(Some(Entry::Blob { sha256, .. })) => Some(sha256),
+                    _ => None,
+                },
+            )
+            .and_then(|sha| app.engine.seen(&sha).ok())
+            .and_then(|seen| seen.into_iter().find(|x| x.repo == o.name))
+            .and_then(|x| {
+                let v = app.engine.version(&o.name, x.version).ok()?;
+                let mut words = origin_words(app, caller, &v.origin);
+                if !v.actor.is_empty() {
+                    words.push_str(&format!(" by {}", v.actor));
+                }
+                Some(format!(
+                    "{words}, {} in v{}",
+                    since(x.added, now),
+                    x.version
+                ))
+            })
+            .unwrap_or_default();
+        out.push(AlsoIn {
+            kind: match o.kind {
+                Kind::Hosted => "Hosted",
+                Kind::Mirror => "Mirror",
+                Kind::Proxy => "Proxy",
+                Kind::Group => "Group",
+            },
+            href: format!(
+                "{}?v={}",
+                pkg_href(&h.repo, &h.name),
+                crate::serving::percent_encode(&h.version)
+            ),
+            repo: h.repo,
+            version: h.version,
+            how,
+        });
+    }
+    out
 }
 
 /// The files of deb package blob `sha`, as its upload listed them

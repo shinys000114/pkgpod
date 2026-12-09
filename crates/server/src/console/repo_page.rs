@@ -95,6 +95,18 @@ pub(crate) struct ActionsPart {
     pub(crate) upload: Vec<FormField>,
     pub(crate) ops: Vec<OpForm>,
     pub(crate) other_repos: Vec<String>,
+    /// The part asked for: `upload` (a drawer's), `more` (the rest), or
+    /// all of it (empty).
+    pub(crate) part: String,
+    /// What one upload may hold, in words.
+    pub(crate) limit: String,
+}
+
+/// Which part of Upload & change: `?part=upload` or `?part=more`.
+#[derive(Deserialize, Default)]
+pub(crate) struct PartQ {
+    #[serde(default)]
+    pub(crate) part: String,
 }
 
 pub struct OpForm {
@@ -234,14 +246,19 @@ async fn repo_page_of(
     };
     let s = v.shell("repos").await;
     Ok(match r.kind {
-        Kind::Hosted => render(&RepoHostedPage { s, h }),
+        Kind::Hosted => hosted_page(&app, &v.caller, s, h, &r, &q.tab).await?,
         Kind::Mirror => render(&RepoMirrorPage { s, h }),
         Kind::Proxy => render(&RepoProxyPage { s, h }),
         Kind::Group => render(&RepoGroupPage { s, h }),
     })
 }
 
-pub(crate) async fn actions_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
+pub(crate) async fn actions_part(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Query(pq): Query<PartQ>,
+) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
         Err(e) => return err_part(e),
@@ -320,5 +337,10 @@ pub(crate) async fn actions_part(State(app): St, v: Viewer, Path(repo): Path<Str
             vec![]
         },
         other_repos: if can_write { others } else { vec![] },
+        part: match pq.part.as_str() {
+            p @ ("upload" | "more") => p.to_string(),
+            _ => String::new(),
+        },
+        limit: crate::serving::human(crate::serving::MAX_UPLOAD),
     })
 }

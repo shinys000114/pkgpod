@@ -1,7 +1,27 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# What can be done to a repository: sync (mirrors), upload, operations, import, promotion. #}
+{# What can be done to a repository: sync (mirrors), upload, operations,
+   import, promotion. `part`: the Upload drawer's (upload), the More
+   changes drawer's (more: all but sync and upload), or all of it. #}
 {% import "macros.html" as m %}
-{% if mirror %}
+{% if part == "upload" %}
+{% if can_write %}
+<form class="upload-form r-upload" hx-post="/c/r/{{ name }}/upload" hx-encoding="multipart/form-data" hx-target="#up-result">
+  {% call m::fields(upload) %}{% endcall %}
+  <label class="dropzone r-drop"><b>Drop files here</b><span class="kind">or choose them:</span> <input type="file" name="file" multiple required><ul class="drop-list"></ul></label>
+  <p class="limit">Up to {{ limit }} in one upload. All the files go into one version.</p>
+  <ul class="up-results" hidden></ul>
+  <div id="up-result" class="results"></div>
+  <button class="btn primary r-upbtn" type="submit" disabled>Upload</button>
+  <span class="why-off r-upwhy">Choose files first.</span>
+  <progress class="upload-progress" max="100" value="0" hidden></progress><span class="kind upload-pct"></span>
+</form>
+<details class="more"><summary>Upload from CI or a terminal</summary>
+  <div class="cmd"><span class="copy-src">pkgpod upload {{ name }} FILE…</span><button class="copy" type="button">Copy</button></div>
+  <p class="empty-hint">It needs a token that can upload here; How to install makes one.</p>
+</details>
+{% else %}<p class="empty">Changing this repository needs write access.</p>{% endif %}
+{% else %}
+{% if mirror && part.is_empty() %}
 <div class="card">
   <div class="card-head"><h2>Sync</h2><span class="hint">{% if !source.is_empty() %}from <span class="mono">{{ source }}</span>{% if !next_run.is_empty() %} · {% endif %}{% endif %}{% if !next_run.is_empty() %}next {{ next_run }}{% endif %}</span>
     {% if can_sync %}<button hx-post="/c/r/{{ name }}/sync" hx-target="#sync-result">Sync now</button>{% endif %}</div>
@@ -10,7 +30,7 @@
 </div>
 {% endif %}
 {% if can_write %}
-{% if format != "oci" && format != "npm" %}
+{% if format != "oci" && format != "npm" && part.is_empty() %}
 <details class="card panel" open>
   <summary>Upload <span class="hint">files into the repository; each upload is a version</span></summary>
   <div class="panel-body">
@@ -122,3 +142,5 @@
 {% endif %}
 {% endif %}
 {% if !mirror && !can_write %}<p class="empty">Changing this repository needs write access.</p>{% endif %}
+{% if part == "more" && can_write && ops.is_empty() && other_repos.is_empty() && format != "deb" && format != "oci" && format != "files" %}<p class="empty">Nothing more to change here: Upload and the list's Remove… do it all.</p>{% endif %}
+{% endif %}

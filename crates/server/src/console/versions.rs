@@ -28,7 +28,6 @@ pub struct VersionRow {
     pub when: String,
     pub actor: String,
     pub summary: String,
-    pub labels: Vec<String>,
     /// The repository's current version.
     pub current: bool,
     /// Made beside the current ones (a hotfix): never current.
@@ -41,6 +40,10 @@ pub struct VersionRow {
     pub lanes: Vec<Cell>,
     /// The one shown in detail.
     pub on: bool,
+    /// Its labels as chips, each with its popover.
+    pub chips: Vec<LabelChip>,
+    /// The version it was made from, to compare with.
+    pub parent: Option<i64>,
 }
 
 /// A cell of the lineage drawn beside the list: a line from the row's
@@ -132,6 +135,7 @@ fn provenance_line(p: &Value) -> String {
 }
 
 /// A label, as the band and a version's detail show it.
+#[derive(Clone)]
 pub struct LabelChip {
     pub name: String,
     pub seq: i64,
@@ -141,6 +145,9 @@ pub struct LabelChip {
     /// The address clients use for it.
     pub url: String,
     pub note: String,
+    /// When it was set, and by whom to who may change it: `set by ann 2
+    /// days ago`.
+    pub set: String,
 }
 
 /// A step of where a version came from.
@@ -252,6 +259,9 @@ pub(crate) struct VersionsPart {
     pub(crate) detail: Option<Detail>,
     /// The lineage is drawn (more than one line).
     pub(crate) graph: bool,
+    /// The label its Label form moves (the label popover's Move…);
+    /// empty for none.
+    pub(crate) moving: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -259,6 +269,9 @@ pub(crate) struct VerQ {
     /// The version shown in detail; none: the current one.
     #[serde(default)]
     pub(crate) v: String,
+    /// A label to move: its name in the Label form, to move.
+    #[serde(default)]
+    pub(crate) label: String,
 }
 
 pub(crate) async fn versions_part(
@@ -268,7 +281,8 @@ pub(crate) async fn versions_part(
     Query(q): Query<VerQ>,
     headers: HeaderMap,
 ) -> Response {
-    versions_tab(app, &v, repo, &host_of(&headers), q.v.parse().ok()).await
+    let sel = q.v.parse().ok();
+    versions_tab_moving(app, &v, repo, &host_of(&headers), sel, q.label).await
 }
 
 /// At most this many packages or paths of a version's changes.
@@ -285,6 +299,19 @@ pub(crate) async fn versions_tab(
     repo: String,
     host: &str,
     sel: Option<i64>,
+) -> Response {
+    versions_tab_moving(app, v, repo, host, sel, String::new()).await
+}
+
+/// The Versions tab, its Label form set to move label `moving` (none:
+/// empty).
+async fn versions_tab_moving(
+    app: Arc<App>,
+    v: &Viewer,
+    repo: String,
+    host: &str,
+    sel: Option<i64>,
+    moving: String,
 ) -> Response {
     // Every version with whether it is current and its chain, as the
     // viewer is shown them.
@@ -313,10 +340,26 @@ pub(crate) async fn versions_tab(
             Some(x) => Some(detail_of(app, &c, &r, role, &base, &labels, &list2, x)?),
             None => None,
         };
-        Ok((r, role, base, labels, detail))
+        // Who set each label, as what was done to it says, to who may
+        // read that (its writers).
+        let mut setters: HashMap<String, String> = HashMap::new();
+        if role >= Some(Role::Write) {
+            for a in app.auth.audit_for(r.id, 500).unwrap_or_default() {
+                if a["action"] != "label" {
+                    continue;
+                }
+                let detail = s(&a["detail"]);
+                if let Some((name, _)) = detail.split_once(" -> ") {
+                    setters
+                        .entry(name.to_string())
+                        .or_insert_with(|| s(&a["actor"]));
+                }
+            }
+        }
+        Ok((r, role, base, labels, detail, setters))
     })
     .await;
-    let (r, role, base, labels, detail) = match read {
+    let (r, role, base, labels, detail, setters) = match read {
         Ok(x) => x,
         Err(e) => return err_part(e),
     };
@@ -328,6 +371,8 @@ pub(crate) async fn versions_tab(
             .collect::<Vec<_>>(),
     );
     let graph = cells.iter().any(|c| !c.is_empty());
+    let path = r.setting_list("label_path");
+    let chips = label_chips(labels, &path, &base, &setters);
     let rows: Vec<VersionRow> = list
         .iter()
         .zip(cells)
@@ -336,15 +381,18 @@ pub(crate) async fn versions_tab(
             when: when(x["created"].as_i64()),
             actor: s(&x["actor"]),
             summary: s(&x["summary"]),
-            labels: strs(&x["labels"]),
             current: x["current"] == true,
             detached: x["detached"] == true,
             provenance: provenance_line(&x["provenance"]),
             lanes,
             on: Some(seq_of(x)) == sel,
+            chips: strs(&x["labels"])
+                .iter()
+                .filter_map(|l| chips.iter().find(|c| c.name == *l).cloned())
+                .collect(),
+            parent: x["parent"].as_i64(),
         })
         .collect();
-    let path = r.setting_list("label_path");
     let int = |k: &str, d: i64| r.settings.get(k).and_then(Value::as_i64).unwrap_or(d);
     let keep = keep_words(int("keep_versions", 50), int("keep_days", 30));
     render(&VersionsPart {
@@ -353,11 +401,12 @@ pub(crate) async fn versions_tab(
         mirror: r.kind == Kind::Mirror,
         can_write,
         can_admin,
-        labels: label_chips(labels, &path, &base),
+        labels: chips,
         path: path.join(" → "),
         keep,
         detail,
         graph,
+        moving: moving.trim().to_string(),
     })
 }
 
@@ -377,10 +426,20 @@ fn keep_words(versions: i64, days: i64) -> String {
 
 /// Labels as chips, those of label path `path` first in its order, then
 /// the others by name.
-fn label_chips(labels: Vec<pkgpod_engine::Label>, path: &[String], base: &str) -> Vec<LabelChip> {
+fn label_chips(
+    labels: Vec<pkgpod_engine::Label>,
+    path: &[String],
+    base: &str,
+    setters: &HashMap<String, String>,
+) -> Vec<LabelChip> {
+    let now = pkgpod_base::now();
     let mut out: Vec<LabelChip> = labels
         .into_iter()
         .map(|l| LabelChip {
+            set: match setters.get(&l.name) {
+                Some(who) => format!("set by {who} {}", since(l.created, now)),
+                None => format!("set {}", since(l.created, now)),
+            },
             url: format!("{base}@{}/", l.name),
             seq: l.version,
             kind: l.kind.as_str(),
@@ -461,6 +520,7 @@ fn detail_of(
             .collect(),
         &r.setting_list("label_path"),
         base,
+        &HashMap::new(),
     );
     // A mirror's Release names the upstream's snapshots, unless it
     // names its own (re-signed, with an address, every dist's upstream

@@ -147,17 +147,102 @@ pub(crate) async fn remove(
         .filter(|(k, _)| k == "path")
         .map(|(_, p)| p.clone())
         .collect();
-    match api::remove(
-        State(app),
+    let n = paths.len();
+    let apply = applied(&form);
+    let res = api::remove(
+        State(app.clone()),
         v.who(),
-        Path(repo),
-        Query(ApplyQ::default()),
+        Path(repo.clone()),
+        Query(apply_q(apply)),
         Json(api::RemoveReq { paths }),
     )
-    .await
-    {
+    .await;
+    match res {
+        Ok(Json(p)) if apply => {
+            let format = app.engine.repo(&repo).map(|r| r.format).unwrap_or_default();
+            let (one, more) = removed_noun(&format);
+            let what = if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {more}")
+            };
+            done_with_undo(&app, &repo, &p, &format!("Removed {what}")).await
+        }
         Ok(Json(p)) => plan_part(p),
         Err(e) => err_part(e),
+    }
+}
+
+/// What a repository of `format` removes, in words (one, more).
+pub(crate) fn removed_noun(format: &str) -> (&'static str, &'static str) {
+    match format {
+        "files" => ("file", "files"),
+        "oci" => ("tag", "tags"),
+        _ => ("package", "packages"),
+    }
+}
+
+/// Whether a form asks for its change applied at once (`apply=1`: a
+/// confirmed removal, an Undo), not shown as a plan first.
+fn applied(form: &[(String, String)]) -> bool {
+    matches!(form_get(form, "apply"), "1" | "true" | "yes")
+}
+
+fn apply_q(apply: bool) -> ApplyQ {
+    ApplyQ {
+        apply: apply.then(|| "1".to_string()),
+    }
+}
+
+/// The answer to a change applied at once (`outcome`, [`api::outcome_json`]):
+/// a line saying `done` and the version it made, to the toast, with Undo
+/// (going back to the version it was made from) and the open tab drawn
+/// again; a change that made no version says so, without Undo.
+async fn done_with_undo(app: &Arc<App>, repo: &str, outcome: &Value, done: &str) -> Response {
+    let Some(made) = outcome["version"].as_i64() else {
+        return msg(true, "Nothing changed: those were not there.");
+    };
+    let (app2, name) = (app.clone(), repo.to_string());
+    let parent = tokio::task::spawn_blocking(move || {
+        app2.engine.version(&name, made).ok().and_then(|v| v.parent)
+    })
+    .await
+    .ok()
+    .flatten();
+    let text = format!("{done}, making v{made}.");
+    let toast = match parent {
+        Some(back) => json!({
+            "text": text,
+            "label": "Undo",
+            "post": format!("/c/r/{}/rollback", crate::serving::percent_encode(repo)),
+            "values": {"version": back.to_string(), "apply": "1"},
+        }),
+        None => json!({ "text": text }),
+    };
+    let mut r = msg(true, text);
+    triggered(
+        &mut r,
+        json!({ "pkgpod-toast": toast, "pkgpod-reload": true }),
+    );
+    r
+}
+
+/// Adds events to answer `r`'s `HX-Trigger`: its JSON in ASCII (a
+/// header is read as Latin-1), anything else escaped.
+fn triggered(r: &mut Response, events: Value) {
+    let mut text = String::new();
+    for c in events.to_string().chars() {
+        if c.is_ascii() {
+            text.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                text.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    if let Ok(h) = HeaderValue::from_str(&text) {
+        r.headers_mut().insert("HX-Trigger", h);
     }
 }
 
@@ -167,20 +252,43 @@ pub(crate) async fn rollback(
     Path(repo): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
+    let back = form_get(&form, "version").to_string();
     let req = api::RollbackReq {
-        version: form_get(&form, "version").to_string(),
+        version: back.clone(),
     };
-    match api::rollback(
+    let apply = applied(&form);
+    let res = api::rollback(
         State(app),
         v.who(),
         Path(repo),
-        Query(ApplyQ::default()),
+        Query(apply_q(apply)),
         Json(req),
     )
-    .await
-    {
+    .await;
+    match res {
+        // An Undo: said in the toast, the open tab drawn again.
+        Ok(Json(p)) if apply => {
+            let text = match p["version"].as_i64() {
+                Some(_) => format!("Back to v{back}."),
+                None => format!("Nothing changed: it holds what v{back} held."),
+            };
+            let mut r = msg(true, text.clone());
+            triggered(
+                &mut r,
+                json!({ "pkgpod-toast": text, "pkgpod-reload": true }),
+            );
+            r
+        }
         Ok(Json(p)) => plan_part(p),
-        Err(e) => err_part(e),
+        Err(e) => {
+            if apply {
+                let text = told(e);
+                let mut r = msg(false, text.clone());
+                triggered(&mut r, json!({ "pkgpod-toast": text }));
+                return r;
+            }
+            err_part(e)
+        }
     }
 }
 

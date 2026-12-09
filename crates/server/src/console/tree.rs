@@ -39,6 +39,9 @@ pub(crate) struct TreePart {
     pub(crate) can_write: bool,
     /// Why nothing is listed (a version or path that is not there).
     pub(crate) note: String,
+    /// On a repository page whose packages are listed too: the toggle
+    /// between the list and the folders, in its words.
+    pub(crate) toggle: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Deserialize, Default)]
@@ -179,6 +182,12 @@ pub(crate) async fn tree_part(
         served,
         can_write: can_write && !served,
         note,
+        toggle: info.as_ref().and_then(|r| {
+            let listed = r.kind == Kind::Hosted
+                || r.kind == Kind::Mirror
+                    && matches!(r.format.as_str(), "deb" | "rpm" | "arch" | "apk");
+            listed.then(|| toggle_words(&r.format))
+        }),
     })
 }
 
