@@ -510,7 +510,11 @@ fn package_of(
         page.seq = Some(*seq);
         page.published = when(Some(*added));
         if let Some(made) = version_of(*seq) {
-            page.by = made.actor.clone();
+            // A dump's import is no one's: said once ("imported from a
+            // dump").
+            if !dump_import(&made.origin) {
+                page.by = made.actor.clone();
+            }
             if let Some(p) = made.provenance.as_ref().and_then(Value::as_object) {
                 page.provenance = p.iter().map(|(k, v)| (k.clone(), s(v))).collect();
             }
@@ -666,6 +670,7 @@ fn package_of(
     if let Some((seq, added, _)) = &first_seen {
         let verb = match version_of(*seq).map(|v| v.origin) {
             Some(pkgpod_engine::Origin::Upload) => "uploaded",
+            Some(o) if dump_import(&o) => "imported from a dump",
             _ => "added",
         };
         let by = if page.by.is_empty() {
@@ -771,7 +776,7 @@ fn also_in(app: &App, caller: &Caller, r: &pkgpod_engine::RepoInfo, name: &str) 
                 let mut v = app.engine.version(&o.name, x.version).ok()?;
                 api::shown_version(app, caller, &mut v);
                 let mut words = origin_words(app, caller, &v.origin);
-                if !v.actor.is_empty() {
+                if !v.actor.is_empty() && !dump_import(&v.origin) {
                     words.push_str(&format!(" by {}", v.actor));
                 }
                 Some(format!(
@@ -1082,6 +1087,18 @@ fn used_by(
     (out, looked, true)
 }
 
+/// Whether a version was made by taking in a dump (its rows' actor is
+/// "import", no one's).
+fn dump_import(o: &pkgpod_engine::Origin) -> bool {
+    matches!(
+        o,
+        pkgpod_engine::Origin::Import {
+            version: Some(_),
+            ..
+        }
+    )
+}
+
 /// Where a version came from, in words; a repository it names only to
 /// who may read it.
 pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin) -> String {
@@ -1103,6 +1120,9 @@ pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin
             _ => "promoted from another repository".into(),
         },
         Origin::Republish => "published again".into(),
+        Origin::Import {
+            version: Some(_), ..
+        } => "imported from a dump".into(),
         Origin::Import { .. } => "an import".into(),
         Origin::Hotfix {
             label,
@@ -1310,6 +1330,26 @@ mod tests {
         assert_eq!(found(&anon), want);
         let all = found(&admin);
         assert!(all.contains(&mirror("secret", "bar")), "{all:?}");
+    }
+
+    /// A version a dump's import made is said once, as no one's: not
+    /// "an import, by import"; an import job's stays one, by its actor.
+    #[test]
+    fn console_package_dump_import_said_once() {
+        use pkgpod_engine::Origin;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let anon = Caller::anonymous();
+        let dump = Origin::Import {
+            version: Some(10),
+            was: Some(Box::new(Origin::Upload)),
+        };
+        let job = Origin::Import {
+            version: None,
+            was: None,
+        };
+        assert_eq!(origin_words(&app, &anon, &dump), "imported from a dump");
+        assert!(dump_import(&dump) && !dump_import(&job));
+        assert_eq!(origin_words(&app, &anon, &job), "an import");
     }
 
     /// Used by names the packages of the mirrors the viewer reads whose
