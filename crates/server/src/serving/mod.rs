@@ -888,7 +888,7 @@ fn vary_on_caller(r: &mut Response, authorized: bool, keyed: bool, shared: bool)
 /// member it lists (one not there: private). Only a public one's answers
 /// are the same to every caller, so that a shared cache may keep them.
 /// Every place that tells who may read a repository asks this: the
-/// rights at its address, its badges, status and How to use, the host
+/// rights at its address, its badges, status and How to install, the host
 /// index, the API, the console and the metrics.
 pub(crate) fn visibility(app: &App, repo: &pkgpod_engine::RepoInfo) -> Visibility {
     pkgpod_proto::gate::visibility(repo, |m| {

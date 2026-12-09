@@ -229,7 +229,7 @@ whose upstream has it. Reserve your own names before you publish them.
 A group is meant to be the one address its clients read: give them no
 second registry, index or proxy to fall back on, which would take a
 name from wherever it is found, past the group's rules. The group's
-How to use tab gives lines like these, with its address:
+How to install gives lines like these, with its address:
 
 ```ini
 # npm, .npmrc: one registry, and no @scope:registry line
@@ -309,7 +309,7 @@ Its badges, its row on a host page and the API show it only to its
 readers; its status says the `visibility` it is read with, as do the
 API's repository (`effective_visibility`, beside its own `visibility`),
 `pkgpod repo show` (`visibility public, read as internal`) and the
-console's tags; and How to use gives the token lines. A group whose
+console's tags; and How to install gives the token lines. A group whose
 members are all public, as it is, answers every caller alike, and
 caches in front may keep its answers.
 
@@ -317,8 +317,8 @@ A member's name is shown only to the group's admins and to those who
 may read the member by itself; anyone else is told how many others
 there are. A group's row on a host page says `group of hello and 1
 other member` (or `group of 2 members` when it names none), and so do
-the console's group pages (its header, Members tab and How to use). The
-API's repository (`GET /api/v1/repos/<group>`, the list too) gives
+the console's group pages (its header, Members tab and How to
+install). The API's repository (`GET /api/v1/repos/<group>`, the list too) gives
 the members the caller sees, in order, in `settings.members`, and how
 many it leaves out in `hidden`, `{"members": 1}`. The group's Activity
 tab, for those who may write it, shows a change of its settings with
@@ -666,7 +666,7 @@ to anyone else, a reader of a public one and whoever has not logged in
 too, a proxy's row on a host page says `proxy`
 (not `proxy of <upstream>`), the API's repository leaves the settings out
 of `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
-`{"source": true}`), and the console's repository page, How to use,
+`{"source": true}`), and the console's repository page, How to install,
 Settings and Sync tabs leave it out, as a mirror's syncs leave out what
 can name the source ([Jobs](#jobs-syncs-and-imports)). A deb
 repository's `deps_from` names a repository only to who may read it
@@ -800,7 +800,7 @@ address (reached on every host), as a host with no addresses lists
 them, so that the page tells nothing of addresses the reader may not
 read. Each is shown with its description, kind, how it stands (a
 mirror's last sync, a hosted repository's version) and how to use it
-(as its How to use tab says, without what only publishing needs; for
+(as its How to install says, without what only publishing needs; for
 a public repository, whose readers need no token, without what asks
 for a token either: its logins and credentials, and a client file
 that held nothing else). A repository that is not public is tagged
@@ -812,8 +812,8 @@ its last good sync ended, how long its upstream has been ahead (in step;
 behind; red once that is longer than its `lag_alert_hours`; not known
 where the lag watch does not ask), its next run, its size and its
 upstream (the host name alone, whole to who may write the mirror), with
-its How to use folded under its name, and links to `mirrors.json` and
-to a deb mirror's trace files; times are UTC. The other repositories
+its How to install folded under its name, and links to `mirrors.json`
+and to a deb mirror's trace files; times are UTC. The other repositories
 follow, under Also on this server. A tree (files, deb,
 rpm, ...) is linked to be browsed; a registry (npm, OCI, ...) is named
 with its clients' commands. A shared prefix (`/team/` above
@@ -829,7 +829,7 @@ Host pages.
 
 A hosted repository's own address (`https://pkg.example.org/ppa/`)
 shows its page to whoever may read it: its name, format, version and
-description; Use this repository, its How to use as a reader is told
+description; Use this repository, its How to install as a reader is told
 it (a deb repository's in ways to pick: step by step, one deb822 file,
 pinned to a snapshot, the version current now by its time), with the
 signing key's fingerprint and `key.asc`, a deb repository's dists and
@@ -1208,7 +1208,7 @@ names the repository or no repository), not by an anonymous caller
 rule's token without a user unless its rule names the repository.
 Answers of an internal repository are the caller's alone
 (`Cache-Control: private`, `Vary: Authorization`), and a host page
-lists it only to those who may read it. Its How to use begins with a
+lists it only to those who may read it. Its How to install begins with a
 line on logging in (a token of the reader's own, `pkgpod token
 create <repo>-read --repos <repo>`), and its commands ask for a token
 as a private repository's do.
@@ -1263,7 +1263,7 @@ token; [Security notes](../operations.md#security-notes) give the
 shape). Package clients send it as a password with Basic
 authentication (user name `token`; your own user name and `__token__`
 work too) or as `Authorization: Bearer <token>`. The
-console's How to use tab makes a token for one repository and puts it
+console's How to install makes a token for one repository and puts it
 in the commands it shows. A token cannot make a token that may do more
 than itself. A user made a server admin loses its tokens of role admin
 that name no repository, in the same change (the audit row and `pkgpod
@@ -1887,7 +1887,7 @@ ones depends on its kind and your role):
 | Packages (Images for OCI, Files for files) | A hosted repository's current version, a row per file, filtered by name, release and component (deb; of the first 5000 whose name matches, and past them it says to filter); a package's name opens its page; downloads in 30 days; Files beside the list shows the tree (a files repository opens on it). Writers tick rows for Copy to another repository…, Move to another release… (deb) and Remove…, which asks first, says the version it makes, and answers with Undo, which goes back to the version before (refused once another change came after it). A mirror's Packages come from its own indexes: a deb mirror's by dist, component and architecture (only those it keeps an index of, not every one its upstream lists), with promotion of the checked ones into a hosted repository; an RPM, Arch or Alpine mirror's by repository (as its settings name them, or as found in an rsync tree), each file linked where the mirror serves it. |
 | Browse | The repository's tree, by directory. |
 | Versions | Hosted repositories, and mirrors that keep their syncs as versions (`versions=true`: each sync that changed something, with the upstream's archive serial; labels, no rollback). Each label a chip on the version it names (those of `label_path` first, in its order), pinned or rolling: it says who set it and when (to writers), its address to copy and, for admins, Move it to another version; the versions kept, newest first, the current one marked and a hotfix's (detached) marked not current, with their lineage drawn beside them when they are more than one line; where a CI deploy came from, under who made it. One version in detail (the current one, or the one picked: `?tab=versions&v=<number>`): how it was made and where that came from, step by step across repositories you may read (a source you may not read is not named), its labels with their addresses (copy, protect or unprotect for repository admins, remove), its own address and its time's (none for a hotfix, never current), what it changed from the version it was made from (by package, every path under it), what the dependency check found when it was made (deb), and Compare with another version, Go back to this (repository admins: shown first, then applied), Export (the version as one tar, as `pkgpod export`, for every reader), Label (pinned, or for the current one rolling). Two versions ticked in the list compare too. |
-| How to use | The client commands for this repository with its address (for deb, per dist, in ways to pick: step by step, one deb822 file, pinned to a snapshot, and publishing to who may write; rpm, per group; apk, per branch/repository; ipk, per feed). Pin a snapshot pins a hosted deb repository's machines to the version current at a time (the current version's at first), with `apt --snapshot` and a deb822 `Snapshot:` where its Release names its snapshots, else at the time's address, or to a label's address: a time (`YYYYMMDDTHHMMSSZ`, UTC) or a label is chosen there. A deb mirror that keeps its syncs as versions is pinned the same way, with apt's setting that asks the mirror for its snapshots ([deb](deb.md#clients-of-a-mirror)) where its Release has a `Label` or an `Origin`, else at the time's address; Make a token puts a token for this repository in them. The key that signs it (its name, the fingerprints signing now, `key.asc`) and, for a public repository, its page for people without an account. |
+| How to install | The client commands for this repository with its address (for deb, per dist, in ways to pick: step by step, one deb822 file, pinned to a snapshot, and publishing to who may write; rpm, per group; apk, per branch/repository; ipk, per feed). Pin a snapshot pins a hosted deb repository's machines to the version current at a time (the current version's at first), with `apt --snapshot` and a deb822 `Snapshot:` where its Release names its snapshots, else at the time's address, or to a label's address: a time (`YYYYMMDDTHHMMSSZ`, UTC) or a label is chosen there. A deb mirror that keeps its syncs as versions is pinned the same way, with apt's setting that asks the mirror for its snapshots ([deb](deb.md#clients-of-a-mirror)) where its Release has a `Label` or an `Origin`, else at the time's address; Make a token puts a token for this repository in them. The key that signs it (its name, the fingerprints signing now, `key.asc`) and, for a public repository, its page for people without an account. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | A hosted repository's writers: Upload in a drawer (files dropped or chosen, all in one version, with the format's upload fields, each file said with the version it went into or why it was refused; not for OCI and npm, whose clients publish); More changes… under ⋮, the format's operations (each previewed as a plan before it is applied), Import (deb, files, oci) and Promote into another repository of the format (`?tab=actions` still opens them all). |
 | Syncs | Mirrors (opened first after a failed sync): each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it; the notice follows a running sync and the page shows its end. |

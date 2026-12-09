@@ -572,7 +572,7 @@ impl Format for Npm {
             },
             OpSpec {
                 name: "unpublish",
-                help: "Remove a version (or every version) of a package, with the tags naming it.",
+                help: "Remove a version (or every version) of a package; the tags naming it go with it.",
                 params: vec![
                     Field::text("package", "", "The package."),
                     Field::text("version", "", "The version; empty: all."),

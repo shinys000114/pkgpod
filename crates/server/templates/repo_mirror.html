@@ -29,7 +29,7 @@
 </nav>
 <div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty">Loading…</p></div>
 
-<aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ h.name }}/use">
+<aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="Install from {{ h.name }}" data-src="/r/{{ h.name }}/use">
   <button class="btn small x" type="button" data-close>Close</button>
   <h2>Install from {{ h.name }}</h2>
   <p class="lead">Copy each line into a terminal on the machine that installs.</p>

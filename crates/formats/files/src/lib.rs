@@ -295,7 +295,7 @@ impl Format for Files {
             },
             OpSpec {
                 name: "link",
-                help: "A link: a path that serves another of this repository (master/latest for the newest build); an empty to removes it.",
+                help: "Make or remove a link: a path that serves another of this repository (master/latest for the newest build); an empty target removes it.",
                 params: vec![
                     Field::text("path", "", "The link's path."),
                     Field::text(
@@ -307,7 +307,7 @@ impl Format for Files {
             },
             OpSpec {
                 name: "fold-dates",
-                help: "Make dated files (hello-20261201.img) versions of one file each: in each directory, files whose names differ only by an 8-digit date (YYYYMMDD) become the file named without it, the newest its current one, the others its versions; their dated names stay their download names and addresses.",
+                help: "Make dated files versions of one file each: in each directory, files whose names differ only by an 8-digit date (YYYYMMDD, as hello-20261201.img) become the file named without it (hello.img), the newest its current one, the others its versions; their dated names stay their download names and addresses.",
                 params: vec![Field::text(
                     "path",
                     "",

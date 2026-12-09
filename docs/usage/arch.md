@@ -80,7 +80,7 @@ Upload parameters:
 | `repository` | this repository's name | The pacman repository (`[section]` and `$repo`). |
 | `replace` | false | Replace a package of the same name, version and arch. |
 
-As the How to use tab gives it, for `archrepo` at
+As How to install gives it, for `archrepo` at
 `https://pkg.example.org/archrepo/`:
 
 ```sh
@@ -124,7 +124,7 @@ packages first and the databases after them.
 `prune` deletes packages (and their signatures) no database names any
 more; `max_delete` stops it when more would go. pacman uses the mirror
 as any other: `Server = <its address>$repo/os/$arch` first in
-`/etc/pacman.d/mirrorlist` (How to use gives the line).
+`/etc/pacman.d/mirrorlist` (How to install gives the line).
 
 With `versions=true` its syncs are kept as versions, served at
 `@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
@@ -132,7 +132,7 @@ mirror](deb.md#versions-of-a-mirror)).
 
 ## Clients
 
-As the How to use tab gives them:
+As How to install gives them:
 
 ```sh
 curl -fsSL https://token:<token>@pkg.example.org/archrepo/key.asc -o /tmp/pkgpod.asc

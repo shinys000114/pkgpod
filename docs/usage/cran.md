@@ -30,7 +30,7 @@ pkgpod repo create rpkgs -f cran -s urls=https://pkg.example.org/rpkgs/
 ## Uploading
 
 Source packages as `R CMD build` makes them; there are no upload
-parameters. As the How to use tab gives it, for `rpkgs` at
+parameters. As How to install gives it, for `rpkgs` at
 `https://pkg.example.org/rpkgs/`:
 
 ```sh
@@ -58,7 +58,7 @@ With a token in the address (a public repository needs none):
 install.packages("<package>", repos = "https://token:<token>@pkg.example.org/rpkgs/")
 ```
 
-The How to use tab lists CRAN's own address after this one, for the
+How to install lists CRAN's own address after this one, for the
 packages yours depend on that are not here: `repos = c("<this address>",
 "<a CRAN mirror>")`.
 

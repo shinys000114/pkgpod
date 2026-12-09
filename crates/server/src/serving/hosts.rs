@@ -498,7 +498,7 @@ fn vis_of(r: &Row) -> String {
     }
 }
 
-/// How to use a repository, folded.
+/// How to install from a repository, folded.
 fn uses_of(r: &Row) -> String {
     let uses: String = r
         .uses
@@ -514,7 +514,7 @@ fn uses_of(r: &Row) -> String {
     if uses.is_empty() {
         String::new()
     } else {
-        format!("<details><summary>How to use</summary>{uses}</details>")
+        format!("<details><summary>How to install</summary>{uses}</details>")
     }
 }
 
@@ -724,7 +724,7 @@ mod tests {
         app.engine.create_repo(n, "test").unwrap()
     }
 
-    /// The How to use of `name`'s row.
+    /// The How to install of `name`'s row.
     fn uses<'a>(rows: &'a [Row], name: &str) -> &'a [(String, String)] {
         &rows
             .iter()
@@ -771,7 +771,7 @@ mod tests {
         names.into_iter().map(|n| (n.clone(), n)).collect()
     }
 
-    /// A public repository's readers need no token: its How to use on a
+    /// A public repository's readers need no token: its How to install on a
     /// host page has no line that asks for one, in either spelling of
     /// the placeholder, nor what is left of such an instruction (a
     /// login that is given a token, Maven's <server> entry, Terraform's

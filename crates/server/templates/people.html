@@ -24,7 +24,7 @@
 <p class="empty-hint">What these give counts in each repository, as if given there. Server admins can do everything already.</p>
 {% if !global.is_empty() %}<table class="table">
   <thead><tr><th>Who</th><th>Can</th><th></th></tr></thead>
-  <tbody>{% for g in global %}<tr><td>{{ g.subject }}</td><td>{{ g.role }}</td><td class="num"><button class="btn small danger" type="button" hx-post="/c/r/*/grants/{{ g.subject|urlencode }}/delete" hx-target="#people-result" hx-confirm="Take away what {{ g.subject }} is given on every repository?">Take away</button></td></tr>{% endfor %}</tbody>
+  <tbody>{% for g in global %}<tr><td>{{ g.subject }}</td><td>{{ g.role }}</td><td class="num"><button class="link quiet" type="button" hx-post="/c/r/*/grants/{{ g.subject|urlencode }}/delete" hx-target="#people-result" hx-confirm="Remove what {{ g.subject }} is given on every repository?">Remove…</button></td></tr>{% endfor %}</tbody>
 </table>{% endif %}
 {% if grantable.is_empty() %}<p class="empty-hint">Add a person or a team first.</p>{% else %}
 <form class="bar" hx-post="/c/r/*/grants" hx-target="#people-result">

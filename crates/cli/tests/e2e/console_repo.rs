@@ -98,7 +98,7 @@ fn console_hosted_page_by_role() {
         // The list: boxes to pick rows by, and the bar, to writers.
         let list = c.text("/r/acme/packages");
         assert!(
-            list.contains("<a class=\"name\" href=\"/r/acme/p/hello.txt\">hello.txt</a>"),
+            list.contains("<a class=\"name\" href=\"/r/acme/p/hello.txt\">hello<wbr>.txt</a>"),
             "{who}: {list}"
         );
         assert_eq!(list.contains("name=\"path\""), writes, "{who}: {list}");

@@ -640,7 +640,7 @@ mod tests {
     }
 
     /// A private repository's page is shown only to who reads it (the
-    /// listing's rights); it keeps its token lines, as How to use does,
+    /// listing's rights); it keeps its token lines, as How to install does,
     /// and is tagged private.
     #[test]
     fn console_private_root_page_is_tagged_and_keeps_its_logins() {

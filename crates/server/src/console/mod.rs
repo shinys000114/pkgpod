@@ -971,19 +971,40 @@ mod tests {
             "Remove manifests no tag reaches");
     }
 
-    /// A Debian operation's help splits into a title and a sentence that
-    /// reads on its own, not into a title and a bracket's end.
+    /// Every format's operation's help splits into a title and a
+    /// sentence that reads on its own, not into a title and a bracket's
+    /// end, nor at a `.` inside a word (a file name's).
     #[test]
-    fn deb_operations_have_titles() {
-        use pkgpod_engine::Format;
-        for o in pkgpod_deb::Deb.ops() {
-            let (title, rest) = op_title(o.help);
-            assert!(
-                title.len() <= 48 && !title.ends_with(' ') && !rest.starts_with('('),
-                "{}: {title:?} / {rest:?}",
-                o.name
-            );
+    fn operations_have_titles() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        for f in app.engine.formats() {
+            for o in f.ops() {
+                let (title, rest) = op_title(o.help);
+                let whole = |t: &str| t.matches('(').count() == t.matches(')').count();
+                assert!(
+                    title.len() <= 48
+                        && !title.is_empty()
+                        && !title.ends_with([' ', '.', ':', ';'])
+                        && whole(&title)
+                        && whole(&rest),
+                    "{} {}: {title:?} / {rest:?}",
+                    f.id(),
+                    o.name
+                );
+            }
         }
+        let fold = "Make dated files (hello-20261201.img) versions of one file each: in each.";
+        assert_eq!(
+            op_title(fold),
+            (
+                "Make dated files (hello-20261201.img) versions of one file each".into(),
+                "in each.".into()
+            )
+        );
+        assert_eq!(
+            op_title("Move a file."),
+            ("Move a file".into(), String::new())
+        );
     }
 
     #[test]

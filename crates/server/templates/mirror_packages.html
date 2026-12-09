@@ -23,7 +23,7 @@
 <table class="table r-list">
   <thead><tr>{% if !targets.is_empty() %}<th class="pick"></th>{% endif %}<th>Package</th><th>Version</th><th class="hide-s">Arch</th><th class="num hide-s">Size</th><th class="hide-s">File</th></tr></thead>
   <tbody>
-  {% for r in rows %}<tr>{% if !targets.is_empty() %}<td class="pick"><input type="checkbox" name="pkg" value="{{ r.name }}={{ r.version }}" aria-label="Select {{ r.name }} {{ r.version }}"></td>{% endif %}<td class="name">{{ r.name }}</td><td><code>{{ r.version }}</code></td><td class="hide-s">{{ r.extra }}</td><td class="num hide-s">{{ r.size }}</td><td class="hide-s kind">{{ r.path }}</td></tr>{% endfor %}
+  {% for r in rows %}<tr>{% if !targets.is_empty() %}<td class="pick"><input type="checkbox" name="pkg" value="{{ r.name }}={{ r.version }}" aria-label="Select {{ r.name }} {{ r.version }}"></td>{% endif %}<td class="name">{% for x in crate::console::tree::name_parts(r.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</td><td><code>{{ r.version }}</code></td><td class="hide-s nowrap">{{ r.extra }}</td><td class="num hide-s">{{ r.size }}</td><td class="hide-s kind">{% for x in crate::console::tree::name_parts(r.path.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</td></tr>{% endfor %}
   </tbody>
 </table>
 {% if total > rows.len() %}<p class="empty-hint">The first {{ rows.len() }} of {{ total }}; narrow the filter.</p>{% else %}<p class="empty-hint">{{ total }} package{% if total != 1 %}s{% endif %}.</p>{% endif %}

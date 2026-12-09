@@ -1426,3 +1426,10 @@ button.link.quiet:hover { color: var(--bad); background: var(--bad-soft); }
   .table.tree-t td:empty { display: none; }
   .table.tree-t td.acts { text-align: left; }
 }
+/* == C6 lane f == */
+/* A repository's Packages lists (hosted and mirror) break cells
+   between words, not inside them: a name or path at the <wbr> after its
+   / - _ and before its ., short cells (release, arch, size) on one
+   line. */
+.table.r-list td { overflow-wrap: break-word; }
+.table.r-list td.num { white-space: nowrap; }

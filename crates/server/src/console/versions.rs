@@ -444,7 +444,7 @@ async fn versions_tab_moving(
         .map(|(x, lanes)| VersionRow {
             seq: seq_of(x),
             when: when(x["created"].as_i64()),
-            actor: s(&x["actor"]),
+            actor: actor_of(x),
             summary: summary_for(v.guest(), x),
             current: x["current"] == true,
             detached: x["detached"] == true,
@@ -478,6 +478,16 @@ async fn versions_tab_moving(
 
 /// What retention keeps, in words: the newest `versions` (0: none by
 /// count) and those of the last `days` (0: none by age).
+/// Who made version `x`: no one for a dump's import (its rows say
+/// "import"), which its origin says once ("imported from a dump"), as
+/// a package's page does.
+fn actor_of(x: &Value) -> String {
+    match serde_json::from_value::<Origin>(x["origin"].clone()) {
+        Ok(o) if dump_import(&o) => String::new(),
+        _ => s(&x["actor"]),
+    }
+}
+
 /// Version `x`'s summary as the viewer is shown it: to who has not
 /// logged in, an import's without the address it came from (not
 /// theirs to know, as an upstream is not).
@@ -617,7 +627,7 @@ fn detail_of(
     };
     let apt = match (r.format.as_str(), r.kind) {
         ("deb", Kind::Mirror) if !own() => {
-            format!("apt --snapshot {stamp}, with How to use's Pin a snapshot setting")
+            format!("apt --snapshot {stamp}, with How to install's Pin a snapshot setting")
         }
         ("deb", _) => format!("apt --snapshot {stamp}"),
         _ => String::new(),
@@ -630,7 +640,7 @@ fn detail_of(
         seq,
         when: when(Some(created)),
         summary: summary_for(c.is_anonymous(), x),
-        actor: s(&x["actor"]),
+        actor: actor_of(x),
         provenance,
         current: x["current"] == true,
         detached,
@@ -942,6 +952,24 @@ pub(crate) async fn diff_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version a dump's import made is no one's (its origin says it
+    /// once); an import job's and an upload's say who made them.
+    #[test]
+    fn console_versions_a_dump_import_has_no_actor() {
+        let x = |origin: Origin| json!({"actor": "import", "origin": origin});
+        let dump = Origin::Import {
+            version: Some(10),
+            was: None,
+        };
+        let job = Origin::Import {
+            version: None,
+            was: None,
+        };
+        assert_eq!(actor_of(&x(dump)), "");
+        assert_eq!(actor_of(&x(job)), "import");
+        assert_eq!(actor_of(&json!({"actor": "ann"})), "ann");
+    }
 
     /// The lineage beside the list: one line of versions draws nothing;
     /// a hotfix on an older version is a column of its own, joining the

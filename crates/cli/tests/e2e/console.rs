@@ -966,6 +966,16 @@ fn console_lists_fit_and_addresses_reach() {
     .unwrap();
     let mp = crate::console_repo::listed(&ui, "/r/dm/packages");
     assert!(mp.contains("id=\"mpk-q\"") && mp.contains("hello"), "{mp}");
+    // Its page asked for a name (a search's link) opens the tab so
+    // filtered.
+    let page = ui.text("/r/dm?tab=packages&q=hel%2B&dist=stable");
+    let tab = "id=\"tab\" hx-get=\"/r/dm/packages?q=hel%2B&#38;dist=stable\"";
+    assert!(page.contains(tab), "{page}");
+    let mp = ui.text("/r/dm/packages?q=hel&dist=stable");
+    assert!(
+        mp.contains("value=\"hel\"") && mp.contains(">hello<"),
+        "{mp}"
+    );
 }
 
 /// The console offers what works for a repository's kind and format:
@@ -1044,7 +1054,10 @@ fn console_offers_what_the_kind_has() {
             "{repo}: {u}"
         );
     }
+    // Each proxy's tab of what it keeps, as its page names it.
     let u = ki.text("/r/p/use");
+    assert!(u.contains("this proxy&#39;s Files tab"), "{u}");
+    let u = ki.text("/r/np/use");
     assert!(u.contains("this proxy&#39;s Packages tab"), "{u}");
     // A files proxy's prefetch example is a file's path.
     let cache = ki.text("/r/p/cache");
@@ -1561,7 +1574,8 @@ fn console_packages_filter_download_details_bulk() {
         all.contains(r#"aria-label="Select hello-rpm 1.0-1""#)
             && all.contains(r#"aria-label="Select hello-rpm 1.1-1""#)
             && all.contains(r#"aria-label="Select tool-rpm 0.1-1""#)
-            && all.contains("<td>fc43</td><td class=\"hide-s\">x86_64</td>"),
+            && all
+                .contains("<td class=\"nowrap\">fc43</td><td class=\"hide-s nowrap\">x86_64</td>"),
         "{all}"
     );
     // Downloaded through the console, as an attachment.
@@ -2757,7 +2771,7 @@ fn console_use_pins_a_versioned_mirror_with_apt() {
     );
     let part = adm.text("/r/mir/versions?v=1");
     assert!(
-        part.contains("with How to use&#39;s Pin a snapshot setting"),
+        part.contains("with How to install&#39;s Pin a snapshot setting"),
         "{part}"
     );
 }

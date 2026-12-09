@@ -117,12 +117,19 @@ pub struct OpForm {
     pub fields: Vec<FormField>,
 }
 
-/// An operation's title, from its help: its first clause (to a `.`, `:`
-/// or `;`), without a long remark in parentheses; and the rest.
+/// An operation's title, from its help: its first clause (to a `. `,
+/// `: ` or `; `, or the end: not a `.` inside a word, as in a file
+/// name), without a long remark in parentheses that ends it; and the
+/// rest.
 pub(crate) fn op_title(help: &str) -> (String, String) {
-    let end = help.find(['.', ':', ';']).unwrap_or(help.len());
-    let cut = match help[..end].find('(') {
-        Some(p) if end > 48 => p,
+    let end = [". ", ": ", "; "]
+        .iter()
+        .filter_map(|p| help.find(p))
+        .min()
+        .unwrap_or_else(|| help.trim_end_matches(['.', ':', ';']).len());
+    let clause = &help[..end];
+    let cut = match clause.rfind('(') {
+        Some(p) if end > 48 && clause.trim_end().ends_with(')') => p,
         _ => end,
     };
     let rest = help[cut..]
@@ -139,6 +146,12 @@ pub(crate) struct TabQ {
     /// The version the Versions tab shows in detail.
     #[serde(default)]
     pub(crate) v: String,
+    /// What the Packages tab is filtered by (a search's link to a
+    /// mirror's packages): a name, a dist.
+    #[serde(default)]
+    pub(crate) q: String,
+    #[serde(default)]
+    pub(crate) dist: String,
 }
 
 /// Whether a viewer who has not logged in may load `part`, a part of
@@ -244,6 +257,20 @@ async fn repo_page_of(
     let (active_id, mut active_part) = (active.id.to_string(), active.part.clone());
     if let (true, Ok(n)) = (active_id == "versions", q.v.parse::<i64>()) {
         active_part.push_str(&format!("?v={n}"));
+    }
+    // The Packages tab filtered as asked.
+    if active_id == "packages" {
+        let enc = |v: &str| crate::serving::percent_encode(v).replace('+', "%2B");
+        let asked = [("q", &q.q), ("dist", &q.dist)]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k}={}", enc(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        if !asked.is_empty() {
+            let sep = if active_part.contains('?') { '&' } else { '?' };
+            active_part.push_str(&format!("{sep}{asked}"));
+        }
     }
     let f = app.engine.format(&r.format)?;
     let h = RepoHead {

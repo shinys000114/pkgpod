@@ -1281,7 +1281,7 @@ pub(crate) fn usage(
     out
 }
 
-/// What How to use's Pin a snapshot pins a hosted deb repository's
+/// What How to install's Pin a snapshot pins a hosted deb repository's
 /// clients to (or a deb mirror's that keeps its syncs as versions): the
 /// version current at a time (`YYYYMMDDTHHMMSSZ`), or a label's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1322,7 +1322,7 @@ pub(crate) fn default_pin(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<Pin>
 }
 
 /// How apt is pointed at a deb repository (a hosted one, or a mirror)
-/// in How to use: its dist and components, whether that has source
+/// in How to install: its dist and components, whether that has source
 /// packages, and how apt trusts it; and, for a mirror, what its dist's
 /// Release says of it.
 pub(crate) struct AptSource {
@@ -1502,7 +1502,7 @@ fn release_head(dist: &std::path::Path) -> String {
     String::new()
 }
 
-/// How to use's lines that pin deb repository `r`'s clients (at its
+/// How to install's lines that pin deb repository `r`'s clients (at its
 /// address from `urls` on `host`, its dist `want`) to `pin`, for a
 /// hosted repository or a mirror that keeps its syncs as versions:
 /// - a time, with `apt --snapshot` and a deb822 `Snapshot:` where apt
@@ -1638,7 +1638,7 @@ pub(crate) struct UseQ {
     pub(crate) at: String,
 }
 
-/// One way to use a repository, a tab of How to use: its steps.
+/// One way to use a repository, a tab of How to install: its steps.
 pub struct Method {
     /// `steps`, `deb822`, `pin`, `publish` or `use` (one way for all).
     pub id: &'static str,
@@ -1647,7 +1647,7 @@ pub struct Method {
     pub steps: Vec<UseLine>,
 }
 
-/// How to use lines in ways to follow, and the lines beside them (a
+/// How to install lines in ways to follow, and the lines beside them (a
 /// deb repository's dists, a note): a deb repository's by step, as one
 /// deb822 file, pinned to a label and, to who may write, publishing;
 /// another format's in one way.
@@ -1730,7 +1730,7 @@ pub(crate) fn methods(format: &str, lines: Vec<UseLine>) -> (Vec<Method>, Vec<Us
     (out, aside)
 }
 
-/// How to use a repository as its readers are told it where they need
+/// How to install a repository as its readers are told it where they need
 /// no account of this server's (its root page, a host page): neither
 /// publishing nor the note; for a public repository nothing that asks
 /// for a token, nor what is left empty without it.
@@ -1759,7 +1759,7 @@ pub(crate) fn reader_lines(
         .collect()
 }
 
-/// Is a How to use line, by its label, for publishing (or for labels)?
+/// Is a How to install line, by its label, for publishing (or for labels)?
 /// Readers through a proxy or a group, and of a host page, do not.
 pub(crate) fn for_publishing(label: &str) -> bool {
     let w = label.to_lowercase();
@@ -1770,18 +1770,18 @@ pub(crate) fn for_publishing(label: &str) -> bool {
         || w.starts_with("push")
 }
 
-/// Where a How to use line wants a token: `<token>`, written escaped in
+/// Where a How to install line wants a token: `<token>`, written escaped in
 /// XML (Maven's settings.xml, NuGet's nuget.config) so that the XML is
 /// whole as given.
 const TOKEN: &str = "<token>";
 const TOKEN_IN_XML: &str = "&lt;token&gt;";
 
-/// Does this How to use text ask for a token?
+/// Does this How to install text ask for a token?
 fn asks_for_token(text: &str) -> bool {
     text.contains(TOKEN) || text.contains(TOKEN_IN_XML)
 }
 
-/// This How to use text as one who needs no token reads it: without
+/// This How to install text as one who needs no token reads it: without
 /// its lines that ask for one, nor a block (an XML element, a `{ }`
 /// block) that had nothing else in it. Each line of a token instruction
 /// is written to ask for one (a login is given the token, not told to
@@ -1826,14 +1826,14 @@ pub(crate) fn without_token(text: &str) -> String {
     kept.join("\n")
 }
 
-/// This How to use text with `token` where it wants one (in XML escaped
+/// This How to install text with `token` where it wants one (in XML escaped
 /// as XML is, though a token of ours has nothing to escape).
 pub(crate) fn with_token(text: &str, token: &str) -> String {
     text.replace(TOKEN, token)
         .replace(TOKEN_IN_XML, &crate::serving::html(token))
 }
 
-/// How to use a repository, as its How to use tab says it to `caller`,
+/// How to install a repository, as its How to install tab says it to `caller`,
 /// from these addresses (the first is shown) and for this place (a deb
 /// dist; empty: the default). A group's note names its members as far
 /// as the caller may see them ([`crate::serving::group::sees_member`]),
@@ -1882,15 +1882,26 @@ pub(crate) fn use_lines(
         if let Some(d) = &deploy {
             usage.extend(deploy_lines(app, r, &d.name, urls, host, &place));
         }
+        // The proxy's tab of what it keeps, by its name there.
+        let kept = format!(
+            "Publish to a hosted repository; this proxy's {} tab lists what is kept, to pin or remove.",
+            if r.format == "files" {
+                "Files"
+            } else {
+                "Packages"
+            }
+        );
         usage.push(UseLine {
             label: "Note".into(),
             text: if r.kind == Kind::Proxy && sees_upstream(app, caller, r) {
                 format!(
-                    "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\nPublish to a hosted repository; this proxy's Packages tab lists what is kept, to pin or remove.",
+                    "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\n{kept}",
                     r.setting_str("upstream")
                 )
             } else if r.kind == Kind::Proxy {
-                "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\nPublish to a hosted repository; this proxy's Packages tab lists what is kept, to pin or remove.".to_string()
+                format!(
+                    "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\n{kept}"
+                )
             } else {
                 let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
                 let publish = match &deploy {
@@ -1954,7 +1965,7 @@ fn deploy_lines(
     out
 }
 
-/// The How to use part for `place` (empty: the default), pinned to `at`
+/// The How to install part for `place` (empty: the default), pinned to `at`
 /// (a time or a label; empty: the current version's time), with
 /// `token` in the commands that want one when one was just made.
 pub(crate) fn use_render(
@@ -2068,7 +2079,7 @@ pub(crate) fn use_render(
     })
 }
 
-/// What signs a repository's indexes, as How to use names it: the
+/// What signs a repository's indexes, as How to install names it: the
 /// key's name and the fingerprints of the keys that sign now (two
 /// during its rotation); none for a repository that is not signed.
 pub(crate) fn signing_key(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<(String, Vec<String>)> {
@@ -2188,13 +2199,13 @@ mod tests {
         app.engine.create_repo(n, "test").unwrap()
     }
 
-    /// How to use `r` at its address on pkg.example.org, as a server
+    /// How to install `r` at its address on pkg.example.org, as a server
     /// admin is told: (label, text).
     fn lines(app: &App, r: &RepoInfo) -> Vec<(String, String)> {
         lines_to(app, &admin(), r)
     }
 
-    /// How to use `r` at its address on pkg.example.org, as `caller` is
+    /// How to install `r` at its address on pkg.example.org, as `caller` is
     /// told: (label, text).
     fn lines_to(app: &App, caller: &Caller, r: &RepoInfo) -> Vec<(String, String)> {
         let urls = vec![format!("https://pkg.example.org/{}/", r.name)];
@@ -2411,7 +2422,7 @@ mod tests {
     /// chosen; a time with `apt --snapshot` and a deb822 `Snapshot:`
     /// where the Release names its snapshots (an address of its own,
     /// with an Origin or a Label), else at the time's address; a label
-    /// at its address, in place of the label line How to use has.
+    /// at its address, in place of the label line How to install has.
     #[test]
     fn console_use_pins_a_snapshot_by_time_or_label() {
         let (_d, app) = app();
@@ -2761,7 +2772,7 @@ mod tests {
         assert!(!xml.contains("mirror"), "{xml}");
     }
 
-    /// A reader's copy of a How to use text has no line that asks for a
+    /// A reader's copy of a How to install text has no line that asks for a
     /// token, nor a block that held only such lines (Maven's servers,
     /// a hosted repository's whole settings.xml, Terraform's
     /// credentials); what else is in a block stays (Gradle's url, a
@@ -2800,7 +2811,7 @@ mod tests {
         assert_eq!(without_token("a {\n}\nb = <token>\nc"), "a {\n}\nc");
     }
 
-    /// How to use an internal repository, and a public group with an
+    /// How to install an internal repository, and a public group with an
     /// internal member, begins with the line on logging in and keeps
     /// the token lines of a private one; a public or private one has no
     /// such line.
@@ -2986,7 +2997,7 @@ mod tests {
         out
     }
 
-    /// The How to use part of `r` as the console shows it once `token`
+    /// The How to install part of `r` as the console shows it once `token`
     /// was made for it, as text.
     async fn shown_with(app: &Arc<App>, r: &RepoInfo, token: &str) -> String {
         let made = Some((token, "made".to_string()));

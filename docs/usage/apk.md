@@ -18,7 +18,7 @@ Each version publishes:
 The index is signed with the server's RSA key, made on first use and
 kept with the data; its file name is
 `pkgpod-<8 hex digits>.rsa.pub`, as the repository's listing and the
-How to use tab show it. It is not one of the `pkgpod key` keys.
+How to install show it. It is not one of the `pkgpod key` keys.
 A branch (or repository) is never named as a key, `<name>.rsa.pub`.
 Packages need no signature of their own: the signed index names the
 checksum of each package's control part, which apk checks. A `noarch`
@@ -75,7 +75,7 @@ Upload parameters:
 | `repository` | `main` | The repository in the branch. |
 | `replace` | false | Replace a package of the same name and version. |
 
-As the How to use tab gives it, for `alp` at
+As How to install gives it, for `alp` at
 `https://pkg.example.org/alp/`:
 
 ```sh
@@ -120,7 +120,7 @@ and the indexes after them.
 
 `prune` deletes packages no index names any more; `max_delete` stops it
 when more would go. Clients list the mirror in `/etc/apk/repositories`
-(`<its address><branch>/<repo>`; How to use gives the lines).
+(`<its address><branch>/<repo>`; How to install gives the lines).
 
 With `versions=true` its syncs are kept as versions, served at
 `@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
@@ -160,11 +160,12 @@ pkgpod jobs --kind republish   # server admins: one job per repository
 As it starts, the server makes a new key and publishes every apk
 repository again, signed with it (it keeps which key each one was last
 signed with): the new key's file, `pkgpod-<8 other hex digits>.rsa.pub`,
-is at the repository's address, and How to use gives its name. Until a
-client has it in `/etc/apk/keys`, `apk update` refuses the index; put
-it there as above (the old file may stay). Labelled versions published
-before stay signed with the old key: a client that reads one keeps the
-old key too. A backup of the old data directory holds the old key.
+is at the repository's address, and How to install gives its name.
+Until a client has it in `/etc/apk/keys`, `apk update` refuses the
+index; put it there as above (the old file may stay). Labelled
+versions published before stay signed with the old key: a client that
+reads one keeps the old key too. A backup of the old data directory
+holds the old key.
 
 ## Example
 
@@ -177,7 +178,7 @@ pkgpod token create apk --repos alp
 ```
 
 On an Alpine 3.22 machine, with the read token and the key name from
-the How to use tab:
+How to install:
 
 ```sh
 wget -O /etc/apk/keys/pkgpod-<8 hex digits>.rsa.pub https://token:<token>@pkg.example.org/alp/pkgpod-<8 hex digits>.rsa.pub

@@ -45,7 +45,7 @@ other content under the same name and version is refused unless
 replaced. A chart is read to its end (a chart cut short is refused),
 its Chart.yaml at most 1 MiB.
 
-As the How to use tab gives it, for `charts` at
+As How to install gives it, for `charts` at
 `https://pkg.example.org/charts/`:
 
 ```sh

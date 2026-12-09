@@ -929,9 +929,15 @@ fn mirror_listings(
     out
 }
 
-/// A mirror's Packages tab, where a name of it is shown.
-fn mirror_href(mirror: &str) -> String {
-    format!("/r/{}?tab=packages", crate::serving::percent_encode(mirror))
+/// A mirror's Packages tab filtered by `name`, in `dist` (empty: its
+/// first), where that name of it is shown.
+pub(crate) fn mirror_list_href(mirror: &str, name: &str, dist: &str) -> String {
+    let enc = |v: &str| crate::serving::percent_encode(v).replace('+', "%2B");
+    let dist = match dist {
+        "" => String::new(),
+        d => format!("&dist={}", enc(d)),
+    };
+    format!("/r/{}?tab=packages&q={}{dist}", enc(mirror), enc(name))
 }
 
 /// The packages of `names` in the repositories of `readable` (those of
@@ -970,8 +976,10 @@ fn found_where(
         }
         for (m, x) in mirrors {
             if let Some(i) = x.find(n) {
-                let words = format!("{n} in {m}, {}", x.dists_of(i).join(", "));
-                out.push((mirror_href(m), words));
+                let on = x.dists_of(i);
+                let words = format!("{n} in {m}, {}", on.join(", "));
+                let first = on.first().copied().unwrap_or_default();
+                out.push((mirror_list_href(m, n, first), words));
             }
         }
     }
@@ -997,15 +1005,16 @@ fn used_in_mirrors(
                 continue;
             }
             shown += 1;
+            let on = x.dists_of(j);
             used.push(UsedBy {
-                href: mirror_href(m),
+                href: mirror_list_href(m, x.name(j), on.first().copied().unwrap_or_default()),
                 name: x.name(j).to_string(),
                 version: x
                     .files(j)
                     .next()
                     .map(|f| f.version.to_string())
                     .unwrap_or_default(),
-                repo: format!("{m}, {}", x.dists_of(j).join(", ")),
+                repo: format!("{m}, {}", on.join(", ")),
                 relation: relation.to_string(),
             });
         }
@@ -1089,7 +1098,7 @@ fn used_by(
 
 /// Whether a version was made by taking in a dump (its rows' actor is
 /// "import", no one's).
-fn dump_import(o: &pkgpod_engine::Origin) -> bool {
+pub(crate) fn dump_import(o: &pkgpod_engine::Origin) -> bool {
     matches!(
         o,
         pkgpod_engine::Origin::Import {
@@ -1319,9 +1328,10 @@ mod tests {
         let both = format!("{}{}", pkg("foo"), pkg("bar"));
         crate::jobs::mirror_index::test_mirror(&app, "debian", "public", &both);
         crate::jobs::mirror_index::test_mirror(&app, "secret", "private", &pkg("bar"));
+        // Linked to its Packages tab filtered by the name, in its dist.
         let mirror = |m: &str, n: &str| {
             (
-                format!("/r/{m}?tab=packages"),
+                format!("/r/{m}?tab=packages&q={n}&dist=stable"),
                 format!("{n} in {m}, stable"),
             )
         };
@@ -1377,7 +1387,11 @@ mod tests {
         let u = &used[0];
         assert_eq!(
             (u.href.as_str(), u.name.as_str(), u.version.as_str()),
-            ("/r/debian?tab=packages", "user-000", "1.0")
+            (
+                "/r/debian?tab=packages&q=user-000&dist=stable",
+                "user-000",
+                "1.0"
+            )
         );
         assert_eq!(
             (u.repo.as_str(), u.relation.as_str()),

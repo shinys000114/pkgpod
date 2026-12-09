@@ -268,7 +268,7 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     cached.truncate(LIMIT);
     // A deb mirror's names, a row a version, from its listing; how many
     // dists each is in. One not listed yet is said.
-    let mut dists: HashMap<(String, String), usize> = HashMap::new();
+    let mut dists: HashMap<(String, String), (usize, String)> = HashMap::new();
     let mut preparing = Vec::new();
     for m in repos
         .iter()
@@ -284,7 +284,9 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
                 break;
             }
             let name = x.name(i).to_string();
-            dists.insert((name.clone(), m.name.clone()), x.dists_of(i).len());
+            let on = x.dists_of(i);
+            let first = on.first().map(|d| d.to_string()).unwrap_or_default();
+            dists.insert((name.clone(), m.name.clone()), (on.len(), first));
             let mut seen: Vec<&str> = Vec::new();
             for f in x.files(i) {
                 if !seen.contains(&f.version) {
@@ -361,19 +363,21 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             .into_iter()
             .map(|(repo, versions)| {
                 let kind = kinds.get(repo.as_str()).copied().unwrap_or(Kind::Hosted);
-                let at = crate::serving::percent_encode(&repo);
+                let (n, dist) = dists
+                    .get(&(name.clone(), repo.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 FoundIn {
                     href: match kind {
                         Kind::Hosted => pkg_href(&repo, &name),
-                        Kind::Mirror => format!("/r/{at}?tab=packages"),
-                        _ => format!("/r/{at}"),
+                        // Its Packages tab filtered by the name, in the
+                        // first dist it is in.
+                        Kind::Mirror => mirror_list_href(&repo, &name, &dist),
+                        _ => format!("/r/{}", crate::serving::percent_encode(&repo)),
                     },
                     kind: kind_said(kind),
                     versions: versions.len(),
-                    dists: dists
-                        .get(&(name.clone(), repo.clone()))
-                        .copied()
-                        .unwrap_or(0),
+                    dists: n,
                     repo,
                 }
             })
@@ -855,7 +859,13 @@ mod tests {
                 f.dists,
                 f.versions
             ),
-            ("debian", "Mirror", "/r/debian?tab=packages", 1, 2)
+            (
+                "debian",
+                "Mirror",
+                "/r/debian?tab=packages&q=bash&dist=stable",
+                1,
+                2
+            )
         );
         assert_eq!(rows.rows[0].newest, "5.2-1");
         assert!(rows.hint.is_empty(), "{}", rows.hint);

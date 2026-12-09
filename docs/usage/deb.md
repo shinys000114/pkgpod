@@ -472,7 +472,7 @@ needs something of the distribution (`libc6`) is told so.
 
 ## Clients
 
-As the console's How to use tab gives them, for the repository `ppa` at
+As the console's How to install gives them, for the repository `ppa` at
 `https://pkg.example.org/ppa/` and its dist `noble`:
 
 ```sh
@@ -568,8 +568,8 @@ addresses publishes the repository again with the new first one. One
 without an address (served at `/<name>/` of every listener) has no
 such line, as apt takes only an absolute address there.
 
-How to use's Pin a snapshot gives these lines, and the `.sources` file
-with `Snapshot:`, for a time chosen there (the current version's at
+How to install's Pin a snapshot gives these lines, and the `.sources`
+file with `Snapshot:`, for a time chosen there (the current version's at
 first), or the address of a label chosen; for a dist whose Release has
 no `Snapshots:`, or one apt ignores, it gives the time's address.
 
@@ -904,7 +904,7 @@ so apt needs nothing set. Otherwise its Release is the upstream's: apt
 takes the snapshots where that names them (`Snapshots:`) or where its
 own settings send the archive (`snapshot.debian.org` for Debian). A
 setting by the Release's `Label` (else its `Origin`) sends them to the
-mirror instead, before either; How to use's Pin a snapshot gives it
+mirror instead, before either; How to install's Pin a snapshot gives it
 with the mirror's address (to a re-signed mirror's clients too, where
 it is not needed):
 

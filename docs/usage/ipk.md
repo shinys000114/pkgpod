@@ -45,7 +45,7 @@ Upload parameter:
 | --- | --- | --- |
 | `feed` | `main` | The feed: the directory opkg's `src` line names. |
 
-As the How to use tab gives it, for `ipks` at
+As How to install gives it, for `ipks` at
 `https://pkg.example.org/ipks/`:
 
 ```sh
@@ -64,7 +64,7 @@ ipk repositories have no format operations. A package is removed with
 
 ## Clients
 
-As the How to use tab gives them, for the feed `main`:
+As How to install gives them, for the feed `main`:
 
 ```sh
 wget -O /tmp/pkgpod.pub https://token:<token>@pkg.example.org/ipks/key.pub && opkg-key add /tmp/pkgpod.pub

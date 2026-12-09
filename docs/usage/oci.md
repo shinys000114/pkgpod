@@ -79,7 +79,7 @@ pkgpod repo create registry -f oci -s urls=https://registry.example.org/ -s visi
 ## Pushing
 
 Images are pushed with an OCI client; `pkgpod upload` takes none. As
-the How to use tab gives it for `img` at `pkg.example.org`:
+How to install gives it for `img` at `pkg.example.org`:
 
 ```sh
 echo <token> | docker login pkg.example.org -u token --password-stdin

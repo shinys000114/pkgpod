@@ -303,8 +303,8 @@ pkgpod repo set ppa urls=https://apt.example.org/ppa/,https://ppa.example.org/
   (`/.well-known/pkgpod/badges/`) and the health paths
   (`/.well-known/pkgpod/healthz` and `readyz`) are at the root of a
   host.
-- A repository's first address is the one the console's How to use and
-  the badges card show; registries (npm, Cargo, ...) give their clients
+- A repository's first address is the one the console's How to install
+  and the badges card show; registries (npm, Cargo, ...) give their clients
   URLs under the address the request matched.
 
 The addresses are what clients use: the reverse proxy's, when there is
@@ -2497,7 +2497,7 @@ was reached at with the first serving listener's port. When that does
 not reach a serving listener from the reader's browser, the card says
 so. Give the repository an address that does (Settings, Addresses), or
 make the proxy pass `/.well-known/pkgpod/badges/` at the host's root.
-The same address is in How to use.
+The same address is in How to install.
 
 **A request is answered "internal error".** What failed on the server
 (a file it could not write, the database, a task that panicked) may

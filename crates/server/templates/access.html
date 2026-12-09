@@ -27,9 +27,8 @@
 <div class="set-sub" id="repo-trust">
   <div class="card-head"><h3>Trusted publishing</h3><span class="hint">CI jobs that publish here with their OIDC token, no secret kept in the CI{% if server_admin %}; a rule for several repositories, or one that acts as a user, is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a>{% endif %}</span></div>
   {% if trust.is_empty() %}<p class="empty">No rule gives tokens for this repository.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Trusts</th><th>Token</th><th>For</th><th>Used</th><th></th></tr></thead><tbody>
-  {% for r in trust %}<tr><td><b>{{ r.name }}</b></td><td class="mono small claims">{% for c in r.trusts %}<div>{{ c }}</div>{% endfor %}</td><td class="nowrap">{{ r.token }}<div class="muted small">{% if r.publisher %}as trust:{{ r.name }}{% else %}as {{ r.user }}{% endif %}</div></td><td class="wrap">{{ r.repos }}</td><td class="nowrap muted">{{ r.used }}</td>
-    <td class="acts nowrap">{% if r.can_change %}<button class="link danger" hx-post="/c/trust/{{ r.name|urlencode }}/delete" hx-target="#repo-trust-result" hx-confirm="Remove trust rule {{ r.name }}? Jobs it trusts cannot publish any more.">remove</button>{% endif %}</td></tr>{% endfor %}
+  <div class="table-wrap"><table class="trust-t"><thead><tr><th>Name</th><th>Trusts</th><th>Token</th><th>For</th></tr></thead><tbody>
+  {% for r in trust %}<tr><td><b>{{ r.name }}</b>{% if r.can_change %}<div class="row-acts"><button class="link quiet" type="button" hx-post="/c/trust/{{ r.name|urlencode }}/delete" hx-target="#repo-trust-result" hx-confirm="Remove trust rule {{ r.name }}? Jobs it trusts cannot publish any more.">Remove…</button></div>{% endif %}</td><td class="mono small claims">{% for c in r.trusts %}<div>{% for x in crate::console::tree::name_parts(c.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</div>{% endfor %}</td><td>{{ r.token }}<div class="muted small">{% if r.publisher %}as trust:{{ r.name }}, no user{% else %}as {{ r.user }}{% endif %}</div><div class="muted small">{% if r.used.is_empty() %}never used{% else %}used {{ r.used }}{% endif %}</div></td><td>{{ r.repos }}</td></tr>{% endfor %}
   </tbody></table></div>
   {% endif %}
   <div id="repo-trust-result"></div>

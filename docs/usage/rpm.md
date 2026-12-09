@@ -88,7 +88,7 @@ Upload parameters:
 | `group` | `main` | The group: one repository for dnf (`el9`, `fc43`, or `main`). |
 | `replace` | false | Replace a package of the same name, version, release and arch. |
 
-As the How to use tab gives it, for `rpms` at
+As How to install gives it, for `rpms` at
 `https://pkg.example.org/rpms/`:
 
 ```sh
@@ -138,7 +138,7 @@ packages first and every `repodata/` after them.
 `prune` deletes packages no repository names any more (only in those
 that synced well); `max_delete` stops it when more would go. dnf uses
 the mirror as upstream (`baseurl` its address and the repository's
-path), with the distribution's own key: How to use gives the file.
+path), with the distribution's own key: How to install gives the file.
 
 With `versions=true` its syncs are kept as versions, served at
 `@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
@@ -146,7 +146,7 @@ mirror](deb.md#versions-of-a-mirror)).
 
 ## Clients
 
-As the How to use tab gives it for the group `el9`,
+As How to install gives it for the group `el9`,
 `/etc/yum.repos.d/rpms.repo`:
 
 ```ini

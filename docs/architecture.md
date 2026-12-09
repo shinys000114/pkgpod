@@ -954,7 +954,7 @@ and `@latest`, composer's JSON, pub's package documents and the reads
 of helm's chart API); the note is `no-cache` (`serving::client_note`),
 as every other index is. Where a group's members are named to a
 caller (a host page's row, the API's repository, the console's group
-pages and How to use), one rule decides which: `group::sees_member`,
+pages and How to install), one rule decides which: `group::sees_member`,
 the group's admins and whoever may read the member by itself; the
 others are counted (`group::shown_members`).
 

@@ -32,7 +32,7 @@ pkgpod repo create chan -f conda -s urls=https://pkg.example.org/chan/
 ## Uploading
 
 Packages as conda-build (or `cph`) makes them; there are no upload
-parameters. As the How to use tab gives it, for `chan` at
+parameters. As How to install gives it, for `chan` at
 `https://pkg.example.org/chan/`:
 
 ```sh

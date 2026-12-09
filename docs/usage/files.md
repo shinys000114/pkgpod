@@ -355,7 +355,7 @@ pkgpod promote tools released tool/1.0 -y
 
 ## Clients
 
-As the How to use tab gives them, for `https://pkg.example.org/tools/`:
+As How to install gives them, for `https://pkg.example.org/tools/`:
 
 ```sh
 curl -fO -u token:<token> https://pkg.example.org/tools/<path>

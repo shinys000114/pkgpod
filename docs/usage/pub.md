@@ -46,7 +46,7 @@ pkgpod token create dev --repos dartpkgs             # read only, for dart pub g
 ## Logging in
 
 dart pub keeps a token for each repository URL; give it the token on
-its standard input, as How to use does:
+its standard input, as How to install does:
 
 ```sh
 echo <token> | dart pub token add https://pkg.example.org/dartpkgs/

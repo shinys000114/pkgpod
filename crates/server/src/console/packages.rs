@@ -845,7 +845,9 @@ mod tests {
         }
         assert!(
             page.contains("<td class=\"name\">hello</td>")
-                && page.contains("pool/main/h/hello/hello_1.0.0_amd64.deb"),
+                && page.contains(
+                    "pool/<wbr>main/<wbr>h/<wbr>hello/<wbr>hello_<wbr>1.0.0_<wbr>amd64<wbr>.deb"
+                ),
             "{page}"
         );
         std::fs::write(&index, "not an index").unwrap();

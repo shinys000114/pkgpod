@@ -72,7 +72,7 @@ global-credential-providers = ["cargo:token"]
 
 A private registry says so in its `config.json` (`auth-required`), and
 cargo then sends its token for every request. The token, once, on
-cargo's standard input, as How to use gives it:
+cargo's standard input, as How to install gives it:
 
 ```sh
 echo <token> | cargo login --registry crates

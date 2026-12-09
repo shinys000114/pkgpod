@@ -266,8 +266,8 @@ implement `publish` for that, and return `Ok(None)`.
    operations and upload form.
 4. In `crates/server/src/console/`: the line describing the format
    when a repository is made (the `blurb` in `new_repo_page`), the
-   words for its catalog (`catalog_words`), and its "How to use" lines
-   (`usage`, below).
+   words for its catalog (`catalog_words`), and its "How to install"
+   lines (`usage`, below).
 5. If its clients need more than files (below): a protocol module.
 6. If it has groups, proxies, mirrors or imports: see
    [Groups and proxies](#groups-and-proxies) and
@@ -419,10 +419,10 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   `If-None-Match` that names it.
 - A format whose address is an API rather than a tree to browse has
   `.unlisted()` in its row: a host's page (`serving::hosts`) lists its
-  repositories with their How to use, but their names link nowhere,
+  repositories with their How to install, but their names link nowhere,
   as they have no tree to look into.
 
-## The console's "How to use"
+## The console's "How to install"
 
 `usage()` in `crates/server/src/console/` returns a format's
 lines (`UseLine`: a label and the text to copy) for a repository: its
