@@ -117,9 +117,10 @@ pub fn hidden(kind: &str) -> &'static str {
 /// its summary, report and log. A sync names the mirror's source, in its
 /// log as it fetches and, failed, in its summary and report (the error,
 /// with the address it could not reach): it is shown whole only to who
-/// sees the source ([`crate::serving::sees_upstream`]). Another job's
-/// (an import's source, a republish's packages) to logged-in readers:
-/// not to an anonymous reader of a public repository.
+/// sees the source ([`crate::serving::sees_upstream`], never a caller
+/// who has not logged in). Another job's (an import's source, a
+/// republish's packages) to logged-in readers: not to an anonymous
+/// reader of a public repository.
 pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool {
     if kind == "sync" {
         crate::serving::sees_upstream(app, c, r)

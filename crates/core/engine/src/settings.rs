@@ -395,7 +395,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         v.push(Field::bool(
             "show_upstream",
             false,
-            "Those who may only read it are shown its upstream's address too, not only those who may write it.",
+            "Those who may only read it, logged in, are shown its upstream's address too, not only those who may write it.",
         ));
     }
     if kind == crate::Kind::Group {

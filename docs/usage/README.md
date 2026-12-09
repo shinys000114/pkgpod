@@ -661,8 +661,9 @@ pkgpod repo set hub fallbacks=mirror.gcr.io            # OCI: Docker Hub's mirro
 
 A proxy's upstream and fallbacks, and a mirror's source, are shown only
 to those who may write the repository (and its admins), and to its
-readers too where its admins set `show_upstream`: to anyone else,
-a reader of a public one too, a proxy's row on a host page says `proxy`
+readers who have logged in too where its admins set `show_upstream`:
+to anyone else, a reader of a public one and whoever has not logged in
+too, a proxy's row on a host page says `proxy`
 (not `proxy of <upstream>`), the API's repository leaves the settings out
 of `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
 `{"source": true}`), and the console's repository page, How to use,
@@ -713,7 +714,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `include` | Only asked upstream | none (every name) | proxy | Where it lists some, the only names asked for upstream (a `*` at the end matches the rest). |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
 | `offline` | Offline: never ask the upstream | false | proxy | Its upstream is not asked at all; only what is kept is served (see above). |
-| `show_upstream` | Show the upstream to readers | false | proxy, mirror | Those who may only read it are shown its upstream or source too, and a proxy's Requests tab. |
+| `show_upstream` | Show the upstream to readers | false | proxy, mirror | Those who may only read it, logged in, are shown its upstream or source too, and a proxy's Requests tab. |
 
 An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's
 `source`) is read
@@ -1684,7 +1685,10 @@ a job other than a sync (an import, a republish), are shown to
 logged-in readers. An anonymous reader of a public repository is
 given an empty `actor`, a summary that says `its summary and log are
 shown to logged-in readers`, a null report and none of the log
-(`/log` answers 401). The console has only logged-in readers.
+(`/log` answers 401), and a version an import made with a summary
+that stops before its source (`imported 2 file(s)`, not `... from
+<source>`), in the API's versions, lineage and status as in the
+console, which shows them no job.
 
 An **import** takes an upstream's content into a hosted repository as
 one version: an apt archive (deb), a tree (files) or chosen images

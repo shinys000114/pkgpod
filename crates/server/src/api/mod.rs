@@ -585,16 +585,31 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
 
 /// Version `v` as caller `c` is shown it: its summary as
 /// [`shown_summary`] says, and where it came from as
-/// [`shown_origin`] says; who made it and where a CI deploy came from
-/// to logged-in readers only (an anonymous reader of a public
-/// repository is given "" and no provenance).
+/// [`shown_origin`] says; who made it, where a CI deploy came from and
+/// where an import came from to logged-in readers only (an anonymous
+/// reader of a public repository is given "", no provenance and an
+/// import's summary without its source, [`without_source`]).
 pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Version) {
     v.summary = shown_summary(app, c, &v.summary);
     shown_origin(app, c, &mut v.origin);
     if c.is_anonymous() {
         v.actor = String::new();
         v.provenance = None;
+        if matches!(v.origin, pkgpod_engine::Origin::Import { .. }) {
+            v.summary = without_source(&v.summary);
+        }
     }
+}
+
+/// An import's summary without where it came from (`imported 3 file(s)
+/// from <source>`, an address or a directory on the server): what a
+/// caller who has not logged in is told of it, as of an upstream.
+pub(crate) fn without_source(summary: &str) -> String {
+    summary
+        .split(" from ")
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Whether a caller reads each repository a page's versions' checks
@@ -1043,7 +1058,7 @@ pub(crate) struct StatusQ {
 
 /// A repository's state: version, packages, downloads, syncs. A
 /// mirror's last sync's summary is shown as its job is
-/// ([`crate::jobs::whole_to`]), a version's as [`shown_summary`] says.
+/// ([`crate::jobs::whole_to`]), a version's as [`shown_version`] says.
 pub(crate) async fn repo_status(
     State(app): St,
     Who(c): Who,
@@ -1059,7 +1074,15 @@ pub(crate) async fn repo_status(
             v["sync"]["summary"] = json!(crate::jobs::HIDDEN);
         }
         if let Some(sum) = v["version"]["summary"].as_str() {
-            v["version"]["summary"] = json!(shown_summary(app, &c, sum));
+            let mut sum = shown_summary(app, &c, sum);
+            // An import's source to logged-in readers alone.
+            if c.is_anonymous()
+                && let Some(cur) = app.engine.current(&r)?
+                && matches!(cur.origin, pkgpod_engine::Origin::Import { .. })
+            {
+                sum = without_source(&sum);
+            }
+            v["version"]["summary"] = json!(sum);
         }
         Ok(Json(v))
     })

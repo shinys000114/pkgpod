@@ -549,6 +549,68 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
     assert!(!files.contains("/search/contents"), "{files}");
 }
 
+/// Who has not logged in is told neither where an import came from nor,
+/// whatever `show_upstream` says, where a proxy or a mirror fetches
+/// from: not in the API's versions, lineage, status and repository, nor
+/// on a host's page and in its `mirrors.json` (a mirror's host name
+/// alone there, as to any reader); a reader who has logged in is told.
+#[test]
+fn console_anon_api_names_no_import_source_or_upstream() {
+    let s = Server::start();
+    let src = s.dir.path().join("import-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("hello.txt"), "hello").unwrap();
+    s.add_repo("pub files visibility=public");
+    s.pkgpod(&format!("import pub {} --wait", src.display()));
+    let (up, dead) = (dead_port(), dead_port());
+    s.add_repo(&format!(
+        "pxy files proxy upstream=http://127.0.0.1:{up}/ visibility=public show_upstream=true"
+    ));
+    s.add_repo(&format!(
+        "fmir files mirror source=http://127.0.0.1:{dead}/files/ visibility=public \
+         show_upstream=true"
+    ));
+    assert!(s.cli(&["sync", "fmir", "--wait"]).is_err());
+    s.add_user("ann", &[]);
+    let (up, dead) = (format!("127.0.0.1:{up}"), format!("127.0.0.1:{dead}"));
+    let api = |p: &str| format!("{}/api/v1/repos/{p}", s.api);
+    for (who, told) in [(Who::Anon, false), (Who::User("ann"), true)] {
+        let ask = |url: &str| {
+            let r = send_as(Method::GET, url, who, "");
+            assert_eq!(r.status, 200, "{url}: {}", r.body);
+            r.body
+        };
+        for url in [
+            api("pub/versions"),
+            api("pub/versions/2"),
+            api("pub/lineage?version=2"),
+            api("pub/status"),
+        ] {
+            let body = ask(&url);
+            assert!(body.contains("imported 1 file(s)"), "{url}: {body}");
+            assert_eq!(body.contains("import-src"), told, "{told}: {url}: {body}");
+        }
+        for (url, at) in [
+            (api("pxy"), &up),
+            (api("fmir"), &dead),
+            (api("fmir/status"), &dead),
+            (s.url("/"), &dead),
+            (s.url("/"), &up),
+            (s.url("/.well-known/pkgpod/mirrors.json"), &dead),
+        ] {
+            let body = ask(&url);
+            assert_eq!(body.contains(at.as_str()), told, "{told}: {url}: {body}");
+        }
+        let json = ask(&s.url("/.well-known/pkgpod/mirrors.json"));
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let shown = match told {
+            true => format!("http://{dead}/files/"),
+            false => "127.0.0.1".to_string(),
+        };
+        assert_eq!(json[0]["upstream"], shown.as_str(), "{json}");
+    }
+}
+
 /// A public repository's address sends a browser to the console's page
 /// for it where the server says so (and its console address is set):
 /// only a GET of its root asking for HTML, at its current version; its

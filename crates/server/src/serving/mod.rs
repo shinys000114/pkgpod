@@ -518,12 +518,16 @@ pub(crate) fn fetched_settings(kind: Kind) -> &'static [&'static str] {
 /// proxy's cache and sync a mirror. Anyone else, a reader of a public
 /// one too, is not told the address, which may be a host of an inside
 /// network, unless its `show_upstream` setting (a mirror's or a
-/// proxy's) says its readers may see it too. Every place that shows it
-/// to a caller asks this: the host index, the API's repository, the
-/// console's pages. What a proxy answers its clients names no upstream
-/// at all, the same to everyone (see [`proxy::upstream_failed`]).
+/// proxy's) says its readers may see it too: those who have logged in,
+/// never a caller who has not. Every place that shows it to a caller
+/// asks this: the host index, `mirrors.json`, the API's repository and
+/// jobs, the console's pages. What a proxy answers its clients names no
+/// upstream at all, the same to everyone (see
+/// [`proxy::upstream_failed`]).
 pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
-    let shown = matches!(r.kind, Kind::Proxy | Kind::Mirror) && r.setting_bool("show_upstream");
+    let shown = matches!(r.kind, Kind::Proxy | Kind::Mirror)
+        && r.setting_bool("show_upstream")
+        && !c.is_anonymous();
     match role(app, c, r) {
         Some(Role::Read) => shown,
         role => role >= Some(Role::Write),

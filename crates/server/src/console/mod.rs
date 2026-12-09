@@ -707,20 +707,11 @@ fn err_part(e: Error) -> Response {
     r
 }
 
-/// Whether caller `c` is shown where `r` fetches from on a console
-/// page: as [`crate::serving::sees_upstream`] says, and never to a
-/// viewer who has not logged in, whom a public repository's
-/// `show_upstream` would show it there.
-pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
-    !c.is_anonymous() && crate::serving::sees_upstream(app, c, r)
-}
-
-/// Whether caller `c` is shown a job of `r` of `kind` whole on a
-/// console page ([`crate::jobs::whole_to`]): never a viewer who has
-/// not logged in.
-pub(crate) fn whole_to(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo, kind: &str) -> bool {
-    !c.is_anonymous() && crate::jobs::whole_to(app, c, r, kind)
-}
+// Where a repository fetches from, and a job whole, are shown on the
+// console's pages as everywhere: never to a viewer who has not logged
+// in.
+pub(crate) use crate::jobs::whole_to;
+pub(crate) use crate::serving::sees_upstream;
 
 fn json_of<T>(r: Result<Json<T>>) -> Result<T> {
     r.map(|j| j.0)
