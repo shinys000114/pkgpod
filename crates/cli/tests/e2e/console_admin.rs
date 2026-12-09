@@ -248,9 +248,86 @@ fn people_rights_a_token_once_and_a_team_admin() {
     }
     for who in ["user:other", "user:boss", &format!("token:{id}")] {
         let theirs = lead.text(&format!("/people/rights?subject={who}"));
-        let refused = theirs.contains("you may not see") && !theirs.contains("<table");
+        let refused = theirs.contains(NOT_SHOWN) && !theirs.contains("<table");
         assert!(refused, "{who}: {theirs}");
     }
+}
+
+/// What People's drawer answers who is not a server admin of whom they
+/// are not shown, and of whom is not there.
+const NOT_SHOWN: &str = "no such person, team or token";
+
+/// People's drawer tells a user nothing of whom they are not shown: of
+/// another's token (whose name may name a repository), a token not
+/// there, a user and a team they are not shown, and a user not there,
+/// the answer is one and the same, and names none of them. Their own
+/// user and token are told.
+#[test]
+fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.add_repo("quietbox files");
+    s.add_user("ann", &[("hello", "read")]);
+    s.add_user("bob", &[("quietbox", "write")]);
+    s.pkgpod("team add blue --admin bob");
+    let token_of = |c: &Console, name: &str, repo: &str| -> String {
+        let form = [("name", name), ("role", "read"), ("repos", repo)];
+        let made = c.send("/c/tokens", &form);
+        assert!(made.contains("Token made."), "{made}");
+        let acct = c.text("/account");
+        acct.split("/c/tokens/")
+            .nth(1)
+            .and_then(|t| t.split('/').next())
+            .unwrap()
+            .to_string()
+    };
+    let bob = Console::login(&s, "bob", "bob-password");
+    let theirs = token_of(&bob, "quietbox upload", "quietbox");
+    let ann = Console::login(&s, "ann", "ann-password");
+    let asks = [
+        format!("token:{theirs}"),
+        "token:999999".to_string(),
+        "user:bob".to_string(),
+        "team:blue".to_string(),
+        "user:nobody".to_string(),
+    ];
+    let first = ann.text(&format!("/people/rights?subject={}", asks[0]));
+    assert!(
+        first.contains("class=\"error\"") && first.contains(NOT_SHOWN),
+        "{first}"
+    );
+    for ask in &asks {
+        let said = ann.text(&format!("/people/rights?subject={ask}"));
+        assert_eq!(said, first, "{ask}");
+        for name in ["bob", "blue", "quietbox", "nobody", "999999"] {
+            assert!(!said.contains(name), "{ask}: names {name}: {said}");
+        }
+    }
+    // A teammate's row the viewer may not open says nothing of what
+    // they can do; the viewer's own does.
+    s.add_user("carol", &[("hello", "write")]);
+    s.pkgpod("team add green --admin carol");
+    s.pkgpod("team join green ann");
+    let page = ann.text("/people");
+    for want in [
+        "<td>Person, in green</td><td></td>",
+        "<td>Person, in green</td><td>Read hello</td>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("Upload to hello"), "{page}");
+    // Their own, and to a server admin anyone's.
+    let me = ann.text("/people/rights?subject=user:ann");
+    assert!(me.contains("<h2>What ann can do</h2>"), "{me}");
+    let mine = token_of(&ann, "mine", "hello");
+    let drawer = ann.text(&format!("/people/rights?subject=token:{mine}"));
+    assert!(drawer.contains("<h2>What mine can do</h2>"), "{drawer}");
+    let boss = Console::admin(&s, "boss");
+    let drawer = boss.text(&format!("/people/rights?subject=token:{theirs}"));
+    assert!(
+        drawer.contains("<h2>What quietbox upload can do</h2>"),
+        "{drawer}"
+    );
 }
 
 /// The Server's sections down the side, each at its own address; in

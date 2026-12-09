@@ -1804,17 +1804,20 @@ and what was done to those they may write, nothing of the server's.
 It filters by repository, by what (uploads and removals, syncs and
 jobs, settings and rights, sign-ins) and by who, in the address.
 People (`/people`; `/teams` and `/admin/people` lead there) lists
-people, teams and tokens with what each can do and, for server admins,
-when each last signed in or was used; a name opens what they can do in
-each repository and why (server admin, given here, on every
-repository, a team's grant, the repository's visibility, a token's
-limits), of the repositories the viewer may read alone. Server admins
+people, teams and tokens with what each the viewer may open can do and,
+for server admins, when each last signed in or was used; a name opens
+what they can do in each repository and why (server admin, given here,
+on every repository, a team's grant, the team named to its members
+and server admins, the repository's visibility, a token's limits), of
+the repositories the viewer may read alone. Server admins
 see everyone and every token, invite people, add teams, reset a
 password, lock someone out, change teams and give rights on every
 repository there; a team's admins see their teams and the people in
 them, and add or take out members (by name); anyone else sees the
-teams they are in. Make a token, there, makes one of yours and shows
-it once. Server admins also have Server, its sections down the side,
+teams they are in. Asked of anyone else, or of no one there, it
+answers alike, `no such person, team or token`. Make a token, there,
+makes one of yours and shows it once. Server admins also have Server,
+its sections down the side,
 each at its own address: Health (`/admin/server`), Addresses (the
 console's address, serving listeners, each host's `mirrors.json`,
 host pages), Signing keys (with a running rotation, and Cancel

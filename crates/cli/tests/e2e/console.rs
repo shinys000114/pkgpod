@@ -1276,7 +1276,8 @@ fn console_errors_stay_in_place() {
     let reset = "name=\"password\" required minlength=\"8\" placeholder=\"new password\"";
     assert!(drawer.contains(reset), "{drawer}");
     let theirs = rd.text("/people/rights?subject=user:er");
-    let refused = theirs.contains("class=\"error\"") && theirs.contains("you may not see");
+    let refused =
+        theirs.contains("class=\"error\"") && theirs.contains("no such person, team or token");
     assert!(refused && !theirs.contains("<table"), "{theirs}");
     // A token deleted: its row goes, nothing in its place.
     post("/c/tokens", &[("name", "gone")]);

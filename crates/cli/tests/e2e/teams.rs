@@ -294,7 +294,7 @@ fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
         "{page}"
     );
     let team = dev.page("/people/rights?subject=team:acme");
-    assert!(team.contains("you may not see what acme can do"), "{team}");
+    assert!(team.contains("no such person, team or token"), "{team}");
     assert!(!team.contains("Make an admin"), "{team}");
     let r = dev.post(
         "/c/teams/acme/members",

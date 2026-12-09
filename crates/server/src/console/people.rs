@@ -25,9 +25,16 @@ pub(crate) enum Subject {
     Token(TokenInfo, User),
 }
 
+/// What People's drawer answers a viewer who is not a server admin of
+/// a subject they are not shown, and of one that is not there, alike:
+/// it names nothing, so that neither tells the other apart.
+pub(crate) const NOT_SHOWN: &str = "no such person, team or token";
+
 impl Subject {
-    /// `user:<name>`, `team:<name>` or `token:<id>`, as it is.
-    pub(crate) fn find(app: &App, key: &str) -> Result<Subject> {
+    /// `user:<name>`, `team:<name>` or `token:<id>`, as it is; a token
+    /// looked up among user `of`'s alone where it is given (else
+    /// among everyone's).
+    pub(crate) fn find(app: &App, key: &str, of: Option<&str>) -> Result<Subject> {
         let bad = || Error::Invalid(format!("no one is {key:?}: user:, team: or token:"));
         let (k, v) = key.split_once(':').ok_or_else(bad)?;
         Ok(match k {
@@ -37,7 +44,7 @@ impl Subject {
                 let id: i64 = v.parse().map_err(|_| bad())?;
                 let t = app
                     .auth
-                    .tokens(None)?
+                    .tokens(of)?
                     .into_iter()
                     .find(|t| t.id == id)
                     .ok_or_else(|| Error::NotFound(format!("no token {id}")))?;
@@ -79,11 +86,13 @@ pub(crate) fn can_words(role: Option<Role>) -> &'static str {
 /// What `who` can do on each of `repos` (with their effective
 /// visibilities), as it is enforced, and why: [`access_rows`] turned
 /// round, from one subject to every repository. A team can do what its
-/// grants give its members.
+/// grants give its members. A grant through a team names the team
+/// where the viewer is shown it (`sees_team`), else says it is another.
 pub(crate) fn rights_of(
     app: &App,
     who: &Subject,
     repos: &[(RepoInfo, Visibility)],
+    sees_team: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<RightRow>> {
     // The grants that give the most first, a repository's own before
     // one on every repository.
@@ -125,7 +134,7 @@ pub(crate) fn rights_of(
                     .filter(|g| g.subject == subject)
                     .collect();
                 for g in &mine {
-                    why.push(grant_words(g, None));
+                    why.push(grant_words(g, ""));
                 }
                 mine.iter().map(|g| g.role).max()
             }
@@ -147,11 +156,15 @@ pub(crate) fn rights_of(
                 let me = format!("user:{}", u.name);
                 for g in grants.iter().filter(here) {
                     if g.subject == me {
-                        why.push(grant_words(g, None));
+                        why.push(grant_words(g, ""));
                     } else if let Some(t) = g.subject.strip_prefix("team:")
                         && in_teams.contains(&t)
                     {
-                        why.push(grant_words(g, Some(t)));
+                        let via = match sees_team(t) {
+                            true => format!("team {t}"),
+                            false => "through another team".to_string(),
+                        };
+                        why.push(grant_words(g, &via));
                     }
                 }
                 if !u.disabled && vis.is_public() {
@@ -183,17 +196,17 @@ pub(crate) fn rights_of(
 }
 
 /// Why a grant counts: what it gives, here or on every repository, and
-/// through which team.
-fn grant_words(g: &Grant, team: Option<&str>) -> String {
+/// through which team (`via`; empty: given to the subject itself).
+fn grant_words(g: &Grant, via: &str) -> String {
     let can = can_words(Some(g.role));
     let on = if g.repo == "*" {
         "on every repository"
     } else {
         "given here"
     };
-    match team {
-        Some(t) => format!("{can} {on}, team {t}"),
-        None => format!("{can} {on}"),
+    match via {
+        "" => format!("{can} {on}"),
+        via => format!("{can} {on}, {via}"),
     }
 }
 
@@ -299,9 +312,10 @@ pub(crate) async fn people_page(st: St, v: Viewer) -> Response {
     page(s.clone(), people_page_of(st, v, s).await)
 }
 
-/// A user's row: what they are, what they can do (of `repos`), when
-/// they last signed in (`seen`, a server admin's), and whether the
-/// viewer opens it (`open`).
+/// A user's row: what they are, when they last signed in (`seen`, a
+/// server admin's), whether the viewer opens it (`open`), and what they
+/// can do (of `repos`) where the viewer does: the viewer is not told
+/// of the others more than the drawer would tell.
 fn person_row(
     app: &App,
     u: &User,
@@ -311,7 +325,6 @@ fn person_row(
     me: &str,
     open: bool,
 ) -> Result<PersonRow> {
-    let rights = rights_of(app, &Subject::User(u.clone()), repos)?;
     let theirs: Vec<&str> = teams
         .iter()
         .filter(|t| t.members.contains(&u.name))
@@ -336,10 +349,15 @@ fn person_row(
             String::new()
         },
         kind_words: kind,
-        can: if u.admin && !u.disabled {
-            "Everything".into()
-        } else {
-            can_summary(&rights)
+        can: match (open, u.admin && !u.disabled) {
+            (false, _) => String::new(),
+            (true, true) => "Everything".into(),
+            // Of the teams the viewer is shown: the summary names none.
+            (true, false) => {
+                can_summary(&rights_of(app, &Subject::User(u.clone()), repos, &|t| {
+                    teams.iter().any(|x| x.name == t)
+                })?)
+            }
         },
         seen,
         note: String::new(),
@@ -363,7 +381,12 @@ fn token_row(
     let can = if all {
         "Everything".into()
     } else {
-        can_summary(&rights_of(app, &Subject::Token(t.clone(), u), repos)?)
+        can_summary(&rights_of(
+            app,
+            &Subject::Token(t.clone(), u),
+            repos,
+            &|_| true,
+        )?)
     };
     Ok(PersonRow {
         kind: "token",
@@ -448,7 +471,9 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
                     }
                 ),
                 can: if lead {
-                    can_summary(&rights_of(app, &Subject::Team(t.clone()), &repos)?)
+                    can_summary(&rights_of(app, &Subject::Team(t.clone()), &repos, &|_| {
+                        true
+                    })?)
                 } else {
                     String::new()
                 },
@@ -548,7 +573,8 @@ pub(crate) struct RightsPart {
 
 /// What a user, a team or a token can do, for People's drawer: to a
 /// server admin, of anyone; to anyone else, of themselves, their own
-/// tokens, and the teams they lead and the people in them.
+/// tokens, and the teams they lead and the people in them. Anyone
+/// else, and anyone not there, is answered alike ([`NOT_SHOWN`]).
 pub(crate) async fn rights_part(State(app): St, v: Viewer, Query(q): Query<RightsQ>) -> Response {
     let c = v.caller.clone();
     let me = v.s.user.clone();
@@ -561,9 +587,23 @@ pub(crate) async fn rights_part(State(app): St, v: Viewer, Query(q): Query<Right
 
 fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<RightsPart> {
     let admin = c.is_admin();
-    let who = Subject::find(app, subject)?;
+    // Who is not a server admin is told of no one they are not shown,
+    // as of one not there: their own tokens alone are looked up, and
+    // either is the same answer, naming nothing.
+    let none = || Error::NotFound(NOT_SHOWN.into());
+    let who = match Subject::find(app, subject, (!admin).then_some(me)) {
+        Err(e) if !admin && e.status() == StatusCode::NOT_FOUND => return Err(none()),
+        found => found?,
+    };
     let teams = app.auth.teams()?;
     let leads = |t: &Team| admin || t.admins.iter().any(|a| a == me);
+    // The teams the viewer is shown: all, or those they are in.
+    let sees_team = |name: &str| {
+        admin
+            || teams
+                .iter()
+                .any(|t| t.name == name && t.members.iter().any(|m| m == me))
+    };
     let may = admin
         || match &who {
             Subject::User(u) => {
@@ -576,14 +616,11 @@ fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<Righ
             Subject::Token(t, _) => t.user == me,
         };
     if !may {
-        return Err(Error::Forbidden(format!(
-            "you may not see what {} can do",
-            who.name()
-        )));
+        return Err(none());
     }
     let repos = readable(app, c)?;
     let hidden = !admin && app.engine.repos()?.len() > repos.len();
-    let mut rows = rights_of(app, &who, &repos)?;
+    let mut rows = rights_of(app, &who, &repos, &sees_team)?;
     // What gives something first, each by name.
     rows.sort_by_key(|r| r.can == "Nothing");
     let mut part = RightsPart {
@@ -781,7 +818,7 @@ mod tests {
     use pkgpod_engine::Kind;
 
     use super::*;
-    use crate::auth::{ChangedBy, MemberChange};
+    use crate::auth::{ChangedBy, MemberChange, TokenKind};
     use crate::serving::proxy::tests::app;
     use crate::serving::status::tests::repo;
 
@@ -832,7 +869,7 @@ mod tests {
         };
         let repos = readable(&app, &caller(&ops)).unwrap();
         let rows = |who: &Subject| -> Vec<Row> {
-            rights_of(&app, who, &repos)
+            rights_of(&app, who, &repos, &|_| true)
                 .unwrap()
                 .into_iter()
                 .map(|r| (r.repo, r.can, r.because))
@@ -905,18 +942,63 @@ mod tests {
             "{gone:?}"
         );
         // The team's admin is told of what dev can do where the admin
-        // may read; of the team they lead; of no one else.
+        // may read; of the team they lead; of no one else. A team the
+        // admin is not in is not named to them: dev is.
+        app.auth.create_team("qa", Some("dev")).unwrap();
+        app.auth.grant("hello", "team:qa", Role::Write).unwrap();
         let part = rights_part_of(&app, &caller(&lead), "lead", "user:dev").unwrap();
         let shown: Vec<&str> = part.rows.iter().map(|r| r.repo.as_str()).collect();
         assert_eq!(shown, ["acme", "hello", "inner"]);
         assert!(part.hidden);
+        assert_eq!(
+            part.rows[0].because,
+            "Upload given here, team web; Read on every repository"
+        );
+        assert_eq!(
+            part.rows[1].because,
+            "Manage given here; Upload given here, through another team; \
+             Read on every repository; it is public"
+        );
+        let own = rights_part_of(&app, &caller(&dev), "dev", "user:dev").unwrap();
+        assert!(own.rows[1].because.contains("team qa"), "{:?}", own.rows);
         assert!(rights_part_of(&app, &caller(&lead), "lead", "team:web").is_ok());
-        for other in ["user:ops", "token:1"] {
+        // Anyone else, a token not theirs and one not there alike.
+        let (_, theirs) = app
+            .auth
+            .create_token(
+                "ops",
+                "secret upload",
+                &[],
+                Role::Write,
+                None,
+                TokenKind::User,
+            )
+            .unwrap();
+        let (_, mine) = app
+            .auth
+            .create_token("lead", "mine", &[], Role::Read, None, TokenKind::User)
+            .unwrap();
+        let mine = format!("token:{}", mine.id);
+        assert!(rights_part_of(&app, &caller(&lead), "lead", &mine).is_ok());
+        let theirs = format!("token:{}", theirs.id);
+        for other in [
+            "user:ops",
+            "user:nobody",
+            "team:qa",
+            "team:nosuch",
+            &theirs,
+            "token:999999",
+        ] {
             let e = rights_part_of(&app, &caller(&lead), "lead", other).err();
-            assert!(e.is_some_and(|e| e.status().as_u16() >= 400), "{other}");
+            let e = e.map(|e| (e.status().as_u16(), e.told()));
+            assert_eq!(e, Some((404, NOT_SHOWN.to_string())), "{other}");
         }
         let e = rights_part_of(&app, &caller(&dev), "dev", "team:web").err();
-        assert_eq!(e.map(|e| e.status().as_u16()), Some(403));
+        assert_eq!(e.map(|e| e.told()), Some(NOT_SHOWN.to_string()));
+        // A server admin is told of anyone, and of one not there by name.
+        assert!(rights_part_of(&app, &caller(&ops), "ops", &mine).is_ok());
+        let e = rights_part_of(&app, &caller(&ops), "ops", "user:nobody").err();
+        assert!(e.is_some_and(|e| e.told().contains("nobody")));
     }
 
     #[test]
