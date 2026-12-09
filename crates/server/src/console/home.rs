@@ -83,7 +83,7 @@ pub(crate) struct HomePage {
     pub(crate) mirrors: bool,
 }
 
-pub(crate) async fn home(st: St, v: Viewer, headers: HeaderMap) -> Response {
+pub(crate) async fn home(st: St, AnonOk(v): AnonOk, headers: HeaderMap) -> Response {
     let s = v.shell("repos").await;
     page(s, home_of(st, v, headers).await)
 }
@@ -108,7 +108,7 @@ async fn home_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respon
     formats.sort_by_key(|f| f.1.to_lowercase());
     Ok(render(&HomePage {
         s: v.shell("repos").await,
-        mirrors: rows.iter().any(|r| r.kind == "mirror"),
+        mirrors: !v.guest() && rows.iter().any(|r| r.kind == "mirror"),
         rows,
         kinds,
         formats,
@@ -194,7 +194,13 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
                 (state, members)
             }
         };
-        let mut follow = info.kind == Kind::Mirror;
+        let mut follow = info.kind == Kind::Mirror && !c.is_anonymous();
+        if c.is_anonymous() {
+            // Its state in words alone: what it links (a sync, the
+            // requests to its upstream) asks to log in.
+            state.href.clear();
+            state.link = "";
+        }
         if offline.contains_key(&info.storage) {
             follow = false;
             state = if c.is_admin() {
@@ -254,8 +260,8 @@ pub(crate) fn hosted_sentence(updated: Option<i64>, by: &str, now: i64) -> Sente
 
 /// Proxy `r`'s state, as `c` is shown it, at `now`: whether it is
 /// offline, whether its upstream answers ([`crate::serving::health`]:
-/// its host to who may see it), and when it last served what it keeps
-/// (`used`, 0: never).
+/// its host to who may see it; not to who has not logged in), and when
+/// it last served what it keeps (`used`, 0: never).
 pub(crate) fn proxy_state(app: &App, c: &Caller, r: &RepoInfo, used: i64, now: i64) -> Sentence {
     if r.setting_bool("offline") {
         let used = match used {
@@ -264,12 +270,18 @@ pub(crate) fn proxy_state(app: &App, c: &Caller, r: &RepoInfo, used: i64, now: i
         };
         return Sentence::plain(format!("Offline, {used}"), "warn");
     }
-    let Some(t) = app.upstreams.state(r.id).failing_since else {
+    // Whether its upstream answers is not said to who has not logged
+    // in: when it last served what it keeps is.
+    let failing = match c.is_anonymous() {
+        true => None,
+        false => app.upstreams.state(r.id).failing_since,
+    };
+    let Some(t) = failing else {
         return proxy_sentence(used, now);
     };
     let at = super::repo_proxy::clock_words(t, now);
     let host = crate::serving::proxy::upstream_host(r);
-    if crate::serving::sees_upstream(app, c, r) {
+    if sees_upstream(app, c, r) {
         let who = match host.as_str() {
             "" => "The upstream",
             h => h,
@@ -403,7 +415,7 @@ pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sent
         .unwrap_or_default();
     let warnings = last
         .as_ref()
-        .filter(|j| j.state == "ok" && crate::jobs::whole_to(app, c, r, &j.kind))
+        .filter(|j| j.state == "ok" && whole_to(app, c, r, &j.kind))
         .map_or(0, |j| warning_count(&j.report));
     let next = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
     (
@@ -430,7 +442,7 @@ pub(crate) fn next_words(t: &jiff::ZonedDateTime, now: i64) -> String {
 /// it copies (to who may see its upstream, [`crate::serving::sees_upstream`])
 /// and how often.
 fn mirror_blurb(app: &App, c: &Caller, r: &RepoInfo) -> String {
-    let host = if crate::serving::sees_upstream(app, c, r) {
+    let host = if sees_upstream(app, c, r) {
         crate::serving::mirrors::upstream_host(r, r.setting_str("source").trim())
     } else {
         String::new()

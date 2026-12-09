@@ -497,7 +497,7 @@ fn console_changes_need_their_rights() {
 /// The console addresses a page names (links, the parts it loads, its
 /// scripts and styles), unescaped, without fragments; whether each is a
 /// part (htmx asks for it).
-fn page_links(html: &str) -> Vec<(String, bool)> {
+pub(crate) fn page_links(html: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for (attr, part) in [
         (" href=\"", false),
@@ -2063,11 +2063,18 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
     let (st, hid) = console_page(&ann, "/r/hid/p/acme-tool");
     assert!(st == 404 && !hid.contains("test package"), "{st} {hid}");
     assert_eq!(console_page(&ann, "/r/web/p/nothing").0, 404);
-    let anon = reqwest::blocking::Client::new()
-        .get(format!("{}/r/web/p/hello", s.api))
+    // Who has not logged in: a public repository's package, without
+    // a private one's; a private repository's asks to log in.
+    let anon = reqwest::blocking::Client::new();
+    let r = anon.get(format!("{}/r/web/p/hello", s.api)).send().unwrap();
+    assert_eq!(r.url().path(), "/r/web/p/hello");
+    let p = r.text().unwrap();
+    assert!(p.contains("<h1>hello ") && !p.contains("acme-tool"), "{p}");
+    let r = anon
+        .get(format!("{}/r/hid/p/acme-tool", s.api))
         .send()
         .unwrap();
-    assert!(anon.url().path().ends_with("/login"), "{}", anon.url());
+    assert!(r.url().path().ends_with("/login"), "{}", r.url());
 }
 
 /// The server's Health to server admins: every check it can tell

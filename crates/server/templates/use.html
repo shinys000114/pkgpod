@@ -1,7 +1,9 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 <div class="card">
   <div class="card-head"><h2>How to use</h2><span class="hint">commands for this repository's clients, with its address</span></div>
-  {% if token_note.is_empty() %}
+  {% if guest %}
+  <p class="card-body muted small">Public: no token needed to read.</p>
+  {% else if token_note.is_empty() %}
   <form class="card-body token-fill" hx-post="/c/r/{{ repo }}/use-token" hx-target="#use-result">
     <input type="hidden" name="place" value="{{ place }}">
     <span class="muted small">Put a token in these commands:</span>

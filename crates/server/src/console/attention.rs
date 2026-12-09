@@ -86,7 +86,7 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
         // summary itself is on its page, with the upstream's address).
         let at = ago(j.finished.unwrap_or(j.created), now);
         let text = match plain_cause(&j.summary) {
-            _ if !crate::jobs::whole_to(app, c, &r, &j.kind) => format!("sync failed {at}"),
+            _ if !whole_to(app, c, &r, &j.kind) => format!("sync failed {at}"),
             "see the log" => format!("sync failed {at}"),
             cause => format!("sync failed {at}: {cause}"),
         };
@@ -222,7 +222,7 @@ fn proxies_failing(app: &App, c: &Caller, now: i64) -> Vec<Notice> {
         {
             continue;
         }
-        let sees = crate::serving::sees_upstream(app, c, &r);
+        let sees = sees_upstream(app, c, &r);
         out.push(Notice {
             level: "bad",
             subject: r.name.clone(),

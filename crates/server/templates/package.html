@@ -59,7 +59,7 @@
   {% if !used_all %}<p class="empty-hint">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
   <h2 class="sec">What it holds</h2>
   {% if !files_none.is_empty() %}<p class="empty-hint">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty-hint">It holds no files.</p>{% else %}
-  <p class="empty-hint files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out). <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.</p>
+  <p class="empty-hint files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out).{% if !s.guest %} <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.{% endif %}</p>
   <pre class="log pkg-files">{% for p in files %}/{{ p }}
 {% endfor %}</pre>{% endif %}
   {% endif %}

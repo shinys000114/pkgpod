@@ -1360,3 +1360,9 @@ ul.checks > li > form { margin: 0; }
   .set-page .toc { position: static; flex-direction: row; flex-wrap: wrap; }
   .set-page .row2 { grid-template-columns: 1fr; }
 }
+
+/* == C4: anonymous == */
+/* The top bar of who has not logged in: Log in at its end. */
+.top .guest-login { flex: none; }
+/* The version and the source, said in the name menu to who logged in. */
+.guest-foot { margin: 32px 0 0; text-align: center; }

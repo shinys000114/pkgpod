@@ -10,8 +10,22 @@
 <script src="/ui/htmx-2.0.11.min.js"></script>
 <script src="{{ s.js }}"></script>
 </head>
-<body hx-headers='{"X-CSRF-Token": "{{ s.csrf }}"}'>
-{% if !s.user.is_empty() %}
+{% if s.guest %}<body>{% else %}<body hx-headers='{"X-CSRF-Token": "{{ s.csrf }}"}'>{% endif %}
+{% if s.guest || !s.user.is_empty() %}
+{% if s.guest %}
+<header class="top">
+  <a class="brand" href="/"><i aria-hidden="true"></i>pkgpod</a>
+  <nav class="nav" aria-label="Main menu">
+    <a href="/"{% if s.nav() == "repos" %} aria-current="page"{% endif %}>Repositories</a>
+  </nav>
+  <form class="top-search" method="get" action="/search" role="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+    <input type="search" name="q" placeholder="Search packages, a sha256" aria-label="Search packages or a sha256" autocomplete="off" spellcheck="false">
+    <kbd aria-hidden="true">/</kbd>
+  </form>
+  <a class="btn small guest-login" href="{{ s.login }}">Log in</a>
+</header>
+{% else %}
 <header class="top">
   <a class="brand" href="/"><i aria-hidden="true"></i>pkgpod</a>
   <nav class="nav" aria-label="Main menu">
@@ -42,9 +56,11 @@
   </div>
 </header>
 {% let band = s.band() %}{% if !band.is_empty() %}<div class="band{% if s.band_bad() %} bad{% endif %}" role="status">{% for n in band %}<p><b>{{ n.subject }}</b> {{ n.text }}<a href="{{ n.href }}">{{ n.action }}</a></p>{% endfor %}</div>{% endif %}
+{% endif %}
 <main class="page">
 <nav class="crumb" aria-label="Where you are">{% block crumb %}{% endblock %}</nav>
 {% block main %}{% endblock %}
+{% if s.guest %}<p class="guest-foot empty-hint">pkgpod {{ s.version }} · <a href="{{ env!("CARGO_PKG_REPOSITORY") }}">source</a></p>{% endif %}
 </main>
 <div class="scrim" id="scrim"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

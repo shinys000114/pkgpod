@@ -128,9 +128,13 @@ pub(crate) struct SearchRowsPart {
 
 pub(crate) async fn search_page(
     State(app): St,
-    v: Viewer,
-    Query(a): Query<SearchArgs>,
+    AnonOk(v): AnonOk,
+    Query(mut a): Query<SearchArgs>,
 ) -> Response {
+    // Files inside packages are searched by who has logged in.
+    if v.guest() {
+        a.within.clear();
+    }
     let s = v.shell("search").await;
     page(s.clone(), search_of(app, &v, s, a).await)
 }
@@ -599,7 +603,7 @@ async fn blob_target(app: &Arc<App>, b: &Value) -> Option<String> {
 
 pub(crate) async fn search_rows(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Query(a): Query<SearchArgs>,
 ) -> Response {
     let q = a.q.trim().to_string();
@@ -610,13 +614,13 @@ pub(crate) async fn search_rows(
         return match json_of(api::blobs::blob(State(app), v.who(), Path(sha256.clone())).await) {
             Ok(b) => render(&blob_part(&b)),
             Err(Error::NotFound(_)) => render(&no_blob(&sha256)),
-            Err(e) => err_part(e),
+            Err(e) => v.part_err(e),
         };
     }
     let c = v.caller.clone();
     match api::blocking(&app, move |app| name_rows(app, &c, &a)).await {
         Ok(r) => render(&SearchRowsPart { r }),
-        Err(e) => err_part(e),
+        Err(e) => v.part_err(e),
     }
 }
 
@@ -635,7 +639,7 @@ pub(crate) async fn contents_page(st: St, v: Viewer, Query(q): Query<PathQ>) -> 
         within: "files".into(),
         ..SearchArgs::default()
     };
-    search_page(st, v, Query(a)).await
+    search_page(st, AnonOk(v), Query(a)).await
 }
 
 /// A package holding a file asked for.

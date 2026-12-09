@@ -236,7 +236,7 @@ fn this_version(format: &str, name: &str, version: &str) -> Option<String> {
 
 pub(crate) async fn package_page(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path((repo, name)): Path<(String, String)>,
     Query(q): Query<PkgQ>,
     headers: HeaderMap,
@@ -334,9 +334,15 @@ fn package_of(
     // served tree held its content.
     let mut kept: std::collections::HashMap<i64, Option<pkgpod_engine::Version>> =
         std::collections::HashMap::new();
+    // As the API shows it to the viewer: who made it and from which
+    // CI job, to who has logged in ([`api::shown_version`]).
     let mut version_of = |seq: i64| -> Option<pkgpod_engine::Version> {
         kept.entry(seq)
-            .or_insert_with(|| app.engine.version(&r.name, seq).ok())
+            .or_insert_with(|| {
+                let mut v = app.engine.version(&r.name, seq).ok()?;
+                api::shown_version(app, caller, &mut v);
+                Some(v)
+            })
             .clone()
     };
     let blob_of = |f: &pkgpod_engine::Found| match objects.resolve(&cur.root, &f.path) {
@@ -752,7 +758,8 @@ fn also_in(app: &App, caller: &Caller, r: &pkgpod_engine::RepoInfo, name: &str) 
             .and_then(|sha| app.engine.seen(&sha).ok())
             .and_then(|seen| seen.into_iter().find(|x| x.repo == o.name))
             .and_then(|x| {
-                let v = app.engine.version(&o.name, x.version).ok()?;
+                let mut v = app.engine.version(&o.name, x.version).ok()?;
+                api::shown_version(app, caller, &mut v);
                 let mut words = origin_words(app, caller, &v.origin);
                 if !v.actor.is_empty() {
                     words.push_str(&format!(" by {}", v.actor));

@@ -933,6 +933,70 @@ pub(crate) fn accept_of(h: &HeaderMap) -> Option<String> {
     list_of(h, header::ACCEPT)
 }
 
+/// Whether a request's Accept names `text/html` itself, first (a
+/// browser's): not through a wildcard alone, and not below q=1, as a
+/// package tool names it as what it takes last.
+pub(crate) fn wants_html(h: &HeaderMap) -> bool {
+    accept_of(h).is_some_and(|a| {
+        a.split(',').any(|item| {
+            let mut parts = item.split(';');
+            let html = parts
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"));
+            let lower = parts.any(|p| {
+                let p = p.trim();
+                p.get(..2).is_some_and(|k| k.eq_ignore_ascii_case("q="))
+                    && p[2..].trim().parse::<f32>().is_ok_and(|q| q < 1.0)
+            });
+            html && !lower
+        })
+    })
+}
+
+/// Where a browser's visit of public repository `s`'s address goes
+/// instead of its own page, as the server's `public_pages` says
+/// ([`crate::ops::settings::public_pages_console`]): the console's
+/// page for it, for a GET of its root (`rel` none, `raw_path` ending
+/// in `/`) at its current version, without a label or a query, where
+/// its own page would be; None anywhere else.
+async fn console_page(
+    app: &Arc<App>,
+    s: &crate::Served,
+    version: &pkgpod_engine::Version,
+    rel: &[String],
+    raw_path: &str,
+    query: &str,
+    method: &Method,
+) -> Option<String> {
+    let labelled = raw_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|l| l.starts_with('@'));
+    let current = s.current.as_ref().map(|c| c.seq) == Some(version.seq);
+    if method != Method::GET
+        || !rel.is_empty()
+        || !raw_path.ends_with('/')
+        || !query.is_empty()
+        || s.repo.kind != Kind::Hosted
+        || labelled
+        || !current
+    {
+        return None;
+    }
+    let (app, r) = (app.clone(), s.repo.clone());
+    tokio::task::spawn_blocking(move || {
+        if !visibility(&app, &r).is_public() {
+            return None;
+        }
+        let base = crate::ops::settings::public_pages_console(&app.db)?;
+        Some(format!("{base}/r/{}", percent_encode(&r.name)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// A request's If-None-Match as one list, as [`accept_of`] reads Accept.
 fn inm_of(h: &HeaderMap) -> Option<String> {
     list_of(h, header::IF_NONE_MATCH)
@@ -1581,6 +1645,23 @@ async fn get(
             } else {
                 Default::default()
             };
+            // A browser's visit of a public repository's address, to
+            // the console's page for it where the server says so.
+            let console = match mirror || snapshot {
+                true => None,
+                false => {
+                    console_page(app, &s, &version, &rel, raw_path, &query, req.method()).await
+                }
+            };
+            if let Some(to) = &console
+                && wants_html(req.headers())
+            {
+                return (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, to.as_str()), (header::VARY, "Accept")],
+                )
+                    .into_response();
+            }
             // A mirror's version is listed as its tree is: no page.
             let root = if mirror {
                 None
@@ -1588,7 +1669,12 @@ async fn get(
                 crate::console::root_of(app, &s, &version, &rel, raw_path, &query, req.headers())
                     .await
             };
-            listing_root(raw_path, entries, &query, head, &notes, &files_notes, root)
+            let mut r = listing_root(raw_path, entries, &query, head, &notes, &files_notes, root);
+            if console.is_some() {
+                r.headers_mut()
+                    .append(header::VARY, HeaderValue::from_static("Accept"));
+            }
+            r
         }
         Entry::Blob { sha256, meta, .. } => {
             let mtime = meta.get("mtime").and_then(Value::as_i64);
@@ -3025,6 +3111,36 @@ fn listing_html_counted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser names text/html itself, first; a package tool (pip
+    /// names it last), curl or a wildcard does not.
+    #[test]
+    fn a_browser_is_told_by_its_accept() {
+        let asks = |accept: &[&str]| {
+            let mut h = HeaderMap::new();
+            for a in accept {
+                h.append(header::ACCEPT, HeaderValue::from_str(a).unwrap());
+            }
+            wants_html(&h)
+        };
+        assert!(asks(&[
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        ]));
+        assert!(asks(&["application/json", "Text/HTML; q=1"]));
+        for not in [
+            &[][..],
+            &["*/*"],
+            &["text/*"],
+            &["application/vnd.pypi.simple.v1+json"],
+            &["text/html;q=0"],
+            &["text/html; Q=0.5, application/json"],
+            &[
+                "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+            ],
+        ] {
+            assert!(!asks(not), "{not:?}");
+        }
+    }
 
     /// The URL handed to clients is the address's, with the port asked
     /// where the address names none: an IPv6 literal's ':' is no port.

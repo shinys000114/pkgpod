@@ -20,6 +20,22 @@ pub(crate) struct LoginPage {
     pub(crate) csrf: String,
     /// Where the first admin's password is: said until someone logs in.
     pub(crate) first: bool,
+    /// The console's page to go to once logged in ([`local_path`]):
+    /// empty for the repositories.
+    pub(crate) next: String,
+}
+
+/// The login page's query: where to go once logged in.
+#[derive(Deserialize, Default)]
+pub(crate) struct NextQ {
+    #[serde(default)]
+    next: String,
+}
+
+/// `next` if it is a page of the console's own ([`local_path`]), else
+/// empty: a link to log in leads nowhere else.
+fn next_of(next: &str) -> String {
+    local_path(next).unwrap_or_default()
 }
 
 /// The marker (in `state`) set at the console's first login: from then
@@ -66,13 +82,14 @@ pub(crate) fn secure(app: &App, h: &HeaderMap) -> bool {
         || h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
 }
 
-pub(crate) async fn login_page(State(app): St, h: HeaderMap) -> Response {
+pub(crate) async fn login_page(State(app): St, h: HeaderMap, Query(q): Query<NextQ>) -> Response {
     let csrf = pkgpod_base::random_hex(16);
     let mut r = render(&LoginPage {
         s: Shell::anon(),
         error: None,
         csrf: csrf.clone(),
         first: first_login(&app),
+        next: next_of(&q.next),
     });
     r.headers_mut().append(
         header::SET_COOKIE,
@@ -86,6 +103,8 @@ pub(crate) struct LoginForm {
     pub(crate) user: String,
     pub(crate) password: String,
     pub(crate) csrf: String,
+    #[serde(default)]
+    pub(crate) next: String,
 }
 
 /// A login with the form's user and password. The form is read before
@@ -98,13 +117,14 @@ pub(crate) async fn login(
     h: HeaderMap,
     req: Request,
 ) -> Response {
-    let again = |e: &str| {
+    let again_to = |e: &str, next: &str| {
         let csrf = pkgpod_base::random_hex(16);
         let mut r = render(&LoginPage {
             s: Shell::anon(),
             error: Some(e.to_string()),
             csrf: csrf.clone(),
             first: first_login(&app),
+            next: next_of(next),
         });
         r.headers_mut().append(
             header::SET_COOKIE,
@@ -113,13 +133,16 @@ pub(crate) async fn login(
         r
     };
     let form = |st: StatusCode, _: &str| {
-        again(match st {
-            StatusCode::REQUEST_TIMEOUT => {
-                "The login form was not sent within 10 seconds; try again."
-            }
-            StatusCode::PAYLOAD_TOO_LARGE => "The login form is too large.",
-            _ => "The login form could not be read; try again.",
-        })
+        again_to(
+            match st {
+                StatusCode::REQUEST_TIMEOUT => {
+                    "The login form was not sent within 10 seconds; try again."
+                }
+                StatusCode::PAYLOAD_TOO_LARGE => "The login form is too large.",
+                _ => "The login form could not be read; try again.",
+            },
+            "",
+        )
     };
     let req = match crate::ops::limit::small_body(req, crate::ops::limit::LOGIN_BODY, form).await {
         Ok(req) => req,
@@ -129,6 +152,7 @@ pub(crate) async fn login(
         Ok(Form(f)) => f,
         Err(e) => return e.into_response(),
     };
+    let again = |e: &str| again_to(e, &f.next);
     if api::cookie(&h, LOGIN_CSRF).as_deref() != Some(f.csrf.as_str()) {
         return again("The login form expired; try again.");
     }
@@ -168,7 +192,11 @@ pub(crate) async fn login(
     {
         tracing::warn!("{LOGGED_IN}: {e}");
     }
-    let mut r = Redirect::to("/").into_response();
+    let to = match next_of(&f.next) {
+        n if n.is_empty() => "/".to_string(),
+        n => n,
+    };
+    let mut r = Redirect::to(&to).into_response();
     let sec = secure(&app, &h);
     r.headers_mut().append(
         header::SET_COOKIE,

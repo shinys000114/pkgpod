@@ -1064,6 +1064,7 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
             "https://pkg.example.org/",
             "https://pkg.example.org",
         ),
+        ("public_pages", "Console", "console"),
         ("ci_action", "acme/pkgpod@v1", "acme/pkgpod@v1"),
         (
             "upstream_allow",

@@ -1795,6 +1795,7 @@ mod tests {
             "audit_days": 400,
             "schedules_paused": true,
             "console_url": "https://pkg.example.org",
+            "public_pages": "console",
             "ci_action": "acme/pkgpod@v1",
             "upstream_allow": ["mirror.lan", "10.20.0.0/16"],
             "egress_proxy": "http://proxy.example.org:3128/",

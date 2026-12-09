@@ -262,6 +262,9 @@ pub(crate) struct VersionsPart {
     /// The label its Label form moves (the label popover's Move…);
     /// empty for none.
     pub(crate) moving: String,
+    /// The viewer has not logged in: versions are not compared (each
+    /// one's changes from the one before are still shown).
+    pub(crate) guest: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -276,7 +279,7 @@ pub(crate) struct VerQ {
 
 pub(crate) async fn versions_part(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path(repo): Path<String>,
     Query(q): Query<VerQ>,
     headers: HeaderMap,
@@ -321,7 +324,7 @@ async fn versions_tab_moving(
         api::lineage::lineage(State(app.clone()), v.who(), Path(repo.clone()), Query(all));
     let lineage = match json_of(lineage.await) {
         Ok(l) => l,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let list: Vec<Value> = lineage["versions"].as_array().cloned().unwrap_or_default();
     let seq_of = |x: &Value| x["seq"].as_i64().unwrap_or(0);
@@ -361,7 +364,7 @@ async fn versions_tab_moving(
     .await;
     let (r, role, base, labels, detail, setters) = match read {
         Ok(x) => x,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let (can_write, can_admin) = (role >= Some(Role::Write), role >= Some(Role::Admin));
     let cells = lanes(
@@ -380,7 +383,7 @@ async fn versions_tab_moving(
             seq: seq_of(x),
             when: when(x["created"].as_i64()),
             actor: s(&x["actor"]),
-            summary: s(&x["summary"]),
+            summary: summary_for(v.guest(), x),
             current: x["current"] == true,
             detached: x["detached"] == true,
             provenance: provenance_line(&x["provenance"]),
@@ -407,11 +410,23 @@ async fn versions_tab_moving(
         detail,
         graph,
         moving: moving.trim().to_string(),
+        guest: v.guest(),
     })
 }
 
 /// What retention keeps, in words: the newest `versions` (0: none by
 /// count) and those of the last `days` (0: none by age).
+/// Version `x`'s summary as the viewer is shown it: to who has not
+/// logged in, an import's without the address it came from (not
+/// theirs to know, as an upstream is not).
+fn summary_for(guest: bool, x: &Value) -> String {
+    let said = s(&x["summary"]);
+    match guest && x["origin"]["kind"] == "import" {
+        true => said.split(" from ").next().unwrap_or_default().to_string(),
+        false => said,
+    }
+}
+
 fn keep_words(versions: i64, days: i64) -> String {
     let kept = match (versions, days) {
         (0, 0) => "no other".to_string(),
@@ -489,7 +504,10 @@ fn detail_of(
     let kept = |n: i64| list.iter().any(|y| y["seq"].as_i64() == Some(n));
     let parent_kept = parent.is_some_and(kept);
     let changes = match parent.filter(|p| kept(*p)) {
-        Some(p) => changes_between(app, &r.name, p, seq)?,
+        // By path alone to who has not logged in: by package, a
+        // mirror's reads its indexes, which the API runs a few of at
+        // once.
+        Some(p) => changes_between(app, &r.name, p, seq, !c.is_anonymous())?,
         None => Changes::default(),
     };
     // Its time names it unless a later version (not a hotfix) was made
@@ -543,7 +561,7 @@ fn detail_of(
     Ok(Detail {
         seq,
         when: when(Some(created)),
-        summary: s(&x["summary"]),
+        summary: summary_for(c.is_anonymous(), x),
         actor: s(&x["actor"]),
         provenance,
         current: x["current"] == true,
@@ -608,14 +626,15 @@ fn step(app: &App, c: &Caller, st: &Value) -> Step {
 
 /// What version `b` of repository `name` changed against version `a`:
 /// by package, and by path. Blocking.
-fn changes_between(app: &App, name: &str, a: i64, b: i64) -> Result<Changes> {
+fn changes_between(app: &App, name: &str, a: i64, b: i64, by_package: bool) -> Result<Changes> {
     // Versions of a mirror too far apart to compare by package (its
     // format refuses: too many differ, or it takes too long) are shown
     // by path.
-    let mut pkgs = match app.engine.package_diff(name, a, b) {
-        Ok(pkgs) => pkgs,
-        Err(e) if e.is_client() => Vec::new(),
-        Err(e) => return Err(e.into()),
+    let mut pkgs = match by_package.then(|| app.engine.package_diff(name, a, b)) {
+        None => Vec::new(),
+        Some(Ok(pkgs)) => pkgs,
+        Some(Err(e)) if e.is_client() => Vec::new(),
+        Some(Err(e)) => return Err(e.into()),
     };
     // Files without versions (a files repository's) are its paths.
     if pkgs
@@ -818,7 +837,11 @@ pub(crate) async fn diff_part(
             t => app.engine.resolve(&repo, t)?,
         };
         let (a, b) = if a.seq <= b.seq { (a, b) } else { (b, a) };
-        Ok((a.seq, b.seq, changes_between(app, &repo, a.seq, b.seq)?))
+        Ok((
+            a.seq,
+            b.seq,
+            changes_between(app, &repo, a.seq, b.seq, true)?,
+        ))
     })
     .await;
     match res {

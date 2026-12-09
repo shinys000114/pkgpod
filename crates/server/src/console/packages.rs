@@ -214,7 +214,7 @@ pub(crate) async fn mirror_index_packages(
 ) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let r2 = r.clone();
     let places = tokio::task::spawn_blocking(move || crate::jobs::mirror_pkgs::index_places(&r2))
@@ -313,7 +313,7 @@ pub(crate) async fn mirror_packages(
 ) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let tree = r.tree_dir();
     let (dists, comps, archs) = crate::jobs::mirror_pkgs::tree_index(&tree);
@@ -408,29 +408,31 @@ pub(crate) async fn mirror_packages(
 
 pub(crate) async fn packages_part(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     headers: HeaderMap,
     Path(repo): Path<String>,
     Query(mq): Query<MirrorQ>,
 ) -> Response {
-    match app.engine.repo(&repo) {
-        Ok(r) if r.kind == Kind::Mirror && r.format == "deb" => {
+    // Whether the viewer may read it, before what kind it is: one it
+    // may not is not told apart from one that is not there.
+    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
+        Ok(r) => r,
+        Err(e) => return v.part_err(e),
+    };
+    match r.kind {
+        Kind::Mirror if r.format == "deb" => {
             return mirror_packages(app, v, repo, mq).await;
         }
-        Ok(r) if r.kind == Kind::Mirror && matches!(r.format.as_str(), "rpm" | "arch" | "apk") => {
+        Kind::Mirror if matches!(r.format.as_str(), "rpm" | "arch" | "apk") => {
             return mirror_index_packages(app, v, headers, repo, mq).await;
         }
-        Ok(r) if r.kind == Kind::Mirror => {
+        Kind::Mirror => {
             return msg(false, "A file tree: see Browse.".to_string());
         }
-        Ok(r) if r.kind == Kind::Hosted => return hosted_packages(app, v, r, mq).await,
+        Kind::Hosted => return hosted_packages(app, v, r, mq).await,
         _ => {}
     }
     let limit = 500;
-    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
     let (title, cols, show_size) = catalog_words(&r.format);
     // Filtered before the rows are cut to the limit.
     let (app2, name, q, at) = (app.clone(), repo.clone(), mq.q.clone(), mq.at.clone());
@@ -440,7 +442,7 @@ pub(crate) async fn packages_part(
         .and_then(|x| x.map_err(Error::from));
     let found = match found {
         Ok(f) => f,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let wheres: Vec<(String, bool)> = if cols[2] == "Where" {
         let mut w: Vec<String> = found.iter().map(|f| f.extra.clone()).collect();
@@ -619,7 +621,7 @@ async fn hosted_packages(
 ) -> Response {
     let limit = 500;
     if let Err(e) = app.repo_for(&v.caller, &r.name, Role::Read) {
-        return err_part(e);
+        return v.part_err(e);
     }
     let (_, cols, show_size) = catalog_words(&r.format);
     let (app2, name, q) = (app.clone(), r.name.clone(), mq.q.clone());
@@ -629,7 +631,7 @@ async fn hosted_packages(
         .and_then(|x| x.map_err(Error::from));
     let found = match found {
         Ok(f) => f,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let placed = matches!(r.format.as_str(), "deb" | "rpm");
     let parts: Vec<(String, String, String)> = found

@@ -844,6 +844,22 @@ listings. These pages, the host pages and the listings run no script
 and load nothing from anywhere (their style is in the page); light or
 dark follows the system.
 
+Where the console is reachable by those who install, a public
+repository's address can send a browser to the console's page for it
+instead (the server setting `public_pages`: `own`, the default, keeps
+the page above; `console` sends there, once `console_url` is set, as
+the console's page is at `<console_url>/r/<repo>`). Only a browser's
+GET of the repository's own address (`/ppa/`, asking for HTML first,
+without a query) is sent, with a 302; its files, its indexes, its
+other directories, a label's address, a package tool's request and a
+repository that is not public are answered as before. In the console:
+Server, Addresses, Console.
+
+```sh
+pkgpod settings --public-pages console   # a public repository's address to the console's page
+pkgpod settings --public-pages own       # its own page again
+```
+
 ```sh
 pkgpod host list                                   # hosts, their repositories, their pages
 pkgpod host set pkg.example.org --title "Team packages" --header README.md --footer footer.md
@@ -1710,6 +1726,24 @@ an offline storage, a failed garbage collection, scrub or audit check,
 a webhook whose last delivery failed, a signing key that ends within
 30 days (read again every five minutes at most). Light or dark follows
 the system unless the theme button says otherwise (this browser only).
+
+Who has not logged in reads the public repositories in the console,
+and nothing else, while the server has one (without one, the console
+asks them to log in): the first page lists them; a repository's page
+has its packages, files and versions (each version's changes from the
+one before, by path; comparing versions is for those logged in), how
+to install from it (without publishing or a token, as its own
+address's page says it), a proxy's packages kept and a group's
+members; a package's page and Search (by name or sha256; not files
+inside packages) find what they hold, and files download. Their pages
+name no one who made a version, no upstream (whatever a repository's
+`show_upstream`) or whether it answers, not where an import came from,
+no other repository than public ones, and of a mirror's syncs only how
+the last ended and when the next is (as its host's page does); nothing
+on them changes anything. The top bar has Repositories, the search box
+and Log in, which comes back to the page after. Every other page, a
+repository that is not public and one that is not there ask to log in
+alike; nothing of a session, cookie or CSRF token is made for them.
 
 Its first page (`/`, and `/repos`) lists the repositories you may
 read, with what needs you above them. It filters by kind (a tab each,

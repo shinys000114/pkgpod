@@ -26,6 +26,16 @@
   </form>
   <p class="muted small">Where people and CI jobs reach the console: the CLI's install script and the CI examples name it. {% if console_url.is_empty() %}Not set: they name the address each request came to.{% endif %}</p>
   <div class="result"></div>
+  <form class="inline mt" hx-post="/c/settings/ci" hx-target="next .result">
+    <label for="public-pages">A public repository's address shows a browser</label>
+    <select id="public-pages" name="public_pages">
+      <option value="own"{% if public_pages != "console" %} selected{% endif %}>its own page here</option>
+      <option value="console"{% if public_pages == "console" %} selected{% endif %}>the console's page</option>
+    </select>
+    <button type="submit">Save</button>
+  </form>
+  <p class="muted small">Where a public repository's address sends a browser: its own page here, or the console's page for it, which anyone can read without logging in. The console must be reachable at its public address{% if console_url.is_empty() %}, which is not set yet: until it is, the repository's own page stays{% endif %}. Files, indexes and package tools are never sent anywhere.</p>
+  <div class="result"></div>
   </div>
 </div>
 <div class="card">

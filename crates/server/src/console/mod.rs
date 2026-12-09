@@ -314,6 +314,11 @@ pub struct Shell {
     /// The viewer is an admin of a team: People is in the menu, where
     /// they manage its members.
     pub team_admin: bool,
+    /// The viewer has not logged in ([`AnonOk`]): the top bar has
+    /// Repositories, the search and Log in, nothing else.
+    pub guest: bool,
+    /// Where Log in goes: the login page, and back to this page after.
+    pub login: String,
 }
 
 impl Shell {
@@ -328,6 +333,8 @@ impl Shell {
             version: pkgpod_base::version(),
             attention: Vec::new(),
             team_admin: false,
+            guest: false,
+            login: "/login".into(),
         }
     }
 
@@ -382,26 +389,163 @@ impl FromRequestParts<Arc<App>> for Viewer {
     type Rejection = Response;
 
     async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
-        let sid = api::cookie(&p.headers, api::session_cookie(app, &p.headers))
-            .ok_or_else(|| ToLogin.into_response())?;
-        let (user, csrf) = app
-            .auth
-            .session(&sid)
-            .ok_or_else(|| ToLogin.into_response())?;
+        Viewer::of_session(p, app)
+            .map_err(|r| *r)?
+            .ok_or_else(|| ToLogin.into_response())
+    }
+}
+
+/// A redirect to log in that comes back to `login`'s `next` (a page of
+/// a repository that is not public, or not there, as an anonymous
+/// viewer is answered: the same either way).
+pub struct ToLoginNext(String);
+
+impl IntoResponse for ToLoginNext {
+    fn into_response(self) -> Response {
+        let mut r = Redirect::to(&self.0).into_response();
+        if let Ok(v) = HeaderValue::from_str(&self.0) {
+            r.headers_mut().insert("HX-Redirect", v);
+        }
+        r
+    }
+}
+
+/// The routes a viewer who has not logged in may GET ([`AnonOk`]): the
+/// repositories, a public repository's page and the parts its tabs
+/// load (its packages, files, versions, how to install, a proxy's
+/// packages kept, a group's members), its files' downloads (what the
+/// API's tree and export give anyone too), a package's page, and
+/// search. Every other route asks to log in ([`Viewer`]),
+/// and a handler that takes [`AnonOk`] on a route not here does too.
+pub(crate) const ANON_OK: &[&str] = &[
+    "/",
+    "/repos",
+    "/r/{repo}",
+    "/r/{repo}/packages",
+    "/r/{repo}/tree",
+    "/r/{repo}/versions",
+    "/r/{repo}/use",
+    "/r/{repo}/file",
+    "/r/{repo}/cache",
+    "/r/{repo}/members",
+    "/r/{repo}/p/{*name}",
+    "/search",
+    "/search/rows",
+];
+
+/// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];
+/// else, on a GET, one who has not logged in and reads what anyone
+/// may ([`Caller::anonymous`]): of a route that names a repository,
+/// only a public one (one that is not, or is not there, is answered
+/// alike: log in, then back here); of another, while a repository is
+/// public (none: log in, as before). It makes no session, cookie or
+/// CSRF token.
+pub struct AnonOk(pub Viewer);
+
+impl FromRequestParts<Arc<App>> for AnonOk {
+    type Rejection = Response;
+
+    async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        if let Some(v) = Viewer::of_session(p, app).map_err(|r| *r)? {
+            return Ok(AnonOk(v));
+        }
+        let safe = p.method == axum::http::Method::GET || p.method == axum::http::Method::HEAD;
+        let route = p.extensions.get::<axum::extract::MatchedPath>();
+        if !safe || !route.is_some_and(|m| ANON_OK.contains(&m.as_str())) {
+            return Err(ToLogin.into_response());
+        }
+        let named = route.is_some_and(|m| m.as_str().contains("{repo}"));
+        let repo = match Path::<HashMap<String, String>>::from_request_parts(p, app).await {
+            Ok(Path(m)) => m.get("repo").cloned(),
+            Err(_) => None,
+        };
+        let app2 = app.clone();
+        let open = tokio::task::spawn_blocking(move || match repo {
+            None if named => false,
+            Some(n) => app2
+                .engine
+                .repo(&n)
+                .is_ok_and(|r| crate::serving::visibility(&app2, &r).is_public()),
+            None => app2.engine.repos().is_ok_and(|all| {
+                all.iter()
+                    .any(|r| crate::serving::visibility(&app2, r).is_public())
+            }),
+        })
+        .await
+        .unwrap_or(false);
+        let login = login_href(p);
+        match (open, named) {
+            (true, _) => Ok(AnonOk(Viewer {
+                caller: Caller::anonymous(),
+                s: Shell {
+                    guest: true,
+                    login,
+                    ..Shell::anon()
+                },
+                app: app.clone(),
+                attn: std::sync::OnceLock::new(),
+            })),
+            (false, true) => Err(ToLoginNext(login).into_response()),
+            (false, false) => Err(ToLogin.into_response()),
+        }
+    }
+}
+
+/// The login page's address that comes back to the page asked for
+/// (a part's: the page it is a part of, as htmx says it).
+fn login_href(p: &Parts) -> String {
+    let page = p
+        .headers
+        .get("hx-request")
+        .and(p.headers.get("hx-current-url"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|u| u.split_once("://"))
+        .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()));
+    let here = page
+        .or_else(|| p.uri.path_and_query().map(|x| x.as_str().to_string()))
+        .and_then(|h| local_path(&h))
+        .unwrap_or_else(|| "/".into());
+    format!(
+        "/login?next={}",
+        crate::serving::percent_encode(&here).replace('+', "%2B")
+    )
+}
+
+/// `next` as a place in the console to go back to: a path of its own
+/// (one `/` first, no `\\`, no control character), else none, so that
+/// a link to log in never sends anyone elsewhere.
+pub(crate) fn local_path(next: &str) -> Option<String> {
+    let ok = next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.contains('\\')
+        && !next.chars().any(char::is_control);
+    ok.then(|| next.to_string())
+}
+
+impl Viewer {
+    /// The viewer of a session: none without one (or with one that
+    /// ended); a change without the session's CSRF token is refused.
+    fn of_session(p: &Parts, app: &Arc<App>) -> Result<Option<Viewer>, Box<Response>> {
+        let Some(sid) = api::cookie(&p.headers, api::session_cookie(app, &p.headers)) else {
+            return Ok(None);
+        };
+        let Some((user, csrf)) = app.auth.session(&sid) else {
+            return Ok(None);
+        };
         // Changes need the session's CSRF token (htmx sends it).
         let safe = p.method == axum::http::Method::GET || p.method == axum::http::Method::HEAD;
         if !safe
             && p.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) != Some(csrf.as_str())
         {
-            return Err(err_part(Error::Forbidden(
+            return Err(Box::new(err_part(Error::Forbidden(
                 "missing or wrong X-CSRF-Token; reload the page".into(),
-            )));
+            ))));
         }
         let caller = Caller {
             user: Some(user.clone()),
             scope: None,
         };
-        Ok(Viewer {
+        Ok(Some(Viewer {
             s: Shell {
                 user: user.name.clone(),
                 admin: user.admin,
@@ -411,18 +555,40 @@ impl FromRequestParts<Arc<App>> for Viewer {
             caller,
             app: app.clone(),
             attn: std::sync::OnceLock::new(),
-        })
+        }))
     }
-}
 
-impl Viewer {
     fn who(&self) -> Who {
         Who(self.caller.clone())
     }
+
+    /// The viewer has not logged in ([`AnonOk`]).
+    pub(crate) fn guest(&self) -> bool {
+        self.s.guest
+    }
+
+    /// What a part says of error `e` ([`err_part`]); to a viewer who
+    /// has not logged in, a refusal to read is to log in, then back.
+    pub(crate) fn part_err(&self, e: Error) -> Response {
+        match e {
+            Error::Unauthorized if self.guest() => {
+                ToLoginNext(self.s.login.clone()).into_response()
+            }
+            e => err_part(e),
+        }
+    }
+
     /// The frame of a page of `section`. What needs the viewer is read
     /// (from the database) on the blocking threads, the first time.
-    /// Whether the viewer is an admin of a team is read with it.
+    /// Whether the viewer is an admin of a team is read with it. A
+    /// viewer who has not logged in is shown neither.
     async fn shell(&self, section: &'static str) -> Shell {
+        if self.guest() {
+            return Shell {
+                section,
+                ..self.s.clone()
+            };
+        }
         let (attention, team_admin) = match self.attn.get() {
             Some(a) => a.clone(),
             None => {
@@ -483,6 +649,9 @@ struct ErrorPage {
 /// A page that cannot be shown, said as a page in the console's frame
 /// with the error's status (JSON is for the API's callers).
 fn page_err(s: Shell, e: Error) -> Response {
+    if s.guest && matches!(e, Error::Unauthorized) {
+        return ToLoginNext(s.login).into_response();
+    }
     let st = e.status();
     if st.is_server_error() {
         tracing::error!("{e}");
@@ -536,6 +705,21 @@ fn err_part(e: Error) -> Response {
     // htmx swaps error responses only if told; keep 200 for parts.
     *r.status_mut() = StatusCode::OK;
     r
+}
+
+/// Whether caller `c` is shown where `r` fetches from on a console
+/// page: as [`crate::serving::sees_upstream`] says, and never to a
+/// viewer who has not logged in, whom a public repository's
+/// `show_upstream` would show it there.
+pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
+    !c.is_anonymous() && crate::serving::sees_upstream(app, c, r)
+}
+
+/// Whether caller `c` is shown a job of `r` of `kind` whole on a
+/// console page ([`crate::jobs::whole_to`]): never a viewer who has
+/// not logged in.
+pub(crate) fn whole_to(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo, kind: &str) -> bool {
+    !c.is_anonymous() && crate::jobs::whole_to(app, c, r, kind)
 }
 
 fn json_of<T>(r: Result<Json<T>>) -> Result<T> {
@@ -700,6 +884,83 @@ mod tests {
             });
             assert!(!handler, "{page}");
             assert!(page.contains("</script>\n<script src=\""));
+        }
+    }
+
+    /// The frame of who has not logged in: Repositories, the search and
+    /// Log in (back to the page after), the version and the source; no
+    /// menu of a user, bell, band or CSRF token, whatever the shell
+    /// holds.
+    #[test]
+    fn a_guest_s_frame_logs_in_and_nothing_more() {
+        let s = Shell {
+            guest: true,
+            login: "/login?next=%2Fr%2Fhello".into(),
+            section: "repos",
+            attention: vec![Notice {
+                level: "bad",
+                subject: "disk /srv".into(),
+                text: "is full".into(),
+                href: "/admin/server".into(),
+                action: "See why",
+                wide: true,
+            }],
+            ..Shell::anon()
+        };
+        let page = ErrorPage {
+            s,
+            title: "Nothing here",
+            text: String::new(),
+        }
+        .render()
+        .unwrap();
+        for want in [
+            "<header class=\"top\">",
+            "<a href=\"/\" aria-current=\"page\">Repositories</a>",
+            "<form class=\"top-search\" method=\"get\" action=\"/search\"",
+            "<a class=\"btn small guest-login\" href=\"/login?next=%2Fr%2Fhello\">Log in</a>",
+            &format!("<a href=\"{}\">source</a>", env!("CARGO_PKG_REPOSITORY")),
+            "<body>",
+        ] {
+            assert!(page.contains(want), "{want}: {page}");
+        }
+        for not in [
+            "/activity",
+            "/people",
+            "/admin/",
+            "/account",
+            "class=\"bell\"",
+            "class=\"band",
+            "me-menu",
+            "/logout",
+            "X-CSRF-Token",
+            "disk /srv",
+        ] {
+            assert!(!page.contains(not), "{not}: {page}");
+        }
+    }
+
+    /// Where logging in comes back to: a path of the console's own,
+    /// never another site.
+    #[test]
+    fn login_comes_back_only_to_a_page_here() {
+        for ok in [
+            "/",
+            "/r/hello",
+            "/r/hello?tab=versions&v=2",
+            "/search?q=acme",
+        ] {
+            assert_eq!(local_path(ok).as_deref(), Some(ok));
+        }
+        for bad in [
+            "",
+            "r/hello",
+            "//example.org/",
+            "/\\example.org",
+            "https://example.org/",
+            "/r/hello\nSet-Cookie: x",
+        ] {
+            assert_eq!(local_path(bad), None, "{bad:?}");
         }
     }
 

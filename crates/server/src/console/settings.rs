@@ -651,7 +651,7 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
     let role = crate::serving::role(app, c, &r);
     let can_admin = role == Some(Role::Admin);
     let server_admin = c.is_admin();
-    let sees = crate::serving::sees_upstream(app, c, &r);
+    let sees = sees_upstream(app, c, &r);
     // A group's members as far as the viewer may see them (its admins,
     // who save the form, see them all).
     let mut settings = r.settings.clone();

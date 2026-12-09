@@ -76,6 +76,8 @@ pub(crate) struct UsePart {
     pub(crate) key_url: String,
     /// Its own page, for a public repository: its address.
     pub(crate) public_url: String,
+    /// The viewer has not logged in: no token to make.
+    pub(crate) guest: bool,
 }
 
 #[derive(Template)]
@@ -139,6 +141,14 @@ pub(crate) struct TabQ {
     pub(crate) v: String,
 }
 
+/// Whether a viewer who has not logged in may load `part`, a part of
+/// repository `repo`'s page: its route is one of [`ANON_OK`].
+pub(crate) fn anon_part(repo: &str, part: &str) -> bool {
+    let path = part.split('?').next().unwrap_or_default();
+    path.strip_prefix(&format!("/r/{repo}"))
+        .is_some_and(|rest| ANON_OK.contains(&format!("/r/{{repo}}{rest}").as_str()))
+}
+
 pub(crate) fn host_of(h: &HeaderMap) -> String {
     h.get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -165,7 +175,7 @@ pub(crate) fn stat(label: &str, value: String) -> Stat {
 
 pub(crate) async fn repo_page(
     st: St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     repo: Path<String>,
     q: Query<TabQ>,
     headers: HeaderMap,
@@ -202,6 +212,17 @@ async fn repo_page_of(
         Kind::Proxy => (proxy_stats(&app, &v.caller, &r), proxy_tabs(&r, role_admin)),
         Kind::Group => (group_stats(&app, &v.caller, &r), group_tabs(&r, role_admin)),
     };
+    // A viewer who has not logged in: the tabs whose parts it may load.
+    let tabs: Vec<TabLink> = match v.guest() {
+        true => tabs
+            .into_iter()
+            .filter(|t| anon_part(&r.name, &t.part))
+            .collect(),
+        false => tabs,
+    };
+    if tabs.is_empty() {
+        return Err(Error::Unauthorized);
+    }
     let (app2, name2) = (app.clone(), r.name.clone());
     let downloads = tokio::task::spawn_blocking(move || {
         crate::serving::stats::total(&app2, &name2, 30, None).unwrap_or(0)
@@ -209,7 +230,9 @@ async fn repo_page_of(
     .await
     .unwrap_or(0);
     stats.push(stat("Downloads, 30 days", downloads.to_string()));
-    stats.push(stat("Your role", role.clone()));
+    if !v.guest() {
+        stats.push(stat("Your role", role.clone()));
+    }
     let urls = strs(&info["settings"]["urls"]);
     let routed_hint = urls.is_empty();
     let base = base_url(&app, &r, &urls, &host_of(&headers));
@@ -228,7 +251,8 @@ async fn repo_page_of(
         visibility: crate::serving::visibility(&app, &r).as_str(),
         description: r.setting_str("description").to_string(),
         signed: signing_key(&app, &r).map(|k| k.0).unwrap_or_default(),
-        public_url: if crate::serving::visibility(&app, &r).is_public() {
+        // Not to who has not logged in: where it leads may be this page.
+        public_url: if !v.guest() && crate::serving::visibility(&app, &r).is_public() {
             base
         } else {
             String::new()
@@ -308,7 +332,7 @@ pub(crate) async fn actions_part(
         can_sync: mirror && role >= Some(Role::Write),
         next_run: crate::jobs::next_run(&app, &r).unwrap_or_default(),
         // Where it syncs from, to who may write it.
-        source: if crate::serving::sees_upstream(&app, &v.caller, &r) {
+        source: if sees_upstream(&app, &v.caller, &r) {
             r.setting_str("source").to_string()
         } else {
             String::new()

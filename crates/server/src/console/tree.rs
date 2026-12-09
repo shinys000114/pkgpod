@@ -56,7 +56,7 @@ pub(crate) struct TreeQ {
 
 pub(crate) async fn tree_part(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path(repo): Path<String>,
     Query(q): Query<TreeQ>,
     headers: HeaderMap,
@@ -85,7 +85,7 @@ pub(crate) async fn tree_part(
         Ok(t) => (t, String::new()),
         Err(e) => match app.repo_for(&v.caller, &repo, Role::Read) {
             Ok(_) => (Value::Null, told(e)),
-            Err(_) => return err_part(e),
+            Err(_) => return v.part_err(e),
         },
     };
     let path = q.path.trim_matches('/').to_string();
@@ -205,14 +205,14 @@ pub(crate) struct FileQ {
 /// always as an attachment, never shown on the console's origin.
 pub(crate) async fn file_download(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path(repo): Path<String>,
     Query(q): Query<FileQ>,
     req: Request,
 ) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let (app2, r2, q2) = (app.clone(), r.clone(), (q.path.clone(), q.version.clone()));
     let found = tokio::task::spawn_blocking(

@@ -668,6 +668,9 @@ pub(crate) struct ServerPage {
     /// The settings it is made with ("": not set).
     pub(crate) console_url: String,
     pub(crate) ci_action: String,
+    /// Where a public repository's address sends a browser: its own
+    /// page ("own") or the console's ("console").
+    pub(crate) public_pages: String,
     pub(crate) trust_prefill: String,
     pub(crate) hook_prefill: String,
     pub(crate) hooks: Vec<HookRow>,
@@ -1190,6 +1193,9 @@ pub(crate) async fn server_tab_page(
         as_user: true,
         console_url: crate::ops::cli_dl::console_url(&app).unwrap_or_default(),
         ci_action: crate::ops::cli_dl::ci_action(&app).unwrap_or_default(),
+        public_pages: crate::ops::settings::PUBLIC_PAGES
+            .text(&app.db)
+            .unwrap_or_else(|| "own".into()),
         ci_example: if publishing {
             // For the first rule's repository, or a hosted one.
             let rules = crate::auth::oidc::rules(&app).unwrap_or_default();

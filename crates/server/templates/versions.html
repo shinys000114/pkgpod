@@ -1,17 +1,17 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% import "ver_macros.html" as vm %}
 <div class="bar r-vbar">
-  <button type="button" class="btn small ver-compare" data-repo="{{ repo }}" disabled title="Tick two versions to compare them, or one to see it against the current">Compare the ticked</button>
+  {% if !guest %}<button type="button" class="btn small ver-compare" data-repo="{{ repo }}" disabled title="Tick two versions to compare them, or one to see it against the current">Compare the ticked</button>{% endif %}
   {% if !path.is_empty() %}<span class="kind">Label path: {{ path }}</span>{% endif %}
 </div>
 <div class="vers">
 {% for v in rows %}<div class="ver vrow{% if v.on %} on{% endif %}{% if v.detached %} detached{% endif %}">
-  <span class="n"><input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}">{% if graph %}<span class="lanes" aria-hidden="true">{% for c in v.lanes %}<i>{% if c.up %}<b class="u"></b>{% endif %}{% if c.down %}<b class="d"></b>{% endif %}{% if c.left %}<b class="l"></b>{% endif %}{% if c.right %}<b class="r"></b>{% endif %}{% if c.dot %}<b class="o"></b>{% endif %}</i>{% endfor %}</span>{% endif %}<a class="vsel" href="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}" hx-get="/r/{{ repo }}/versions?v={{ v.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}"{% if v.on %} aria-current="true"{% endif %}>v{{ v.seq }}</a></span>
+  <span class="n">{% if !guest %}<input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}">{% endif %}{% if graph %}<span class="lanes" aria-hidden="true">{% for c in v.lanes %}<i>{% if c.up %}<b class="u"></b>{% endif %}{% if c.down %}<b class="d"></b>{% endif %}{% if c.left %}<b class="l"></b>{% endif %}{% if c.right %}<b class="r"></b>{% endif %}{% if c.dot %}<b class="o"></b>{% endif %}</i>{% endfor %}</span>{% endif %}<a class="vsel" href="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}" hx-get="/r/{{ repo }}/versions?v={{ v.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}"{% if v.on %} aria-current="true"{% endif %}>v{{ v.seq }}</a></span>
   <div class="vtext">{{ v.summary }}{% if v.current %} <span class="lbl now">current</span>{% endif %}{% if v.detached %} <span class="lbl off">not current</span>{% endif %}{% for c in v.chips %} <button type="button" class="lbl" data-pop="pop-lbl-{{ v.seq }}-{{ loop.index }}" aria-haspopup="dialog" aria-expanded="false">{{ c.name }}</button>{% endfor %}
     <span class="who">{% if !v.actor.is_empty() %}{{ v.actor }}, {% endif %}{{ v.when }}</span>
     {% if !v.provenance.is_empty() %}<span class="who mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</span>{% endif %}
   </div>
-  <div class="va">{% if let Some(p) = v.parent %}<button class="btn small" type="button" hx-get="/r/{{ repo }}/diff?from={{ p }}&amp;to={{ v.seq }}" hx-target="#ver-result" title="What it changed from v{{ p }}">Compare</button>{% endif %}{% if can_admin && !mirror && !v.current && !v.detached %}<button class="btn small" type="button" data-modal="m-plan" hx-post="/c/r/{{ repo }}/rollback" hx-vals='{"version": "{{ v.seq }}"}' hx-target="#m-plan-result">Go back to this</button>{% endif %}</div>
+  <div class="va">{% if let Some(p) = v.parent %}{% if !guest %}<button class="btn small" type="button" hx-get="/r/{{ repo }}/diff?from={{ p }}&amp;to={{ v.seq }}" hx-target="#ver-result" title="What it changed from v{{ p }}">Compare</button>{% endif %}{% endif %}{% if can_admin && !mirror && !v.current && !v.detached %}<button class="btn small" type="button" data-modal="m-plan" hx-post="/c/r/{{ repo }}/rollback" hx-vals='{"version": "{{ v.seq }}"}' hx-target="#m-plan-result">Go back to this</button>{% endif %}</div>
   {% for c in v.chips %}<div class="pop lbl-pop" id="pop-lbl-{{ v.seq }}-{{ loop.index }}" role="dialog" aria-label="Label {{ c.name }}" hidden>
     <p><b>{{ c.name }}</b> {% if c.kind == "rolling" %}follows the current version, now v{{ c.seq }}{% else %}is v{{ c.seq }}{% endif %}, {{ c.set }}.{% if c.protected %} It is protected.{% endif %}</p>
     {% if !c.note.is_empty() %}<p class="hint">{{ c.note }}</p>{% endif %}
@@ -62,7 +62,7 @@
     </div>
     {% endif %}
     <div class="ver-acts">
-      {% if !d.others.is_empty() %}<form class="inline" hx-get="/r/{{ repo }}/diff" hx-target="#ver-result">
+      {% if !guest && !d.others.is_empty() %}<form class="inline" hx-get="/r/{{ repo }}/diff" hx-target="#ver-result">
         <input type="hidden" name="to" value="{{ d.seq }}">
         <label class="muted small" for="ver-with">Compare with</label>
         <select id="ver-with" name="from">{% for (n, first) in d.others %}<option value="{{ n }}"{% if first %} selected{% endif %}>@{{ n }}</option>{% endfor %}</select>

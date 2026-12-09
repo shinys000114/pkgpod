@@ -124,6 +124,36 @@ pub static CONSOLE_URL: Setting = Setting {
     about: "The console's and API's public address (https://pkg.example.org): named in the CLI's install script and download and in CI examples instead of the address a request names; when not set, as each request names it.",
 };
 
+pub static PUBLIC_PAGES: Setting = Setting {
+    name: "public_pages",
+    kind: Kind::Text(check_public_pages),
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "Where a public repository's address sends a browser: its own page here (own, the default), or the console's page for it (console; the console must be reachable at console_url, and is only where console_url is set).",
+};
+
+/// A value of `public_pages`: `own` or `console`.
+fn check_public_pages(v: &str) -> Result<String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        p @ ("own" | "console") => Ok(p.to_string()),
+        _ => Err(Error::Invalid(format!(
+            "public_pages {:?}: own (its own page) or console (the console's)",
+            v.trim()
+        ))),
+    }
+}
+
+/// Whether a public repository's address sends a browser to the
+/// console's page for it ([`PUBLIC_PAGES`]): where it is set so and
+/// the console's address is set too.
+pub fn public_pages_console(db: &Db) -> Option<String> {
+    match PUBLIC_PAGES.text(db).as_deref() {
+        Some("console") => CONSOLE_URL.text(db),
+        _ => None,
+    }
+}
+
 pub static CI_ACTION: Setting = Setting {
     name: "ci_action",
     kind: Kind::Text(crate::ops::cli_dl::check_ci_action),
@@ -256,6 +286,7 @@ pub static LIST: &[&Setting] = &[
     &AUDIT_DAYS,
     &SCHEDULES_PAUSED,
     &CONSOLE_URL,
+    &PUBLIC_PAGES,
     &CI_ACTION,
     &UPSTREAM_ALLOW,
     &EGRESS_PROXY,
@@ -532,6 +563,33 @@ mod tests {
         assert_eq!(api_names(), api().map(|s| s.name).collect::<Vec<_>>());
         assert!(!DEFAULT_KEY.api && DEFAULT_KEY.dump);
         assert!(find("console_logged_in").is_none());
+    }
+
+    /// Where a public repository's address sends a browser: its own
+    /// page by default; the console's only where both settings say so.
+    #[test]
+    fn public_pages_go_to_the_console_only_where_it_is_set() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("pkgpod.db")).unwrap();
+        crate::schema::migrate(&db).unwrap();
+        let input = |v: &str| PUBLIC_PAGES.input(&Val::Text(v.into()));
+        assert_eq!(input(" Console ").unwrap().as_deref(), Some("console"));
+        assert_eq!(input("own").unwrap().as_deref(), Some("own"));
+        assert_eq!(input("").unwrap(), None);
+        assert!(input("https://pkg.example.org").is_err());
+        assert_eq!(public_pages_console(&db), None);
+        let set = |s: &Setting, v: &str| {
+            crate::auth::keys::set_setting(&db, s.name, Some(v)).unwrap();
+        };
+        set(&PUBLIC_PAGES, "console");
+        assert_eq!(public_pages_console(&db), None, "no console_url");
+        set(&CONSOLE_URL, "https://pkg.example.org");
+        assert_eq!(
+            public_pages_console(&db).as_deref(),
+            Some("https://pkg.example.org")
+        );
+        set(&PUBLIC_PAGES, "own");
+        assert_eq!(public_pages_console(&db), None);
     }
 
     /// A row no setting of this build names is told of, by name; the

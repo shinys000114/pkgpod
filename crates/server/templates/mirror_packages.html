@@ -14,7 +14,7 @@
 {% if !note.is_empty() %}<p class="empty-hint">{{ note }}</p>
 {% else if rows.is_empty() %}<p class="empty-hint">No package matches.</p>
 {% else %}
-<form hx-post="/c/r/{{ repo }}/promote" hx-target="#mpk-result">
+{% if !targets.is_empty() %}<form hx-post="/c/r/{{ repo }}/promote" hx-target="#mpk-result">{% endif %}
 <input type="hidden" name="dist" value="{{ dist }}">
 <input type="hidden" name="component" value="{{ comp }}">
 <input type="hidden" name="arch" value="{{ arch }}">
@@ -38,6 +38,6 @@
   </details>
 </div>
 {% endif %}
-</form>
+{% if !targets.is_empty() %}</form>{% endif %}
 <div id="mpk-result" class="results"></div>
 {% endif %}

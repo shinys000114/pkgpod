@@ -172,7 +172,7 @@ pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String
             let whole = app
                 .engine
                 .repo(&repo)
-                .is_ok_and(|r| crate::jobs::whole_to(app, &c, &r, &j.kind));
+                .is_ok_and(|r| whole_to(app, &c, &r, &j.kind));
             live_job(app, j, whole)
         });
         Ok(JobsPart {
@@ -483,7 +483,7 @@ fn sync_log(
         }
     };
     let mut facts: Vec<(&'static str, String)> = Vec::new();
-    if sync && crate::serving::sees_upstream(app, c, r) {
+    if sync && sees_upstream(app, c, r) {
         let source = r.setting_str("source").trim().to_string();
         if !source.is_empty() {
             facts.push(("Upstream", source));
@@ -551,7 +551,7 @@ pub(crate) async fn job_log(
             let (j, r) = api::job_for(app, &c, id, Role::Read)?;
             // A server's own job has no mirror: its log as any job's.
             let Some(r) = r else { return Ok(None) };
-            let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
+            let whole = whole_to(app, &c, &r, &j.kind);
             let log = if whole {
                 crate::jobs::log_tail(app, id, PAGE_LOG)
             } else {

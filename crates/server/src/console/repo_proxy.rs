@@ -130,7 +130,7 @@ pub(crate) fn proxy_page(
 ) -> Response {
     let now = pkgpod_base::now();
     let role = crate::serving::role(app, c, r);
-    let sees = crate::serving::sees_upstream(app, c, r);
+    let sees = sees_upstream(app, c, r);
     let upstream = match sees {
         true => crate::serving::proxy::upstream_host(r),
         false => String::new(),
@@ -176,7 +176,12 @@ pub(crate) fn proxy_page(
         can_admin: role == Some(Role::Admin),
         offline: r.setting_bool("offline"),
         upstream,
-        failing: failing_of(app, r, now),
+        // Why it fails, in words of its upstream: not to who has not
+        // logged in.
+        failing: match c.is_anonymous() {
+            true => None,
+            false => failing_of(app, r, now),
+        },
         sees,
         h,
     })
@@ -221,7 +226,7 @@ pub(crate) struct CacheQ {
 
 pub(crate) async fn cache_part(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path(repo): Path<String>,
     Query(q): Query<CacheQ>,
 ) -> Response {
@@ -300,7 +305,7 @@ pub(crate) fn cache_view(
 ) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     let (files, _) = app.engine.cache_size(&repo).unwrap_or_default();
     // A package's name or a path, anywhere in it.
@@ -476,7 +481,7 @@ pub(crate) async fn requests_part(State(app): St, v: Viewer, Path(repo): Path<St
     if r.kind != Kind::Proxy {
         return err_part(Error::Invalid(format!("{repo} is not a proxy")));
     }
-    if !crate::serving::sees_upstream(&app, &v.caller, &r) {
+    if !sees_upstream(&app, &v.caller, &r) {
         return err_part(Error::Forbidden(
             "its requests are shown to those who may see its upstream".into(),
         ));

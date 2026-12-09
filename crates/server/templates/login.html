@@ -7,6 +7,7 @@
   <h1>Log in</h1>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
   <label class="field"><span>User</span><input name="user" autocomplete="username" required autofocus></label>
   <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
   <button type="submit">Log in</button>

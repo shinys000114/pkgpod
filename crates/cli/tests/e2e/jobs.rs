@@ -3603,8 +3603,10 @@ fn mirror_schedules_on_one_page() {
 
 /// D6: who made a version, who started a job, and an import's summary
 /// and log are shown to logged-in readers. An anonymous reader of a
-/// public repository is given none of them by the API, and the console
-/// asks it to log in; a logged-in reader is shown all of them.
+/// public repository is given none of them by the API; the console
+/// shows it the versions without them or where the import came from,
+/// and asks it to log in for the jobs; a logged-in reader is shown all
+/// of them.
 #[test]
 fn d6_actor_and_import_log_shown_to_logged_in_readers() {
     let s = Server::start();
@@ -3638,9 +3640,15 @@ fn d6_actor_and_import_log_shown_to_logged_in_readers() {
     let shown = (&job["actor"], &job["summary"], &job["log"]);
     assert_eq!(shown, (&json!(""), &json!(hidden), &json!("")), "{job}");
     assert_eq!(get(&api(&format!("/jobs/{id}/log")), None).0, 401);
-    for p in ["/r/copy/versions", "/r/copy/jobs", &format!("/jobs/{id}")] {
+    for p in ["/r/copy/jobs", &format!("/jobs/{id}")] {
         let (_, body) = get(&format!("{}{p}", s.api), None);
         assert!(body.contains("action=\"/login\""), "{p}: {body}");
+    }
+    let (st, part) = get(&format!("{}/r/copy/versions", s.api), None);
+    assert_eq!(st, 200, "{part}");
+    assert!(part.contains(">imported 1 file(s)<"), "{part}");
+    for x in [">admin<", "/src/", "/jobs/"] {
+        assert!(!part.contains(x), "{x}: {part}");
     }
 
     // A logged-in reader: all of it.

@@ -99,7 +99,7 @@ fn group_failing(app: &App, c: &Caller, g: &RepoInfo) -> Option<GroupFailing> {
     let seen = |m: &str| crate::serving::group::sees_member(app, c, g, m);
     let reach = |p: &RepoInfo| {
         let host = crate::serving::proxy::upstream_host(p);
-        match crate::serving::sees_upstream(app, c, p) && !host.is_empty() {
+        match sees_upstream(app, c, p) && !host.is_empty() {
             true => host,
             false => "its upstream".into(),
         }
@@ -172,7 +172,11 @@ pub(crate) fn group_page(app: &App, c: &Caller, s: Shell, h: RepoHead, r: &RepoI
         s,
         what,
         count,
-        failing: group_failing(app, c, r),
+        // Which members fail, and why: not to who has not logged in.
+        failing: match c.is_anonymous() {
+            true => None,
+            false => group_failing(app, c, r),
+        },
         h,
     })
 }
@@ -278,19 +282,20 @@ fn member_state(app: &App, c: &Caller, m: &RepoInfo, now: i64) -> Sentence {
     }
 }
 
-pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
+pub(crate) async fn members_part(
+    State(app): St,
+    AnonOk(v): AnonOk,
+    Path(repo): Path<String>,
+) -> Response {
     let (app2, c) = (app.clone(), v.caller.clone());
-    api::blocking(&app, move |_| Ok(members_view(&app2, &c, &repo)))
+    api::blocking(&app, move |_| members_view(&app2, &c, &repo))
         .await
-        .unwrap_or_else(err_part)
+        .unwrap_or_else(|e| v.part_err(e))
 }
 
 /// Group `repo`'s Members part, as `c` is shown it. Blocking.
-fn members_view(app: &App, c: &Caller, repo: &str) -> Response {
-    let g = match app.repo_for(c, repo, Role::Read) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
+fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
+    let g = app.repo_for(c, repo, Role::Read)?;
     let now = pkgpod_base::now();
     let can_admin = crate::serving::role(app, c, &g) == Some(Role::Admin);
     let listed = g.setting_list("members");
@@ -404,16 +409,17 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Response {
         (false, true, None) => "This address takes no uploads.".into(),
         _ => String::new(),
     };
-    render(&MembersPart {
+    Ok(render(&MembersPart {
         repo: g.name.clone(),
-        lookup: crate::serving::group::names_packages(&g),
+        // Where a name would come from is for who has logged in.
+        lookup: !c.is_anonymous() && crate::serving::group::names_packages(&g),
         rows,
         hidden: hidden_words,
         can_admin,
         whys,
         deploy: choices,
         deploy_said,
-    })
+    }))
 }
 
 /// Where uploads through group `g` may go, as its admin picks it, with

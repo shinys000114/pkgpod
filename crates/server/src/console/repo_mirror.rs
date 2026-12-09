@@ -398,7 +398,7 @@ fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
     let role = crate::serving::role(app, c, r);
     let can_sync = role >= Some(Role::Write);
     let can_admin = role >= Some(Role::Admin);
-    let sees = crate::serving::sees_upstream(app, c, r);
+    let sees = sees_upstream(app, c, r);
     let source = r.setting_str("source").trim().to_string();
     // What it copies: the upstream to who may see it.
     let what = match (
@@ -454,7 +454,7 @@ fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
     let mut running = None;
     let mut failed = false;
     let notice = last.as_ref().and_then(|j| {
-        let whole = crate::jobs::whole_to(app, c, r, &j.kind);
+        let whole = whole_to(app, c, r, &j.kind);
         let started = j.started.unwrap_or(j.created);
         match j.state.as_str() {
             "running" | "queued" => {
@@ -553,6 +553,12 @@ fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
             }
         }
     });
+    // Who has not logged in is told what it is and how to install from
+    // it, not how its syncs go: no notice, no sync to follow.
+    let (running, notice, failed) = match c.is_anonymous() {
+        true => (None, None, false),
+        false => (running, notice, failed),
+    };
     (
         MirrorView {
             what,

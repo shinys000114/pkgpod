@@ -24,7 +24,7 @@
   {% for c in chips %}{% if c.value.is_empty() %}<span class="sf"><button type="button" class="btn small" data-pop="{{ c.id }}" aria-haspopup="true" aria-expanded="false">{{ c.label }}: any ▾</button><span class="pop" id="{{ c.id }}" hidden>{% for (t, href) in c.options %}<a href="{{ href }}">{{ t }}</a>{% endfor %}{% if c.options.is_empty() %}<span class="hint">None to choose</span>{% endif %}</span></span>
   {% else %}<a class="btn small on" href="{{ c.remove }}" title="Remove this filter">{{ c.label }}: {{ c.value }} ✕</a>
   {% endif %}{% endfor %}
-  <a class="btn small{% if files %} on{% endif %}" href="{{ toggle }}" aria-pressed="{% if files %}true{% else %}false{% endif %}">Files inside packages{% if files %} ✕{% endif %}</a>
+  {% if !s.guest %}<a class="btn small{% if files %} on{% endif %}" href="{{ toggle }}" aria-pressed="{% if files %}true{% else %}false{% endif %}">Files inside packages{% if files %} ✕{% endif %}</a>{% endif %}
   {% if !clear.is_empty() %}<a href="{{ clear }}">Clear</a>{% endif %}
 </div>
 {% if files %}

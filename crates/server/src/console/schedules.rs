@@ -712,7 +712,8 @@ pub(crate) async fn settings_save_ci(
     v: Viewer,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    // Only what the form sent: the console's address and the action's
+    // Only what the form sent: the console's address (and where a
+    // public repository's address sends a browser) and the action's
     // place are set in different places.
     let sent = |k: &str| {
         form.iter()
@@ -722,6 +723,7 @@ pub(crate) async fn settings_save_ci(
     let req = Change(
         [
             (&settings::CONSOLE_URL, sent("console_url")),
+            (&settings::PUBLIC_PAGES, sent("public_pages")),
             (&settings::CI_ACTION, sent("ci_action")),
         ]
         .into_iter()

@@ -1859,7 +1859,7 @@ pub(crate) fn use_lines(
         }
         usage.push(UseLine {
             label: "Note".into(),
-            text: if r.kind == Kind::Proxy && crate::serving::sees_upstream(app, caller, r) {
+            text: if r.kind == Kind::Proxy && sees_upstream(app, caller, r) {
                 format!(
                     "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\nPublish to a hosted repository; this proxy's Packages tab lists what is kept, to pin or remove.",
                     r.setting_str("upstream")
@@ -1950,7 +1950,12 @@ pub(crate) fn use_render(
     } else {
         places.first().cloned().unwrap_or_default()
     };
-    let mut usage = use_lines(app, caller, r, &urls, host, &place);
+    // Who has not logged in is told what its root page tells anyone:
+    // no publishing, no token, no note on what it reads from.
+    let mut usage = match caller.is_anonymous() {
+        true => reader_lines(app, caller, r, &urls, host, &place),
+        false => use_lines(app, caller, r, &urls, host, &place),
+    };
     // Pin a snapshot: the time or label asked for, else the current
     // version's time.
     let asked = Some(at.trim()).filter(|a| !a.is_empty());
@@ -2028,7 +2033,8 @@ pub(crate) fn use_render(
         ways,
         aside,
         key: signing_key(app, r),
-        public_url: if crate::serving::visibility(app, r).is_public() {
+        guest: caller.is_anonymous(),
+        public_url: if !caller.is_anonymous() && crate::serving::visibility(app, r).is_public() {
             base_url(app, r, &urls, host)
         } else {
             String::new()
@@ -2068,14 +2074,14 @@ pub(crate) fn signing_key(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<(Str
 
 pub(crate) async fn use_part(
     State(app): St,
-    v: Viewer,
+    AnonOk(v): AnonOk,
     Path(repo): Path<String>,
     Query(q): Query<UseQ>,
     headers: HeaderMap,
 ) -> Response {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return err_part(e),
+        Err(e) => return v.part_err(e),
     };
     use_render(
         &app,
