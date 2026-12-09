@@ -66,6 +66,12 @@ scripts see (each is described below):
   with what needs you above it; there is no Overview page.
 - An RPM, Arch, Alpine or files mirror has no `lag_alert_hours` (the
   lag watch asks deb mirrors' upstreams alone): naming it is refused.
+- A repository's status (`GET /api/v1/repos/<repo>/status`) counts
+  `packages` by name, as the console does (one package in 22 files is
+  1; a mirror's and a group's are null), and gives what it counted
+  before apart as `files` (a mirror's: the pool files its last good
+  sync counted). `GET /api/v1/schedules` gives each mirror's last good
+  sync's end as `synced`.
 
 Formats:
 
@@ -80,7 +86,9 @@ Formats:
   `label` `none` leaves the field out);
   mirrors over HTTP (the dists named, signature checked) or
   rsync, optionally re-signed with your key, packages promoted from
-  them. Uploads are held to dpkg's rules for `Package`, `Version` and
+  them (an index a promote or an import cannot read is named by its
+  path in the mirror or the source, never where the server keeps it).
+  Uploads are held to dpkg's rules for `Package`, `Version` and
   `Architecture` (a refusal names the field and the rule); copy, move
   and promote check the target dist's architectures as uploads do, and
   `dist-set` refuses architectures that would leave packages of the
@@ -137,7 +145,7 @@ Formats:
   Release has an Origin or a Label: one made with urls gets its name
   as origin unless given one, and `repo show` and the doctor warn of
   one with urls where a dist's Release has neither, its own fields or
-  the repository's, naming the dists; How to use pins such a dist at
+  the repository's, naming the dists; How to install pins such a dist at
   the time's address). At a snapshot address (a label's,
   a number's, a time's) a version's dist Release files are served
   without `Valid-Until` and signed by the repository's key as it is
@@ -668,7 +676,9 @@ band under it. Its first page, `/` (and `/repos`), lists the
 repositories by kind and format, each with its state in a sentence (a
 mirror's last sync and how far behind it is, why one failed in plain
 words; whether a proxy is used or its upstream does not answer; what a
-group reads, in order) and its address to copy, under what needs you
+group reads, in order; a schedule said by when it runs, as on every
+page, its cron its title), its packages counted by name and its
+address to copy, under what needs you
 (a failed sync, a failing proxy, a token ending within a week; for
 server admins failed upkeep and webhooks); an empty server offers the
 four ways to start instead.
@@ -677,7 +687,9 @@ Each repository has one page by its kind. Its head says what it is (a
 hosted one's description, what a mirror copies and how often, what a
 proxy caches, which repositories a group reads) and who may install
 from it; How to install, Upload and More changes… (the format's
-operations, import, promote) open in drawers. Its tabs: Packages
+operations, import, promote) open in drawers. How to install has the
+commands first, then a token where uploads or a repository that is not
+public need one, never as the primary button. Its tabs: Packages
 (Files for a files repository), with a selection to copy to another
 repository, move to another release (deb) or remove, which says the
 version it makes and offers Undo; Versions, with labels (each with its
@@ -685,7 +697,8 @@ pinned address) and Go back to this; a mirror's Syncs, each with its
 result in plain words and its log in a drawer (what it fetched, what
 clients get now, Allow these and sync again), Sync now off while one
 runs, with Stop, and the page following a running sync; a proxy's
-Packages (what is kept, by name, with pin, unpin, evict and fetch now)
+Packages (Files for a files proxy: what is kept, by name, with pin,
+unpin, evict and fetch now)
 and Requests (its last 100 requests to the upstream since the server
 started, to those shown the upstream); a group's Members, moved up or
 down where the engine takes the order, where uploads through it go,
@@ -699,29 +712,57 @@ many would go, an upstream's password is set, replaced or removed
 there and never shown, and grants change in place. A package has a
 page (`/r/<repo>/p/<name>`): its install line, its files, its versions
 here, for deb what it depends on and what depends on it, and the same
-package in the repositories you read, with how it got there.
+package in the repositories you read, with how it got there (a
+version loaded from a dump says it was imported from one, and when).
+A deb mirror's Packages tab, How to install, search by name and a
+package's Depends and Used by read a listing of its packages made once
+as each sync ends, not its indexes in the request. A files
+repository's changes are listed by path (by folder when many), its
+folders have no size, and a files proxy speaks of files. Tables break
+names at their parts (`/`, `-`, `_`, `.`), not inside words; removing
+a file of the tree, a token, a storage, a trust rule or rights on
+every repository is a Remove… link, not a red button.
 
 A new repository is four questions (what it holds, where its packages
 come from, which upstream or members, its name and who may read it),
-with Debian, Ubuntu and Ubuntu ports mirrors and the formats'
-registries to pick, and a team's set at once (a hosted repository, a
-proxy and a group reading both; none is left made when one fails).
+with Debian, Ubuntu and Ubuntu ports mirrors and the formats' registries
+to pick, and a team's set at once (a hosted repository, a proxy and a
+group reading both; none is left made when one fails); a group's members
+to pick say who reads each, as a group is no more open than any of them.
+Settings and New say the address a repository without one is reached at
+as the serving listener is bound: a host page's that lists it (over the
+scheme that host is reached with: its own address's, else
+`console_url`'s for a host behind the same proxy, else its listener's),
+else the listener's own, the loopback said to be on this machine alone,
+alike to every reader (How to install, home and `mirrors.json` give the
+same), with what to do of it to who may give the repository an address.
 Search lists a package name once with where it is found, filtered by
 format, kind and repository (`GET /api/v1/search` takes `format=` and
 `kind=`), goes to the file a sha256 names, and finds the deb packages
-that hold a path. Activity (`/activity`) has what runs now, what comes
-in the next 24 hours and what happened, by repository, kind and who;
-others than server admins see only the repositories they read, and no
-sign-ins, people or server settings. People (`/people`) lists people,
-teams and tokens, each with what it can do in each repository and why;
-it invites, makes a token (shown once) and lets team admins manage
-their teams. Server is in sections: Health (the checks that need you),
-Addresses (with each host's `mirrors.json`), Signing keys (a running
-rotation, with Cancel rotation), Storage (disk use by repository, and
-upkeep: cleanup, a full check and a backup, which run as the server's
-own jobs, `POST /api/v1/check` and `POST /api/v1/backup`, a backup
-into a new dated directory under `backup_dir`), Webhooks and
-publishing, Jobs, Logs and the audit log.
+that hold a path; who reads a group finds what its members have, in the
+group, also of a member they may not read themselves (not named).
+Activity (`/activity`) has what runs now, what comes in the next 24
+hours and what happened, by repository, kind and who; others than server
+admins see only the repositories they read, and no sign-ins, people or
+server settings; it reads what was done to the repositories they change
+at once, the newest 400 rows. People (`/people`) lists people, teams and
+tokens, each with what it can do in each repository and why, in one
+clause (a token for paths of a files repository uploads there: Upload to
+monthly/; one that may upload reads a proxy, which is read only); it
+invites, makes a token (shown once), takes server admin away by a quiet
+Remove…, and lets team admins manage their teams; a token deleted is
+audited as its owner's, an admin's delete of another's too. Server is in
+sections: Health (the checks that need you; an error logged needs you
+while another check is bad or for 10 minutes after the last, then is
+said as past, `1 error at 17:52, cleared`), Addresses (with each host's
+`mirrors.json`), Signing keys (a running rotation, with Cancel
+rotation), Storage (disk use by repository, counted in the background
+and shown when it ends, the last count kept until Count again; one that
+failed says why and is counted again when asked, not while the page
+waits for it; and upkeep: cleanup, a full check and a backup, which run
+as the server's own jobs, `POST /api/v1/check` and `POST
+/api/v1/backup`, a backup into a new dated directory under
+`backup_dir`), Webhooks and publishing, Jobs, Logs and the audit log.
 
 A public repository's pages (the list, its page, its packages, How to
 install, search) are read without logging in, with no one's name, no
@@ -745,7 +786,9 @@ page can set in its place.
 
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
---export-secret-keys --armor` writes them, with their passphrase) and
+--export-secret-keys --armor` writes them, with their passphrase; a
+key without one whose elliptic-curve secret gpg wrote zero-padded, as
+it does one key in 256 or so, is read too) and
 kept in `<data_dir>/keys`; signing (InRelease, Release.gpg,
 repomd.xml.asc, pacman signatures) and checking upstream signatures run
 in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
@@ -1031,6 +1074,12 @@ Operations:
   several names once, as far as 262 144 such files are remembered; a
   versioned mirror's files are not, for the store's name alone),
   walked at most once a day, past the sync's slot, one walk at a time.
+  A mirror's last good sync is kept with its repository (`repos.synced`,
+  and in its dump), not read from its jobs, which are pruned after
+  `jobs_days`: `mirrors.json`, a repository's status, the mirror gauges
+  of `/metrics` and `pkgpod schedule list` say it, and a mirror is
+  said never synced only where its tree serves nothing. Its state
+  directory goes with the repository.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its
@@ -1072,8 +1121,9 @@ Operations:
   downloads <repo>`, `GET /api/v1/repos/<repo>/downloads`, and the
   console's repository and package pages show them.
 - A repository's status (`pkgpod status <repo> [--package]`, `GET
-  /api/v1/repos/<repo>/status`): its version, packages, downloads, a
-  mirror's last sync, a package's latest version in the format's order.
+  /api/v1/repos/<repo>/status`): its version, packages by name and its
+  files apart, downloads, a mirror's last sync, a package's latest
+  version in the format's order.
 - SVG badges at `/.well-known/pkgpod/badges/<repo>/<kind>.svg` on every
   serving listener (status, version, downloads, packages): open for
   public repositories; an internal or private one's need its badge
