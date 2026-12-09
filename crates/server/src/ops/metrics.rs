@@ -131,17 +131,44 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         server(&mut o, app)?;
         process(&mut o, Path::new("/proc/self"), Path::new(CGROUP));
     }
+    // As the status API says them: the last good sync as what each
+    // serves says, not its jobs (pruned, and not in a dump).
+    let mut syncs = Vec::new();
+    for r in repos.iter().filter(|r| r.kind == Kind::Mirror) {
+        let st = crate::serving::mirrors::SyncState::of(app, r)?;
+        syncs.push((r.name.as_str(), st.ok(), st.good));
+    }
+    // As the status API counts them: packages by name (one in 22 files
+    // is 1), files apart; a mirror the pool files its last good sync
+    // counted, a group nothing of its own.
+    let mut files = Vec::new();
     o.help(
         "pkgpod_repository_packages",
         "gauge",
-        "Catalog rows (package versions, files, tags) of the current version.",
+        "Packages (names: images, a files repository's file names) of the current version.",
     );
     for r in &repos {
-        o.line(
-            "pkgpod_repository_packages",
-            &[("repo", &r.name)],
-            counts.get(&r.name).copied().unwrap_or(0),
-        );
+        let (names, rows) = counts.get(&r.name).copied().unwrap_or((0, 0));
+        match r.kind {
+            Kind::Group => {}
+            Kind::Mirror => {
+                let kept = syncs.iter().find(|s| s.0 == r.name);
+                let n = kept.and_then(|s| s.2.as_ref()?.files);
+                files.extend(n.map(|n| (r.name.as_str(), n)));
+            }
+            _ => {
+                o.line("pkgpod_repository_packages", &[("repo", &r.name)], names);
+                files.push((r.name.as_str(), rows));
+            }
+        }
+    }
+    o.help(
+        "pkgpod_repository_files",
+        "gauge",
+        "Files of the current version (a package in several files counts each); a mirror's, those its last good sync counted.",
+    );
+    for (name, n) in &files {
+        o.line("pkgpod_repository_files", &[("repo", name)], n);
     }
     o.help(
         "pkgpod_repository_version",
@@ -167,13 +194,6 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
             t,
         );
     }
-    // As the status API says them: the last good sync as what each
-    // serves says, not its jobs (pruned, and not in a dump).
-    let mut syncs = Vec::new();
-    for r in repos.iter().filter(|r| r.kind == Kind::Mirror) {
-        let st = crate::serving::mirrors::SyncState::of(app, r)?;
-        syncs.push((r.name.clone(), st.ok(), st.good.map(|g| g.at)));
-    }
     o.help(
         "pkgpod_mirror_sync_ok",
         "gauge",
@@ -187,8 +207,8 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         "gauge",
         "When a mirror's last good sync finished.",
     );
-    for (name, _, last_ok) in &syncs {
-        if let Some(t) = last_ok {
+    for (name, _, good) in &syncs {
+        if let Some(t) = good.as_ref().map(|g| g.at) {
             o.line(
                 "pkgpod_mirror_last_success_timestamp_seconds",
                 &[("repo", name)],
@@ -909,81 +929,112 @@ fn tree_size(root: &Path, store: Option<u64>, most: usize, cancel: &AtomicBool) 
     Some(size)
 }
 
-/// Mirror `r`'s tree after a good sync, for its report's `measure`
-/// (`tree_files`, `tree_bytes`, `tree_walked`: when) and its log. The
-/// tree is walked (after the sync gave its slot back) only where its
-/// last walk is a day old and no other walk runs in the server; else
-/// the last walk's figures stand, none before the first.
-pub fn tree_measured(
-    app: &App,
-    r: &RepoInfo,
-    cancel: &AtomicBool,
-    log: &dyn Fn(&str),
-    rep: &mut Value,
-) {
-    let row = walked_row(r.id);
-    let get = || {
-        crate::auth::keys::get_state(&app.db, &row)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_str::<Walked>(&v).ok())
-    };
+/// Mirror `r`'s tree after a good sync, as last walked, for its
+/// report's `measure` (`tree_files`, `tree_bytes`, `tree_walked`: when)
+/// and its log; none before the first walk. Whether a walk is due (the
+/// last a day old, or none): [`walk_tree`] walks it after the job, which
+/// a large tree on slow disks would hold for long.
+pub fn tree_measured(app: &App, r: &RepoInfo, log: &dyn Fn(&str), rep: &mut Value) -> bool {
+    let last = crate::auth::keys::get_state(&app.db, &walked_row(r.id))
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Walked>(&v).ok());
     let now = pkgpod_base::now();
-    let last = get();
     let due = last
         .as_ref()
         .is_none_or(|w| w.at > now || now - w.at >= TREE_EVERY);
-    let (mut walked, mut now_walked) = (last, false);
-    if due
-        && WALKING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    {
-        // A versioned mirror's files linked into its store, as it is
-        // now: each has the store's name too.
-        let store = app
-            .engine
-            .repo(&r.name)
-            .ok()
-            .filter(|n| n.id == r.id && n.versioned_mirror() && !n.setting_bool("versions_copy"))
-            .and_then(|n| std::fs::metadata(n.store().root()).ok())
-            .map(|m| std::os::unix::fs::MetadataExt::dev(&m));
-        let size = tree_size(&r.tree_dir(), store, REMEMBER, cancel);
-        WALKING.store(false, Ordering::Release);
-        if let Some(s) = size {
-            let w = Walked {
-                files: s.files,
-                bytes: s.bytes,
-                at: now,
-                capped: s.capped,
-            };
-            let v = serde_json::to_string(&w).expect("json");
-            if let Err(e) = crate::auth::keys::set_state(&app.db, &row, Some(&v)) {
-                tracing::warn!("{}: its tree's size: {e}", r.name);
-            }
-            (walked, now_walked) = (Some(w), true);
-        }
+    if let Some(w) = &last {
+        put_walked(rep, w);
+        log(&format!(
+            "the tree: {} (as walked {} s ago)",
+            walked_words(w),
+            now - w.at
+        ));
     }
-    let Some(w) = walked else { return };
+    if due {
+        log("the tree is walked for its size after this sync ends");
+    }
+    due
+}
+
+/// A walk's figures in a sync's report.
+fn put_walked(rep: &mut Value, w: &Walked) {
     let m = &mut rep["measure"];
     m["tree_files"] = json!(w.files);
     m["tree_bytes"] = json!(w.bytes);
     m["tree_walked"] = json!(w.at);
-    let when = if now_walked {
-        "walked now".to_string()
-    } else {
-        format!("as walked {} s ago", now - w.at)
-    };
+}
+
+/// `4.0 GiB in 12 files`, and whether some were counted more than once.
+fn walked_words(w: &Walked) -> String {
     let capped = match w.capped {
         true => format!(
             "; files of several names past the first {REMEMBER} counted at each name in the tree"
         ),
         false => String::new(),
     };
-    log(&format!(
-        "the tree: {} in {} files ({when}{capped})",
+    format!(
+        "{} in {} files{capped}",
         crate::serving::human(w.bytes),
         w.files
+    )
+}
+
+/// Walks mirror `r`'s tree for its size after its sync `job`, kept at
+/// `synced` ([`crate::serving::mirrors::keep_synced`]), ended well, its
+/// walk due ([`tree_measured`]): unless another walk runs in the
+/// server, or it stops meanwhile. The figures go to the job's report
+/// and to the kept sync, while that is still this one (of a repository
+/// still there), and to the job's `log`.
+pub fn walk_tree(app: &App, r: &RepoInfo, job: i64, synced: i64, log: &dyn Fn(&str)) {
+    if WALKING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        log("the tree is not walked: another tree is being walked");
+        return;
+    }
+    let started = Instant::now();
+    // A versioned mirror's files linked into its store, as it is now:
+    // each has the store's name too.
+    let store = app
+        .engine
+        .repo(&r.name)
+        .ok()
+        .filter(|n| n.id == r.id && n.versioned_mirror() && !n.setting_bool("versions_copy"))
+        .and_then(|n| std::fs::metadata(n.store().root()).ok())
+        .map(|m| std::os::unix::fs::MetadataExt::dev(&m));
+    let size = tree_size(&r.tree_dir(), store, REMEMBER, &app.jobs.stopping);
+    WALKING.store(false, Ordering::Release);
+    let Some(s) = size else { return };
+    let w = Walked {
+        files: s.files,
+        bytes: s.bytes,
+        at: pkgpod_base::now(),
+        capped: s.capped,
+    };
+    let v = serde_json::to_string(&w).expect("json");
+    let kept = app.db.write(|tx| {
+        crate::auth::keys::set_state_in(tx, &walked_row(r.id), Some(&v))?;
+        tx.execute(
+            "UPDATE jobs SET report = json_set(report, '$.measure.tree_files', ?2,
+                 '$.measure.tree_bytes', ?3, '$.measure.tree_walked', ?4)
+             WHERE id = ?1 AND json_valid(report)",
+            rusqlite::params![job, w.files as i64, w.bytes as i64, w.at],
+        )?;
+        tx.execute(
+            "UPDATE repos SET synced = json_set(synced, '$.bytes', ?3)
+             WHERE id = ?1 AND json_valid(synced) AND json_extract(synced, '$.at') = ?2",
+            rusqlite::params![r.id, synced, w.bytes as i64],
+        )
+    });
+    if let Err(e) = kept {
+        tracing::warn!("{}: its tree's size: {e}", r.name);
+    }
+    log(&format!(
+        "the tree: {} (walked after the sync, in {} s)",
+        walked_words(&w),
+        started.elapsed().as_secs()
     ));
 }
 
@@ -1224,9 +1275,10 @@ mod tests {
     /// A sync is measured as it runs: its report gets `measure` (how
     /// long, the memory peaks) and its log a line; one that failed to
     /// run keeps its error; a job of another kind runs as it is. A
-    /// mirror's tree after a good sync is walked once a day: a file
-    /// under two names counted once, the last walk's figures standing
-    /// meanwhile and where a walk is cancelled.
+    /// mirror's tree after a good sync is walked once a day, after its
+    /// job: a file under two names counted once; the figures go to the
+    /// job's report and to the kept sync while it is that job's; the
+    /// last walk's figures stand meanwhile and where a walk is stopped.
     #[test]
     fn mirror_status_a_sync_is_measured() {
         use serde_json::json;
@@ -1250,7 +1302,6 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let log = |l: &str| lines.lock().unwrap().push(l.to_string());
         let said = || lines.lock().unwrap().last().cloned().unwrap();
-        let cancel = AtomicBool::new(false);
         let done = || Ok((true, "done".to_string(), json!({"pool_files": 2})));
         let (ok, words, mut rep) = measured("sync", &log, done).unwrap();
         assert!(ok && words == "done", "{words}");
@@ -1266,20 +1317,59 @@ mod tests {
         }
         assert!(said().starts_with("measured: "), "{}", said());
 
-        let tree_of = |rep: &mut Value| {
-            tree_measured(&app, &r, &cancel, &log, rep);
-            let m = &rep["measure"];
-            (m["tree_files"].as_u64(), m["tree_bytes"].as_u64())
+        // Never walked: none to say, a walk due.
+        assert!(tree_measured(&app, &r, &log, &mut rep));
+        assert!(rep["measure"].get("tree_files").is_none(), "{rep}");
+        assert!(said().contains("after this sync ends"), "{}", said());
+        // The job ended, its sync kept: walked after.
+        let job = |rep: &Value| -> i64 {
+            app.db
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO jobs (repo, kind, state, actor, created, report)
+                         VALUES (?1, 'sync', 'ok', 'test', 1, ?2)",
+                        rusqlite::params![r.id, rep.to_string()],
+                    )?;
+                    Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+                })
+                .unwrap()
         };
-        assert_eq!(tree_of(&mut rep), (Some(2), Some(8)));
-        assert!(rep["measure"]["tree_walked"].is_i64(), "{rep}");
-        assert_eq!(said(), "the tree: 8 B in 2 files (walked now)");
-        // Within a day the walk stands.
+        let report = |id: i64| -> Value {
+            let text: String = app
+                .db
+                .read(|c| c.query_row("SELECT report FROM jobs WHERE id = ?1", [id], |x| x.get(0)))
+                .unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            v["measure"].clone()
+        };
+        let kept = || crate::serving::mirrors::served(&app, &r).unwrap().bytes;
+        let first = job(&rep);
+        crate::serving::mirrors::keep_synced(&app, &r, 100, "done", &rep);
+        assert_eq!(kept(), None);
+        walk_tree(&app, &r, first, 100, &log);
+        assert_eq!(
+            said(),
+            "the tree: 8 B in 2 files (walked after the sync, in 0 s)"
+        );
+        let m = report(first);
+        assert_eq!(
+            (m["tree_files"].as_u64(), m["tree_bytes"].as_u64()),
+            (Some(2), Some(8))
+        );
+        assert!(m["tree_walked"].is_i64() && m["seconds"].is_u64(), "{m}");
+        assert_eq!(kept(), Some(8));
+        // Within a day the walk stands, in the next sync's report.
         std::fs::write(tree.join("a/three"), "acme").unwrap();
+        let tree_of = |rep: &mut Value| {
+            let due = tree_measured(&app, &r, &log, rep);
+            let m = &rep["measure"];
+            (due, m["tree_files"].as_u64(), m["tree_bytes"].as_u64())
+        };
         let mut next = json!({"measure": {}});
-        assert_eq!(tree_of(&mut next), (Some(2), Some(8)));
-        assert!(said().contains("as walked"), "{}", said());
-        // A day after, walked again.
+        assert_eq!(tree_of(&mut next), (false, Some(2), Some(8)));
+        assert!(said().contains("(as walked"), "{}", said());
+        // A day after, walked again; a kept sync that is another's
+        // keeps its own figures.
         let age = |by: i64| {
             let row = walked_row(r.id);
             let v = crate::auth::keys::get_state(&app.db, &row)
@@ -1291,12 +1381,22 @@ mod tests {
             crate::auth::keys::set_state(&app.db, &row, Some(&v)).unwrap();
         };
         age(TREE_EVERY);
-        assert_eq!(tree_of(&mut json!({"measure": {}})), (Some(3), Some(12)));
-        // A walk cancelled: the last stands.
+        let mut later = json!({"measure": {}});
+        assert_eq!(tree_of(&mut later), (true, Some(2), Some(8)));
+        let second = job(&later);
+        crate::serving::mirrors::keep_synced(&app, &r, 200, "done", &later);
+        walk_tree(&app, &r, second, 100, &log);
+        assert_eq!(report(second)["tree_bytes"].as_u64(), Some(12));
+        assert_eq!(kept(), Some(8), "not the kept sync's walk");
+        // Stopped: the last walk stands.
         age(TREE_EVERY);
-        cancel.store(true, Ordering::Relaxed);
+        app.jobs.stopping.store(true, Ordering::Relaxed);
         std::fs::write(tree.join("a/four"), "hello").unwrap();
-        assert_eq!(tree_of(&mut json!({"measure": {}})), (Some(3), Some(12)));
+        walk_tree(&app, &r, second, 200, &log);
+        assert_eq!(
+            tree_of(&mut json!({"measure": {}})),
+            (true, Some(3), Some(12))
+        );
 
         let other = || Ok((true, "imported".to_string(), Value::Null));
         let (_, _, rep) = measured("import", &log, other).unwrap();

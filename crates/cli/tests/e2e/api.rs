@@ -1314,7 +1314,8 @@ fn status_badges_and_metrics() {
         403
     );
 
-    // /metrics: the repositories the caller may read.
+    // /metrics: the repositories the caller may read; packages by
+    // name, as the status counts them, and files apart.
     let metrics = |t: Option<&str>| {
         let mut b = c.get(format!("{}/metrics", s.api));
         if let Some(t) = t {
@@ -1328,7 +1329,8 @@ fn status_badges_and_metrics() {
     };
     let anon = metrics(None);
     for line in [
-        "pkgpod_repository_packages{repo=\"pub\"} 3",
+        "pkgpod_repository_packages{repo=\"pub\"} 1",
+        "pkgpod_repository_files{repo=\"pub\"} 3",
         "pkgpod_downloads_total{repo=\"pub\"} 1",
         "pkgpod_served_files_total{repo=\"pub\"} 1",
     ] {

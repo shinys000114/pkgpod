@@ -717,16 +717,18 @@ fn upstream_mark(
             let mut m = out.rsync(a, pkgpod_mirror::rsync::Mode::Apt, &|_| {})?;
             // A file or two: not a sync's patience.
             m.io_timeout = 60;
-            let scratch = r
-                .storage_path
-                .join("state")
-                .join(&r.name)
-                .join(".pkgpod-lag");
+            let scratch = lag_scratch(r);
+            // In its state directory, which its delete removes: not
+            // made again for a mirror deleted since (each file read
+            // makes it), nor left of one deleted during a read.
             let read = |rel: &str| {
+                if !app.engine.repo(&r.name).is_ok_and(|x| x.id == r.id) {
+                    return Err(format!("{} was deleted", r.name));
+                }
                 pkgpod_mirror::rsync::read_file(&m, rel, &scratch).map_err(|e| e.to_string())
             };
             let got = mark(&read);
-            let _ = std::fs::remove_dir_all(&scratch);
+            drop_lag_scratch(app, r);
             got
         }
         Address::Local(dir) => {
@@ -734,6 +736,27 @@ fn upstream_mark(
             mark(&|rel: &str| read_under(&root, rel))
         }
         Address::Registry(_) => Err("the source: not a mirror's".into()),
+    }
+}
+
+/// Where the watch reads mirror `r`'s upstream files over rsync: in its
+/// state directory.
+fn lag_scratch(r: &RepoInfo) -> std::path::PathBuf {
+    r.storage_path
+        .join("state")
+        .join(&r.name)
+        .join(".pkgpod-lag")
+}
+
+/// Removes [`lag_scratch`], and the state directory it made again for
+/// a mirror deleted meanwhile (only if empty: none of another's).
+fn drop_lag_scratch(app: &App, r: &RepoInfo) {
+    let scratch = lag_scratch(r);
+    let _ = std::fs::remove_dir_all(&scratch);
+    if let (Some(state), Err(pkgpod_engine::Error::NotFound(_))) =
+        (scratch.parent(), app.engine.repo(&r.name))
+    {
+        let _ = std::fs::remove_dir(state);
     }
 }
 
@@ -1358,5 +1381,28 @@ mod tests {
         let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(sent[0]["payload"]["state"], "caught-up");
+    }
+
+    /// The watch's scratch goes as it ends, and with it the state
+    /// directory it made again for a mirror deleted while it read (its
+    /// delete removed the one before); one still there keeps its own.
+    #[test]
+    fn mirror_lag_leaves_no_state_of_a_deleted_mirror() {
+        let (_d, app) = app();
+        let r = deb_mirror(&app, "near", "rsync://127.0.0.1:1/debian/", json!({}));
+        let scratch = lag_scratch(&r);
+        let state = scratch.parent().unwrap().to_path_buf();
+        let read = || {
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(scratch.join("read"), "Date: x").unwrap();
+        };
+        read();
+        drop_lag_scratch(&app, &r);
+        assert!(!scratch.exists() && state.is_dir());
+        app.delete_repo("near", "test", true).unwrap();
+        assert!(!state.exists());
+        read();
+        drop_lag_scratch(&app, &r);
+        assert!(!state.exists());
     }
 }

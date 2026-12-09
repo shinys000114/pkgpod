@@ -4211,10 +4211,10 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
 }
 
 /// A host's mirrors.json, after a sync: tunasync's fields of each
-/// mirror the caller may read, its size as the sync measured its tree
-/// (the job's report says what the sync took), its upstream's host
-/// alone to an anonymous caller and the whole address to a server
-/// admin; a private mirror only to who may read it.
+/// mirror the caller may read, its size as its tree was walked after
+/// the sync (the job's report says what the sync took, and that size),
+/// its upstream's host alone to an anonymous caller and the whole
+/// address to a server admin; a private mirror only to who may read it.
 #[test]
 fn mirror_status_json_after_a_sync() {
     if !have("dpkg-deb") || !have("gpg") {
@@ -4231,7 +4231,15 @@ fn mirror_status_json_after_a_sync() {
     s.add_repo_with(&spec, &[&keyring]);
     s.add_repo("acme deb mirror source=http://acme.example.org/debian/ dists=stable");
     s.pkgpod("sync mir --wait");
-    let jobs = s.json(&["jobs", "mir"]);
+    // The tree is walked as the job has ended.
+    let mut jobs = s.json(&["jobs", "mir"]);
+    for _ in 0..100 {
+        if jobs[0]["report"]["measure"]["tree_files"].is_u64() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        jobs = s.json(&["jobs", "mir"]);
+    }
     let m = &jobs[0]["report"]["measure"];
     let measured = m["seconds"].is_u64()
         && m["samples"].as_u64() >= Some(1)

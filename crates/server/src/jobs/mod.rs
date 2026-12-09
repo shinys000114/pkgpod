@@ -49,8 +49,9 @@ pub struct Jobs {
     /// Republishes running per storage: [`REPUBLISHES_PER_STORAGE`].
     republishes: Arc<Slots>,
     /// The server is stopping: no job starts, and those running are
-    /// cancelled and recorded as stopped by the server.
-    stopping: AtomicBool,
+    /// cancelled and recorded as stopped by the server (and what runs
+    /// past a job's end, as a walk of its tree, stops).
+    pub(crate) stopping: AtomicBool,
     /// The schedules the scheduler could not read, by mirror id: each
     /// warned of once (until it changes), not every minute.
     unread: Mutex<HashMap<i64, String>>,
@@ -1116,6 +1117,7 @@ pub(crate) fn start_again(
                         "cancelled",
                         "interrupted while waiting".to_string(),
                         Value::Null,
+                        false,
                     );
                 }
                 let _ = app2.db.write(|tx| {
@@ -1128,28 +1130,31 @@ pub(crate) fn start_again(
             let mut res =
                 crate::ops::metrics::measured(&kind2, &log, || work(&app2, &r, &cancel, &log));
             drop(ticket);
-            // Its tree, walked rarely, past the slot.
+            // Its tree as last walked; walked again, when due, after
+            // the job ends.
+            let mut walk = false;
             if let Ok((true, _, rep)) = &mut res
                 && kind2 == "sync"
                 && r.kind == pkgpod_engine::Kind::Mirror
             {
-                crate::ops::metrics::tree_measured(&app2, &r, &cancel, &log, rep);
+                walk = crate::ops::metrics::tree_measured(&app2, &r, &log, rep);
             }
-            match res {
+            let (state, summary, report) = match res {
                 Ok((true, s, rep)) => ("ok", s, rep),
                 Ok((false, s, rep)) => ("failed", s, rep),
                 Err(e) if cancel.load(Ordering::Relaxed) => ("cancelled", e, Value::Null),
                 Err(e) => ("failed", e, Value::Null),
-            }
+            };
+            (state, summary, report, walk)
         }));
-        let (mut state, mut summary, report) = ended.unwrap_or_else(|p| {
+        let (mut state, mut summary, report, walk) = ended.unwrap_or_else(|p| {
             let why = p
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| p.downcast_ref::<&str>().copied())
                 .unwrap_or("");
             tracing::error!("job {id}: {kind2} of {} panicked: {why}", r.name);
-            ("failed", "internal error".to_string(), Value::Null)
+            ("failed", "internal error".to_string(), Value::Null, false)
         });
         // Stopped by the server's stop alone: run again at start. A
         // caller's cancel stays one.
@@ -1167,8 +1172,9 @@ pub(crate) fn start_again(
             tracing::info!("job {id}: {kind2} of {}: {state}: {summary}", r.name);
         }
         // A mirror's last good sync, kept with it: its jobs are pruned.
+        let synced = now();
         if state == "ok" && kind2 == "sync" {
-            crate::serving::mirrors::keep_synced(&app2, &r, now(), &summary, &report);
+            crate::serving::mirrors::keep_synced(&app2, &r, synced, &summary, &report);
         }
         // Until its end is written (a full disk, say), the job stays
         // running here as it does in the database: nothing else
@@ -1178,6 +1184,10 @@ pub(crate) fn start_again(
         // refused until it ends, comes after it.
         app2.auth.audit_repo(&actor2, &kind2, r.id, &r.name, state);
         app2.jobs.end(&r.name);
+        // Past its end: a walk of a large tree holds nothing.
+        if walk && state == "ok" {
+            crate::ops::metrics::walk_tree(&app2, &r, id, synced, &log);
+        }
     };
     // No thread given (too many, no memory): the job, its slot's ticket
     // with it, is dropped unrun. It ends failed here, else its row and
@@ -1605,9 +1615,11 @@ pub(crate) fn fetch_tree(
             m.max_delete = o.max_delete;
             m.bwlimit = o.bwlimit;
             m.excludes = o.excludes.clone();
+            // Its state keeps whether the tree may hold what an
+            // interrupted transfer left (looked for only then).
             let ctx = pkgpod_mirror::rsync::Ctx {
                 dest,
-                state: None,
+                state: Some(state),
                 cancel,
                 log,
             };

@@ -1699,10 +1699,11 @@ its log a `measured:` line (and a `the tree:` line after a good sync):
   store's and not remembered (a rare file the tree names twice and the
   store not counts twice; with `versions_copy=true` none is so taken).
   A walk reads every directory and file's metadata, so it is done at
-  most once a day, after the sync gave its slot on the storage back,
-  one at a time in the server; the syncs between carry the last walk's
-  figures (the log says how old). The mirror status's `size` is the
-  last good sync's.
+  most once a day, after the sync's job has ended (the job is not held
+  by it: its figures are added to its report, and to the mirror's
+  last good sync, when the walk ends), one at a time in the server; the
+  syncs between carry the last walk's figures (the log says how old).
+  The mirror status's `size` is the last good sync's.
 
 A value that cannot be read (not Linux, cgroup v1, no
 `CONFIG_PROC_CHILDREN`) is left out. For a first sync of a large
@@ -1780,7 +1781,11 @@ What the server guards by itself is under [Disk space](#disk-space),
 - `pkgpod_info{version}`, `pkgpod_start_time_seconds`;
 - `pkgpod_repository_info{repo,format,kind,visibility}` (`public`,
   `internal` or `private`, a group's as it is read),
-  `pkgpod_repository_packages`, `pkgpod_repository_version`,
+  `pkgpod_repository_packages` (packages by name, as the status API
+  counts them: one package in several files is one; none of a mirror
+  or a group), `pkgpod_repository_files` (its files; a mirror's, those
+  its last good sync counted, where it counts them),
+  `pkgpod_repository_version`,
   `pkgpod_repository_updated_timestamp_seconds`,
   `pkgpod_repository_offline` (1 while its storage, or a group's a
   member's, is offline: it answers 503);
