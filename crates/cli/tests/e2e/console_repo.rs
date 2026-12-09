@@ -350,7 +350,8 @@ fn console_mirror_failed_says_why_in_plain_words() {
 }
 
 /// While a sync runs, the page says since when, and Sync now is off
-/// with why and Stop beside it.
+/// with why and Stop beside it; its notice is asked for again every 5 s
+/// until the sync has ended, when the page is shown again.
 #[test]
 fn console_mirror_running_turns_sync_now_off() {
     let s = Server::start();
@@ -376,8 +377,31 @@ fn console_mirror_running_turns_sync_now_off() {
         "Clients get nothing from it until this one is checked and complete.",
         ">Watch the log</a>",
         "<option value=\"\" selected>only when asked</option>",
+        "<span hidden hx-get=\"/r/mir/now?job=1\" hx-trigger=\"every 5s\" hx-swap=\"none\">",
     ] {
         assert!(page.contains(want), "{want}: {page}");
     }
     assert!(!page.contains("hx-post=\"/c/r/mir/sync\""), "{page}");
+    let now = |q: &str| {
+        let r = boss.get(&format!("/r/mir/now{q}")).send().unwrap();
+        let refresh = r.headers().get("hx-refresh").is_some();
+        (r.status().as_u16(), refresh, r.text().unwrap())
+    };
+    let (st, refresh, part) = now("?job=1");
+    assert!(st == 200 && !refresh, "{st} {part}");
+    assert!(
+        part.contains("<div id=\"m-notice\" hx-swap-oob=\"true\">"),
+        "{part}"
+    );
+    assert!(
+        part.contains("<b>Syncing</b> since ") && part.contains("now?job=1"),
+        "{part}"
+    );
+    assert_eq!(now(""), (200, false, String::new()));
+    sql(
+        &s,
+        "UPDATE jobs SET state = 'failed', finished = started WHERE id = 1;",
+    );
+    let (st, refresh, _) = now("?job=1");
+    assert!(st == 200 && refresh, "{st}");
 }

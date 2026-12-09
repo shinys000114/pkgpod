@@ -3,6 +3,7 @@
    how often, the state of its last sync, Sync now, its address and its
    tabs; How to install and a sync's log in drawers. #}
 {% extends "base.html" %}
+{% import "mirror_macros.html" as mm %}
 {% block title %}{{ h.name }} · pkgpod{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
@@ -21,10 +22,7 @@
   </div>
 </div>
 <div id="m-sync-result" class="results"></div>
-{% if let Some(n) = x.notice %}<div class="notice {{ n.level }} r-notice" role="status">
-  <p><b>{{ n.lead }}</b>{{ n.text }}</p>
-  <a class="btn small r-log" href="/jobs/{{ n.job }}">{{ n.button }}</a>
-</div>{% endif %}
+{% call mm::notice(h.name, x, false) %}{% endcall %}
 <div class="addr"><code>{{ x.url }}</code><button class="btn small copyx" type="button" data-copy="{{ x.url }}">Copy address</button>{% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving address; Settings gives it one of its own.</span>{% endif %}</div>
 <nav class="tabs" role="tablist" aria-label="{{ h.name }}" id="r-tabs">
   {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}"{% if t.id == "settings" %} data-sub="settings"{% endif %}>{{ t.label }}</a>{% endfor %}

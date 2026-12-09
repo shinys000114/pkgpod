@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A mirror's notice of its last sync (MirrorView `x`) in #m-notice; while
+   a sync runs, asked again every 5 s (`oob`: as an out-of-band swap) until
+   it ends, when the page is shown again. #}
+{% macro notice(name, x, oob) %}
+<div id="m-notice"{% if oob %} hx-swap-oob="true"{% endif %}>{% if let Some(n) = x.notice %}<div class="notice {{ n.level }} r-notice" role="status">
+  <p><b>{{ n.lead }}</b>{{ n.text }}</p>
+  <a class="btn small r-log" href="/jobs/{{ n.job }}">{{ n.button }}</a>
+</div>{% endif %}{% if let Some((id, _)) = x.running %}<span hidden hx-get="/r/{{ name }}/now?job={{ id }}" hx-trigger="every 5s" hx-swap="none"></span>{% endif %}</div>
+{% endmacro %}

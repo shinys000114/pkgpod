@@ -346,6 +346,53 @@ pub(crate) async fn mirror_page(
     Ok(render(&RepoMirrorPage { s, h, x }))
 }
 
+#[derive(Template)]
+#[template(path = "mirror_now.html")]
+pub(crate) struct MirrorNowPart {
+    pub(crate) name: String,
+    pub(crate) x: MirrorView,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct NowQ {
+    #[serde(default)]
+    pub(crate) job: Option<i64>,
+}
+
+/// A mirror's notice again while its sync `job` runs (an out-of-band
+/// swap, asked every 5 s by its page); once that sync has ended, its
+/// page shown again (HX-Refresh), with what the sync did. Without a job:
+/// nothing.
+pub(crate) async fn mirror_now(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Query(q): Query<NowQ>,
+) -> Response {
+    let c = v.caller.clone();
+    let seen = api::blocking(&app, move |app| {
+        let r = app.repo_for(&c, &repo, Role::Read)?;
+        Ok(match (r.kind, q.job) {
+            (Kind::Mirror, Some(_)) => Some((r.name.clone(), mirror_view(app, &c, &r).0)),
+            _ => None,
+        })
+    })
+    .await;
+    match seen {
+        Ok(Some((name, x))) => match (q.job, x.running.as_ref()) {
+            (Some(j), Some((id, _))) if j == *id => render(&MirrorNowPart { name, x }),
+            _ => {
+                let mut r = Html("").into_response();
+                r.headers_mut()
+                    .insert("HX-Refresh", HeaderValue::from_static("true"));
+                r
+            }
+        },
+        Ok(None) => Html("").into_response(),
+        Err(e) => err_part(e),
+    }
+}
+
 /// What mirror `r`'s page says of it to caller `c`, and the size of its
 /// last good copy. Blocking.
 fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
