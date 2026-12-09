@@ -25,12 +25,8 @@
 {% call mm::notice(h.name, x, false) %}{% endcall %}
 <div class="addr"><code>{{ x.url }}</code><button class="btn small copyx" type="button" data-copy="{{ x.url }}">Copy address</button>{% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving address; Settings gives it one of its own.</span>{% endif %}</div>
 <nav class="tabs" role="tablist" aria-label="{{ h.name }}" id="r-tabs">
-  {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}"{% if t.id == "settings" %} data-sub="settings"{% endif %}>{{ t.label }}</a>{% endfor %}
+  {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}">{{ t.label }}</a>{% endfor %}
 </nav>
-{% if x.can_admin %}<nav class="r-sub" aria-label="Settings of {{ h.name }}" data-under="settings"{% if !x.settings_on %} hidden{% endif %}>
-  <a href="/r/{{ h.name }}?tab=settings" hx-get="/r/{{ h.name }}/settings" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=settings"{% if h.active == "settings" %} aria-current="page"{% endif %}>Settings</a>
-  <a href="/r/{{ h.name }}?tab=access" hx-get="/r/{{ h.name }}/access" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=access"{% if h.active == "access" %} aria-current="page"{% endif %}>Access</a>
-</nav>{% endif %}
 <div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty">Loading…</p></div>
 
 <aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ h.name }}/use">

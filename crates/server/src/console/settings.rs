@@ -2,6 +2,7 @@
 
 //! A repository's settings and access.
 
+use pkgpod_engine::RepoInfo;
 use pkgpod_proto::Visibility;
 
 use super::*;
@@ -144,113 +145,542 @@ pub(crate) async fn badge_token_drop(
     badges_view(&app, &v, repo, &headers, error)
 }
 
-/// A part of a repository's settings form, under a heading.
-pub struct FieldGroup {
-    pub title: String,
+// ---- the settings screen: sections by kind ----
+
+/// A section of a repository's settings screen, in the screen's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sec {
+    Basics,
+    Access,
+    Upstream,
+    Copy,
+    Schedule,
+    Freshness,
+    Offline,
+    Members,
+    Keep,
+    Sign,
+    Advanced,
+    End,
+}
+
+impl Sec {
+    pub(crate) const ALL: [Sec; 12] = [
+        Sec::Basics,
+        Sec::Access,
+        Sec::Upstream,
+        Sec::Copy,
+        Sec::Schedule,
+        Sec::Freshness,
+        Sec::Offline,
+        Sec::Members,
+        Sec::Keep,
+        Sec::Sign,
+        Sec::Advanced,
+        Sec::End,
+    ];
+
+    /// Its element's id, which the contents link to.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Sec::Basics => "s-basics",
+            Sec::Access => "s-access",
+            Sec::Upstream => "s-upstream",
+            Sec::Copy => "s-copy",
+            Sec::Schedule => "s-sched",
+            Sec::Freshness => "s-fresh",
+            Sec::Offline => "s-offline",
+            Sec::Members => "s-members",
+            Sec::Keep => "s-keep",
+            Sec::Sign => "s-sign",
+            Sec::Advanced => "s-adv",
+            Sec::End => "s-end",
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Sec::Basics => "Basics",
+            Sec::Access => "Who can use it",
+            Sec::Upstream => "Upstream",
+            Sec::Copy => "What to copy",
+            Sec::Schedule => "Schedule",
+            Sec::Freshness => "Freshness",
+            Sec::Offline => "Offline",
+            Sec::Members => "Members",
+            Sec::Keep => "Keeping versions",
+            Sec::Sign => "Signing",
+            Sec::Advanced => "Advanced",
+            Sec::End => "Copy or delete",
+        }
+    }
+}
+
+/// The section setting `name` of a repository of `kind` is in: where it
+/// fetches from, what a mirror copies and when, how a proxy keeps what
+/// it fetched, what a group reads, which versions are kept, how indexes
+/// are signed; anything else, the format's own, in Advanced.
+pub(crate) fn place(kind: Kind, name: &str) -> Sec {
+    match (kind, name) {
+        (_, "description" | "visibility" | "urls") => Sec::Basics,
+        (Kind::Proxy, "upstream" | "fallbacks")
+        | (Kind::Mirror, "source" | "keyring")
+        | (Kind::Proxy | Kind::Mirror, "show_upstream") => Sec::Upstream,
+        (
+            Kind::Mirror,
+            "dists" | "components" | "architectures" | "sources" | "udebs" | "indexes" | "extras"
+            | "branches" | "repos" | "excludes",
+        ) => Sec::Copy,
+        (Kind::Mirror, "schedule") => Sec::Schedule,
+        (Kind::Proxy, "metadata_minutes" | "max_mib" | "include" | "exclude") => Sec::Freshness,
+        (Kind::Proxy, "offline") => Sec::Offline,
+        (Kind::Group, "members" | "deploy") => Sec::Members,
+        (_, "keep_versions" | "keep_days" | "versions" | "versions_copy" | "file_history") => {
+            Sec::Keep
+        }
+        (_, n) if n.starts_with("cleanup_") => Sec::Keep,
+        (Kind::Hosted, "sign" | "key" | "valid_days" | "origin" | "label") => Sec::Sign,
+        _ => Sec::Advanced,
+    }
+}
+
+/// Whether section `s` draws setting `name` in words of its own (a
+/// sentence, choices, a list) rather than as a field of its kind.
+fn drawn(s: Sec, name: &str) -> bool {
+    matches!(
+        (s, name),
+        (Sec::Basics, "visibility" | "urls")
+            | (Sec::Schedule, "schedule")
+            | (Sec::Freshness, "metadata_minutes" | "max_mib")
+            | (Sec::Members, "members" | "deploy")
+            | (Sec::Keep, "keep_versions" | "keep_days")
+            | (Sec::Sign, "key")
+    )
+}
+
+/// The cleanup rules: under More cleanup rules in Keeping versions.
+fn more_rule(name: &str) -> bool {
+    name.starts_with("cleanup_") || name == "file_history"
+}
+
+/// Where a proxy or a mirror fetches from: first in Upstream, before
+/// its password.
+fn fetched_from(name: &str) -> bool {
+    matches!(name, "upstream" | "fallbacks" | "source")
+}
+
+/// A section of the settings screen and its fields.
+pub struct SetSection {
+    pub sec: Sec,
     pub fields: Vec<FormField>,
 }
 
-/// The settings fields by what they are about: the repository, its
-/// versions and cleanup, a proxy's cache, then the format's own.
-pub(crate) fn field_groups(
-    format_title: &str,
-    kind: Kind,
-    fields: Vec<FormField>,
-) -> Vec<FieldGroup> {
-    let general = |n: &str| {
-        matches!(
-            n,
-            "description"
-                | "urls"
-                | "visibility"
-                | "upstream"
-                | "fallbacks"
-                | "members"
-                | "source"
-                | "show_upstream"
-        )
-    };
-    let keeping = |n: &str| n.starts_with("keep_") || n.starts_with("cleanup_");
-    let cache = |n: &str| {
-        kind == Kind::Proxy
-            && matches!(
-                n,
-                "metadata_minutes" | "max_mib" | "include" | "exclude" | "offline"
-            )
-    };
-    let mut g: Vec<FieldGroup> = vec![
-        FieldGroup {
-            title: "Repository".into(),
-            fields: vec![],
-        },
-        FieldGroup {
-            title: "Versions and cleanup".into(),
-            fields: vec![],
-        },
-        FieldGroup {
-            title: "Cache".into(),
-            fields: vec![],
-        },
-        FieldGroup {
-            title: match kind {
-                Kind::Mirror => format!("{format_title} mirror"),
-                Kind::Proxy => format!("{format_title} proxy"),
-                Kind::Group => format!("{format_title} group"),
-                _ => format_title.to_string(),
-            },
-            fields: vec![],
-        },
-    ];
-    for f in fields {
-        let i = if general(&f.name) {
-            0
-        } else if keeping(&f.name) {
-            1
-        } else if cache(&f.name) {
-            2
-        } else {
-            3
-        };
-        g[i].fields.push(f);
+impl SetSection {
+    pub fn id(&self) -> &'static str {
+        self.sec.id()
     }
-    g.retain(|x| !x.fields.is_empty());
-    g
+
+    pub fn title(&self) -> &'static str {
+        self.sec.title()
+    }
+
+    /// Its field `name`, if it has it.
+    pub fn get(&self, name: &str) -> Option<&FormField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Its fields drawn as fields, in the engine's order: not those it
+    /// says in words of its own ([`drawn`]), where it fetches from
+    /// ([`SetSection::fetched`]) nor the cleanup rules
+    /// ([`SetSection::rules`]).
+    pub fn rest(&self) -> Vec<&FormField> {
+        self.fields
+            .iter()
+            .filter(|f| !drawn(self.sec, &f.name) && !fetched_from(&f.name) && !more_rule(&f.name))
+            .collect()
+    }
+
+    /// Where it fetches from (Upstream).
+    pub fn fetched(&self) -> Vec<&FormField> {
+        self.fields
+            .iter()
+            .filter(|f| fetched_from(&f.name))
+            .collect()
+    }
+
+    /// The cleanup rules (Keeping versions).
+    pub fn rules(&self) -> Vec<&FormField> {
+        self.fields.iter().filter(|f| more_rule(&f.name)).collect()
+    }
 }
+
+/// The screen's sections of a repository of `kind` with `fields`, in
+/// order: those with fields, and those of `also` (sections of their own
+/// actions) without.
+pub(crate) fn sections(kind: Kind, fields: Vec<FormField>, also: &[Sec]) -> Vec<SetSection> {
+    let mut all: Vec<SetSection> = Sec::ALL
+        .iter()
+        .map(|&sec| SetSection {
+            sec,
+            fields: Vec::new(),
+        })
+        .collect();
+    for f in fields {
+        let at = place(kind, &f.name) as usize;
+        all[at].fields.push(f);
+    }
+    all.retain(|s| !s.fields.is_empty() || also.contains(&s.sec));
+    all
+}
+
+/// A field's name and help in the screen's words, where they are not
+/// the engine's: `host`, who a proxy asks (or "the upstream").
+fn reword(kind: Kind, f: &mut FormField, host: &str) {
+    let (label, help): (String, &str) = match (kind, f.name.as_str()) {
+        (_, "description") => ("Description".into(), ""),
+        (Kind::Proxy, "upstream") => (
+            "Address".into(),
+            "The registry it fetches from, as its clients would use it.",
+        ),
+        (Kind::Mirror, "source") => ("Address".into(), ""),
+        (_, "fallbacks") => ("If it fails, files come from".into(), ""),
+        (_, "keyring") => (
+            "Upstream signing keys".into(),
+            "Each sync is checked against them (armored public keys). Empty: not checked.",
+        ),
+        (_, "show_upstream") => (
+            "Show the upstream to readers".into(),
+            "Those who may only read it see its address too.",
+        ),
+        (_, "offline") => (
+            format!("Do not ask {host} at all"),
+            "Serve only what is kept. Use while the upstream is down or for an air-gapped site.",
+        ),
+        (_, "include") => ("Only ask for these names".into(), ""),
+        (_, "exclude") => ("Never ask for these names".into(), ""),
+        (Kind::Mirror, "dists") => ("Releases".into(), ""),
+        (Kind::Mirror, "sources") => ("Also copy source packages".into(), ""),
+        (Kind::Mirror, "excludes") => ("Files to leave out".into(), ""),
+        (Kind::Mirror, "prune") => ("Remove files the upstream removed".into(), ""),
+        (_, "versions") => ("Keep each sync as a version".into(), ""),
+        (_, "sign") => ("Sign the package lists".into(), ""),
+        (_, "valid_days") => ("Signatures valid for (days)".into(), "0: no end."),
+        (Kind::Hosted, "origin") => (
+            "Origin".into(),
+            "apt shows it; changing it makes clients ask.",
+        ),
+        (Kind::Hosted, "label") => ("Label".into(), ""),
+        (_, "label_path") => (
+            "Label path".into(),
+            "Labels a version must pass through, in order (dev, staging, prod).",
+        ),
+        (_, "pool_layout") => ("Pool layout".into(), ""),
+        (_, "deps_from") => ("Dependencies come from".into(), ""),
+        (_, "deps_check") => ("When a dependency is missing".into(), ""),
+        _ => return,
+    };
+    f.label = label;
+    if !help.is_empty() {
+        f.help = help.to_string();
+    }
+}
+
+/// When a mirror syncs, as its admin picks it: every 6 or 12 hours from
+/// a time, every day at one, only when asked, or another schedule
+/// (cron).
+#[derive(Debug, Default, PartialEq)]
+pub struct Sched {
+    /// 6h, 12h, day, never or custom.
+    pub every: &'static str,
+    /// HH:MM.
+    pub at: String,
+    /// The schedule, as cron, when it is another.
+    pub custom: String,
+    /// In words, to who may not change it.
+    pub words: String,
+    /// Its next three runs.
+    pub next: String,
+}
+
+/// Schedule `expr` as [`Sched`] reads it.
+pub(crate) fn sched_of(expr: &str) -> Sched {
+    let expr = expr.trim();
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    let num = |s: &str, hi: u32| s.parse::<u32>().ok().filter(|v| *v <= hi);
+    // An hour field of every n hours: */n, or a/n from hour a < n.
+    let every = |h: &str, n: u32| -> Option<u32> {
+        let (from, step) = h.split_once('/')?;
+        if step.parse::<u32>().ok()? != n {
+            return None;
+        }
+        match from {
+            "*" => Some(0),
+            a => num(a, n - 1),
+        }
+    };
+    let mut s = Sched {
+        every: "custom",
+        at: "03:00".into(),
+        custom: expr.to_string(),
+        words: match expr {
+            "" => "Synced only when asked.".into(),
+            e => format!("Synced {}.", cron_words(e)),
+        },
+        next: next_runs(expr),
+    };
+    match f[..] {
+        [] => {
+            s.every = "never";
+            s.custom.clear();
+        }
+        [m, h, "*", "*", "*"] => {
+            if let Some(m) = num(m, 59) {
+                let found = [("6h", 6), ("12h", 12)]
+                    .into_iter()
+                    .find_map(|(w, n)| every(h, n).map(|a| (w, a)))
+                    .or_else(|| num(h, 23).map(|a| ("day", a)));
+                if let Some((w, a)) = found {
+                    s.every = w;
+                    s.at = format!("{a:02}:{m:02}");
+                }
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// The schedule for `every` (as [`Sched`] names it) from `at` (HH:MM):
+/// none for another one.
+pub(crate) fn sched_expr(every: &str, at: &str) -> Option<String> {
+    let (h, m) = at
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?)))
+        .filter(|(h, m)| *h < 24 && *m < 60)
+        .unwrap_or((3, 0));
+    let step = |n: u32| match h % n {
+        0 => format!("{m} */{n} * * *"),
+        a => format!("{m} {a}/{n} * * *"),
+    };
+    match every {
+        "6h" => Some(step(6)),
+        "12h" => Some(step(12)),
+        "day" => Some(format!("{m} {h} * * *")),
+        "never" => Some(String::new()),
+        _ => None,
+    }
+}
+
+/// When schedule `expr` runs next, three times, in a sentence.
+fn next_runs(expr: &str) -> String {
+    if expr.trim().is_empty() {
+        return "Syncs only when asked.".into();
+    }
+    let now = pkgpod_base::now();
+    let tz = jiff::tz::TimeZone::system();
+    match crate::jobs::schedules::preview(expr, 3) {
+        Ok(t) => {
+            let at: Vec<String> = t
+                .iter()
+                .filter_map(|t| jiff::Timestamp::from_second(*t).ok())
+                .map(|t| next_words(&t.to_zoned_datetime(tz.clone()), now))
+                .collect();
+            format!("Next: {}.", at.join(", "))
+        }
+        Err(e) => format!("Not a schedule: {e}."),
+    }
+}
+
+/// How many versions retention would remove now with `keep_versions`
+/// and `keep_days` (those of `r`'s settings where none is given), in a
+/// sentence.
+fn keep_words(app: &App, r: &RepoInfo, versions: Option<i64>, days: Option<i64>) -> String {
+    let mut r = r.clone();
+    for (k, v) in [("keep_versions", versions), ("keep_days", days)] {
+        if let (Some(v), Some(o)) = (v, r.settings.as_object_mut()) {
+            o.insert(k.into(), json!(v));
+        }
+    }
+    match app.engine.prunable(&r).map(|v| v.len()) {
+        Ok(0) => "With these rules, nothing would go now.".into(),
+        Ok(1) => "With these rules, 1 version would go now.".into(),
+        Ok(n) => format!(
+            "With these rules, {} versions would go now.",
+            thousands(n as i64)
+        ),
+        Err(e) => told(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct KeepQ {
+    #[serde(default)]
+    pub(crate) keep_versions: Option<String>,
+    #[serde(default)]
+    pub(crate) keep_days: Option<String>,
+}
+
+/// What Keeping versions' rules would remove now, with the numbers
+/// typed (none: those saved); nothing saved.
+pub(crate) async fn keep_part(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Query(q): Query<KeepQ>,
+) -> Response {
+    let read = |s: &Option<String>| -> std::result::Result<Option<i64>, ()> {
+        match s.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(t) => t
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let (Ok(versions), Ok(days)) = (read(&q.keep_versions), read(&q.keep_days)) else {
+        return Html("<span class=\"err\">Enter whole numbers, such as 30.</span>").into_response();
+    };
+    let (app2, c) = (app.clone(), v.caller.clone());
+    let said = api::blocking(&app, move |_| {
+        let r = app2.repo_for(&c, &repo, Role::Read)?;
+        Ok(keep_words(&app2, &r, versions, days))
+    })
+    .await;
+    match said {
+        Ok(t) => Html(format!("<span>{}</span>", crate::serving::html(&t))).into_response(),
+        Err(e) => err_part(e),
+    }
+}
+
+/// A grant on a repository, as its settings show it.
+pub struct Granted {
+    pub subject: String,
+    pub name: String,
+    /// person, team.
+    pub kind: &'static str,
+    /// read, write, admin.
+    pub role: String,
+    /// What a change of its role sends besides the role.
+    pub vals: String,
+}
+
+impl Granted {
+    /// It gives `role`.
+    pub fn is(&self, role: &str) -> bool {
+        self.role == role
+    }
+}
+
+/// The roles a grant gives, in words.
+pub(crate) const ROLES: [(&str, &str); 3] = [
+    ("read", "Can read"),
+    ("write", "Can upload"),
+    ("admin", "Can manage"),
+];
 
 #[derive(Template)]
 #[template(path = "settings.html")]
 pub(crate) struct SettingsPart {
     pub(crate) repo: String,
-    pub(crate) groups: Vec<FieldGroup>,
+    pub(crate) sections: Vec<SetSection>,
     pub(crate) can_admin: bool,
     pub(crate) server_admin: bool,
     /// Cleanup rules apply, and the viewer may preview them.
     pub(crate) cleanup: bool,
     /// It has versions: Republish makes a new one.
     pub(crate) versioned: bool,
-    /// A mirror (its received files can go with it), a proxy (its cache
-    /// goes with it).
+    pub(crate) hosted: bool,
     pub(crate) mirror: bool,
     pub(crate) proxy: bool,
+    /// The viewer may change it (More changes…).
+    pub(crate) can_write: bool,
+    /// Where it is without an address of its own.
+    pub(crate) path_url: String,
+    /// The addresses it answers at now, a space between them.
+    pub(crate) old_urls: String,
+    /// Who can use it, drawn (its admins).
+    pub(crate) access: String,
+    /// The upstream's password, drawn (the admins of a proxy or a
+    /// mirror), and the origins one may be set for.
+    pub(crate) secret: String,
+    pub(crate) origins: Vec<String>,
+    pub(crate) sched: Sched,
+    /// Who a proxy asks: its upstream's host, or "the upstream".
+    pub(crate) host: String,
+    pub(crate) keep_said: String,
+    /// The signing keys to pick (empty: the server's default), the one
+    /// set chosen.
+    pub(crate) keys: Vec<(String, bool)>,
+    /// A group's members as the viewer may see them, in order, with
+    /// their kinds; the others counted; one a line, to change them.
+    pub(crate) members: Vec<(String, &'static str)>,
+    pub(crate) members_hidden: String,
+    pub(crate) members_text: String,
+    /// Where uploads through a group may go (its admins), or where they
+    /// go in words (the others).
+    pub(crate) deploy: Vec<(String, String, bool)>,
+    pub(crate) deploy_said: String,
 }
 
-/// A repository's settings: one form, its fields by what they are about.
-pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
+/// A repository's settings screen ([`SettingsPart`]).
+pub(crate) async fn settings_part(
+    State(app): St,
+    v: Viewer,
+    headers: HeaderMap,
+    Path(repo): Path<String>,
+) -> Response {
+    let console = crate::ops::cli_dl::console_base(&app, &headers);
+    let host = host_of(&headers);
+    let (app2, c) = (app.clone(), v.caller.clone());
+    api::blocking(&app, move |_| {
+        Ok(settings_view(&app2, &c, &repo, &host, &console))
+    })
+    .await
+    .unwrap_or_else(err_part)
+}
+
+/// Repository `repo`'s settings screen as caller `c` sees it, reached at
+/// `host`, the console at `console`. Blocking.
+fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -> Response {
+    let r = match app.repo_for(c, repo, Role::Read) {
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    let role = crate::serving::role(&app, &v.caller, &r);
+    let role = crate::serving::role(app, c, &r);
     let can_admin = role == Some(Role::Admin);
+    let server_admin = c.is_admin();
+    let sees = crate::serving::sees_upstream(app, c, &r);
     // A group's members as far as the viewer may see them (its admins,
     // who save the form, see them all).
     let mut settings = r.settings.clone();
+    let mut members = Vec::new();
+    let mut members_hidden = String::new();
+    let mut deploy_said = String::new();
     if r.kind == Kind::Group {
-        let (shown, _) = crate::serving::group::shown_members(&app, &v.caller, &r);
+        let (shown, hidden) = crate::serving::group::shown_members(app, c, &r);
+        for m in &shown {
+            let at = m.split('@').next().unwrap_or(m);
+            let kind = match app.engine.repo(at).map(|x| x.kind) {
+                Ok(Kind::Hosted) => "Hosted",
+                Ok(Kind::Mirror) => "Mirror",
+                Ok(Kind::Proxy) => "Proxy",
+                Ok(Kind::Group) => "Group",
+                Err(_) => "Not there",
+            };
+            members.push((m.clone(), kind));
+        }
+        let s = if hidden == 1 { "" } else { "s" };
+        members_hidden = match hidden {
+            0 => String::new(),
+            n if shown.is_empty() => format!("{n} member{s}, not named here."),
+            n => format!("And {n} other member{s}, not named here."),
+        };
         settings["members"] = json!(shown);
-        // What it reserves, blocks and releases, to the others only
-        // that it is set.
         if !can_admin {
+            // What it reserves, blocks and releases, to the others only
+            // that it is set; where uploads go, as its Members tab says.
             for key in crate::serving::group::NAME_RULES {
                 let n = settings
                     .get(key)
@@ -264,6 +694,16 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
                     )),
                 };
             }
+            settings["deploy"] = json!("");
+            if app.engine.format(&r.format).is_ok_and(|f| f.deploys()) {
+                deploy_said = match app.engine.deploy_of(&r) {
+                    Some(d) if crate::serving::group::sees_member(app, c, &r, &d.name) => {
+                        format!("Uploads through this address go to {}.", d.name)
+                    }
+                    Some(_) => "Uploads through this address go to one of its members.".into(),
+                    None => "This address takes no uploads.".into(),
+                };
+            }
         }
     }
     // The dists dependencies are taken from, of repositories the viewer
@@ -272,33 +712,116 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
     if !from.is_empty() {
         let shown: Vec<&String> = from
             .iter()
-            .filter(|e| api::reads_repo(&app, &v.caller, e.split('/').next().unwrap_or(e)))
+            .filter(|e| api::reads_repo(app, c, e.split('/').next().unwrap_or(e)))
             .collect();
         settings["deps_from"] = json!(shown);
     }
     // Where a proxy or a mirror fetches from, only to who sees it (its
     // admins, who save the form, do): for the others no such field.
-    let hidden = match crate::serving::sees_upstream(&app, &v.caller, &r) {
+    let hidden = match sees {
         true => &[][..],
         false => crate::serving::fetched_settings(r.kind),
     };
     let mut all = app.engine.fields(&r.format, r.kind).unwrap_or_default();
     all.retain(|f| !hidden.contains(&f.name));
-    let fields = form_fields(&all, &settings, "settings", &settings_hints(&app));
-    let title = app
-        .engine
-        .format(&r.format)
-        .map(|f| f.title().to_string())
-        .unwrap_or_else(|_| r.format.clone());
+    let mut fields = form_fields(&all, &settings, "settings", &settings_hints(app));
+    let up_host = match (sees, r.kind) {
+        (true, Kind::Proxy) => crate::serving::proxy::upstream_host(&r),
+        (true, Kind::Mirror) => {
+            crate::serving::mirrors::upstream_host(&r, r.setting_str("source").trim())
+        }
+        _ => String::new(),
+    };
+    let host_words = match up_host.as_str() {
+        "" => "the upstream".to_string(),
+        h => h.to_string(),
+    };
+    for f in &mut fields {
+        reword(r.kind, f, &host_words);
+        match f.name.as_str() {
+            "urls" if !server_admin => f.off = "Server admins change it.".into(),
+            "key" if !server_admin => f.off = "Server admins choose it.".into(),
+            "pool_layout" => f.off = "Set when it was made; it cannot change.".into(),
+            _ => {}
+        }
+    }
+    let members_text = match r.kind {
+        Kind::Group => members
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let fetches = matches!(r.kind, Kind::Proxy | Kind::Mirror);
+    let mut also = vec![Sec::Advanced];
+    if can_admin {
+        also.push(Sec::Access);
+    }
+    if can_admin && fetches {
+        also.push(Sec::Upstream);
+    }
+    if server_admin {
+        also.push(Sec::End);
+    }
+    let key_now = r.setting_str("key").to_string();
+    let mut keys = vec![(String::new(), key_now.is_empty())];
+    for k in app.keys.list().unwrap_or_default() {
+        let on = k.name == key_now;
+        keys.push((k.name, on));
+    }
+    if !key_now.is_empty() && !keys.iter().any(|k| k.0 == key_now) {
+        keys.push((key_now.clone(), true));
+    }
+    let access = match can_admin {
+        true => access_view(app, c, &r, console)
+            .render()
+            .unwrap_or_default(),
+        false => String::new(),
+    };
+    let (secret, origins) = match can_admin && fetches {
+        true => (
+            secret_view(app, &r).render().unwrap_or_default(),
+            crate::api::secrets::used_at(&r)
+                .iter()
+                .map(|o| o.to_string())
+                .collect(),
+        ),
+        false => (String::new(), Vec::new()),
+    };
+    let deploy = match (r.kind, can_admin) {
+        (Kind::Group, true) => {
+            let listed = r.setting_list("members");
+            let deploy = r.setting_str("deploy").to_string();
+            deploy_choices(app, &r, &listed, &deploy)
+        }
+        _ => Vec::new(),
+    };
     render(&SettingsPart {
-        cleanup: crate::jobs::cleanup::supported(&app, &r) && role >= Some(Role::Write),
-        groups: field_groups(&title, r.kind, fields),
+        cleanup: crate::jobs::cleanup::supported(app, &r) && role >= Some(Role::Write),
+        sections: sections(r.kind, fields, &also),
         can_admin,
-        server_admin: v.caller.is_admin(),
+        server_admin,
         versioned: r.kind.versioned(),
+        hosted: r.kind == Kind::Hosted,
         mirror: r.kind == Kind::Mirror,
         proxy: r.kind == Kind::Proxy,
-        repo,
+        can_write: role >= Some(Role::Write),
+        path_url: base_url(app, &r, &[], host),
+        old_urls: r.setting_list("urls").join(" "),
+        access,
+        secret,
+        origins,
+        sched: sched_of(r.setting_str("schedule")),
+        host: host_words,
+        keep_said: keep_words(app, &r, None, None),
+        keys,
+        members,
+        members_hidden,
+        members_text,
+        deploy,
+        deploy_said,
+        repo: r.name.clone(),
     })
 }
 
@@ -306,8 +829,9 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
 #[template(path = "access.html")]
 pub(crate) struct AccessPart {
     pub(crate) repo: String,
-    pub(crate) grants: Vec<GrantRow>,
-    pub(crate) can_admin: bool,
+    pub(crate) grants: Vec<Granted>,
+    pub(crate) roles: [(&'static str, &'static str); 3],
+    pub(crate) group: bool,
     pub(crate) server_admin: bool,
     pub(crate) users: Vec<String>,
     pub(crate) teams: Vec<String>,
@@ -315,9 +839,10 @@ pub(crate) struct AccessPart {
     pub(crate) access: Vec<AccessRow>,
     /// Who may read it, as enforced: public, internal or private.
     pub(crate) visibility: &'static str,
-    /// Server admins: the webhooks and trust rules for this repository.
-    pub(crate) hooks: Vec<HookRow>,
+    /// The trusted publishing rules for it.
     pub(crate) trust: Vec<TrustRow>,
+    /// Server admins: the webhooks for it.
+    pub(crate) hooks: Vec<HookRow>,
     pub(crate) trust_users: Vec<String>,
     pub(crate) repo_names: Vec<String>,
     pub(crate) fixed_repo: String,
@@ -325,6 +850,139 @@ pub(crate) struct AccessPart {
     pub(crate) ci_example: String,
     pub(crate) trust_prefill: String,
     pub(crate) hook_prefill: String,
+}
+
+/// Who can use repository `r` (its Access part), as its admin `c` is
+/// shown it, the console at `console`. Blocking.
+fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) -> AccessPart {
+    let repo = r.name.clone();
+    let grants = app
+        .auth
+        .grants(Some(&repo))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| {
+            let (kind, name) = match g.subject.split_once(':') {
+                Some(("team", n)) => ("team", n.to_string()),
+                Some((_, n)) => ("person", n.to_string()),
+                None => ("person", g.subject.clone()),
+            };
+            Granted {
+                vals: json!({ "subject": g.subject }).to_string(),
+                subject: g.subject,
+                name,
+                kind,
+                role: g.role.as_str().into(),
+            }
+        })
+        .collect();
+    // Server admins may do everything: no grant for them.
+    let users = app
+        .auth
+        .users()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| !u.admin)
+        .map(|u| u.name)
+        .collect();
+    let teams = app
+        .auth
+        .teams()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let vis = crate::serving::visibility(app, r);
+    let server_admin = c.is_admin();
+    let hooks = match server_admin {
+        true => hook_rows(app, Some(&repo)).unwrap_or_default(),
+        false => Vec::new(),
+    };
+    // Trust rules: for this repository's admins too (those without a
+    // user, for repositories they admin, are theirs to change), naming
+    // the repositories they may read.
+    let mut trust = trust_rows(app, c, Some(&repo)).unwrap_or_default();
+    if !server_admin {
+        let all = crate::auth::oidc::rules(app).unwrap_or_default();
+        for row in &mut trust {
+            row.can_change = row.publisher
+                && all
+                    .iter()
+                    .find(|r| r.name == row.name)
+                    .is_some_and(|r| api::admins_all(app, c, &r.repos));
+        }
+    }
+    let trust_users = match server_admin {
+        true => app
+            .auth
+            .users()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| u.name)
+            .collect(),
+        false => Vec::new(),
+    };
+    AccessPart {
+        grants,
+        roles: ROLES,
+        group: r.kind == Kind::Group,
+        server_admin,
+        users,
+        teams,
+        access: access_rows(app, &repo, vis),
+        visibility: vis.as_str(),
+        trust,
+        hooks,
+        trust_users,
+        repo_names: Vec::new(),
+        fixed_repo: repo.clone(),
+        as_user: server_admin,
+        ci_example: ci_example(app, console, Some(r)),
+        trust_prefill: String::new(),
+        hook_prefill: String::new(),
+        repo,
+    }
+}
+
+/// Who may do what with a repository (its admins): grants, who has
+/// access, trusted publishing and webhooks (server admins); the section
+/// of its settings, alone.
+pub(crate) async fn access_part(
+    State(app): St,
+    v: Viewer,
+    headers: HeaderMap,
+    Path(repo): Path<String>,
+) -> Response {
+    let console = crate::ops::cli_dl::console_base(&app, &headers);
+    let (app2, c) = (app.clone(), v.caller.clone());
+    api::blocking(&app, move |_| {
+        let r = app2.repo_for(&c, &repo, Role::Admin)?;
+        Ok(render(&access_view(&app2, &c, &r, &console)))
+    })
+    .await
+    .unwrap_or_else(err_part)
+}
+
+/// A change of who can use `repo` done: its section drawn again where
+/// it is (whatever asked), said in a toast with `toast`; the page again
+/// when the viewer is no longer its admin.
+async fn access_again(
+    app: Arc<App>,
+    v: Viewer,
+    headers: HeaderMap,
+    repo: String,
+    toast: Value,
+) -> Response {
+    if app.repo_for(&v.caller, &repo, Role::Admin).is_err() {
+        return refresh();
+    }
+    let mut r = access_part(State(app), v, headers, Path(repo)).await;
+    let h = r.headers_mut();
+    h.insert("HX-Retarget", HeaderValue::from_static("#s-access"));
+    h.insert("HX-Reswap", HeaderValue::from_static("outerHTML"));
+    h.insert("HX-Reselect", HeaderValue::from_static("#s-access"));
+    triggered(&mut r, json!({ "pkgpod-toast": toast }));
+    r
 }
 
 pub struct AccessRow {
@@ -385,115 +1043,184 @@ pub(crate) fn access_rows(app: &App, repo: &str, vis: Visibility) -> Vec<AccessR
     out
 }
 
-/// Who may do what with a repository: rights, who has access, trusted
-/// publishing and webhooks (its admins; webhooks server admins).
-pub(crate) async fn access_part(
+// ---- the upstream's password ----
+
+/// A secret a proxy or a mirror logs in to an origin with, as its
+/// settings say it: never its value.
+pub struct SecretLine {
+    pub origin: String,
+    /// "a user and password", "a token".
+    pub what: &'static str,
+    pub by: String,
+    pub when: String,
+    /// It is sent now (its origin is the upstream's or a fallback's).
+    pub used: bool,
+}
+
+#[derive(Template)]
+#[template(path = "settings_secret.html")]
+pub(crate) struct SecretPart {
+    pub(crate) repo: String,
+    /// The one for its upstream, if set.
+    pub(crate) main: Option<SecretLine>,
+    /// Those for other origins (fallbacks, or an upstream it had).
+    pub(crate) others: Vec<SecretLine>,
+    /// Its upstream is at an http(s) origin: one can be set.
+    pub(crate) settable: bool,
+}
+
+/// The upstream secrets of proxy or mirror `r`, as its admins see
+/// them. Blocking.
+fn secret_view(app: &App, r: &RepoInfo) -> SecretPart {
+    let used = crate::api::secrets::used_at(r);
+    let upstream = crate::api::secrets::upstream_origin(r).map(|o| o.to_string());
+    let settable = upstream.is_some();
+    let now = pkgpod_base::now();
+    let mut main = None;
+    let mut others = Vec::new();
+    for row in app.engine.upstream_secrets(r.id).unwrap_or_default() {
+        let main_one = upstream.as_deref() == Some(row.origin.as_str());
+        let line = SecretLine {
+            what: match row.kind {
+                pkgpod_engine::secrets::SecretKind::Basic => "a user and password",
+                pkgpod_engine::secrets::SecretKind::Bearer => "a token",
+            },
+            by: row.actor,
+            when: since(row.updated, now),
+            used: used.iter().any(|o| o.to_string() == row.origin),
+            origin: row.origin,
+        };
+        if main_one {
+            main = Some(line);
+        } else {
+            others.push(line);
+        }
+    }
+    SecretPart {
+        repo: r.name.clone(),
+        main,
+        others,
+        settable,
+    }
+}
+
+/// The upstream's password part again, after a change said in `toast`.
+async fn secret_again(app: Arc<App>, v: &Viewer, repo: String, toast: &str) -> Response {
+    let (app2, c) = (app.clone(), v.caller.clone());
+    let part = api::blocking(&app, move |_| {
+        let r = app2.repo_for(&c, &repo, Role::Admin)?;
+        Ok(render(&secret_view(&app2, &r)))
+    })
+    .await;
+    let mut r = part.unwrap_or_else(err_part);
+    let h = r.headers_mut();
+    h.insert("HX-Retarget", HeaderValue::from_static("#set-secret"));
+    h.insert("HX-Reswap", HeaderValue::from_static("outerHTML"));
+    triggered(&mut r, json!({ "pkgpod-toast": toast }));
+    r
+}
+
+/// Sets the password (or token) a proxy or a mirror logs in to its
+/// upstream with, through the API's handler (its admins); the value is
+/// not shown again.
+pub(crate) async fn upstream_secret_set(
     State(app): St,
     v: Viewer,
-    headers: HeaderMap,
     Path(repo): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Admin) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
+    let kind = match form_get(&form, "kind") {
+        "" => "basic",
+        k => k,
     };
-    let can_admin = true;
-    let grants = if can_admin {
-        app.auth
-            .grants(Some(&repo))
+    let user = form_get(&form, "user").trim();
+    let req = crate::api::secrets::SecretSet {
+        kind: kind.to_string(),
+        user: (kind == "basic").then(|| user.to_string()),
+        secret: form_get(&form, "secret").to_string(),
+        origin: Some(form_get(&form, "origin").trim().to_string()).filter(|o| !o.is_empty()),
+    };
+    // Whether one was there for that origin: Replace said, else Set.
+    let wanted = req.origin.clone();
+    let had = app.engine.repo(&repo).ok().is_some_and(|r| {
+        let at = wanted.or_else(|| crate::api::secrets::upstream_origin(&r).map(|o| o.to_string()));
+        app.engine
+            .upstream_secrets(r.id)
             .unwrap_or_default()
-            .into_iter()
-            .map(|g| GrantRow {
-                subject: g.subject,
-                role: g.role.as_str().into(),
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-    let (users, teams) = if can_admin {
-        (
-            // Server admins may do everything: no grant for them.
-            app.auth
-                .users()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|u| !u.admin)
-                .map(|u| u.name)
-                .collect(),
-            app.auth
-                .teams()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| t.name)
-                .collect(),
-        )
-    } else {
-        (vec![], vec![])
-    };
-    let vis = crate::serving::visibility(&app, &r);
-    let server_admin = v.caller.is_admin();
-    let hooks = if server_admin {
-        hook_rows(&app, Some(&repo)).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    // Trust rules: for this repository's admins too (those without a
-    // user, for repositories they admin, are theirs to change), naming
-    // the repositories they may read.
-    let trust = if can_admin {
-        let mut rows = trust_rows(&app, &v.caller, Some(&repo)).unwrap_or_default();
-        if !server_admin {
-            let all = crate::auth::oidc::rules(&app).unwrap_or_default();
-            for row in &mut rows {
-                row.can_change = row.publisher
-                    && all
-                        .iter()
-                        .find(|r| r.name == row.name)
-                        .is_some_and(|r| api::admins_all(&app, &v.caller, &r.repos));
-            }
+            .iter()
+            .any(|row| Some(&row.origin) == at.as_ref())
+    });
+    match crate::api::secrets::secret_set(
+        State(app.clone()),
+        v.who(),
+        Path(repo.clone()),
+        Json(req),
+    )
+    .await
+    {
+        Ok(_) => {
+            let said = match had {
+                true => "Replaced the password.",
+                false => "Set the password.",
+            };
+            secret_again(app, &v, repo, said).await
         }
-        rows
-    } else {
-        Vec::new()
+        Err(e) => err_part(e),
+    }
+}
+
+/// Removes the password a proxy or a mirror logs in to an origin with
+/// (its upstream's unless another is named), through the API's handler.
+pub(crate) async fn upstream_secret_drop(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let q = crate::api::secrets::OriginQ {
+        origin: Some(form_get(&form, "origin").trim().to_string()).filter(|o| !o.is_empty()),
     };
-    let trust_users = if server_admin {
-        app.auth
-            .users()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|u| u.name)
-            .collect()
-    } else {
-        Vec::new()
+    match crate::api::secrets::secret_remove(
+        State(app.clone()),
+        v.who(),
+        Path(repo.clone()),
+        Query(q),
+    )
+    .await
+    {
+        Ok(_) => secret_again(app, &v, repo, "Removed the password.").await,
+        Err(e) => err_part(e),
+    }
+}
+
+/// The field of `fields` a refusal of a settings change is about: the
+/// API's field, or the engine's words of one (`setting NAME: …`, a
+/// form's `NAME: …`).
+pub(crate) fn field_of(e: &Error, fields: &[Field]) -> Option<String> {
+    let name = match e {
+        Error::Field { field, .. } => field.clone(),
+        _ if e.status() == StatusCode::BAD_REQUEST => {
+            let words = e.to_string();
+            let words = words.strip_prefix("setting ").unwrap_or(&words);
+            words.split_once(':')?.0.trim().to_string()
+        }
+        _ => return None,
     };
-    render(&AccessPart {
-        hooks,
-        trust,
-        trust_users,
-        repo_names: Vec::new(),
-        fixed_repo: repo.clone(),
-        as_user: server_admin,
-        ci_example: ci_example(
-            &app,
-            &crate::ops::cli_dl::console_base(&app, &headers),
-            Some(&r),
-        ),
-        trust_prefill: String::new(),
-        hook_prefill: String::new(),
-        access: if can_admin {
-            access_rows(&app, &repo, vis)
-        } else {
-            Vec::new()
-        },
-        visibility: vis.as_str(),
-        repo,
-        grants,
-        can_admin,
-        server_admin: v.caller.is_admin(),
-        users,
-        teams,
-    })
+    fields.iter().any(|f| f.name == name).then_some(name)
+}
+
+/// A refused settings change beside its form, marked with the field it
+/// is about (`data-field`), where the screen shows it under that field.
+fn refused(e: Error, fields: &[Field]) -> Response {
+    match field_of(&e, fields) {
+        Some(f) => Html(format!(
+            "<div class=\"plan\"><p class=\"error\" data-field=\"{}\">{}</p></div>",
+            crate::serving::html(&f),
+            crate::serving::html(&told(e))
+        ))
+        .into_response(),
+        None => err_part(e),
+    }
 }
 
 pub(crate) async fn settings_save(
@@ -523,13 +1250,13 @@ pub(crate) async fn settings_save(
         Ok(f) => f,
         Err(e) => return err_part(e.into()),
     };
-    // A page's own switch (a proxy's offline, a group's order) sends
-    // only what it changes, marked `_sparse`: what it does not send is
-    // kept, a switch not sent too.
+    // The settings screen, and a page's own switch (a proxy's offline, a
+    // group's order), send only what they change, marked `_sparse`: what
+    // they do not send is kept, a switch not sent too.
     let sparse = form_get(&form, "_sparse") == "1";
     let settings = match form_values(&fields, &form, sparse) {
         Ok(s) => s,
-        Err(e) => return err_part(e),
+        Err(e) => return refused(e, &fields),
     };
     match api::repo_patch(
         State(app.clone()),
@@ -551,8 +1278,19 @@ pub(crate) async fn settings_save(
             ),
             _ => msg(true, "Saved."),
         },
-        Err(e) => err_part(e),
+        Err(e) => refused(e, &fields),
     }
+}
+
+/// What a grant's role says, in the toast: "alice can upload now."
+fn role_said(subject: &str, role: &str) -> String {
+    let name = subject.split_once(':').map_or(subject, |(_, n)| n);
+    let can = match role {
+        "admin" => "can manage it",
+        "write" => "can upload",
+        _ => "can read it",
+    };
+    format!("{name} {can} now.")
 }
 
 pub(crate) async fn grant(
@@ -566,10 +1304,11 @@ pub(crate) async fn grant(
         subject: form_get(&form, "subject").to_string(),
         role: form_get(&form, "role").to_string(),
     };
+    let said = role_said(&req.subject, &req.role);
     match api::grant(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {
         // On every repository: from People, which shows it again.
         Ok(_) if repo == "*" => refresh(),
-        Ok(_) => to_tab(access_part(State(app), v, headers, Path(repo)).await),
+        Ok(_) => access_again(app, v, headers, repo, json!(said)).await,
         Err(e) => err_part(e),
     }
 }
@@ -580,9 +1319,36 @@ pub(crate) async fn revoke(
     headers: HeaderMap,
     Path((repo, subject)): Path<(String, String)>,
 ) -> Response {
-    match api::revoke(State(app.clone()), v.who(), Path((repo.clone(), subject))).await {
+    // What it gave, for Undo.
+    let had = app
+        .auth
+        .grants(Some(&repo))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|g| g.subject == subject)
+        .map(|g| g.role.as_str().to_string());
+    match api::revoke(
+        State(app.clone()),
+        v.who(),
+        Path((repo.clone(), subject.clone())),
+    )
+    .await
+    {
         Ok(_) if repo == "*" => refresh(),
-        Ok(_) => to_tab(access_part(State(app), v, headers, Path(repo)).await),
+        Ok(_) => {
+            let name = subject.split_once(':').map_or(subject.as_str(), |(_, n)| n);
+            let text = format!("Removed {name}.");
+            let toast = match had {
+                Some(role) => json!({
+                    "text": text,
+                    "label": "Undo",
+                    "post": format!("/c/r/{}/grants", crate::serving::percent_encode(&repo)),
+                    "values": {"subject": subject, "role": role},
+                }),
+                None => json!(text),
+            };
+            access_again(app, v, headers, repo, toast).await
+        }
         Err(e) => err_part(e),
     }
 }
@@ -705,12 +1471,12 @@ mod tests {
         );
     }
 
-    /// The settings form sets who may read a repository with a select of
-    /// public, internal and private (the current one chosen), not a box,
-    /// and the new-repository form with three choices; a save sets it,
-    /// and a value that is none of them is refused.
+    /// The settings screen asks who may read a repository with three
+    /// choices (public, internal, private: the current one checked), as
+    /// the new-repository form does; a save sets it, and a value that is
+    /// none of them is refused, said under its field.
     #[tokio::test(flavor = "multi_thread")]
-    async fn visibility_surface_settings_form_has_a_visibility_select() {
+    async fn visibility_surface_settings_screen_has_three_choices() {
         let d = tempfile::tempdir().unwrap();
         let app = App::open(crate::Config {
             data_dir: d.path().join("data"),
@@ -741,20 +1507,18 @@ mod tests {
                 String::from_utf8(body.unwrap().to_vec()).unwrap()
             }
         };
-        let select = |html: &str| {
-            let at = html
-                .find("<select name=\"visibility\">")
-                .unwrap_or_else(|| panic!("no visibility select in:\n{html}"));
-            let end = at + html[at..].find("</select>").unwrap();
-            html[at..end].to_string()
+        let choice = |v: &str, on: bool| {
+            format!(
+                "<input type=\"radio\" name=\"visibility\" value=\"{v}\" form=\"set-form\"{}>",
+                if on { " checked" } else { "" }
+            )
         };
         let form = page("/r/hello/settings").await;
         assert!(!form.contains("name=\"public\""), "{form}");
-        assert_eq!(
-            select(&form),
-            "<select name=\"visibility\"><option>public</option>\
-             <option selected>internal</option><option>private</option>"
-        );
+        assert!(!form.contains("<select name=\"visibility\""), "{form}");
+        for (v, on) in [("public", false), ("internal", true), ("private", false)] {
+            assert!(form.contains(&choice(v, on)), "{v}: {form}");
+        }
         // The new-repository page asks it as three choices, one chosen.
         let new = page("/new").await;
         for v in ["public", "internal", "private"] {
@@ -765,22 +1529,157 @@ mod tests {
             new.contains("name=\"visibility\" value=\"internal\" checked"),
             "{new}"
         );
-        let saved = save(&app, &sid, &csrf, "hello", "visibility=public").await;
+        let saved = save(&app, &sid, &csrf, "hello", "_sparse=1&visibility=public").await;
         assert!(saved.contains("Saved."), "{saved}");
         assert_eq!(
             app.engine.repo("hello").unwrap().settings["visibility"],
             "public"
         );
         let form = page("/r/hello/settings").await;
-        assert!(
-            select(&form).contains("<option selected>public</option>"),
-            "{form}"
-        );
-        let saved = save(&app, &sid, &csrf, "hello", "visibility=open").await;
+        assert!(form.contains(&choice("public", true)), "{form}");
+        let saved = save(&app, &sid, &csrf, "hello", "_sparse=1&visibility=open").await;
         assert!(!saved.contains("Saved."), "{saved}");
+        assert!(saved.contains("data-field=\"visibility\""), "{saved}");
         assert_eq!(
             app.engine.repo("hello").unwrap().settings["visibility"],
             "public"
+        );
+    }
+
+    /// Every setting of every format and kind is on the settings screen
+    /// once, in one section: nothing the engine takes is left out, and
+    /// those its sections say in words of their own are where those
+    /// sections draw them.
+    #[test]
+    fn console_settings_every_field_in_one_section() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut seen = 0;
+        for f in app.engine.formats() {
+            for &kind in f.kinds() {
+                let all = app.engine.fields(f.id(), kind).unwrap();
+                let ff = form_fields(&all, &Value::Null, "settings", &Default::default());
+                let secs = sections(kind, ff, &[]);
+                let mut names: Vec<(&str, Sec)> = Vec::new();
+                for s in &secs {
+                    // Each drawn as a field, in a sentence of its own,
+                    // where it fetches from, or among the cleanup rules:
+                    // one of them.
+                    for x in &s.fields {
+                        let ways = [
+                            drawn(s.sec, &x.name),
+                            s.rest().iter().any(|y| y.name == x.name),
+                            s.fetched().iter().any(|y| y.name == x.name),
+                            s.rules().iter().any(|y| y.name == x.name),
+                        ];
+                        let n = ways.iter().filter(|w| **w).count();
+                        assert_eq!(n, 1, "{} {kind:?} {}: {ways:?}", f.id(), x.name);
+                        names.push((&x.name, s.sec));
+                    }
+                }
+                let mut want: Vec<&str> = all.iter().map(|x| x.name).collect();
+                let mut got: Vec<&str> = names.iter().map(|x| x.0).collect();
+                want.sort_unstable();
+                got.sort_unstable();
+                assert_eq!(got, want, "{} {kind:?}", f.id());
+                for (name, sec) in &names {
+                    // A section that draws a field draws it only there.
+                    if *name == "schedule" {
+                        assert_eq!(*sec, Sec::Schedule, "{} {kind:?}", f.id());
+                    }
+                    if matches!(*name, "keep_versions" | "keep_days") {
+                        assert_eq!(*sec, Sec::Keep, "{} {kind:?}", f.id());
+                    }
+                    if *name == "members" {
+                        assert_eq!(*sec, Sec::Members, "{} {kind:?}", f.id());
+                    }
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 20, "{seen}");
+        // Kinds alike: a mirror's upstream, a proxy's freshness, a
+        // hosted repository's signing.
+        assert_eq!(place(Kind::Mirror, "source"), Sec::Upstream);
+        assert_eq!(place(Kind::Mirror, "dists"), Sec::Copy);
+        assert_eq!(place(Kind::Proxy, "metadata_minutes"), Sec::Freshness);
+        assert_eq!(place(Kind::Proxy, "offline"), Sec::Offline);
+        assert_eq!(place(Kind::Group, "deploy"), Sec::Members);
+        assert_eq!(place(Kind::Group, "reserve"), Sec::Advanced);
+        assert_eq!(place(Kind::Hosted, "sign"), Sec::Sign);
+        assert_eq!(place(Kind::Mirror, "key"), Sec::Advanced);
+        assert_eq!(place(Kind::Hosted, "cleanup_max"), Sec::Keep);
+    }
+
+    /// A mirror's schedule as the screen's sentence reads it, and made
+    /// from it: every 6 or 12 hours from a time, every day at one, only
+    /// when asked; anything else is kept as cron.
+    #[test]
+    fn console_settings_schedule_sentence() {
+        let s = sched_of("15 */6 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("6h", "00:15"));
+        let s = sched_of("0 4/6 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("6h", "04:00"));
+        let s = sched_of("30 1/12 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("12h", "01:30"));
+        let s = sched_of("5 22 * * *");
+        assert_eq!((s.every, s.at.as_str()), ("day", "22:05"));
+        let s = sched_of("");
+        assert_eq!(s.every, "never");
+        assert_eq!(s.words, "Synced only when asked.");
+        let s = sched_of("0 4 * * 1");
+        assert_eq!((s.every, s.custom.as_str()), ("custom", "0 4 * * 1"));
+        assert_eq!(s.words, "Synced every Monday at 04:00.");
+        assert_eq!(sched_expr("6h", "16:00").unwrap(), "0 4/6 * * *");
+        assert_eq!(sched_expr("6h", "00:15").unwrap(), "15 */6 * * *");
+        assert_eq!(sched_expr("12h", "13:45").unwrap(), "45 1/12 * * *");
+        assert_eq!(sched_expr("day", "04:00").unwrap(), "0 4 * * *");
+        assert_eq!(sched_expr("never", "04:00").unwrap(), "");
+        assert_eq!(sched_expr("custom", "04:00"), None);
+        // What it makes reads back as it was asked, and says when.
+        for (every, at) in [("6h", "16:20"), ("12h", "07:00"), ("day", "23:59")] {
+            let e = sched_expr(every, at).unwrap();
+            let s = sched_of(&e);
+            assert_eq!(s.every, every, "{e}");
+            assert!(s.next.starts_with("Next: "), "{e}: {}", s.next);
+            assert!(
+                !s.words.contains('*') && !s.words.contains('/'),
+                "{e}: {}",
+                s.words
+            );
+        }
+    }
+
+    /// A refusal names its field where the engine's words do, and only
+    /// a field the repository has.
+    #[test]
+    fn console_settings_errors_name_their_field() {
+        let fields = vec![
+            Field::int("keep_days", 30, "days"),
+            Field::text("description", "", "what"),
+        ];
+        let at = |e: Error| field_of(&e, &fields);
+        let engine = |t: &str| Error::Engine(pkgpod_engine::Error::Invalid(t.into()));
+        assert_eq!(
+            at(engine("setting keep_days: expected an integer, got \"x\"")).as_deref(),
+            Some("keep_days")
+        );
+        assert_eq!(
+            at(Error::Invalid("description: not JSON".into())).as_deref(),
+            Some("description")
+        );
+        assert_eq!(
+            at(Error::field("keep_days", "too many")).as_deref(),
+            Some("keep_days")
+        );
+        assert_eq!(at(engine("setting nope: what")), None);
+        assert_eq!(
+            at(Error::Forbidden("addresses: server admins".into())),
+            None
         );
     }
 }

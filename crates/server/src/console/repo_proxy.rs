@@ -29,8 +29,6 @@ pub(crate) struct RepoProxyPage {
     pub(crate) failing: Option<Failing>,
     /// The viewer sees its requests (the Requests tab).
     pub(crate) sees: bool,
-    /// The viewer may change who has access (its Access part).
-    pub(crate) access: bool,
 }
 
 /// A failing upstream, in words.
@@ -42,17 +40,20 @@ pub(crate) struct Failing {
 }
 
 /// A proxy's tabs: the packages it keeps, its requests to its upstream
-/// (to who may see it: see [`proxy_page`]), its settings; and who has
-/// access, linked beside them.
+/// (to who may see it: see [`proxy_page`]) and, to its admins, its
+/// settings.
 pub(crate) fn proxy_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let n = &r.name;
     let mut v = vec![
         tab("cache", "Packages", format!("/r/{n}/cache")),
         tab("requests", "Requests", format!("/r/{n}/requests")),
-        tab("settings", "Settings", format!("/r/{n}/settings")),
     ];
+    // Settings, and who has access in them, for its admins; its
+    // parts answer the others as before.
+    let settings = if can_admin { "Settings" } else { "" };
+    v.push(tab("settings", settings, format!("/r/{n}/settings")));
     if can_admin {
-        v.push(tab("access", "Access", format!("/r/{n}/access")));
+        v.push(tab("access", "", format!("/r/{n}/access")));
     }
     v
 }
@@ -143,7 +144,6 @@ pub(crate) fn proxy_page(
             h.active_part = format!("/r/{}/cache", r.name);
         }
     }
-    let access = h.tabs.iter().any(|t| t.id == "access");
     let (n, bytes, _) = app
         .engine
         .cache_counts()
@@ -178,7 +178,6 @@ pub(crate) fn proxy_page(
         upstream,
         failing: failing_of(app, r, now),
         sees,
-        access,
         h,
     })
 }

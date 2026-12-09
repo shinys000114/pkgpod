@@ -689,24 +689,13 @@
 
   // == lane r: hosted, mirror, package ==
   // A repository's tabs (links that load a part into #tab): the one
-  // clicked is the open one; Settings' own links show under the bar
-  // while one of them is open. A page's own panels (a package's tabs,
+  // clicked is the open one. A page's own panels (a package's tabs,
   // [aria-controls]) are shown one at a time.
   document.addEventListener("click", function (ev) {
     var t = ev.target.closest && ev.target.closest("#r-tabs > a[role=tab]");
     if (t) {
       t.parentElement.querySelectorAll("a[role=tab]").forEach(function (x) {
         x.setAttribute("aria-selected", x === t ? "true" : "false");
-      });
-      var sub = document.querySelector(".r-sub");
-      if (sub) sub.hidden = !t.hasAttribute("data-sub");
-      return;
-    }
-    var s = ev.target.closest && ev.target.closest(".r-sub a");
-    if (s) {
-      s.parentElement.querySelectorAll("a").forEach(function (x) {
-        if (x === s) x.setAttribute("aria-current", "page");
-        else x.removeAttribute("aria-current");
       });
       return;
     }
@@ -1223,4 +1212,218 @@
   });
 
   // == C3: settings ==
+
+  // A repository's settings screen (.set-page): its contents down the
+  // side (nav.toc, the section in sight .on); the controls of #set-form
+  // show the save bar once changed, and leaving with changes asks first;
+  // a refusal is put under its field; sections that save at once
+  // (#set-sched, modals) close or say so.
+  function setForm() {
+    return document.getElementById("set-form");
+  }
+  function setChanged() {
+    var f = setForm();
+    return !!(f && f.dataset.changed === "1");
+  }
+  function setClean() {
+    var f = setForm();
+    if (!f) return;
+    delete f.dataset.changed;
+    Array.prototype.forEach.call(f.elements, function (el) {
+      delete el.dataset.dirty;
+    });
+    var bar = document.getElementById("set-bar");
+    if (bar) bar.classList.remove("on");
+  }
+  function setErrsClear() {
+    document.querySelectorAll(".set-page .set-f > .err").forEach(function (e) {
+      e.remove();
+    });
+    document.querySelectorAll(".set-page .in.bad").forEach(function (e) {
+      e.classList.remove("bad");
+    });
+  }
+  // The addresses it answers at now that a change leaves out.
+  function setUrlsGone() {
+    var box = document.getElementById("set-urls");
+    if (!box) return [];
+    var split = function (t) {
+      return t.split(/[\s,]+/).filter(function (x) { return x; }).map(function (x) {
+        return x.replace(/\/+$/, "");
+      });
+    };
+    var now = split(box.value);
+    return (box.getAttribute("data-old") || "").split(/\s+/).filter(function (o) {
+      return o && now.indexOf(o.replace(/\/+$/, "")) < 0;
+    });
+  }
+  function setSaid() {
+    var said = document.getElementById("set-bar-said");
+    var warn = document.getElementById("set-urls-warn");
+    var gone = setUrlsGone();
+    var words = gone.length ? "Clients using " + gone.join(" and ") + " stop working after this." : "";
+    if (warn) {
+      warn.textContent = words;
+      warn.hidden = !words;
+    }
+    if (!said) return;
+    var parts = [document.createTextNode("You changed settings. Leaving this page asks first. ")];
+    if (words) {
+      var b = document.createElement("b");
+      b.textContent = words;
+      parts.push(b);
+    }
+    said.replaceChildren.apply(said, parts);
+  }
+  ["input", "change"].forEach(function (t) {
+    document.addEventListener(t, function (ev) {
+      var el = ev.target;
+      if (!el.form || el.form.id !== "set-form" || !ev.isTrusted) return;
+      el.form.dataset.changed = "1";
+      var bar = document.getElementById("set-bar");
+      if (bar) bar.classList.add("on");
+      var f = el.closest(".set-f");
+      var err = f && f.querySelector(":scope > .err");
+      if (err) err.remove();
+      el.classList.remove("bad");
+      if (el.id === "set-urls" || t === "change") setSaid();
+    });
+  });
+  document.addEventListener("reset", function (ev) {
+    if (ev.target.id !== "set-form") return;
+    setTimeout(function () {
+      setClean();
+      setErrsClear();
+      setSaid();
+    }, 0);
+  });
+  document.addEventListener("htmx:beforeRequest", function (ev) {
+    if (ev.detail.elt && ev.detail.elt.id === "set-form") setErrsClear();
+  });
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var elt = ev.detail.elt;
+    var xhr = ev.detail.xhr;
+    if (!elt || !ev.detail.successful || !xhr) return;
+    var text = xhr.responseText || "";
+    if (elt.id === "set-form") {
+      var doc = new DOMParser().parseFromString(text, "text/html");
+      var bad = doc.querySelector(".error[data-field]");
+      var name = bad && bad.getAttribute("data-field");
+      var at = bad && document.querySelector('.set-page [data-f~="' + name + '"]');
+      if (at) {
+        var res = document.getElementById("set-result");
+        if (res) res.replaceChildren();
+        var e = document.createElement("div");
+        e.className = "err";
+        e.textContent = bad.textContent;
+        at.appendChild(e);
+        var box = at.querySelector('[name="' + name + '"]') || at.querySelector(".in");
+        if (box) box.classList.add("bad");
+        var d = at.closest("details");
+        if (d) d.open = true;
+        at.scrollIntoView({ block: "center", behavior: "smooth" });
+        if (box) box.focus({ preventScroll: true });
+        return;
+      }
+      if (doc.querySelector(".error")) return;
+      var ok = doc.querySelector("p");
+      setClean();
+      toast(ok ? ok.textContent : "Saved.");
+      document.body.dispatchEvent(new CustomEvent("pkgpod-reload"));
+      return;
+    }
+    // Give access… or the upstream's password done (no refusal in the
+    // answer): its modal closes, emptied.
+    var m = elt.closest && elt.closest("#m-give.on, #m-secret.on");
+    if (m && elt.tagName === "FORM" && !/class="error"/.test(text)) {
+      closeLayer();
+      elt.reset();
+      var user = elt.querySelector(".set-user");
+      if (user) user.hidden = false;
+    }
+  });
+  window.addEventListener("beforeunload", function (ev) {
+    if (!setChanged()) return;
+    ev.preventDefault();
+    ev.returnValue = "";
+  });
+  // Another tab or page of the console while settings are changed: asked
+  // first.
+  document.addEventListener("htmx:confirm", function (ev) {
+    var elt = ev.detail.elt;
+    if (!setChanged() || !elt || !elt.getAttribute) return;
+    if (elt.getAttribute("hx-target") !== "#tab" && !elt.hasAttribute("hx-push-url")) return;
+    ev.preventDefault();
+    if (window.confirm("Leave without saving your changes to the settings?")) {
+      setClean();
+      ev.detail.issueRequest(true);
+    }
+  });
+  // The schedule: another one of your own opens its box (saved once it
+  // is typed); its time is asked only where it has one.
+  document.addEventListener("change", function (ev) {
+    var sel = ev.target;
+    if (sel.name !== "every" || !sel.closest("#set-sched")) return;
+    var form = sel.closest("#set-sched");
+    var at = form.querySelector(".set-at");
+    var cron = form.querySelector(".set-cron");
+    if (at) at.hidden = sel.value === "never" || sel.value === "custom";
+    if (cron) cron.hidden = sel.value !== "custom";
+  });
+  document.addEventListener("htmx:confirm", function (ev) {
+    var t = ev.detail.triggeringEvent && ev.detail.triggeringEvent.target;
+    if (!t || t.name !== "every" || t.value !== "custom" || !t.closest("#set-sched")) return;
+    ev.preventDefault();
+    var input = t.closest("#set-sched").querySelector(".set-cron input");
+    if (input) input.focus();
+  });
+  // The upstream's password: a token has no user.
+  document.addEventListener("change", function (ev) {
+    var r = ev.target;
+    if (r.name !== "kind" || !r.closest("#m-secret")) return;
+    var user = r.closest("form").querySelector(".set-user");
+    if (user) user.hidden = r.value === "bearer";
+  });
+  // Delete repository…: only once its name is typed.
+  document.addEventListener("input", function (ev) {
+    var form = ev.target.closest && ev.target.closest("form[data-name]");
+    if (!form || ev.target.name !== "confirm") return;
+    var go = form.querySelector("button[type=submit]");
+    if (go) go.disabled = ev.target.value.trim() !== form.getAttribute("data-name");
+  });
+  // The contents: a click scrolls to its section; the one in sight is
+  // marked.
+  document.addEventListener("click", function (ev) {
+    var a = ev.target.closest && ev.target.closest(".set-page .toc a");
+    if (!a) return;
+    var to = document.getElementById(a.getAttribute("href").slice(1));
+    if (!to) return;
+    ev.preventDefault();
+    to.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  // The section in sight: the last whose top has passed under the
+  // page's head (the last one at the page's end).
+  var setTick = false;
+  function setInSight() {
+    setTick = false;
+    var page = document.querySelector(".set-page");
+    if (!page) return;
+    var secs = page.querySelectorAll("section.group");
+    var on = secs[0];
+    var end = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    secs.forEach(function (s) {
+      if (s.getBoundingClientRect().top <= 140) on = s;
+    });
+    if (end && secs.length) on = secs[secs.length - 1];
+    page.querySelectorAll(".toc a").forEach(function (a) {
+      a.classList.toggle("on", !!on && a.getAttribute("href") === "#" + on.id);
+    });
+  }
+  window.addEventListener("scroll", function () {
+    if (setTick) return;
+    setTick = true;
+    window.requestAnimationFrame(setInSight);
+  }, { passive: true });
+  document.addEventListener("htmx:afterSettle", setInSight);
+  document.addEventListener("DOMContentLoaded", setInSight);
 })();

@@ -48,8 +48,8 @@ fn all_answer(c: &Console, who: &str, path: &str, repo: &str) {
 /// A hosted repository's page by role: its head says what it holds and
 /// who may install from it; How to install for everyone; Upload, More
 /// changes, the boxes to pick rows by and Activity to its writers;
-/// Settings, Access and Badges to its admins; and every place each of
-/// them is shown answers them.
+/// Settings (who can use it and badges in it) to its admins; and every
+/// place each of them is shown answers them.
 #[test]
 fn console_hosted_page_by_role() {
     let s = Server::start();
@@ -90,8 +90,7 @@ fn console_hosted_page_by_role() {
             ("id=\"m-remove\"", writes),
             (">Activity for acme →</a>", writes),
             (">Settings</a>", admins),
-            ("hx-get=\"/r/acme/access\"", admins),
-            ("hx-get=\"/r/acme/badges\"", admins),
+            ("hx-get=\"/r/acme/settings\"", admins),
             ("id=\"m-plan\"", admins),
         ] {
             assert_eq!(page.contains(want), shown, "{who}: {want}: {page}");

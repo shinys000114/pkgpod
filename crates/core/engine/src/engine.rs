@@ -2856,8 +2856,9 @@ impl Engine {
         Ok(n)
     }
 
-    /// The ids of the versions [`Engine::prune`] would delete now.
-    pub(crate) fn prunable(&self, r: &RepoInfo) -> Result<Vec<i64>> {
+    /// The ids of the versions [`Engine::prune`] would delete now, by
+    /// `r`'s settings (a console's preview gives the ones typed).
+    pub fn prunable(&self, r: &RepoInfo) -> Result<Vec<i64>> {
         let (keep, before) = retention(r);
         Ok(self.db.read(|c| {
             let mut st = c.prepare(&format!("SELECT id FROM versions WHERE {PRUNABLE}"))?;

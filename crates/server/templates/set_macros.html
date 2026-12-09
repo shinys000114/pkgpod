@@ -1,0 +1,25 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A setting on a repository's settings screen (FormField `f`), a control
+   of the form #set-form wherever it stands: its name, its control, its
+   help, why it cannot be changed (`f.off`: the control off). A field's
+   refusal is put under it ([data-f]) by app.js. #}
+{% macro field(f) %}
+<div class="set-f" data-f="{{ f.name }}">
+{% if f.kind == "bool" %}
+  <label class="switch"><input type="checkbox" name="{{ f.name }}" form="set-form"{% if f.checked %} checked{% endif %}{% if !f.off.is_empty() %} disabled{% endif %}><span><b>{{ f.label }}</b>{% if !f.help.is_empty() %}<span class="kind">{{ f.help }}</span>{% endif %}</span></label>
+{% else if f.kind == "multi" %}
+  <span class="lab">{{ f.label }}</span>
+  <div class="set-checks"><input type="hidden" name="{{ f.name }}" value="" form="set-form">{% if f.choices.is_empty() %}<span class="muted">None yet.</span>{% endif %}{% for (c, on) in f.choices.iter() %}<label><input type="checkbox" name="{{ f.name }}" value="{{ c }}" form="set-form"{% if on %} checked{% endif %}{% if !f.off.is_empty() %} disabled{% endif %}> {{ c }}</label>{% endfor %}</div>
+  {% if !f.help.is_empty() %}<div class="help">{{ f.help }}</div>{% endif %}
+{% else %}
+  <label for="set-{{ f.name }}">{{ f.label }}</label>
+  {% if f.kind == "choice" %}<select class="in" id="set-{{ f.name }}" name="{{ f.name }}" form="set-form"{% if !f.off.is_empty() %} disabled{% endif %}>{% for (c, on) in f.choices.iter() %}<option{% if on %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
+  {% else if f.kind == "long" || f.kind == "json" %}<textarea class="in" id="set-{{ f.name }}" name="{{ f.name }}" form="set-form" rows="{% if f.kind == "json" %}6{% else %}4{% endif %}" spellcheck="false"{% if !f.off.is_empty() %} disabled{% endif %}>{{ f.value }}</textarea>
+  {% else if f.kind == "int" %}<input class="in num" type="number" min="0" id="set-{{ f.name }}" name="{{ f.name }}" form="set-form" value="{{ f.value }}"{% if !f.off.is_empty() %} disabled{% endif %}>
+  {% else %}<input class="in" id="set-{{ f.name }}" name="{{ f.name }}" form="set-form" value="{{ f.value }}"{% if f.kind == "list" %} placeholder="comma separated"{% endif %}{% if !f.natural %} autocomplete="off" autocapitalize="off" spellcheck="false"{% endif %}{% if !f.list.is_empty() %} list="{{ f.list }}"{% endif %}{% if !f.off.is_empty() %} disabled{% endif %}>{% if !f.list.is_empty() %}<datalist id="{{ f.list }}">{% for o in f.suggest %}<option value="{{ o }}">{% endfor %}</datalist>{% endif %}
+  {% endif %}
+  {% if !f.help.is_empty() %}<div class="help">{{ f.help }}</div>{% endif %}
+{% endif %}
+  {% if !f.off.is_empty() %}<div class="help">{{ f.off }}</div>{% endif %}
+</div>
+{% endmacro %}

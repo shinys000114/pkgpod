@@ -22,6 +22,9 @@ pub struct FormField {
     pub prefill: String,
     /// Words people write (spell-checked), not names.
     pub natural: bool,
+    /// Why it cannot be changed here (shown under it, the field off);
+    /// empty: it can.
+    pub off: String,
 }
 
 /// A setting's or parameter's name in words.
@@ -159,6 +162,7 @@ pub(crate) fn form_fields(
                     f.name,
                     "description" | "note" | "uid" | "message" | "reason"
                 ),
+                off: String::new(),
             }
         })
         .collect()

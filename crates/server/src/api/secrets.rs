@@ -51,7 +51,7 @@ fn origin_of(r: &RepoInfo, text: &str) -> Result<Origin> {
 
 /// The origin of `r`'s upstream now (a proxy's upstream, a mirror's
 /// http(s) source), if it has one.
-fn upstream_origin(r: &RepoInfo) -> Option<Origin> {
+pub(crate) fn upstream_origin(r: &RepoInfo) -> Option<Origin> {
     let setting = match r.kind {
         Kind::Proxy => "upstream",
         Kind::Mirror => "source",
@@ -87,7 +87,7 @@ fn fallback_origins(r: &RepoInfo) -> Vec<Origin> {
 
 /// The origins a secret of `r` is sent to now: its upstream's and its
 /// fallbacks'.
-fn used_at(r: &RepoInfo) -> Vec<Origin> {
+pub(crate) fn used_at(r: &RepoInfo) -> Vec<Origin> {
     upstream_origin(r)
         .into_iter()
         .chain(fallback_origins(r))

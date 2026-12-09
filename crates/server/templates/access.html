@@ -1,37 +1,30 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{% if can_admin %}
-<div class="card">
-  <div class="card-head"><h2>Rights</h2><span class="hint">server admins may do everything; grants on * (People) cover every repository</span></div>
-  {% if grants.is_empty() %}<p class="empty">No grants on this repository.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Who</th><th>Role</th><th></th></tr></thead><tbody>
-  {% for g in grants %}<tr><td>{{ g.subject }}</td><td>{{ g.role }}</td><td class="acts"><button class="link danger" hx-post="/c/r/{{ repo }}/grants/{{ g.subject|urlencode }}/delete" hx-target="#access-result">remove</button></td></tr>{% endfor %}
-  </tbody></table></div>
-  {% endif %}
-  <div class="card-body">
-  {% if users.is_empty() && teams.is_empty() %}<p class="muted small">Only server admins so far, who may do everything; add users or teams in <a href="/people">People</a>.</p>{% else %}
-  <form class="inline" hx-post="/c/r/{{ repo }}/grants" hx-target="#access-result">
-    <select name="subject">{% for u in users %}<option value="user:{{ u }}">user {{ u }}</option>{% endfor %}{% for t in teams %}<option value="team:{{ t }}">team {{ t }}</option>{% endfor %}</select>
-    <select name="role"><option>read</option><option>write</option><option>admin</option></select>
-    <button type="submit">Grant</button>
-  </form>{% endif %}
-  </div>
-  <div id="access-result" class="card-body results"></div>
-</div>
-{% endif %}
-{% if can_admin %}
-<div class="card">
-  <div class="card-head"><h2>Who has access</h2><span class="hint">as the server decides it: server admins, grants here and on *, through teams{% if visibility == "public" %}; anyone may read (public){% else if visibility == "internal" %}; every user who logs in may read (internal){% endif %}</span></div>
+{# Who can use a repository (AccessPart), a section of its settings for
+   its admins: grants, each saved at once; everyone who has access, and
+   why; trusted publishing; webhooks (server admins). Give access… in a
+   modal beside it, which a change leaves as it is. #}
+<section class="group" id="s-access" data-t="Who can use it">
+  <h2>Who can use it</h2>
+  <p class="why">{% if group %}Reading through this address needs read access here; members' own settings do not open it to anyone else. {% endif %}Admins of the server can always do everything. A change here is saved at once.</p>
+  {% if grants.is_empty() %}<p class="empty">Nobody is given access here{% if visibility == "public" %}; anyone may read it{% else if visibility == "internal" %}; everyone who logs in may read it{% endif %}.</p>{% else %}
+  <table class="who set-who"><tbody>
+  {% for g in grants %}<tr><td><b>{{ g.name }}</b> <span class="kind">{{ g.kind }}</span></td>
+    <td><select class="in" name="role" aria-label="What {{ g.name }} can do" hx-post="/c/r/{{ repo }}/grants" hx-trigger="change" hx-vals='{{ g.vals }}' hx-target="#s-access-said">{% for (v, w) in roles %}<option value="{{ v }}"{% if g.is(v) %} selected{% endif %}>{{ w }}</option>{% endfor %}</select>
+    <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/grants/{{ g.subject|urlencode }}/delete" hx-target="#s-access-said">Remove</button></td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+  <div id="s-access-said"></div>
+  {% if users.is_empty() && teams.is_empty() %}<p class="muted">Nobody to give access to yet but server admins, who may do everything: add people or teams in <a href="/people">People</a>.</p>{% else %}<p><button class="btn small" type="button" data-modal="m-give">Give access…</button></p>{% endif %}
+  <details class="more"><summary>Everyone who has access, and why</summary>
+  <p class="muted">Who has access, as the server decides it: server admins, grants here and on every repository, through teams{% if visibility == "public" %}; anyone may read it{% else if visibility == "internal" %}; everyone who logs in may read it{% endif %}.</p>
   {% if access.is_empty() %}<p class="empty">Nobody but anonymous readers.</p>{% else %}
   <div class="table-wrap"><table>
     <thead><tr><th>User</th><th>Role</th><th>From</th></tr></thead>
     <tbody>{% for a in access %}<tr><td>{{ a.user }}</td><td><span class="tag">{{ a.role }}</span></td><td class="muted wrap">{{ a.from }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
-</div>
-{% endif %}
-{% if can_admin %}
-<div class="card" id="repo-trust">
-  <div class="card-head"><h2>Trusted publishing</h2><span class="hint">CI jobs that publish here with their OIDC token, no secret kept in the CI{% if server_admin %}; a rule for several repositories, or one that acts as a user, is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a>{% endif %}</span></div>
+  </details>
+<div class="set-sub" id="repo-trust">
+  <div class="card-head"><h3>Trusted publishing</h3><span class="hint">CI jobs that publish here with their OIDC token, no secret kept in the CI{% if server_admin %}; a rule for several repositories, or one that acts as a user, is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a>{% endif %}</span></div>
   {% if trust.is_empty() %}<p class="empty">No rule gives tokens for this repository.</p>{% else %}
   <div class="table-wrap"><table><thead><tr><th>Name</th><th>Trusts</th><th>Token</th><th>For</th><th>Used</th><th></th></tr></thead><tbody>
   {% for r in trust %}<tr><td><b>{{ r.name }}</b></td><td class="mono small claims">{% for c in r.trusts %}<div>{{ c }}</div>{% endfor %}</td><td class="nowrap">{{ r.token }}<div class="muted small">{% if r.publisher %}as trust:{{ r.name }}{% else %}as {{ r.user }}{% endif %}</div></td><td class="wrap">{{ r.repos }}</td><td class="nowrap muted">{{ r.used }}</td>
@@ -46,10 +39,9 @@
 <pre class="code">{{ ci_example }}</pre>
   </details>
 </div>
-{% endif %}
-{% if server_admin %}
-<div class="card" id="repo-webhooks">
-  <div class="card-head"><h2>Webhooks</h2><span class="hint">what happens here sent to other services; one for several repositories is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a></span></div>
+  {% if server_admin %}
+<div class="set-sub" id="repo-webhooks">
+  <div class="card-head"><h3>Webhooks</h3><span class="hint">what happens here sent to other services; one for several repositories is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a></span></div>
   {% if hooks.is_empty() %}<p class="empty">None sends what happens here.</p>{% else %}
   <div class="table-wrap"><table><thead><tr><th>Name</th><th>Sends</th><th>To</th><th>Last</th></tr></thead><tbody>
   {% for h in hooks %}<tr><td><b>{{ h.name }}</b>{% if !h.active %} <span class="tag">off</span>{% endif %}<div class="muted small">{% if h.all_repos %}every repository{% else %}{{ h.repos }}{% endif %}</div></td><td>{{ h.events }}</td><td class="mono small claims"><div>{{ h.url }}</div></td>
@@ -60,4 +52,14 @@
   {% include "hook_form.html" %}
   </details>
 </div>
-{% endif %}
+  {% endif %}
+</section>
+<div class="modal" id="m-give" role="dialog" aria-modal="true" aria-label="Give access">
+  <h2>Give access to {{ repo }}</h2>
+  <form hx-post="/c/r/{{ repo }}/grants" hx-target="#m-give-said">
+    <div class="set-f"><label for="give-who">Who</label><select class="in" id="give-who" name="subject">{% for u in users %}<option value="user:{{ u }}">{{ u }} (person)</option>{% endfor %}{% for t in teams %}<option value="team:{{ t }}">{{ t }} (team)</option>{% endfor %}</select></div>
+    <div class="set-f"><label for="give-role">What they can do</label><select class="in" id="give-role" name="role">{% for (v, w) in roles %}<option value="{{ v }}">{{ w }}</option>{% endfor %}</select></div>
+    <div id="m-give-said"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Give access</button></div>
+  </form>
+</div>

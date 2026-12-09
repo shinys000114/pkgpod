@@ -46,8 +46,6 @@ pub struct HostedView {
     /// npm's publish).
     pub browser_upload: bool,
     pub bar: Vec<BarTab>,
-    /// The tab open is one of Settings' (Settings, Access, Badges).
-    pub settings_on: bool,
     /// Repositories of its format the viewer may write into, to copy
     /// packages to.
     pub others: Vec<String>,
@@ -202,7 +200,6 @@ pub(crate) async fn hosted_page(
         }
     };
     let open = group(&h.active);
-    x.settings_on = open == "settings";
     x.bar = h
         .tabs
         .iter()

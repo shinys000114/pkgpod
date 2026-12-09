@@ -229,7 +229,7 @@ async fn done_with_undo(app: &Arc<App>, repo: &str, outcome: &Value, done: &str)
 
 /// Adds events to answer `r`'s `HX-Trigger`: its JSON in ASCII (a
 /// header is read as Latin-1), anything else escaped.
-fn triggered(r: &mut Response, events: Value) {
+pub(crate) fn triggered(r: &mut Response, events: Value) {
     let mut text = String::new();
     for c in events.to_string().chars() {
         if c.is_ascii() {

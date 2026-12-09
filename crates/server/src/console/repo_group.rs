@@ -21,8 +21,6 @@ pub(crate) struct RepoGroupPage {
     pub(crate) count: usize,
     /// Its members that fail, in words (none: none fails).
     pub(crate) failing: Option<GroupFailing>,
-    /// The viewer may change who has access (its Access part).
-    pub(crate) access: bool,
 }
 
 /// A group's members that fail: who, and what still installs.
@@ -35,16 +33,17 @@ pub(crate) struct GroupFailing {
     pub(crate) open: String,
 }
 
-/// A group's tabs: what it reads, in order, and its settings; and who
-/// has access, linked beside them.
+/// A group's tabs: what it reads, in order, and, to its admins, its
+/// settings.
 pub(crate) fn group_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let n = &r.name;
-    let mut v = vec![
-        tab("members", "Members", format!("/r/{n}/members")),
-        tab("settings", "Settings", format!("/r/{n}/settings")),
-    ];
+    let mut v = vec![tab("members", "Members", format!("/r/{n}/members"))];
+    // Settings, and who has access in them, for its admins; its
+    // parts answer the others as before.
+    let settings = if can_admin { "Settings" } else { "" };
+    v.push(tab("settings", settings, format!("/r/{n}/settings")));
     if can_admin {
-        v.push(tab("access", "Access", format!("/r/{n}/access")));
+        v.push(tab("access", "", format!("/r/{n}/access")));
     }
     v
 }
@@ -174,7 +173,6 @@ pub(crate) fn group_page(app: &App, c: &Caller, s: Shell, h: RepoHead, r: &RepoI
         what,
         count,
         failing: group_failing(app, c, r),
-        access: h.tabs.iter().any(|t| t.id == "access"),
         h,
     })
 }
@@ -394,27 +392,10 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Response {
     };
     // Where uploads through it go: its first member, hosted, or nowhere.
     let deploys = app.engine.format(&g.format).is_ok_and(|f| f.deploys());
-    let first = listed.first().map(String::as_str).unwrap_or("");
-    let first_hosted =
-        !first.contains('@') && app.engine.repo(first).is_ok_and(|r| r.kind == Kind::Hosted);
-    let mut choices = Vec::new();
-    if can_admin && deploys {
-        if first_hosted {
-            choices.push((first.to_string(), first.to_string(), deploy == first));
-        }
-        if !deploy.is_empty() && deploy != first {
-            choices.push((
-                deploy.clone(),
-                format!("{deploy} (not first: takes none)"),
-                true,
-            ));
-        }
-        choices.push((
-            String::new(),
-            "Nowhere (refuse uploads)".into(),
-            deploy.is_empty(),
-        ));
-    }
+    let choices = match can_admin {
+        true => deploy_choices(app, &g, &listed, &deploy),
+        false => Vec::new(),
+    };
     let deploy_said = match (can_admin, deploys, app.engine.deploy_of(&g)) {
         (false, true, Some(d)) if crate::serving::group::sees_member(app, c, &g, &d.name) => {
             format!("Uploads through this address go to {}.", d.name)
@@ -433,6 +414,42 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Response {
         deploy: choices,
         deploy_said,
     })
+}
+
+/// Where uploads through group `g` may go, as its admin picks it, with
+/// its members `listed` and its `deploy` setting: its first member when
+/// that is a hosted one, the one set when it is another, or nowhere;
+/// each (value, words, chosen). None where its format's groups take no
+/// uploads.
+pub(crate) fn deploy_choices(
+    app: &App,
+    g: &RepoInfo,
+    listed: &[String],
+    deploy: &str,
+) -> Vec<(String, String, bool)> {
+    if !app.engine.format(&g.format).is_ok_and(|f| f.deploys()) {
+        return Vec::new();
+    }
+    let first = listed.first().map(String::as_str).unwrap_or("");
+    let first_hosted =
+        !first.contains('@') && app.engine.repo(first).is_ok_and(|r| r.kind == Kind::Hosted);
+    let mut choices = Vec::new();
+    if first_hosted {
+        choices.push((first.to_string(), first.to_string(), deploy == first));
+    }
+    if !deploy.is_empty() && deploy != first {
+        choices.push((
+            deploy.to_string(),
+            format!("{deploy} (not first: takes none)"),
+            true,
+        ));
+    }
+    choices.push((
+        String::new(),
+        "Nowhere (refuse uploads)".into(),
+        deploy.is_empty(),
+    ));
+    choices
 }
 
 // ---- Where a package would come from ----

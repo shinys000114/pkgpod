@@ -320,12 +320,12 @@ fn inputs_that_mean_nothing_are_refused() {
     assert!(s.cli(&["logs", "-n", "1", "--level", "trace"]).is_ok());
     // The console's number fields take no negative number.
     let page = Browser::admin(&s, "ad", "ad-password-1").page("/r/pub/settings");
-    let field = page
-        .split("<input type=\"number\" name=\"keep_versions\"")
-        .nth(1)
-        .and_then(|t| t.split('>').next())
+    let at = page
+        .find("name=\"keep_versions\"")
         .unwrap_or_else(|| panic!("{page}"));
-    assert!(field.contains("min=\"0\""), "{field}");
+    let start = page[..at].rfind("<input").unwrap();
+    let field = &page[start..at + page[at..].find('>').unwrap()];
+    assert!(field.contains("type=\"number\" min=\"0\""), "{field}");
 }
 
 /// A settings change that republishes answers with the version it made.
@@ -1435,10 +1435,12 @@ fn webhooks_and_trust_for_some_repositories() {
         "{pubs}"
     );
     // A repository's page lists what is sent for it, and makes one for it
-    // alone, new only.
+    // alone, new only: in its settings, under who can use it.
     let set = console.page("/r/a/settings");
-    let only = set.contains("<legend>Repository</legend>") && !set.contains("Who has access");
-    assert!(only, "{set}");
+    let listed = set.contains("<h2>Basics</h2>")
+        && set.contains("id=\"repo-webhooks\"")
+        && set.contains("<b>two</b>");
+    assert!(listed, "{set}");
     let sa = console.page("/r/a/access");
     assert!(
         sa.contains("<b>two</b>") && sa.contains("<b>every</b>"),

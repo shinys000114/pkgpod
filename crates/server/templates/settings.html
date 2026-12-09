@@ -1,46 +1,136 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{% import "macros.html" as m %}
-<div class="card">
-  <div class="card-head"><h2>Settings</h2>{% if !can_admin %}<span class="hint">read only: changing them needs the admin role</span>{% endif %}</div>
-  <div class="card-body">
-  <form hx-post="/c/r/{{ repo }}/settings" hx-target="next .result">
-    {% for g in groups %}<fieldset class="settings-group"{% if !can_admin %} disabled{% endif %}><legend>{{ g.title }}</legend>{% call m::fields(g.fields) %}{% endcall %}</fieldset>{% endfor %}
-    {% if can_admin %}<div class="form-foot"><button type="submit">Save</button>{% if versioned %} <button type="button" hx-post="/c/r/{{ repo }}/republish" hx-target="next .result" title="Make the indexes again (new signatures and dates) without changing the contents">Republish</button><span class="muted small">Republish: indexes made and signed again, contents as they are.</span>{% endif %}</div>{% endif %}
+{# A repository's settings screen (SettingsPart): its sections by kind,
+   listed down the side; the engine's fields are controls of #set-form,
+   sent by Save changes when changed (only those), while who can use it,
+   the upstream's password and the schedule are saved at once. Its admins
+   change it; others see it, off. #}
+{% import "set_macros.html" as sm %}
+<div class="set-page" data-repo="{{ repo }}">
+{% if !can_admin %}<p class="notice set-ro-said">Changing them needs the admin role.</p>{% endif %}
+<div class="set">
+  <nav class="toc" aria-label="Sections">{% for s in sections %}<a href="#{{ s.id() }}">{{ s.title() }}</a>{% endfor %}</nav>
+  <div class="set-main">
+  {% if can_admin %}<form id="set-form" hx-post="/c/r/{{ repo }}/settings" hx-vals='{"_sparse": "1"}' data-sparse hx-target="#set-result"></form>{% endif %}
+  {% for s in sections %}
+  {% if s.id() == "s-access" %}{{ access|safe }}{% else %}
+  <section class="group{% if s.id() == "s-end" %} danger-zone{% endif %}" id="{{ s.id() }}" data-t="{{ s.title() }}">
+    <h2>{{ s.title() }}</h2>
+    {% if !can_admin %}<fieldset class="set-ro" disabled>{% endif %}
+    {% if s.id() == "s-basics" %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {% if let Some(f) = s.get("visibility") %}<div class="set-f" data-f="visibility"><span class="lab">Who can read it</span>
+        <div class="choices">{% for (c, on) in f.choices.iter() %}<label class="choice"><input type="radio" name="visibility" value="{{ c }}" form="set-form"{% if on %} checked{% endif %}><div>{% if c == "public" %}<b>Anyone</b><span>Install without logging in.</span>{% else if c == "internal" %}<b>Anyone with an account</b><span>Logged in, or with a token.</span>{% else if c == "private" %}<b>Only people given access</b><span>Listed under "Who can use it".</span>{% else %}<b>{{ c }}</b>{% endif %}</div></label>{% endfor %}</div>
+      </div>{% endif %}
+      {% if let Some(f) = s.get("urls") %}<div class="set-f" data-f="urls"><label for="set-urls">Its own address <span class="kind">(optional)</span></label>
+        <input class="in" id="set-urls" name="urls" form="set-form" value="{{ f.value }}" data-old="{{ old_urls }}" placeholder="https://packages.example.org/" autocomplete="off" autocapitalize="off" spellcheck="false"{% if !f.off.is_empty() %} disabled{% endif %}>
+        <div class="help">Without one it is at {{ path_url }}.{% if !f.off.is_empty() %} {{ f.off }}{% endif %}</div>
+        <p class="warning" id="set-urls-warn" hidden></p>
+      </div>{% endif %}
+    {% else if s.id() == "s-upstream" %}
+      {% for f in s.fetched() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {% if !secret.is_empty() %}<div class="set-f"><span class="lab">Password for the upstream</span>{{ secret|safe }}<div class="help">Saved at once. Changing other settings does not ask for it again.</div></div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-copy" %}
+      <div class="row2">{% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}</div>
+    {% else if s.id() == "s-sched" %}
+      {% if can_admin %}<form id="set-sched" hx-post="/c/schedules/{{ repo }}" hx-trigger="change, submit" hx-target="#set-sched-said">
+        <p class="sentence">Sync <select class="in" name="every" aria-label="How often">
+          <option value="6h"{% if sched.every == "6h" %} selected{% endif %}>every 6 hours</option>
+          <option value="12h"{% if sched.every == "12h" %} selected{% endif %}>every 12 hours</option>
+          <option value="day"{% if sched.every == "day" %} selected{% endif %}>every day</option>
+          <option value="never"{% if sched.every == "never" %} selected{% endif %}>only when asked</option>
+          <option value="custom"{% if sched.every == "custom" %} selected{% endif %}>on a schedule of my own</option>
+        </select><span class="set-at"{% if sched.every == "never" || sched.every == "custom" %} hidden{% endif %}> starting at <input class="in" type="time" name="at" value="{{ sched.at }}" aria-label="Starting at"></span><span class="set-cron"{% if sched.every != "custom" %} hidden{% endif %}> <input class="in" name="schedule" value="{{ sched.custom }}" placeholder="0 4 * * 1" aria-label="Schedule, as cron" autocomplete="off" autocapitalize="off" spellcheck="false" hx-get="/c/schedules/preview" hx-trigger="input changed delay:500ms" hx-target="#set-sched-said"></span></p>
+        <div class="preview" id="set-sched-said">{{ sched.words }} {{ sched.next }}</div>
+        <p class="help">Saved at once. A schedule of your own is cron: minute, hour, day, month, weekday.</p>
+      </form>{% else %}<p>{{ sched.words }} {{ sched.next }}</p>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-fresh" %}
+      {% if let Some(f) = s.get("metadata_minutes") %}<div class="set-f" data-f="metadata_minutes"><p class="sentence">Ask {{ host }} for new versions at most every <input class="in num" type="number" min="0" name="metadata_minutes" form="set-form" value="{{ f.value }}" aria-label="Minutes"> minutes.</p><div class="help">Until then the list it fetched last is used; while {{ host }} is down, too.</div></div>{% endif %}
+      {% if let Some(f) = s.get("max_mib") %}<div class="set-f" data-f="max_mib"><p class="sentence">Keep at most <input class="in num" type="number" min="0" name="max_mib" form="set-form" value="{{ f.value }}" aria-label="MiB"> MiB of what it fetched.</p><div class="help">0: no limit. Files used least lately go first; pinned ones stay.</div></div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-members" %}
+      <p class="why">Looked in this order. <a href="/r/{{ repo }}?tab=members">Change the order on the Members tab</a>.</p>
+      {% if members.is_empty() %}{% if members_hidden.is_empty() %}<p class="empty">No members yet.</p>{% endif %}{% else %}<ol class="set-members">{% for (m, k) in members %}<li>{{ m }} <span class="kind">{{ k }}</span></li>{% endfor %}</ol>{% endif %}
+      {% if !members_hidden.is_empty() %}<p class="muted">{{ members_hidden }}</p>{% endif %}
+      {% if can_admin %}<details class="more"><summary>Add or take out members</summary>
+        <div class="set-f" data-f="members"><label for="set-members">Members, one a line, in order</label><textarea class="in" id="set-members" name="members" form="set-form" rows="5" spellcheck="false" autocapitalize="off">{{ members_text }}</textarea><div class="help">Repositories of the same format, hosted and mirror ones before proxies; name@label reads the version a label names.</div></div>
+      </details>{% endif %}
+      {% if !deploy.is_empty() %}<div class="set-f" data-f="deploy"><label for="set-deploy">Uploads through this address go to</label><select class="in" id="set-deploy" name="deploy" form="set-form">{% for (v, w, on) in deploy %}<option value="{{ v }}"{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></div>{% else if !deploy_said.is_empty() %}<p>{{ deploy_said }}</p>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-keep" %}
+      {% if let Some(n) = s.get("keep_versions") %}{% if let Some(d) = s.get("keep_days") %}
+      <p class="why">Old versions are what going back and pinned installs use. Labelled versions are always kept, and the current one.</p>
+      <div class="set-f" data-f="keep_versions keep_days" id="set-keep">
+        <p class="sentence">Keep the last <input class="in num" type="number" min="0" name="keep_versions" form="set-form" value="{{ n.value }}" aria-label="Versions to keep"> versions, and every version from the last <input class="in num" type="number" min="0" name="keep_days" form="set-form" value="{{ d.value }}" aria-label="Days to keep"> days.</p>
+        <p class="preview" id="set-keep-said" hx-get="/r/{{ repo }}/settings/keep" hx-trigger="input from:#set-keep delay:400ms" hx-include="#set-keep input">{{ keep_said }}</p>
+      </div>{% endif %}{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {% if !s.rules().is_empty() %}<details class="more"><summary>More cleanup rules</summary>
+        <p class="help">These remove versions of packages, every day; each package's newest version stays.</p>
+        <div class="row2">{% for f in s.rules() %}{% call sm::field(f) %}{% endcall %}{% endfor %}</div>
+      </details>{% endif %}
+    {% else if s.id() == "s-sign" %}
+      {% for f in s.rest() %}{% if f.kind == "bool" %}{% call sm::field(f) %}{% endcall %}{% endif %}{% endfor %}
+      <div class="row2">
+        {% if let Some(f) = s.get("key") %}<div class="set-f" data-f="key"><label for="set-key">Key</label><select class="in" id="set-key" name="key" form="set-form"{% if !f.off.is_empty() %} disabled{% endif %}>{% for (k, on) in keys %}<option value="{{ k }}"{% if on %} selected{% endif %}>{% if k.is_empty() %}The server's default{% else %}{{ k }}{% endif %}</option>{% endfor %}</select>{% if !f.off.is_empty() %}<div class="help">{{ f.off }}</div>{% endif %}</div>{% endif %}
+        {% for f in s.rest() %}{% if f.kind != "bool" %}{% call sm::field(f) %}{% endcall %}{% endif %}{% endfor %}
+      </div>
+    {% else if s.id() == "s-adv" %}
+      <p class="why">Rarely changed.</p>
+      {% if !s.rest().is_empty() %}<details class="more"><summary>Show settings</summary>
+        <div class="row2">{% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}</div>
+      </details>{% endif %}
+    {% else if s.id() == "s-end" %}
+      <div class="line"><p>Make a new repository with these settings, empty.</p><button class="btn small" type="button" data-modal="m-copyrepo">Make a copy…</button></div>
+      <div class="line"><p>Delete <b>{{ repo }}</b> and everything in it. Clients installing from it fail after this.</p><button class="btn small danger" type="button" data-modal="m-delete">Delete repository…</button></div>
+    {% else %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% endif %}
+    {% if !can_admin %}</fieldset>{% endif %}
+    {% if s.id() == "s-keep" && cleanup && !s.rules().is_empty() %}<p><button class="btn small" type="button" hx-post="/c/r/{{ repo }}/cleanup" hx-target="#set-cleanup-said">Preview cleanup</button> <span class="muted">What the cleanup rules saved would remove now.</span></p><div id="set-cleanup-said"></div>{% endif %}
+    {% if s.id() == "s-adv" %}
+      {% if versioned && can_admin %}<div class="set-f"><span class="lab">Republish</span><p><button class="btn small" type="button" hx-post="/c/r/{{ repo }}/republish" hx-target="#set-adv-said">Republish</button> <span class="muted">Makes the indexes again, signed anew, with the same contents.</span></p></div>{% endif %}
+      {% if hosted && can_write %}<p><button class="btn small" type="button" data-drawer="d-more">More changes…</button> <span class="muted">What the format can do besides settings.</span></p>{% endif %}
+      <div id="set-adv-said"></div>
+      <div hx-get="/r/{{ repo }}/badges" hx-trigger="load" hx-swap="outerHTML"></div>
+    {% endif %}
+  </section>
+  {% endif %}
+  {% endfor %}
+  {% if can_admin %}<div id="set-result" class="set-result"></div>
+  <div class="savebar" id="set-bar"><span id="set-bar-said">You changed settings. Leaving this page asks first.</span><button class="btn" type="reset" form="set-form">Discard</button><button class="btn primary" type="submit" form="set-form">Save changes</button></div>{% endif %}
+  </div>
+</div>
+{% if !origins.is_empty() %}
+<div class="modal" id="m-secret" role="dialog" aria-modal="true" aria-label="Password for the upstream">
+  <h2>Password for the upstream</h2>
+  <form hx-post="/c/r/{{ repo }}/secret" hx-target="#m-secret-said" autocomplete="off">
+    {% if origins.len() > 1 %}<div class="set-f"><label for="secret-origin">For</label><select class="in" id="secret-origin" name="origin">{% for o in origins %}<option>{{ o }}</option>{% endfor %}</select></div>{% else %}<p class="muted">For {% for o in origins %}{{ o }}{% endfor %}.</p>{% endif %}
+    <div class="set-f"><span class="lab">It logs in with</span><div class="choices"><label class="choice"><input type="radio" name="kind" value="basic" checked><div><b>A user and password</b></div></label><label class="choice"><input type="radio" name="kind" value="bearer"><div><b>A token</b></div></label></div></div>
+    <div class="set-f set-user"><label for="secret-user">User</label><input class="in" id="secret-user" name="user" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div class="set-f"><label for="secret-value">Password or token</label><input class="in" id="secret-value" type="password" name="secret" required autocomplete="new-password"><div class="help">Kept sealed; nobody sees it again, here or anywhere.</div></div>
+    <div id="m-secret-said"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Save password</button></div>
   </form>
-  <div class="result"></div>
-  </div>
-</div>
-{% if cleanup %}
-<div class="card">
-  <div class="card-head"><h2>Cleanup</h2><span class="hint">the cleanup settings run daily; each package's newest version in each place stays; a rollback brings removed versions back while retention keeps the version before</span></div>
-  <div class="card-body">
-  <button type="button" hx-post="/c/r/{{ repo }}/cleanup" hx-target="next .result">Preview cleanup</button>
-  <div class="result"></div>
-  </div>
-</div>
-{% endif %}
-<div hx-get="/r/{{ repo }}/badges" hx-trigger="load" hx-swap="outerHTML"></div>
+</div>{% endif %}
 {% if server_admin %}
-<details class="card panel">
-  <summary>Make a repository like this one <span class="hint">same format and settings (a Debian repository's dists too); its own name and address</span></summary>
-  <div class="panel-body">
-  <form class="inline" hx-post="/c/r/{{ repo }}/copy" hx-target="next .result">
-    <input name="name" required placeholder="new name" pattern="[a-z0-9][a-z0-9._-]*" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <button type="submit">Make it</button>
+<div class="modal" id="m-copyrepo" role="dialog" aria-modal="true" aria-label="Make a copy">
+  <h2>Make a copy of {{ repo }}</h2>
+  <form hx-post="/c/r/{{ repo }}/copy" hx-target="#m-copyrepo-said">
+    <div class="set-f"><label for="copy-name">Name of the new repository</label><input class="in" id="copy-name" name="name" required pattern="[a-z0-9][a-z0-9._-]*" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">Same format and settings, nothing in it, and an address of its own.</div></div>
+    <div id="m-copyrepo-said"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Make a copy</button></div>
   </form>
-  <div class="result"></div>
-  </div>
-</details>
-<details class="card panel">
-  <summary>Delete this repository</summary>
-  <div class="panel-body">
-  <form hx-post="/c/r/{{ repo }}/delete" hx-target="next .result">
-    <p class="warning">{% if mirror %}Its received files stay on disk unless you tick the box.{% else if proxy %}What it cached and no other repository uses is removed at the next garbage collection.{% else if versioned %}All its versions and labels go; files no other repository uses are removed at the next garbage collection.{% else %}Its members stay as they are.{% endif %}</p>
-    {% if mirror %}<label class="check"><input type="checkbox" name="remove_tree"> <span>also delete its received files</span></label>{% endif %}
-    <label class="field"><span>Type its name</span><input name="confirm" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <div class="form-foot"><button class="danger" type="submit">Delete</button></div>
+</div>
+<div class="modal" id="m-delete" role="dialog" aria-modal="true" aria-label="Delete repository">
+  <h2>Delete {{ repo }}?</h2>
+  <form hx-post="/c/r/{{ repo }}/delete" hx-target="#m-delete-said" data-name="{{ repo }}">
+    <p>{% if mirror %}Its received files stay on disk unless you tick the box.{% else if proxy %}What it fetched and no other repository uses is removed at the next garbage collection.{% else if versioned %}All its versions and labels go; files no other repository uses are removed at the next garbage collection.{% else %}Its members stay as they are.{% endif %} This cannot be undone.</p>
+    {% if mirror %}<label class="tick"><input type="checkbox" name="remove_tree"> Also delete its received files</label>{% endif %}
+    <div class="set-f"><label for="delete-name">To delete it, type <code>{{ repo }}</code></label><input class="in" id="delete-name" name="confirm" required autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div id="m-delete-said"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger" type="submit" disabled>Delete repository</button></div>
   </form>
-  <div class="result"></div>
-  </div>
-</details>
-{% endif %}
+</div>{% endif %}
+</div>

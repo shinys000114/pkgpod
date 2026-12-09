@@ -616,6 +616,10 @@ pkgpod repo secret ghcr list
 pkgpod repo secret ghcr rm                                # --origin for another one
 ```
 
+In the console, its Settings tab says under Upstream whether a
+password is saved, who set it and when, with Set…, Replace and Remove,
+each saved at once; a save of other settings leaves it as it is.
+
 A proxy may have **fallbacks**: other registries, in order, that a file
 comes from where its upstream fails, so that tarballs and layers still
 come while the upstream (or the host its metadata names, a CDN) is down.
@@ -1200,8 +1204,9 @@ pkgpod repo show docs        # visibility public
 
 The console's list and repository header tag a public and an internal
 repository (a group as it is read), and its Settings tab sets the
-visibility with a select; the Access tab says who reads it without a
-grant.
+visibility with three choices (Anyone, Anyone with an account, Only
+people given access); its Who can use it section says who reads it
+without a grant.
 
 A token belongs to the user who made it and can do at most what that
 user may. It may be limited to some repositories, and its role is the
@@ -1341,8 +1346,8 @@ pkgpod trust add release --github org/app --workflow release.yml --repos ppa
 `--read-only` gives a token that only reads. In the console: Server,
 Webhooks and publishing (the repositories ticked from a list; picking a rule's
 name fills the form to change it), and a repository's Settings tab
-lists the rules for it and adds one for it alone (its admins: one
-without a user). To anyone but a server admin, a rule names only the
+lists the rules for it under Who can use it and adds one for it alone
+(its admins: one without a user). To anyone but a server admin, a rule names only the
 repositories they may read and counts the others (`pkgpod trust list`,
 `GET /api/v1/trust`'s `hidden.repos`, the console).
 
@@ -1836,8 +1841,7 @@ ones depends on its kind and your role):
 | Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
 | Packages | Proxies: the packages kept, by name, with their versions, size and last use; pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
 | Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |
-| Settings | The settings in one form, by what they are about (the repository, versions and cleanup, a proxy's cache, the format's own; changed by repository admins, the addresses by server admins), Republish (indexes made and signed again, contents as they are), Cleanup preview, Badges, Make a repository like this one, Delete. |
-| Access | Repository admins: Rights (grants), Who has access (as the server decides it), Trusted publishing (rules for CI jobs that publish here); server admins also Webhooks. |
+| Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness and Offline (proxies); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Save changes sends only what changed; a value refused is said under its field; leaving with changes asks first. |
 
 ## The API
 

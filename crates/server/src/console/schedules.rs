@@ -195,14 +195,24 @@ pub(crate) async fn schedule_preview(
     .into_response()
 }
 
-/// One mirror's schedule from the Schedules page.
+/// One mirror's schedule from the Schedules page or its own page (the
+/// page shown again), or from its settings' sentence (`every`, `at`; a
+/// cron `schedule` for another one), saved at once and said with its
+/// next runs there.
 pub(crate) async fn schedule_set(
     State(app): St,
     v: Viewer,
     Path(repo): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let expr = form_get(&form, "schedule").trim().to_string();
+    let every = form_get(&form, "every");
+    let expr = match sched_expr(every, form_get(&form, "at")) {
+        Some(e) if !every.is_empty() => e,
+        _ => form_get(&form, "schedule").trim().to_string(),
+    };
+    if every == "custom" && expr.is_empty() {
+        return msg(false, "Type a schedule, such as 0 4 * * 1.");
+    }
     match api::repo_patch(
         State(app),
         v.who(),
@@ -215,7 +225,18 @@ pub(crate) async fn schedule_set(
     )
     .await
     {
-        Ok(_) => refresh(),
+        Ok(_) if every.is_empty() => refresh(),
+        Ok(_) => {
+            let s = sched_of(&expr);
+            let mut r = Html(format!(
+                "<span>{} {}</span>",
+                crate::serving::html(&s.words),
+                crate::serving::html(&s.next)
+            ))
+            .into_response();
+            triggered(&mut r, json!({ "pkgpod-toast": "Saved the schedule." }));
+            r
+        }
         Err(e) => err_part(e),
     }
 }

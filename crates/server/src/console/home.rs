@@ -489,6 +489,18 @@ pub(crate) fn cron_words(expr: &str) -> String {
                 None => e.to_string(),
             }
         }
+        // Every n hours from hour a (a/n, a < n): as the settings make it.
+        [m, h, "*", "*", "*"] => {
+            let from = h.split_once('/').and_then(|(a, n)| {
+                let (a, n) = (num(a, 23)?, n.parse::<u32>().ok()?);
+                (n > 1 && a < n && 24 % n == 0).then_some((a, n))
+            });
+            match (num(m, 59), num(h, 23), from) {
+                (Some(m), Some(h), _) => format!("every day at {h:02}:{m:02}"),
+                (Some(m), None, Some((a, n))) => format!("every {n} h from {a:02}:{m:02}"),
+                _ => e.to_string(),
+            }
+        }
         [m, h, "*", "*", dow] => match (num(m, 59), num(h, 23)) {
             (Some(m), Some(h)) if dow == "*" => format!("every day at {h:02}:{m:02}"),
             (Some(m), Some(h)) => match num(dow, 7) {
@@ -541,6 +553,9 @@ mod tests {
         assert_eq!(cron_words("@daily"), "every day at 00:00");
         assert_eq!(cron_words("@hourly"), "every hour");
         assert_eq!(cron_words("*/15 * * * *"), "every 15 min");
+        assert_eq!(cron_words("30 4/6 * * *"), "every 6 h from 04:30");
+        assert_eq!(cron_words("0 1/12 * * *"), "every 12 h from 01:00");
+        assert_eq!(cron_words("0 7/6 * * *"), "0 7/6 * * *");
         // Not said plainly: as written.
         assert_eq!(cron_words("0 */5 * * *"), "0 */5 * * *");
         assert_eq!(cron_words("0 4,16 * * *"), "0 4,16 * * *");

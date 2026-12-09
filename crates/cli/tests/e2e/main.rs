@@ -18,6 +18,7 @@ mod console_home;
 mod console_new;
 mod console_proxy;
 mod console_repo;
+mod console_settings;
 mod cran;
 mod dart;
 mod deb;

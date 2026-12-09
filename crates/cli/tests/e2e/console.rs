@@ -416,6 +416,15 @@ fn console_changes_need_their_rights() {
         // refused once the rights are checked).
         ch(ServerAdmin, "/c/check", "Full check started"),
         ch(ServerAdmin, "/c/backup", "no backup directory"),
+        // C3 (settings): a proxy's upstream password, set and removed by
+        // its admins (a made-up one).
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=px/secret",
+            "Saved: a user and password",
+        )
+        .form("kind=basic user=hello secret=made-up-password"),
+        ch(RepoAdmin, "/c/r/:repo=px/secret/delete", "Set…"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -1191,18 +1200,18 @@ fn console_errors_stay_in_place() {
     let t = er.text("/r/f/tree?path=&version=99");
     let said = t.contains("no version 99") && t.contains("name=\"version\" value=\"99\"");
     assert!(said, "{t}");
-    // Grants.
+    // Grants: a change draws who can use it again in its place.
     let a = er.text("/r/f/access");
-    assert!(a.contains("hx-target=\"#access-result\""), "{a}");
+    assert!(a.contains("hx-target=\"#m-give-said\""), "{a}");
     let (to, body) = post(
         "/c/r/f/grants",
         &[("subject", "user:ghost"), ("role", "read")],
     );
     assert!(to.is_none() && body.contains("ghost"), "{to:?} {body}");
     let (to, _) = post("/c/r/f/grants", &[("subject", "user:rd"), ("role", "read")]);
-    assert_eq!(to.as_deref(), Some("#tab"));
+    assert_eq!(to.as_deref(), Some("#s-access"));
     let (to, _) = post("/c/r/f/grants/user%3Ard/delete", &[]);
-    assert_eq!(to.as_deref(), Some("#tab"));
+    assert_eq!(to.as_deref(), Some("#s-access"));
     // How to use: a token made goes in place of the tab.
     let u = er.text("/r/f/use");
     assert!(u.contains("hx-target=\"#use-result\""), "{u}");
@@ -1239,10 +1248,10 @@ fn console_errors_stay_in_place() {
     assert!(card && body.contains("no cache action bogus"), "{body}");
     // Read only: the settings are shown, not offered.
     let rs = rd.text("/r/priv/settings");
-    let shown = rs.contains("<fieldset class=\"settings-group\" disabled>");
+    let shown = rs.contains("<fieldset class=\"set-ro\" disabled>");
     assert!(shown, "{rs}");
     let rs = er.text("/r/priv/settings");
-    assert!(!rs.contains("settings-group\" disabled"), "{rs}");
+    assert!(!rs.contains("set-ro\" disabled"), "{rs}");
     // Saved: a new version named only when one was made.
     let (_, saved) = post("/c/r/f/settings", &[("description", "Tools")]);
     let ok = saved.contains("Saved.") && !saved.contains("version");

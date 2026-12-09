@@ -52,7 +52,6 @@ pub struct MirrorView {
     pub running: Option<(i64, String)>,
     pub notice: Option<SyncNotice>,
     pub bar: Vec<BarTab>,
-    pub settings_on: bool,
     /// Its last sync failed (the Syncs tab is opened first).
     pub failed: bool,
 }
@@ -330,7 +329,6 @@ pub(crate) async fn mirror_page(
         }
     };
     let open = group(&h.active);
-    x.settings_on = open == "settings";
     x.bar = h
         .tabs
         .iter()

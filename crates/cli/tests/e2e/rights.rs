@@ -720,12 +720,12 @@ fn visibility_surface_console_shows_how_it_is_read() {
         "{index}"
     );
     let form = con.page("/r/pkgs/settings");
-    let own =
-        form.contains("<option selected>public</option>") && !form.contains("name=\"public\"");
+    let public = "name=\"visibility\" value=\"public\" form=\"set-form\" checked>";
+    let own = form.contains(public) && !form.contains("name=\"public\"");
     assert!(own, "{form}");
     for (r, internal) in [("hello", false), ("acme", true), ("pkgs", true)] {
         let access = con.page(&format!("/r/{r}/access"));
-        let hint = "every user who logs in may read (internal)";
+        let hint = "everyone who logs in may read it";
         assert_eq!(access.contains(hint), internal, "{r}: {access}");
         let usage = con.page(&format!("/r/{r}/use"));
         let line = format!("pkgpod token create {r}-read --repos {r}");
