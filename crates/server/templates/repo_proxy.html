@@ -1,0 +1,20 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A proxy's page (RepoHead `h`). #}
+{% extends "base.html" %}
+{% import "repo_macros.html" as rm %}
+{% block title %}{{ h.name }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div class="title">
+    <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span><span class="tag">proxy</span>{% if h.visibility != "private" %}<span class="tag">{{ h.visibility }}</span>{% endif %}{% if !h.signed.is_empty() %}<span class="tag st-ok">signed · {{ h.signed }}</span>{% endif %}</h1>
+    {% if !h.description.is_empty() %}<p class="sub">{{ h.description }}</p>{% endif %}
+  </div>
+  {% if !h.public_url.is_empty() %}<div class="actions">
+    <a class="button" href="{{ h.public_url }}">Public page</a>
+  </div>{% endif %}
+</div>
+{% call rm::stats(h) %}{% endcall %}
+{% call rm::addrs(h) %}{% endcall %}
+{% call rm::tabs(h) %}{% endcall %}
+{% endblock %}

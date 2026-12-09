@@ -1,0 +1,20 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# What every kind's repository page draws alike (`h`: RepoHead): its
+   numbers, its addresses, its tabs and the open tab. #}
+{% macro stats(h) %}
+<div class="stats">
+  {% for st in h.stats %}<div class="stat"><span class="k">{{ st.label }}</span><span class="v{% if !st.state.is_empty() %} st-{{ st.state }}{% endif %}">{{ st.value }}</span></div>{% endfor %}
+</div>
+{% endmacro %}
+{% macro addrs(h) %}
+<div class="addrs">
+  {% for u in h.urls %}<span class="chip"><span class="mono copy-src">{{ u }}</span><button class="copy icon" type="button" aria-label="Copy the address">Copy</button></span>{% endfor %}
+  {% if h.routed_hint %}<span class="hint">reached at /{{ h.name }}/ on every serving listener; give it its own address in Settings</span>{% endif %}
+</div>
+{% endmacro %}
+{% macro tabs(h) %}
+<nav class="tabs" role="tablist" aria-label="{{ h.name }}">
+  {% for t in h.tabs %}<a href="/r/{{ h.name }}?tab={{ t.id }}" class="tab" role="tab" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}"{% if t.id == h.active %} aria-selected="true"{% endif %}>{{ t.label }}</a>{% endfor %}
+</nav>
+<div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty">Loading…</p></div>
+{% endmacro %}
