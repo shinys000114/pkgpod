@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A mirror's page: its numbers (its last sync, its next, its upstream
-//! to who may see it) and its tabs.
+//! A mirror's page: what it copies and how often, in words (the
+//! upstream named to who may see it, [`crate::serving::sees_upstream`]);
+//! the state of its last sync in a notice, its cause in plain words
+//! ([`plain_cause`]); Sync now; its tabs, Syncs first after a failure.
 
 use pkgpod_engine::RepoInfo;
 
@@ -12,68 +14,622 @@ use super::*;
 pub(crate) struct RepoMirrorPage {
     pub(crate) s: Shell,
     pub(crate) h: RepoHead,
+    pub(crate) x: MirrorView,
+}
+
+/// The state of a mirror's last sync, when it is more than "up to
+/// date": failed, running, or done with a warning.
+pub struct SyncNotice {
+    /// bad, info, warn: its colour.
+    pub level: &'static str,
+    /// Said in bold, then the rest.
+    pub lead: String,
+    pub text: String,
+    /// Its job, and the button's words to open its log.
+    pub job: i64,
+    pub button: &'static str,
+}
+
+/// What a mirror's page says beside its [`RepoHead`].
+#[derive(Default)]
+pub struct MirrorView {
+    /// What it copies and who may install from it, in sentences.
+    pub what: String,
+    /// How often it syncs, in a sentence (to who may not change it).
+    pub schedule: String,
+    /// To its admins: the schedules to pick from (the expression, its
+    /// words, chosen), and what follows the choice (`; next sync at
+    /// 16:00.`).
+    pub presets: Vec<(String, String, bool)>,
+    pub custom: String,
+    pub next: String,
+    /// Its size and downloads, in a line.
+    pub meta: String,
+    pub url: String,
+    pub can_sync: bool,
+    pub can_admin: bool,
+    /// The sync running (or queued) and since when.
+    pub running: Option<(i64, String)>,
+    pub notice: Option<SyncNotice>,
+    pub bar: Vec<BarTab>,
+    pub settings_on: bool,
+    /// Its last sync failed (the Syncs tab is opened first).
+    pub failed: bool,
 }
 
 /// A mirror's tabs: its packages as its indexes list them (a file
-/// tree's are only browsed), its syncs kept as versions where it keeps
-/// them, how to use it, Sync, and its settings.
+/// tree's only as files, the list and the tree beside each other), its
+/// syncs, its syncs kept as versions where it keeps them, and Settings
+/// to its admins. Those not in the bar are still reached by `?tab=`
+/// (an empty label): How to install, Sync & change, Settings to the
+/// others, Access to its admins.
 pub(crate) fn mirror_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let n = &r.name;
-    let catalog = tab("packages", "Packages", format!("/r/{n}/packages"));
-    let browse = tab("browse", "Browse", format!("/r/{n}/tree?path="));
+    let list = format!("/r/{n}/packages");
+    let tree = format!("/r/{n}/tree?path=");
     let listed = matches!(r.format.as_str(), "deb" | "rpm" | "arch" | "apk");
-    let mut v = if !listed {
-        vec![browse]
+    let mut v = if listed {
+        vec![tab("packages", "Packages", list), tab("browse", "", tree)]
     } else {
-        vec![catalog, browse]
+        vec![tab("browse", "Files", tree)]
     };
+    v.push(tab("syncs", "Syncs", format!("/r/{n}/jobs")));
     if r.versioned_mirror() {
         v.push(tab("versions", "Versions", format!("/r/{n}/versions")));
     }
-    v.push(tab("use", "How to use", format!("/r/{n}/use")));
-    v.push(tab("actions", "Sync", format!("/r/{n}/actions")));
-    v.push(tab("settings", "Settings", format!("/r/{n}/settings")));
+    let settings = if can_admin { "Settings" } else { "" };
+    v.push(tab("settings", settings, format!("/r/{n}/settings")));
+    v.push(tab("use", "", format!("/r/{n}/use")));
+    v.push(tab("actions", "", format!("/r/{n}/actions")));
     if can_admin {
-        v.push(tab("access", "Access", format!("/r/{n}/access")));
+        v.push(tab("access", "", format!("/r/{n}/access")));
     }
     v
 }
 
-/// A mirror's numbers: its last sync, its next, and where it syncs
-/// from to who may see that ([`crate::serving::sees_upstream`]).
-pub(crate) async fn mirror_stats(app: &Arc<App>, c: &Caller, r: &RepoInfo) -> Result<Vec<Stat>> {
-    let (app2, id) = (app.clone(), r.id);
-    let last = api::blocking(app, move |_| {
-        Ok(crate::jobs::list(&app2.db, Some(id), 10)?
-            .into_iter()
-            .find(|j| j.kind == "sync"))
-    })
-    .await?;
-    let mut stats = vec![match &last {
-        Some(j) => stat(
-            "Last sync",
-            format!("{} · {}", j.state, when(j.finished.or(j.started))),
-            match j.state.as_str() {
-                "ok" => "ok",
-                "running" | "queued" => "run",
-                _ => "bad",
-            },
-        ),
-        None => stat("Last sync", "never".into(), ""),
-    }];
-    stats.push(stat(
-        "Next",
-        crate::jobs::next_run(app, r).unwrap_or_else(|| {
-            if !r.setting_str("schedule").trim().is_empty() && crate::jobs::schedules_paused(app) {
-                "schedules paused".into()
-            } else {
-                "when asked".into()
-            }
-        }),
-        "",
-    ));
-    if crate::serving::sees_upstream(app, c, r) {
-        stats.push(stat("Upstream", r.setting_str("source").to_string(), ""));
+/// A mirror's numbers: none; its page says them in sentences
+/// ([`mirror_page`]).
+pub(crate) async fn mirror_stats(_app: &Arc<App>, _c: &Caller, _r: &RepoInfo) -> Result<Vec<Stat>> {
+    Ok(Vec::new())
+}
+
+/// What went wrong in a sync, from its summary or a line of its log, in
+/// plain words for its page and the home page: "see the log" when it
+/// is none of those known. Never the upstream's address.
+pub(crate) fn plain_cause(raw: &str) -> &'static str {
+    let t = raw.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["is for server admins (or upstream_allow)"]) {
+        "its upstream's address is not allowed on this server"
+    } else if has(&["connection refused"]) {
+        "the upstream refused the connection"
+    } else if has(&[
+        "timed out",
+        "timeout",
+        "deadline has elapsed",
+        "rsync exited 30 ",
+        "rsync exited 35 ",
+    ]) {
+        "the upstream did not answer in time"
+    } else if has(&[
+        "connection reset",
+        "connection closed",
+        "connection unexpectedly closed",
+        "unexpected eof",
+        "broken pipe",
+        "rsync exited 12 ",
+        "rsync exited 10 ",
+    ]) {
+        "the upstream closed the connection"
+    } else if has(&[
+        "dns error",
+        "failed to lookup address",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "no address associated",
+    ]) {
+        "the upstream's name could not be found"
+    } else if has(&["certificate"]) {
+        "the upstream's certificate did not check out"
+    } else if has(&[
+        "no signature made by a trusted key",
+        "not a clearsigned message",
+        "bad signature",
+        "signature: ",
+    ]) {
+        "the upstream's signature did not check out"
+    } else if has(&[
+        "no release file",
+        "neither inrelease nor release",
+        "inrelease: http 404",
+        "release: http 404",
+        "release: http 410",
+    ]) {
+        "the upstream has no such release"
+    } else if has(&["rsync exited 5 "]) {
+        "the upstream would not start a transfer"
+    } else if has(&["rsync exited 23 ", "rsync exited 24 "]) {
+        "some files could not be copied from the upstream"
+    } else if has(&["no space left"]) {
+        "the disk is full"
+    } else if has(&["http 401", "http 403"]) {
+        "the upstream refused access"
+    } else if has(&["http 500", "http 502", "http 503", "http 504"]) {
+        "the upstream answered with an error of its own"
+    } else {
+        "see the log"
     }
-    Ok(stats)
+}
+
+/// When past time `t` was, as short as it can be said from `now`:
+/// `13:00` today, `yesterday 22:41`, `Mon 04:00` within the week, else
+/// the date.
+pub(crate) fn at_clock(t: i64, now: i64) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let (Ok(at), Ok(n)) = (
+        jiff::Timestamp::from_second(t),
+        jiff::Timestamp::from_second(now),
+    ) else {
+        return String::new();
+    };
+    let at = at.to_zoned_datetime(tz.clone());
+    let days = (n.to_zoned_datetime(tz).date() - at.date()).get_days();
+    match days {
+        0 => at.strftime("%H:%M").to_string(),
+        1 => at.strftime("yesterday %H:%M").to_string(),
+        2..=6 => at.strftime("%a %H:%M").to_string(),
+        _ => at.strftime("%Y-%m-%d %H:%M").to_string(),
+    }
+}
+
+/// [`at_clock`] beginning a cell: `Today 13:00`, `Yesterday 22:41`.
+pub(crate) fn day_clock(t: i64, now: i64) -> String {
+    let w = at_clock(t, now);
+    if w.len() == 5 {
+        format!("Today {w}")
+    } else if let Some(rest) = w.strip_prefix("yesterday") {
+        format!("Yesterday{rest}")
+    } else {
+        w
+    }
+}
+
+/// The schedules a mirror's admin picks from on its page, for schedule
+/// `expr` (its minute and hour kept): every 6 hours, every 12 hours,
+/// every day, only when asked, and the one it has when it is none of
+/// those, each (expression, words, chosen); and another (`custom`).
+pub(crate) fn schedule_presets(expr: &str) -> Vec<(String, String, bool)> {
+    let expr = expr.trim();
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    let num = |i: usize, hi: u32| {
+        f.get(i)
+            .and_then(|x| x.parse::<u32>().ok())
+            .filter(|x| *x <= hi)
+    };
+    let m = num(0, 59).unwrap_or(0);
+    let h = num(1, 23).unwrap_or(3);
+    let mut out: Vec<(String, String, bool)> = [
+        (format!("{m} */6 * * *"), "every 6 hours"),
+        (format!("{m} */12 * * *"), "every 12 hours"),
+        (format!("{m} {h} * * *"), "every day"),
+        (String::new(), "only when asked"),
+    ]
+    .into_iter()
+    .map(|(e, w)| {
+        let on = e == expr;
+        (e, w.to_string(), on)
+    })
+    .collect();
+    if !out.iter().any(|x| x.2) {
+        out.insert(0, (expr.to_string(), cron_words(expr), true));
+    }
+    out.push(("custom".into(), "another schedule…".into(), false));
+    out
+}
+
+/// What a sync's report warns of, in words, to who is shown it whole:
+/// its first warning (and how many more), or that the upstream published
+/// again while it ran; empty when nothing.
+pub(crate) fn warned(report: &Value) -> String {
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    match warnings.as_slice() {
+        [] if report["reruns"].as_u64().unwrap_or(0) > 0 => {
+            "the upstream published again while the sync ran".into()
+        }
+        [] => String::new(),
+        [one] => one.trim_end_matches('.').to_string(),
+        [one, rest @ ..] => format!("{} (and {} more)", one.trim_end_matches('.'), rest.len()),
+    }
+}
+
+/// What a sync fetched, from its report: `1.2 GB, 1,402 files`; empty
+/// when its report does not say.
+pub(crate) fn fetched(report: &Value) -> String {
+    let (bytes, n) = if let Some(b) = report["downloaded_bytes"].as_u64() {
+        (b, report["downloaded"].as_i64())
+    } else if let Some(b) = report["bytes"].as_u64() {
+        (b, report["transferred"].as_i64())
+    } else {
+        return String::new();
+    };
+    match n {
+        Some(n) => format!(
+            "{}, {}",
+            crate::serving::human(bytes),
+            many(n, "file", "files")
+        ),
+        None => crate::serving::human(bytes),
+    }
+}
+
+/// Mirror `r`'s page as caller `c` sees it, its top `h` drawn by the
+/// repository page; `tab` the tab asked for (none: Syncs after a failed
+/// sync, else the first).
+pub(crate) async fn mirror_page(
+    app: &Arc<App>,
+    c: &Caller,
+    s: Shell,
+    mut h: RepoHead,
+    r: &RepoInfo,
+    tab: &str,
+) -> Result<Response> {
+    let downloads = h
+        .stats
+        .iter()
+        .find(|x| x.label == "Downloads, 30 days")
+        .and_then(|x| x.value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let (c2, r2) = (c.clone(), r.clone());
+    let (mut x, size) = api::blocking(app, move |app| Ok(mirror_view(app, &c2, &r2))).await?;
+    if tab.is_empty()
+        && x.failed
+        && let Some(t) = h.tabs.iter().find(|t| t.id == "syncs")
+    {
+        h.active = t.id.to_string();
+        h.active_part = t.part.clone();
+    }
+    x.meta = [
+        size,
+        format!("{} in 30 days", many(downloads, "download", "downloads")),
+    ]
+    .into_iter()
+    .filter(|w| !w.is_empty())
+    .collect::<Vec<_>>()
+    .join(", ");
+    if !h.signed.is_empty() {
+        x.meta
+            .push_str(&format!("; signed with the key {}", h.signed));
+    }
+    x.what = [
+        as_sentence(&h.description),
+        std::mem::take(&mut x.what),
+        visibility_sentence(h.visibility).to_string(),
+    ]
+    .into_iter()
+    .filter(|w| !w.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    x.url = h.urls.first().cloned().unwrap_or_default();
+    let group = |id: &str| -> &'static str {
+        match id {
+            "access" | "settings" => "settings",
+            "browse" | "packages" => "list",
+            "syncs" => "syncs",
+            "versions" => "versions",
+            _ => "",
+        }
+    };
+    let open = group(&h.active);
+    x.settings_on = open == "settings";
+    x.bar = h
+        .tabs
+        .iter()
+        .filter(|t| !t.label.is_empty())
+        .map(|t| BarTab {
+            id: t.id,
+            label: t.label.clone(),
+            part: t.part.clone(),
+            count: String::new(),
+            on: !open.is_empty() && group(t.id) == open,
+        })
+        .collect();
+    Ok(render(&RepoMirrorPage { s, h, x }))
+}
+
+/// What mirror `r`'s page says of it to caller `c`, and the size of its
+/// last good copy. Blocking.
+fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
+    let now = pkgpod_base::now();
+    let role = crate::serving::role(app, c, r);
+    let can_sync = role >= Some(Role::Write);
+    let can_admin = role >= Some(Role::Admin);
+    let sees = crate::serving::sees_upstream(app, c, r);
+    let source = r.setting_str("source").trim().to_string();
+    // What it copies: the upstream to who may see it.
+    let what = match (
+        sees,
+        source.is_empty(),
+        r.setting_str("description").is_empty(),
+    ) {
+        (true, false, true) => format!("A copy of {source}."),
+        (true, false, false) => format!("From {source}."),
+        (_, _, true) => "A copy of another archive.".to_string(),
+        _ => String::new(),
+    };
+    let what = what.trim().to_string();
+    // How often, and when next.
+    let expr = r.setting_str("schedule").trim().to_string();
+    let next_at = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
+    let next = match (&next_at, expr.is_empty()) {
+        (_, true) => ".".to_string(),
+        (Some(n), false) => format!("; next sync at {n}."),
+        (None, false) if crate::jobs::schedules_paused(app) => {
+            "; schedules are paused for now.".to_string()
+        }
+        (None, false) => ".".to_string(),
+    };
+    let schedule = if expr.is_empty() {
+        "Synced only when asked.".to_string()
+    } else {
+        format!("Refreshed {}{next}", cron_words(&expr))
+    };
+    let (presets, custom) = if can_admin {
+        (schedule_presets(&expr), expr.clone())
+    } else {
+        (Vec::new(), String::new())
+    };
+    // Its last sync, and its last good one.
+    let last = last_sync(app, r, None);
+    let good = match &last {
+        Some(j) if j.state == "ok" => last.clone(),
+        _ => last_sync(app, r, Some("ok")),
+    };
+    let size = good
+        .as_ref()
+        .and_then(|j| j.report["measure"]["tree_bytes"].as_u64())
+        .map(crate::serving::human)
+        .unwrap_or_default();
+    let copy_from = good
+        .as_ref()
+        .map(|j| at_clock(j.finished.unwrap_or(j.created), now));
+    let behind = crate::serving::mirrors::lags(app)
+        .remove(&r.id)
+        .and_then(|l| l.behind(now))
+        .filter(|s| *s > 0);
+    let mut running = None;
+    let mut failed = false;
+    let notice = last.as_ref().and_then(|j| {
+        let whole = crate::jobs::whole_to(app, c, r, &j.kind);
+        let started = j.started.unwrap_or(j.created);
+        match j.state.as_str() {
+            "running" | "queued" => {
+                let since = at_clock(started, now);
+                running = Some((j.id, since.clone()));
+                let step = if j.state == "queued" {
+                    "; it starts when a slot is free".to_string()
+                } else if whole {
+                    let at = crate::console::live_job(app, j, false).at;
+                    if at.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {at} copied")
+                    }
+                } else {
+                    String::new()
+                };
+                let clients = match &copy_from {
+                    Some(t) => {
+                        format!(
+                            " Clients get the copy from {t} until this one is checked and complete."
+                        )
+                    }
+                    None => " Clients get nothing from it until this one is checked and complete."
+                        .to_string(),
+                };
+                Some(SyncNotice {
+                    level: "info",
+                    lead: if j.state == "queued" {
+                        "Waiting to sync".into()
+                    } else {
+                        "Syncing".into()
+                    },
+                    text: format!(" since {since}{step}.{clients}"),
+                    job: j.id,
+                    button: "Watch the log",
+                })
+            }
+            "ok" => {
+                let w = if whole {
+                    warned(&j.report)
+                } else {
+                    String::new()
+                };
+                if w.is_empty() {
+                    return None;
+                }
+                let next = match &next_at {
+                    Some(n) => format!("comes at the next sync, at {n}"),
+                    None => "comes at the next sync".into(),
+                };
+                Some(SyncNotice {
+                    level: "warn",
+                    lead: "Up to date, with a warning".into(),
+                    text: format!(
+                        ": {w}. Clients get a complete, checked copy. Anything newer {next}."
+                    ),
+                    job: j.id,
+                    button: "See the log",
+                })
+            }
+            state => {
+                failed = true;
+                let lead = match state {
+                    "cancelled" => "The last sync was stopped",
+                    "stopped" => "The last sync stopped with the server",
+                    _ => "The last sync failed",
+                };
+                let cause = match plain_cause(&j.summary) {
+                    _ if state != "failed" || !whole => String::new(),
+                    "see the log" => String::new(),
+                    c => format!(": {c}"),
+                };
+                let ended = since(j.finished.unwrap_or(j.created), now);
+                let clients = match (&copy_from, behind) {
+                    (Some(t), Some(b)) => format!(
+                        "Clients still get the copy from {t}, now {} behind the upstream.",
+                        took(b)
+                    ),
+                    (Some(t), None) => format!("Clients still get the copy from {t}."),
+                    (None, _) => "Clients get nothing from it until a sync succeeds.".into(),
+                };
+                let again = match (&next_at, can_sync) {
+                    (Some(n), true) => format!(" The next sync starts at {n}, or sync now."),
+                    (Some(n), false) => format!(" The next sync starts at {n}."),
+                    (None, true) => " Sync now to try again.".into(),
+                    (None, false) => String::new(),
+                };
+                Some(SyncNotice {
+                    level: "bad",
+                    lead: lead.into(),
+                    text: format!(" {ended}{cause}. {clients}{again}"),
+                    job: j.id,
+                    button: "See the log",
+                })
+            }
+        }
+    });
+    (
+        MirrorView {
+            what,
+            schedule,
+            presets,
+            custom,
+            next,
+            can_sync,
+            can_admin,
+            running,
+            notice,
+            failed,
+            ..MirrorView::default()
+        },
+        size,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What syncs fail with (their summaries and log lines, as each kind
+    /// of mirror writes them), in plain words, never the upstream's
+    /// address; what is not known is left to the log.
+    #[test]
+    fn console_mirror_sync_causes_in_plain_words() {
+        for (raw, want) in [
+            (
+                "stable: ERROR InRelease: error sending request for url \
+                 (http://127.0.0.1:9/dists/stable/InRelease): client error (Connect): \
+                 tcp connect error: Connection refused (os error 111)",
+                "the upstream refused the connection",
+            ),
+            (
+                "rsync exited 12 (error in rsync protocol data stream): \
+                 rsync: connection unexpectedly closed (0 bytes received so far) [Receiver]",
+                "the upstream closed the connection",
+            ),
+            (
+                "noble: ERROR Packages.xz: connection reset by peer",
+                "the upstream closed the connection",
+            ),
+            (
+                "noble: ERROR InRelease: operation timed out",
+                "the upstream did not answer in time",
+            ),
+            (
+                "rsync exited 30 (timeout in data send/receive): rsync error",
+                "the upstream did not answer in time",
+            ),
+            (
+                "jammy: ERROR neither InRelease nor Release: InRelease: HTTP 404",
+                "the upstream has no such release",
+            ),
+            (
+                "noble: ERROR InRelease: no signature made by a trusted key",
+                "the upstream's signature did not check out",
+            ),
+            (
+                "rsync exited 5 (error starting client-server protocol): @ERROR: \
+                 Unknown module 'debian'",
+                "the upstream would not start a transfer",
+            ),
+            (
+                "rsync exited 23 (partial transfer due to error): some files failed",
+                "some files could not be copied from the upstream",
+            ),
+            (
+                "error sending request: dns error: failed to lookup address information: \
+                 Name or service not known",
+                "the upstream's name could not be found",
+            ),
+            (
+                "the source: 127.0.0.1: an internal address is for server admins \
+                 (or upstream_allow)",
+                "its upstream's address is not allowed on this server",
+            ),
+            (
+                "noble: ERROR Packages.gz: HTTP 503",
+                "the upstream answered with an error of its own",
+            ),
+            ("1 file(s) gone upstream", "see the log"),
+            ("", "see the log"),
+        ] {
+            assert_eq!(plain_cause(raw), want, "{raw}");
+        }
+    }
+
+    /// The schedules an admin picks from keep the minute and the hour of
+    /// the mirror's; one that is none of them is said in words, chosen.
+    #[test]
+    fn console_mirror_schedule_presets() {
+        let p = schedule_presets("15 */6 * * *");
+        let on: Vec<&str> = p.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect();
+        assert_eq!(on, ["every 6 hours"]);
+        assert_eq!(p[1].0, "15 */12 * * *");
+        assert_eq!(p[2].0, "15 3 * * *");
+        assert_eq!(p.last().unwrap().0, "custom");
+        let p = schedule_presets("30 4 * * *");
+        assert!(p[2].2 && p[2].0 == "30 4 * * *", "{p:?}");
+        let p = schedule_presets("0 4 * * 1");
+        assert_eq!(
+            p[0],
+            ("0 4 * * 1".into(), "every Monday at 04:00".into(), true)
+        );
+        let p = schedule_presets("");
+        assert!(p.iter().any(|x| x.1 == "only when asked" && x.2), "{p:?}");
+    }
+
+    #[test]
+    fn console_mirror_fetched_and_warned_in_words() {
+        let r = json!({"downloaded": 1402, "downloaded_bytes": 1_288_490_189u64});
+        assert_eq!(fetched(&r), "1.2 GiB, 1,402 files");
+        assert_eq!(
+            fetched(&json!({"bytes": 10, "transferred": 1})),
+            "10 B, 1 file"
+        );
+        assert_eq!(fetched(&Value::Null), "");
+        assert_eq!(warned(&json!({"warnings": [], "reruns": 0})), "");
+        assert_eq!(
+            warned(&json!({"warnings": [], "reruns": 1})),
+            "the upstream published again while the sync ran"
+        );
+        assert_eq!(
+            warned(&json!({"warnings": ["a.", "b", "c"]})),
+            "a (and 2 more)"
+        );
+    }
 }

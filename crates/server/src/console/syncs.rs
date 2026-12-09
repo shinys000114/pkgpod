@@ -6,9 +6,15 @@ use super::*;
 
 // ---- mirror syncs ----
 
+/// Sync now: the page is drawn again, saying it syncs.
 pub(crate) async fn sync(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
     match api::sync(State(app), v.who(), Path(repo)).await {
-        Ok((_, Json(j))) => msg(true, format!("Sync started: job {}.", s(&j["job"]))),
+        Ok((_, Json(j))) => {
+            let mut r = msg(true, format!("Sync started: job {}.", s(&j["job"])));
+            r.headers_mut()
+                .insert("HX-Refresh", HeaderValue::from_static("true"));
+            r
+        }
         Err(e) => err_part(e),
     }
 }
@@ -17,22 +23,78 @@ pub struct JobRow {
     pub id: i64,
     /// sync, import
     pub kind: String,
-    pub state: String,
     pub actor: String,
     pub started: String,
-    pub finished: String,
-    pub summary: String,
+    /// When it started (or was asked for), in a cell: `Today 10:00`.
+    pub at: String,
+    /// Its result in words (`Done`, `Failed`) and its colour.
+    pub result: &'static str,
+    pub class: &'static str,
+    /// What it did or why it failed, in a line; the summary as written
+    /// under it (a sync's, to who is shown it whole).
+    pub said: String,
+    pub raw: String,
+    /// How long it took (`52 min`, `12 min so far`), what it fetched.
+    pub took: String,
+    pub fetched: String,
 }
 
 pub(crate) fn job_row(j: &crate::jobs::Job) -> JobRow {
+    let now = pkgpod_base::now();
+    let start = j.started.unwrap_or(j.created);
+    let warn = j.kind == "sync" && j.state == "ok" && !warned(&j.report).is_empty();
+    let (result, class) = match j.state.as_str() {
+        "ok" if warn => ("Done with a warning", "warn"),
+        "ok" => ("Done", "ok"),
+        "running" => ("Running", "run"),
+        "queued" => ("Waiting", "run"),
+        "cancelled" => ("Stopped", "bad"),
+        "stopped" => ("Stopped with the server", "bad"),
+        _ => ("Failed", "bad"),
+    };
+    // A sync's summary is hidden from who may not see its upstream: then
+    // nothing is said of it.
+    let shown = j.summary != crate::jobs::hidden(&j.kind) && !j.summary.is_empty();
+    let said = match (j.kind.as_str(), j.state.as_str()) {
+        _ if !shown => String::new(),
+        ("sync", "failed") => match plain_cause(&j.summary) {
+            "see the log" => "See the log".to_string(),
+            c => upper_first(c),
+        },
+        ("sync", "ok") if warn => upper_first(&warned(&j.report)),
+        ("sync", _) => String::new(),
+        _ => j.summary.clone(),
+    };
+    let took = match (j.started, j.finished) {
+        (Some(s), Some(f)) => took(f - s),
+        (Some(s), None) if j.state == "running" => format!("{} so far", took(now - s)),
+        _ => String::new(),
+    };
     JobRow {
         id: j.id,
         kind: j.kind.clone(),
-        state: j.state.clone(),
         actor: j.actor.clone(),
         started: when(j.started),
-        finished: when(j.finished),
-        summary: j.summary.clone(),
+        at: day_clock(start, now),
+        result,
+        class,
+        raw: if j.kind == "sync" && shown {
+            j.summary.clone()
+        } else {
+            String::new()
+        },
+        said,
+        took,
+        fetched: fetched(&j.report),
+    }
+}
+
+/// `s` with its first letter in capitals.
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 
@@ -299,7 +361,209 @@ pub(crate) struct JobLog {
     pub(crate) hidden: bool,
 }
 
-pub(crate) async fn job_log(State(app): St, v: Viewer, Path(id): Path<i64>) -> Response {
+/// A job's log, with `?drawer=1` as a mirror page's drawer shows it
+/// ([`SyncLog`]).
+#[derive(Deserialize, Default)]
+pub(crate) struct LogQ {
+    #[serde(default)]
+    pub(crate) drawer: String,
+}
+
+/// A job in a mirror page's drawer: how it ended in words, its facts,
+/// the files it found gone upstream (with Allow, to the mirror's
+/// admins) and its whole log ([`JobLog`]'s fields).
+#[derive(Template)]
+#[template(path = "sync_log.html")]
+pub(crate) struct SyncLog {
+    pub(crate) head: String,
+    pub(crate) level: &'static str,
+    pub(crate) lead: String,
+    pub(crate) text: String,
+    pub(crate) facts: Vec<(&'static str, String)>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) allows: bool,
+    pub(crate) can_allow: bool,
+    pub(crate) id: i64,
+    pub(crate) log: String,
+    pub(crate) from: u64,
+    pub(crate) cut: bool,
+    pub(crate) running: bool,
+    pub(crate) state: String,
+    pub(crate) hidden: bool,
+}
+
+/// Job `j` of mirror (or repository) `r` in a drawer, as caller `c` is
+/// shown it (`whole`: its summary, report and log). Blocking.
+fn sync_log(
+    app: &App,
+    c: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    j: &crate::jobs::Job,
+    log: crate::jobs::LogPart,
+    whole: bool,
+) -> SyncLog {
+    let now = pkgpod_base::now();
+    let row = job_row(j);
+    let start = j.started.unwrap_or(j.created);
+    let sync = j.kind == "sync";
+    let good = if sync && j.state != "ok" {
+        last_sync(app, r, Some("ok")).map(|g| at_clock(g.finished.unwrap_or(g.created), now))
+    } else {
+        None
+    };
+    let clients = match &good {
+        Some(t) => format!(" Clients get the copy from {t}."),
+        None => String::new(),
+    };
+    let summary = |s: &str| -> String {
+        let s = s.trim().trim_end_matches('.');
+        if !whole || s.is_empty() {
+            String::new()
+        } else {
+            format!("{}.", upper_first(s))
+        }
+    };
+    let (level, lead, text) = match j.state.as_str() {
+        "ok" => {
+            let w = if whole {
+                warned(&j.report)
+            } else {
+                String::new()
+            };
+            let text = match w.is_empty() {
+                true => summary(&j.summary),
+                false => format!("{} {}", summary(&j.summary), summary(&w)),
+            };
+            let level = if w.is_empty() { "ok" } else { "warn" };
+            (level, format!("Done in {}.", row.took), text)
+        }
+        "running" => {
+            let at = if whole {
+                live_job(app, j, false).at
+            } else {
+                String::new()
+            };
+            let text = match at.is_empty() {
+                true => String::new(),
+                false => format!("{at} copied so far."),
+            };
+            (
+                "info",
+                format!("Running since {}.", at_clock(start, now)),
+                text,
+            )
+        }
+        "queued" => (
+            "info",
+            format!("Waiting since {}.", at_clock(start, now)),
+            "It starts when a slot is free.".to_string(),
+        ),
+        "cancelled" => (
+            "bad",
+            format!("Stopped after {}.", row.took),
+            clients.trim().to_string(),
+        ),
+        "stopped" => (
+            "bad",
+            format!("Stopped with the server after {}.", row.took),
+            clients.trim().to_string(),
+        ),
+        _ => {
+            let cause = match (whole, sync, plain_cause(&j.summary)) {
+                (false, _, _) => String::new(),
+                (true, true, "see the log") => "Its log below says why.".to_string(),
+                (true, true, c) => format!("{}.", upper_first(c)),
+                (true, false, _) => summary(&j.summary),
+            };
+            (
+                "bad",
+                format!("Failed after {}.", row.took),
+                format!("{cause}{clients}").trim().to_string(),
+            )
+        }
+    };
+    let mut facts: Vec<(&'static str, String)> = Vec::new();
+    if sync && crate::serving::sees_upstream(app, c, r) {
+        let source = r.setting_str("source").trim().to_string();
+        if !source.is_empty() {
+            facts.push(("Upstream", source));
+        }
+    }
+    let by = if j.actor.is_empty() {
+        String::new()
+    } else {
+        format!(", by {}", j.actor)
+    };
+    facts.push(("Started", format!("{}{by}", row.at)));
+    if !row.took.is_empty() {
+        facts.push(("Took", row.took.clone()));
+    }
+    if !row.fetched.is_empty() {
+        facts.push(("Fetched", row.fetched.clone()));
+    }
+    if sync && r.kind == Kind::Mirror && !matches!(j.state.as_str(), "running" | "queued") {
+        let next = crate::jobs::next_run_at(app, r)
+            .map(|t| next_words(&t, now))
+            .unwrap_or_else(|| "when asked".into());
+        let now_too = if crate::serving::role(app, c, r) >= Some(Role::Write) {
+            ", or Sync now"
+        } else {
+            ""
+        };
+        facts.push(("Next sync", format!("{next}{now_too}")));
+    }
+    let missing = still_missing(app, j);
+    let allows = app
+        .engine
+        .fields(&r.format, r.kind)
+        .is_ok_and(|f| f.iter().any(|x| x.name == "ignore_missing"));
+    let can_allow =
+        allows && !missing.is_empty() && crate::serving::role(app, c, r) == Some(Role::Admin);
+    let what = if sync { "sync" } else { j.kind.as_str() };
+    SyncLog {
+        head: format!("{} {what}, {}", r.name, at_clock(start, now)),
+        level,
+        lead,
+        text,
+        facts,
+        missing,
+        allows,
+        can_allow,
+        id: j.id,
+        from: log.next,
+        cut: log.from > 0,
+        log: log.text,
+        running: matches!(j.state.as_str(), "running" | "queued"),
+        state: j.state.clone(),
+        hidden: !whole,
+    }
+}
+
+pub(crate) async fn job_log(
+    State(app): St,
+    v: Viewer,
+    Path(id): Path<i64>,
+    Query(q): Query<LogQ>,
+) -> Response {
+    if !q.drawer.is_empty() {
+        let c = v.caller.clone();
+        let part = api::blocking(&app, move |app| {
+            let (j, r) = api::job_for(app, &c, id, Role::Read)?;
+            let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
+            let log = if whole {
+                crate::jobs::log_tail(app, id, PAGE_LOG)
+            } else {
+                Default::default()
+            };
+            let j = j.shown_to(app, &c, &r);
+            Ok(sync_log(app, &c, &r, &j, log, whole))
+        })
+        .await;
+        return match part {
+            Ok(p) => render(&p),
+            Err(e) => err_part(e),
+        };
+    }
     match job_with_log(&app, &v, id).await {
         Ok((j, log, whole)) => render(&JobLog {
             id,

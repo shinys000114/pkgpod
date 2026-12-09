@@ -1150,6 +1150,18 @@ ul.up-results li code { flex: 1; min-width: 200px; }
 .dl dd { margin: 0; overflow-wrap: anywhere; }
 .crumb .sw { border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; padding: 1px 4px; border-radius: 4px; }
 .crumb .sw:hover { background: var(--paper); }
+/* A mirror: its schedule in its sentence, Sync now while one runs,
+   its Syncs, a sync's log in the drawer, Copy from its packages. */
+.r-sched select.in { display: inline-block; width: auto; height: 28px; padding: 0 6px; }
+.r-sched .r-cron input.in { display: inline-block; width: 12rem; height: 28px; padding: 0 6px; }
+.r-syncnow { display: inline-flex; flex-direction: column; align-items: flex-end; }
+.r-notice { margin-top: 14px; }
+#m-sync-result:empty { display: none; }
+.r-syncs .who { color: inherit; }
+.r-log-said { margin: 14px 0; }
+.r-full pre.log { max-height: 50vh; overflow: auto; }
+.r-copy { margin-top: 14px; }
+.r-copy .sentence select.in { display: inline-block; width: auto; }
 @media (max-width: 820px) {
   .dl { grid-template-columns: 1fr; }
   .vers .ver { grid-template-columns: 1fr; }

@@ -1,41 +1,43 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="card" id="mpk">
-  <div class="card-head"><h2>Packages</h2><span class="hint">from the mirror's own indexes</span></div>
-  {% if !dists.is_empty() %}<div class="card-body">
-  <form class="inline" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="change, input from:find input[name=q] delay:300ms">
-    <select name="dist">{% for (d, on) in dists %}<option{% if on %} selected{% endif %}>{{ d }}</option>{% endfor %}</select>
-    <select name="component">{% for (c, on) in comps %}<option{% if on %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
-    <select name="arch">{% for (a, on) in archs %}<option{% if on %} selected{% endif %}>{{ a }}</option>{% endfor %}</select>
-    <input type="search" id="mpk-q" name="q" value="{{ q }}" placeholder="filter by name">
-  </form>
-  </div>{% endif %}
-  {% if !note.is_empty() %}<p class="empty">{{ note }}</p>
-  {% else if rows.is_empty() %}<p class="empty">No package matches.</p>
-  {% else %}
-  <form hx-post="/c/r/{{ repo }}/promote" hx-target="#mpk-result">
-  <input type="hidden" name="dist" value="{{ dist }}">
-  <input type="hidden" name="component" value="{{ comp }}">
-  <input type="hidden" name="arch" value="{{ arch }}">
-  <div class="table-wrap"><table>
-    <thead><tr>{% if !targets.is_empty() %}<th></th>{% endif %}<th>Package</th><th>Version</th><th>Arch</th><th class="num">Size</th><th>File</th></tr></thead>
-    <tbody>
-    {% for r in rows %}<tr>{% if !targets.is_empty() %}<td><input type="checkbox" name="pkg" value="{{ r.name }}={{ r.version }}" aria-label="promote {{ r.name }}"></td>{% endif %}<td><b>{{ r.name }}</b></td><td class="mono wrap">{{ r.version }}</td><td>{{ r.extra }}</td><td class="num">{{ r.size }}</td><td class="mono wrap muted">{{ r.path }}</td></tr>{% endfor %}
-    </tbody>
-  </table></div>
-  {% if !targets.is_empty() %}
-  <div class="card-body">
-    <p class="muted">Promote the checked packages into a hosted repository: their files are stored there and kept, whatever the mirror does later.</p>
+{# A deb mirror's packages (MirrorPackages), from its own indexes: by
+   dist, component and architecture; those checked copied into one of
+   the viewer's own repositories. #}
+<div class="bar r-bar" id="mpk">
+  {% if !dists.is_empty() %}<form class="r-filters" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="change, input from:find input[name=q] delay:300ms">
+    <input class="filter" type="search" id="mpk-q" name="q" value="{{ q }}" placeholder="Filter packages" aria-label="Filter packages" autocomplete="off" spellcheck="false">
+    <select class="filter" name="dist" aria-label="Release">{% for (d, on) in dists %}<option{% if on %} selected{% endif %}>{{ d }}</option>{% endfor %}</select>
+    <select class="filter" name="component" aria-label="Component">{% for (c, on) in comps %}<option{% if on %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
+    <select class="filter" name="arch" aria-label="Architecture">{% for (a, on) in archs %}<option{% if on %} selected{% endif %}>{{ a }}</option>{% endfor %}</select>
+  </form>{% endif %}
+  <div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="true">Packages</button><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/tree?path=" hx-target="#tab">Files</button></div>
+</div>
+{% if !note.is_empty() %}<p class="empty-hint">{{ note }}</p>
+{% else if rows.is_empty() %}<p class="empty-hint">No package matches.</p>
+{% else %}
+<form hx-post="/c/r/{{ repo }}/promote" hx-target="#mpk-result">
+<input type="hidden" name="dist" value="{{ dist }}">
+<input type="hidden" name="component" value="{{ comp }}">
+<input type="hidden" name="arch" value="{{ arch }}">
+<table class="table r-list">
+  <thead><tr>{% if !targets.is_empty() %}<th class="pick"></th>{% endif %}<th>Package</th><th>Version</th><th class="hide-s">Arch</th><th class="num hide-s">Size</th><th class="hide-s">File</th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr>{% if !targets.is_empty() %}<td class="pick"><input type="checkbox" name="pkg" value="{{ r.name }}={{ r.version }}" aria-label="Select {{ r.name }} {{ r.version }}"></td>{% endif %}<td class="name">{{ r.name }}</td><td><code>{{ r.version }}</code></td><td class="hide-s">{{ r.extra }}</td><td class="num hide-s">{{ r.size }}</td><td class="hide-s kind">{{ r.path }}</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% if total > rows.len() %}<p class="empty-hint">The first {{ rows.len() }} of {{ total }}; narrow the filter.</p>{% else %}<p class="empty-hint">{{ total }} package{% if total != 1 %}s{% endif %}.</p>{% endif %}
+{% if !targets.is_empty() %}
+<div class="r-copy">
+  <p class="empty-hint">Check packages to copy them into one of your own repositories, where they stay whatever the mirror does later.</p>
+  <p class="sentence">Copy the checked ones into <select class="in" name="to" aria-label="Repository">{% for t in targets %}<option>{{ t }}</option>{% endfor %}</select> <button class="btn primary" type="submit">Show what changes</button></p>
+  <details class="more"><summary>Where in it</summary>
     <div class="fields">
-      <label class="field"><span>Into</span><select name="to">{% for t in targets %}<option>{{ t }}</option>{% endfor %}</select></label>
       <label class="field"><span>Dist</span><input name="into" placeholder="{{ dist }}" autocomplete="off" autocapitalize="off" spellcheck="false"><small>The target's dist; empty: {{ dist }}.</small></label>
       <label class="field"><span>Component</span><input name="into_component" placeholder="{{ comp }}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="check field"><span class="check-line"><input type="checkbox" name="replace"> <span>Replace</span></span><small>Replace package files of the same name with other content.</small></label>
     </div>
-    <div class="form-foot"><button type="submit">Preview</button></div>
-  </div>
-  {% endif %}
-  </form>
-  <div id="mpk-result" class="card-body"></div>
-  <p class="muted card-body">{% if total > rows.len() %}The first {{ rows.len() }} of {{ total }}; narrow the filter.{% else %}{{ total }} package(s).{% endif %}</p>
-  {% endif %}
+  </details>
 </div>
+{% endif %}
+</form>
+<div id="mpk-result" class="results"></div>
+{% endif %}

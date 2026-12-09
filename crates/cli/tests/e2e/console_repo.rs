@@ -255,3 +255,129 @@ fn console_package_page_tabs() {
         all_answer(c, who, "/r/acme/p/hello.txt", "acme");
     }
 }
+
+/// A mirror whose upstream refuses the connection: its page says so in
+/// plain words (the cause and the address to who may see the upstream),
+/// when the next sync starts and that clients have no copy yet, opens
+/// on its Syncs, and offers Sync now to who may sync it; the home page
+/// says the cause too. A reader is told it failed, not why.
+#[test]
+fn console_mirror_failed_says_why_in_plain_words() {
+    let s = Server::start();
+    let up = format!("http://127.0.0.1:{}/", dead_port());
+    s.add_repo_with(
+        "mir deb mirror",
+        &[
+            &format!("source={up}"),
+            "dists=stable",
+            "schedule=0 */6 * * *",
+        ],
+    );
+    assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
+    let job = s.json(&["jobs", "mir"])[0]["id"].as_i64().unwrap();
+    s.add_user("rd", &[("mir", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let rd = Console::login(&s, "rd", "rd-password");
+    let page = boss.text("/r/mir");
+    for want in [
+        format!("<p class=\"what\">A copy of {up}. "),
+        "<b>The last sync failed</b> just now: the upstream refused the connection. \
+         Clients get nothing from it until a sync succeeds. The next sync starts at "
+            .to_string(),
+        ", or sync now.</p>".to_string(),
+        format!("<a class=\"btn small r-log\" href=\"/jobs/{job}\">See the log</a>"),
+        "hx-post=\"/c/r/mir/sync\" hx-target=\"#m-sync-result\">Sync now</button>".to_string(),
+        "<option value=\"0 */6 * * *\" selected>every 6 hours</option>".to_string(),
+        "id=\"tab\" hx-get=\"/r/mir/jobs\"".to_string(),
+    ] {
+        assert!(page.contains(&want), "{want}: {page}");
+    }
+    let page = rd.text("/r/mir");
+    for (want, shown) in [
+        (
+            "<b>The last sync failed</b> just now. Clients get nothing",
+            true,
+        ),
+        ("refused", false),
+        (up.as_str(), false),
+        (">Sync now</button>", false),
+        ("Refreshed every 6 h; next sync at ", true),
+        ("<select", false),
+    ] {
+        assert_eq!(page.contains(want), shown, "{want}: {page}");
+    }
+    // Its Syncs: the result in words; the summary under it only to who
+    // sees the upstream.
+    let syncs = boss.text("/r/mir/jobs");
+    let said = "<span class=\"state bad\">Failed</span><span class=\"sub\" title=\"";
+    assert!(syncs.contains(said) && syncs.contains(&up), "{syncs}");
+    assert!(
+        syncs.contains(">The upstream refused the connection</span>"),
+        "{syncs}"
+    );
+    let syncs = rd.text("/r/mir/jobs");
+    assert!(
+        syncs.contains("<span class=\"state bad\">Failed</span>") && !syncs.contains(&up),
+        "{syncs}"
+    );
+    // The log's drawer.
+    let log = boss.text(&format!("/jobs/{job}/log?drawer=1"));
+    for want in [
+        "<b>Failed after ",
+        "The upstream refused the connection.",
+        &format!("<dt>Upstream</dt><dd>{up}</dd>"),
+        "<dt>Next sync</dt>",
+        ", or Sync now</dd>",
+        "<pre class=\"log\">",
+    ] {
+        assert!(log.contains(want), "{want}: {log}");
+    }
+    let log = rd.text(&format!("/jobs/{job}/log?drawer=1"));
+    assert!(
+        log.contains("<b>Failed after ") && !log.contains(&up) && !log.contains("refused"),
+        "{log}"
+    );
+    // The home page: its cause, to who sees the upstream.
+    let home = boss.text("/");
+    let strip = &home[home.find("id=\"attention\"").expect("no list")..];
+    assert!(
+        strip.contains("<b>mir</b> sync failed ")
+            && strip.contains(": the upstream refused the connection</span> <a"),
+        "{strip}"
+    );
+    let home = rd.text("/");
+    assert!(!home.contains("refused the connection"), "{home}");
+}
+
+/// While a sync runs, the page says since when, and Sync now is off
+/// with why and Stop beside it.
+#[test]
+fn console_mirror_running_turns_sync_now_off() {
+    let s = Server::start();
+    let up = format!("http://127.0.0.1:{}/", dead_port());
+    s.add_repo_with("mir deb mirror", &[&format!("source={up}"), "dists=stable"]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    sql(
+        &s,
+        &format!(
+            "INSERT INTO jobs (repo, kind, state, actor, created, started, finished, summary, report)
+             VALUES ((SELECT id FROM repos WHERE name = 'mir'), 'sync', 'running', 'admin', {now}, {now}, NULL, '', NULL);"
+        ),
+    );
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/r/mir");
+    for want in [
+        "<button class=\"btn primary\" type=\"button\" disabled>Sync now</button><span class=\"why-off\">Syncing since ",
+        "hx-post=\"/c/jobs/1/cancel\" hx-target=\"#m-sync-result\">Stop</button>",
+        "<b>Syncing</b> since ",
+        "Clients get nothing from it until this one is checked and complete.",
+        ">Watch the log</a>",
+        "<option value=\"\" selected>only when asked</option>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("hx-post=\"/c/r/mir/sync\""), "{page}");
+}

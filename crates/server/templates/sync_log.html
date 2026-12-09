@@ -1,0 +1,16 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A job in a mirror page's drawer (SyncLog): how it ended in words, its
+   facts, the files it found gone upstream, and its whole log. #}
+<h2>{{ head }}</h2>
+<div class="notice {{ level }} r-log-said"><p><b>{{ lead }}</b>{% if !text.is_empty() %} {{ text }}{% endif %}</p></div>
+<dl class="dl">{% for (k, v) in facts %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
+{% if !missing.is_empty() %}<h3>{{ missing.len() }} file{% if missing.len() != 1 %}s{% endif %} gone upstream</h3>
+{% if allows %}<p>The upstream answered 404 or 410 for these files, so the dists that list them kept their previous indices. When the upstream dropped them for good, allow them to be missing and the next sync goes past them.</p>{% else %}<p>The upstream answered 404 or 410 for these files, so the indexes that list them stay as they were; the next sync asks for them again.</p>{% endif %}
+{% if can_allow %}<p><button class="btn primary" type="button" hx-post="/c/jobs/{{ id }}/allow-missing" hx-target="next .result">Allow these and sync again</button></p>
+<div class="result"></div>{% endif %}
+<details class="more"><summary>The files</summary><pre class="log">{% for p in missing %}{{ p }}
+{% endfor %}</pre></details>{% endif %}
+<details class="more r-full" open><summary>Full log</summary>
+{% include "job_log.html" %}
+</details>
+<p class="empty-hint"><a href="/jobs/{{ id }}">Open it on a page of its own</a></p>

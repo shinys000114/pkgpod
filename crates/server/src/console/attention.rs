@@ -82,11 +82,13 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
         let Some(j) = last_sync(app, &r, None).filter(|j| j.state == "failed") else {
             continue;
         };
+        // Its cause in plain words, to who is shown the sync whole (the
+        // summary itself is on its page, with the upstream's address).
         let at = ago(j.finished.unwrap_or(j.created), now);
-        let text = if crate::jobs::whole_to(app, c, &r, &j.kind) && !j.summary.is_empty() {
-            format!("sync failed {at}: {}", j.summary)
-        } else {
-            format!("sync failed {at}")
+        let text = match plain_cause(&j.summary) {
+            _ if !crate::jobs::whole_to(app, c, &r, &j.kind) => format!("sync failed {at}"),
+            "see the log" => format!("sync failed {at}"),
+            cause => format!("sync failed {at}: {cause}"),
         };
         out.push(Notice {
             level: "bad",

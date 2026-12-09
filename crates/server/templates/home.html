@@ -10,7 +10,7 @@
 {% if !mine.is_empty() %}
 <section class="attention" id="attention" aria-labelledby="attention-h">
   <h2 id="attention-h">Needs you · {{ mine.len() }}</h2>
-  <ul>{% for n in mine %}<li><span><b>{{ n.subject }}</b> {{ n.text }}</span><a href="{{ n.href }}">{{ n.action }}</a></li>{% endfor %}</ul>
+  <ul>{% for n in mine %}<li><span><b>{{ n.subject }}</b> {{ n.text }}</span> <a href="{{ n.href }}">{{ n.action }}</a></li>{% endfor %}</ul>
 </section>
 {% endif %}
 {% if rows.is_empty() %}

@@ -356,7 +356,7 @@ pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sent
 
 /// When a schedule runs next, as short as it can be said from `now`:
 /// `18:00` today, `Thu 04:00` within the week, else the date.
-fn next_words(t: &jiff::ZonedDateTime, now: i64) -> String {
+pub(crate) fn next_words(t: &jiff::ZonedDateTime, now: i64) -> String {
     let today = jiff::Timestamp::from_second(now)
         .map(|n| n.to_zoned_datetime(t.time_zone().clone()).date())
         .ok();

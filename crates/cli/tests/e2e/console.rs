@@ -983,7 +983,7 @@ fn console_offers_what_the_kind_has() {
         assert_eq!(st.contains("name=\"remove_tree\""), tree, "{repo}: {st}");
     }
     // A kind tag on every kind but hosted; the upstream named alike.
-    for (repo, tag) in [("p", "proxy"), ("g", "group"), ("m", "mirror")] {
+    for (repo, tag) in [("p", "proxy"), ("g", "group")] {
         let page = ki.text(&format!("/r/{repo}"));
         let tagged = page.contains(&format!("<span class=\"tag\">{tag}</span>"));
         assert!(tagged, "{repo}: {page}");
@@ -991,11 +991,14 @@ fn console_offers_what_the_kind_has() {
     let page = ki.text("/r/h");
     let ok = !page.contains("<span class=\"tag\">hosted</span>");
     assert!(ok, "{page}");
-    for repo in ["p", "m"] {
-        let page = ki.text(&format!("/r/{repo}"));
-        let ok = page.contains("<span class=\"k\">Upstream</span>");
-        assert!(ok, "{repo}: {page}");
-    }
+    let page = ki.text("/r/p");
+    let ok = page.contains("<span class=\"k\">Upstream</span>");
+    assert!(ok, "p: {page}");
+    // A mirror's kind beside its format, its upstream in its sentence.
+    let page = ki.text("/r/m");
+    let ok = page.contains("</span><span class=\"kind\">Mirror</span></h1>")
+        && page.contains("A copy of http://127.0.0.1:9/.");
+    assert!(ok, "{page}");
     // A mirror has one tree: no served and stored views.
     let mt = s.dir.path().join("data/storages/main/trees/m/pool");
     std::fs::create_dir_all(&mt).unwrap();
@@ -1085,7 +1088,10 @@ fn console_offers_what_the_kind_has() {
         assert!(shown, "{job}: {page}");
     }
     let jobs = ki.text("/r/m/jobs");
-    assert!(jobs.contains("<span class=\"badge run\">queued"), "{jobs}");
+    assert!(
+        jobs.contains("<span class=\"state run\">Waiting</span>"),
+        "{jobs}"
+    );
     assert!(ki.text("/r/nh/jobs").contains("No jobs yet."));
 }
 

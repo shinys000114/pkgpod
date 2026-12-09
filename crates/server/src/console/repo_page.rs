@@ -247,7 +247,7 @@ async fn repo_page_of(
     let s = v.shell("repos").await;
     Ok(match r.kind {
         Kind::Hosted => hosted_page(&app, &v.caller, s, h, &r, &q.tab).await?,
-        Kind::Mirror => render(&RepoMirrorPage { s, h }),
+        Kind::Mirror => mirror_page(&app, &v.caller, s, h, &r, &q.tab).await?,
         Kind::Proxy => render(&RepoProxyPage { s, h }),
         Kind::Group => render(&RepoGroupPage { s, h }),
     })

@@ -1,19 +1,23 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A repository's jobs (JobsPart): a mirror's Syncs tab, and the jobs
+   under Sync & change. Its log opens in the page's drawer where it has
+   one, else on the job's own page. #}
 {% if let Some(l) = live %}
-<div class="card-body live-job">
-  <div class="live-head"><span class="badge run">running</span> <a href="/jobs/{{ l.id }}">job {{ l.id }}</a>{% if let Some(p) = l.pct %} <progress max="100" value="{{ p }}"></progress> <span class="muted small">{{ p }}% · {{ l.at }}</span>{% endif %}</div>
+<div class="live-job">
+  <div class="live-head"><span class="state run">Running</span> <a class="r-log" href="/jobs/{{ l.id }}">Watch the log</a>{% if let Some(p) = l.pct %} <progress max="100" value="{{ p }}"></progress> <span class="kind">{{ p }}% · {{ l.at }}</span>{% endif %}</div>
   {% if !l.tail.is_empty() %}<pre class="log live-tail">{{ l.tail }}</pre>{% endif %}
 </div>
 {% endif %}
-{% if rows.is_empty() %}<p class="empty">No jobs yet.</p>{% else %}
-<div class="table-wrap"><table>
-  <thead><tr><th class="num">Job</th><th>State</th><th>By</th><th>Started</th><th>Finished</th><th>Summary</th></tr></thead>
+{% if rows.is_empty() %}<p class="empty-hint">No jobs yet.</p>{% else %}
+<table class="table r-syncs">
+  <thead><tr><th>Started</th><th>Result</th><th class="hide-s">Took</th><th>Fetched</th><th></th></tr></thead>
   <tbody>
   {% for j in rows %}<tr>
-    <td class="num"><a href="/jobs/{{ j.id }}">{{ j.id }}</a></td>
-    <td><span class="badge {% if j.state == "ok" %}ok{% else if j.state == "running" || j.state == "queued" %}run{% else %}bad{% endif %}">{{ j.state }}</span></td>
-    <td>{{ j.actor }}</td><td class="nowrap">{{ j.started }}</td><td class="nowrap">{{ j.finished }}</td><td class="wrap">{{ j.summary }}</td>
+    <td class="nowrap">{{ j.at }}{% if j.kind != "sync" %} <span class="kind">{{ j.kind }}</span>{% endif %}{% if !j.actor.is_empty() %}<span class="sub">by <span class="who">{{ j.actor }}</span></span>{% endif %}</td>
+    <td><span class="state {{ j.class }}">{{ j.result }}</span>{% if !j.said.is_empty() %}<span class="sub"{% if !j.raw.is_empty() %} title="{{ j.raw }}"{% endif %}>{{ j.said }}</span>{% else if !j.raw.is_empty() %}<span class="sub" title="{{ j.raw }}"></span>{% endif %}</td>
+    <td class="hide-s">{{ j.took }}</td><td>{{ j.fetched }}</td>
+    <td><a class="r-log" href="/jobs/{{ j.id }}">Log</a></td>
   </tr>{% endfor %}
   </tbody>
-</table></div>
+</table>
 {% endif %}

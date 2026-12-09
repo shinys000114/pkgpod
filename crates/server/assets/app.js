@@ -918,6 +918,33 @@
   });
 
 
+  // A job's log (a.r-log, its page's address) opens in the page's
+  // drawer where it has one (a mirror's), loaded again each time.
+  document.addEventListener("click", function (ev) {
+    var a = ev.target.closest && ev.target.closest("a.r-log");
+    var d = document.getElementById("d-log");
+    var open = document.querySelector(".r-log-open");
+    var m = a && /^\/jobs\/(\d+)$/.exec(a.getAttribute("href") || "");
+    if (!m || !d || !open || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    ev.preventDefault();
+    d.setAttribute("data-src", "/jobs/" + m[1] + "/log?drawer=1");
+    d.removeAttribute("data-loaded");
+    open.click();
+  });
+  // A mirror's schedule: a choice is saved at once; another schedule
+  // opens a box for its cron expression, saved by its button.
+  document.addEventListener("htmx:confirm", function (ev) {
+    var sel = ev.detail.elt;
+    if (!sel || sel.tagName !== "SELECT" || !sel.closest(".r-sched")) return;
+    var box = sel.closest(".r-sched").querySelector(".r-cron");
+    var custom = sel.value === "custom";
+    if (box) box.hidden = !custom;
+    if (!custom) return;
+    ev.preventDefault();
+    var input = box && box.querySelector("input");
+    if (input) input.focus();
+  });
+
   // == lane x: proxy, group ==
 
   // == lane n: new repository, search ==
