@@ -23,6 +23,7 @@
   </table></div>
   {% endif %}
   </details>
+{% if publishes %}
 <div class="set-sub" id="repo-trust">
   <div class="card-head"><h3>Trusted publishing</h3><span class="hint">CI jobs that publish here with their OIDC token, no secret kept in the CI{% if server_admin %}; a rule for several repositories, or one that acts as a user, is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a>{% endif %}</span></div>
   {% if trust.is_empty() %}<p class="empty">No rule gives tokens for this repository.</p>{% else %}
@@ -39,6 +40,7 @@
 <pre class="code">{{ ci_example }}</pre>
   </details>
 </div>
+{% endif %}
   {% if server_admin %}
 <div class="set-sub" id="repo-webhooks">
   <div class="card-head"><h3>Webhooks</h3><span class="hint">what happens here sent to other services; one for several repositories is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a></span></div>

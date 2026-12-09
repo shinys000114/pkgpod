@@ -839,6 +839,9 @@ pub(crate) struct AccessPart {
     pub(crate) access: Vec<AccessRow>,
     /// Who may read it, as enforced: public, internal or private.
     pub(crate) visibility: &'static str,
+    /// Uploads reach it (hosted, a group's deploy member): it has
+    /// trusted publishing.
+    pub(crate) publishes: bool,
     /// The trusted publishing rules for it.
     pub(crate) trust: Vec<TrustRow>,
     /// Server admins: the webhooks for it.
@@ -931,6 +934,7 @@ fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) -> AccessPart
         teams,
         access: access_rows(app, &repo, vis),
         visibility: vis.as_str(),
+        publishes: matches!(r.kind, Kind::Hosted | Kind::Group),
         trust,
         hooks,
         trust_users,

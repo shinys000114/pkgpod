@@ -133,7 +133,13 @@ fn console_settings_sections_by_kind() {
     assert!(px.contains("Password for the upstream"), "{px}");
     let mir = boss.text("/r/mir/settings");
     assert!(mir.contains("hx-post=\"/c/schedules/mir\""), "{mir}");
+    // Trusted publishing only where uploads reach: not a proxy, not a
+    // mirror.
+    for (repo, page) in [("px", &px), ("mir", &mir)] {
+        assert!(!page.contains("id=\"repo-trust\""), "{repo}: {page}");
+    }
     let grp = boss.text("/r/grp/settings");
+    assert!(grp.contains("id=\"repo-trust\""), "{grp}");
     assert!(
         grp.contains("<li>fl <span class=\"kind\">Hosted</span></li>"),
         "{grp}"

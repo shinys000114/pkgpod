@@ -1279,7 +1279,7 @@ ul.up-results li code { flex: 1; min-width: 200px; }
 .drawer .notice { margin-top: 14px; }
 .drawer .cmd .copy-src { user-select: all; }
 .tok-form, .modal form { display: flex; flex-direction: column; gap: 6px; }
-.tok-form label b, .modal form label b, .tok-form legend b { display: block; margin-top: 8px; }
+.tok-form label b, #invite label b, #team-new label b, .tok-form legend b { display: block; margin-top: 8px; }
 .tok-form fieldset { border: 0; padding: 0; margin: 0; }
 .tok-repos { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .tok-repos label, .modal .tick { display: inline-flex; gap: 6px; align-items: center; }
