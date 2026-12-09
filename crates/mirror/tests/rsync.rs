@@ -352,7 +352,10 @@ fn tree_mode_and_cancel() {
 
 /// What an interrupted transfer left (rsync's partial-dir) goes once a
 /// run completes: rsync never removes it, and of a file dropped upstream
-/// meanwhile it would stay for good.
+/// meanwhile it would stay for good. The tree is looked through only
+/// after a run that may have left one (cut short, failed, or not known
+/// to have left none): a run after one that ended well, every pass of
+/// it exiting 0, leaves none and looks for none.
 #[test]
 fn partial_dirs_go_after_a_complete_run() {
     if !have("rsync") {
@@ -367,13 +370,38 @@ fn partial_dirs_go_after_a_complete_run() {
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("t");
     let m = mirror(&d.url, Mode::Tree);
-    ok(&m, &dest);
+    let looked = |lines: &[String]| lines.iter().any(|l| l.starts_with("looked for what"));
+    // The first run knows nothing of the tree: it looks.
+    let (_, lines) = ok(&m, &dest);
+    assert!(looked(&lines), "{lines:?}");
+    let (_, lines) = ok(&m, &dest);
+    assert!(!looked(&lines), "{lines:?}");
+    // A run that fails, as one cut short would have left a partial.
+    let dir = tempfile::tempdir().unwrap();
+    let (text, fake) = (dir.path().join("rsync.sh"), dir.path().join("rsync"));
+    std::fs::write(&text, "#!/bin/sh\nexit 23\n").unwrap();
+    // Made by another process: see cancel_stops_a_forked_rsync.
+    let made = Command::new("install")
+        .args(["-m", "755"])
+        .arg(&text)
+        .arg(&fake)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut failing = m.clone();
+    failing.rsync = fake;
+    let (r, _) = run(&failing, &dest, &AtomicBool::new(false));
+    assert!(!r.unwrap().ok);
     let partial = dest.join("images/.rsync-partial");
     std::fs::create_dir_all(&partial).unwrap();
     std::fs::write(partial.join("gone.img"), "half").unwrap();
     let (_, lines) = ok(&m, &dest);
-    assert!(!partial.exists(), "{lines:?}");
+    assert!(!partial.exists() && looked(&lines), "{lines:?}");
     assert!(dest.join("images/a.img").is_file());
+    // After one that ended well, none is looked for.
+    std::fs::create_dir_all(&partial).unwrap();
+    let (_, lines) = ok(&m, &dest);
+    assert!(partial.exists() && !looked(&lines), "{lines:?}");
 }
 
 /// A cancel stops every process of the rsync run, not only the first:

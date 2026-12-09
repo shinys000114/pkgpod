@@ -239,6 +239,7 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
     // The run's flush goes through a handle opened before rsync writes.
     let disk = MirrorFs::open(ctx.dest)?;
     remove_update_markers(ctx.dest, ctx.log);
+    let no_partials = take_no_partials(ctx.state)?;
     let mut report = RsyncReport::default();
     let mut temp: Vec<String> = TEMP_EXCLUDES
         .iter()
@@ -308,10 +309,54 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
             )?;
         }
     }
-    remove_partials(ctx.dest, ctx.log);
+    // A run that exits 0 leaves no partial-dir of its own (rsync moves
+    // each file into place and removes the dir that held it); one cut
+    // short leaves them, and a later run leaves those of files it does
+    // not send again. The tree is looked through unless it held none
+    // before this run and every pass of it exited 0.
+    if !no_partials || report.passes.iter().any(|p| p.exit_code != 0) {
+        let t = std::time::Instant::now();
+        remove_partials(ctx.dest, ctx.log);
+        (ctx.log)(&format!(
+            "looked for what interrupted transfers left, in {} s",
+            t.elapsed().as_secs()
+        ));
+    }
+    put_no_partials(ctx.state);
     remove_update_markers(ctx.dest, ctx.log);
     report.ok = true;
     Ok(report)
+}
+
+/// The mark in a mirror's state that its tree holds no partial-dir:
+/// kept as a run ends well, taken away before the next one runs rsync.
+const NO_PARTIALS: &str = "rsync-no-partials";
+
+/// Whether the state's mark says the tree holds no partial-dir; the
+/// mark is taken away for good (on disk) first, so that a run cut
+/// short, the server's stop or crash too, leaves none. Without a
+/// state, never.
+fn take_no_partials(state: Option<&Path>) -> Result<bool, Error> {
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    match std::fs::remove_file(state.join(NO_PARTIALS)) {
+        Ok(()) => {
+            std::fs::File::open(state)?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Keeps the mark [`take_no_partials`] reads; one not written makes the
+/// next run look through the tree.
+fn put_no_partials(state: Option<&Path>) {
+    let Some(state) = state else { return };
+    let _ = std::fs::create_dir_all(state)
+        .and_then(|()| std::fs::File::create(state.join(NO_PARTIALS)))
+        .and_then(|f| f.sync_all());
 }
 
 /// Runs one pass of rsync into the tree and records it in `report`;
@@ -1072,7 +1117,8 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
 /// Removes rsync's partial-dirs under `dest` after a run that completed.
 /// What an interrupted transfer left there is of a file that is now
 /// whole, or that upstream dropped since; rsync never deletes a
-/// partial-dir, and the second kind would stay (and be served) for good.
+/// partial-dir, and the second kind would stay for good. A walk of the
+/// whole tree: [`sync`] runs it only where one may be there.
 fn remove_partials(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
     let mut dirs = vec![dest.to_path_buf()];
     while let Some(d) = dirs.pop() {
