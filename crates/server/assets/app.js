@@ -1181,5 +1181,46 @@
 
   // == lane a: people, activity, server ==
 
+  // Activity's facets (form.facets[data-auto]) show what they pick at
+  // once: a change sends the form, whose button is then not needed.
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("form.facets[data-auto]").forEach(function (f) {
+      f.classList.add("js");
+    });
+  });
+  document.addEventListener("change", function (ev) {
+    var f = ev.target.closest && ev.target.closest("form.facets[data-auto]");
+    if (f) {
+      if (f.requestSubmit) f.requestSubmit(); else f.submit();
+    }
+  });
+
+  // People's rows (table.people) by kind (#people-filter's .seg) and by
+  // name (its .filter box).
+  function peopleShown() {
+    var bar = document.getElementById("people-filter");
+    if (!bar) return;
+    var on = bar.querySelector('.seg [aria-pressed="true"]');
+    var kind = on ? on.getAttribute("data-kind") : "";
+    var q = (bar.querySelector(".filter") || {}).value || "";
+    q = q.trim().toLowerCase();
+    document.querySelectorAll("table.people tbody tr").forEach(function (tr) {
+      var k = !kind || tr.getAttribute("data-kind") === kind;
+      var n = !q || (tr.getAttribute("data-name") || "").toLowerCase().indexOf(q) >= 0;
+      tr.hidden = !(k && n);
+    });
+  }
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest("#people-filter .seg [data-kind]");
+    if (!b) return;
+    b.parentElement.querySelectorAll("[data-kind]").forEach(function (x) {
+      x.setAttribute("aria-pressed", x === b ? "true" : "false");
+    });
+    peopleShown();
+  });
+  document.addEventListener("input", function (ev) {
+    if (ev.target.closest && ev.target.closest("#people-filter")) peopleShown();
+  });
+
   // == C3: settings ==
 })();

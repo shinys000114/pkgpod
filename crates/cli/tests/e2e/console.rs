@@ -748,7 +748,7 @@ fn console_login_pages_and_csrf() {
     assert!(home.contains("href=\"/r/web\""), "{home}");
     let pages = "/ /r/web /r/web/tree?path= /r/web/versions /r/web/settings /r/web/access \
                  /r/web/packages /r/web/use /r/web/actions /r/web?tab=versions /search \
-                 /account /admin/people /admin/server /new";
+                 /account /people /activity /admin/server /new";
     for p in pages.split_whitespace() {
         let (st, body) = page(p);
         assert_eq!(st, 200, "{p}: {body}");
@@ -787,9 +787,9 @@ fn console_login_pages_and_csrf() {
         (&v["error"], &v["code"]),
         (&json!("not found"), &json!("not_found"))
     );
-    let people = ann.text("/admin/people");
-    let offered = people.contains("/c/users/ann/delete");
-    assert!(people.contains("your password") && !offered, "{people}");
+    let me = ann.text("/people/rights?subject=user:ann");
+    let offered = me.contains("/c/users/ann/delete");
+    assert!(me.contains("href=\"/account\"") && !offered, "{me}");
     let shell = ann.text("/r/web?tab=use");
     let ok = shell.contains("id=\"tab\" hx-get=\"/r/web/use\"");
     assert!(ok, "{shell}");
@@ -1160,12 +1160,7 @@ fn console_errors_stay_in_place() {
     }
     s.add_user("rd", &[]);
     let rd = Console::login(&s, "rd", "rd-password");
-    for p in [
-        "/admin/server",
-        "/admin/server/jobs",
-        "/admin/people",
-        "/new",
-    ] {
+    for p in ["/admin/server", "/admin/server/jobs", "/new"] {
         let (st, ty, body) = page(&rd, p);
         let framed = ty.starts_with("text/html") && body.contains("<header class=\"top\">");
         assert!(st == 403 && framed, "{p}: {st} {ty} {body}");
@@ -1260,14 +1255,14 @@ fn console_errors_stay_in_place() {
     s.pkgpod(&format!("storage set aaa {}", other.display()));
     let new = er.text("/new");
     assert!(new.contains("<option selected>main</option>"), "{new}");
-    // Rights are on a repository's Access tab; a password is needed to
-    // set one.
-    let people = er.text("/admin/people");
-    assert!(
-        people.contains("on its Access tab")
-            && people.contains("name=\"password\" placeholder=\"new password\" required"),
-        "{people}"
-    );
+    // A password is needed to reset one; what another can do is not
+    // a reader's to see, and says so in place.
+    let drawer = er.text("/people/rights?subject=user:rd");
+    let reset = "name=\"password\" required minlength=\"8\" placeholder=\"new password\"";
+    assert!(drawer.contains(reset), "{drawer}");
+    let theirs = rd.text("/people/rights?subject=user:er");
+    let refused = theirs.contains("class=\"error\"") && theirs.contains("you may not see");
+    assert!(refused && !theirs.contains("<table"), "{theirs}");
     // A token deleted: its row goes, nothing in its place.
     post("/c/tokens", &[("name", "gone")]);
     let acct = er.text("/account");
@@ -1686,9 +1681,12 @@ fn console_copy_access_usage_and_glance() {
         st.contains("<td>dev</td><td><span class=\"tag\">write</span></td><td class=\"muted wrap\">write here, team boards</td>"),
         "{st}"
     );
-    let people = adm.text("/admin/people");
-    let row = "<a href=\"/r/bsp\">bsp</a> <span class=\"tag\">write</span>";
+    let people = adm.text("/people");
+    let row = "<td>Person, in boards</td><td>Upload to bsp</td>";
     assert!(people.contains(row), "{people}");
+    let drawer = adm.text("/people/rights?subject=user:dev");
+    let row = "<td><a href=\"/r/bsp\">bsp</a></td><td>Upload</td><td class=\"kind\">Upload given here, team boards</td>";
+    assert!(drawer.contains(row), "{drawer}");
     // The server at a glance; storage counted when asked.
     let server = adm.text("/admin/server");
     assert!(
@@ -1778,8 +1776,8 @@ fn console_home_for_an_admin_and_a_user() {
         "href=\"/r/web\"",
         "href=\"/r/mir\"",
         "data-kind=\"mirror\" aria-pressed=\"false\">Mirrors<small>1</small>",
-        "<a href=\"/schedules\">Activity</a>",
-        "<a href=\"/teams\">Teams</a>",
+        "<a href=\"/activity\">Activity</a>",
+        "<a href=\"/people\">My teams</a>",
         // Its upstream is not the reader's to see.
         "<span class=\"sub\">Mirror, synced when asked</span>",
     ] {

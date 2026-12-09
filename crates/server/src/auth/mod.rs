@@ -1532,6 +1532,38 @@ impl Auth {
         })
     }
 
+    /// Whether user `user` (an id) is an admin of some team; false when
+    /// the database does not say.
+    pub fn is_team_admin(&self, user: i64) -> bool {
+        self.db
+            .read(|c| {
+                c.prepare_cached(
+                    "SELECT 1 FROM team_members WHERE user = ?1 AND role = 'admin' LIMIT 1",
+                )?
+                .exists([user])
+            })
+            .unwrap_or(false)
+    }
+
+    /// When each of `users` last logged in to the console (its `login`
+    /// audit rows, by their target's index), by name: none for one who
+    /// never did, or whose rows are pruned.
+    pub fn last_logins(&self, users: &[&str]) -> Result<HashMap<String, i64>> {
+        Ok(self.db.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT max(time) FROM audit WHERE target = ?1 AND action = 'login'",
+            )?;
+            let mut out = HashMap::new();
+            for u in users {
+                let t: Option<i64> = st.query_row([u], |r| r.get(0))?;
+                if let Some(t) = t {
+                    out.insert(u.to_string(), t);
+                }
+            }
+            Ok::<_, rusqlite::Error>(out)
+        })?)
+    }
+
     /// Team `team`'s grants: what it reaches, a repository or `*` and
     /// the role on it, by repository name.
     pub fn team_grants(&self, team: &str) -> Result<Vec<Grant>> {

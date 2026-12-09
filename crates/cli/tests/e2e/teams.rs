@@ -208,11 +208,11 @@ fn teams_a_team_admin_reads_what_the_team_reaches() {
     assert_eq!(web, json!([{"repo": "web", "role": "write"}]));
 }
 
-/// The console's Teams page shows a team admin its teams with their
-/// roles, what each reaches and the buttons it may use, and its forms
-/// change the members; a plain member sees the roles and no button. A
-/// server admin's Teams is Users & teams, which names a new team's
-/// first admin.
+/// People shows a team admin its teams with their roles, what each
+/// reaches and the buttons it may use, and its forms change the
+/// members; a plain member sees the roles and no button. Teams and
+/// Users & teams are People now, where a server admin names a new
+/// team's first admin.
 #[test]
 fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
     let s = Server::start();
@@ -223,32 +223,43 @@ fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
     assert!(!made.contains("class=\"error\""), "{made}");
     cli_ok(&s, "team join acme dev");
     cli_ok(&s, "grant set web team:acme read");
-    let people = boss.text("/admin/people");
+    let people = boss.text("/people");
     assert!(people.contains("<option>ops</option>"), "{people}");
-    let r = boss.get("/teams").send().unwrap();
-    let to = r
-        .headers()
-        .get("location")
-        .map(|l| l.to_str().unwrap().to_string());
-    assert_eq!(to.as_deref(), Some("/admin/people"));
+    for old in ["/teams", "/admin/people"] {
+        let r = boss.get(old).send().unwrap();
+        let to = r
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_string());
+        assert_eq!(to.as_deref(), Some("/people"), "{old}");
+    }
 
     let hello = ConsoleUser::login(&s, "hello", "hello-password");
-    let page = hello.page("/teams");
+    let page = hello.page("/people");
     for want in [
-        "href=\"/teams\" aria-current=\"page\"",
-        "<b>acme</b>",
-        "<span class=\"tag\">hello</span> <span class=\"tag\">admin</span>",
-        "make member",
-        "make admin",
-        "name=\"user\" placeholder=\"user name\"",
-        "<a href=\"/r/web\">web</a> <span class=\"tag\">read</span>",
+        "href=\"/people\" aria-current=\"page\">People</a>",
+        "hx-get=\"/people/rights?subject=team%3Aacme\"",
+        "<td>Team of 2, yours</td><td>Read web</td>",
+        "<span class=\"sub\">run by hello</span>",
     ] {
         assert!(page.contains(want), "{want}: {page}");
     }
-    assert!(!page.contains("/c/teams/acme/delete"), "{page}");
+    // Of the people, those in its teams alone.
+    assert!(!page.contains("data-name=\"ops\""), "{page}");
+    let team = hello.page("/people/rights?subject=team:acme");
+    for want in [
+        "<span>hello</span><span class=\"d\">An admin: adds and takes out members.</span>",
+        "Make a member",
+        "Make an admin",
+        "name=\"user\" placeholder=\"user name\"",
+        "<td><a href=\"/r/web\">web</a></td><td>Read</td><td class=\"kind\">Read given here</td>",
+    ] {
+        assert!(team.contains(want), "{want}: {team}");
+    }
+    assert!(!team.contains("/c/teams/acme/delete"), "{team}");
     assert!(
-        !page.contains("<option>ops</option>"),
-        "no list of users: {page}"
+        !team.contains("<option>ops</option>"),
+        "no list of users: {team}"
     );
     // Its forms: add, make an admin, take out.
     for form in [
@@ -272,12 +283,19 @@ fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
     // A plain member: the roles, no button, nothing it reaches.
     cli_ok(&s, "team join acme dev");
     let dev = ConsoleUser::login(&s, "dev", "dev-password");
-    let page = dev.page("/teams");
-    assert!(page.contains("<span class=\"tag\">ops</span> <span class=\"tag\">admin</span>"));
+    let page = dev.page("/people");
     assert!(
-        !page.contains("make admin") && !page.contains("/r/web"),
+        page.contains("<span class=\"sub\">run by hello, ops</span>"),
         "{page}"
     );
+    assert!(page.contains("<a href=\"/people\" aria-current=\"page\">My teams</a>"));
+    assert!(
+        !page.contains("team%3Aacme") && !page.contains("/r/web") && !page.contains(">People</a>"),
+        "{page}"
+    );
+    let team = dev.page("/people/rights?subject=team:acme");
+    assert!(team.contains("you may not see what acme can do"), "{team}");
+    assert!(!team.contains("Make an admin"), "{team}");
     let r = dev.post(
         "/c/teams/acme/members",
         &[("user", "dev"), ("role", "admin")],

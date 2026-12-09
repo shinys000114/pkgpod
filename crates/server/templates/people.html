@@ -1,47 +1,86 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
-{% block title %}Users & teams · pkgpod{% endblock %}
+{% block title %}People · pkgpod{% endblock %}
 {% block main %}
-<div class="page-head"><div class="title"><h1>Users &amp; teams</h1><p class="sub">Rights come from grants per repository (on its Access tab) to users or teams; grants on * cover every repository.</p></div></div>
+<div class="head"><div><h1>People</h1><p class="what">{% if s.admin %}Who can sign in, the teams they belong to, and the tokens machines use.{% else if s.team_admin %}The teams you run and the people in them: add or take out members here.{% else %}The teams you are in.{% endif %} Open a name to see what they can do in each repository.</p></div>
+  <div class="acts">{% if s.admin %}<button class="btn" type="button" data-modal="invite">Invite a person</button><button class="btn" type="button" data-modal="team-new">Add a team</button>{% endif %}<button class="btn primary" type="button" data-drawer="token-new">Make a token</button></div></div>
 <div id="people-result"></div>
-<div class="card">
-  <div class="card-head"><h2>Users</h2></div>
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Server admin</th><th>Disabled</th><th>Repositories</th><th>Created</th><th></th></tr></thead><tbody>
-  {% for u in users %}<tr>
-    {% let me = u.name == s.user %}
-    <td><b>{{ u.name }}</b>{% if me %} <span class="tag">you</span>{% endif %}</td>
-    <td class="nowrap">{% if u.admin %}yes{% else %}no{% endif %}{% if !me %} <button class="link small" hx-post="/c/users/{{ u.name|urlencode }}" hx-vals='{"admin": "{% if u.admin %}false{% else %}true{% endif %}"}' hx-target="#people-result">{% if u.admin %}take away{% else %}make admin{% endif %}</button>{% endif %}</td>
-    <td class="nowrap">{% if u.disabled %}yes{% else %}no{% endif %}{% if !me %} <button class="link small" hx-post="/c/users/{{ u.name|urlencode }}" hx-vals='{"disabled": "{% if u.disabled %}false{% else %}true{% endif %}"}' hx-target="#people-result">{% if u.disabled %}enable{% else %}disable{% endif %}</button>{% endif %}</td>
-    <td>{% if u.admin %}<span class="muted">all</span>{% else if u.repos.is_empty() %}<span class="muted">none (public and internal ones to read)</span>{% else %}<details class="inline-list"><summary>{{ u.repos.len() }}</summary>{% for (r, role) in u.repos %}<div><a href="/r/{{ r }}">{{ r }}</a> <span class="tag">{{ role }}</span></div>{% endfor %}</details>{% endif %}</td>
-    <td class="nowrap">{{ u.created }}</td>
-    <td class="acts nowrap">
-      {% if !me %}<form class="inline" hx-post="/c/users/{{ u.name|urlencode }}" hx-target="#people-result" hx-confirm="Set the password of {{ u.name }}? Their sessions end and their tokens are deleted."><input type="password" name="password" placeholder="new password" required minlength="8" size="14" autocomplete="new-password"><button class="link" type="submit">set</button></form>
-      <button class="link danger" hx-post="/c/users/{{ u.name|urlencode }}/delete" hx-target="#people-result" hx-confirm="Delete user {{ u.name }} and their tokens?">delete</button>{% else %}<a class="small" href="/account">your password</a>{% endif %}
-    </td>
-  </tr>{% endfor %}
-  </tbody></table></div>
-  <div class="card-body">
-  <form class="inline" hx-post="/c/users" hx-target="#people-result">
-    <input name="name" placeholder="name" required autocomplete="off" autocapitalize="off" spellcheck="false"> <input type="password" name="password" placeholder="their password" required minlength="8" autocomplete="new-password">
-    <label class="check"><input type="checkbox" name="admin"> server admin</label> <button type="submit">Add user</button>
+<div class="bar" id="people-filter">
+  <div class="seg" role="group" aria-label="Show"><button type="button" aria-pressed="true" data-kind="">All <small>{{ rows.len() }}</small></button><button type="button" aria-pressed="false" data-kind="person">People <small>{{ people }}</small></button><button type="button" aria-pressed="false" data-kind="team">Teams <small>{{ teams }}</small></button>{% if s.admin %}<button type="button" aria-pressed="false" data-kind="token">Tokens <small>{{ tokens }}</small></button>{% endif %}</div>
+  <input class="filter" type="search" placeholder="Filter by name" aria-label="Filter by name">
+</div>
+<table class="table people">
+  <thead><tr><th>Name</th><th>Kind</th><th>Can</th>{% if s.admin %}<th class="hide-s">Last seen</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for r in rows %}<tr data-kind="{{ r.kind }}" data-name="{{ r.name }}">
+    <td>{% if r.subject.is_empty() %}<span class="name">{{ r.name }}</span>{% else %}<button type="button" class="name" data-drawer="who" hx-get="/people/rights?subject={{ r.subject|urlencode }}" hx-target="#who-body">{{ r.name }}</button>{% endif %}{% if !r.sub.is_empty() %}<span class="sub">{{ r.sub }}</span>{% endif %}</td>
+    <td>{{ r.kind_words }}</td><td>{{ r.can }}</td>{% if s.admin %}<td class="hide-s">{{ r.seen }}{% if !r.note.is_empty() %} <span class="kind">{{ r.note }}</span>{% endif %}</td>{% endif %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if rows.len() == 1 && !s.admin %}<p class="empty-hint">You are in no team. A server admin puts people in teams.</p>{% endif %}
+{% if s.admin %}
+<h2 class="sec">Rights on every repository</h2>
+<p class="empty-hint">What these give counts in each repository, as if given there. Server admins can do everything already.</p>
+{% if !global.is_empty() %}<table class="table">
+  <thead><tr><th>Who</th><th>Can</th><th></th></tr></thead>
+  <tbody>{% for g in global %}<tr><td>{{ g.subject }}</td><td>{{ g.role }}</td><td class="num"><button class="btn small danger" type="button" hx-post="/c/r/*/grants/{{ g.subject|urlencode }}/delete" hx-target="#people-result" hx-confirm="Take away what {{ g.subject }} is given on every repository?">Take away</button></td></tr>{% endfor %}</tbody>
+</table>{% endif %}
+{% if grantable.is_empty() %}<p class="empty-hint">Add a person or a team first.</p>{% else %}
+<form class="bar" hx-post="/c/r/*/grants" hx-target="#people-result">
+  <select class="filter" name="subject" aria-label="Who">{% for g in grantable %}<option>{{ g }}</option>{% endfor %}</select>
+  <select class="filter" name="role" aria-label="Can"><option value="read">Read</option><option value="write">Upload</option><option value="admin">Manage</option></select>
+  <button class="btn" type="submit">Give on every repository</button>
+</form>{% endif %}
+{% endif %}
+<aside class="drawer" id="who" role="dialog" aria-modal="true" aria-label="What they can do">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <div id="who-body" data-body></div>
+</aside>
+<aside class="drawer" id="token-new" role="dialog" aria-modal="true" aria-label="Make a token">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Make a token</h2>
+  <p class="lead">A token is a password for programs: apt, CI, the pkgpod command. It is yours, and can do no more than you can. Give it only what it needs.</p>
+  <form class="tok-form" hx-post="/c/tokens" hx-target="#token-made">
+    <label for="tok-name"><b>Name</b></label>
+    <input class="in" id="tok-name" name="name" required placeholder="ci, laptop apt" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label for="tok-role"><b>It can, at most</b></label>
+    <select class="in" id="tok-role" name="role"><option value="read">Read</option><option value="write">Upload</option><option value="admin">Manage</option></select>
+    <label for="tok-days"><b>Expires in days</b></label>
+    <input class="in num" id="tok-days" type="number" name="expires_days" placeholder="never" min="1">
+    <fieldset><legend><b>Repositories</b></legend>{% if repos.is_empty() %}<span class="kind">None yet.</span>{% endif %}
+      <div class="tok-repos">{% for r in repos %}<label><input type="checkbox" name="repos" value="{{ r }}"> {{ r }}</label>{% endfor %}</div>
+      <p class="empty-hint">None ticked: every one you may use, now and later.</p></fieldset>
+    <button class="btn primary" type="submit">Make a token</button>
   </form>
-  </div>
+  <div id="token-made"></div>
+  <p class="empty-hint">Your tokens are listed in <a href="/account#tokens">My tokens</a>.</p>
+</aside>
+{% if s.admin %}
+<div class="modal" id="invite" role="dialog" aria-modal="true" aria-labelledby="invite-h">
+  <h2 id="invite-h">Invite a person</h2>
+  <p class="empty-hint">They sign in with this name and password. Tell them the password yourself; they can change it under My account.</p>
+  <form hx-post="/c/users" hx-target="#invite-result">
+    <label for="inv-name"><b>Name</b></label>
+    <input class="in" id="inv-name" name="name" required autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label for="inv-pw"><b>Password</b></label>
+    <input class="in" id="inv-pw" type="password" name="password" required minlength="8" autocomplete="new-password">
+    <label class="tick"><input type="checkbox" name="admin"> Server admin: can do everything</label>
+    <div id="invite-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Invite</button></div>
+  </form>
 </div>
-{% include "team_card.html" %}
-<div class="card">
-  <div class="card-head"><h2>Rights on every repository (*)</h2></div>
-  {% if global.is_empty() %}<p class="empty">None.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Who</th><th>Role</th><th></th></tr></thead><tbody>
-  {% for g in global %}<tr><td>{{ g.subject }}</td><td>{{ g.role }}</td><td class="acts"><button class="link danger" hx-post="/c/r/*/grants/{{ g.subject|urlencode }}/delete" hx-target="#people-result">remove</button></td></tr>{% endfor %}
-  </tbody></table></div>
-  {% endif %}
-  <div class="card-body">
-  {% if !grantable %}<p class="muted small">Server admins may do everything already; add a user or a team to grant rights to.</p>{% else %}
-  <form class="inline" hx-post="/c/r/*/grants" hx-target="#people-result">
-    <select name="subject">{% for u in users %}{% if !u.admin %}<option value="user:{{ u.name }}">user {{ u.name }}</option>{% endif %}{% endfor %}{% for t in teams %}<option value="team:{{ t.name }}">team {{ t.name }}</option>{% endfor %}</select>
-    <select name="role"><option>read</option><option>write</option><option>admin</option></select>
-    <button type="submit">Grant on *</button>
-  </form>{% endif %}
-  </div>
+<div class="modal" id="team-new" role="dialog" aria-modal="true" aria-labelledby="team-new-h">
+  <h2 id="team-new-h">Add a team</h2>
+  <p class="empty-hint">A team's admins add people to it and take them out. Repositories' admins give it rights.</p>
+  <form hx-post="/c/teams" hx-target="#team-new-result">
+    <label for="team-name"><b>Name</b></label>
+    <input class="in" id="team-name" name="name" required autocomplete="off" autocapitalize="off" spellcheck="false">
+    <label for="team-admin"><b>Its first admin</b></label>
+    <select class="in" id="team-admin" name="admin"><option value="">None yet</option>{% for u in users %}<option>{{ u }}</option>{% endfor %}</select>
+    <div id="team-new-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Add the team</button></div>
+  </form>
 </div>
+{% endif %}
 {% endblock %}

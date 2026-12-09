@@ -1,174 +1,679 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Users and teams.
+//! People: users, teams and tokens, and what each can do.
+//!
+//! A server admin sees everyone, every team and every token, and
+//! changes them. An admin of a team sees their teams and the people in
+//! them, and adds or takes out members; anyone else sees the teams they
+//! are in. What someone can do is told per repository, as it is
+//! enforced ([`Auth::role`](crate::auth::Auth::role)), and of the
+//! repositories the viewer may read alone.
+
+use pkgpod_engine::RepoInfo;
+use pkgpod_proto::Visibility;
 
 use super::*;
+use crate::auth::{Grant, Scope, Team, TokenInfo, User};
 
-// ---- people ----
+// ---- what someone can do ----
 
-pub struct UserRow {
-    pub name: String,
-    pub admin: bool,
-    pub disabled: bool,
-    pub created: String,
-    /// Repositories the user may use, with the role (as enforced).
-    pub repos: Vec<(String, String)>,
+/// Whose rights are asked: a user, a team, or a token (of its user).
+#[derive(Debug, Clone)]
+pub(crate) enum Subject {
+    User(User),
+    Team(Team),
+    Token(TokenInfo, User),
 }
 
-pub struct TeamRow {
+impl Subject {
+    /// `user:<name>`, `team:<name>` or `token:<id>`, as it is.
+    pub(crate) fn find(app: &App, key: &str) -> Result<Subject> {
+        let bad = || Error::Invalid(format!("no one is {key:?}: user:, team: or token:"));
+        let (k, v) = key.split_once(':').ok_or_else(bad)?;
+        Ok(match k {
+            "user" => Subject::User(app.auth.user(v)?),
+            "team" => Subject::Team(app.auth.team(v)?),
+            "token" => {
+                let id: i64 = v.parse().map_err(|_| bad())?;
+                let t = app
+                    .auth
+                    .tokens(None)?
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .ok_or_else(|| Error::NotFound(format!("no token {id}")))?;
+                let u = app.auth.user(&t.user)?;
+                Subject::Token(t, u)
+            }
+            _ => return Err(bad()),
+        })
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Subject::User(u) => &u.name,
+            Subject::Team(t) => &t.name,
+            Subject::Token(t, _) => &t.name,
+        }
+    }
+}
+
+/// A repository and what the subject can do there, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RightRow {
+    pub repo: String,
+    /// Manage, Upload, Read or Nothing.
+    pub can: &'static str,
+    pub because: String,
+}
+
+/// A role in the words People uses.
+pub(crate) fn can_words(role: Option<Role>) -> &'static str {
+    match role {
+        Some(Role::Admin) => "Manage",
+        Some(Role::Write) => "Upload",
+        Some(Role::Read) => "Read",
+        None => "Nothing",
+    }
+}
+
+/// What `who` can do on each of `repos` (with their effective
+/// visibilities), as it is enforced, and why: [`access_rows`] turned
+/// round, from one subject to every repository. A team can do what its
+/// grants give its members.
+pub(crate) fn rights_of(
+    app: &App,
+    who: &Subject,
+    repos: &[(RepoInfo, Visibility)],
+) -> Result<Vec<RightRow>> {
+    // The grants that give the most first, a repository's own before
+    // one on every repository.
+    let mut grants = app.auth.grants(None)?;
+    grants.sort_by_key(|g| (std::cmp::Reverse(g.role), g.repo == "*"));
+    let teams = app.auth.teams()?;
+    let (user, scope) = match who {
+        Subject::User(u) => (Some(u), None),
+        Subject::Token(t, u) => (
+            Some(u),
+            Some(Scope {
+                repos: t.repos.clone(),
+                role: t.role,
+                exchanged: t.kind == "trust",
+                expires: t.expires,
+                ..Default::default()
+            }),
+        ),
+        Subject::Team(_) => (None, None),
+    };
+    let in_teams: Vec<&str> = match user {
+        Some(u) => teams
+            .iter()
+            .filter(|t| t.members.contains(&u.name))
+            .map(|t| t.name.as_str())
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (r, vis) in repos {
+        let here = |g: &&Grant| g.repo == r.name || g.repo == "*";
+        let mut why: Vec<String> = Vec::new();
+        let role = match (who, user) {
+            (Subject::Team(t), _) => {
+                let subject = format!("team:{}", t.name);
+                let mine: Vec<&Grant> = grants
+                    .iter()
+                    .filter(here)
+                    .filter(|g| g.subject == subject)
+                    .collect();
+                for g in &mine {
+                    why.push(grant_words(g, None));
+                }
+                mine.iter().map(|g| g.role).max()
+            }
+            (_, Some(u)) => {
+                let caller = Caller {
+                    user: Some(u.clone()),
+                    scope: scope.clone(),
+                };
+                let role = if u.disabled {
+                    None
+                } else {
+                    app.auth.role(&caller, &r.name, *vis)
+                };
+                if u.disabled {
+                    why.push("locked out".into());
+                } else if u.admin {
+                    why.push("server admin".into());
+                }
+                let me = format!("user:{}", u.name);
+                for g in grants.iter().filter(here) {
+                    if g.subject == me {
+                        why.push(grant_words(g, None));
+                    } else if let Some(t) = g.subject.strip_prefix("team:")
+                        && in_teams.contains(&t)
+                    {
+                        why.push(grant_words(g, Some(t)));
+                    }
+                }
+                if !u.disabled && vis.is_public() {
+                    why.push("it is public".into());
+                } else if !u.disabled && *vis == Visibility::Internal {
+                    why.push("it is internal".into());
+                }
+                if let Some(s) = &scope {
+                    if !caller.in_scope(&r.name) {
+                        why = vec!["the token is not for it".into()];
+                    } else if role.is_some() && s.role < Role::Admin {
+                        why.push(format!(
+                            "the token can {} at most",
+                            can_words(Some(s.role)).to_lowercase()
+                        ));
+                    }
+                }
+                role
+            }
+            (_, None) => None,
+        };
+        out.push(RightRow {
+            repo: r.name.clone(),
+            can: can_words(role),
+            because: why.join("; "),
+        });
+    }
+    Ok(out)
+}
+
+/// Why a grant counts: what it gives, here or on every repository, and
+/// through which team.
+fn grant_words(g: &Grant, team: Option<&str>) -> String {
+    let can = can_words(Some(g.role));
+    let on = if g.repo == "*" {
+        "on every repository"
+    } else {
+        "given here"
+    };
+    match team {
+        Some(t) => format!("{can} {on}, team {t}"),
+        None => format!("{can} {on}"),
+    }
+}
+
+/// What `rows` come to, in a few words: the most they give and where
+/// ("Upload to acme, hello", "Read everything"), and how many
+/// repositories they give less.
+pub(crate) fn can_summary(rows: &[RightRow]) -> String {
+    let rank = |c: &str| match c {
+        "Manage" => 3,
+        "Upload" => 2,
+        "Read" => 1,
+        _ => 0,
+    };
+    let Some(top) = rows.iter().map(|r| rank(r.can)).max().filter(|t| *t > 0) else {
+        return "Nothing".into();
+    };
+    let at: Vec<&str> = rows
+        .iter()
+        .filter(|r| rank(r.can) == top)
+        .map(|r| r.repo.as_str())
+        .collect();
+    let verb = match top {
+        3 => "Manage",
+        2 => "Upload to",
+        _ => "Read",
+    };
+    let less = rows
+        .iter()
+        .filter(|r| (1..top).contains(&rank(r.can)))
+        .count();
+    let what = if at.len() == rows.len() && rows.len() > 2 {
+        format!("{verb} everything")
+    } else if at.len() <= 2 {
+        format!("{verb} {}", at.join(", "))
+    } else {
+        format!("{verb} {} repositories", at.len())
+    };
+    match less {
+        0 => what,
+        n => format!("{what}; read {n} more"),
+    }
+}
+
+/// The repositories the viewer may read, with their visibilities, by
+/// name: what People tells of, so that it names none the viewer is not
+/// shown.
+fn readable(app: &App, viewer: &Caller) -> Result<Vec<(RepoInfo, Visibility)>> {
+    let mut v: Vec<(RepoInfo, Visibility)> = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|r| viewer.is_admin() || crate::serving::role(app, viewer, r).is_some())
+        .map(|r| {
+            let vis = crate::serving::visibility(app, &r);
+            (r, vis)
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    Ok(v)
+}
+
+// ---- the page ----
+
+pub struct PersonRow {
+    /// person, team or token: the filter's.
+    pub kind: &'static str,
     pub name: String,
-    /// Its members, and whether each is an admin of it.
-    pub members: Vec<(String, bool)>,
-    /// Whether the viewer changes its members: a server admin, or one
-    /// of its admins.
-    pub manage: bool,
-    /// What it reaches (to those who manage it): a repository, or `*`,
-    /// and the role.
-    pub reaches: Vec<(String, String)>,
+    pub sub: String,
+    pub kind_words: String,
+    pub can: String,
+    pub seen: String,
+    pub note: String,
+    /// What opens its drawer (`user:ann`); none when the viewer may
+    /// not open it.
+    pub subject: String,
 }
 
 #[derive(Template)]
 #[template(path = "people.html")]
 pub(crate) struct PeoplePage {
     pub(crate) s: Shell,
-    /// Someone to grant rights on * to: a user not a server admin, a team.
-    pub(crate) grantable: bool,
-    pub(crate) users: Vec<UserRow>,
-    pub(crate) teams: Vec<TeamRow>,
-    /// Users to add to a team, picked from a list (a server admin's).
-    pub(crate) pick: Vec<String>,
+    pub(crate) rows: Vec<PersonRow>,
+    pub(crate) people: usize,
+    pub(crate) teams: usize,
+    pub(crate) tokens: usize,
+    /// Rights on every repository (a server admin's).
     pub(crate) global: Vec<GrantRow>,
+    /// Who rights on every repository may be given to.
+    pub(crate) grantable: Vec<String>,
+    /// Users who may be a new team's first admin.
+    pub(crate) users: Vec<String>,
+    /// Repositories a new token can be limited to.
+    pub(crate) repos: Vec<String>,
 }
 
-/// The teams of a user who is not a server admin: theirs, and the
-/// buttons of those they are an admin of.
-#[derive(Template)]
-#[template(path = "teams.html")]
-pub(crate) struct TeamsPage {
-    pub(crate) s: Shell,
-    pub(crate) teams: Vec<TeamRow>,
-    /// None: a team admin names the user to add (the list of users is
-    /// the server admins').
-    pub(crate) pick: Vec<String>,
-}
-
-/// The rows of `teams`, as the viewer `me` sees them (all managed by a
-/// server admin, None).
-fn team_rows(app: &App, teams: Vec<crate::auth::Team>, me: Option<&str>) -> Result<Vec<TeamRow>> {
-    teams
-        .into_iter()
-        .map(|t| {
-            let manage = me.is_none_or(|me| t.admins.iter().any(|a| a == me));
-            let reaches = if manage {
-                app.auth
-                    .team_grants(&t.name)?
-                    .into_iter()
-                    .map(|g| (g.repo, g.role.as_str().to_string()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Ok(TeamRow {
-                members: t
-                    .members
-                    .iter()
-                    .map(|m| (m.clone(), t.admins.contains(m)))
-                    .collect(),
-                name: t.name,
-                manage,
-                reaches,
-            })
-        })
-        .collect()
-}
-
-/// The teams page: a server admin's is Users & teams.
-pub(crate) async fn teams_page(st: St, v: Viewer) -> Response {
-    if v.caller.is_admin() {
-        return Redirect::to("/admin/people").into_response();
-    }
-    let s = v.shell("teams").await;
-    page(s, teams_page_of(st, v).await)
-}
-
-async fn teams_page_of(State(app): St, v: Viewer) -> Result<Response> {
-    let me = v.s.user.clone();
-    let teams = api::blocking(&app, move |app| {
-        let mine: Vec<_> = app
-            .auth
-            .teams()?
-            .into_iter()
-            .filter(|t| t.members.contains(&me))
-            .collect();
-        team_rows(app, mine, Some(&me))
-    })
-    .await?;
-    Ok(render(&TeamsPage {
-        s: v.shell("teams").await,
-        teams,
-        pick: Vec::new(),
-    }))
+/// Users & teams and Teams are People now.
+pub(crate) async fn teams_page() -> Redirect {
+    Redirect::to("/people")
 }
 
 pub(crate) async fn people_page(st: St, v: Viewer) -> Response {
     let s = v.shell("people").await;
-    page(s, people_page_of(st, v).await)
+    page(s.clone(), people_page_of(st, v, s).await)
 }
 
-async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
-    app.require_admin(&v.caller)?;
-    // Users, what each may use, teams and grants on every repository,
-    // read on a blocking thread.
-    let (users, teams, global) = api::blocking(&app, |app| {
-        let all = app.engine.repos()?;
-        let users: Vec<UserRow> = app
+/// A user's row: what they are, what they can do (of `repos`), when
+/// they last signed in (`seen`, a server admin's), and whether the
+/// viewer opens it (`open`).
+fn person_row(
+    app: &App,
+    u: &User,
+    teams: &[Team],
+    repos: &[(RepoInfo, Visibility)],
+    seen: String,
+    me: &str,
+    open: bool,
+) -> Result<PersonRow> {
+    let rights = rights_of(app, &Subject::User(u.clone()), repos)?;
+    let theirs: Vec<&str> = teams
+        .iter()
+        .filter(|t| t.members.contains(&u.name))
+        .map(|t| t.name.as_str())
+        .collect();
+    let mut kind = "Person".to_string();
+    if u.admin {
+        kind.push_str(", server admin");
+    }
+    if !theirs.is_empty() {
+        kind.push_str(&format!(", in {}", theirs.join(", ")));
+    }
+    if u.disabled {
+        kind.push_str(", locked out");
+    }
+    Ok(PersonRow {
+        kind: "person",
+        name: u.name.clone(),
+        sub: if u.name == me {
+            "you".into()
+        } else {
+            String::new()
+        },
+        kind_words: kind,
+        can: if u.admin && !u.disabled {
+            "Everything".into()
+        } else {
+            can_summary(&rights)
+        },
+        seen,
+        note: String::new(),
+        subject: if open {
+            format!("user:{}", u.name)
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// A token's row (a server admin's).
+fn token_row(
+    app: &App,
+    t: TokenInfo,
+    repos: &[(RepoInfo, Visibility)],
+    now: i64,
+) -> Result<PersonRow> {
+    let u = app.auth.user(&t.user)?;
+    let all = u.admin && t.repos.is_empty() && t.role == Role::Admin;
+    let can = if all {
+        "Everything".into()
+    } else {
+        can_summary(&rights_of(app, &Subject::Token(t.clone(), u), repos)?)
+    };
+    Ok(PersonRow {
+        kind: "token",
+        name: t.name.clone(),
+        sub: format!("of {}", t.user),
+        kind_words: match t.kind.as_str() {
+            "login" => "Token, from pkgpod login".into(),
+            "trust" => "Token, given to a CI job".into(),
+            _ => "Token".into(),
+        },
+        can,
+        seen: t
+            .used
+            .map(|u| super::since(u, now))
+            .unwrap_or_else(|| "never used".into()),
+        note: match t.expires {
+            Some(e) if e <= now => "expired".into(),
+            Some(e) => format!("expires in {} days", (e - now + 86399) / 86400),
+            None => String::new(),
+        },
+        subject: format!("token:{}", t.id),
+    })
+}
+
+async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response> {
+    let c = v.caller.clone();
+    let me = s.user.clone();
+    let page = api::blocking(&app, move |app| {
+        let admin = c.is_admin();
+        let now = pkgpod_base::now();
+        let repos = readable(app, &c)?;
+        // The teams the viewer is shown: all, or those they are in.
+        let teams: Vec<Team> = app
+            .auth
+            .teams()?
+            .into_iter()
+            .filter(|t| admin || t.members.contains(&me))
+            .collect();
+        let leads = |name: &str| {
+            teams
+                .iter()
+                .any(|t| t.admins.contains(&me) && t.members.iter().any(|m| m == name))
+        };
+        let users: Vec<User> = app
             .auth
             .users()?
             .into_iter()
-            .map(|u| UserRow {
-                repos: if u.admin {
-                    Vec::new()
-                } else {
-                    let caller = Caller {
-                        user: Some(u.clone()),
-                        scope: None,
-                    };
-                    all.iter()
-                        .filter_map(|r| {
-                            app.auth
-                                .role(&caller, &r.name, pkgpod_proto::Visibility::Private)
-                                .map(|role| (r.name.clone(), role.as_str().to_string()))
-                        })
-                        .collect()
+            .filter(|u| admin || u.name == me || teams.iter().any(|t| t.members.contains(&u.name)))
+            .collect();
+        let names: Vec<&str> = users.iter().map(|u| u.name.as_str()).collect();
+        let seen = if admin {
+            app.auth.last_logins(&names)?
+        } else {
+            HashMap::new()
+        };
+        let mut rows = Vec::new();
+        for u in &users {
+            let last = match seen.get(&u.name) {
+                Some(t) => super::since(*t, now),
+                None if admin => "never".into(),
+                None => String::new(),
+            };
+            let open = admin || u.name == me || leads(&u.name);
+            rows.push(person_row(app, u, &teams, &repos, last, &me, open)?);
+        }
+        for t in &teams {
+            let lead = admin || t.admins.contains(&me);
+            rows.push(PersonRow {
+                kind: "team",
+                name: t.name.clone(),
+                sub: match t.admins.len() {
+                    0 => String::new(),
+                    _ => format!("run by {}", t.admins.join(", ")),
                 },
-                name: u.name,
-                admin: u.admin,
-                disabled: u.disabled,
-                created: when(Some(u.created)),
-            })
-            .collect();
-        let teams = team_rows(app, app.auth.teams()?, None)?;
-        let global: Vec<GrantRow> = app
-            .auth
-            .grants(Some("*"))?
-            .into_iter()
-            .map(|g| GrantRow {
-                subject: g.subject,
-                role: g.role.as_str().into(),
-            })
-            .collect();
-        Ok((users, teams, global))
+                kind_words: format!(
+                    "Team of {}{}",
+                    t.members.len(),
+                    if t.members.contains(&me) {
+                        ", yours"
+                    } else {
+                        ""
+                    }
+                ),
+                can: if lead {
+                    can_summary(&rights_of(app, &Subject::Team(t.clone()), &repos)?)
+                } else {
+                    String::new()
+                },
+                seen: String::new(),
+                note: String::new(),
+                subject: if lead {
+                    format!("team:{}", t.name)
+                } else {
+                    String::new()
+                },
+            });
+        }
+        let (mut global, mut grantable, mut pick) = (Vec::new(), Vec::new(), Vec::new());
+        if admin {
+            for t in app.auth.tokens(None)? {
+                rows.push(token_row(app, t, &repos, now)?);
+            }
+            global = app
+                .auth
+                .grants(Some("*"))?
+                .into_iter()
+                .map(|g| GrantRow {
+                    subject: g.subject,
+                    role: g.role.as_str().into(),
+                })
+                .collect();
+            grantable = users
+                .iter()
+                .filter(|u| !u.admin)
+                .map(|u| format!("user:{}", u.name))
+                .chain(teams.iter().map(|t| format!("team:{}", t.name)))
+                .collect();
+            pick = users.iter().map(|u| u.name.clone()).collect();
+        }
+        let mine = repos.iter().map(|(r, _)| r.name.clone()).collect();
+        Ok((rows, global, grantable, pick, mine))
     })
     .await?;
+    let (rows, global, grantable, users, repos) = page;
+    let count = |k: &str| rows.iter().filter(|r: &&PersonRow| r.kind == k).count();
     Ok(render(&PeoplePage {
-        s: v.shell("people").await,
-        grantable: users.iter().any(|u: &UserRow| !u.admin) || !teams.is_empty(),
-        pick: users.iter().map(|u| u.name.clone()).collect(),
-        users,
-        teams,
+        people: count("person"),
+        teams: count("team"),
+        tokens: count("token"),
+        s,
+        rows,
         global,
+        grantable,
+        users,
+        repos,
     }))
 }
+
+// ---- the drawer: what someone can do ----
+
+#[derive(Deserialize)]
+pub(crate) struct RightsQ {
+    #[serde(default)]
+    pub(crate) subject: String,
+}
+
+pub struct MemberRow {
+    pub name: String,
+    pub admin: bool,
+}
+
+#[derive(Template)]
+#[template(path = "people_rights.html")]
+pub(crate) struct RightsPart {
+    pub(crate) name: String,
+    /// user, team or token.
+    pub(crate) kind: &'static str,
+    pub(crate) lead: String,
+    pub(crate) rows: Vec<RightRow>,
+    /// Some repositories are left out: the viewer may not read them.
+    pub(crate) hidden: bool,
+    /// A server admin's: change the person (not themselves).
+    pub(crate) manage_user: bool,
+    /// The viewer's own: their password and tokens are on My account.
+    pub(crate) is_me: bool,
+    pub(crate) disabled: bool,
+    pub(crate) user_admin: bool,
+    /// The person's teams the viewer changes, and whether the person
+    /// leads each.
+    pub(crate) in_teams: Vec<MemberRow>,
+    /// Teams the person may be put in (a server admin's).
+    pub(crate) other_teams: Vec<String>,
+    /// A team's members.
+    pub(crate) members: Vec<MemberRow>,
+    /// The viewer is a server admin.
+    pub(crate) admin: bool,
+    /// Users to put in the team, from a list (a server admin's; a
+    /// team's admin names them).
+    pub(crate) pick: Vec<String>,
+    pub(crate) token_id: i64,
+}
+
+/// What a user, a team or a token can do, for People's drawer: to a
+/// server admin, of anyone; to anyone else, of themselves, their own
+/// tokens, and the teams they lead and the people in them.
+pub(crate) async fn rights_part(State(app): St, v: Viewer, Query(q): Query<RightsQ>) -> Response {
+    let c = v.caller.clone();
+    let me = v.s.user.clone();
+    let part = api::blocking(&app, move |app| rights_part_of(app, &c, &me, &q.subject)).await;
+    match part {
+        Ok(p) => render(&p),
+        Err(e) => err_part(e),
+    }
+}
+
+fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<RightsPart> {
+    let admin = c.is_admin();
+    let who = Subject::find(app, subject)?;
+    let teams = app.auth.teams()?;
+    let leads = |t: &Team| admin || t.admins.iter().any(|a| a == me);
+    let may = admin
+        || match &who {
+            Subject::User(u) => {
+                u.name == me
+                    || teams
+                        .iter()
+                        .any(|t| leads(t) && t.members.contains(&u.name))
+            }
+            Subject::Team(t) => leads(t),
+            Subject::Token(t, _) => t.user == me,
+        };
+    if !may {
+        return Err(Error::Forbidden(format!(
+            "you may not see what {} can do",
+            who.name()
+        )));
+    }
+    let repos = readable(app, c)?;
+    let hidden = !admin && app.engine.repos()?.len() > repos.len();
+    let mut rows = rights_of(app, &who, &repos)?;
+    // What gives something first, each by name.
+    rows.sort_by_key(|r| r.can == "Nothing");
+    let mut part = RightsPart {
+        name: who.name().to_string(),
+        kind: "user",
+        lead: String::new(),
+        rows,
+        hidden,
+        manage_user: false,
+        is_me: false,
+        disabled: false,
+        user_admin: false,
+        in_teams: Vec::new(),
+        other_teams: Vec::new(),
+        members: Vec::new(),
+        admin,
+        pick: Vec::new(),
+        token_id: 0,
+    };
+    match &who {
+        Subject::User(u) => {
+            part.lead = match (u.admin, u.disabled) {
+                (_, true) => "Locked out: they cannot sign in.".into(),
+                (true, _) => "A server admin: they can do everything.".into(),
+                _ => "A person.".into(),
+            };
+            part.manage_user = admin && u.name != me;
+            part.is_me = u.name == me;
+            part.disabled = u.disabled;
+            part.user_admin = u.admin;
+            for t in &teams {
+                if t.members.contains(&u.name) {
+                    if leads(t) {
+                        part.in_teams.push(MemberRow {
+                            name: t.name.clone(),
+                            admin: t.admins.contains(&u.name),
+                        });
+                    }
+                } else if admin {
+                    part.other_teams.push(t.name.clone());
+                }
+            }
+        }
+        Subject::Team(t) => {
+            part.kind = "team";
+            part.lead = format!(
+                "A team of {}. Its members can do what it is given.",
+                t.members.len()
+            );
+            part.members = t
+                .members
+                .iter()
+                .map(|m| MemberRow {
+                    name: m.clone(),
+                    admin: t.admins.contains(m),
+                })
+                .collect();
+            if admin {
+                part.pick = app
+                    .auth
+                    .users()?
+                    .into_iter()
+                    .filter(|u| !t.members.contains(&u.name))
+                    .map(|u| u.name)
+                    .collect();
+            }
+        }
+        Subject::Token(t, _) => {
+            part.kind = "token";
+            part.token_id = t.id;
+            let repos = if t.repos.is_empty() {
+                "every repository its user may use".to_string()
+            } else {
+                t.repos.join(", ")
+            };
+            let until = match t.expires {
+                Some(e) => format!(", until {}", when(Some(e))),
+                None => String::new(),
+            };
+            part.lead = format!(
+                "A token of {}, for {repos}: it can {} at most{until}.",
+                t.user,
+                can_words(Some(t.role)).to_lowercase(),
+            );
+        }
+    }
+    Ok(part)
+}
+
+// ---- changes ----
 
 pub(crate) fn refresh() -> Response {
     let mut r = StatusCode::NO_CONTENT.into_response();
@@ -268,5 +773,171 @@ pub(crate) async fn member(
     match r {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pkgpod_engine::Kind;
+
+    use super::*;
+    use crate::auth::{ChangedBy, MemberChange};
+    use crate::serving::proxy::tests::app;
+    use crate::serving::status::tests::repo;
+
+    type Row = (String, &'static str, String);
+
+    fn want(v: &[(&str, &'static str, &str)]) -> Vec<Row> {
+        v.iter()
+            .map(|(r, c, b)| (r.to_string(), *c, b.to_string()))
+            .collect()
+    }
+
+    /// What each can do, per repository, and why, as it is enforced: a
+    /// grant here, one on every repository, a team's, a repository's
+    /// visibility; a server admin everything, one locked out nothing; a
+    /// token what its user can within its own limits; a team what its
+    /// grants give. Of the repositories the viewer may read alone, and
+    /// only of those they may be told of.
+    #[test]
+    fn rights_per_repository_and_why() {
+        let (_d, app) = app();
+        repo(&app, "acme", Kind::Hosted, json!({}));
+        repo(&app, "hello", Kind::Hosted, json!({"visibility": "public"}));
+        repo(
+            &app,
+            "inner",
+            Kind::Hosted,
+            json!({"visibility": "internal"}),
+        );
+        repo(&app, "secret", Kind::Hosted, json!({}));
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        let ops = app.auth.create_user("ops", "ops-password", true).unwrap();
+        let lead = app
+            .auth
+            .create_user("lead", "lead-password", false)
+            .unwrap();
+        app.auth.create_team("web", Some("lead")).unwrap();
+        let join = MemberChange::Join;
+        app.auth
+            .change_member("web", "dev", join, ChangedBy::ServerAdmin)
+            .unwrap();
+        app.auth.grant("acme", "team:web", Role::Write).unwrap();
+        app.auth.grant("*", "user:dev", Role::Read).unwrap();
+        app.auth.grant("hello", "user:dev", Role::Admin).unwrap();
+        app.auth.grant("secret", "user:dev", Role::Write).unwrap();
+        let caller = |u: &User| Caller {
+            user: Some(u.clone()),
+            scope: None,
+        };
+        let repos = readable(&app, &caller(&ops)).unwrap();
+        let rows = |who: &Subject| -> Vec<Row> {
+            rights_of(&app, who, &repos)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.repo, r.can, r.because))
+                .collect()
+        };
+        assert_eq!(
+            rows(&Subject::User(dev.clone())),
+            want(&[
+                (
+                    "acme",
+                    "Upload",
+                    "Upload given here, team web; Read on every repository"
+                ),
+                (
+                    "hello",
+                    "Manage",
+                    "Manage given here; Read on every repository; it is public"
+                ),
+                ("inner", "Read", "Read on every repository; it is internal"),
+                (
+                    "secret",
+                    "Upload",
+                    "Upload given here; Read on every repository"
+                ),
+            ])
+        );
+        let all = rows(&Subject::User(ops.clone()));
+        assert!(
+            all.iter()
+                .all(|(_, c, b)| *c == "Manage" && b.starts_with("server admin")),
+            "{all:?}"
+        );
+        assert_eq!(
+            rows(&Subject::Team(app.auth.team("web").unwrap())),
+            want(&[
+                ("acme", "Upload", "Upload given here"),
+                ("hello", "Nothing", ""),
+                ("inner", "Nothing", ""),
+                ("secret", "Nothing", ""),
+            ])
+        );
+        // A token for acme alone, read at most.
+        let t = TokenInfo {
+            id: 1,
+            user: "dev".into(),
+            name: "ci".into(),
+            kind: "user".into(),
+            repos: vec!["acme".into()],
+            role: Role::Read,
+            expires: None,
+            created: 0,
+            used: None,
+        };
+        let tok = rows(&Subject::Token(t, dev.clone()));
+        assert_eq!(tok[0].1, "Read");
+        assert!(tok[0].2.ends_with("the token can read at most"), "{tok:?}");
+        // hello is public: anyone reads it, a token not for it too.
+        assert_eq!(tok[1].1, "Read");
+        assert_eq!(tok[1].2, "the token is not for it");
+        assert_eq!(
+            tok[2],
+            ("inner".into(), "Nothing", "the token is not for it".into())
+        );
+        let mut locked = dev.clone();
+        locked.disabled = true;
+        let gone = rows(&Subject::User(locked));
+        assert!(
+            gone.iter()
+                .all(|(_, c, b)| *c == "Nothing" && b.starts_with("locked out")),
+            "{gone:?}"
+        );
+        // The team's admin is told of what dev can do where the admin
+        // may read; of the team they lead; of no one else.
+        let part = rights_part_of(&app, &caller(&lead), "lead", "user:dev").unwrap();
+        let shown: Vec<&str> = part.rows.iter().map(|r| r.repo.as_str()).collect();
+        assert_eq!(shown, ["acme", "hello", "inner"]);
+        assert!(part.hidden);
+        assert!(rights_part_of(&app, &caller(&lead), "lead", "team:web").is_ok());
+        for other in ["user:ops", "token:1"] {
+            let e = rights_part_of(&app, &caller(&lead), "lead", other).err();
+            assert!(e.is_some_and(|e| e.status().as_u16() >= 400), "{other}");
+        }
+        let e = rights_part_of(&app, &caller(&dev), "dev", "team:web").err();
+        assert_eq!(e.map(|e| e.status().as_u16()), Some(403));
+    }
+
+    #[test]
+    fn what_rights_come_to_in_words() {
+        let row = |repo: &str, can: &'static str| RightRow {
+            repo: repo.into(),
+            can,
+            because: String::new(),
+        };
+        assert_eq!(can_summary(&[]), "Nothing");
+        assert_eq!(can_summary(&[row("a", "Nothing")]), "Nothing");
+        let v = [row("a", "Upload"), row("b", "Upload"), row("c", "Read")];
+        assert_eq!(can_summary(&v), "Upload to a, b; read 1 more");
+        let v = [row("a", "Read"), row("b", "Read"), row("c", "Read")];
+        assert_eq!(can_summary(&v), "Read everything");
+        let v = [
+            row("a", "Manage"),
+            row("b", "Manage"),
+            row("c", "Manage"),
+            row("d", "Nothing"),
+        ];
+        assert_eq!(can_summary(&v), "Manage 3 repositories");
     }
 }

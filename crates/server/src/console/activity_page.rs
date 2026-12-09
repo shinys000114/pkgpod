@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Activity: what runs now, what comes in the next day, and what
+//! happened, of what the viewer may see.
+//!
+//! A server admin sees everything: every job, the whole audit log, sign
+//! ins too. Anyone else sees the repositories they may read: their jobs
+//! as a repository's jobs are shown ([`crate::jobs::Job::shown_to`]),
+//! and what was done to those they may change as their own Activity
+//! shows it ([`api::repo_audit`]); nothing of the server, its people or
+//! its sign-ins.
+
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::jobs::{self, Job};
+
+/// Audit rows a server admin's page reads, the newest.
+const AUDIT_ROWS: usize = 400;
+/// What a repository's changer is shown of each.
+const REPO_ROWS: usize = 100;
+/// Jobs read, the newest.
+const JOB_ROWS: usize = 500;
+/// Lines the page shows at most.
+const SHOWN: usize = 200;
+
+/// The kinds of what happened, the page's What: each line is of one.
+pub(crate) const UPLOADS: &str = "uploads";
+pub(crate) const SYNCS: &str = "syncs";
+pub(crate) const SETTINGS: &str = "settings";
+pub(crate) const SIGNINS: &str = "signins";
+
+/// What, as the page offers it: the key, its words.
+const WHATS: [(&str, &str); 4] = [
+    (UPLOADS, "Uploads and removals"),
+    (SYNCS, "Syncs and jobs"),
+    (SETTINGS, "Settings and rights"),
+    (SIGNINS, "Sign-ins"),
+];
+
+/// What the viewer may see of what happened, rights applied: audit rows
+/// (as the API gives them) and jobs, each job with whether the viewer
+/// may stop it.
+pub(crate) struct Seen {
+    pub(crate) audit: Vec<Value>,
+    pub(crate) jobs: Vec<(Job, bool)>,
+}
+
+/// [`Seen`] of caller `c`. Blocking.
+pub(crate) fn seen(app: &App, c: &Caller) -> Result<Seen> {
+    if c.is_admin() {
+        let jobs = jobs::find(&app.db, &jobs::Filter::default(), JOB_ROWS)?
+            .into_iter()
+            .map(|j| {
+                let stop = !j.repo.is_empty();
+                (j, stop)
+            })
+            .collect();
+        return Ok(Seen {
+            audit: app.auth.audit_log(AUDIT_ROWS)?,
+            jobs,
+        });
+    }
+    let mut mine = HashMap::new();
+    let mut audit = Vec::new();
+    for r in app.engine.repos()? {
+        let Some(role) = crate::serving::role(app, c, &r) else {
+            continue;
+        };
+        if role >= Role::Write {
+            audit.extend(api::repo_audit(app, c, &r, REPO_ROWS)?);
+        }
+        mine.insert(r.name.clone(), (r, role));
+    }
+    let jobs = jobs::find(&app.db, &jobs::Filter::default(), JOB_ROWS)?
+        .into_iter()
+        .filter_map(|j| {
+            let (r, role) = mine.get(&j.repo)?;
+            Some((j.shown_to(app, c, r), *role >= Role::Write))
+        })
+        .collect();
+    Ok(Seen { audit, jobs })
+}
+
+/// A line of what happened: `actor`, then `before`, the repository
+/// (a link, when there is one), then `after`; `more` when opened.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub time: i64,
+    pub t: String,
+    /// Who did it, at the line's start (none for a job's line).
+    pub actor: String,
+    /// Who did it or started the job: the page's Who.
+    pub by: String,
+    pub before: String,
+    pub repo: String,
+    pub after: String,
+    /// Its What ([`WHATS`]).
+    pub what: &'static str,
+    /// The word on its right: upload, removal, sync, settings, ...
+    pub tag: String,
+    pub more: String,
+    pub job: Option<i64>,
+    /// A job that failed.
+    pub bad: bool,
+}
+
+/// The What of an audit row of `action` done to a `kind` of thing
+/// (`audit_kind`), detail `detail`; none for a row the page leaves out:
+/// a job's start and end, which the job's own line says.
+pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static str> {
+    let job_end = matches!(detail, "ok" | "failed" | "cancelled" | "stopped");
+    match action {
+        "sync start" | "import start" => None,
+        "sync" | "import" | "republish" | jobs::CHECK | jobs::BACKUP if job_end => None,
+        "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
+        "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
+        "repo settings" | "repo delete" | "grant" | "revoke" | "label" | "unlabel"
+        | "badge token" => Some(SETTINGS),
+        _ if kind == "repo" => Some(UPLOADS),
+        _ => Some(SETTINGS),
+    }
+}
+
+/// What an audit row's actor did, in words before its target; whether
+/// the target follows (a repository's name is a link instead).
+fn verb(action: &str) -> (&str, bool) {
+    let v = match action {
+        "upload" => "uploaded to",
+        "push" => "pushed to",
+        "publish" => "published to",
+        "delete" => "deleted from",
+        "remove" | "removed" => "removed from",
+        "yank" => "yanked in",
+        "unlist" => "unlisted in",
+        "change" => "changed the contents of",
+        "cleanup" => "cleaned up",
+        "cleanup failed" => "could not clean up",
+        "cleanup held" => "held back a cleanup of",
+        "scrub" => "checked",
+        "sync cancel" => "stopped a sync of",
+        "repo settings" => "changed the settings of",
+        "repo delete" => "deleted",
+        "grant" => "gave rights on",
+        "revoke" => "took rights away on",
+        "label" => "labelled a version of",
+        "unlabel" => "took a label off",
+        "badge token" => "changed the badge token of",
+        "login" => return ("signed in", false),
+        "logout" => return ("signed out", false),
+        "login failed" => "could not sign in as",
+        "login lock" => "locked out",
+        "login unlock" => "let back in",
+        "user create" => "added the user",
+        "user change" => "changed the user",
+        "user delete" => "deleted the user",
+        "password" => "set the password of",
+        "token create" => "made a token for",
+        "token delete" => "deleted a token of",
+        "team create" => "made the team",
+        "team delete" => "deleted the team",
+        "team member" => "changed the members of",
+        "settings" => return ("changed the server's settings", false),
+        "gc" => return ("collected unused files", false),
+        "jobs pruned" => return ("let old jobs go", false),
+        "audit pruned" => return ("let old audit rows go", false),
+        "key import" => "imported the signing key",
+        "key generate" => "made the signing key",
+        "key default" => "made the default signing key",
+        "key delete" => "deleted the signing key",
+        "key rotate" => "began to rotate the signing key",
+        "key rotate cancel" => "stopped the rotation of",
+        "key rotation end" => "ended the rotation of",
+        "storage" => "set the storage",
+        "storage delete" => "deleted the storage",
+        "storage adopt" => "took in the storage",
+        "listener" => "set the listener",
+        "listener delete" => "deleted the listener",
+        "webhook" => "set the webhook",
+        "webhook remove" => "removed the webhook",
+        "trust rule" => "set the trust rule",
+        "trust rule remove" => "removed the trust rule",
+        "trust token" => "was given a token by",
+        "trust pin" => "pinned the trust rule",
+        "host page" => "set the page of",
+        "host page remove" => "removed the page of",
+        a => a,
+    };
+    (v, true)
+}
+
+/// The word on an audit row's right.
+fn tag_of(action: &str, what: &str) -> String {
+    match (what, action) {
+        (UPLOADS, "delete" | "remove" | "removed" | "yank" | "unlist")
+        | (UPLOADS, "cleanup" | "cleanup failed" | "cleanup held") => "removal".into(),
+        (UPLOADS, _) => "upload".into(),
+        (SIGNINS, _) => "sign-in".into(),
+        (SYNCS, "scrub") => "check".into(),
+        (SYNCS, "gc" | "jobs pruned" | "audit pruned") => "upkeep".into(),
+        (SYNCS, _) => "sync".into(),
+        _ => "settings".into(),
+    }
+}
+
+/// A job's kind in words, its first letter as it starts a line.
+fn job_words(kind: &str) -> &str {
+    match kind {
+        jobs::CHECK => "Full check",
+        jobs::BACKUP => "Backup",
+        k => k,
+    }
+}
+
+/// How a job that ended went, in words.
+fn ended_words(state: &str) -> &str {
+    match state {
+        "ok" => "done",
+        "failed" => "failed",
+        "cancelled" => "stopped",
+        "stopped" => "stopped as the server stopped",
+        s => s,
+    }
+}
+
+/// The lines of what happened, of `seen`, the newest first: audit rows
+/// and jobs that ended (a running or queued job is Running now's).
+/// `clock` gives a time's day and time of day.
+pub(crate) fn events(seen: &Seen, clock: &dyn Fn(i64) -> (String, String)) -> Vec<Event> {
+    let mut out = Vec::new();
+    for a in &seen.audit {
+        let (action, kind) = (s(&a["action"]), s(&a["kind"]));
+        let detail = s(&a["detail"]);
+        let Some(what) = what_of(&action, &kind, &detail) else {
+            continue;
+        };
+        let time = a["time"].as_i64().unwrap_or_default();
+        let (before, target) = verb(&action);
+        let (repo, after) = match (kind.as_str(), a["repo"].as_str()) {
+            ("repo", Some(r)) => (r.to_string(), String::new()),
+            _ if target && !s(&a["target"]).is_empty() => {
+                (String::new(), format!(" {}", s(&a["target"])))
+            }
+            _ => (String::new(), String::new()),
+        };
+        out.push(Event {
+            time,
+            t: clock(time).1,
+            actor: s(&a["actor"]),
+            by: s(&a["actor"]),
+            before: before.to_string(),
+            repo,
+            after,
+            what,
+            tag: tag_of(&action, what),
+            more: detail,
+            job: None,
+            bad: action.contains("failed"),
+        });
+    }
+    for (j, _) in &seen.jobs {
+        if matches!(j.state.as_str(), "queued" | "running") {
+            continue;
+        }
+        let time = j.finished.or(j.started).unwrap_or(j.created);
+        let took = match (j.started, j.finished) {
+            (Some(a), Some(b)) if b >= a => {
+                let by = if j.state == "ok" { "in" } else { "after" };
+                format!(" {by} {}", super::took(b - a))
+            }
+            _ => String::new(),
+        };
+        let (before, after) = if j.repo.is_empty() {
+            let w = job_words(&j.kind);
+            (
+                format!("{w} {}{took}", ended_words(&j.state)),
+                String::new(),
+            )
+        } else {
+            let w = format!(" {} {}{took}", j.kind, ended_words(&j.state));
+            (String::new(), w)
+        };
+        let mut more = j.summary.clone();
+        if !j.actor.is_empty() {
+            more = format!("Started by {}. {more}", j.actor);
+        }
+        out.push(Event {
+            time,
+            t: clock(time).1,
+            actor: String::new(),
+            by: j.actor.clone(),
+            before,
+            repo: j.repo.clone(),
+            after,
+            what: SYNCS,
+            tag: j.kind.clone(),
+            more: more.trim().to_string(),
+            job: Some(j.id),
+            bad: j.state == "failed",
+        });
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.time));
+    out
+}
+
+/// What the page is asked to show: a repository ("" all), who did it
+/// ("" anyone), and the kinds of what happened.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Facets {
+    pub(crate) repo: String,
+    pub(crate) who: String,
+    pub(crate) what: Vec<&'static str>,
+}
+
+impl Facets {
+    /// The query's facets, for a server admin or not: none of What
+    /// asked is all but sign-ins, which only a server admin is shown.
+    pub(crate) fn of(q: &[(String, String)], admin: bool) -> Facets {
+        let get = |k: &str| {
+            q.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default()
+        };
+        let mut what: Vec<&'static str> = WHATS
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| q.iter().any(|(n, v)| n == "what" && v == k))
+            .filter(|k| admin || *k != SIGNINS)
+            .collect();
+        if what.is_empty() {
+            what = vec![UPLOADS, SYNCS, SETTINGS];
+        }
+        Facets {
+            repo: get("repo"),
+            who: get("who"),
+            what,
+        }
+    }
+
+    fn takes(&self, e: &Event) -> bool {
+        self.what.contains(&e.what)
+            && (self.repo.is_empty() || e.repo == self.repo)
+            && (self.who.is_empty() || e.by == self.who)
+    }
+}
+
+pub struct Day {
+    pub title: String,
+    pub events: Vec<Event>,
+}
+
+pub struct RunningRow {
+    pub id: i64,
+    pub t: String,
+    pub repo: String,
+    pub kind: String,
+    pub queued: bool,
+    pub so_far: String,
+    pub at: String,
+    pub can_stop: bool,
+}
+
+pub struct ComingRow {
+    pub t: String,
+    pub text: String,
+}
+
+pub struct WhatBox {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub on: bool,
+}
+
+#[derive(Template)]
+#[template(path = "activity_page.html")]
+pub(crate) struct ActivityPage {
+    pub(crate) s: Shell,
+    pub(crate) running: Vec<RunningRow>,
+    pub(crate) coming: Vec<ComingRow>,
+    pub(crate) paused: bool,
+    pub(crate) days: Vec<Day>,
+    /// More lines than the page shows.
+    pub(crate) cut: bool,
+    pub(crate) repos: Vec<String>,
+    pub(crate) whos: Vec<String>,
+    pub(crate) whats: Vec<WhatBox>,
+    pub(crate) repo: String,
+    pub(crate) who: String,
+}
+
+/// The Activity page.
+pub(crate) async fn activity_page(
+    st: St,
+    v: Viewer,
+    Query(q): Query<Vec<(String, String)>>,
+) -> Response {
+    let s = v.shell("activity").await;
+    page(s.clone(), activity_page_of(st, v, s, q).await)
+}
+
+async fn activity_page_of(
+    State(app): St,
+    v: Viewer,
+    s: Shell,
+    q: Vec<(String, String)>,
+) -> Result<Response> {
+    let admin = v.caller.is_admin();
+    let f = Facets::of(&q, admin);
+    let c = v.caller.clone();
+    let f2 = f.clone();
+    let page = api::blocking(&app, move |app| {
+        let tz = jiff::tz::TimeZone::system();
+        let local = |t: i64| {
+            let z = jiff::Timestamp::from_second(t)
+                .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+                .to_zoned_datetime(tz.clone());
+            (
+                z.strftime("%Y-%m-%d").to_string(),
+                z.strftime("%H:%M").to_string(),
+            )
+        };
+        let now = pkgpod_base::now();
+        let (today, _) = local(now);
+        let (yesterday, _) = local(now - 86400);
+        let seen = seen(app, &c)?;
+        let all = events(&seen, &local);
+        let mut repos = BTreeSet::new();
+        let mut whos = BTreeSet::new();
+        for e in &all {
+            if !e.repo.is_empty() {
+                repos.insert(e.repo.clone());
+            }
+            if !e.by.is_empty() {
+                whos.insert(e.by.clone());
+            }
+        }
+        let mut running = Vec::new();
+        for (j, stop) in &seen.jobs {
+            if !matches!(j.state.as_str(), "queued" | "running") {
+                continue;
+            }
+            if !f2.repo.is_empty() && j.repo != f2.repo {
+                continue;
+            }
+            if !j.repo.is_empty() {
+                repos.insert(j.repo.clone());
+            }
+            let from = j.started.unwrap_or(j.created);
+            let live = super::live_job(app, j, false);
+            running.push(RunningRow {
+                id: j.id,
+                t: local(from).1,
+                repo: j.repo.clone(),
+                kind: job_words(&j.kind).to_string(),
+                queued: j.state == "queued",
+                so_far: super::took((now - from).max(0)),
+                at: live.at,
+                can_stop: *stop,
+            });
+        }
+        running.reverse();
+        let o = jobs::schedules::overview(app, &c)?;
+        let mut coming: Vec<(i64, Vec<String>)> = Vec::new();
+        for p in o.planned.iter().filter(|p| p.at <= now + 86400) {
+            if !f2.repo.is_empty() && p.repo != f2.repo {
+                continue;
+            }
+            match coming.iter_mut().find(|(at, _)| *at == p.at) {
+                Some((_, names)) => names.push(p.repo.clone()),
+                None => coming.push((p.at, vec![p.repo.clone()])),
+            }
+        }
+        let mut coming: Vec<(i64, String)> = coming
+            .into_iter()
+            .map(|(at, names)| {
+                let syncs = if names.len() == 1 { "sync" } else { "syncs" };
+                (at, format!("{} {syncs}", names.join(", ")))
+            })
+            .collect();
+        if admin && f2.repo.is_empty() {
+            let at = crate::ops::daily::next_run(app.started, now);
+            if at <= now + 86400 {
+                coming.push((at, "Daily cleanup and check, about then".into()));
+            }
+        }
+        coming.sort_by_key(|(at, _)| *at);
+        let coming = coming
+            .into_iter()
+            .map(|(at, text)| {
+                let (day, t) = local(at);
+                let text = if day == today {
+                    text
+                } else {
+                    format!("{text}, tomorrow")
+                };
+                ComingRow { t, text }
+            })
+            .collect();
+        let shown: Vec<Event> = all.into_iter().filter(|e| f2.takes(e)).collect();
+        let cut = shown.len() > SHOWN;
+        let mut days: Vec<Day> = Vec::new();
+        for e in shown.into_iter().take(SHOWN) {
+            let (day, _) = local(e.time);
+            let title = if day == today {
+                "Today".to_string()
+            } else if day == yesterday {
+                "Yesterday".to_string()
+            } else {
+                day
+            };
+            match days.last_mut() {
+                Some(d) if d.title == title => d.events.push(e),
+                _ => days.push(Day {
+                    title,
+                    events: vec![e],
+                }),
+            }
+        }
+        Ok((running, coming, o.paused, days, cut, repos, whos))
+    })
+    .await?;
+    let (running, coming, paused, days, cut, repos, whos) = page;
+    let whats = WHATS
+        .iter()
+        .filter(|(k, _)| admin || *k != SIGNINS)
+        .map(|(key, label)| WhatBox {
+            key,
+            label,
+            on: f.what.contains(key),
+        })
+        .collect();
+    Ok(render(&ActivityPage {
+        s,
+        running,
+        coming,
+        paused,
+        days,
+        cut,
+        repos: repos.into_iter().collect(),
+        whos: whos.into_iter().collect(),
+        whats,
+        repo: f.repo,
+        who: f.who,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use pkgpod_engine::Kind;
+    use rusqlite::params;
+
+    use super::*;
+    use crate::serving::proxy::tests::app;
+    use crate::serving::status::tests::repo;
+
+    fn caller(u: crate::auth::User) -> Caller {
+        Caller {
+            user: Some(u),
+            scope: None,
+        }
+    }
+
+    /// A line's words, as the page puts them together.
+    fn line(e: &Event) -> String {
+        let mut l = format!("{} {}", e.actor, e.before);
+        if !e.repo.is_empty() {
+            l = format!("{l} {}", e.repo);
+        }
+        format!("{l}{}", e.after).trim().to_string()
+    }
+
+    /// A server admin sees what happened everywhere, the server's and
+    /// its sign-ins too; another viewer the jobs of the repositories they
+    /// may read and what was done to those they may change, nothing of
+    /// the server, of its sign-ins or of a job of its own. A job's start
+    /// and end are its line; one that runs is not one yet. The newest
+    /// come first.
+    #[test]
+    fn activity_is_what_the_viewer_may_see_newest_first() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let hello = repo(&app, "hello", Kind::Hosted, json!({"visibility": "public"}));
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        let dev = caller(app.auth.create_user("dev", "dev-password", false).unwrap());
+        app.auth.grant("acme", "user:dev", Role::Write).unwrap();
+        app.auth.audit("ann", "sync start", "hello", "1");
+        app.auth.audit("ann", "upload", "acme", "a.txt");
+        app.auth.audit("ann", "upload", "hello", "b.txt");
+        app.auth.audit("ann", "login", "ann", "console");
+        app.auth.audit("ann", "settings", "", "x=1");
+        app.auth.audit("ann", "sync", "hello", "ok");
+        app.db
+            .write(|tx| {
+                for (id, repo, kind, state, at) in [
+                    (1, Some(hello.id), "sync", "ok", 100),
+                    (2, Some(acme.id), "import", "failed", 200),
+                    (3, None, jobs::CHECK, "ok", 300),
+                    (4, Some(hello.id), "sync", "running", 400),
+                ] {
+                    tx.execute(
+                        "INSERT INTO jobs (id, repo, kind, state, actor, created, started, finished)
+                         VALUES (?1, ?2, ?3, ?4, 'ann', ?5, ?5, ?6)",
+                        params![id, repo, kind, state, at, (state != "running").then_some(at + 180)],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let clock = |t: i64| (String::new(), t.to_string());
+        let lines = |c: &Caller| -> Vec<(String, &'static str, String)> {
+            events(&seen(&app, c).unwrap(), &clock)
+                .iter()
+                .map(|e| (line(e), e.what, e.tag.clone()))
+                .collect()
+        };
+        let all = lines(&admin);
+        let want = [
+            ("ann changed the server's settings", SETTINGS, "settings"),
+            ("ann signed in", SIGNINS, "sign-in"),
+            ("ann uploaded to hello", UPLOADS, "upload"),
+            ("ann uploaded to acme", UPLOADS, "upload"),
+            ("Full check done in 3 min", SYNCS, "check"),
+            ("acme import failed after 3 min", SYNCS, "import"),
+            ("hello sync done in 3 min", SYNCS, "sync"),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|(l, w, t)| (l.to_string(), *w, t.to_string()))
+            .collect();
+        assert_eq!(all, want);
+        let theirs = lines(&dev);
+        let want = [
+            ("ann uploaded to acme", UPLOADS, "upload"),
+            ("acme import failed after 3 min", SYNCS, "import"),
+            ("hello sync done in 3 min", SYNCS, "sync"),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|(l, w, t)| (l.to_string(), *w, t.to_string()))
+            .collect();
+        assert_eq!(theirs, want);
+        // Who may stop what runs: a writer of its repository.
+        let s = seen(&app, &dev).unwrap();
+        let running: Vec<_> = s
+            .jobs
+            .iter()
+            .filter(|(j, _)| j.state == "running")
+            .collect();
+        assert_eq!(running.len(), 1);
+        assert!(!running[0].1, "dev only reads hello");
+        let s = seen(&app, &admin).unwrap();
+        assert!(s.jobs.iter().any(|(j, stop)| j.id == 4 && *stop));
+        assert!(s.jobs.iter().any(|(j, stop)| j.id == 3 && !*stop));
+    }
+
+    /// The page's facets: none of What is all but sign-ins, which only
+    /// a server admin is shown; a line is shown when it is of all asked.
+    #[test]
+    fn activity_facets_filter_its_lines() {
+        let q = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let f = Facets::of(&q(&[]), true);
+        assert_eq!(f.what, [UPLOADS, SYNCS, SETTINGS]);
+        let f = Facets::of(&q(&[("what", SIGNINS)]), false);
+        assert_eq!(f.what, [UPLOADS, SYNCS, SETTINGS]);
+        let f = Facets::of(&q(&[("what", SIGNINS), ("what", "nothing")]), true);
+        assert_eq!(f.what, [SIGNINS]);
+        let f = Facets::of(
+            &q(&[("what", SYNCS), ("repo", "acme"), ("who", "ann")]),
+            true,
+        );
+        let e = |repo: &str, by: &str, what: &'static str| Event {
+            time: 0,
+            t: String::new(),
+            actor: String::new(),
+            by: by.into(),
+            before: String::new(),
+            repo: repo.into(),
+            after: String::new(),
+            what,
+            tag: String::new(),
+            more: String::new(),
+            job: None,
+            bad: false,
+        };
+        assert!(f.takes(&e("acme", "ann", SYNCS)));
+        assert!(!f.takes(&e("hello", "ann", SYNCS)));
+        assert!(!f.takes(&e("acme", "bob", SYNCS)));
+        assert!(!f.takes(&e("acme", "ann", UPLOADS)));
+        assert_eq!(what_of("import start", "repo", "3"), None);
+        assert_eq!(what_of("republish", "repo", "failed"), None);
+        assert_eq!(what_of("yank", "repo", ""), Some(UPLOADS));
+        assert_eq!(what_of("grant", "repo", "user:bob write"), Some(SETTINGS));
+        assert_eq!(what_of("key delete", "key", ""), Some(SETTINGS));
+    }
+}

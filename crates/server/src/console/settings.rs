@@ -567,6 +567,8 @@ pub(crate) async fn grant(
         role: form_get(&form, "role").to_string(),
     };
     match api::grant(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {
+        // On every repository: from People, which shows it again.
+        Ok(_) if repo == "*" => refresh(),
         Ok(_) => to_tab(access_part(State(app), v, headers, Path(repo)).await),
         Err(e) => err_part(e),
     }
@@ -579,6 +581,7 @@ pub(crate) async fn revoke(
     Path((repo, subject)): Path<(String, String)>,
 ) -> Response {
     match api::revoke(State(app.clone()), v.who(), Path((repo.clone(), subject))).await {
+        Ok(_) if repo == "*" => refresh(),
         Ok(_) => to_tab(access_part(State(app), v, headers, Path(repo)).await),
         Err(e) => err_part(e),
     }

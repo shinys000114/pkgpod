@@ -16,9 +16,9 @@
   <a class="brand" href="/"><i aria-hidden="true"></i>pkgpod</a>
   <nav class="nav" aria-label="Main menu">
     <a href="/"{% if s.nav() == "repos" %} aria-current="page"{% endif %}>Repositories</a>
-    <a href="{{ s.activity_href() }}"{% if s.nav() == "activity" %} aria-current="page"{% endif %}>Activity</a>
-    {% if s.admin %}<a href="/admin/people"{% if s.nav() == "people" %} aria-current="page"{% endif %}>People</a>
-    <a href="/admin/server"{% if s.nav() == "server" %} aria-current="page"{% endif %}>Server</a>{% endif %}
+    <a href="/activity"{% if s.nav() == "activity" %} aria-current="page"{% endif %}>Activity</a>
+    {% if s.sees_people() %}<a href="/people"{% if s.nav() == "people" %} aria-current="page"{% endif %}>People</a>{% endif %}
+    {% if s.admin %}<a href="/admin/server"{% if s.nav() == "server" %} aria-current="page"{% endif %}>Server</a>{% endif %}
   </nav>
   <form class="top-search" method="get" action="/search" role="search">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
@@ -32,7 +32,7 @@
       <div class="hint">{{ s.user }}{% if s.admin %} · server admin{% endif %}</div>
       <a href="/account"{% if s.section == "account" %} aria-current="page"{% endif %}>My account</a>
       <a href="/account#tokens">My tokens</a>
-      {% if !s.admin %}<a href="/teams"{% if s.section == "teams" %} aria-current="page"{% endif %}>Teams</a>{% endif %}
+      {% if !s.sees_people() %}<a href="/people"{% if s.section == "people" %} aria-current="page"{% endif %}>My teams</a>{% endif %}
       <button type="button" class="item theme-switch" title="Light, dark, or as the system has it">Theme: system</button>
       <hr>
       <button type="button" class="item" hx-post="/logout">Log out</button>

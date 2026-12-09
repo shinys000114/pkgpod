@@ -128,9 +128,9 @@ fn console_home_first_run_and_the_frame_by_role() {
         assert_eq!(r.status().as_u16(), 200, "{p}");
     }
     for want in [
-        "<a href=\"/admin/people\">People</a>",
+        "<a href=\"/people\">People</a>",
         "<a href=\"/admin/server\">Server</a>",
-        "<a href=\"/admin/server/jobs\">Activity</a>",
+        "<a href=\"/activity\">Activity</a>",
     ] {
         assert!(home.contains(want), "{want}: {home}");
     }
@@ -145,8 +145,8 @@ fn console_home_first_run_and_the_frame_by_role() {
     }
     for want in [
         "<a href=\"/\" aria-current=\"page\">Repositories</a>",
-        "<a href=\"/schedules\">Activity</a>",
-        "<a href=\"/teams\">Teams</a>",
+        "<a href=\"/activity\">Activity</a>",
+        "<a href=\"/people\">My teams</a>",
     ] {
         assert!(home.contains(want), "{want}: {home}");
     }

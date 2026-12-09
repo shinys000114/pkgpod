@@ -25,6 +25,13 @@ pub(crate) struct AccountPage {
     pub(crate) repos: Vec<String>,
 }
 
+/// A token just made, shown once with a button to copy it.
+#[derive(Template)]
+#[template(path = "token_made.html")]
+pub(crate) struct TokenMade {
+    pub(crate) token: String,
+}
+
 pub(crate) fn token_rows(v: &Value) -> Vec<TokenRow> {
     v.as_array()
         .into_iter()
@@ -119,12 +126,8 @@ pub(crate) async fn token_create(
         login: false,
     };
     match api::token_create(State(app), v.who(), Json(req)).await {
-        Ok((_, Json(t))) => render(&Message {
-            ok: true,
-            lines: vec![
-                "Token made. Copy it now; it is not shown again:".into(),
-                s(&t["token"]),
-            ],
+        Ok((_, Json(t))) => render(&TokenMade {
+            token: s(&t["token"]),
         }),
         Err(e) => err_part(e),
     }

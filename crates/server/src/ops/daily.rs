@@ -62,6 +62,19 @@ pub fn spawn(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// When the next daily run is, after `now` (seconds), as [`spawn`]
+/// times it from the server's start: about, since its clock starts as
+/// the server serves.
+pub fn next_run(started: i64, now: i64) -> i64 {
+    let (first, every) = (FIRST.as_secs() as i64, EVERY.as_secs() as i64);
+    let first = started + first;
+    if now < first {
+        first
+    } else {
+        first + ((now - first) / every + 1) * every
+    }
+}
+
 /// One daily run, now. Blocking.
 pub fn once(app: &App) {
     // Cleanup rules first: what they remove goes with the versions
@@ -393,6 +406,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The next daily run: an hour after the start, then each day.
+    #[test]
+    fn the_next_run_is_an_hour_after_start_then_daily() {
+        assert_eq!(next_run(1000, 1000), 4600);
+        assert_eq!(next_run(1000, 4599), 4600);
+        assert_eq!(next_run(1000, 4600), 4600 + 86400);
+        assert_eq!(next_run(1000, 4600 + 86400 * 3 + 5), 4600 + 86400 * 4);
+    }
 
     /// A hosted files repository `hello` with `hello.txt` in its version
     /// 2.

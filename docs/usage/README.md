@@ -1690,12 +1690,13 @@ pkgpod import images https://registry.example.org --image team/app:1.0 --platfor
 ## The web console
 
 The console is at the management listener's `/`. Every page has the
-top bar: Repositories, Activity (every repository's jobs for server
-admins, the mirrors' schedules for others), People and Server (server
-admins), a search box (`/` goes to it), a bell counting what needs you
-of your repositories and your own, and your name's menu (your account
-and tokens, Teams, the theme, Log out, the version and the source). On
-a phone the menu is a row that scrolls sideways. What needs you is what
+top bar: Repositories, Activity, People (server admins and the admins
+of a team), Server (server admins), a search box (`/` goes to it), a
+bell counting what needs you of your repositories and your own, and
+your name's menu (your account and tokens, My teams for those without
+People, the theme, Log out, the version and the source). On a phone
+the brand, the bell and your name are the first row, the search the
+second and the menu a third that scrolls sideways. What needs you is what
 you may read: a mirror whose last sync failed, your own tokens that
 end within a week. For server admins, what is the server's is in a
 band under the top bar on every page: a disk at its warning threshold,
@@ -1752,11 +1753,28 @@ each host that lists one of them (the host of a mirror's address, the
 serving listener for those without one). Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
-your tokens and password; Teams the teams you are in, with their roles,
-and for a team you are an admin of what it reaches and the buttons to
-change its members (a server admin has them in People);
-server admins also have Activity (every repository's jobs,
-filtered), People (users, teams, grants on `*`) and Server, in
+your tokens and password. Activity (`/activity`) has what runs now
+(with its log, and Stop for who may write its repository), what comes
+in the next 24 hours (scheduled syncs; for server admins the daily
+cleanup and check, about when it runs), and what happened, a day at a
+time, each line opening to its detail: server admins see everything,
+sign-ins when asked, with All jobs, the Audit log and Export (the
+audit log as JSON); others the jobs of the repositories they may read
+and what was done to those they may write, nothing of the server's.
+It filters by repository, by what (uploads and removals, syncs and
+jobs, settings and rights, sign-ins) and by who, in the address.
+People (`/people`; `/teams` and `/admin/people` lead there) lists
+people, teams and tokens with what each can do and, for server admins,
+when each last signed in or was used; a name opens what they can do in
+each repository and why (server admin, given here, on every
+repository, a team's grant, the repository's visibility, a token's
+limits), of the repositories the viewer may read alone. Server admins
+see everyone and every token, invite people, add teams, reset a
+password, lock someone out, change teams and give rights on every
+repository there; a team's admins see their teams and the people in
+them, and add or take out members (by name); anyone else sees the
+teams they are in. Make a token, there, makes one of yours and shows
+it once. Server admins also have Server, in
 sections: Status, Jobs, Logs (the server's recent events), Listeners &
 hosts (serving listeners, host pages), Storage (storages, storage use,
 garbage collection, download statistics), Signing keys (with a

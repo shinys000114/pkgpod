@@ -1,0 +1,39 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% extends "base.html" %}
+{% block title %}Activity · pkgpod{% endblock %}
+{% block main %}
+<div class="head"><div><h1>Activity</h1><p class="what">What is running, what comes next, and what happened{% if !s.admin %} in the repositories you can read{% endif %}.</p></div>
+{% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit" download="pkgpod-audit.json" title="The whole audit log as JSON, unfiltered">Export…</a></div>{% endif %}</div>
+<div class="act">
+  <form class="facets" method="get" action="/activity" data-auto aria-label="Show only">
+    <div><label for="act-repo"><b>Repository</b></label>
+      <select class="filter" name="repo" id="act-repo"><option value="">All</option>{% for r in repos %}<option{% if *r == repo %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></div>
+    <fieldset><legend><b>What</b></legend>
+      {% for w in whats %}<label><input type="checkbox" name="what" value="{{ w.key }}"{% if w.on %} checked{% endif %}> {{ w.label }}</label>{% endfor %}</fieldset>
+    <div><label for="act-who"><b>Who</b></label>
+      <select class="filter" name="who" id="act-who"><option value="">Anyone</option>{% for w in whos %}<option{% if *w == who %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></div>
+    <button class="btn small" type="submit">Show</button>
+  </form>
+  <div class="act-main">
+    <div id="act-result"></div>
+    <div class="feed" id="act-running">
+      <h3>Running now</h3>
+      {% for j in running %}<div class="rowx"><span class="t">{{ j.t }}</span><span><span class="state run">{% if !j.repo.is_empty() %}<a href="/r/{{ j.repo }}">{{ j.repo }}</a> {% endif %}{{ j.kind }}{% if j.queued %}, waiting for its turn{% endif %}</span> <span class="kind">{{ j.so_far }} so far{% if !j.at.is_empty() %}, {{ j.at }}{% endif %}</span></span><span class="nowrap"><a href="/jobs/{{ j.id }}">Log</a>{% if j.can_stop %} · <button class="link" type="button" hx-post="/c/jobs/{{ j.id }}/cancel" hx-target="#act-result" hx-confirm="Stop this {{ j.kind }}?">Stop</button>{% endif %}</span></div>
+      {% else %}<p class="none">Nothing is running.</p>{% endfor %}
+    </div>
+    <div class="feed">
+      <h3>Coming up in the next 24 hours</h3>
+      {% for c in coming %}<div class="rowx"><span class="t">{{ c.t }}</span><span>{{ c.text }}</span><span></span></div>
+      {% else %}<p class="none">{% if paused %}Schedules are paused.{% else %}Nothing is planned.{% endif %}</p>{% endfor %}
+      <p class="none"><a href="/schedules">All schedules →</a></p>
+    </div>
+    {% for d in days %}<div class="feed">
+      <h3>{{ d.title }}</h3>
+      {% for e in d.events %}<details><summary><span class="t">{{ e.t }}</span><span{% if e.bad %} class="state bad"{% endif %}>{% if !e.actor.is_empty() %}<b>{{ e.actor }}</b> {% endif %}{{ e.before }}{% if !e.repo.is_empty() %} <a href="/r/{{ e.repo }}">{{ e.repo }}</a>{% endif %}{{ e.after }}</span><span class="kind">{{ e.tag }}</span></summary>
+        <div class="more-in">{% if e.more.is_empty() %}Nothing more is kept.{% else %}{{ e.more }}{% endif %}{% if let Some(id) = e.job %} <a href="/jobs/{{ id }}">Log</a>{% endif %}</div></details>{% endfor %}
+    </div>
+    {% else %}<div class="feed"><h3>What happened</h3><p class="none">Nothing{% if !repo.is_empty() || !who.is_empty() %} of this{% endif %} yet.</p></div>{% endfor %}
+    {% if cut %}<p class="empty-hint">The newest 200 are shown.{% if s.admin %} Older ones are in the <a href="/admin/server/audit">audit log</a> and <a href="/admin/server/jobs">all jobs</a>.{% endif %}</p>{% endif %}
+  </div>
+</div>
+{% endblock %}

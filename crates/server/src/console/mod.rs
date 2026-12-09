@@ -30,6 +30,7 @@ use crate::{App, Error, Result};
 type St = State<Arc<App>>;
 
 mod account;
+mod activity_page;
 mod attention;
 mod forms;
 mod home;
@@ -58,6 +59,7 @@ mod usage;
 mod versions;
 
 pub(crate) use account::*;
+pub(crate) use activity_page::*;
 pub(crate) use attention::*;
 pub(crate) use forms::*;
 pub(crate) use home::*;
@@ -181,7 +183,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/password", post(password))
         .route("/c/tokens", post(token_create))
         .route("/c/tokens/{id}/delete", post(token_delete))
-        .route("/admin/people", get(people_page))
+        .route("/admin/people", get(teams_page))
         .route("/teams", get(teams_page))
         .route("/c/users", post(user_create))
         .route("/c/users/{user}", post(user_change))
@@ -225,6 +227,10 @@ pub fn router() -> Router<Arc<App>> {
         )
         .route(css_path(), get(|| asset(CSS, "text/css")))
         .route(js_path(), get(|| asset(JS, "text/javascript")))
+        // lane a: people, activity, server
+        .route("/activity", get(activity_page))
+        .route("/people", get(people_page))
+        .route("/people/rights", get(rights_part))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -282,7 +288,7 @@ pub struct Viewer {
     app: Arc<App>,
     /// What needs the viewer ([`attention()`]), read once, when a page's
     /// frame is first drawn (never for a part, a poll or a change).
-    attn: std::sync::OnceLock<Vec<Notice>>,
+    attn: std::sync::OnceLock<(Vec<Notice>, bool)>,
 }
 
 /// What the page frame shows.
@@ -299,6 +305,9 @@ pub struct Shell {
     /// under the top bar, the rest on the home page and in the bell's
     /// count ([`Notice::wide`]).
     pub attention: Vec<Notice>,
+    /// The viewer is an admin of a team: People is in the menu, where
+    /// they manage its members.
+    pub team_admin: bool,
 }
 
 impl Shell {
@@ -312,6 +321,7 @@ impl Shell {
             section: "",
             version: pkgpod_base::version(),
             attention: Vec::new(),
+            team_admin: false,
         }
     }
 
@@ -320,21 +330,17 @@ impl Shell {
     pub fn nav(&self) -> &'static str {
         match self.section {
             "repos" | "mirrors" => "repos",
-            "jobs" | "schedules" => "activity",
+            "activity" | "jobs" | "schedules" => "activity",
             "people" => "people",
             "server" => "server",
             _ => "",
         }
     }
 
-    /// Where Activity leads: every job to a server admin, the mirrors'
-    /// schedules to others.
-    pub fn activity_href(&self) -> &'static str {
-        if self.admin {
-            "/admin/server/jobs"
-        } else {
-            "/schedules"
-        }
+    /// Whether People is in the menu: to server admins, and to admins
+    /// of a team, who manage its members there.
+    pub fn sees_people(&self) -> bool {
+        self.admin || self.team_admin
     }
 
     /// What needs the viewer of its repositories or its own: the home
@@ -409,18 +415,27 @@ impl Viewer {
     }
     /// The frame of a page of `section`. What needs the viewer is read
     /// (from the database) on the blocking threads, the first time.
+    /// Whether the viewer is an admin of a team is read with it.
     async fn shell(&self, section: &'static str) -> Shell {
-        let attention = match self.attn.get() {
+        let (attention, team_admin) = match self.attn.get() {
             Some(a) => a.clone(),
             None => {
                 let (app, c) = (self.app.clone(), self.caller.clone());
-                let read = tokio::task::spawn_blocking(move || attention(&app, &c)).await;
+                let read = tokio::task::spawn_blocking(move || {
+                    let team_admin = !c.is_admin()
+                        && c.user
+                            .as_ref()
+                            .is_some_and(|u| app.auth.is_team_admin(u.id));
+                    (attention(&app, &c), team_admin)
+                })
+                .await;
                 self.attn.get_or_init(|| read.unwrap_or_default()).clone()
             }
         };
         Shell {
             section,
             attention,
+            team_admin,
             ..self.s.clone()
         }
     }
@@ -611,8 +626,8 @@ mod tests {
         for want in [
             "<header class=\"top\">",
             "<a href=\"/\" aria-current=\"page\">Repositories</a>",
-            "<a href=\"/admin/server/jobs\">Activity</a>",
-            "<a href=\"/admin/people\">People</a>",
+            "<a href=\"/activity\">Activity</a>",
+            "<a href=\"/people\">People</a>",
             "<a href=\"/admin/server\">Server</a>",
             "<form class=\"top-search\" method=\"get\" action=\"/search\"",
             "<a class=\"bell\" href=\"/#attention\"",
@@ -630,11 +645,33 @@ mod tests {
         assert!(!admin.contains("<b>hello</b>"), "{admin}");
         let user = frame(false, "schedules", Vec::new());
         for want in [
-            "<a href=\"/schedules\" aria-current=\"page\">Activity</a>",
-            "<a href=\"/teams\">Teams</a>",
+            "<a href=\"/activity\" aria-current=\"page\">Activity</a>",
+            "<a href=\"/people\">My teams</a>",
         ] {
             assert!(user.contains(want), "{want}: {user}");
         }
+        assert!(!user.contains(">People</a>"), "{user}");
+        // An admin of a team manages it under People.
+        let lead = ErrorPage {
+            s: Shell {
+                user: "ann".into(),
+                section: "people",
+                team_admin: true,
+                ..Shell::anon()
+            },
+            title: "Nothing here",
+            text: String::new(),
+        }
+        .render()
+        .unwrap();
+        assert!(
+            lead.contains("<a href=\"/people\" aria-current=\"page\">People</a>"),
+            "{lead}"
+        );
+        assert!(
+            !lead.contains("My teams") && !lead.contains("/admin/"),
+            "{lead}"
+        );
         for not in [
             "/admin/",
             "class=\"bell\"",
