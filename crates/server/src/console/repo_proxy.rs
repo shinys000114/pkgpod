@@ -29,6 +29,8 @@ pub(crate) struct RepoProxyPage {
     pub(crate) failing: Option<Failing>,
     /// The viewer sees its requests (the Requests tab).
     pub(crate) sees: bool,
+    /// A files proxy: it keeps files, not packages.
+    pub(crate) files: bool,
 }
 
 /// A failing upstream, in words.
@@ -45,7 +47,15 @@ pub(crate) struct Failing {
 pub(crate) fn proxy_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let n = &r.name;
     let mut v = vec![
-        tab("cache", "Packages", format!("/r/{n}/cache")),
+        tab(
+            "cache",
+            if r.format == "files" {
+                "Files"
+            } else {
+                "Packages"
+            },
+            format!("/r/{n}/cache"),
+        ),
         tab("requests", "Requests", format!("/r/{n}/requests")),
     ];
     // Settings, and who has access in them, for its admins; its
@@ -165,8 +175,10 @@ pub(crate) fn proxy_page(
         "" => "a public registry",
         host => host,
     };
+    let files = r.format == "files";
     let what = format!(
-        "A cache of {of}. Packages are fetched the first time someone asks, then kept here. {}",
+        "A cache of {of}. {} fetched the first time someone asks, then kept here. {}",
+        if files { "Files are" } else { "Packages are" },
         who_reads(app, r)
     );
     render(&RepoProxyPage {
@@ -183,6 +195,7 @@ pub(crate) fn proxy_page(
             false => failing_of(app, r, now),
         },
         sees,
+        files,
         h,
     })
 }
@@ -203,13 +216,19 @@ pub(crate) struct CachePart {
     /// What a change did, or why it failed (`bad`).
     pub(crate) note: String,
     pub(crate) bad: bool,
+    /// A files proxy: its files are listed, by path, without versions.
+    pub(crate) files: bool,
 }
 
 /// A package it keeps files of.
 pub(crate) struct CachePkg {
     pub(crate) name: String,
-    /// Its versions kept, in the order first seen.
-    pub(crate) versions: String,
+    /// Its versions kept, tags before digests, as shown (a digest
+    /// shortened, `sha256:1db32a7…`) and whole (empty: as shown); the
+    /// first [`SHOWN_VERSIONS`] where more are kept.
+    pub(crate) versions: Vec<(String, String)>,
+    /// How many more are kept.
+    pub(crate) more: usize,
     pub(crate) size: String,
     pub(crate) used: String,
     /// One of its files is pinned (kept over the size limit).
@@ -232,6 +251,9 @@ pub(crate) async fn cache_part(
 ) -> Response {
     cache_view(&app, &v, repo, q.q, String::new(), false)
 }
+
+/// At most this many versions of a package are listed in its row.
+const SHOWN_VERSIONS: usize = 5;
 
 /// The packages cache rows `rows` keep files of, by name (a file of
 /// none, by its path), the most recently used first, at `now`.
@@ -278,14 +300,27 @@ fn packages_of(rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<Cache
     }
     out.sort_by_key(|p| std::cmp::Reverse(p.used));
     out.into_iter()
-        .map(|p| {
-            let versions = match p.versions.len() {
-                n if n > 6 => format!("{} and {} more", p.versions[..5].join(", "), n - 5),
-                _ => p.versions.join(", "),
+        .map(|mut p| {
+            // Tags first, in the order first seen; digests after them.
+            p.versions.sort_by_key(|v| v.starts_with("sha256:"));
+            let shown = match p.versions.len() {
+                n if n > SHOWN_VERSIONS + 1 => SHOWN_VERSIONS,
+                n => n,
             };
+            let more = p.versions.len() - shown;
+            let versions = p
+                .versions
+                .into_iter()
+                .take(shown)
+                .map(|v| match v.strip_prefix("sha256:") {
+                    Some(hex) if hex.len() > 7 => (format!("sha256:{}…", &hex[..7]), v),
+                    _ => (v, String::new()),
+                })
+                .collect();
             CachePkg {
                 name: p.name,
                 versions,
+                more,
                 size: crate::serving::human(p.size),
                 used: since(p.used, now),
                 pinned: p.pinned,
@@ -335,6 +370,7 @@ pub(crate) fn cache_view(
         can_write: crate::serving::role(app, &v.caller, &r) >= Some(Role::Write),
         total: crate::serving::human(files),
         pkgs: packages_of(rows, pkgpod_base::now()),
+        files: r.format == "files",
         repo,
         q,
         note,
@@ -545,9 +581,33 @@ mod tests {
         let p = packages_of(rows, 100);
         let names: Vec<&str> = p.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["hello", "acme", "loose.bin"]);
-        assert_eq!(p[0].versions, "1.0, 2.0");
+        let words = |p: &CachePkg| -> Vec<(String, String)> { p.versions.clone() };
+        let plain = |v: &[&str]| -> Vec<(String, String)> {
+            v.iter().map(|v| (v.to_string(), String::new())).collect()
+        };
+        assert_eq!(words(&p[0]), plain(&["1.0", "2.0"]));
         assert_eq!(p[0].size, crate::serving::human(20));
         assert_eq!(p[0].paths, "f/hello-1.0.tar.gz\nf/hello-2.0.tar.gz");
         assert_eq!(p[0].used, "1 min ago");
+        // An image's: tags first, digests shortened (whole in a title),
+        // past five the rest counted.
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (a, b) = (digest('a'), digest('b'));
+        let mut rows: Vec<CacheRow> = [a.as_str(), "3.20", b.as_str(), "latest"]
+            .iter()
+            .map(|v| row("m", CacheKind::File, "library/alpine", v, 1))
+            .collect();
+        let p = packages_of(rows.clone(), 100);
+        let shown: Vec<&str> = p[0].versions.iter().map(|v| v.0.as_str()).collect();
+        assert_eq!(
+            shown,
+            ["3.20", "latest", "sha256:aaaaaaa…", "sha256:bbbbbbb…"]
+        );
+        assert_eq!((p[0].versions[2].1.as_str(), p[0].more), (a.as_str(), 0));
+        for v in ["1", "2", "3"] {
+            rows.push(row("m", CacheKind::File, "library/alpine", v, 1));
+        }
+        let p = packages_of(rows, 100);
+        assert_eq!((p[0].versions.len(), p[0].more), (5, 2));
     }
 }

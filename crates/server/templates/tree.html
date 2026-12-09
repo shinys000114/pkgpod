@@ -1,30 +1,27 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% if let Some((list, folders)) = toggle %}<div class="bar r-bar r-tree-bar"><div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/packages" hx-target="#tab">{{ list }}</button><button type="button" aria-pressed="true">{{ folders }}</button></div></div>{% endif %}
-<div class="card">
-  <div class="card-head">
-    <h2>{% for (seg, p) in crumbs %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ p|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab">{{ seg }}</a>{% if !loop.first %}/{% endif %}{% endfor %}</h2>
-    <form class="inline" hx-get="/r/{{ repo }}/tree" hx-target="#tab">
-      <input type="hidden" name="path" value="{{ path }}">
-      {% if !mirror %}<input name="version" value="{{ version }}" placeholder="version or label" size="12">{% endif %}
-      {% if both %}<select name="served" title="What clients get, or what pkgpod keeps (where paths can be removed)"><option value="1"{% if served %} selected{% endif %}>as served</option><option value="0"{% if !served %} selected{% endif %}>as stored</option></select>{% endif %}
-      {% if !mirror || both %}<button type="submit">Show</button>{% endif %}
-    </form>
-  </div>
-  {% if !note.is_empty() %}<p class="card-body error">{{ note }}</p>{% else if rows.is_empty() %}<p class="empty">Empty.</p>{% else %}
-  <div class="table-wrap"><table>
-    <thead><tr><th>Name</th><th class="num">Size</th><th>Details</th><th></th>{% if can_write %}<th></th>{% endif %}</tr></thead>
-    <tbody>
-    {% for r in rows %}
-    <tr>
-      <td class="wrap">{% if r.dir %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ r.path|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab">📁 {{ r.name }}/</a>{% else if r.link == "dir" %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ r.to|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab" title="a link to {{ r.to }}/">🔗 {{ r.name }}/</a>{% else if r.link == "file" %}<span title="a link to {{ r.to }}">🔗 {{ r.name }}</span>{% else if r.link == "broken" %}<span class="muted" title="a link to nothing here">🔗 {{ r.name }}</span>{% else %}{{ r.name }}{% endif %}</td>
-      <td class="num">{{ r.size }}</td>
-      <td class="mono wrap muted">{{ r.detail }}</td>
-      <td class="acts nowrap">{% if !r.dir && !r.value && r.link != "dir" && r.link != "broken" %}{% if !mirror %}<a href="/r/{{ repo }}/file?path={{ r.path|urlencode }}&served={% if served %}1{% else %}0{% endif %}&version={{ version|urlencode }}" download>download</a>{% endif %}{% if !base.is_empty() %} <span class="copy-src" hidden>{{ base }}{{ r.url }}</span><button class="copy link" type="button" title="{{ base }}{{ r.url }}">copy address</button>{% endif %}{% endif %}</td>
-      {% if can_write %}<td class="acts"><form hx-post="/c/r/{{ repo }}/remove" hx-target="#tab-result"><input type="hidden" name="path" value="{{ r.path }}"><button class="link danger" type="submit">remove…</button></form></td>{% endif %}
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table></div>
-  {% endif %}
-  <div id="tab-result" class="card-body results"></div>
+<div class="tree">
+<div class="bar tree-head">
+  <h2 class="tree-path">{% for (seg, p) in crumbs %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ p|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab">{{ seg }}</a>{% if !loop.first %}/{% endif %}{% endfor %}</h2>
+  {% if !mirror || both %}<form class="inline" hx-get="/r/{{ repo }}/tree" hx-target="#tab">
+    <input type="hidden" name="path" value="{{ path }}">
+    {% if !mirror %}<input class="in" name="version" value="{{ version }}" placeholder="version or label" size="12" aria-label="Version or label">{% endif %}
+    {% if both %}<select class="in" name="served" title="What clients get, or what pkgpod keeps (where paths can be removed)" aria-label="Which tree"><option value="1"{% if served %} selected{% endif %}>as served</option><option value="0"{% if !served %} selected{% endif %}>as stored</option></select>{% endif %}
+    <button class="btn small" type="submit">Show</button>
+  </form>{% endif %}
+</div>
+{% if !note.is_empty() %}<p class="error">{{ note }}</p>{% else if rows.is_empty() %}<p class="empty-hint">Empty.</p>{% else %}
+<table class="table tree-t">
+  <thead><tr><th>Name</th><th class="num">Size</th><th class="hide-s">Details</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr{% if r.dir || r.link == "dir" %} class="dir"{% endif %}>
+    <td class="nm">{% if r.dir %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ r.path|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab">📁 {% for x in crate::console::tree::name_parts(r.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}/</a>{% else if r.link == "dir" %}<a href="#" hx-get="/r/{{ repo }}/tree?path={{ r.to|urlencode }}&version={{ version|urlencode }}&served={% if served %}1{% else %}0{% endif %}" hx-target="#tab" title="a link to {{ r.to }}/">🔗 {% for x in crate::console::tree::name_parts(r.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}/</a>{% else if r.link == "file" %}<span title="a link to {{ r.to }}">🔗 {% for x in crate::console::tree::name_parts(r.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</span>{% else if r.link == "broken" %}<span class="kind" title="a link to nothing here">🔗 {{ r.name }}</span>{% else %}{% for x in crate::console::tree::name_parts(r.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}{% endif %}</td>
+    <td class="num">{{ r.size }}</td>
+    <td class="mono kind{% if r.link.is_empty() %} hide-s{% endif %}">{{ r.detail }}</td>
+    <td class="acts">{% if !r.dir && !r.value && r.link != "dir" && r.link != "broken" %}{% if !mirror %}<a href="/r/{{ repo }}/file?path={{ r.path|urlencode }}&served={% if served %}1{% else %}0{% endif %}&version={{ version|urlencode }}" download>Download</a>{% endif %}{% if !base.is_empty() %} <span class="copy-src" hidden>{{ base }}{{ r.url }}</span><button class="copy link" type="button" title="{{ base }}{{ r.url }}">Copy address</button>{% endif %}{% endif %}{% if can_write %} <form class="rm" hx-post="/c/r/{{ repo }}/remove" hx-target="#tab-result"><input type="hidden" name="path" value="{{ r.path }}"><button class="link" type="submit" title="Remove {{ r.path }}{% if r.dir %}/ and everything in it{% endif %}: shown first, done when you confirm">Remove…</button></form>{% endif %}</td>
+  </tr>{% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<div id="tab-result" class="card-body results"></div>
 </div>

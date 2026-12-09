@@ -164,6 +164,9 @@ pub struct Changes {
     pub pkgs: Vec<PkgLine>,
     pub pkg_total: usize,
     pub paths: Vec<ChangeLine>,
+    /// The paths listed, by folder ([`by_folder`]), when they are many
+    /// and listed alone; empty: listed as they are.
+    pub groups: Vec<PathGroup>,
     pub path_total: usize,
     /// In words: `2 added · 1 changed`.
     pub counts: String,
@@ -200,6 +203,43 @@ impl Changes {
     pub fn path_more(&self) -> usize {
         self.path_total.saturating_sub(self.paths.len())
     }
+}
+
+/// Changed paths of one folder: the folder (`/` for the top) and its
+/// changes, each by its name there.
+pub struct PathGroup {
+    pub dir: String,
+    pub lines: Vec<ChangeLine>,
+}
+
+/// Paths listed alone are grouped by folder from this many on.
+const GROUP_FROM: usize = 10;
+
+/// `lines` by folder, each folder where its first change is: none
+/// where they are fewer than [`GROUP_FROM`] or all in one folder.
+fn by_folder(lines: &[ChangeLine]) -> Vec<PathGroup> {
+    let mut groups: Vec<PathGroup> = Vec::new();
+    for l in lines {
+        let (dir, name) = match l.path.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n),
+            None => ("/".to_string(), l.path.as_str()),
+        };
+        let line = ChangeLine {
+            sign: l.sign,
+            path: name.to_string(),
+        };
+        match groups.iter_mut().find(|g| g.dir == dir) {
+            Some(g) => g.lines.push(line),
+            None => groups.push(PathGroup {
+                dir,
+                lines: vec![line],
+            }),
+        }
+    }
+    if lines.len() < GROUP_FROM || groups.len() < 2 {
+        groups.clear();
+    }
+    groups
 }
 
 /// A package's change.
@@ -658,7 +698,11 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64, by: ByPackage) -> Resu
     // Versions of a mirror too far apart to compare by package (its
     // format refuses: too many differ, or it takes too long) are shown
     // by path.
+    // A files repository's are its paths: its folders named like
+    // versions (2d11768/, v1/) are no package's versions.
+    let files = app.engine.repo(name)?.format == "files";
     let (busy, place) = match by {
+        _ if files => (false, None),
         ByPackage::Not => (false, None),
         ByPackage::Busy => (true, None),
         ByPackage::In(p) => (false, Some(p)),
@@ -672,7 +716,7 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64, by: ByPackage) -> Resu
         },
         None => Vec::new(),
     };
-    // Files without versions (a files repository's) are its paths.
+    // Files without versions are their paths.
     if pkgs
         .iter()
         .all(|p| p.old.iter().chain(&p.new).all(String::is_empty))
@@ -702,6 +746,14 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64, by: ByPackage) -> Resu
         .map(|(n, w)| format!("{n} {w}"))
         .collect::<Vec<_>>()
         .join(" · ");
+    let lines: Vec<ChangeLine> = paths
+        .iter()
+        .take(SHOWN_CHANGES)
+        .map(|c| ChangeLine {
+            sign: path_sign(c),
+            path: c.path.clone(),
+        })
+        .collect();
     Ok(Changes {
         pkg_total: pkgs.len(),
         pkgs: pkgs
@@ -719,14 +771,11 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64, by: ByPackage) -> Resu
             })
             .collect(),
         path_total: paths.len(),
-        paths: paths
-            .iter()
-            .take(SHOWN_CHANGES)
-            .map(|c| ChangeLine {
-                sign: path_sign(c),
-                path: c.path.clone(),
-            })
-            .collect(),
+        groups: match pkgs.is_empty() {
+            true => by_folder(&lines),
+            false => Vec::new(),
+        },
+        paths: lines,
         counts,
         busy,
     })
@@ -939,7 +988,7 @@ mod tests {
         let (_d, app) = crate::serving::proxy::tests::app();
         let n = pkgpod_engine::NewRepo {
             name: "acme".into(),
-            format: "files".into(),
+            format: "maven".into(),
             kind: Kind::Hosted,
             storage: None,
             settings: json!({}),
@@ -955,13 +1004,39 @@ mod tests {
                 size,
                 filename: None,
             };
-            let p = json!({ "path": format!("hello/{v}/hello.txt") });
+            let p = json!({ "path": format!("org/acme/hello/{v}/hello-{v}.pom") });
             app.engine.upload(&r, &up, &p, "test").unwrap();
         }
         let busy = changes_between(&app, "acme", 1, 2, ByPackage::Busy).unwrap();
         assert!(busy.busy && busy.pkg_total == 0 && busy.path_total == 1);
         let not = changes_between(&app, "acme", 1, 2, ByPackage::Not).unwrap();
         assert!(!not.busy && not.path_total == 1);
+        let free = ByPackage::of(&Caller::anonymous());
+        let by = changes_between(&app, "acme", 1, 2, free).unwrap();
+        assert!(!by.busy && by.pkg_total == 1, "{}", by.counts);
+        // A files repository's are its paths, though its folders look
+        // like versions: never busy, nothing to wait for.
+        let n = pkgpod_engine::NewRepo {
+            name: "tree".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        for v in ["2d11768", "03f42ef"] {
+            let (sha256, size) = r.store().put_bytes(v.as_bytes()).unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let p = json!({ "path": format!("builds/{v}/app.bin") });
+            app.engine.upload(&r, &up, &p, "test").unwrap();
+        }
+        let files = changes_between(&app, "tree", 1, 2, ByPackage::Busy).unwrap();
+        assert!(!files.busy && files.pkg_total == 0 && files.path_total == 1);
+        assert_eq!(files.paths[0].path, "builds/2d11768/app.bin");
         let page = ChangesPart {
             title: String::new(),
             changes: busy,
@@ -969,6 +1044,27 @@ mod tests {
         .render()
         .unwrap();
         assert!(page.contains("By path only"), "{page}");
+    }
+
+    /// Paths listed alone are grouped by folder when they are many and
+    /// in more than one, each by its name there.
+    #[test]
+    fn changed_paths_by_folder() {
+        let line = |p: &str| ChangeLine {
+            sign: "+",
+            path: p.into(),
+        };
+        let few: Vec<ChangeLine> = ["a/x", "b/y"].iter().map(|p| line(p)).collect();
+        assert!(by_folder(&few).is_empty());
+        let one: Vec<ChangeLine> = (0..12).map(|i| line(&format!("a/{i}"))).collect();
+        assert!(by_folder(&one).is_empty());
+        let mut many: Vec<ChangeLine> = (0..9).map(|i| line(&format!("b/2d11768/{i}"))).collect();
+        many.insert(0, line("top.txt"));
+        many.push(line("b/03f42ef/app.bin"));
+        let g = by_folder(&many);
+        let dirs: Vec<(&str, usize)> = g.iter().map(|g| (g.dir.as_str(), g.lines.len())).collect();
+        assert_eq!(dirs, [("/", 1), ("b/2d11768/", 9), ("b/03f42ef/", 1)]);
+        assert_eq!(g[2].lines[0].path, "app.bin");
     }
 
     #[test]

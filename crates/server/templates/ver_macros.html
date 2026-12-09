@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# What a version changed against another (Changes): by package where
-   the format says its packages, else by path. #}
+   the format says its packages, else by path (by folder when many). #}
 {% macro changes(c) %}
 {% if c.busy %}<p class="muted small">By path only: many comparisons by package run now. Open it again shortly to see packages.</p>{% endif %}
 {% if c.pkg_total > 0 %}
@@ -10,7 +10,10 @@
 <ul class="changes">{% for l in c.paths %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
 {% if c.path_more() > 0 %}<p class="muted small">… and {{ c.path_more() }} more</p>{% endif %}</details>{% endif %}
 {% else if c.path_total > 0 %}
-<ul class="changes">{% for l in c.paths %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
+{% if c.groups.is_empty() %}<ul class="changes">{% for l in c.paths %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
+{% else %}<div class="chg-groups">{% for g in c.groups %}<p class="chg-dir"><span class="mono">{{ g.dir }}</span> <span class="muted small">{{ g.lines.len() }}</span></p>
+<ul class="changes">{% for l in g.lines %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>{% endfor %}</div>
+{% endif %}
 {% if c.path_more() > 0 %}<p class="muted small">… and {{ c.path_more() }} more</p>{% endif %}
 {% else %}<p class="muted">No changes.</p>{% endif %}
 {% endmacro %}

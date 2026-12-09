@@ -1,19 +1,20 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A proxy's Packages tab (CachePart): the packages it keeps files of. #}
+{# A proxy's Packages tab (CachePart): the packages it keeps files of;
+   a files proxy's Files tab: its files. #}
 <div id="cache">
-  <p class="greyline">Only packages someone has installed through here are listed; the files kept take {{ total }}.</p>
+  <p class="greyline">{% if files %}Only files someone has fetched through here are listed; they take {{ total }}.{% else %}Only packages someone has installed through here are listed; the files kept take {{ total }}.{% endif %}</p>
   <div class="bar">
-    <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter packages" aria-label="Filter packages" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
+    <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter {% if files %}files{% else %}packages{% endif %}" aria-label="Filter {% if files %}files{% else %}packages{% endif %}" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
   </div>
   {% if !note.is_empty() %}<div class="notice {% if bad %}bad{% else %}ok{% endif %}" role="status"><p>{% if bad %}<span class="error">{{ note }}</span>{% else %}{{ note }}{% endif %}</p></div>{% endif %}
   {% if pkgs.is_empty() %}<p class="empty-hint">Nothing kept{% if !q.is_empty() %} by that name{% endif %} yet: clients fetch through it{% if can_write && !example.is_empty() %}, or fetch paths now below{% endif %}.</p>{% else %}
   <form id="cache-pick">
-  <table class="table">
-    <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all"></th>{% endif %}<th>Package</th><th>Versions kept</th><th class="num hide-s">Size</th><th>Last used</th></tr></thead>
+  <table class="table cache-t">
+    <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all"></th>{% endif %}<th>{% if files %}File{% else %}Package{% endif %}</th>{% if !files %}<th>Versions kept</th>{% endif %}<th class="num hide-s">Size</th><th class="nowrap">Last used</th></tr></thead>
     <tbody>{% for p in pkgs %}<tr>
       {% if can_write %}<td><input type="checkbox" name="path" value="{{ p.paths }}" aria-label="Choose {{ p.name }}"></td>{% endif %}
-      <td class="name">{{ p.name }}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
-      <td>{{ p.versions }}</td><td class="num hide-s">{{ p.size }}</td><td>{{ p.used }}</td>
+      <td class="name">{% for x in crate::console::tree::name_parts(p.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
+      {% if !files %}<td>{% for (shown, whole) in p.versions %}{% if whole.is_empty() %}{{ shown }}{% else %}<span class="mono" title="{{ whole }}">{{ shown }}</span>{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% if p.more > 0 %} and {{ p.more }} more{% endif %}</td>{% endif %}<td class="num hide-s">{{ p.size }}</td><td class="nowrap">{{ p.used }}</td>
     </tr>{% endfor %}</tbody>
   </table>
   {% if can_write %}<div class="selbar" id="cache-sel"><span class="grow"><b class="pick-count">0</b> chosen</span>

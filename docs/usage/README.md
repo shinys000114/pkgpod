@@ -576,9 +576,9 @@ an anonymous caller, 405 `<proxy> is read through: push to a hosted
 repository` to any who logged in and may read it. A HEAD has the GET's
 headers, `Content-Length` too.
 `pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
-console's Packages tab manage what is kept; Forget cached lists (the
-proxy's admins, `POST /api/v1/repos/<proxy>/cache/forget-lists`)
-forgets the documents it keeps that are not pinned (version lists,
+console's Packages tab (Files, of a files proxy) manage what is kept;
+Forget cached lists (the proxy's admins,
+`POST /api/v1/repos/<proxy>/cache/forget-lists`) forgets the documents it keeps that are not pinned (version lists,
 tags, names not upstream), to be asked again, and keeps the files.
 
 A proxy with `offline` set asks its upstream nothing: what it keeps is

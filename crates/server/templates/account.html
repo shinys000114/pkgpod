@@ -2,15 +2,17 @@
 {% extends "base.html" %}
 {% block title %}Account · pkgpod{% endblock %}
 {% block main %}
-<div class="page-head"><div class="title"><h1>{{ s.user }}</h1><p class="sub">Your password and the tokens programs use (apt, CI, the pkgpod command).</p></div></div>
-<div class="card" id="tokens">
-  <div class="card-head"><h2>Tokens</h2><span class="hint">a token is a password for programs; give it only the repositories and rights it needs</span></div>
-  {% if tokens.is_empty() %}<p class="empty">No tokens.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Repositories</th><th>Role</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
-  {% for t in tokens %}<tr><td>{{ t.name }}</td><td>{{ t.repos }}</td><td>{{ t.role }}</td><td>{{ t.expires }}</td><td>{{ t.used }}</td>
-    <td class="acts"><button class="link danger" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="Delete token {{ t.name }}?">delete</button></td></tr>{% endfor %}
-  </tbody></table></div>
-  {% endif %}
+<div class="head"><div><h1>{{ s.user }}</h1><p class="what">Your password and the tokens programs use (apt, CI, the pkgpod command).</p></div></div>
+<h2 class="sec" id="tokens">Tokens</h2>
+<p class="empty-hint">A token is a password for programs: give it only the repositories and rights it needs.</p>
+{% if tokens.is_empty() %}<p class="empty-hint">No tokens yet.</p>{% else %}
+<table class="table tokens">
+  <thead><tr><th>Name</th><th>For</th><th>It can</th><th class="hide-s">Expires</th><th class="hide-s">Last used</th><th></th></tr></thead>
+  <tbody>{% for t in tokens %}<tr><td class="name">{{ t.name }}</td><td>{{ t.repos }}</td><td>{{ t.role }}</td><td class="hide-s nowrap">{{ t.expires }}</td><td class="hide-s nowrap">{{ t.used }}</td>
+    <td class="num"><button class="link quiet" type="button" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="Delete the token {{ t.name }}? Programs that use it are refused from now on.">Delete…</button></td></tr>{% endfor %}</tbody>
+</table>{% endif %}
+<div class="card mt">
+  <div class="card-head"><h2>Make a token</h2></div>
   <div class="card-body">
   <form hx-post="/c/tokens" hx-target="next .result">
     <div class="fields">

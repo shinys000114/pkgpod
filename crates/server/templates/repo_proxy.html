@@ -24,11 +24,11 @@
   </div>
 </div>
 {% if offline %}<div class="notice info" role="status">
-  <p><b>Offline</b>: {% if upstream.is_empty() %}the upstream{% else %}{{ upstream }}{% endif %} is not asked; only kept packages are served.</p>
+  <p><b>Offline</b>: {% if upstream.is_empty() %}the upstream{% else %}{{ upstream }}{% endif %} is not asked; only kept {% if files %}files{% else %}packages{% endif %} are served.</p>
   {% if can_admin %}<button class="btn small" type="button" hx-post="/c/r/{{ h.name }}/settings" hx-vals='{"_sparse": "1", "offline": "false"}' hx-swap="none" data-x-save="Brought online." data-x-reload="page">Bring online</button>{% endif %}
 </div>{% endif %}
 {% if let Some(f) = failing %}<div class="notice bad" role="status">
-  <p><b>{% if upstream.is_empty() %}The upstream{% else %}{{ upstream }}{% endif %} has not answered since {{ f.since }}</b> ({{ f.why }}). Clients still get packages kept here; packages never fetched before fail until it answers.</p>
+  <p><b>{% if upstream.is_empty() %}The upstream{% else %}{{ upstream }}{% endif %} has not answered since {{ f.since }}</b> ({{ f.why }}). Clients still get {% if files %}files{% else %}packages{% endif %} kept here; {% if files %}files{% else %}packages{% endif %} never fetched before fail until it answers.</p>
   {% if sees %}<a class="btn small" href="/r/{{ h.name }}?tab=requests" data-tab-go="requests">See requests</a>{% endif %}
 </div>{% endif %}
 <div class="addr">{% for u in h.urls %}<code>{{ u }}</code><button class="btn small copyx" type="button" data-copy="{{ u }}">Copy address</button>{% endfor %}

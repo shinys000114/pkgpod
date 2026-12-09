@@ -1370,3 +1370,59 @@ ul.checks > li > form { margin: 0; }
 /* == C6 lane i == */
 /* How to install in a drawer: the drawer's own heading names it. */
 .drawer .use-head { display: none; }
+/* == C6 lane p == */
+/* These tables break cells between words, not inside them: a column
+   keeps room for its longest word (a long name breaks at the <wbr>
+   after its / - _ and before its .; inside a word only where it cannot
+   fit), and short cells (sizes, times) stay on one line. */
+.table:is(.people, .rights, .tokens, .tree-t, .storages, .usage, .cache-t) td { overflow-wrap: break-word; }
+.table:is(.people, .rights, .tokens, .tree-t, .storages, .usage, .cache-t) td.num,
+.table td.nowrap { white-space: nowrap; }
+/* A removal that asks first: quiet, not red on every row. */
+button.link.quiet { color: var(--muted); }
+button.link.quiet:hover { color: var(--bad); background: var(--bad-soft); }
+/* Browse: the path and the version picked, then a table of the
+   folder; a row's Remove… shows on hovering it (always on touch). */
+.tree-head { justify-content: space-between; margin-top: 0; }
+.tree-head h2.tree-path { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.tree-head h2.tree-path a { color: var(--accent); }
+.tree-head .in { width: auto; height: 32px; }
+.tree > .error { margin: 10px 0; }
+.table.tree-t td.acts { text-align: right; white-space: nowrap; }
+.table.tree-t td.acts a, .table.tree-t td.acts button.link { font-size: 13px; }
+.table.tree-t td.acts a { color: var(--accent); padding: .1rem .35rem; }
+.table.tree-t form.rm { display: inline; margin: 0; }
+.table.tree-t form.rm button { background: none; border: 0; color: var(--muted); visibility: hidden; }
+.table.tree-t tr:hover form.rm button, .table.tree-t tr:focus-within form.rm button,
+.table.tree-t form.rm button:focus-visible { visibility: visible; }
+.table.tree-t form.rm button:hover { color: var(--bad); background: var(--bad-soft); }
+@media (hover: none) { .table.tree-t form.rm button { visibility: visible; } }
+.table.tree-t td.kind.mono { font-size: 12.5px; }
+/* A version's changes by folder, when they are many. */
+.chg-groups .chg-dir { margin: 10px 0 2px; }
+.chg-groups .chg-dir:first-child { margin-top: 4px; }
+.chg-groups ul.changes { margin-top: 0; padding-left: 14px; }
+/* Webhooks and publishing: the trust rules fit their card; a rule's
+   claims wrap, its actions under its name. */
+.trust-t td.claims div { min-width: 0; overflow-wrap: break-word; }
+.trust-t td, .trust-t th { padding-left: .7rem; padding-right: .7rem; }
+.trust-t .row-acts { margin-top: 4px; font-weight: 400; }
+.trust-t .row-acts button.link { padding-left: 0; font-size: 13px; }
+/* More changes: an operation's name, then what it does below it. */
+.drawer .card > details.panel > summary { display: block; padding-left: 1.9rem; position: relative; }
+.drawer .card > details.panel > summary::before { position: absolute; left: .75rem; top: 1.15rem; }
+.drawer .card > details.panel > summary .hint { display: block; margin-top: 3px; line-height: 1.4; }
+.drawer .card > .card-head .hint { flex-basis: 100%; }
+/* Server > Storage and My account: forms under the kit's tables. */
+.srv-main .table.storages, .table.tokens { margin-top: 4px; }
+.srv-main form.bar .in { width: auto; }
+.srv-main form.bar .in.num { width: 5em; }
+/* Phones: a folder of Browse is one line, its empty cells left out;
+   a file's size and actions beside its name where they fit. */
+@media (max-width: 820px) {
+  .table.tree-t tr { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; padding: 8px 14px; }
+  .table.tree-t td { width: auto; padding: 2px 0; }
+  .table.tree-t td.nm { flex: 1 1 55%; min-width: 0; }
+  .table.tree-t td:empty { display: none; }
+  .table.tree-t td.acts { text-align: left; }
+}

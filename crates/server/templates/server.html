@@ -84,18 +84,15 @@
   {% endif %}
 </div>
 {% else if tab == "storage" %}
-<div class="card" id="storages">
-  <div class="card-head"><h2>Storages</h2><span class="hint">where blobs and mirror trees are kept; repositories choose one when made</span></div>
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Path</th><th></th></tr></thead><tbody>
-  {% for (n, p) in storages %}<tr><td><b>{{ n }}</b></td><td class="mono">{{ p }}</td><td class="acts">{% if n != "main" %}<button class="link danger" hx-post="/c/storages/{{ n|urlencode }}/delete" hx-target="#server-result">remove</button>{% endif %}</td></tr>{% endfor %}
-  </tbody></table></div>
-  <div class="card-body"><form class="inline" hx-post="/c/storages" hx-target="#server-result"><input name="name" required placeholder="name" size="10" autocomplete="off" autocapitalize="off" spellcheck="false"> <input name="path" required placeholder="/srv/pkgpod" size="30" autocomplete="off" spellcheck="false"> <button type="submit">Save storage</button></form>
-  <form class="inline mt" hx-post="/c/settings" hx-target="next .result">
-    At most <input type="number" name="syncs_per_storage" value="{{ syncs_per_storage }}" min="0" max="64" size="3"> mirror syncs at once on a storage <span class="muted small">(others wait, queued: mirrors on the same disks slow one another; 0: no limit)</span>
-    <button type="submit">Save</button>
-  </form>
-  <div class="result"></div></div>
-</div>
+<h2 class="sec first" id="storages">Storages</h2>
+<p class="empty-hint">Where files and mirror trees are kept; a repository picks one when it is made.</p>
+<table class="table storages">
+  <thead><tr><th>Name</th><th>Path</th><th></th></tr></thead>
+  <tbody>{% for (n, p) in storages %}<tr><td class="name">{{ n }}</td><td class="mono">{% for x in crate::console::tree::name_parts(p.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</td><td class="num">{% if n != "main" %}<button class="link quiet" type="button" hx-post="/c/storages/{{ n|urlencode }}/delete" hx-target="#server-result" hx-confirm="Remove the storage {{ n }}? Its directory is left on the disk as it is. One that holds repositories is not removed.">Remove…</button>{% endif %}</td></tr>{% endfor %}</tbody>
+</table>
+<form class="bar" hx-post="/c/storages" hx-target="#server-result"><input class="in" name="name" required placeholder="name" size="10" aria-label="Name" autocomplete="off" autocapitalize="off" spellcheck="false"><input class="in" name="path" required placeholder="/srv/pkgpod" size="30" aria-label="Path" autocomplete="off" spellcheck="false"><button class="btn small" type="submit">Add a storage</button></form>
+<form class="bar" hx-post="/c/settings" hx-target="next .result"><label for="syncs-per">At most</label> <input class="in num" id="syncs-per" type="number" name="syncs_per_storage" value="{{ syncs_per_storage }}" min="0" max="64" size="3"> <span>mirror syncs at once on a storage <span class="kind">(others wait, queued: mirrors on the same disks slow one another; 0: no limit)</span></span> <button class="btn small" type="submit">Save</button></form>
+<div class="result"></div>
 <h2 class="sec">Disk use by repository</h2>
 <div id="usage"><p class="empty-hint">Counted when asked: large mirrors take a while. <button class="btn small" type="button" hx-get="/admin/usage" hx-target="#usage" hx-indicator="#usage">Count</button></p></div>
 <h2 class="sec">Upkeep</h2>
@@ -166,9 +163,8 @@
 <div class="card" id="trust">
   <div class="card-head"><h2>Trusted publishing</h2><span class="hint">CI jobs that log in with their OIDC token (GitHub Actions, …) and get a short-lived token, instead of a stored secret</span></div>
   {% if trust.is_empty() %}<p class="empty">No trust rules: CI jobs need a token kept as a secret.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Trusts</th><th>As user</th><th>For</th><th>Token</th><th>Used</th><th></th></tr></thead><tbody>
-  {% for r in trust %}<tr><td><b>{{ r.name }}</b></td><td class="mono small claims">{% for c in r.trusts %}<div>{{ c }}</div>{% endfor %}</td><td>{% if r.publisher %}<span class="muted">none: trust:{{ r.name }}</span>{% else %}{{ r.user }}{% endif %}</td><td class="wrap">{{ r.repos }}</td><td class="nowrap">{{ r.token }}</td><td class="nowrap muted">{{ r.used }}</td>
-    <td class="acts nowrap"><button class="link fill" type="button" data-for="trust-name" data-value="{{ r.name }}">change…</button> <button class="link danger" hx-post="/c/trust/{{ r.name|urlencode }}/delete" hx-target="#server-result" hx-confirm="Remove trust rule {{ r.name }}? Jobs it trusts cannot log in any more.">remove</button></td></tr>{% endfor %}
+  <div class="table-wrap"><table class="trust-t"><thead><tr><th>Name</th><th>Trusts</th><th>Token</th><th>For</th></tr></thead><tbody>
+  {% for r in trust %}<tr><td><b>{{ r.name }}</b><div class="row-acts"><button class="link fill" type="button" data-for="trust-name" data-value="{{ r.name }}">Change…</button> <button class="link quiet" type="button" hx-post="/c/trust/{{ r.name|urlencode }}/delete" hx-target="#server-result" hx-confirm="Remove trust rule {{ r.name }}? Jobs it trusts cannot log in any more.">Remove…</button></div></td><td class="mono small claims">{% for c in r.trusts %}<div>{% for x in crate::console::tree::name_parts(c.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}</div>{% endfor %}</td><td>{{ r.token }}<div class="muted small">{% if r.publisher %}as trust:{{ r.name }}, no user{% else %}as {{ r.user }}{% endif %}</div><div class="muted small">{% if r.used.is_empty() %}never used{% else %}used {{ r.used }}{% endif %}</div></td><td>{{ r.repos }}</td></tr>{% endfor %}
   </tbody></table></div>
   {% endif %}
   <div class="card-body">

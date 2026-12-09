@@ -9,8 +9,9 @@ use super::*;
 pub struct TokenRow {
     pub id: i64,
     pub name: String,
+    /// What it is for, in words ([`super::people::token_for_words`]).
     pub repos: String,
-    /// read, write or admin.
+    /// Read, Upload or Manage: the most it may do.
     pub role: String,
     pub expires: String,
     pub used: String,
@@ -39,17 +40,16 @@ pub(crate) fn token_rows(v: &Value) -> Vec<TokenRow> {
         .map(|t| TokenRow {
             id: t["id"].as_i64().unwrap_or(0),
             name: s(&t["name"]),
-            repos: {
-                let r = strs(&t["repos"]);
-                if r.is_empty() {
-                    "all".into()
-                } else {
-                    r.join(", ")
-                }
+            repos: super::people::token_for_words(&strs(&t["repos"])),
+            role: can_words(Role::parse(&s(&t["role"])).ok()).into(),
+            expires: match t["expires"].as_i64() {
+                None => "never".into(),
+                e => when(e),
             },
-            role: s(&t["role"]),
-            expires: when(t["expires"].as_i64()),
-            used: when(t["used"].as_i64()),
+            used: match t["used"].as_i64() {
+                None => "never".into(),
+                u => when(u),
+            },
         })
         .collect()
 }

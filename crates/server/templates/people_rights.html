@@ -28,7 +28,7 @@
 {% if kind == "token" %}<p><button class="btn small danger" type="button" hx-post="/c/tokens/{{ token_id }}/delete" hx-target="#who-result" hx-confirm="Delete the token {{ name }}? Programs that use it are refused from now on.">Delete the token…</button></p>{% endif %}
 <h3 class="sec">In each repository</h3>
 {% if rows.is_empty() %}<p class="empty-hint">No repositories{% if hidden %} you can read{% endif %} yet.</p>{% else %}
-<table class="table">
+<table class="table rights">
   <thead><tr><th>Repository</th><th>Can</th><th>Because</th></tr></thead>
   <tbody>{% for r in rows %}<tr><td><a href="/r/{{ r.repo }}">{{ r.repo }}</a></td><td>{% if r.can == "Nothing" %}<span class="kind">Nothing</span>{% else %}{{ r.can }}{% endif %}{% if !r.only.is_empty() %} <span class="sub">to {{ r.only }}</span>{% endif %}</td><td class="kind">{{ r.because }}</td></tr>{% endfor %}</tbody>
 </table>{% endif %}

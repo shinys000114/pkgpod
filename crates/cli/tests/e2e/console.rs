@@ -1028,6 +1028,10 @@ fn console_offers_what_the_kind_has() {
     let t = ki.text("/r/m/tree?path=pool");
     let one = t.contains("hello_1.0_amd64.deb") && !t.contains("name=\"served\"");
     assert!(one, "{t}");
+    // A folder of its tree has no size: not "0 B".
+    let t = ki.text("/r/m/tree?path=");
+    let folder = t.contains(" pool/</a>") && !t.contains("0 B");
+    assert!(folder, "{t}");
     // npm: publishing only where it is published.
     let u = ki.text("/r/nh/use");
     assert!(u.contains("npm publish"), "{u}");
@@ -1046,6 +1050,13 @@ fn console_offers_what_the_kind_has() {
     let cache = ki.text("/r/p/cache");
     let prefetch = !cache.contains("@v/") && cache.contains("/cache/prefetch");
     assert!(prefetch, "{cache}");
+    // It keeps files, not packages: said so on its page and its tab.
+    let page = ki.text("/r/p");
+    let files = page.contains(">Files</a>") && page.contains("Files are fetched the first time");
+    assert!(files && !page.contains("Packages are fetched"), "{page}");
+    let words = cache.contains("Only files someone has fetched")
+        && cache.contains("placeholder=\"Filter files\"");
+    assert!(words && !cache.contains("ackage"), "{cache}");
     // An image proxy cannot prefetch: no box for it.
     s.add_repo("op oci proxy upstream=http://127.0.0.1:9/");
     let cache = ki.text("/r/op/cache");
@@ -1604,7 +1615,7 @@ fn console_packages_filter_download_details_bulk() {
     // Browse as served: each file's address to copy.
     let b = pk.text("/r/r/tree?path=el9/Packages");
     let copy = b.contains("/r/el9/Packages/hello-rpm-1.1-1.noarch.rpm");
-    assert!(b.contains("copy address") && copy, "{b}");
+    assert!(b.contains(">Copy address</button>") && copy, "{b}");
     // The list can be searched; uploads take dropped files.
     let home = pk.text("/repos");
     let search = home.contains("id=\"repo-q\"") && home.contains("data-format=\"rpm\"");
@@ -1646,6 +1657,14 @@ fn console_versions_labels_and_activity() {
     );
     let d = ver.text("/r/f/diff?from=1&to=2");
     assert!(d.contains("a.txt"), "{d}");
+    // A files repository's changes are its paths, under folders named
+    // like versions too: not a package app.bin of versions 2d11768 and
+    // 03f42ef.
+    upload_text(&s, "f", "builds/2d11768/app.bin", "one");
+    upload_text(&s, "f", "builds/03f42ef/app.bin", "two");
+    let d = ver.text("/r/f/diff?from=2&to=4");
+    let paths = d.contains("+ builds/2d11768/app.bin") && d.contains("+ builds/03f42ef/app.bin");
+    assert!(paths && !d.contains("<b>app.bin</b>"), "{d}");
     // What was done to it, for those who may change it.
     let a = ver.text("/r/f/activity");
     assert!(a.contains("upload") && a.contains("label"), "{a}");

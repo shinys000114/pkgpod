@@ -120,10 +120,15 @@ pub(crate) async fn tree_part(
                 to: s(&e["resolved"]),
                 dir: ty == "dir",
                 value: ty == "value",
-                size: e["size"]
-                    .as_u64()
-                    .map(crate::serving::human)
-                    .unwrap_or_default(),
+                // A folder's is no size of what it holds (a mirror's
+                // reads as its directory's, 0 B): none.
+                size: match ty.as_str() {
+                    "dir" => String::new(),
+                    _ => e["size"]
+                        .as_u64()
+                        .map(crate::serving::human)
+                        .unwrap_or_default(),
+                },
                 detail: match ty.as_str() {
                     "file" => e["sha256"]
                         .as_str()
@@ -296,6 +301,55 @@ pub(crate) fn package_path(p: &str) -> String {
         Some((d, c, dir, _)) => format!("dists/{d}/{c}/{dir}"),
         None => p.to_string(),
     }
+}
+
+/// A name or path in the parts a line may break between: after each
+/// `/`, `-` and `_`, before each `.` but one between digits (24.04). A
+/// page puts `<wbr>` between them, so a long name wraps there and not
+/// inside a word.
+pub(crate) fn name_parts(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        let cut = match c {
+            '/' | '-' | '_' => i + 1,
+            '.' if !(i > 0 && digit(i - 1) && digit(i + 1)) => i,
+            _ => continue,
+        };
+        if cut > start {
+            parts.push(&s[start..cut]);
+            start = cut;
+        }
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+#[test]
+fn names_break_at_their_separators() {
+    assert_eq!(
+        name_parts("release-candidate_long_name.d/app.img"),
+        [
+            "release-",
+            "candidate_",
+            "long_",
+            "name",
+            ".d/",
+            "app",
+            ".img"
+        ]
+    );
+    assert_eq!(
+        name_parts("ubuntu-24.04-amd64.img"),
+        ["ubuntu-", "24.04-", "amd64", ".img"]
+    );
+    assert_eq!(name_parts(".hidden"), [".hidden"]);
+    assert_eq!(name_parts("hello"), ["hello"]);
+    assert!(name_parts("").is_empty());
 }
 
 #[test]
