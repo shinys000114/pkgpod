@@ -2010,6 +2010,11 @@ pub(crate) struct SearchQ {
     pub(crate) repo: Option<String>,
     #[serde(default)]
     pub(crate) limit: Option<usize>,
+    /// Only repositories of this format, or of this kind.
+    #[serde(default)]
+    pub(crate) format: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
 }
 
 /// The header that says a list was cut at its limit: there are more.
@@ -2046,23 +2051,73 @@ pub(crate) async fn packages(
 /// there were more.
 fn search_hits(app: &App, c: &Caller, q: &SearchQ) -> Result<(Value, bool)> {
     let limit = q.limit.unwrap_or(200).min(2000);
-    // Only what the caller may read is looked through: the list, and
-    // whether it was cut, then tell nothing of private repositories (one
-    // named is answered as one not there).
-    let ids: Vec<i64> = match &q.repo {
-        Some(n) => vec![app.repo_for(c, n, Role::Read)?.id],
+    let ids: Vec<i64> = searched_repos(app, c, q)?.iter().map(|r| r.id).collect();
+    let mut v = app.engine.search_in(&q.q, Some(&ids), limit + 1)?;
+    let more = v.len() > limit;
+    v.truncate(limit);
+    Ok((json!(v), more))
+}
+
+/// The repositories a search of `q` looks through: those the caller may
+/// read, of its format and kind where it names them. Only what the
+/// caller may read is looked through: the list, and whether it was cut,
+/// then tell nothing of private repositories (one named is answered as
+/// one not there).
+pub(crate) fn searched_repos(app: &App, c: &Caller, q: &SearchQ) -> Result<Vec<RepoInfo>> {
+    let list = match &q.repo {
+        Some(n) => vec![app.repo_for(c, n, Role::Read)?],
         None => app
             .engine
             .repos()?
             .into_iter()
             .filter(|r| crate::serving::role(app, c, r).is_some())
-            .map(|r| r.id)
             .collect(),
     };
-    let mut v = app.engine.search_in(&q.q, Some(&ids), limit + 1)?;
-    let more = v.len() > limit;
-    v.truncate(limit);
-    Ok((json!(v), more))
+    let wanted = |want: &Option<String>, is: &str| want.as_deref().is_none_or(|w| w == is);
+    Ok(list
+        .into_iter()
+        .filter(|r| wanted(&q.format, &r.format) && wanted(&q.kind, r.kind.as_str()))
+        .collect())
+}
+
+/// The packages proxies `ids` keep whose names hold `q`, a row a
+/// version of a package (its files' sizes summed), at most `limit`
+/// rows: a proxy has no catalog, and lists only what it fetched.
+pub(crate) fn search_cached(
+    app: &App,
+    q: &str,
+    ids: &[i64],
+    limit: usize,
+) -> Result<Vec<pkgpod_engine::Found>> {
+    let like = format!(
+        "%{}%",
+        q.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let ids = json!(ids).to_string();
+    Ok(app.engine.db().read(|c| {
+        let mut st = c.prepare(
+            "SELECT r.name, r.format, min(c.path), c.name, c.version, sum(c.size)
+             FROM cache c JOIN repos r ON r.id = c.repo
+             WHERE c.kind = 'file' AND c.name != '' AND c.name LIKE ?1 ESCAPE '\\'
+               AND c.repo IN (SELECT value FROM json_each(?2))
+             GROUP BY c.repo, c.name, c.version
+             ORDER BY c.name, r.name LIMIT ?3",
+        )?;
+        st.query_map(rusqlite::params![like, ids, limit as i64], |r| {
+            Ok(pkgpod_engine::Found {
+                repo: r.get(0)?,
+                format: r.get(1)?,
+                path: r.get(2)?,
+                name: r.get(3)?,
+                version: r.get(4)?,
+                extra: String::new(),
+                size: r.get::<_, i64>(5)? as u64,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })?)
 }
 
 /// Packages by name, said to be cut when they were.
@@ -2076,15 +2131,6 @@ pub(crate) async fn search(
         Ok(cut(v, more))
     })
     .await
-}
-
-/// [`search`]'s list alone (the console's).
-pub(crate) async fn search_list(
-    State(app): St,
-    Who(c): Who,
-    Query(q): Query<SearchQ>,
-) -> Result<Json<Value>> {
-    blocking(&app, move |app| Ok(Json(search_hits(app, &c, &q)?.0))).await
 }
 
 pub(crate) async fn op(

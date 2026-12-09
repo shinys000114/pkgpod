@@ -2296,8 +2296,13 @@ fn console_search_by_sha256() {
         none.contains("No repository you may read has held a file of sha256:"),
         "{none}"
     );
+    // The page lists them too (a file held now, by one path alone, is
+    // gone to instead: console_new).
     let page = rd.text(&format!("/search?q={hello}"));
-    assert!(page.contains("or a file by its sha256"), "{page}");
+    assert!(
+        page.contains(&format!("sha256:{hello}")) && page.contains("<a href=\"/r/acme\">acme</a>"),
+        "{page}"
+    );
     // Held by the current version and by a hotfix made after it: in the
     // current version still.
     s.add_repo("fixed files");
@@ -2887,19 +2892,19 @@ fn console_contents_search_hides_repositories_the_viewer_may_not_read() {
     s.add_user("ann", &[("ppa", "read")]);
     let ann = Console::login(&s, "ann", "ann-password");
     let boss = Console::admin(&s, "boss");
+    // The search of files inside packages, at its address of before.
     let page = ann.text("/search/contents?path=marker");
     for want in [
-        "<a class=\"tab\" href=\"/search\">Packages</a>",
-        "<a class=\"tab\" href=\"/search/contents\" aria-selected=\"true\">Files in packages</a>",
-        "name=\"path\" value=\"marker\"",
-        "hx-get=\"/search/contents/rows\"",
+        "<a class=\"btn small on\" href=\"/search?q=marker\" aria-pressed=\"true\">Files inside packages ✕</a>",
+        "Results for “marker”",
+        "hx-get=\"/search/contents/rows?path=marker\"",
         "at most 200 files and 20 seconds",
     ] {
         assert!(page.contains(want), "{want}: {page}");
     }
     let search = ann.text("/search");
     assert!(
-        search.contains("<a class=\"tab\" href=\"/search/contents\">Files in packages</a>"),
+        search.contains("<a class=\"btn small\" href=\"/search?in=files\" aria-pressed=\"false\">Files inside packages</a>"),
         "{search}"
     );
     let hint = ann.text("/search/contents/rows?path=+");

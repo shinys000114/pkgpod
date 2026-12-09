@@ -1222,6 +1222,12 @@ ul.up-results li code { flex: 1; min-width: 200px; }
   .newrepo .q { padding: 14px; }
   .newrepo .q .row2 { grid-template-columns: 1fr; }
 }
+/* Search: the filters (a chip set .on, a menu under one not set). */
+#search-bar .sf { position: relative; }
+#search-bar .pop { left: 0; top: 34px; max-height: 320px; overflow: auto; }
+#search-bar .btn.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+#search-hits td:first-child { white-space: nowrap; }
+@media (max-width: 820px) { #search-hits td:first-child { white-space: normal; } }
 
 /* == lane a: people, activity, server == */
 

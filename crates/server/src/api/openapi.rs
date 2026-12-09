@@ -2389,7 +2389,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "The plan.", sref("Plan")),
         op("post", "/api/v1/plans/{id}/apply", "plan_apply", "Apply a kept plan.")
             .reply(200, "What was done.", sref("Outcome")),
-        op("get", "/api/v1/search", "search", "Packages by name ?q=&repo=&limit=; the header x-pkgpod-more: true says there were more than the limit.")
+        op("get", "/api/v1/search", "search", "Packages by name ?q=&repo=&format=&kind=&limit= (format and kind: only repositories of those); the header x-pkgpod-more: true says there were more than the limit.")
             .query("q", string(), "Name to look for.")
             .query("repo", string(), "Only in this repository.")
             .query("limit", integer(), "At most this many (default 200, at most 2000).")

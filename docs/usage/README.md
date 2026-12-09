@@ -1726,17 +1726,23 @@ is sent; every other setting keeps its default, in Settings. A group
 of a format with a public registry can be made with the two it reads
 (Also make the two it reads, now): `team-<format>` for your own
 packages, a cache of the registry (`npmjs`, `pypi`, ...), and the
-group reading them in that order; all three or none. Search finds
-packages across repositories by part of their name, and a file by its
-sha256 (`sha256:` before it or not): each path of a repository you may
-read that held it, from which version and when, whether the current
-version holds it, and the versions kept that do with their labels (as
-`pkgpod blob`). Its Files in packages (`/search/contents`) finds which
-packages hold a file of a path or a glob, as `pkgpod contents` does,
-in the deb repositories you may read: each with its version,
-repository, dist and architecture, a hosted repository's package
-linked to its page; at most 200, saying when there are more, and
-naming the repositories not looked through in time. Mirrors
+group reading them in that order; all three or none. Search
+(`/search?q=`) lists a row a package name, of the hosted repositories'
+catalogs and what proxies have fetched, with its newest version and
+each repository it is found in (and a group you may read that reads
+one of them); Format, Kind and Repository narrow it (`format=`,
+`kind=`, `repo=` in the address). A file's sha256 (`sha256:` before
+it or not) held by the current version of one repository goes to it;
+else Search lists each path of a repository you may read that held
+it, from which version and when, whether the current version holds
+it, and the versions kept that do with their labels (as `pkgpod
+blob`). Files inside packages (`/search?in=files`, or
+`/search/contents?path=`) finds which packages hold a file of a path
+or a glob, as `pkgpod contents` does, in the deb repositories you may
+read: each with its version, repository, dist and architecture, a
+hosted repository's package linked to its page; at most 200, saying
+when there are more, and naming the repositories not looked through
+in time. Mirrors
 (`/mirrors`, Mirror status on the first page and on Schedules)
 shows how each mirror you may read stands, as a host's page does: its
 last sync (linked to its job), its last good one, how far its upstream

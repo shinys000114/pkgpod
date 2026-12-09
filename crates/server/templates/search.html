@@ -1,14 +1,37 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Search: a row a package name with where it is found, filters above
+   it as chips (in the address); a sha256's file, where several paths
+   held it; or which packages hold a file of a path (in=files), whose
+   rows load from /search/contents/rows. app.js puts what was asked in
+   the top bar's box. #}
 {% extends "base.html" %}
-{% block title %}Search · pkgpod{% endblock %}
+{% block title %}{% if q.is_empty() %}Search{% else %}{{ q }} · Search{% endif %} · pkgpod{% endblock %}
 {% block main %}
-<div class="page-head"><div class="title"><h1>Search</h1><p class="sub">Packages of every repository you may read, by part of the name; or a file by its sha256: where and when it appeared.</p></div></div>
-<nav class="tabs" aria-label="Search">
-  <a class="tab" href="/search" aria-selected="true">Packages</a>
-  <a class="tab" href="/search/contents">Files in packages</a>
-</nav>
-<div class="card">
-  <div class="card-head"><input type="search" name="q" value="{{ q }}" placeholder="package name or sha256" aria-label="Package name or sha256" autofocus hx-get="/search/rows" hx-trigger="input changed delay:300ms, load" hx-target="#rows"></div>
-  <div id="rows"></div>
+<div class="head" id="search-head" data-q="{{ q }}"{% if files %} data-in="files"{% endif %}><div>
+  {% if q.is_empty() %}<h1>Search</h1>
+  <p class="what">{% if files %}Which packages hold a file: give its path (/usr/bin/hello), or a glob (libhello.so*).{% else %}Packages of every repository you may read, by part of the name; or a file by its sha256.{% endif %}</p>
+  {% else %}<h1>Results for “{{ q }}”</h1>
+  {% if files %}<p class="what">Packages holding a file of this path, in the Debian repositories you may read.</p>{% endif %}{% endif %}
+</div></div>
+{% if q.is_empty() %}<form class="bar" method="get" action="/search" role="search">
+  <input class="filter" type="search" name="q" placeholder="{% if files %}/usr/bin/hello or libhello.so*{% else %}package name or sha256{% endif %}" aria-label="{% if files %}A file's path, or a glob{% else %}Package name or sha256{% endif %}" autocomplete="off" spellcheck="false">
+  {% if files %}<input type="hidden" name="in" value="files">{% endif %}
+  {% for (k, x) in keep %}<input type="hidden" name="{{ k }}" value="{{ x }}">{% endfor %}
+  <button class="btn" type="submit">Search</button>
+</form>{% endif %}
+<div class="bar" id="search-bar">
+  {% if !chips.is_empty() %}<span class="kind">Showing</span>{% endif %}
+  {% for c in chips %}{% if c.value.is_empty() %}<span class="sf"><button type="button" class="btn small" data-pop="{{ c.id }}" aria-haspopup="true" aria-expanded="false">{{ c.label }}: any ▾</button><span class="pop" id="{{ c.id }}" hidden>{% for (t, href) in c.options %}<a href="{{ href }}">{{ t }}</a>{% endfor %}{% if c.options.is_empty() %}<span class="hint">None to choose</span>{% endif %}</span></span>
+  {% else %}<a class="btn small on" href="{{ c.remove }}" title="Remove this filter">{{ c.label }}: {{ c.value }} ✕</a>
+  {% endif %}{% endfor %}
+  <a class="btn small{% if files %} on{% endif %}" href="{{ toggle }}" aria-pressed="{% if files %}true{% else %}false{% endif %}">Files inside packages{% if files %} ✕{% endif %}</a>
+  {% if !clear.is_empty() %}<a href="{{ clear }}">Clear</a>{% endif %}
 </div>
+{% if files %}
+{% if contents.is_empty() %}<p class="empty-hint">Type a file's path above, or in the search box at the top.</p>
+{% else %}<div class="card" id="contents-rows" hx-get="{{ contents }}" hx-trigger="load"><p class="empty">Looking through the packages' files…</p></div>{% endif %}
+<p class="empty-hint">A path with a <span class="mono">/</span> is matched whole, one without by the file's name in any directory; <span class="mono">*</span> matches any characters. Hosted repositories are looked through first, then mirrors (a large one's Contents take seconds), at most {{ limit }} files and 20 seconds. A package uploaded before lists were kept is found once its dist is published again.</p>
+{% else if !blob.is_empty() %}<div class="card">{{ blob|safe }}</div>
+{% else if !q.is_empty() %}{% include "search_rows.html" %}
+{% endif %}
 {% endblock %}

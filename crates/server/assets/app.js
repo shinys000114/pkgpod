@@ -1162,6 +1162,22 @@
     }
     if (said && said.text) toast(said.text);
   });
+  // Search: what was asked stays in the top bar's box, which keeps
+  // searching files inside packages where the page does.
+  document.addEventListener("DOMContentLoaded", function () {
+    var head = document.getElementById("search-head");
+    var top = document.querySelector("form.top-search");
+    if (!head || !top) return;
+    var box = top.querySelector("input[name=q]");
+    if (box && !box.value) box.value = head.getAttribute("data-q") || "";
+    if (head.getAttribute("data-in") === "files" && !top.querySelector("input[name=in]")) {
+      var i = document.createElement("input");
+      i.type = "hidden";
+      i.name = "in";
+      i.value = "files";
+      top.appendChild(i);
+    }
+  });
 
   // == lane a: people, activity, server ==
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The console's new-repository flow (lane n): the four questions,
-//! their presets, each kind made from them, a format's team set of
-//! three (all or none).
+//! The console's new-repository flow and search (lane n): the four
+//! questions, their presets, each kind made from them, a format's team
+//! set of three (all or none); search by name a row a package, its
+//! filters, a sha256 gone to, and files inside packages.
 
 use serde_json::{Value, json};
 
@@ -336,4 +337,241 @@ fn console_new_team_set_makes_three_or_none() {
     for n in ["team-pypi", "pypi"] {
         assert!(s.cli(&["repo", "show", n]).is_err(), "{n}");
     }
+}
+
+/// A package published to npm repository `repo` as `name` `version`.
+fn npm_publish(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
+    let tgz = format!("{name} {version}").into_bytes();
+    let file = format!("{name}-{version}.tgz");
+    let doc = json!({
+        "name": name,
+        "versions": {version: {"name": name, "version": version}},
+        "dist-tags": {"latest": version},
+        "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/{repo}/{name}")))
+        .bearer_auth(w)
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{name}: {}", r.text().unwrap());
+}
+
+/// The table of a search's rows: from its first row to its end.
+fn hits(page: &str) -> &str {
+    match page.find("<table class=\"table\" id=\"search-hits\">") {
+        Some(at) => &page[at..at + page[at..].find("</table>").unwrap()],
+        None => "",
+    }
+}
+
+/// How many packages a search's rows list.
+fn count(page: &str) -> usize {
+    hits(page).matches("<tr>").count().saturating_sub(1)
+}
+
+/// The row of package `name` in a search's rows.
+fn hit<'a>(page: &'a str, name: &str) -> &'a str {
+    let t = hits(page);
+    let at = t
+        .find(&format!("\">{name}</a>"))
+        .or_else(|| t.find(&format!("\">{name}</span>")))
+        .unwrap_or_else(|| panic!("no {name}: {page}"));
+    let at = t[..at].rfind("<tr>").unwrap();
+    &t[at..at + t[at..].find("</tr>").unwrap()]
+}
+
+/// Search: a row a package name, where it is found (a proxy by what it
+/// fetched, a group the viewer reads where a member has it), narrowed
+/// by filters in the address; a hint where nothing is found.
+#[test]
+fn console_new_search_rows_by_name_with_filters() {
+    let s = Server::start();
+    // A registry with hello 1.0.0 and 2.0.0, and hello-tool 0.1.0.
+    let port = free_port();
+    let up = format!("http://127.0.0.1:{port}");
+    let mut files = Vec::new();
+    for (name, versions) in [
+        ("hello", &["1.0.0", "2.0.0"][..]),
+        ("hello-tool", &["0.1.0"]),
+    ] {
+        let mut doc = json!({"name": name, "versions": {}});
+        for v in versions {
+            let path = format!("/{name}/-/{name}-{v}.tgz");
+            let tarball = format!("{up}{path}");
+            doc["versions"][v] = json!({"name": name, "version": v, "dist": {"tarball": tarball}});
+            files.push((path, format!("{name} {v}").into_bytes()));
+        }
+        files.push((format!("/{name}"), doc.to_string().into_bytes()));
+    }
+    stub_upstream_on(port, files);
+    s.add_repo("team-npm npm visibility=public");
+    s.add_repo(&format!("npmjs npm proxy upstream={up}/ visibility=public"));
+    s.add_repo("npm-all npm group members=team-npm,npmjs");
+    s.add_repo("web files");
+    s.upload_text("web", "hello.txt", "hello");
+    let w = s.add_token("w --repos team-npm --write");
+    npm_publish(&s, &w, "team-npm", "hello", "1.0.0");
+    npm_publish(&s, &w, "team-npm", "hello", "1.5.0");
+    for p in [
+        "/npmjs/hello/-/hello-1.0.0.tgz",
+        "/npmjs/hello/-/hello-2.0.0.tgz",
+        "/npmjs/hello-tool/-/hello-tool-0.1.0.tgz",
+    ] {
+        let r = reqwest::blocking::get(s.url(p)).unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+    }
+    s.add_user("rd", &[("team-npm", "read"), ("npmjs", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let rd = Console::login(&s, "rd", "rd-password");
+
+    let page = boss.text("/search?q=hello");
+    assert!(page.contains("Results for “hello”"), "{page}");
+    let row = hit(&page, "hello");
+    for want in [
+        "<a class=\"name\" href=\"/r/team-npm/p/hello\">hello</a>",
+        "<code>2.0.0</code>",
+        "<a href=\"/r/team-npm/p/hello\">team-npm</a> <span class=\"kind\">Hosted, 2 versions</span>",
+        "<a href=\"/r/npmjs\">npmjs</a> <span class=\"kind\">Proxy, 2 versions</span>",
+        "<a href=\"/r/npm-all\">npm-all</a> <span class=\"kind\">Group</span>",
+        "<span class=\"fmt fmt-npm\">",
+    ] {
+        assert!(row.contains(want), "{want}: {row}");
+    }
+    let tool = hit(&page, "hello-tool");
+    assert!(
+        tool.contains("<span class=\"kind\">Proxy</span>") && tool.contains("npm-all"),
+        "{tool}"
+    );
+    assert!(hits(&page).contains("hello.txt"), "{page}");
+    assert_eq!(count(&page), 3, "{page}");
+    // The filters: menus of what there is, a chip of each set.
+    for want in [
+        "data-pop=\"sf-format\"",
+        "<a href=\"/search?q=hello&#38;format=npm\">npm</a>",
+        "<a href=\"/search?q=hello&#38;kind=proxy\">Proxy</a>",
+        "<a href=\"/search?q=hello&#38;repo=web\">web</a>",
+        "<a class=\"btn small\" href=\"/search?q=hello&#38;in=files\" aria-pressed=\"false\">Files inside packages</a>",
+        "Paste a sha256 to go straight to the file.",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains(">Clear</a>"), "{page}");
+    let npm = boss.text("/search?q=hello&format=npm");
+    assert!(
+        !hits(&npm).contains("hello.txt") && npm.contains("Format: npm ✕</a>"),
+        "{npm}"
+    );
+    assert!(
+        npm.contains("<a class=\"btn small on\" href=\"/search?q=hello\" title=\"Remove this filter\">Format: npm ✕</a>")
+            && npm.contains("<a href=\"/search?q=hello\">Clear</a>"),
+        "{npm}"
+    );
+    let proxied = boss.text("/search?q=hello&kind=proxy");
+    let row = hit(&proxied, "hello");
+    assert!(
+        row.contains("npmjs") && !row.contains(">team-npm</a>") && !row.contains("npm-all"),
+        "{row}"
+    );
+    assert!(!hits(&proxied).contains("hello.txt"), "{proxied}");
+    let grouped = boss.text("/search?q=hello&kind=group");
+    assert_eq!(count(&grouped), 2, "{grouped}");
+    assert!(
+        !hit(&grouped, "hello").contains(">team-npm</a>"),
+        "{grouped}"
+    );
+    let one = boss.text("/search?q=hello&repo=team-npm");
+    assert_eq!(count(&one), 1, "{one}");
+    assert!(!hit(&one, "hello").contains("npmjs"), "{one}");
+    let in_group = boss.text("/search?q=hello&repo=npm-all");
+    assert_eq!(count(&in_group), 2, "{in_group}");
+    // The rows alone, filtered the same.
+    let rows = boss.text("/search/rows?q=hello&format=files");
+    assert!(
+        hits(&rows).contains("hello.txt") && count(&rows) == 1,
+        "{rows}"
+    );
+    // A group only to who reads it; a repository not read, not at all.
+    let page = rd.text("/search?q=hello");
+    assert!(
+        !page.contains("npm-all") && !page.contains("hello.txt"),
+        "{page}"
+    );
+    assert!(hit(&page, "hello").contains("npmjs"), "{page}");
+    let theirs = rd.get("/search?q=hello&repo=web").send().unwrap();
+    assert_ne!(theirs.status().as_u16(), 200);
+    // Nothing found: where a name not fetched yet would be.
+    let none = boss.text("/search?q=zzzz");
+    assert!(
+        none.contains("Nothing matches. Proxies list only what has been fetched: if a name is missing, try installing it through npm-all."),
+        "{none}"
+    );
+    let none = rd.text("/search/rows?q=zzzz");
+    assert!(none.contains("try installing it through npmjs."), "{none}");
+}
+
+/// A sha256 one current file has goes to it; one several paths had
+/// lists them; files inside packages is a chip of the same page, at its
+/// address of before too.
+#[test]
+fn console_new_search_goes_to_a_sha256_and_finds_files_inside() {
+    use sha2::Digest as _;
+    let sha = |b: &[u8]| -> String {
+        sha2::Sha256::digest(b)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let s = Server::start();
+    s.add_repo("web files");
+    s.upload_text("web", "tool.txt", "tool 1");
+    s.upload_text("web", "a.txt", "same");
+    s.upload_text("web", "b.txt", "same");
+    let boss = Console::admin(&s, "boss");
+    let r = boss
+        .get(&format!("/search?q={}", sha(b"tool 1")))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    let to = r.headers().get("location").unwrap().to_str().unwrap();
+    assert!(to.starts_with("/r/web/"), "{to}");
+    assert_eq!(boss.get(to).send().unwrap().status().as_u16(), 200, "{to}");
+    // Where one the catalog does not list goes: the file itself.
+    let r = boss.get("/r/web/file?path=tool.txt").send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.text().unwrap(), "tool 1");
+    let both = boss.text(&format!("/search?q=sha256:{}", sha(b"same")));
+    assert!(
+        both.contains("a.txt")
+            && both.contains("b.txt")
+            && both.contains("<a href=\"/r/web\">web</a>"),
+        "{both}"
+    );
+    let none = boss.text(&format!("/search?q={}", sha(b"nowhere")));
+    assert!(
+        none.contains("No repository you may read has held a file of sha256:"),
+        "{none}"
+    );
+    // Files inside packages.
+    let page = boss.text("/search?q=%2Fusr%2Fbin%2Fhello&in=files");
+    for want in [
+        "<a class=\"btn small on\" href=\"/search?q=%2Fusr%2Fbin%2Fhello\" aria-pressed=\"true\">Files inside packages ✕</a>",
+        "hx-get=\"/search/contents/rows?path=%2Fusr%2Fbin%2Fhello\"",
+        "Results for “/usr/bin/hello”",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let old = boss.text("/search/contents?path=hello");
+    assert!(
+        old.contains("hx-get=\"/search/contents/rows?path=hello\"")
+            && old.contains("aria-pressed=\"true\">Files inside packages ✕</a>"),
+        "{old}"
+    );
+    let empty = boss.text("/search?in=files");
+    assert!(
+        empty.contains("<input type=\"hidden\" name=\"in\" value=\"files\">")
+            && !empty.contains("hx-get=\"/search/contents/rows"),
+        "{empty}"
+    );
 }

@@ -174,12 +174,6 @@ pub(crate) fn pkg_rows(v: &Value) -> Vec<PkgRow> {
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct QQ {
-    #[serde(default)]
-    pub(crate) q: String,
-}
-
-#[derive(Deserialize, Default)]
 pub(crate) struct MirrorQ {
     #[serde(default)]
     pub(crate) q: String,

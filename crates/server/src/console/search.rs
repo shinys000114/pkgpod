@@ -1,26 +1,208 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Search across repositories: packages by part of their name, or a
-//! file by its sha256 (where and when it appeared); and which packages
-//! hold a file of a path (`/search/contents`, the deb repositories'
-//! Contents as [`api::contents`] looks through them).
+//! Search across repositories: packages by part of their name, a row a
+//! name with where it is found, narrowed by format, kind and repository;
+//! a file by its sha256 (straight to it where one file has it, else
+//! where and when it appeared); and which packages hold a file of a path
+//! (`/search?in=files`, the deb repositories' Contents as
+//! [`api::contents`] looks through them).
 
 use super::*;
 
-// ---- search ----
+/// The most rows a search reads, of the catalog and of the proxies'
+/// caches each.
+const LIMIT: usize = 500;
+
+/// What a search asks: words, its filters (empty: any), and `in=files`
+/// for which packages hold a file of that path.
+#[derive(Deserialize, Default, Clone)]
+pub(crate) struct SearchArgs {
+    #[serde(default)]
+    pub(crate) q: String,
+    #[serde(default)]
+    pub(crate) format: String,
+    #[serde(default)]
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) repo: String,
+    #[serde(default, rename = "in")]
+    pub(crate) within: String,
+}
+
+impl SearchArgs {
+    fn files(&self) -> bool {
+        self.within == "files"
+    }
+
+    /// This search's address with `change` made to it.
+    fn href(&self, change: impl FnOnce(&mut SearchArgs)) -> String {
+        let mut a = self.clone();
+        change(&mut a);
+        let mut parts = Vec::new();
+        for (k, v) in [
+            ("q", &a.q),
+            ("format", &a.format),
+            ("kind", &a.kind),
+            ("repo", &a.repo),
+            ("in", &a.within),
+        ] {
+            if !v.is_empty() {
+                let v = crate::serving::percent_encode(v).replace('+', "%2B");
+                parts.push(format!("{k}={v}"));
+            }
+        }
+        format!("/search?{}", parts.join("&"))
+    }
+}
+
+/// A filter above the results: set (its value, and the address without
+/// it), or a menu of the values to pick.
+pub struct Chip {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub value: String,
+    pub remove: String,
+    pub options: Vec<(String, String)>,
+}
+
+/// A repository a package is found in: its kind said, how many versions.
+pub struct FoundIn {
+    pub repo: String,
+    pub href: String,
+    pub kind: &'static str,
+    pub versions: usize,
+}
+
+/// A package name of one format, and where it is found.
+pub struct NameRow {
+    pub name: String,
+    /// Its page in the first hosted repository that has it; else none.
+    pub href: String,
+    pub format: String,
+    pub format_title: String,
+    pub newest: String,
+    pub found: Vec<FoundIn>,
+}
+
+/// The rows of a search by name.
+#[derive(Default)]
+pub struct SearchRows {
+    /// Something was asked.
+    pub asked: bool,
+    pub rows: Vec<NameRow>,
+    /// More matched than were read.
+    pub more: bool,
+    /// The rows are of more than one format.
+    pub formats: bool,
+    /// A group or a proxy to install a name through (proxies list only
+    /// what they fetched); empty: none the viewer reads.
+    pub hint: String,
+}
 
 #[derive(Template)]
 #[template(path = "search.html")]
 pub(crate) struct SearchPage {
     pub(crate) s: Shell,
     pub(crate) q: String,
+    pub(crate) files: bool,
+    /// The address of the other way to search (packages, files).
+    pub(crate) toggle: String,
+    pub(crate) chips: Vec<Chip>,
+    /// The address without any filter; empty: none is set.
+    pub(crate) clear: String,
+    pub(crate) r: SearchRows,
+    /// A sha256's rows, drawn ([`BlobPart`]).
+    pub(crate) blob: String,
+    /// Where the rows of a search of files come from.
+    pub(crate) contents: String,
+    pub(crate) limit: usize,
+    /// The filters set, kept by the page's own box.
+    pub(crate) keep: Vec<(&'static str, String)>,
 }
 
-pub(crate) async fn search_page(v: Viewer, Query(q): Query<QQ>) -> Response {
-    render(&SearchPage {
-        s: v.shell("search").await,
-        q: q.q,
-    })
+#[derive(Template)]
+#[template(path = "search_rows.html")]
+pub(crate) struct SearchRowsPart {
+    pub(crate) r: SearchRows,
+}
+
+pub(crate) async fn search_page(
+    State(app): St,
+    v: Viewer,
+    Query(a): Query<SearchArgs>,
+) -> Response {
+    let s = v.shell("search").await;
+    page(s.clone(), search_of(app, &v, s, a).await)
+}
+
+async fn search_of(app: Arc<App>, v: &Viewer, s: Shell, a: SearchArgs) -> Result<Response> {
+    let q = a.q.trim().to_string();
+    let mut blob = String::new();
+    let mut r = SearchRows::default();
+    let mut chips = Vec::new();
+    let mut contents = String::new();
+    if a.files() {
+        if !q.is_empty() {
+            let path = crate::serving::percent_encode(&q).replace('+', "%2B");
+            contents = format!("/search/contents/rows?path={path}");
+        }
+    } else if let Some(sha256) = sha256_asked(&q) {
+        match json_of(api::blobs::blob(State(app.clone()), v.who(), Path(sha256.clone())).await) {
+            Ok(b) => {
+                if let Some(to) = blob_target(&app, &b).await {
+                    return Ok(Redirect::to(&to).into_response());
+                }
+                blob = blob_part(&b)
+                    .render()
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+            }
+            Err(Error::NotFound(_)) => {
+                blob = no_blob(&sha256)
+                    .render()
+                    .map_err(|e| Error::Invalid(e.to_string()))?
+            }
+            Err(e) => return Err(e),
+        }
+    } else if !q.is_empty() {
+        let (c, a2) = (v.caller.clone(), a.clone());
+        (r, chips) = api::blocking(&app, move |app| {
+            let r = name_rows(app, &c, &a2)?;
+            let chips = chips_of(app, &c, &a2)?;
+            Ok((r, chips))
+        })
+        .await?;
+    }
+    let set = !a.format.is_empty() || !a.kind.is_empty() || !a.repo.is_empty();
+    Ok(render(&SearchPage {
+        s,
+        toggle: a.href(|x| {
+            x.within = if x.files() { "" } else { "files" }.into();
+            x.format.clear();
+            x.kind.clear();
+            x.repo.clear();
+        }),
+        clear: if set && !a.files() {
+            a.href(|x| {
+                x.format.clear();
+                x.kind.clear();
+                x.repo.clear();
+            })
+        } else {
+            String::new()
+        },
+        files: a.files(),
+        q,
+        chips,
+        r,
+        blob,
+        contents,
+        limit: api::contents::LIMIT,
+        keep: [("format", &a.format), ("kind", &a.kind), ("repo", &a.repo)]
+            .into_iter()
+            .filter(|(_, x)| !x.is_empty())
+            .map(|(k, x)| (k, x.clone()))
+            .collect(),
+    }))
 }
 
 /// A file's sha256 asked for: 64 hex digits, `sha256:` before them
@@ -30,6 +212,286 @@ pub(crate) fn sha256_asked(q: &str) -> Option<String> {
     let hex = q.strip_prefix("sha256:").unwrap_or(q);
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| hex.to_ascii_lowercase())
+}
+
+/// The rows of a search by name in the repositories the caller reads
+/// (of the format asked): the catalog's (hosted repositories) and the
+/// proxies' caches, a row a name of a format, newest version first
+/// found; the groups the caller reads that have a member of the row in
+/// it; then only where the kind and repository asked are. Blocking.
+fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
+    let q = a.q.trim();
+    if q.is_empty() {
+        return Ok(SearchRows::default());
+    }
+    let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+    // A group holds no package: one asked for, or groups, are found
+    // through their members, all looked through.
+    let group = a.kind == "group"
+        || (!a.repo.is_empty() && app.repo_for(c, &a.repo, Role::Read)?.kind == Kind::Group);
+    let ask = api::SearchQ {
+        q: q.to_string(),
+        repo: if group { None } else { some(&a.repo) },
+        limit: Some(LIMIT),
+        format: some(&a.format),
+        kind: if group { None } else { some(&a.kind) },
+    };
+    let repos = api::searched_repos(app, c, &ask)?;
+    let ids: Vec<i64> = repos
+        .iter()
+        .filter(|r| r.kind == Kind::Hosted)
+        .map(|r| r.id)
+        .collect();
+    let proxies: Vec<i64> = repos
+        .iter()
+        .filter(|r| r.kind == Kind::Proxy)
+        .map(|r| r.id)
+        .collect();
+    let mut hits = app.engine.search_in(q, Some(&ids), LIMIT + 1)?;
+    let mut cached = if proxies.is_empty() {
+        Vec::new()
+    } else {
+        api::search_cached(app, q, &proxies, LIMIT + 1)?
+    };
+    let more = hits.len() > LIMIT || cached.len() > LIMIT;
+    hits.truncate(LIMIT);
+    cached.truncate(LIMIT);
+    let kinds: HashMap<&str, Kind> = repos.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+    // By (name, format), in the order found (by name), each repository's
+    // versions.
+    let mut rows: Vec<(String, String, Vec<Versions>)> = Vec::new();
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
+    for h in hits.into_iter().chain(cached) {
+        let i = *at
+            .entry((h.name.clone(), h.format.clone()))
+            .or_insert_with(|| {
+                rows.push((h.name.clone(), h.format.clone(), Vec::new()));
+                rows.len() - 1
+            });
+        let found = &mut rows[i].2;
+        let j = match found.iter().position(|(r, _)| *r == h.repo) {
+            Some(j) => j,
+            None => {
+                found.push((h.repo.clone(), Vec::new()));
+                found.len() - 1
+            }
+        };
+        if !found[j].1.contains(&h.version) {
+            found[j].1.push(h.version);
+        }
+    }
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let titles: HashMap<String, String> = app
+        .engine
+        .formats()
+        .map(|f| (f.id().to_string(), f.title().to_string()))
+        .collect();
+    // The groups the caller reads, and what they read.
+    let groups: Vec<(String, String, Vec<String>)> = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|g| g.kind == Kind::Group && crate::serving::role(app, c, g).is_some())
+        .map(|g| {
+            let members = g
+                .setting_list("members")
+                .iter()
+                .map(|m| pkgpod_engine::group::member_repo(m).to_string())
+                .collect();
+            (g.name, g.format, members)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (name, format, found) in rows {
+        let f = app.engine.format(&format).ok();
+        let newest = found
+            .iter()
+            .flat_map(|(_, v)| v.iter())
+            .filter(|v| !v.is_empty())
+            .max_by(|x, y| f.map_or(x.cmp(y), |f| f.version_cmp(x, y)))
+            .cloned()
+            .unwrap_or_default();
+        let mut found: Vec<FoundIn> = found
+            .into_iter()
+            .map(|(repo, versions)| {
+                let kind = kinds.get(repo.as_str()).copied().unwrap_or(Kind::Hosted);
+                FoundIn {
+                    href: if kind == Kind::Hosted {
+                        pkg_href(&repo, &name)
+                    } else {
+                        format!("/r/{}", crate::serving::percent_encode(&repo))
+                    },
+                    kind: kind_said(kind),
+                    versions: versions.len(),
+                    repo,
+                }
+            })
+            .collect();
+        let href = found
+            .iter()
+            .find(|x| x.kind == "Hosted")
+            .map(|x| x.href.clone())
+            .unwrap_or_default();
+        for (g, gf, members) in &groups {
+            if *gf == format && found.iter().any(|x| members.contains(&x.repo)) {
+                found.push(FoundIn {
+                    repo: g.clone(),
+                    href: format!("/r/{}", crate::serving::percent_encode(g)),
+                    kind: "Group",
+                    versions: 0,
+                });
+            }
+        }
+        // Only where the kind and the repository asked are.
+        found.retain(|x| {
+            (a.kind.is_empty() || x.kind.eq_ignore_ascii_case(&a.kind))
+                && (a.repo.is_empty() || x.repo == a.repo)
+        });
+        if found.is_empty() {
+            continue;
+        }
+        out.push(NameRow {
+            format_title: titles
+                .get(&format)
+                .cloned()
+                .unwrap_or_else(|| format.clone()),
+            name,
+            href,
+            format,
+            newest,
+            found,
+        });
+    }
+    let formats = out.iter().any(|r| r.format != out[0].format);
+    Ok(SearchRows {
+        asked: true,
+        rows: out,
+        more,
+        formats,
+        hint: install_through(app, c, &a.format, &groups)?,
+    })
+}
+
+/// A repository's name and the versions found there of a name.
+type Versions = (String, Vec<String>);
+
+/// A kind as the rows say it.
+fn kind_said(k: Kind) -> &'static str {
+    match k {
+        Kind::Hosted => "Hosted",
+        Kind::Mirror => "Mirror",
+        Kind::Proxy => "Proxy",
+        Kind::Group => "Group",
+    }
+}
+
+/// What a name a proxy has not fetched yet is installed through: a
+/// group the caller reads that reads a proxy, else a proxy it reads (of
+/// `format`, when one is asked); empty: none.
+fn install_through(
+    app: &App,
+    c: &Caller,
+    format: &str,
+    groups: &[(String, String, Vec<String>)],
+) -> Result<String> {
+    let proxies: Vec<pkgpod_engine::RepoInfo> = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|r| r.kind == Kind::Proxy && (format.is_empty() || r.format == format))
+        .collect();
+    let group = groups
+        .iter()
+        .find(|(_, _, m)| proxies.iter().any(|p| m.contains(&p.name)));
+    if let Some((g, ..)) = group {
+        return Ok(g.clone());
+    }
+    Ok(proxies
+        .into_iter()
+        .find(|p| crate::serving::role(app, c, p).is_some())
+        .map(|p| p.name)
+        .unwrap_or_default())
+}
+
+/// The filters above the rows: format, kind and repository, each set or
+/// a menu of the values among the repositories the caller reads (those
+/// that list packages: no mirror).
+fn chips_of(app: &App, c: &Caller, a: &SearchArgs) -> Result<Vec<Chip>> {
+    let mut repos: Vec<pkgpod_engine::RepoInfo> = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|r| r.kind != Kind::Mirror && crate::serving::role(app, c, r).is_some())
+        .collect();
+    repos.sort_by(|x, y| x.name.cmp(&y.name));
+    let titles: HashMap<String, String> = app
+        .engine
+        .formats()
+        .map(|f| (f.id().to_string(), f.title().to_string()))
+        .collect();
+    let title = |f: &str| titles.get(f).cloned().unwrap_or_else(|| f.to_string());
+    let mut formats: Vec<(String, String)> = Vec::new();
+    let mut kinds: Vec<Kind> = Vec::new();
+    for r in &repos {
+        if !formats.iter().any(|(f, _)| *f == r.format) {
+            formats.push((r.format.clone(), title(&r.format)));
+        }
+        if !kinds.contains(&r.kind) {
+            kinds.push(r.kind);
+        }
+    }
+    formats.sort_by_key(|f| f.1.to_lowercase());
+    kinds.sort_by_key(|k| kind_rank(k.as_str()));
+    let chip = |id, label, value: String, remove: String, options| Chip {
+        id,
+        label,
+        value,
+        remove,
+        options,
+    };
+    Ok(vec![
+        chip(
+            "sf-format",
+            "Format",
+            if a.format.is_empty() {
+                String::new()
+            } else {
+                title(&a.format)
+            },
+            a.href(|x| x.format.clear()),
+            formats
+                .into_iter()
+                .map(|(f, t)| (t, a.href(|x| x.format = f)))
+                .collect(),
+        ),
+        chip(
+            "sf-kind",
+            "Kind",
+            Kind::parse(&a.kind)
+                .map(|k| kind_said(k).to_string())
+                .unwrap_or_default(),
+            a.href(|x| x.kind.clear()),
+            kinds
+                .into_iter()
+                .map(|k| {
+                    let to = a.href(|x| x.kind = k.as_str().into());
+                    (kind_said(k).to_string(), to)
+                })
+                .collect(),
+        ),
+        chip(
+            "sf-repo",
+            "Repository",
+            a.repo.clone(),
+            a.href(|x| x.repo.clear()),
+            repos
+                .iter()
+                .filter(|r| a.format.is_empty() || r.format == a.format)
+                .filter(|r| a.kind.is_empty() || r.kind.as_str() == a.kind)
+                .map(|r| (r.name.clone(), a.href(|x| x.repo = r.name.clone())))
+                .collect(),
+        ),
+    ])
 }
 
 /// A path that held a file ([`api::blobs::blob`]).
@@ -57,104 +519,108 @@ pub(crate) struct BlobPart {
     pub(crate) more: Vec<(String, u64)>,
 }
 
-/// Where and when the file of `sha256` appeared, in the repositories
-/// the viewer may read; that none of them has held it, said so.
-async fn blob_rows(app: Arc<App>, v: &Viewer, sha256: String) -> Response {
-    match json_of(api::blobs::blob(State(app), v.who(), Path(sha256.clone())).await) {
-        Ok(b) => render(&BlobPart {
-            sha256: s(&b["sha256"]),
-            rows: b["seen"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|x| BlobRow {
-                    repo: s(&x["repo"]),
-                    format: s(&x["format"]),
-                    path: s(&x["path"]),
-                    version: x["version"].as_i64().unwrap_or(0),
-                    added: when(x["added"].as_i64()),
-                    current: x["current"] == true,
-                    versions: x["versions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_i64)
-                        .collect(),
-                    labels: strs(&x["labels"]),
-                })
-                .collect(),
-            more: b["more"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| (s(&m["repo"]), m["paths"].as_u64().unwrap_or(0)))
-                .collect(),
-        }),
-        Err(Error::NotFound(_)) => msg(
-            true,
-            format!("No repository you may read has held a file of sha256:{sha256}."),
-        ),
-        Err(e) => err_part(e),
+/// Where and when a file appeared, as [`api::blobs::blob`] answers.
+fn blob_part(b: &Value) -> BlobPart {
+    BlobPart {
+        sha256: s(&b["sha256"]),
+        rows: b["seen"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| BlobRow {
+                repo: s(&x["repo"]),
+                format: s(&x["format"]),
+                path: s(&x["path"]),
+                version: x["version"].as_i64().unwrap_or(0),
+                added: when(x["added"].as_i64()),
+                current: x["current"] == true,
+                versions: x["versions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64)
+                    .collect(),
+                labels: strs(&x["labels"]),
+            })
+            .collect(),
+        more: b["more"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| (s(&m["repo"]), m["paths"].as_u64().unwrap_or(0)))
+            .collect(),
     }
 }
 
-pub(crate) async fn search_rows(State(app): St, v: Viewer, Query(q): Query<QQ>) -> Response {
-    if q.q.trim().is_empty() {
+/// That no repository the viewer may read has held a file of `sha256`.
+fn no_blob(sha256: &str) -> Message {
+    Message {
+        ok: true,
+        lines: vec![format!(
+            "No repository you may read has held a file of sha256:{sha256}."
+        )],
+    }
+}
+
+/// Where a search of a sha256 goes when one file has it (one path of
+/// one repository the viewer reads, the current version's): its
+/// package's page where the catalog lists it there, else the file. None:
+/// there are several, or the one is not current (the rows say when it
+/// was).
+async fn blob_target(app: &Arc<App>, b: &Value) -> Option<String> {
+    let seen = b["seen"].as_array()?;
+    let more = b["more"].as_array().is_some_and(|m| !m.is_empty());
+    let [one] = seen.as_slice() else {
+        return None;
+    };
+    if more || one["current"] != true {
+        return None;
+    }
+    let (repo, path) = (s(&one["repo"]), s(&one["path"]));
+    let sha: pkgpod_base::Digest = s(&b["sha256"]).parse().ok()?;
+    let (repo2, path2) = (repo.clone(), path.clone());
+    let item = api::blocking(app, move |app| {
+        let r = app.engine.repo(&repo2)?;
+        if r.kind != Kind::Hosted {
+            return Ok(None);
+        }
+        Ok(app.engine.catalog_item(r.id, &path2, Some(&sha))?)
+    })
+    .await
+    .ok()
+    .flatten();
+    let enc = |v: &str| crate::serving::percent_encode(v).replace('+', "%2B");
+    Some(match item {
+        Some((name, version)) if version.is_empty() => pkg_href(&repo, &name),
+        Some((name, version)) => format!("{}?v={}", pkg_href(&repo, &name), enc(&version)),
+        None => format!("/r/{}/file?path={}", enc(&repo), enc(&path)),
+    })
+}
+
+pub(crate) async fn search_rows(
+    State(app): St,
+    v: Viewer,
+    Query(a): Query<SearchArgs>,
+) -> Response {
+    let q = a.q.trim().to_string();
+    if q.is_empty() {
         return msg(true, "Type part of a package name, or a file's sha256.");
     }
-    if let Some(sha256) = sha256_asked(&q.q) {
-        return blob_rows(app, &v, sha256).await;
+    if let Some(sha256) = sha256_asked(&q) {
+        return match json_of(api::blobs::blob(State(app), v.who(), Path(sha256.clone())).await) {
+            Ok(b) => render(&blob_part(&b)),
+            Err(Error::NotFound(_)) => render(&no_blob(&sha256)),
+            Err(e) => err_part(e),
+        };
     }
-    let limit = 300;
-    let q = q.q;
-    match json_of(
-        api::search_list(
-            State(app),
-            v.who(),
-            Query(api::SearchQ {
-                q: q.clone(),
-                repo: None,
-                limit: Some(limit),
-            }),
-        )
-        .await,
-    ) {
-        Ok(list) => {
-            let rows = pkg_rows(&list);
-            let total = rows.len();
-            render(&PackagesPart {
-                limit_hit: total >= limit,
-                grouped: false,
-                total,
-                groups: pkg_groups(rows, false),
-                show_repo: true,
-                can_write: false,
-                repo: String::new(),
-                // What was asked: nothing found is not nothing there.
-                q,
-                at: String::new(),
-                wheres: Vec::new(),
-                others: Vec::new(),
-                title: "Packages",
-                cols: ["Name", "Version", "Where"],
-                show_version: true,
-                show_size: true,
-                show_downloads: false,
-            })
-        }
+    let c = v.caller.clone();
+    match api::blocking(&app, move |app| name_rows(app, &c, &a)).await {
+        Ok(r) => render(&SearchRowsPart { r }),
         Err(e) => err_part(e),
     }
 }
 
 // ---- which package holds a file ----
-
-#[derive(Template)]
-#[template(path = "contents.html")]
-pub(crate) struct ContentsPage {
-    pub(crate) s: Shell,
-    pub(crate) path: String,
-    pub(crate) limit: usize,
-}
 
 #[derive(Deserialize, Default)]
 pub(crate) struct PathQ {
@@ -162,12 +628,14 @@ pub(crate) struct PathQ {
     pub(crate) path: String,
 }
 
-pub(crate) async fn contents_page(v: Viewer, Query(q): Query<PathQ>) -> Response {
-    render(&ContentsPage {
-        s: v.shell("search").await,
-        path: q.path,
-        limit: api::contents::LIMIT,
-    })
+/// The search of files inside packages, at its address of before.
+pub(crate) async fn contents_page(st: St, v: Viewer, Query(q): Query<PathQ>) -> Response {
+    let a = SearchArgs {
+        q: q.path,
+        within: "files".into(),
+        ..SearchArgs::default()
+    };
+    search_page(st, v, Query(a)).await
 }
 
 /// A package holding a file asked for.
