@@ -1,12 +1,13 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# A deb mirror's packages (MirrorPackages), from its listing (read from
    its own indexes after each sync): by dist, component and
-   architecture; those checked copied into one of the viewer's own
-   repositories. While it has none, a note that asks again. #}
+   architecture, a dist's other names (stable) with it; those checked
+   copied into one of the viewer's own repositories. While it has
+   none, a note that asks again. #}
 <div class="bar r-bar" id="mpk">
   {% if !dists.is_empty() %}<form class="r-filters" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="change, input from:find input[name=q] delay:300ms">
     <input class="filter" type="search" id="mpk-q" name="q" value="{{ q }}" placeholder="Filter packages" aria-label="Filter packages" autocomplete="off" spellcheck="false">
-    <select class="filter" name="dist" aria-label="Release">{% for (d, on) in dists %}<option{% if on %} selected{% endif %}>{{ d }}</option>{% endfor %}</select>
+    <select class="filter" name="dist" aria-label="Release">{% for (d, label, on) in dists %}<option value="{{ d }}"{% if on %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
     <select class="filter" name="component" aria-label="Component">{% for (c, on) in comps %}<option{% if on %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
     <select class="filter" name="arch" aria-label="Architecture">{% for (a, on) in archs %}<option{% if on %} selected{% endif %}>{{ a }}</option>{% endfor %}</select>
   </form>{% endif %}

@@ -1,4 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{# An RPM, Arch or Alpine mirror's packages (MirrorIndex), from its
+   listing (read from its own indexes after each sync), by index. While
+   it has none, a note that asks again. #}
 <div class="card" id="mpk">
   <div class="card-head"><h2>Packages</h2><span class="hint">from the mirror's own indexes</span></div>
   {% if !places.is_empty() %}<div class="card-body">
@@ -7,7 +10,8 @@
     <input type="search" id="mpk-q" name="q" value="{{ q }}" placeholder="filter by name" aria-label="Name">
   </form>
   </div>{% endif %}
-  {% if !note.is_empty() %}<p class="empty">{{ note }}</p>
+  {% if preparing %}<p class="empty" hx-get="/r/{{ repo }}/packages?q={{ q|urlencode }}&amp;place={{ place|urlencode }}" hx-trigger="load delay:3s" hx-target="#tab">{{ note }}</p>
+  {% else if !note.is_empty() %}<p class="empty">{{ note }}</p>
   {% else if rows.is_empty() %}<p class="empty">No package matches.</p>
   {% else %}
   <div class="table-wrap"><table>

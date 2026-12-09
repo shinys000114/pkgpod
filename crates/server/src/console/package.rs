@@ -915,7 +915,7 @@ fn readable_ids(app: &App, caller: &Caller, format: &str) -> Vec<i64> {
 fn mirror_listings(
     app: &App,
     caller: &Caller,
-) -> Vec<(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)> {
+) -> Vec<(String, std::sync::Arc<crate::jobs::mirror_index::Listing>)> {
     let mut out: Vec<_> = app
         .engine
         .repos()
@@ -943,13 +943,13 @@ pub(crate) fn mirror_list_href(mirror: &str, name: &str, dist: &str) -> String {
 /// The packages of `names` in the repositories of `readable` (those of
 /// `r`'s format its viewer reads), `r` first: (address, `version in
 /// repo`), one per name; and in the mirrors of `mirrors` (those its
-/// viewer reads): `name in debian, trixie`.
+/// viewer reads): `name in debian: trixie, bookworm and 2 more`.
 fn found_where(
     app: &App,
     r: &pkgpod_engine::RepoInfo,
     names: &[String],
     readable: &[i64],
-    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)],
+    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::Listing>)],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let f = app.engine.format(&r.format).ok();
@@ -977,7 +977,7 @@ fn found_where(
         for (m, x) in mirrors {
             if let Some(i) = x.find(n) {
                 let on = x.dists_of(i);
-                let words = format!("{n} in {m}, {}", on.join(", "));
+                let words = format!("{n} in {}", in_mirror(m, &on));
                 let first = on.first().copied().unwrap_or_default();
                 out.push((mirror_list_href(m, n, first), words));
             }
@@ -986,11 +986,23 @@ fn found_where(
     out
 }
 
+/// Mirror `m` and the dists `on` of it (its own, newest first), short:
+/// `debian: trixie, bookworm, bullseye and 4 more`.
+fn in_mirror(m: &str, on: &[&str]) -> String {
+    match on {
+        [] => m.to_string(),
+        [a] => format!("{m}: {a}"),
+        [a, b] => format!("{m}: {a} and {b}"),
+        [a, b, c] => format!("{m}: {a}, {b} and {c}"),
+        [a, b, c, rest @ ..] => format!("{m}: {a}, {b}, {c} and {} more", rest.len()),
+    }
+}
+
 /// The packages of `mirrors` whose relations name `name`, after `used`
 /// (the hosted ones'), [`USED_FROM_MIRRORS`] at most; how many more
 /// there are, in words (empty: none).
 fn used_in_mirrors(
-    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::DebIndex>)],
+    mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::Listing>)],
     name: &str,
     used: &mut Vec<UsedBy>,
 ) -> String {
@@ -999,7 +1011,7 @@ fn used_in_mirrors(
     for (m, x) in mirrors {
         let Some(i) = x.find(name) else { continue };
         let mut left = 0usize;
-        for (j, relation) in x.used_by(i) {
+        for (j, relation, how) in x.used_by(i) {
             if shown >= USED_FROM_MIRRORS {
                 left += 1;
                 continue;
@@ -1014,8 +1026,8 @@ fn used_in_mirrors(
                     .next()
                     .map(|f| f.version.to_string())
                     .unwrap_or_default(),
-                repo: format!("{m}, {}", on.join(", ")),
-                relation: relation.to_string(),
+                repo: in_mirror(m, &on),
+                relation: format!("{relation}: {how}"),
             });
         }
         if left > 0 {
@@ -1332,7 +1344,7 @@ mod tests {
         let mirror = |m: &str, n: &str| {
             (
                 format!("/r/{m}?tab=packages&q={n}&dist=stable"),
-                format!("{n} in {m}, stable"),
+                format!("{n} in {m}: stable"),
             )
         };
         let mut want = at("web", "foo 0.1 here");
@@ -1360,6 +1372,26 @@ mod tests {
         assert_eq!(origin_words(&app, &anon, &dump), "imported from a dump");
         assert!(dump_import(&dump) && !dump_import(&job));
         assert_eq!(origin_words(&app, &anon, &job), "an import");
+    }
+
+    /// A mirror's dists are said short: three, then how many more.
+    #[test]
+    fn console_package_says_a_mirror_s_dists_short() {
+        assert_eq!(in_mirror("debian", &[]), "debian");
+        assert_eq!(in_mirror("debian", &["trixie"]), "debian: trixie");
+        assert_eq!(
+            in_mirror("debian", &["trixie", "bookworm"]),
+            "debian: trixie and bookworm"
+        );
+        assert_eq!(
+            in_mirror("debian", &["trixie", "bookworm", "bullseye"]),
+            "debian: trixie, bookworm and bullseye"
+        );
+        let all = ["trixie", "bookworm", "bullseye", "forky", "sid", "a", "b"];
+        assert_eq!(
+            in_mirror("debian", &all),
+            "debian: trixie, bookworm, bullseye and 4 more"
+        );
     }
 
     /// Used by names the packages of the mirrors the viewer reads whose
@@ -1393,9 +1425,10 @@ mod tests {
                 "1.0"
             )
         );
+        // The relation as a hosted row says it.
         assert_eq!(
             (u.repo.as_str(), u.relation.as_str()),
-            ("debian, stable", "Depends")
+            ("debian: stable", "Depends: hello (>= 1.0)")
         );
         let mut none = Vec::new();
         let more = used_in_mirrors(

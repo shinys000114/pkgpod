@@ -225,14 +225,33 @@ pub(crate) struct MirrorIndex {
     pub(crate) repo: String,
     /// Where its files are served, for their links.
     pub(crate) base: String,
+    pub(crate) place: String,
     pub(crate) places: Vec<(String, bool)>,
     pub(crate) q: String,
     pub(crate) rows: Vec<PkgRow>,
     pub(crate) total: usize,
     pub(crate) note: String,
+    /// It has no listing yet: the tab asks again in a moment.
+    pub(crate) preparing: bool,
 }
 
-/// An RPM, Arch or Alpine mirror's packages, from the index chosen.
+/// What the Packages tab says while a mirror's listing is made.
+const PREPARING: &str = "Listing is being prepared: it is read from the mirror's indexes once, after each sync. It shows here when it is ready.";
+
+/// Mirror `r`'s listing, never read in a request
+/// ([`crate::jobs::mirror_index::listing`]).
+async fn listing_of(
+    app: &Arc<App>,
+    r: &pkgpod_engine::RepoInfo,
+) -> Option<Arc<crate::jobs::mirror_index::Listing>> {
+    let (app2, r2) = (app.clone(), r.clone());
+    tokio::task::spawn_blocking(move || crate::jobs::mirror_index::listing(&app2, &r2))
+        .await
+        .unwrap_or_default()
+}
+
+/// An RPM, Arch or Alpine mirror's packages in the index chosen, from
+/// its listing.
 pub(crate) async fn mirror_index_packages(
     app: Arc<App>,
     v: Viewer,
@@ -244,77 +263,72 @@ pub(crate) async fn mirror_index_packages(
         Ok(r) => r,
         Err(e) => return v.part_err(e),
     };
-    let r2 = r.clone();
-    let places = tokio::task::spawn_blocking(move || crate::jobs::mirror_pkgs::index_places(&r2))
-        .await
-        .unwrap_or_default();
-    let chosen = places
-        .iter()
-        .find(|(n, _)| *n == q.place)
-        .or(places.first())
-        .cloned();
     let urls = r.setting_list("urls");
     let mut out = MirrorIndex {
         base: base_url(&app, &r, &urls, &host_of(&headers)),
-        places: places
-            .iter()
-            .map(|(n, _)| (n.clone(), chosen.as_ref().is_some_and(|c| c.0 == *n)))
-            .collect(),
+        place: q.place.clone(),
+        places: Vec::new(),
         q: q.q.clone(),
         rows: Vec::new(),
         total: 0,
         note: String::new(),
+        preparing: false,
         repo,
     };
-    let Some((place, index)) = chosen else {
+    let Some(x) = listing_of(&app, &r).await else {
+        out.preparing = true;
+        out.note = PREPARING.into();
+        return render(&out);
+    };
+    let chosen = x
+        .places
+        .iter()
+        .position(|p| p.dist == q.place)
+        .or((!x.places.is_empty()).then_some(0));
+    out.places = x
+        .places
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.dist.clone(), Some(i) == chosen))
+        .collect();
+    let Some(chosen) = chosen else {
         out.note = "No index received yet: sync the mirror first.".into();
         return render(&out);
     };
-    let (format, tree) = (r.format.clone(), r.tree_dir());
-    match tokio::task::spawn_blocking(move || {
-        crate::jobs::mirror_pkgs::load_index(&format, &tree, &index)
-    })
-    .await
-    {
-        Ok(Ok(pkgs)) => {
-            let needle = q.q.trim().to_lowercase();
-            let hits: Vec<_> = pkgs
-                .iter()
-                .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
-                .collect();
-            out.total = hits.len();
-            out.rows = hits
-                .into_iter()
-                .take(500)
-                .map(|p| PkgRow {
-                    repo: String::new(),
-                    name: p.name.clone(),
-                    version: p.version.clone(),
-                    extra: p.arch.clone(),
-                    size: crate::serving::human(p.size),
-                    bytes: p.size,
-                    path: p.filename.clone(),
-                    // Its address, each segment encoded (gcc-c++).
-                    file: format!(
-                        "{}{}",
-                        out.base,
-                        p.filename
-                            .split('/')
-                            .map(crate::serving::percent_encode)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    ),
-                    downloads: 0,
-                    href: String::new(),
-                })
-                .collect();
+    let place = &x.places[chosen];
+    out.place = place.dist.clone();
+    if !place.read {
+        out.note = format!("This mirror's index of {} could not be read.", place.dist);
+        return render(&out);
+    }
+    for i in x.matching(&q.q) {
+        for f in x.files(i).filter(|f| f.on(chosen as u16)) {
+            out.total += 1;
+            if out.rows.len() >= 500 {
+                continue;
+            }
+            let path = f.filename();
+            out.rows.push(PkgRow {
+                repo: String::new(),
+                name: x.name(i).to_string(),
+                version: f.version.to_string(),
+                extra: f.arch.to_string(),
+                size: crate::serving::human(f.size),
+                bytes: f.size,
+                // Its address, each segment encoded (gcc-c++).
+                file: format!(
+                    "{}{}",
+                    out.base,
+                    path.split('/')
+                        .map(crate::serving::percent_encode)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ),
+                path,
+                downloads: 0,
+                href: String::new(),
+            });
         }
-        // Its path is the server's: for the log.
-        Ok(Err(e)) => {
-            tracing::warn!("{}: its index of {place}: {e}", out.repo);
-            out.note = format!("This mirror's index of {place} could not be read.");
-        }
-        Err(_) => out.note = "reading the index failed".into(),
     }
     render(&out)
 }
@@ -328,7 +342,9 @@ pub(crate) struct MirrorPackages {
     pub(crate) dist: String,
     pub(crate) comp: String,
     pub(crate) arch: String,
-    pub(crate) dists: Vec<(String, bool)>,
+    /// Each dist as asked for, as shown (with its other names), and
+    /// whether it is the one shown.
+    pub(crate) dists: Vec<(String, String, bool)>,
     pub(crate) comps: Vec<(String, bool)>,
     pub(crate) archs: Vec<(String, bool)>,
     pub(crate) q: String,
@@ -351,12 +367,7 @@ pub(crate) async fn mirror_packages(
     };
     // Its listing, read from its indexes as a sync ended: never parsed
     // here.
-    let listing = {
-        let (app2, r2) = (app.clone(), r.clone());
-        tokio::task::spawn_blocking(move || crate::jobs::mirror_index::listing(&app2, &r2))
-            .await
-            .unwrap_or_default()
-    };
+    let listing = listing_of(&app, &r).await;
     let targets = {
         let (app2, caller) = (app.clone(), v.caller.clone());
         tokio::task::spawn_blocking(move || -> Vec<String> {
@@ -391,11 +402,14 @@ pub(crate) async fn mirror_packages(
         // Asked again as asked.
         (out.dist, out.comp, out.arch) = (q.dist.clone(), q.component.clone(), q.arch.clone());
         out.preparing = true;
-        out.note = "Listing is being prepared: it is read from the mirror's indexes once, after each sync. It shows here when it is ready.".into();
+        out.note = PREPARING.into();
         return render(&out);
     };
     // Only what it keeps an index of, each choice among those of the
     // one before it: a component of the dist, an architecture of both.
+    // A dist is one of its own (`trixie`), its other names (`stable`)
+    // with it; the one asked for, else the mirror's first, else
+    // `stable`, else the newest.
     let pick = |want: &str, list: &[String], pref: &str| -> String {
         if !want.is_empty() && list.iter().any(|x| x == want) {
             want.to_string()
@@ -405,30 +419,47 @@ pub(crate) async fn mirror_packages(
             list.first().cloned().unwrap_or_default()
         }
     };
+    let own = |d: &str| x.own_dist(d).map(|o| o.name.clone());
+    let wanted = own(&q.dist).filter(|d| x.codenames().any(|c| c.name == *d));
+    let d = wanted
+        .or_else(|| own(x.default_dist(&r.setting_list("dists"))?))
+        .unwrap_or_default();
+    out.dists = x
+        .codenames()
+        .map(|c| {
+            let aliases = x.aliases(&c.name);
+            let label = if aliases.is_empty() {
+                c.name.clone()
+            } else {
+                format!("{} ({})", c.name, aliases.join(", "))
+            };
+            (c.name.clone(), label, c.name == d)
+        })
+        .collect();
+    let in_dist = |k: &&crate::jobs::mirror_index::Place| k.dist == d;
     let names = |mut v: Vec<String>| {
         v.sort();
         v.dedup();
         v
     };
-    let kept = &x.places;
-    let dists = names(kept.iter().map(|k| k.dist.clone()).collect());
-    let d = pick(&q.dist, &dists, "");
     let comps = names(
-        kept.iter()
-            .filter(|k| k.dist == d)
+        x.places
+            .iter()
+            .filter(in_dist)
             .map(|k| k.comp.clone())
             .collect(),
     );
     let c = pick(&q.component, &comps, "main");
     let archs = names(
-        kept.iter()
-            .filter(|k| k.dist == d && k.comp == c)
+        x.places
+            .iter()
+            .filter(in_dist)
+            .filter(|k| k.comp == c)
             .map(|k| k.arch.clone())
             .collect(),
     );
     let a = pick(&q.arch, &archs, "amd64");
     let mark = |list: &[String], sel: &str| list.iter().map(|x| (x.clone(), x == sel)).collect();
-    out.dists = mark(&dists, &d);
     out.comps = mark(&comps, &c);
     out.archs = mark(&archs, &a);
     (out.dist, out.comp, out.arch) = (d.clone(), c.clone(), a.clone());
@@ -441,9 +472,10 @@ pub(crate) async fn mirror_packages(
         return render(&out);
     }
     for i in x.matching(&q.q) {
-        for f in x.files(i).filter(|f| f.places.contains(&place)) {
+        for f in x.files(i).filter(|f| f.on(place)) {
             out.total += 1;
             if out.rows.len() < 500 {
+                let path = f.filename();
                 out.rows.push(PkgRow {
                     repo: String::new(),
                     name: x.name(i).to_string(),
@@ -451,8 +483,8 @@ pub(crate) async fn mirror_packages(
                     extra: f.arch.to_string(),
                     size: crate::serving::human(f.size),
                     bytes: f.size,
-                    path: f.filename.clone(),
-                    file: f.filename,
+                    file: path.clone(),
+                    path,
                     downloads: 0,
                     href: String::new(),
                 });
@@ -479,7 +511,7 @@ pub(crate) async fn packages_part(
         Kind::Mirror if r.format == "deb" => {
             return mirror_packages(app, v, repo, mq).await;
         }
-        Kind::Mirror if matches!(r.format.as_str(), "rpm" | "arch" | "apk") => {
+        Kind::Mirror if crate::jobs::mirror_index::listed(&r) => {
             return mirror_index_packages(app, v, headers, repo, mq).await;
         }
         Kind::Mirror => {
@@ -852,6 +884,128 @@ mod tests {
         );
         std::fs::write(&index, "not an index").unwrap();
         assert!(tab().await.contains("<td class=\"name\">hello</td>"));
+    }
+
+    /// What `uri` shows the server admin `sid` is the session of.
+    async fn shown(app: &Arc<App>, sid: &str, uri: &str) -> String {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+            .body(Body::empty())
+            .unwrap();
+        let resp = crate::web::router(app.clone()).oneshot(req).await.unwrap();
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// A deb mirror's Packages tab shows a dist with its other names
+    /// (`trixie (Debian13.2, stable)`), the newest first; at first the
+    /// mirror's first dist, else stable, else the newest.
+    #[tokio::test]
+    async fn console_mirror_packages_show_a_dist_with_its_other_names() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "dm".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "dists": ["bookworm"]}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let dists = r.tree_dir().join("dists");
+        for (d, suite, version) in [
+            ("bookworm", "oldstable", "12.12"),
+            ("trixie", "stable", "13.2"),
+            ("forky", "testing", ""),
+        ] {
+            let at = dists.join(d).join("main/binary-amd64");
+            std::fs::create_dir_all(&at).unwrap();
+            let rel = format!(
+                "Suite: {suite}\nCodename: {d}\nVersion: {version}\nComponents: main\nArchitectures: amd64\n"
+            );
+            std::fs::write(dists.join(d).join("Release"), rel).unwrap();
+            let pkg = format!("Package: hello-{d}\nVersion: 1.0\nArchitecture: amd64\n\n");
+            std::fs::write(at.join("Packages"), pkg).unwrap();
+        }
+        for alias in ["stable", "Debian13.2"] {
+            std::os::unix::fs::symlink("trixie", dists.join(alias)).unwrap();
+        }
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::jobs::mirror_index::refresh(&r, &never, &|_| {});
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let options = "<option value=\"trixie\">trixie (Debian13.2, stable)</option><option value=\"bookworm\" selected>bookworm</option><option value=\"forky\">forky</option>";
+        let first = shown(&app, &sid, "/r/dm/packages").await;
+        assert!(
+            first.contains(options) && first.contains("hello-<wbr>bookworm"),
+            "{first}"
+        );
+        // Asked by another name: the dist it is.
+        let page = shown(&app, &sid, "/r/dm/packages?dist=stable").await;
+        assert!(
+            page.contains("<option value=\"trixie\" selected>trixie (Debian13.2, stable)")
+                && page.contains("hello-<wbr>trixie"),
+            "{page}"
+        );
+        // Not set to sync one: stable.
+        let set = json!({"source": "http://127.0.0.1:9/", "dists": []});
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = ?1 WHERE name = 'dm'",
+                    [set.to_string()],
+                )
+            })
+            .unwrap();
+        let page = shown(&app, &sid, "/r/dm/packages").await;
+        assert!(page.contains("hello-<wbr>trixie"), "{page}");
+    }
+
+    /// An RPM mirror's Packages tab reads its listing too, never its
+    /// index: while it has none it says so and asks again.
+    #[tokio::test]
+    async fn console_rpm_mirror_packages_read_the_listing() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "el".into(),
+            format: "rpm".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "repos": ["el9"]}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let repodata = r.tree_dir().join("el9/repodata");
+        std::fs::create_dir_all(&repodata).unwrap();
+        let repomd = r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><checksum type="sha256">aa</checksum><location href="repodata/aa-primary.xml"/></data></repomd>"#;
+        std::fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+        let primary = r#"<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1"><package type="rpm"><name>gcc-c++</name><arch>x86_64</arch><version epoch="0" ver="14" rel="1"/><checksum type="sha256" pkgid="YES">bb</checksum><size package="5"/><location href="Packages/gcc-c++-14-1.x86_64.rpm"/></package></metadata>"#;
+        std::fs::write(repodata.join("aa-primary.xml"), primary).unwrap();
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let first = shown(&app, &sid, "/r/el/packages?q=gcc&place=el9").await;
+        assert!(
+            first.contains("Listing is being prepared")
+                && first.contains(
+                    "hx-get=\"/r/el/packages?q=gcc&amp;place=el9\" hx-trigger=\"load delay:3s\""
+                ),
+            "{first}"
+        );
+        let mut page = String::new();
+        for _ in 0..100 {
+            page = shown(&app, &sid, "/r/el/packages?q=gcc").await;
+            if !page.contains("Listing is being prepared") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            page.contains("<b>gcc-c++</b>")
+                && page.contains("/el/el9/Packages/gcc-c++-14-1.x86_64.rpm\" download>"),
+            "{page}"
+        );
     }
 
     /// A Packages tab reads [`READ_ROWS`] rows at most, and says when

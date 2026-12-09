@@ -4,39 +4,6 @@
 //! received tree.
 
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
-
-/// Dists, components and architectures a received apt tree has (from its
-/// `dists/*/Release` headers).
-pub(crate) fn tree_index(tree: &FsPath) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let dists = dist_names(tree);
-    let (mut comps, mut archs) = (Vec::<String>::new(), Vec::<String>::new());
-    for d in &dists {
-        let Ok(text) = read_head(&tree.join("dists").join(d).join("Release"), 16 << 10) else {
-            continue;
-        };
-        for line in text.lines() {
-            let (list, into) = if let Some(v) = line.strip_prefix("Components:") {
-                (v, &mut comps)
-            } else if let Some(v) = line.strip_prefix("Architectures:") {
-                (v, &mut archs)
-            } else {
-                continue;
-            };
-            for x in list.split_whitespace() {
-                // "updates/main" in Debian's security Release: the dir name.
-                let x = x.rsplit('/').next().unwrap_or(x).to_string();
-                if !into.contains(&x) {
-                    into.push(x);
-                }
-            }
-        }
-    }
-    comps.sort();
-    archs.sort();
-    (dists, comps, archs)
-}
 
 /// The dists of a received apt tree: those with a `Release` or an
 /// `InRelease`, sorted.
@@ -55,15 +22,15 @@ pub(crate) fn dist_names(tree: &FsPath) -> Vec<String> {
     dists
 }
 
-/// The `Packages` indexes a received apt tree keeps: (dist, component,
-/// architecture) of each its dists' `Release` (else `InRelease`) lists
-/// and the tree has (a mirror syncs only the architectures and
-/// components it is set to), sorted. Names that are no plain directory
-/// name are left out.
-pub(crate) fn kept_indexes(tree: &FsPath) -> Vec<(String, String, String)> {
+/// The `Packages` indexes a received apt tree keeps of `dists`: (dist,
+/// component, architecture) of each its dists' `Release` (else
+/// `InRelease`) lists and the tree has (a mirror syncs only the
+/// architectures and components it is set to), sorted. Names that are
+/// no plain directory name are left out.
+pub(crate) fn kept_indexes(tree: &FsPath, dists: &[String]) -> Vec<(String, String, String)> {
     let plain = |x: &str| !x.is_empty() && !x.contains(['/', '\\', '\0']) && x != "." && x != "..";
     let mut out = Vec::new();
-    for d in dist_names(tree).iter().filter(|d| plain(d)) {
+    for d in dists.iter().filter(|d| plain(d)) {
         let dir = tree.join("dists").join(d);
         let Ok(text) = read_head(&dir.join("Release"), 16 << 10)
             .or_else(|_| read_head(&dir.join("InRelease"), 16 << 10))
@@ -105,54 +72,14 @@ fn read_head(p: &FsPath, max: usize) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-#[derive(Clone)]
+/// A package of an RPM, Arch or Alpine index.
 pub(crate) struct Pkg {
     pub name: String,
     pub version: String,
     pub arch: String,
     pub size: u64,
+    /// Its file, as a path in the tree.
     pub filename: String,
-}
-
-/// What an index was read from: its path, when it was written, its
-/// size.
-type Stamp = (PathBuf, SystemTime, u64);
-
-/// The stamp of index file `path`.
-fn stamp(path: &FsPath) -> Result<Stamp, String> {
-    let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let t = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    Ok((path.to_path_buf(), t, m.len()))
-}
-
-/// Indexes read, the last few kept while unchanged: a filter typed
-/// letter by letter, and viewers of a few indexes at once, read each
-/// one once.
-const KEPT: usize = 4;
-
-/// Indexes read, as each was when it was ([`KEPT`]).
-type Kept = Mutex<Vec<(Stamp, Arc<Vec<Pkg>>)>>;
-
-/// The index read as `s` is, if it is one of the kept (then the last
-/// to go).
-fn kept_read(c: &Kept, s: &Stamp) -> Option<Arc<Vec<Pkg>>> {
-    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-    let i = g.iter().position(|(k, _)| k == s)?;
-    let hit = g.remove(i);
-    let v = hit.1.clone();
-    g.push(hit);
-    Some(v)
-}
-
-/// Keeps index `v`, read as `s` is, in place of one of the same path,
-/// the one used least lately going when there are [`KEPT`].
-fn keep_read(c: &Kept, s: Stamp, v: Arc<Vec<Pkg>>) {
-    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-    g.retain(|(k, _)| k.0 != s.0);
-    if g.len() >= KEPT {
-        g.remove(0);
-    }
-    g.push((s, v));
 }
 
 /// The text of a `Packages` index in `dir` (any compression), if any.
@@ -255,24 +182,8 @@ fn inside_tree(tree: &FsPath, p: &FsPath) -> bool {
 }
 
 /// Indexes found in a received tree (an rsync mirror names none), a few
-/// levels deep; kept a minute per tree.
+/// levels deep.
 fn found_places(format: &str, tree: &FsPath) -> Vec<(String, PathBuf)> {
-    type Found = (
-        (String, PathBuf),
-        std::time::Instant,
-        Vec<(String, PathBuf)>,
-    );
-    static C: OnceLock<Mutex<Vec<Found>>> = OnceLock::new();
-    let c = C.get_or_init(|| Mutex::new(Vec::new()));
-    let key = (format.to_string(), tree.to_path_buf());
-    if let Some((_, _, v)) = c
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(k, at, _)| *k == key && at.elapsed().as_secs() < 60)
-    {
-        return v.clone();
-    }
     let mut out = Vec::new();
     let mut stack = vec![(tree.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -316,25 +227,13 @@ fn found_places(format: &str, tree: &FsPath) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
-    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-    g.retain(|(k, at, _)| *k != key && at.elapsed().as_secs() < 60);
-    g.push((key, std::time::Instant::now(), out.clone()));
     out
 }
 
-/// The packages an RPM, Arch or Alpine index names, by name; the files
-/// as paths in the tree. The last few read are kept while unchanged.
-pub(crate) fn load_index(
-    format: &str,
-    tree: &FsPath,
-    index: &FsPath,
-) -> Result<Arc<Vec<Pkg>>, String> {
-    static C: OnceLock<Kept> = OnceLock::new();
-    let c = C.get_or_init(|| Mutex::new(Vec::new()));
-    let st = stamp(index)?;
-    if let Some(v) = kept_read(c, &st) {
-        return Ok(v);
-    }
+/// The packages an RPM, Arch or Alpine index names; the files as paths
+/// in the tree. Read where a mirror's listing is made
+/// ([`super::mirror_index`]), never in a request.
+pub(crate) fn read_index(format: &str, tree: &FsPath, index: &FsPath) -> Result<Vec<Pkg>, String> {
     let dir = index.parent().unwrap_or(tree);
     let rel = |p: &str| {
         dir.join(p)
@@ -343,7 +242,7 @@ pub(crate) fn load_index(
             .unwrap_or_default()
     };
     let err = |e: pkgpod_mirror::Error| e.to_string();
-    let mut out: Vec<Pkg> = match format {
+    let out: Vec<Pkg> = match format {
         "rpm" => {
             // index: <repo>/repodata/repomd.xml; hrefs are from <repo>/.
             let repo = dir.parent().unwrap_or(tree);
@@ -402,10 +301,7 @@ pub(crate) fn load_index(
         }
         _ => return Err(format!("{format}: no index to read")),
     };
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| b.version.cmp(&a.version)));
-    let v = Arc::new(out);
-    keep_read(c, st, v.clone());
-    Ok(v)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -490,43 +386,12 @@ mod tests {
         touch(&dists.join("next/main/binary-arm64/Packages.gz"));
         let k = |d: &str, c: &str, a: &str| (d.to_string(), c.to_string(), a.to_string());
         assert_eq!(
-            kept_indexes(d.path()),
+            kept_indexes(d.path(), &dist_names(d.path())),
             [
                 k("next", "main", "arm64"),
                 k("stable", "contrib", "amd64"),
                 k("stable", "main", "amd64")
             ]
-        );
-    }
-
-    /// Four indexes are kept while unchanged, the one used least lately
-    /// going for a fifth; one written again is read again.
-    #[test]
-    fn indexes_read_are_kept_while_unchanged() {
-        let c: Kept = Mutex::new(Vec::new());
-        let at = |n: u64| (PathBuf::from(format!("i{n}")), SystemTime::UNIX_EPOCH, n);
-        let read = |n: u64| Arc::new(Vec::<Pkg>::with_capacity(n as usize));
-        let first: Vec<_> = (0..4).map(read).collect();
-        for (n, v) in first.iter().enumerate() {
-            keep_read(&c, at(n as u64), v.clone());
-        }
-        // Used again, the first is kept over the second.
-        assert!(Arc::ptr_eq(&kept_read(&c, &at(0)).unwrap(), &first[0]));
-        keep_read(&c, at(4), read(4));
-        assert!(Arc::ptr_eq(&kept_read(&c, &at(0)).unwrap(), &first[0]));
-        assert!(Arc::ptr_eq(&kept_read(&c, &at(3)).unwrap(), &first[3]));
-        assert!(kept_read(&c, &at(1)).is_none());
-        // Written again (another size): not the one kept, which goes.
-        let again = (PathBuf::from("i3"), SystemTime::UNIX_EPOCH, 9);
-        assert!(kept_read(&c, &again).is_none());
-        keep_read(&c, again.clone(), read(9));
-        assert_eq!(
-            c.lock()
-                .unwrap()
-                .iter()
-                .filter(|(k, _)| k.0 == again.0)
-                .count(),
-            1
         );
     }
 }
