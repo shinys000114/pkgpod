@@ -11,7 +11,7 @@
   </form>
   <div class="seg r-view" role="group" aria-label="View"><button type="button" aria-pressed="true">{{ list_word }}</button><button type="button" aria-pressed="false" hx-get="/r/{{ repo }}/tree?path=" hx-target="#tab">{{ tree_word }}</button></div>
 </div>
-{% if rows.is_empty() %}<p class="empty-hint">{% if !q.is_empty() || !dist.is_empty() || !component.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet. Upload puts packages here; How to install says how to publish from a terminal.{% endif %}</p>{% else %}
+{% if rows.is_empty() %}<p class="empty-hint">{% if capped > 0 %}More than {{ capped }} match, so not all are shown; filter to narrow.{% else if !q.is_empty() || !dist.is_empty() || !component.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet. Upload puts packages here; How to install says how to publish from a terminal.{% endif %}</p>{% else %}
 <form id="r-pick">
 <table class="table r-list sortable">
   <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="r-all" aria-label="Select all"></th>{% endif %}<th>{{ cols[0] }}</th>{% if show_version %}<th>{{ cols[1] }}</th>{% endif %}{% if show_release %}<th>Release</th>{% endif %}{% if show_comp %}<th class="hide-s">Component</th>{% endif %}{% if show_arch %}<th class="hide-s">Arch</th>{% endif %}{% if show_extra %}<th class="hide-s">{{ cols[2] }}</th>{% endif %}{% if show_size %}<th class="num hide-s">Size</th>{% endif %}<th class="num">Downloads, 30 days</th></tr></thead>
@@ -27,5 +27,6 @@
   <button class="btn small" type="button" data-modal="m-remove">Remove…</button>
 </div>{% endif %}
 </form>
-{% if limit_hit %}<p class="empty-hint">Only the first {{ rows.len() }} of {{ total }} are shown; narrow the filter.</p>{% endif %}
+{% if capped > 0 %}<p class="empty-hint">More than {{ capped }} match, so not all are shown; filter to narrow.</p>
+{% else if limit_hit %}<p class="empty-hint">Only the first {{ rows.len() }} of {{ total }} are shown; narrow the filter.</p>{% endif %}
 {% endif %}

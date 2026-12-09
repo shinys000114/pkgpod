@@ -404,3 +404,60 @@ fn console_mirror_running_turns_sync_now_off() {
     let (st, refresh, _) = now("?job=1");
     assert!(st == 200 && refresh, "{st}");
 }
+
+/// A deb mirror's Packages offer the dists, components and
+/// architectures it keeps an index of, not every one its upstream's
+/// Release lists; whatever is asked, the answer names no server path,
+/// to who has not logged in too, and an index that cannot be read is a
+/// fixed note.
+#[test]
+fn console_mirror_packages_offer_what_it_keeps() {
+    let s = Server::start();
+    s.add_repo("dm deb mirror source=http://127.0.0.1:9/ dists=stable visibility=public");
+    let tree = s
+        .dir
+        .path()
+        .join("data/storages/main/trees/dm/dists/stable");
+    let release = "Suite: stable\nComponents: main contrib\nArchitectures: amd64 arm64 i386\n";
+    std::fs::create_dir_all(tree.join("main/binary-amd64")).unwrap();
+    std::fs::create_dir_all(tree.join("main/binary-i386")).unwrap();
+    std::fs::write(tree.join("Release"), release).unwrap();
+    std::fs::write(
+        tree.join("main/binary-amd64/Packages"),
+        "Package: hello\nVersion: 1.0.0\nArchitecture: amd64\nFilename: pool/main/h/hello_1.0.0_amd64.deb\nSize: 4\n\n",
+    )
+    .unwrap();
+    std::fs::write(tree.join("main/binary-i386/Packages.xz"), "not xz").unwrap();
+    let ui = Console::admin(&s, "ui");
+    let page = ui.text("/r/dm/packages");
+    assert!(
+        page.contains("<option selected>amd64</option>")
+            && page.contains("<option>i386</option>")
+            && !page.contains("arm64")
+            && !page.contains("contrib")
+            && page.contains("hello"),
+        "{page}"
+    );
+    let data = s.dir.path().to_string_lossy().to_string();
+    let anon = |path: &str| get(&format!("{}{path}", s.api), None);
+    for ask in [
+        "/r/dm/packages?arch=arm64",
+        "/r/dm/packages?dist=stable&component=contrib&arch=arm64",
+        "/r/dm/packages?dist=nowhere&component=..&arch=..",
+    ] {
+        for (who, page) in [("admin", ui.text(ask)), ("anonymous", anon(ask).1)] {
+            assert!(
+                !page.contains(&data) && !page.contains("binary-") && page.contains("hello"),
+                "{who} {ask}: {page}"
+            );
+        }
+    }
+    let (st, bad) = anon("/r/dm/packages?arch=i386");
+    assert_eq!(st, 200, "{bad}");
+    assert!(
+        bad.contains("This mirror does not keep stable main i386.")
+            && !bad.contains(&data)
+            && !bad.contains("binary-"),
+        "{bad}"
+    );
+}

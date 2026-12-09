@@ -84,6 +84,8 @@ pub(crate) struct PackagesPart {
     /// Repositories the chosen rows can be promoted into.
     pub(crate) others: Vec<String>,
     pub(crate) limit_hit: bool,
+    /// [`READ_ROWS`] when more match than it (the rest not read), else 0.
+    pub(crate) capped: usize,
     /// The card's title and the columns' names, by format.
     pub(crate) title: &'static str,
     pub(crate) cols: [&'static str; 3],
@@ -149,6 +151,32 @@ pub(crate) fn catalog_words(format: &str) -> (&'static str, [&'static str; 3], b
         "deb" => ("Packages", ["Package", "Version", "Where"], true),
         _ => ("Packages", ["Package", "Version", "Where"], true),
     }
+}
+
+/// Catalog rows a repository's Packages tab reads at most, of those whose
+/// name matches its filter: its choices (releases, components, places)
+/// are of these, and past them it says to filter.
+pub(crate) const READ_ROWS: usize = 5000;
+
+/// Repository `name`'s catalog rows whose name holds `q`, [`READ_ROWS`]
+/// at most (by name), and [`READ_ROWS`] when more match, else 0.
+async fn catalog_read(
+    app: &Arc<App>,
+    name: &str,
+    q: &str,
+) -> Result<(Vec<pkgpod_engine::Found>, usize)> {
+    let (app2, name, q) = (app.clone(), name.to_string(), q.to_string());
+    let mut found =
+        tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), READ_ROWS + 1))
+            .await
+            .map_err(Error::from)??;
+    let capped = if found.len() > READ_ROWS {
+        READ_ROWS
+    } else {
+        0
+    };
+    found.truncate(READ_ROWS);
+    Ok((found, capped))
 }
 
 pub(crate) fn pkg_rows(v: &Value) -> Vec<PkgRow> {
@@ -238,7 +266,7 @@ pub(crate) async fn mirror_index_packages(
         note: String::new(),
         repo,
     };
-    let Some((_, index)) = chosen else {
+    let Some((place, index)) = chosen else {
         out.note = "No index received yet: sync the mirror first.".into();
         return render(&out);
     };
@@ -281,7 +309,11 @@ pub(crate) async fn mirror_index_packages(
                 })
                 .collect();
         }
-        Ok(Err(e)) => out.note = e,
+        // Its path is the server's: for the log.
+        Ok(Err(e)) => {
+            tracing::warn!("{}: its index of {place}: {e}", out.repo);
+            out.note = format!("This mirror's index of {place} could not be read.");
+        }
         Err(_) => out.note = "reading the index failed".into(),
     }
     render(&out)
@@ -315,8 +347,15 @@ pub(crate) async fn mirror_packages(
         Ok(r) => r,
         Err(e) => return v.part_err(e),
     };
+    // Only what it keeps an index of, each choice among those of the
+    // one before it: a component of the dist, an architecture of both.
     let tree = r.tree_dir();
-    let (dists, comps, archs) = crate::jobs::mirror_pkgs::tree_index(&tree);
+    let kept = {
+        let tree = tree.clone();
+        tokio::task::spawn_blocking(move || crate::jobs::mirror_pkgs::kept_indexes(&tree))
+            .await
+            .unwrap_or_default()
+    };
     let pick = |want: &str, list: &[String], pref: &str| -> String {
         if !want.is_empty() && list.iter().any(|x| x == want) {
             want.to_string()
@@ -326,11 +365,27 @@ pub(crate) async fn mirror_packages(
             list.first().cloned().unwrap_or_default()
         }
     };
-    let (d, c, a) = (
-        pick(&q.dist, &dists, ""),
-        pick(&q.component, &comps, "main"),
-        pick(&q.arch, &archs, "amd64"),
+    let names = |mut v: Vec<String>| {
+        v.sort();
+        v.dedup();
+        v
+    };
+    let dists = names(kept.iter().map(|k| k.0.clone()).collect());
+    let d = pick(&q.dist, &dists, "");
+    let comps = names(
+        kept.iter()
+            .filter(|k| k.0 == d)
+            .map(|k| k.1.clone())
+            .collect(),
     );
+    let c = pick(&q.component, &comps, "main");
+    let archs = names(
+        kept.iter()
+            .filter(|k| k.0 == d && k.1 == c)
+            .map(|k| k.2.clone())
+            .collect(),
+    );
+    let a = pick(&q.arch, &archs, "amd64");
     let mark = |list: &[String], sel: &str| list.iter().map(|x| (x.clone(), x == sel)).collect();
     let targets = {
         let (app2, caller) = (app.clone(), v.caller.clone());
@@ -400,7 +455,14 @@ pub(crate) async fn mirror_packages(
                 })
                 .collect();
         }
-        Ok(Err(e)) => out.note = e,
+        // Its path is the server's: for the log.
+        Ok(Err(e)) => {
+            tracing::warn!("{}: its packages: {e}", out.repo);
+            out.note = format!(
+                "This mirror does not keep {} {} {}.",
+                out.dist, out.comp, out.arch
+            );
+        }
         Err(_) => out.note = "reading the index failed".into(),
     }
     render(&out)
@@ -435,12 +497,8 @@ pub(crate) async fn packages_part(
     let limit = 500;
     let (title, cols, show_size) = catalog_words(&r.format);
     // Filtered before the rows are cut to the limit.
-    let (app2, name, q, at) = (app.clone(), repo.clone(), mq.q.clone(), mq.at.clone());
-    let found = tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), 1_000_000))
-        .await
-        .map_err(Error::from)
-        .and_then(|x| x.map_err(Error::from));
-    let found = match found {
+    let at = mq.at.clone();
+    let (found, capped) = match catalog_read(&app, &repo, &mq.q).await {
         Ok(f) => f,
         Err(e) => return v.part_err(e),
     };
@@ -508,6 +566,7 @@ pub(crate) async fn packages_part(
     let groups = pkg_groups(rows, r.format != "files");
     render(&PackagesPart {
         limit_hit: total >= limit,
+        capped,
         grouped: groups.iter().any(|g| g.rows.len() > 1),
         total,
         groups,
@@ -555,6 +614,8 @@ pub(crate) struct HostedPackages {
     /// Rows matching, before the list is cut to its limit.
     pub(crate) total: usize,
     pub(crate) limit_hit: bool,
+    /// [`READ_ROWS`] when more match than it (the rest not read), else 0.
+    pub(crate) capped: usize,
     pub(crate) can_write: bool,
     pub(crate) q: String,
     /// Release and component filters (deb, RPM), each with its choices;
@@ -624,12 +685,7 @@ async fn hosted_packages(
         return v.part_err(e);
     }
     let (_, cols, show_size) = catalog_words(&r.format);
-    let (app2, name, q) = (app.clone(), r.name.clone(), mq.q.clone());
-    let found = tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), 1_000_000))
-        .await
-        .map_err(Error::from)
-        .and_then(|x| x.map_err(Error::from));
-    let found = match found {
+    let (found, capped) = match catalog_read(&app, &r.name, &mq.q).await {
         Ok(f) => f,
         Err(e) => return v.part_err(e),
     };
@@ -703,6 +759,7 @@ async fn hosted_packages(
     let (list_word, tree_word) = toggle_words(&r.format);
     render(&HostedPackages {
         limit_hit: total > limit,
+        capped,
         total,
         can_write,
         q: mq.q,
@@ -729,4 +786,42 @@ async fn hosted_packages(
         format: r.format,
         repo: r.name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Packages tab reads [`READ_ROWS`] rows at most, and says when
+    /// more match.
+    #[tokio::test]
+    async fn packages_tab_reads_a_capped_number_of_rows() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        app.engine
+            .db()
+            .write(|tx| {
+                let mut st = tx.prepare(
+                    "INSERT INTO catalog (repo, path, name, version, extra, size)
+                     VALUES (?1, ?2, ?3, '1.0.0', '', 4)",
+                )?;
+                for i in 0..=READ_ROWS {
+                    let name = if i < 10 { "hello" } else { "other" };
+                    st.execute(rusqlite::params![r.id, format!("f/{i}"), name])?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let (all, capped) = catalog_read(&app, "acme", "").await.unwrap();
+        assert_eq!((all.len(), capped), (READ_ROWS, READ_ROWS));
+        let (some, capped) = catalog_read(&app, "acme", "hello").await.unwrap();
+        assert_eq!((some.len(), capped), (10, 0));
+    }
 }
