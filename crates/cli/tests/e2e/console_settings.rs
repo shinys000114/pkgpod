@@ -457,3 +457,49 @@ fn console_settings_off_for_readers_and_writers() {
         ""
     );
 }
+
+/// A group's admin with no role on one of its members still sees it
+/// (its name, in the list and the textarea) and keeps it: a move of
+/// another member, and the members' textarea saved as it is shown,
+/// leave it in the group, where it was.
+#[test]
+fn console_group_admin_keeps_a_member_it_cannot_read() {
+    let s = Server::start();
+    s.add_repo("theirs files");
+    s.add_repo("ours files");
+    s.add_repo("both files group members=theirs,ours");
+    s.add_user("lead", &[("both", "admin"), ("ours", "read")]);
+    let lead = Console::login(&s, "lead", "lead-password");
+    let page = lead.text("/r/both/settings");
+    assert!(page.contains("theirs\nours</textarea>"), "{page}");
+    let said = lead.send(
+        "/c/r/both/settings",
+        &[("_sparse", "1"), ("members", "ours,theirs")],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    let v = s.json(&["repo", "show", "both"]);
+    assert_eq!(
+        v["settings"]["members"],
+        serde_json::json!(["ours", "theirs"]),
+        "{v}"
+    );
+    let page = lead.text("/r/both/settings");
+    let text = page
+        .split("id=\"set-members\"")
+        .nth(1)
+        .and_then(|t| t.split('>').nth(1))
+        .and_then(|t| t.split("</textarea").next())
+        .unwrap_or_default()
+        .to_string();
+    let said = lead.send(
+        "/c/r/both/settings",
+        &[("_sparse", "1"), ("members", text.as_str())],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    let v = s.json(&["repo", "show", "both"]);
+    assert_eq!(
+        v["settings"]["members"],
+        serde_json::json!(["ours", "theirs"]),
+        "{v}"
+    );
+}
