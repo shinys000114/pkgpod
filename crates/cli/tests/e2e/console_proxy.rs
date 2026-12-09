@@ -364,3 +364,67 @@ fn console_group_members_move_and_lookup() {
     assert!(m.contains("This address takes no uploads."), "{m}");
     assert_eq!(which(&rd, "hello").trim(), "team.");
 }
+
+/// A group with a proxy member whose upstream fails says so on its page
+/// and its home row, naming the upstream only to who may see it; a
+/// mirror's readers are shown its source once its admins say so.
+#[test]
+fn console_group_says_a_member_fails() {
+    let s = Server::start();
+    let host = format!("127.0.0.1:{}", dead_port());
+    s.add_repo("team pypi visibility=public");
+    s.add_repo(&format!(
+        "px pypi proxy upstream=http://{host}/simple/ visibility=public"
+    ));
+    s.add_repo("all pypi group members=team,px visibility=public");
+    s.add_user("rd", &[("all", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/r/all");
+    assert!(!page.contains("notice warn"), "{page}");
+    let all = row(&boss.text("/"), "all");
+    assert!(all.contains("Reads team, then px"), "{all}");
+    let (st, _) = get(&s.url("/px/simple/hello/"), None);
+    assert_eq!(st, 502);
+    let page = boss.text("/r/all");
+    for want in [
+        "<div class=\"notice warn\" role=\"status\">",
+        &format!(
+            "<b>1 member is failing</b>: px cannot reach {host}. Names found in team or kept in px still install."
+        ),
+        "<a class=\"btn small\" href=\"/r/px\">Open px</a>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let all = row(&boss.text("/"), "all");
+    for want in [
+        "<span class=\"state warn\">1 member failing</span>",
+        "href=\"/r/all\">See which</a>",
+    ] {
+        assert!(all.contains(want), "{want}: {all}");
+    }
+    let rd = Console::login(&s, "rd", "rd-password");
+    let page = rd.text("/r/all");
+    let said = "<b>1 member is failing</b>: px cannot reach its upstream.";
+    assert!(page.contains(said) && !page.contains(&host), "{page}");
+    let all = row(&rd.text("/"), "all");
+    assert!(all.contains("1 member failing"), "{all}");
+
+    // A mirror's source, to its readers where its admins show it.
+    let src = format!("http://{host}/files/");
+    s.pkgpod(&format!(
+        "repo create fm -f files -k mirror -s source={src} -s visibility=public"
+    ));
+    s.pkgpod("grant set fm user:rd read");
+    let source = || {
+        let (st, body) = get(
+            &format!("{}/api/v1/repos/fm", s.api),
+            Some(("rd", "rd-password")),
+        );
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        (v["settings"]["source"].clone(), v["hidden"].clone())
+    };
+    assert_eq!(source(), (Value::Null, json!({"source": true})));
+    s.pkgpod("repo set fm show_upstream=true");
+    assert_eq!(source(), (json!(src), json!({"source": false})));
+}
