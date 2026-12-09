@@ -74,7 +74,7 @@
 </section>
 <section class="q" id="new-q4" aria-labelledby="new-q4-h">
   <h2 id="new-q4-h">Name and who may read it</h2>
-  <div class="field"><label for="new-name">Name</label><input class="in" id="new-name" name="name" required pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">Lowercase letters, digits, '.', '_', '-'. Part of its address: {{ origin }}/<b id="new-prev">name</b>/</div></div>
+  <div class="field"><label for="new-name">Name</label><input class="in" id="new-name" name="name" required pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">Lowercase letters, digits, '.', '_', '-'. Part of its address: {{ origin }}/<b id="new-prev">name</b>/{% if !origin_note.is_empty() %}, {{ origin_note }}{% endif %}</div></div>
   <div class="field"><span class="lab">Who can read it</span>
     <div class="choices">
       <label class="choice"><input type="radio" name="visibility" value="public"><div><b>Anyone</b><span>Install without logging in.</span></div></label>

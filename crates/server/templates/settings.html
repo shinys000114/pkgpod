@@ -23,7 +23,7 @@
       </div>{% endif %}
       {% if let Some(f) = s.get("urls") %}<div class="set-f" data-f="urls"><label for="set-urls">Its own address <span class="kind">(optional)</span></label>
         <input class="in" id="set-urls" name="urls" form="set-form" value="{{ f.value }}" data-old="{{ old_urls }}" placeholder="https://packages.example.org/" autocomplete="off" autocapitalize="off" spellcheck="false"{% if !f.off.is_empty() %} disabled{% endif %}>
-        <div class="help">Without one it is at {{ path_url }}.{% if !f.off.is_empty() %} {{ f.off }}{% endif %}</div>
+        <div class="help">Without one it is {% if path_url.is_empty() %}{{ path_note }}{% else %}at {{ path_url }}{% if !path_note.is_empty() %}, {{ path_note }}{% endif %}{% endif %}.{% if !f.off.is_empty() %} {{ f.off }}{% endif %}</div>
         <p class="warning" id="set-urls-warn" hidden></p>
       </div>{% endif %}
     {% else if s.id() == "s-upstream" %}

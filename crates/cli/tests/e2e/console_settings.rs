@@ -393,6 +393,67 @@ fn console_settings_address_and_delete() {
     assert!(s.cli(&["repo", "show", "gone"]).is_err());
 }
 
+/// Where a repository without an address is reached, as the serving
+/// listener is bound (here the loopback: said to be this machine alone,
+/// its address to admins), or the host page's address where one lists
+/// such repositories at its root; not the console's host name with the
+/// listener's port.
+#[test]
+fn console_settings_address_as_the_listener_is() {
+    let s = Server::start();
+    s.add_repo("web files");
+    s.add_repo("tools files");
+    s.add_user("rd", &[("web", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let here = |name: &str| {
+        format!(
+            "Without one it is at http://127.0.0.1:{}/{name}/, on this machine alone: \
+             behind your proxy, give it its own address.",
+            s.serve_port
+        )
+    };
+    let page = boss.text("/r/web/settings");
+    assert!(page.contains(&here("web")), "{page}");
+    let new = boss.text("/new");
+    let want = format!(
+        "Part of its address: http://127.0.0.1:{}/<b id=\"new-prev\">name</b>/, on this \
+         machine alone: behind your proxy, give it its own address</div>",
+        s.serve_port
+    );
+    assert!(new.contains(&want), "{new}");
+    let rd = Console::login(&s, "rd", "rd-password");
+    let set = rd.text("/r/web/settings");
+    assert!(
+        set.contains("Without one it is served on this machine alone."),
+        "{set}"
+    );
+    assert!(!set.contains(&format!(":{}/web/", s.serve_port)), "{set}");
+
+    // A host page lists them at its root: its address.
+    s.pkgpod("host set pkg.example.org --title Packages");
+    let page = boss.text("/r/web/settings");
+    assert!(
+        page.contains("Without one it is at http://pkg.example.org/web/."),
+        "{page}"
+    );
+    let set = rd.text("/r/web/settings");
+    assert!(
+        set.contains("Without one it is at http://pkg.example.org/web/."),
+        "{set}"
+    );
+    let new = boss.text("/new");
+    assert!(
+        new.contains(
+            "Part of its address: http://pkg.example.org/<b id=\"new-prev\">name</b>/</div>"
+        ),
+        "{new}"
+    );
+    // Not where a repository has the host's root.
+    s.pkgpod("repo set web urls=http://pkg.example.org/");
+    let page = boss.text("/r/tools/settings");
+    assert!(page.contains(&here("tools")), "{page}");
+}
+
 /// Readers and writers have no Settings tab; what they could read of a
 /// repository's settings is there, off, saying who may change it, with
 /// no form, no grants and no upstream; their changes are refused.

@@ -584,8 +584,10 @@ pub(crate) struct SettingsPart {
     pub(crate) proxy: bool,
     /// The viewer may change it (More changes…).
     pub(crate) can_write: bool,
-    /// Where it is without an address of its own.
+    /// Where it is without an address of its own (empty where not
+    /// shown), and a word on that ([`unaddressed`]).
     pub(crate) path_url: String,
+    pub(crate) path_note: &'static str,
     /// The addresses it answers at now, a space between them.
     pub(crate) old_urls: String,
     /// Who can use it, drawn (its admins).
@@ -785,6 +787,12 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         }
         _ => Vec::new(),
     };
+    // As the serving listener is bound; its loopback address to admins.
+    let at = unaddressed(app, host, Some(&r.name), can_admin || server_admin);
+    let path_url = match at.origin.is_empty() {
+        true => String::new(),
+        false => format!("{}/{}/", at.origin, r.name),
+    };
     render(&SettingsPart {
         cleanup: crate::jobs::cleanup::supported(app, &r) && role >= Some(Role::Write),
         sections: sections(r.kind, fields, &also),
@@ -795,7 +803,8 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         mirror: r.kind == Kind::Mirror,
         proxy: r.kind == Kind::Proxy,
         can_write: role >= Some(Role::Write),
-        path_url: base_url(app, &r, &[], host),
+        path_url,
+        path_note: at.note,
         old_urls: r.setting_list("urls").join(" "),
         access,
         secret,

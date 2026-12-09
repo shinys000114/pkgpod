@@ -7,6 +7,95 @@ use super::*;
 
 // ---- repositories ----
 
+/// Where a repository without an address of its own is reached: an
+/// origin (`<origin>/<name>/`; empty where not shown) and a word on it
+/// (empty, or one of [`HERE_ALONE`], [`HERE_ALONE_HIDDEN`]).
+pub(crate) struct Unaddressed {
+    pub(crate) origin: String,
+    pub(crate) note: &'static str,
+}
+
+/// Said after the loopback address a serving listener is bound to.
+pub(crate) const HERE_ALONE: &str =
+    "on this machine alone: behind your proxy, give it its own address";
+/// Said in its place to who is not shown that address.
+pub(crate) const HERE_ALONE_HIDDEN: &str = "served on this machine alone";
+
+/// Where repository `name` (a new one: None), without an address of its
+/// own, is reached, the console reached at `host`. A host whose page
+/// lists such repositories at its root covers it: that host. Else the
+/// first serving listener as it is bound: one bound to every address of
+/// the machine at the console's host name; one bound to the loopback at
+/// that address (to who is `shown` it; else only that it is there
+/// alone), with [`HERE_ALONE`]; another at its own address. Not the
+/// console's host name with the listener's port where the listener is
+/// not on it: behind a proxy, that is no address at all.
+pub(crate) fn unaddressed(app: &App, host: &str, name: Option<&str>, shown: bool) -> Unaddressed {
+    let at = |origin: String, note| Unaddressed { origin, note };
+    if let Some(o) = page_origin(app, name) {
+        return at(o, "");
+    }
+    let l = crate::ops::listeners::list(&app.db)
+        .ok()
+        .and_then(|v| v.into_iter().find(|l| l.enabled));
+    match l.and_then(|l| bound_origin(&l.addr, !l.cert.is_empty())) {
+        None => at(serving_origin(app, host), ""),
+        Some((_, true)) if !shown => at(String::new(), HERE_ALONE_HIDDEN),
+        Some((o, true)) => at(o, HERE_ALONE),
+        Some((o, false)) => at(o, ""),
+    }
+}
+
+/// The origin of the first host with a page whose root lists the
+/// repositories without an address: no address of the host takes its
+/// root, nor `/<name>/` (but `name`'s own).
+fn page_origin(app: &App, name: Option<&str>) -> Option<String> {
+    let table = app.routes().ok()?;
+    let hosts = crate::serving::hosts::list(app).ok()?;
+    hosts
+        .iter()
+        .filter(|h| !h["page"].is_null() && h["root_repo"].is_null())
+        .find(|h| {
+            let (Some(at), Some(n)) = (h["host"].as_str(), name) else {
+                return true;
+            };
+            !matches!(
+                table.route(at, &[n.to_string()]),
+                crate::routes::Hit::Repo { repo, route: Some(_), .. } if repo != n
+            )
+        })
+        .and_then(|h| h["url"].as_str())
+        .map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// A serving listener's origin as it is bound (`addr`, with TLS or
+/// not), and whether that is the loopback; None where it is bound to
+/// every address of the machine (`0.0.0.0`, `[::]`, `:8080`).
+pub(crate) fn bound_origin(addr: &str, tls: bool) -> Option<(String, bool)> {
+    let addr = addr.trim();
+    let (h, port, here) = match addr.parse::<std::net::SocketAddr>() {
+        Ok(a) if a.ip().is_unspecified() => return None,
+        Ok(std::net::SocketAddr::V4(a)) => (a.ip().to_string(), a.port(), a.ip().is_loopback()),
+        Ok(std::net::SocketAddr::V6(a)) => {
+            (format!("[{}]", a.ip()), a.port(), a.ip().is_loopback())
+        }
+        Err(_) => {
+            let (h, p) = addr.rsplit_once(':')?;
+            if h.is_empty() || h == "*" {
+                return None;
+            }
+            let h = h.to_ascii_lowercase();
+            let here = h == "localhost";
+            (h, p.parse().ok()?, here)
+        }
+    };
+    let scheme = if tls { "https" } else { "http" };
+    Some(match (tls, port) {
+        (false, 80) | (true, 443) => (format!("{scheme}://{h}"), here),
+        _ => (format!("{scheme}://{h}:{port}"), here),
+    })
+}
+
 /// A sync's state in words, when, and its colour.
 pub(crate) fn sync_words(
     state: &str,
@@ -136,8 +225,11 @@ pub(crate) struct NewRepoPage {
     pub(crate) storages: Vec<String>,
     /// The user id offered for a first key.
     pub(crate) key_uid: String,
-    /// Where a repository's address starts: the serving listener's.
+    /// Where a repository's address starts, as the serving listener
+    /// is bound or a host page covers it, and a word on it
+    /// ([`unaddressed`]).
     pub(crate) origin: String,
+    pub(crate) origin_note: &'static str,
     /// What a preset answered: a format, a kind, the team set.
     pub(crate) format: String,
     pub(crate) kind: String,
@@ -391,7 +483,7 @@ async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap, q: NewQ) -> 
         .join(", ")
         + "…";
     let name = crate::routes::host_name(&host).to_string();
-    let origin = api::blocking(&app, move |app| Ok(serving_origin(app, &host))).await?;
+    let at = api::blocking(&app, move |app| Ok(unaddressed(app, &host, None, true))).await?;
     Ok(render(&NewRepoPage {
         s: v.shell("repos").await,
         main: main.into_iter().map(|(_, f)| f).collect(),
@@ -405,7 +497,8 @@ async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap, q: NewQ) -> 
             "pkgpod packages <packages@{}>",
             if name.is_empty() { "localhost" } else { &name }
         ),
-        origin,
+        origin: at.origin,
+        origin_note: at.note,
         format: format.into(),
         kind: kind.into(),
         team,
@@ -875,4 +968,38 @@ pub(crate) async fn repo_copy(
         resp.headers_mut().insert("HX-Redirect", h);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A serving listener's address as it is bound: one bound to every
+    /// address has none; the loopback is said to be this machine alone.
+    #[test]
+    fn console_listener_bound_origin() {
+        let b = |a: &str, tls: bool| bound_origin(a, tls);
+        assert_eq!(b("0.0.0.0:8091", false), None);
+        assert_eq!(b("[::]:8091", false), None);
+        assert_eq!(b(":8091", false), None);
+        assert_eq!(b("*:8091", false), None);
+        let here = |o: &str| Some((o.to_string(), true));
+        let there = |o: &str| Some((o.to_string(), false));
+        assert_eq!(b("127.0.0.1:8091", false), here("http://127.0.0.1:8091"));
+        assert_eq!(b(" 127.0.0.1:80 ", false), here("http://127.0.0.1"));
+        assert_eq!(b("[::1]:443", true), here("https://[::1]"));
+        assert_eq!(b("[::1]:8443", true), here("https://[::1]:8443"));
+        assert_eq!(b("localhost:8091", false), here("http://localhost:8091"));
+        assert_eq!(b("192.0.2.7:80", false), there("http://192.0.2.7"));
+        assert_eq!(b("192.0.2.7:443", false), there("http://192.0.2.7:443"));
+        assert_eq!(
+            b("[2001:db8::7]:8080", false),
+            there("http://[2001:db8::7]:8080")
+        );
+        assert_eq!(
+            b("Pkg.Example.org:8080", true),
+            there("https://pkg.example.org:8080")
+        );
+        assert_eq!(b("nonsense", false), None);
+    }
 }
