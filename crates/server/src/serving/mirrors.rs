@@ -55,9 +55,11 @@ pub struct Mirror {
     pub path: String,
     /// tunasync's word for its last sync: `success`, `failed`,
     /// `syncing`, `pre-syncing` (queued, or to run again as the server
-    /// starts) or `none` (never synced).
+    /// starts) or `none` (never synced: it serves no tree); `success`
+    /// too where no sync is listed and it serves a tree ([`served`]).
     pub status: &'static str,
-    /// When its last good sync ended (Unix seconds).
+    /// When its last good sync ended (Unix seconds), as what it serves
+    /// says ([`served`]).
     pub last_update: Option<i64>,
     /// When its last sync started.
     pub last_started: Option<i64>,
@@ -147,8 +149,123 @@ pub(crate) fn upstream_host(r: &RepoInfo, source: &str) -> String {
     }
 }
 
+/// A mirror's last good sync, kept in its repository's row as a sync
+/// ends well ([`keep_synced`]): its jobs are pruned past `jobs_days`
+/// and are not in a dump, this is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Synced {
+    /// When it ended (Unix seconds).
+    pub at: i64,
+    /// Its summary, to be shown as its job's is ([`crate::jobs::whole_to`]).
+    #[serde(default)]
+    pub summary: String,
+    /// The bytes of its tree, as the sync measured them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// The pool files its indexes list, where it counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<i64>,
+}
+
+/// Keeps a sync of mirror `r` that ended well at `at`, its `summary` and
+/// `report`, as its last good one. Not kept (said in the server's log),
+/// the sync stands all the same.
+pub fn keep_synced(app: &App, r: &RepoInfo, at: i64, summary: &str, report: &Value) {
+    if r.kind != Kind::Mirror {
+        return;
+    }
+    let s = Synced {
+        at,
+        summary: summary.to_string(),
+        bytes: report["measure"]["tree_bytes"].as_u64(),
+        files: report["pool_files"].as_i64(),
+    };
+    let text = serde_json::to_string(&s).expect("json");
+    if let Err(e) = app.engine.set_synced(r.id, Some(&text)) {
+        tracing::warn!("{}: its last good sync is not kept: {e}", r.name);
+    }
+}
+
+/// What mirror `r` serves: None where its tree holds nothing a client
+/// gets (it never synced, or its tree is not here: taken in on another
+/// storage); else its last good sync as kept, or where none is kept (a
+/// tree adopted, or taken in from an older dump) the tree's own time.
+/// Not its jobs, which are pruned. A few reads of the tree's top, never
+/// a walk.
+pub fn served(app: &App, r: &RepoInfo) -> Option<Synced> {
+    let kept = app
+        .engine
+        .synced(r.id)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Synced>(&s).ok());
+    match (tree_time(r, kept.is_none()), kept) {
+        (Ok(None), _) => None,
+        (Ok(Some(_)) | Err(()), Some(k)) => Some(k),
+        (Ok(Some(at)), None) => Some(Synced {
+            at,
+            ..Synced::default()
+        }),
+        (Err(()), None) => None,
+    }
+}
+
+/// How many entries of a tree's top are looked at for its time.
+const TREE_TOP: usize = 256;
+
+/// Whether mirror `r`'s tree holds what clients get, and when it was
+/// written (`timed`; else 0): a deb mirror's lists (a dist's Release or
+/// InRelease: its packages alone are of no use), another's entries at
+/// its top, those a sync stages (`.`-names) left out. Err where the
+/// tree cannot be read (its storage offline).
+fn tree_time(r: &RepoInfo, timed: bool) -> std::result::Result<Option<i64>, ()> {
+    let tree = r.tree_dir();
+    let (dir, names): (_, &[&str]) = if r.format == "deb" {
+        (tree.join("dists"), &["InRelease", "Release"])
+    } else {
+        (tree, &[])
+    };
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && r.format == "deb" => {
+            // A deb mirror's tree without dists: when the tree itself is
+            // there, it serves no lists.
+            return match r.tree_dir().is_dir() {
+                true => Ok(None),
+                false => Err(()),
+            };
+        }
+        Err(_) => return Err(()),
+    };
+    let mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64)
+    };
+    let mut found: Option<i64> = None;
+    for e in rd.flatten().take(TREE_TOP) {
+        if e.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let at = if names.is_empty() {
+            Some(e.path())
+        } else {
+            names.iter().map(|n| e.path().join(n)).find(|p| p.is_file())
+        };
+        let Some(at) = at else { continue };
+        if !timed {
+            return Ok(Some(0));
+        }
+        found = Some(found.unwrap_or(0).max(mtime(&at)));
+    }
+    Ok(found)
+}
+
 /// Mirror `r` (reached at `path` on the host) as `caller` is shown it,
-/// with its lag as `lags` has it, at `now`.
+/// with its lag as `lags` has it, at `now`: its last good sync as what
+/// it serves says ([`served`]).
 pub fn mirror(
     app: &App,
     caller: &Caller,
@@ -161,17 +278,25 @@ pub fn mirror(
         .into_iter()
         .filter(|j| j.kind == "sync")
         .collect();
-    let ok = syncs.iter().find(|j| j.state == "ok");
+    let good = served(app, r);
+    let status = match syncs.first() {
+        Some(j) => word(Some(&j.state)),
+        None if good.is_some() => word(Some("ok")),
+        None => word(None),
+    };
     Ok(Mirror {
         name: r.name.clone(),
         format: r.format.clone(),
         path: path.to_string(),
-        status: word(syncs.first().map(|j| j.state.as_str())),
-        last_update: ok.and_then(|j| j.finished),
+        status,
+        last_update: good.as_ref().map(|g| g.at),
         last_started: syncs.iter().find_map(|j| j.started),
-        last_ended: syncs.iter().find_map(|j| j.finished),
+        last_ended: syncs
+            .iter()
+            .find_map(|j| j.finished)
+            .or(good.as_ref().map(|g| g.at)),
         next_schedule: crate::jobs::next_run_at(app, r).map(|t| t.timestamp().as_second()),
-        size: ok.and_then(|j| j.report["measure"]["tree_bytes"].as_u64()),
+        size: good.as_ref().and_then(|g| g.bytes),
         upstream: upstream_shown(app, caller, r),
         behind: lags.get(&r.id).and_then(|l| l.behind(now)),
         offline: crate::api::storages::offline(app, r),
@@ -724,7 +849,8 @@ mod tests {
         format!("Origin: acme\nSuite: stable\nDate: {date}\nSHA256:\n")
     }
 
-    /// A sync of `r` that ended `state` at `at`, its report `report`.
+    /// A sync of `r` that ended `state` at `at`, its report `report`; one
+    /// that went well leaves a tree and is kept.
     fn synced(app: &App, r: &RepoInfo, state: &str, at: i64, report: Value) {
         app.db
             .write(|tx| {
@@ -735,6 +861,65 @@ mod tests {
                 )
             })
             .unwrap();
+        if state == "ok" {
+            let dist = r.tree_dir().join("dists/stable");
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                dist.join("Release"),
+                release("Thu, 04 Dec 2025 08:00:00 UTC"),
+            )
+            .unwrap();
+            keep_synced(app, r, at, "", &report);
+        }
+    }
+
+    /// What a mirror serves is its tree, as its last good sync kept says
+    /// or else by the tree's time: not its jobs. A deb mirror's tree
+    /// serves nothing without a dist's Release (its packages alone, a
+    /// dist staged); kept, with its tree gone, it serves nothing either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_served_is_its_tree_not_its_jobs() {
+        let (_d, app) = app();
+        let m = deb_mirror(&app, "debian", "http://deb.example.org/debian/", json!({}));
+        assert_eq!(served(&app, &m), None);
+        let tree = m.tree_dir();
+        std::fs::create_dir_all(tree.join("pool/main/h")).unwrap();
+        std::fs::write(tree.join("pool/main/h/hello_1.0.0_all.deb"), "deb").unwrap();
+        std::fs::create_dir_all(tree.join("dists/.pkgpod-tmp-stable")).unwrap();
+        std::fs::write(tree.join("dists/.pkgpod-tmp-stable/Release"), "x").unwrap();
+        assert_eq!(served(&app, &m), None, "packages alone, a dist staged");
+        std::fs::create_dir_all(tree.join("dists/stable")).unwrap();
+        std::fs::write(tree.join("dists/stable/InRelease"), "x").unwrap();
+        let by_tree = served(&app, &m).expect("a dist's lists");
+        assert!(by_tree.at > 0 && by_tree.summary.is_empty(), "{by_tree:?}");
+        let report = json!({"measure": {"tree_bytes": 2048}, "pool_files": 1});
+        keep_synced(&app, &m, 1_764_838_800, "1 file(s) downloaded", &report);
+        let kept = Synced {
+            at: 1_764_838_800,
+            summary: "1 file(s) downloaded".into(),
+            bytes: Some(2048),
+            files: Some(1),
+        };
+        assert_eq!(served(&app, &m), Some(kept));
+        std::fs::remove_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        assert_eq!(served(&app, &m), None, "kept, its tree gone");
+        // Another format: any entry at its top that is not a sync's.
+        let f = pkgpod_engine::NewRepo {
+            name: "files".into(),
+            format: "files".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://files.example.org/"}),
+        };
+        let f = app
+            .engine
+            .create_repo_as(f, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        std::fs::create_dir_all(f.tree_dir().join(".pkgpod-part")).unwrap();
+        assert_eq!(served(&app, &f), None);
+        std::fs::write(f.tree_dir().join("a.txt"), "hello").unwrap();
+        assert!(served(&app, &f).is_some());
     }
 
     /// The host's mirrors.json: tunasync's fields of each public mirror;

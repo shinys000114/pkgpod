@@ -273,7 +273,11 @@ fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
                 }
                 Some("queued") => "sync queued".to_string(),
                 Some(s) => format!("sync {s} {}", when(st["sync"]["finished"].as_i64())),
-                None => "never synced".to_string(),
+                // No sync listed (pruned, or an import's): what it serves.
+                None => match st["sync"]["last_ok"].as_i64() {
+                    Some(t) => format!("synced {}", when(Some(t))),
+                    None => "never synced".to_string(),
+                },
             };
             (words, ok)
         }

@@ -136,7 +136,13 @@ pub fn serve(
         ),
         "status" => {
             if r.kind == Kind::Mirror {
-                let state = st["sync"]["state"].as_str().unwrap_or("never synced");
+                // No sync listed (pruned, or an import's): synced where it
+                // serves a tree.
+                let none = match st["sync"]["last_ok"].is_i64() {
+                    true => "ok",
+                    false => "never synced",
+                };
+                let state = st["sync"]["state"].as_str().unwrap_or(none);
                 let shown = match state {
                     "ok" => "synced",
                     "failed" => "sync failed",

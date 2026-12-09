@@ -433,20 +433,16 @@ fn mirror_view(app: &App, c: &Caller, r: &RepoInfo) -> (MirrorView, String) {
     } else {
         (Vec::new(), String::new())
     };
-    // Its last sync, and its last good one.
+    // Its last sync, and the tree it serves (not its jobs: pruned, and
+    // not in a dump).
     let last = last_sync(app, r, None);
-    let good = match &last {
-        Some(j) if j.state == "ok" => last.clone(),
-        _ => last_sync(app, r, Some("ok")),
-    };
+    let good = crate::serving::mirrors::served(app, r);
     let size = good
         .as_ref()
-        .and_then(|j| j.report["measure"]["tree_bytes"].as_u64())
+        .and_then(|g| g.bytes)
         .map(crate::serving::human)
         .unwrap_or_default();
-    let copy_from = good
-        .as_ref()
-        .map(|j| at_clock(j.finished.unwrap_or(j.created), now));
+    let copy_from = good.as_ref().map(|g| at_clock(g.at, now));
     let behind = crate::serving::mirrors::lags(app)
         .remove(&r.id)
         .and_then(|l| l.behind(now))

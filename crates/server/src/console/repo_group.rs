@@ -255,11 +255,14 @@ fn kind_title(k: Kind) -> &'static str {
 
 /// Member `m`'s state in a sentence, as `c` is shown it, at `now`: a
 /// mirror's to who has not logged in as its own page tells them, its
-/// last good sync alone ([`synced_sentence`]).
+/// last good sync alone ([`synced_sentence`]); a mirror's last good sync
+/// as the tree it serves says ([`crate::serving::mirrors::served`]),
+/// not its jobs (pruned, and not in a dump).
 fn member_state(app: &App, c: &Caller, m: &RepoInfo, now: i64) -> Sentence {
     match m.kind {
         Kind::Mirror if c.is_anonymous() => {
-            synced_sentence(last_sync(app, m, Some("ok")).as_ref(), None, now)
+            let good = crate::serving::mirrors::served(app, m).map(|g| g.at);
+            synced_sentence(good, None, now)
         }
         Kind::Hosted => match app.engine.current(m).ok().flatten() {
             Some(v) => said(format!("Updated {}", since(v.created, now)), "ok"),
@@ -268,11 +271,11 @@ fn member_state(app: &App, c: &Caller, m: &RepoInfo, now: i64) -> Sentence {
         Kind::Mirror => match last_sync(app, m, None) {
             Some(j) if j.state == "failed" => said("Its last sync failed", "bad"),
             Some(j) if j.state == "running" => said("Syncing", "run"),
-            Some(j) if j.state == "ok" => said(
-                format!("Synced {}", since(j.finished.unwrap_or(j.created), now)),
-                "ok",
-            ),
-            _ => said("Not synced yet", ""),
+            // Done, queued, stopped or none listed: the tree it serves.
+            _ => match crate::serving::mirrors::served(app, m) {
+                Some(g) => said(format!("Synced {}", since(g.at, now)), "ok"),
+                None => said("Not synced yet", ""),
+            },
         },
         Kind::Proxy => {
             let used = app

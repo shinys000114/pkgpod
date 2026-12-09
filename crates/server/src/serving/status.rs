@@ -50,25 +50,21 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
             .into_iter()
             .filter(|j| j.kind == "sync")
             .collect();
-        let last_ok = syncs
-            .iter()
-            .find(|j| j.state == "ok")
-            .and_then(|j| j.finished);
+        // Its last good sync as what it serves says, not its jobs (pruned,
+        // and not in a dump).
+        let good = crate::serving::mirrors::served(app, r);
+        let last_ok = good.as_ref().map(|g| g.at);
         let last = syncs.first();
         // Running or queued, or stopped with the server (run again as it
-        // starts): as good as the sync before.
+        // starts), or none listed: as good as the sync before.
         let ok = match last.map(|j| j.state.as_str()) {
             Some("ok") => true,
-            Some("running" | "queued" | "stopped") => last_ok.is_some(),
+            None | Some("running" | "queued" | "stopped") => last_ok.is_some(),
             _ => false,
         };
         // A mirror has no catalog: what its last good sync counted (the
         // pool files its indexes list), or nothing when it counts none.
-        v["packages"] = syncs
-            .iter()
-            .find(|j| j.state == "ok")
-            .and_then(|j| j.report["pool_files"].as_i64())
-            .map_or(Value::Null, |n| json!(n));
+        v["packages"] = good.and_then(|g| g.files).map_or(Value::Null, |n| json!(n));
         v["sync"] = json!({
             "state": last.map(|j| j.state.clone()),
             "started": last.and_then(|j| j.started),

@@ -966,6 +966,14 @@ fn import_repo(
     if let Some(g) = r.get("upstream_gen").and_then(Value::as_i64) {
         app.engine.restore_upstream_gen(name, g)?;
     }
+    // A mirror's last good sync: what it serves says it synced then (its
+    // jobs are not in a dump), where its tree is.
+    if let Some(v) = r
+        .get("synced")
+        .filter(|v| v.is_object() && kind == Kind::Mirror)
+    {
+        app.engine.set_synced(info.id, Some(&v.to_string()))?;
+    }
     let mut out = RepoReport {
         name: name.into(),
         kind: kind.as_str().into(),
@@ -2288,6 +2296,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!(url, "https://hooks.example.invalid/y");
+    }
+
+    /// A mirror's last good sync goes over with it (its jobs do not), so
+    /// the tree it serves there is not taken for one never synced.
+    #[test]
+    fn dump_carries_a_mirror_s_last_good_sync() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        let n = NewRepo {
+            name: "fm".into(),
+            format: "files".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({ "source": "http://files.example.invalid/" }),
+        };
+        let fm = old.engine.create_repo(n, "test").unwrap();
+        let report = json!({"measure": {"tree_bytes": 5}});
+        crate::serving::mirrors::keep_synced(&old, &fm, 1_764_838_800, "1 file", &report);
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let want = json!({"at": 1_764_838_800, "summary": "1 file", "bytes": 5});
+        assert_eq!(json_file(&dump.join("repos/fm/repo.json"))["synced"], want);
+        assert!(json_file(&dump.join("repos/tree/repo.json"))["synced"].is_null());
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let id = new.engine.repo("fm").unwrap().id;
+        let kept: Value = serde_json::from_str(&new.engine.synced(id).unwrap().unwrap()).unwrap();
+        assert_eq!(kept, want);
+        let tree = new.engine.repo("tree").unwrap().id;
+        assert_eq!(new.engine.synced(tree).unwrap(), None);
     }
 
     /// An address of a dump this pkgpod refuses stops the import before

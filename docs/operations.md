@@ -1157,6 +1157,8 @@ files 0600). Rows are written by name, not by id:
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, its upstream generation,
+  a mirror's last good sync (`synced`: its time and summary, as its
+  jobs are not in a dump),
   current version, the labels on it, protected or not, the origins and
   kinds of its upstream secrets, the highest version number given at
   each path whose newest file version was deleted, which is not given
@@ -2172,7 +2174,9 @@ The status API, on the management listener:
   checking that the server answers;
 - `GET /api/v1/repos/<repo>/status` (`?package=<name>`): the current
   version, packages, downloads in 30 days and, for a mirror, its syncs;
-  `ok` is false when a mirror's last sync failed. `pkgpod status <repo>
+  `ok` is false when a mirror's last sync failed or it serves no tree
+  yet; `sync.last_ok` is its last good sync, kept with it (its jobs are
+  pruned after `jobs_days`), else its tree's time. `pkgpod status <repo>
   [--package <name>]` prints it.
 
 Badges, SVG, on every serving listener:
@@ -2196,8 +2200,8 @@ any host: the host's mirrors, in the fields of tunasync's status JSON
 | Field | What |
 | --- | --- |
 | `name`, `format`, `path` | The mirror, and its address on the host (`/debian/`). |
-| `status` | Its last sync: `success`, `failed` (or cancelled), `syncing`, `pre-syncing` (queued, or to run again as the server starts), `none` (never synced). |
-| `last_update`, `last_update_ts` | When its last good sync ended: `2026-12-04 09:00:00 +0000`, and Unix seconds. |
+| `status` | Its last sync: `success`, `failed` (or cancelled), `syncing`, `pre-syncing` (queued, or to run again as the server starts), `none` (never synced: it serves no tree). With no sync listed (jobs are pruned after `jobs_days` and are not in a dump), `success` where it serves a tree. |
+| `last_update`, `last_update_ts` | When its last good sync ended (kept with the mirror, and in a dump; for a tree adopted or taken in from an older dump, the tree's time): `2026-12-04 09:00:00 +0000`, and Unix seconds. |
 | `last_started`, `last_ended` (`_ts`) | When its last sync started, and when one last ended, well or not. |
 | `next_schedule` (`_ts`) | When its schedule syncs it next (null: no schedule, or schedules paused). |
 | `size`, `size_bytes` | Its tree as its last good sync [measured](#measuring-a-large-sync) it: `1.2 TiB`. |

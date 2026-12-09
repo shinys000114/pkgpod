@@ -38,7 +38,8 @@
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
-//!                           its upstream generation, current version
+//!                           its upstream generation, a mirror's last
+//!                           good sync (synced), current version
 //!                           (where it came from: origin; what its
 //!                           checks found: checks), its labels
 //!                           (protected or not, pinned or rolling), the
@@ -448,6 +449,8 @@ struct Repo {
     current: Option<i64>,
     created: i64,
     upstream_gen: i64,
+    /// A mirror's last good sync, as kept.
+    synced: Option<String>,
 }
 
 /// Writes a dump of `app`'s data into `to`, which must not exist or be
@@ -602,7 +605,8 @@ pub fn export(
         .collect();
     let repos: Vec<Repo> = {
         let mut st = c.prepare(
-            "SELECT id, name, format, kind, storage, settings, current, created, upstream_gen
+            "SELECT id, name, format, kind, storage, settings, current, created, upstream_gen,
+                    synced
              FROM repos ORDER BY name",
         )?;
         st.query_map([], |r| {
@@ -616,6 +620,7 @@ pub fn export(
                 current: r.get(6)?,
                 created: r.get(7)?,
                 upstream_gen: r.get(8)?,
+                synced: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -752,6 +757,10 @@ pub fn export(
                 "settings": settings,
                 "created": r.created,
                 "upstream_gen": r.upstream_gen,
+                "synced": r
+                    .synced
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok()),
                 "upstream_secrets": secrets,
                 "versions": versions,
                 "current": cur,

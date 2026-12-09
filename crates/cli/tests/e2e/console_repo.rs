@@ -432,6 +432,118 @@ fn console_mirror_running_turns_sync_now_off() {
     assert!(st == 200 && refresh, "{st}");
 }
 
+/// A mirror's state is what it serves, not its jobs (cleanup prunes
+/// them past jobs_days, a dump has none): with its syncs gone, home,
+/// a group reading it, the Schedules page, the host's page, its badge,
+/// mirrors.json and its status say it synced, and while a sync runs its
+/// page says clients get that copy; without its last good sync kept
+/// (an older dump), by its tree's time. One that serves no tree (a deb
+/// mirror with packages and no lists yet, or one whose tree is gone)
+/// has never synced.
+#[test]
+fn console_mirror_state_outlives_its_jobs() {
+    let s = Server::start();
+    s.add_repo("tools files visibility=public");
+    s.cli_upload_text("a.txt", "hello", "tools -s path=a/");
+    let up = s.url("/tools/");
+    s.add_repo(&format!("near files mirror source={up} visibility=public"));
+    s.pkgpod("sync near --wait");
+    s.add_repo("all files group members=tools,near visibility=public");
+    s.add_repo("dm deb mirror source=http://127.0.0.1:9/ dists=stable visibility=public");
+    let trees = s.dir.path().join("data/storages/main/trees");
+    std::fs::create_dir_all(trees.join("dm/pool/main/h")).unwrap();
+    std::fs::write(trees.join("dm/pool/main/h/hello_1.0.0_amd64.deb"), "deb").unwrap();
+    std::fs::create_dir_all(trees.join("dm/dists/.pkgpod-tmp-stable")).unwrap();
+    sql(&s, "DELETE FROM jobs;");
+    let boss = Console::admin(&s, "boss");
+    // From its name to the end of its row.
+    let row = |page: &str, at: &str| -> String {
+        let from = page.find(at).unwrap_or_else(|| panic!("no {at}: {page}"));
+        let rest = &page[from..];
+        rest[..rest.find("</tr>").unwrap()].to_string()
+    };
+    let synced = |yes: bool| {
+        let said = row(&boss.text("/"), "href=\"/r/near\"");
+        assert_eq!(
+            said.contains("<span class=\"state ok\">Synced just now"),
+            yes,
+            "{said}"
+        );
+        assert_eq!(said.contains("Not synced yet"), !yes, "{said}");
+        let members = boss.text("/r/all/members");
+        assert_eq!(members.contains(">Synced just now<"), yes, "{members}");
+        let sched = row(&boss.text("/schedules"), "href=\"/r/near\"");
+        assert_eq!(sched.contains("never synced"), !yes, "{sched}");
+        let (_, page) = get(&s.url("/"), None);
+        let said = row(&page, ">near</a>");
+        assert_eq!(said.contains("never synced"), !yes, "{said}");
+        let (_, badge) = get(&s.url("/.well-known/pkgpod/badges/near/status.svg"), None);
+        assert_eq!(badge.contains(">synced<"), yes, "{badge}");
+        let (_, list) = get(&s.url("/.well-known/pkgpod/mirrors.json"), None);
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let near = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "near");
+        let near = near.unwrap();
+        let want = if yes { "success" } else { "none" };
+        assert_eq!(near["status"], want, "{near}");
+        assert_eq!(near["last_update_ts"].is_i64(), yes, "{near}");
+        let st = s.json(&["status", "near"]);
+        assert_eq!(st["sync"]["last_ok"].is_i64(), yes, "{st}");
+        assert_eq!(st["ok"], yes, "{st}");
+        assert!(st["sync"]["state"].is_null(), "{st}");
+    };
+    synced(true);
+    let dm = row(&boss.text("/"), "href=\"/r/dm\"");
+    assert!(dm.contains(">Not synced yet</span>"), "{dm}");
+    // A sync running: clients get the copy it serves, or nothing.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let running = |name: &str| {
+        format!(
+            "INSERT INTO jobs (repo, kind, state, actor, created, started)
+             VALUES ((SELECT id FROM repos WHERE name = '{name}'), 'sync', 'running', \
+             'admin', {now}, {now});"
+        )
+    };
+    sql(&s, &(running("near") + &running("dm")));
+    let page = boss.text("/r/near");
+    assert!(
+        page.contains("Clients get the copy from ")
+            && page.contains(" until this one is checked and complete."),
+        "{page}"
+    );
+    let page = boss.text("/r/dm");
+    assert!(
+        page.contains("Clients get nothing from it until this one is checked and complete."),
+        "{page}"
+    );
+    sql(&s, "DELETE FROM jobs;");
+    // Its last good sync not kept: its tree's time.
+    let kept: Option<String> = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db"))
+        .unwrap()
+        .query_row("SELECT synced FROM repos WHERE name = 'near'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let kept = kept.expect("near's last good sync is kept");
+    sql(&s, "UPDATE repos SET synced = NULL WHERE name = 'near';");
+    synced(true);
+    // Kept, its tree gone (taken in on another storage): never synced.
+    let kept = kept.replace('\'', "''");
+    sql(
+        &s,
+        &format!("UPDATE repos SET synced = '{kept}' WHERE name = 'near';"),
+    );
+    std::fs::remove_dir_all(trees.join("near")).unwrap();
+    std::fs::create_dir_all(trees.join("near")).unwrap();
+    synced(false);
+}
+
 /// A deb mirror's Packages offer the dists, components and
 /// architectures it keeps an index of, not every one its upstream's
 /// Release lists; whatever is asked, the answer names no server path,

@@ -336,21 +336,19 @@ pub(crate) fn group_sentence(shown: &[String], hidden: usize) -> Sentence {
 }
 
 /// A mirror's state in a sentence, from its last sync `last` (with
-/// `warnings` as the viewer is shown them) and when it syncs `next`.
+/// `warnings` as the viewer is shown them), when the tree it serves
+/// synced (`good`: [`crate::serving::mirrors::served`]) and when it
+/// syncs next (`next`). With no sync listed (pruned, or an import's),
+/// what it serves alone ([`synced_sentence`]).
 pub(crate) fn mirror_sentence(
     last: Option<&crate::jobs::Job>,
+    good: Option<i64>,
     warnings: usize,
     next: Option<&str>,
     now: i64,
 ) -> Sentence {
     let Some(j) = last else {
-        return Sentence::plain(
-            match next {
-                Some(n) => format!("Not synced yet, first at {n}"),
-                None => "Not synced yet".into(),
-            },
-            "",
-        );
+        return synced_sentence(good, next, now);
     };
     let job = format!("/jobs/{}", j.id);
     let ended = since(j.finished.unwrap_or(j.created), now);
@@ -399,50 +397,44 @@ fn warning_count(report: &Value) -> usize {
         + usize::from(report["reruns"].as_u64().unwrap_or(0) > 0)
 }
 
-/// Mirror `r`'s state ([`mirror_sentence`]) and its size, as of its
-/// last good sync, as caller `c` is shown them: the warnings to who
-/// is shown the sync whole ([`crate::jobs::whole_to`]); to who has not
-/// logged in, its last good sync alone ([`synced_sentence`]). The home
-/// page's row and [`repo_syncs`] alike.
+/// Mirror `r`'s state ([`mirror_sentence`]) and its size, as of the
+/// tree it serves ([`crate::serving::mirrors::served`]), as caller `c`
+/// is shown them: the warnings to who is shown the sync whole
+/// ([`crate::jobs::whole_to`]); to who has not logged in, its last good
+/// sync alone ([`synced_sentence`]). The home page's row and
+/// [`repo_syncs`] alike.
 pub(crate) fn mirror_row(app: &App, c: &Caller, r: &RepoInfo, now: i64) -> (Sentence, String) {
     let last = last_sync(app, r, None);
-    let good = match &last {
-        Some(j) if j.state == "ok" => last.clone(),
-        _ => last_sync(app, r, Some("ok")),
-    };
+    let good = crate::serving::mirrors::served(app, r);
     let size = good
         .as_ref()
-        .and_then(|j| j.report["measure"]["tree_bytes"].as_u64())
+        .and_then(|g| g.bytes)
         .map(crate::serving::human)
         .unwrap_or_default();
+    let good = good.map(|g| g.at);
     let next = crate::jobs::next_run_at(app, r).map(|t| next_words(&t, now));
     if c.is_anonymous() {
-        return (synced_sentence(good.as_ref(), next.as_deref(), now), size);
+        return (synced_sentence(good, next.as_deref(), now), size);
     }
     let warnings = last
         .as_ref()
         .filter(|j| j.state == "ok" && whole_to(app, c, r, &j.kind))
         .map_or(0, |j| warning_count(&j.report));
     (
-        mirror_sentence(last.as_ref(), warnings, next.as_deref(), now),
+        mirror_sentence(last.as_ref(), good, warnings, next.as_deref(), now),
         size,
     )
 }
 
 /// A mirror's state to who has not logged in, as its page tells them
-/// ([`super::repo_mirror`]): when its last good sync (`good`) ended,
+/// ([`super::repo_mirror`]): when the tree it serves synced (`good`)
 /// and when it syncs next (`next`); nothing of a sync that failed or
 /// runs.
-pub(crate) fn synced_sentence(
-    good: Option<&crate::jobs::Job>,
-    next: Option<&str>,
-    now: i64,
-) -> Sentence {
+pub(crate) fn synced_sentence(good: Option<i64>, next: Option<&str>, now: i64) -> Sentence {
     match (good, next) {
-        (Some(j), next) => {
+        (Some(t), next) => {
             let next = next.map(|n| format!(", next at {n}")).unwrap_or_default();
-            let at = since(j.finished.unwrap_or(j.created), now);
-            Sentence::plain(format!("Synced {at}{next}"), "ok")
+            Sentence::plain(format!("Synced {}{next}", since(t, now)), "ok")
         }
         (None, Some(n)) => Sentence::plain(format!("Not synced yet, first at {n}"), ""),
         (None, None) => Sentence::plain("Not synced yet", ""),
@@ -651,6 +643,7 @@ mod tests {
 
         let failed = mirror_sentence(
             Some(&job("failed", now - 11000, Some(now - 10800))),
+            None,
             0,
             None,
             now,
@@ -660,13 +653,14 @@ mod tests {
             ("Sync failed 3 h ago".into(), "bad", "See why")
         );
         assert_eq!(failed.href, "/jobs/7");
-        let running = mirror_sentence(Some(&job("running", now - 720, None)), 0, None, now);
+        let running = mirror_sentence(Some(&job("running", now - 720, None)), None, 0, None, now);
         assert_eq!(
             s(running),
             ("Syncing, started 12 min ago".into(), "run", "Watch")
         );
         let warned = mirror_sentence(
             Some(&job("ok", now - 900, Some(now - 600))),
+            Some(now - 600),
             1,
             Some("18:00"),
             now,
@@ -677,18 +671,27 @@ mod tests {
         );
         let next = mirror_sentence(
             Some(&job("ok", now - 900, Some(now - 600))),
+            Some(now - 600),
             0,
             Some("18:00"),
             now,
         );
         assert_eq!(s(next), ("Up to date, next at 18:00".into(), "ok", ""));
-        let ok = mirror_sentence(Some(&job("ok", now - 900, Some(now - 600))), 0, None, now);
+        let good = Some(now - 600);
+        let ok = mirror_sentence(Some(&job("ok", now - 900, good)), good, 0, None, now);
         assert_eq!(ok.text, "Up to date");
-        assert_eq!(mirror_sentence(None, 0, None, now).text, "Not synced yet");
-        // Who has not logged in: the last good sync alone.
-        let good = job("ok", now - 900, Some(now - 600));
         assert_eq!(
-            s(synced_sentence(Some(&good), Some("18:00"), now)),
+            mirror_sentence(None, None, 0, None, now).text,
+            "Not synced yet"
+        );
+        // No sync listed (pruned, or an import's): what it serves.
+        assert_eq!(
+            s(mirror_sentence(None, good, 0, Some("18:00"), now)),
+            ("Synced 10 min ago, next at 18:00".into(), "ok", "")
+        );
+        // Who has not logged in: the last good sync alone.
+        assert_eq!(
+            s(synced_sentence(good, Some("18:00"), now)),
             ("Synced 10 min ago, next at 18:00".into(), "ok", "")
         );
         assert_eq!(synced_sentence(None, None, now).text, "Not synced yet");

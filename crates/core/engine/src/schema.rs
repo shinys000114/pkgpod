@@ -38,7 +38,10 @@ CREATE TABLE repos (
     upstream_gen INTEGER NOT NULL DEFAULT 0,
     -- The number of its last version made: the next is beyond it, also
     -- where retention took every version (a mirror that keeps no more).
-    last_seq INTEGER NOT NULL DEFAULT 0
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    -- A mirror's last good sync (JSON, the server's): its jobs are
+    -- pruned and are not in a dump, this is.
+    synced TEXT
 );
 CREATE INDEX repos_storage ON repos(storage);
 -- Version and label ids are never given again either (a deleted

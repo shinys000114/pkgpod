@@ -1163,6 +1163,10 @@ pub(crate) fn start_again(
         } else {
             tracing::info!("job {id}: {kind2} of {}: {state}: {summary}", r.name);
         }
+        // A mirror's last good sync, kept with it: its jobs are pruned.
+        if state == "ok" && kind2 == "sync" {
+            crate::serving::mirrors::keep_synced(&app2, &r, now(), &summary, &report);
+        }
         // Until its end is written (a full disk, say), the job stays
         // running here as it does in the database: nothing else
         // starts on the repository, and a cancel is harmless.

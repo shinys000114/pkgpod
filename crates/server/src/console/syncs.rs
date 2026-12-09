@@ -407,7 +407,7 @@ fn sync_log(
     let start = j.started.unwrap_or(j.created);
     let sync = j.kind == "sync";
     let good = if sync && j.state != "ok" {
-        last_sync(app, r, Some("ok")).map(|g| at_clock(g.finished.unwrap_or(g.created), now))
+        crate::serving::mirrors::served(app, r).map(|g| at_clock(g.at, now))
     } else {
         None
     };

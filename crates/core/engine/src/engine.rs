@@ -2703,6 +2703,35 @@ impl Engine {
         Ok(())
     }
 
+    /// What the server keeps of repository `repo`'s (its id) last good
+    /// sync, as it wrote it ([`Engine::set_synced`]); None where none is.
+    pub fn synced(&self, repo: i64) -> Result<Option<String>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT synced FROM repos WHERE id = ?1", [repo], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map(Option::flatten)
+        })?)
+    }
+
+    /// Keeps `synced` as repository `repo`'s (its id) last good sync, in
+    /// its row: it goes with the repository, and a dump carries it. No
+    /// [`RepoInfo`] holds it, so nothing cached of the repositories
+    /// changes.
+    pub fn set_synced(&self, repo: i64, synced: Option<&str>) -> Result<()> {
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE repos SET synced = ?2 WHERE id = ?1",
+                params![repo, synced],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no repository of id {repo}")));
+        }
+        Ok(())
+    }
+
     /// Records who set a repository's upstream (or source) last: a
     /// server admin (`true`) or not.
     pub fn set_addr_trusted(&self, repo: &str, trusted: bool) -> Result<()> {
