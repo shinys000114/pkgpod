@@ -36,7 +36,7 @@ jobs:
           name: packages
           path: dist
       # Before the release: none is published without its attestation.
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/*
       - uses: softprops/action-gh-release@v3
