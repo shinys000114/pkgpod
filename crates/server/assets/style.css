@@ -1120,6 +1120,7 @@ ul.chg li:last-child { border-bottom: 0; }
 .vers { border: 1px solid var(--line); border-radius: var(--r2); background: var(--paper); }
 .vers .ver { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 14px; padding: 13px 16px; border-bottom: 1px solid var(--line); position: relative; align-items: start; }
 .vers .ver:last-child { border-bottom: 0; }
+.vers .ver .vtext { display: block; }
 .vers .ver.on { background: var(--accent-soft); }
 .vers .ver .n { display: flex; gap: 8px; align-items: center; min-width: 72px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .vers .ver .who { display: block; color: var(--muted); font-size: 14px; }

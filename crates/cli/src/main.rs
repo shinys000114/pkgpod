@@ -407,11 +407,11 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         yes: cmd::Yes,
     },
-    /// A proxy's cache: list it (by path prefix), or pin, unpin, evict or
-    /// prefetch paths.
+    /// A proxy's cache: list it (by path prefix), pin, unpin, evict or
+    /// prefetch paths, or forget its cached lists (kept files stay).
     Cache {
         repo: String,
-        /// list, pin, unpin, evict or prefetch.
+        /// list, pin, unpin, evict, prefetch or forget-lists.
         #[arg(default_value = "list")]
         action: String,
         /// Paths (list: a prefix).

@@ -708,7 +708,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
 | `include` | Only asked upstream | none (every name) | proxy | Where it lists some, the only names asked for upstream (a `*` at the end matches the rest). |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
-| `offline` | Offline | false | proxy | Its upstream is not asked at all; only what is kept is served (see above). |
+| `offline` | Offline: never ask the upstream | false | proxy | Its upstream is not asked at all; only what is kept is served (see above). |
 | `show_upstream` | Show the upstream to readers | false | proxy, mirror | Those who may only read it are shown its upstream or source too, and a proxy's Requests tab. |
 
 An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's
@@ -1815,11 +1815,13 @@ release, the version it came in, when and by whom, size and downloads)
 and Also in (the same package in the other repositories you read, and
 how it got there).
 
-A repository's head says its format and kind, who may read it when not
-only those granted, and the key that signs it; Public page opens a
-public repository's own page, Upload (to who may write) its Upload &
-change tab; its figures have its version, contents, downloads, labels
-(how many, the newest) and your role. Its page has these tabs (which
+A repository's head says in a sentence what it is (a hosted one's
+description, what a mirror copies and how often, what a proxy caches,
+which repositories a group reads) and who may install from it; under
+it, how much it holds, its versions, its downloads in 30 days and the
+key that signs it. How to install opens the client commands in a
+drawer; Upload and More changes… (to who may write) open theirs; its
+address is under the head, with Copy. Its page has these tabs (which
 ones depends on its kind and your role):
 
 | Tab | What it does |
@@ -1871,7 +1873,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions, each with its `origin`; a CI deploy's `provenance` to a caller who logged in (trusted publishing). |
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
-| `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=` | Packages (search: in the repositories you may read). |
+| `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=&format=&kind=` | Packages (search: in the repositories you may read, narrowed to one repository, format or kind). |
 | `POST /api/v1/repos/<repo>/upload` | An upload: the file as the body (`?filename=`), or a multipart form whose file fields are one upload; the query (or the form's other fields) holds the format's upload parameters, and `sha256`, what each file must be ([Checksums](files.md#checksums)). |
 | `POST /api/v1/repos/<repo>/ops/<op>` | A format operation; the body holds its parameters. |
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |

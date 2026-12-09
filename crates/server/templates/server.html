@@ -166,7 +166,7 @@
   {% include "trust_form.html" %}
   </details>
   <details class="more"><summary>In a GitHub Actions workflow</summary>
-<p class="muted small">For a repository here; the job needs a rule that trusts its GitHub repository and workflow. The address in it is {% if console_url.is_empty() %}the one your browser reached this page at; the console's public address is set in <a href="/admin/server/serving#console-address">Listeners &amp; hosts</a>{% else %}the console's public address, set in <a href="/admin/server/serving#console-address">Listeners &amp; hosts</a>{% endif %}.</p>
+<p class="muted small">For a repository here; the job needs a rule that trusts its GitHub repository and workflow. The address in it is {% if console_url.is_empty() %}the one your browser reached this page at; the console's public address is set in <a href="/admin/server/serving#console-address">Addresses</a>{% else %}the console's public address, set in <a href="/admin/server/serving#console-address">Addresses</a>{% endif %}.</p>
 <pre class="code">{{ ci_example }}</pre>
 <form class="inline mt" hx-post="/c/settings/ci" hx-target="next .result">
   The pkgpod action is at <input name="ci_action" value="{{ ci_action }}" placeholder="owner/pkgpod@master" size="30" autocomplete="off" spellcheck="false" aria-label="The pkgpod action's place"> <span class="muted small">(on GitHub: owner/repository@ref)</span>
