@@ -869,15 +869,24 @@ pub fn run(
                     );
                 }
                 if v["sync"].is_object() {
-                    println!(
-                        "last sync {}: {}",
-                        s(&v["sync"]["state"]),
-                        s(&v["sync"]["summary"])
-                    );
+                    match (
+                        v["sync"]["state"].as_str(),
+                        v["sync"]["summary"].as_str().unwrap_or(""),
+                    ) {
+                        (None, _) => println!("never synced"),
+                        (Some(st), "") => println!("last sync {st}"),
+                        (Some(st), sum) => println!("last sync {st}: {sum}"),
+                    }
                 }
+                // Packages by name; a files repository's files, and a
+                // mirror's (its pool files).
+                let held = match (s(&v["format"]).as_str(), v["packages"].is_number()) {
+                    ("files", _) | (_, false) => count(&v["files"], "file"),
+                    ("oci", true) => count(&v["packages"], "image"),
+                    _ => count(&v["packages"], "package"),
+                };
                 println!(
-                    "{}, {} in {} days",
-                    count(&v["packages"], "package"),
+                    "{held}, {} in {} days",
                     count(&v["downloads"], "download"),
                     30
                 );
@@ -1545,13 +1554,16 @@ pub fn run(
                                 Some(t) => when(Some(t)),
                                 None => "-".into(),
                             },
-                            match m["last"].as_object() {
-                                Some(l) => format!(
+                            // None listed (pruned, or taken in from a
+                            // dump): the last good one it serves.
+                            match (m["last"].as_object(), m["synced"].as_i64()) {
+                                (Some(l), _) => format!(
                                     "{} {}",
                                     s(&l["state"]),
                                     when(l["finished"].as_i64().or(l["started"].as_i64()))
                                 ),
-                                None => "never".into(),
+                                (None, Some(t)) => format!("ok {}", when(Some(t))),
+                                (None, None) => "never".into(),
                             },
                         ]);
                     }

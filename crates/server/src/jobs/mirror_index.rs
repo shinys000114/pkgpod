@@ -859,14 +859,15 @@ pub(crate) fn listing(app: &App, r: &RepoInfo) -> Option<Arc<DebIndex>> {
         Some(x) => x.places.is_empty() && pkgpod_base::now() - x.built > 60,
     };
     if again && app.jobs.running(&r.name).is_none() && app.engine.offline(&r.storage).is_none() {
-        prepare(r);
+        prepare(app, r);
     }
     got
 }
 
 /// Makes mirror `r`'s listing in the background, unless it is being
-/// made.
-fn prepare(r: &RepoInfo) {
+/// made; kept only while `r` is there (its delete removes its state
+/// directory, which a listing written after would make again).
+fn prepare(app: &App, r: &RepoInfo) {
     if !making()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -874,14 +875,16 @@ fn prepare(r: &RepoInfo) {
     {
         return;
     }
-    let r2 = r.clone();
+    let (r2, engine) = (r.clone(), app.engine.clone());
     let made = std::thread::Builder::new()
         .name("mirror-listing".into())
         .spawn(move || {
             {
                 let _one = one_at_a_time();
                 let never = AtomicBool::new(false);
+                let there = || engine.repo(&r2.name).is_ok_and(|x| x.id == r2.id);
                 if let Some(x) = build(r2.id, &r2.tree_dir(), &never)
+                    && there()
                     && let Err(e) = put(&r2, &x)
                 {
                     tracing::warn!("{}: its package listing: {e}", r2.name);

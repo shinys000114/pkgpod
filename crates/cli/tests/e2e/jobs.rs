@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use crate::common::*;
 use crate::server::{admin_of, serve, write_config};
 
-/// A repository's package count in its status.
-fn st_packages(s: &Server, repo: &str) -> i64 {
-    s.json(&["status", repo])["packages"].as_i64().unwrap_or(-1)
+/// A repository's file count in its status.
+fn st_files(s: &Server, repo: &str) -> i64 {
+    s.json(&["status", repo])["files"].as_i64().unwrap_or(-1)
 }
 
 /// Moves a package version's catalog rows `days` back, as if it came
@@ -1216,11 +1216,16 @@ fn deb_mirror_of_a_hosted_repository() {
     let (st, svg) = get(&s.url("/.well-known/pkgpod/badges/mir/status.svg"), None);
     assert_eq!(st, 200);
     assert!(svg.contains(">synced<"), "{svg}");
-    // Its packages: the pool files its indexes list, as the sync counted.
-    let n = st_packages(&s, "mir");
+    // Its files: the pool files its indexes list, as the sync counted,
+    // said as files; no packages by name.
+    let n = st_files(&s, "mir");
     assert!(n > 0, "{n}");
+    assert!(s.json(&["status", "mir"])["packages"].is_null());
     let (_, svg) = get(&s.url("/.well-known/pkgpod/badges/mir/packages.svg"), None);
-    assert!(svg.contains(&format!(">{n}<")), "{svg}");
+    assert!(
+        svg.contains(">files<") && svg.contains(&format!(">{n}<")),
+        "{svg}"
+    );
 
     // A file gone upstream: the job says so, its page lists it, and one
     // button allows it to be missing and syncs again.

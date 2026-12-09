@@ -6,8 +6,8 @@
 use super::*;
 
 /// The address clients use for a repository: its own first one, else
-/// `/<name>/` on the first serving http listener, at the host name the
-/// console was reached by (a listener bound to 0.0.0.0 has no name).
+/// where one without an address is reached ([`unaddressed`]), the
+/// loopback a listener is bound to as well: a command needs an address.
 pub(crate) fn base_url(
     app: &App,
     r: &pkgpod_engine::RepoInfo,
@@ -17,32 +17,8 @@ pub(crate) fn base_url(
     if let Some(u) = urls.first() {
         return u.clone();
     }
-    format!("{}/{}/", serving_origin(app, host), r.name)
-}
-
-/// Where the serving listeners are, as the console is reached at `host`:
-/// its host name with the first enabled listener's scheme and port
-/// (`http://pkg.example.org:8080`), where repositories without an
-/// address are served.
-pub(crate) fn serving_origin(app: &App, host: &str) -> String {
-    let l = crate::ops::listeners::list(&app.db)
-        .ok()
-        .and_then(|v| v.into_iter().find(|l| l.enabled));
-    let (scheme, port) = match &l {
-        Some(l) => (
-            if l.cert.is_empty() { "http" } else { "https" },
-            l.addr.rsplit_once(':').map_or("8080", |x| x.1).to_string(),
-        ),
-        None => ("http", "8080".to_string()),
-    };
-    let name = crate::routes::host_name(host);
-    let name = if name.is_empty() { "localhost" } else { name };
-    let default = (scheme == "http" && port == "80") || (scheme == "https" && port == "443");
-    if default {
-        format!("{scheme}://{name}")
-    } else {
-        format!("{scheme}://{name}:{port}")
-    }
+    let at = unaddressed(app, host, Some(&r.name), true);
+    format!("{}/{}/", at.origin, r.name)
 }
 
 /// How clients use a repository (the format's lines).

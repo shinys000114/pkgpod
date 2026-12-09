@@ -85,20 +85,8 @@ pub(crate) async fn schedules_page(st: St, v: Viewer) -> Response {
 
 async fn schedules_page_of(State(app): St, v: Viewer) -> Result<Response> {
     let caller = v.caller.clone();
-    let (o, served) = api::blocking(&app, move |app| {
-        let o = crate::jobs::schedules::overview(app, &caller)?;
-        // With no sync listed (pruned, or an import's), when the tree
-        // each serves synced.
-        let served: HashMap<String, i64> = o
-            .mirrors
-            .iter()
-            .filter(|r| r.last.is_none())
-            .filter_map(|r| {
-                let m = app.engine.repo(&r.repo).ok()?;
-                Some((r.repo.clone(), crate::serving::mirrors::served(app, &m)?.at))
-            })
-            .collect();
-        Ok((o, served))
+    let o = api::blocking(&app, move |app| {
+        crate::jobs::schedules::overview(app, &caller)
     })
     .await?;
     let now = when(Some(o.now));
@@ -115,9 +103,11 @@ async fn schedules_page_of(State(app): St, v: Viewer) -> Result<Response> {
                     let (w, at, c) = sync_words(&l.state, l.created, l.started, l.finished);
                     (w, at, c, Some(l.job))
                 }
-                None => match served.get(&r.repo) {
+                // None listed (pruned, or an import's): when the tree it
+                // serves synced.
+                None => match r.synced {
                     Some(t) => {
-                        let (w, at, c) = sync_words("ok", *t, None, Some(*t));
+                        let (w, at, c) = sync_words("ok", t, None, Some(t));
                         (w, at, c, None)
                     }
                     None => ("never synced".into(), String::new(), String::new(), None),

@@ -1206,12 +1206,14 @@ fn status_badges_and_metrics() {
     }
     assert_eq!(get(&s.url("/pub/tool/1.2/tool.tar.gz"), None).0, 200);
 
-    // Status: the version, packages, downloads; a package's latest by
-    // the format's order (1.10 after 1.10-rc1 after 1.2).
+    // Status: the version, packages by name (one, in three files) and
+    // files, downloads; a package's latest by the format's order (1.10
+    // after 1.10-rc1 after 1.2).
     let st = s.json(&["status", "pub", "--package", "tool.tar.gz"]);
     for (field, want) in [
         ("version/seq", json!(4)),
-        ("packages", json!(3)),
+        ("packages", json!(1)),
+        ("files", json!(3)),
         ("downloads", json!(1)),
         ("ok", json!(true)),
         ("sync", Value::Null),
@@ -1222,7 +1224,7 @@ fn status_badges_and_metrics() {
         assert_eq!(got, &want, "{field}: {st}");
     }
     let out = s.cli(&["status", "pub"]).unwrap();
-    assert!(out.contains("3 packages, 1 download in 30 days"), "{out}");
+    assert!(out.contains("3 files, 1 download in 30 days"), "{out}");
     let out = s
         .cli(&["status", "pub", "--package", "tool.tar.gz"])
         .unwrap();
@@ -1248,7 +1250,11 @@ fn status_badges_and_metrics() {
     assert!(svg.starts_with("<svg") && svg.contains(">1.10<"), "{svg}");
     assert!(badge("pub/status.svg").2.contains(">version 4<"));
     assert!(badge("pub/downloads.svg").2.contains(">1/month<"));
-    assert!(badge("pub/packages.svg").2.contains(">3<"));
+    let files = badge("pub/packages.svg").2;
+    assert!(
+        files.contains(">files<") && files.contains(">3<"),
+        "{files}"
+    );
     // Asked again each time (a CDN in front keeps nothing), answered 304
     // while it is the same.
     let status = seen(c.get(badge_at("pub/status.svg")).send().unwrap());

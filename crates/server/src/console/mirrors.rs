@@ -181,9 +181,9 @@ fn mirror_rows(app: &App, c: &Caller) -> Result<Vec<MirrorStatusRow>> {
 
 /// Where the `mirrors.json` of a host lists mirrors of `names` (those
 /// the viewer `c` reads): (its address, the host), by host. The hosts of
-/// their addresses, and for those without one the serving listener as
-/// the console is reached at `host`; each only where its list, as `c`
-/// gets it, has one of them.
+/// their addresses, and for those without one where such a repository
+/// is reached ([`unaddressed`], the console reached at `host`); each
+/// only where its list, as `c` gets it, has one of them.
 pub(crate) fn status_json(
     app: &App,
     c: &Caller,
@@ -200,7 +200,7 @@ pub(crate) fn status_json(
             .or_insert_with(|| format!("{}://{}", r.scheme(), r.host));
     }
     if names.iter().any(|n| table.unrouted.contains(n)) {
-        let origin = serving_origin(app, host);
+        let origin = unaddressed(app, host, None, true).origin;
         let h = origin.split_once("://").map_or("", |x| x.1).to_string();
         hosts.entry(h).or_insert(origin);
     }

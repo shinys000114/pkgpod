@@ -239,8 +239,8 @@ fn rpm_packages_with_dnf() {
     assert!(out.contains("ok:"), "{out}");
     let (_, st) = get(&format!("{}/api/v1/repos/rpmmir/status", s.api), None);
     let st: Value = serde_json::from_str(&st).unwrap();
-    let counted = "the mirror counts what its indexes name";
-    assert_eq!(st["packages"], 3, "{counted}: {st}");
+    let counted = "the mirror counts the files its indexes name";
+    assert_eq!(st["files"], 3, "{counted}: {st}");
     // Its Packages tab lists them from its index.
     let pk = console_page(&s, "/r/rpmmir/packages?q=tool");
     let listed = pk.contains("<b>tool-rpm</b>") && pk.contains("0.1-1");

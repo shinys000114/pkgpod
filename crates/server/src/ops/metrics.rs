@@ -167,31 +167,20 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
             t,
         );
     }
+    // As the status API says them: the last good sync as what each
+    // serves says, not its jobs (pruned, and not in a dump).
     let mut syncs = Vec::new();
     for r in repos.iter().filter(|r| r.kind == Kind::Mirror) {
-        let jobs: Vec<_> = crate::jobs::list(&app.db, Some(r.id), 50)?
-            .into_iter()
-            .filter(|j| j.kind == "sync")
-            .collect();
-        let ok = jobs.first().map(|j| j.state.as_str());
-        let last_ok = jobs
-            .iter()
-            .find(|j| j.state == "ok")
-            .and_then(|j| j.finished);
-        syncs.push((r.name.clone(), ok.map(String::from), last_ok));
+        let st = crate::serving::mirrors::SyncState::of(app, r)?;
+        syncs.push((r.name.clone(), st.ok(), st.good.map(|g| g.at)));
     }
     o.help(
         "pkgpod_mirror_sync_ok",
         "gauge",
         "1 if a mirror's last finished sync went well.",
     );
-    for (name, state, last_ok) in &syncs {
-        let good = match state.as_deref() {
-            Some("ok") => 1,
-            Some("running" | "queued" | "stopped") if last_ok.is_some() => 1,
-            _ => 0,
-        };
-        o.line("pkgpod_mirror_sync_ok", &[("repo", name)], good);
+    for (name, ok, _) in &syncs {
+        o.line("pkgpod_mirror_sync_ok", &[("repo", name)], u8::from(*ok));
     }
     o.help(
         "pkgpod_mirror_last_success_timestamp_seconds",

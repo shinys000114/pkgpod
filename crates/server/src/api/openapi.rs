@@ -834,7 +834,11 @@ fn schemas() -> Value {
                     ),
                     (
                         "packages",
-                        json!({"type": ["integer", "null"], "description": "Catalog rows of the current version; a mirror: the pool files its last good sync counted, null for none; a group: null (what it serves is its members')."}),
+                        json!({"type": ["integer", "null"], "description": "Packages of the current version by name, as the console counts them (one package in 22 files is 1); a mirror and a group: null (a group's are its members')."}),
+                    ),
+                    (
+                        "files",
+                        json!({"type": ["integer", "null"], "description": "Catalog rows of the current version (package files, files, tags); a mirror: the pool files its last good sync counted, null for none; a group: null."}),
                     ),
                     (
                         "members",
@@ -846,7 +850,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "sync",
-                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it; retry_of: the sync the server stopped under that it runs again), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "retry_of": {"type": ["integer", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
+                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it; retry_of: the sync the server stopped under that it runs again), or with none listed (pruned, or taken in from a dump) the last good one it serves (state ok, no start; state null: it serves nothing), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "retry_of": {"type": ["integer", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
                     ),
                     (
                         "offline",
@@ -868,6 +872,7 @@ fn schemas() -> Value {
                     "visibility",
                     "version",
                     "packages",
+                    "files",
                     "downloads",
                     "sync",
                     "offline",
@@ -1192,6 +1197,13 @@ fn schemas() -> Value {
                         )),
                     ),
                     (
+                        "synced",
+                        nullable(
+                            "integer",
+                            "When the last good sync ended, as what it serves says (its jobs are pruned, and a dump has none); none where it serves nothing.",
+                        ),
+                    ),
+                    (
                         "took",
                         nullable("integer", "Seconds the last good sync took."),
                     ),
@@ -1206,7 +1218,7 @@ fn schemas() -> Value {
                 ],
                 &[
                     "repo", "format", "storage", "schedule", "error", "next", "running", "last",
-                    "took", "can_edit", "can_sync",
+                    "synced", "took", "can_edit", "can_sync",
                 ],
             ),
         ),

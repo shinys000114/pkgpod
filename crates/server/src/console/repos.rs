@@ -23,49 +23,112 @@ pub(crate) const HERE_ALONE_HIDDEN: &str = "served on this machine alone";
 
 /// Where repository `name` (a new one: None), without an address of its
 /// own, is reached, the console reached at `host`. A host whose page
-/// lists such repositories at its root covers it: that host. Else the
-/// first serving listener as it is bound: one bound to every address of
-/// the machine at the console's host name; one bound to the loopback at
-/// that address (to who is `shown` it; else only that it is there
-/// alone), with [`HERE_ALONE`]; another at its own address. Not the
-/// console's host name with the listener's port where the listener is
-/// not on it: behind a proxy, that is no address at all.
+/// lists such repositories at its root covers it: that host (the one
+/// reached first). Else the first serving listener as it is bound: one
+/// bound to every address of the machine at the console's host name;
+/// one bound to the loopback at that address (to who is `shown` it;
+/// else only that it is there alone), with [`HERE_ALONE`]; another at
+/// its own address. Not the console's host name with the listener's
+/// port where the listener is not on it: behind a proxy, that is no
+/// address at all. Every address the console gives such a repository
+/// starts so ([`base_url`]).
 pub(crate) fn unaddressed(app: &App, host: &str, name: Option<&str>, shown: bool) -> Unaddressed {
-    let at = |origin: String, note| Unaddressed { origin, note };
-    if let Some(o) = page_origin(app, name) {
-        return at(o, "");
+    Unaddressing::read(app, host).of(name, shown)
+}
+
+/// What [`unaddressed`] reads, read once for a page of many
+/// repositories (home's rows).
+pub(crate) struct Unaddressing {
+    table: Option<Arc<crate::routes::Table>>,
+    /// The hosts with a page whose root lists the repositories without
+    /// an address (no address of the host takes its root): (host, its
+    /// origin), the one the console was reached at first.
+    pages: Vec<(String, String)>,
+    /// The first serving listener as it is bound ([`bound_origin`]).
+    bound: Option<(String, bool)>,
+    /// Where that listener is bound to every address: the console's
+    /// host name with its port.
+    any: String,
+}
+
+impl Unaddressing {
+    pub(crate) fn read(app: &App, host: &str) -> Unaddressing {
+        let here = host.to_ascii_lowercase();
+        let mut pages: Vec<(String, String)> = crate::serving::hosts::list(app)
+            .unwrap_or_default()
+            .iter()
+            .filter(|h| !h["page"].is_null() && h["root_repo"].is_null())
+            .filter_map(|h| {
+                let url = h["url"].as_str()?.trim_end_matches('/').to_string();
+                Some((h["host"].as_str()?.to_string(), url))
+            })
+            .collect();
+        pages.sort_by_key(|(h, _)| *h != here);
+        let l = crate::ops::listeners::list(&app.db)
+            .ok()
+            .and_then(|v| v.into_iter().find(|l| l.enabled));
+        let bound = l
+            .as_ref()
+            .and_then(|l| bound_origin(&l.addr, !l.cert.is_empty()));
+        Unaddressing {
+            table: app.routes().ok(),
+            pages,
+            any: match bound {
+                None => any_origin(l.as_ref(), host),
+                Some(_) => String::new(),
+            },
+            bound,
+        }
     }
-    let l = crate::ops::listeners::list(&app.db)
-        .ok()
-        .and_then(|v| v.into_iter().find(|l| l.enabled));
-    match l.and_then(|l| bound_origin(&l.addr, !l.cert.is_empty())) {
-        None => at(serving_origin(app, host), ""),
-        Some((_, true)) if !shown => at(String::new(), HERE_ALONE_HIDDEN),
-        Some((o, true)) => at(o, HERE_ALONE),
-        Some((o, false)) => at(o, ""),
+
+    /// [`unaddressed`] of `name`.
+    pub(crate) fn of(&self, name: Option<&str>, shown: bool) -> Unaddressed {
+        let at = |origin: &str, note| Unaddressed {
+            origin: origin.to_string(),
+            note,
+        };
+        // A page's host, unless an address of the host takes `/<name>/`
+        // (but `name`'s own).
+        let page = self.table.as_ref().and_then(|t| {
+            self.pages.iter().find(|(h, _)| {
+                name.is_none_or(|n| {
+                    !matches!(
+                        t.route(h, &[n.to_string()]),
+                        crate::routes::Hit::Repo { repo, route: Some(_), .. } if repo != n
+                    )
+                })
+            })
+        });
+        if let Some((_, o)) = page {
+            return at(o, "");
+        }
+        match &self.bound {
+            None => at(&self.any, ""),
+            Some((_, true)) if !shown => at("", HERE_ALONE_HIDDEN),
+            Some((o, true)) => at(o, HERE_ALONE),
+            Some((o, false)) => at(o, ""),
+        }
     }
 }
 
-/// The origin of the first host with a page whose root lists the
-/// repositories without an address: no address of the host takes its
-/// root, nor `/<name>/` (but `name`'s own).
-fn page_origin(app: &App, name: Option<&str>) -> Option<String> {
-    let table = app.routes().ok()?;
-    let hosts = crate::serving::hosts::list(app).ok()?;
-    hosts
-        .iter()
-        .filter(|h| !h["page"].is_null() && h["root_repo"].is_null())
-        .find(|h| {
-            let (Some(at), Some(n)) = (h["host"].as_str(), name) else {
-                return true;
-            };
-            !matches!(
-                table.route(at, &[n.to_string()]),
-                crate::routes::Hit::Repo { repo, route: Some(_), .. } if repo != n
-            )
-        })
-        .and_then(|h| h["url"].as_str())
-        .map(|u| u.trim_end_matches('/').to_string())
+/// Where serving listener `l` (none: the default port), bound to every
+/// address of the machine, is reached as the console is reached at
+/// `host`: that host name with the listener's scheme and port
+/// (`http://pkg.example.org:8080`).
+fn any_origin(l: Option<&crate::ops::listeners::Listener>, host: &str) -> String {
+    let (scheme, port) = match l {
+        Some(l) => (
+            if l.cert.is_empty() { "http" } else { "https" },
+            l.addr.rsplit_once(':').map_or("8080", |x| x.1),
+        ),
+        None => ("http", "8080"),
+    };
+    let name = crate::routes::host_name(host);
+    let name = if name.is_empty() { "localhost" } else { name };
+    match (scheme, port) {
+        ("http", "80") | ("https", "443") => format!("{scheme}://{name}"),
+        _ => format!("{scheme}://{name}:{port}"),
+    }
 }
 
 /// A serving listener's origin as it is bound (`addr`, with TLS or

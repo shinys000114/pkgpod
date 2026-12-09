@@ -9,7 +9,8 @@
 //!
 //! Kinds: `status` (a mirror's last sync, a hosted repository's
 //! version), `version` (`?package=`: its latest version), `downloads`
-//! (in 30 days; `?package=` for one), `packages` (how many). A group's,
+//! (in 30 days; `?package=` for one), `packages` (how many by name; a
+//! files repository's and a mirror's files, so labelled). A group's,
 //! every kind, say `group of N`: what it serves is its members'.
 
 use axum::body::Body;
@@ -136,13 +137,9 @@ pub fn serve(
         ),
         "status" => {
             if r.kind == Kind::Mirror {
-                // No sync listed (pruned, or an import's): synced where it
-                // serves a tree.
-                let none = match st["sync"]["last_ok"].is_i64() {
-                    true => "ok",
-                    false => "never synced",
-                };
-                let state = st["sync"]["state"].as_str().unwrap_or(none);
+                // With no sync listed (pruned, or an import's), the
+                // status says the one it serves.
+                let state = st["sync"]["state"].as_str().unwrap_or("never synced");
                 let shown = match state {
                     "ok" => "synced",
                     "failed" => "sync failed",
@@ -182,11 +179,21 @@ pub fn serve(
             .unwrap_or(0);
             ("downloads".into(), format!("{}/month", short(n)), BLUE)
         }
-        _ => match st["packages"].as_i64() {
-            Some(n) => ("packages".into(), short(n), BLUE),
-            // A mirror that counts none (rsync, files).
-            None => ("packages".into(), "—".into(), GREY),
-        },
+        _ => {
+            // Packages by name, as the console counts them (an image
+            // registry's images); a files repository's files, and a
+            // mirror's: the pool files its last good sync counted.
+            let (word, n) = match (r.format.as_str(), st["packages"].as_i64()) {
+                ("files", _) | (_, None) => ("files", st["files"].as_i64()),
+                ("oci", n) => ("images", n),
+                (_, n) => ("packages", n),
+            };
+            match n {
+                Some(n) => (word.into(), short(n), BLUE),
+                // A mirror that counts none (rsync, files).
+                None => (word.into(), "—".into(), GREY),
+            }
+        }
     };
     let svg = render(label.as_deref().unwrap_or(&l), &v, colour);
     let svg_bytes = svg.clone();

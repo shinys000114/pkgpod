@@ -210,6 +210,38 @@ pub fn served(app: &App, r: &RepoInfo) -> Option<Synced> {
     }
 }
 
+/// How a mirror's syncs stand, as the status API, the metrics and the
+/// schedules tell it: its last sync job (none listed once they are
+/// pruned, or after a dump's import) and what it serves ([`served`]).
+pub struct SyncState {
+    pub last: Option<crate::jobs::Job>,
+    pub good: Option<Synced>,
+}
+
+impl SyncState {
+    /// Mirror `r`'s.
+    pub fn of(app: &App, r: &RepoInfo) -> Result<SyncState> {
+        let last = crate::jobs::list(&app.db, Some(r.id), 50)?
+            .into_iter()
+            .find(|j| j.kind == "sync");
+        Ok(SyncState {
+            last,
+            good: served(app, r),
+        })
+    }
+
+    /// Whether it is well: its last sync went well; or one runs, waits
+    /// or was stopped with the server (run again as it starts), or none
+    /// is listed, and it serves a tree.
+    pub fn ok(&self) -> bool {
+        match self.last.as_ref().map(|j| j.state.as_str()) {
+            Some("ok") => true,
+            None | Some("running" | "queued" | "stopped") => self.good.is_some(),
+            _ => false,
+        }
+    }
+}
+
 /// How many entries of a tree's top are looked at for its time.
 const TREE_TOP: usize = 256;
 

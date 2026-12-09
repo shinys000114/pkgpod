@@ -494,10 +494,30 @@ fn console_mirror_state_outlives_its_jobs() {
         let want = if yes { "success" } else { "none" };
         assert_eq!(near["status"], want, "{near}");
         assert_eq!(near["last_update_ts"].is_i64(), yes, "{near}");
+        // The status says that one (pkgpod status, the metrics, the
+        // schedules too).
         let st = s.json(&["status", "near"]);
         assert_eq!(st["sync"]["last_ok"].is_i64(), yes, "{st}");
         assert_eq!(st["ok"], yes, "{st}");
-        assert!(st["sync"]["state"].is_null(), "{st}");
+        let state = st["sync"]["state"].as_str();
+        assert_eq!(state, yes.then_some("ok"), "{st}");
+        assert_eq!(st["sync"]["finished"], st["sync"]["last_ok"], "{st}");
+        let out = s.cli(&["status", "near"]).unwrap();
+        let said = if yes { "last sync ok" } else { "never synced" };
+        assert!(out.contains(said), "{out}");
+        let out = s.cli(&["schedule", "list"]).unwrap();
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("near "))
+            .unwrap_or_default();
+        assert_eq!(line.trim_end().ends_with(" never"), !yes, "{out}");
+        assert_eq!(line.contains(" ok "), yes, "{out}");
+        let pw = admin_password(&s);
+        let (_, m) = get(&format!("{}/metrics", s.api), Some(("admin", pw.as_str())));
+        let ok = format!("pkgpod_mirror_sync_ok{{repo=\"near\"}} {}", u8::from(yes));
+        assert!(m.lines().any(|l| l == ok), "{ok}: {m}");
+        let last = "pkgpod_mirror_last_success_timestamp_seconds{repo=\"near\"} ";
+        assert_eq!(m.lines().any(|l| l.starts_with(last)), yes, "{m}");
     };
     synced(true);
     let dm = row(&boss.text("/"), "href=\"/r/dm\"");

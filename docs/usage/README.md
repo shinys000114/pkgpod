@@ -1619,7 +1619,7 @@ listener, is an SVG badge for a README or a dashboard:
 | `status` | a mirror's last sync; a hosted repository's version |
 | `version` | `?package=<name>`: its latest version |
 | `downloads` | downloads in 30 days (`?package=` for one package) |
-| `packages` | how many packages |
+| `packages` | how many packages, by name as the console counts them (images for OCI); a files repository's files, and a mirror's (the pool files its last good sync counted), labelled `files` |
 
 A group's badges, every kind, say `group of N`, the number of
 repositories it lists: what it serves is its members'.
@@ -1634,8 +1634,12 @@ rights tab shows the badges with their addresses.
 `pkgpod status <repo>` (with `--package <name>`: one package's latest
 version and downloads) and `GET /api/v1/repos/<repo>/status` give the
 same state as JSON, with its `visibility` (a group's as it is read: its
-least open member's); a group's says how many repositories it lists
-(`members`), and has no version and no package counts.
+least open member's): `packages` by name (one package in 22 files is
+1), `files` apart (a mirror's: the pool files its last good sync
+counted); a mirror's `sync` is its last sync, or with none listed
+(pruned, or taken in from a dump) the last good one it serves. A
+group's says how many repositories it lists (`members`), and has no
+version and no counts.
 `pkgpod downloads <repo>` lists downloads by day and package
 (`--days`, `--name`); counts are kept a year unless
 `pkgpod settings --downloads-days <n>` says otherwise. `/metrics` on

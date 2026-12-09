@@ -698,6 +698,7 @@ impl App {
             // again under its id.
             self.fetch.forget_repo(r.id);
             crate::jobs::import::remove_staging(&r);
+            drop_state(&r);
             jobs::remove_logs(self, repo, &jobs);
             if let Err(e) = self.forget_name(repo, actor) {
                 tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
@@ -839,6 +840,19 @@ impl App {
                 "no plan {id} (plans are kept for an hour)"
             ))),
         }
+    }
+}
+
+/// Removes what mirror `r` kept in its storage's state directory
+/// (`state/<name>/`: its syncs' caches, its console listing), as it is
+/// deleted. Caches, which a mirror made again under the name builds
+/// again; one not removed is logged, and fails nothing.
+fn drop_state(r: &RepoInfo) {
+    let dir = r.storage_path.join("state").join(&r.name);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => tracing::info!("removed {}, kept by {}", dir.display(), r.name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("{}: removing {}: {e}", r.name, dir.display()),
     }
 }
 

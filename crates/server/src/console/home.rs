@@ -142,7 +142,8 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
         .formats()
         .map(|f| (f.id().to_string(), f.title().to_string()))
         .collect();
-    let origin = serving_origin(app, host);
+    // Where those without an address are, as Settings says it.
+    let at = Unaddressing::read(app, host);
     // The proxies whose upstream fails ([`crate::serving::health`]).
     let failing: HashSet<i64> = app.upstreams.failing().into_iter().map(|f| f.0).collect();
     let mut rows = Vec::new();
@@ -233,7 +234,7 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
             copy: strs(&r["settings"]["urls"])
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| format!("{origin}/{name}/")),
+                .unwrap_or_else(|| format!("{}/{name}/", at.of(Some(&name), true).origin)),
             format_title: titles
                 .get(&format)
                 .cloned()

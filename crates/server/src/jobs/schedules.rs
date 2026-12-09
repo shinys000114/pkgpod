@@ -36,6 +36,10 @@ pub struct Row {
     pub running: Option<i64>,
     /// The last sync: its job, state, when it started and ended.
     pub last: Option<Last>,
+    /// When the last good sync ended, as what it serves says (none
+    /// where it serves nothing): its jobs are pruned, and a dump has
+    /// none ([`crate::serving::mirrors::served`]).
+    pub synced: Option<i64>,
     /// Seconds the last good sync took.
     pub took: Option<i64>,
     /// The viewer may change the schedule (a repository admin).
@@ -149,6 +153,7 @@ pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
                 finished: j.finished,
                 summary: j.summary.clone(),
             }),
+            synced: crate::serving::mirrors::served(app, &r).map(|g| g.at),
             took,
             can_edit: role >= Role::Admin,
             can_sync: role >= Role::Write,
@@ -278,6 +283,7 @@ mod tests {
             next: None,
             running: None,
             last: None,
+            synced: None,
             took,
             can_edit: true,
             can_sync: true,

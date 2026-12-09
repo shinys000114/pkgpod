@@ -2173,16 +2173,19 @@ The status API, on the management listener:
   callers too), and when the token sent stops working (`expires`): for
   checking that the server answers;
 - `GET /api/v1/repos/<repo>/status` (`?package=<name>`): the current
-  version, packages, downloads in 30 days and, for a mirror, its syncs;
-  `ok` is false when a mirror's last sync failed or it serves no tree
-  yet; `sync.last_ok` is its last good sync, kept with it (its jobs are
-  pruned after `jobs_days`), else its tree's time. `pkgpod status <repo>
-  [--package <name>]` prints it.
+  version, packages (by name) and files, downloads in 30 days and, for
+  a mirror, its syncs; `ok` is false when a mirror's last sync failed
+  or it serves no tree yet; `sync.last_ok` is its last good sync, kept
+  with it (its jobs are pruned after `jobs_days`), else its tree's
+  time, and `sync` is that one where no sync is listed. The metrics'
+  mirror gauges and `pkgpod schedule list` say the same. `pkgpod
+  status <repo> [--package <name>]` prints it.
 
 Badges, SVG, on every serving listener:
 `/.well-known/pkgpod/badges/<repo>/<kind>.svg`, kinds `status`,
 `version` (`?package=`), `downloads` (in 30 days, `?package=` for one)
-and `packages`. A public repository's are open. An internal or private
+and `packages` (by name; a files repository's and a mirror's files,
+labelled so). A public repository's are open. An internal or private
 one's need its badge token (`?token=`), which grants nothing else:
 `pkgpod badge <repo>` shows it (repository admins), `--new` makes one
 (an old one stops working), `--remove` removes it. Without it or a

@@ -317,7 +317,8 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
 /// A mirror deleted and made again under its name at once (in the same
 /// second, as like as not) has none of the deleted one's history: its
 /// jobs are none, the deleted one's sync and its log are not found (nor
-/// kept in the data directory), its status says it never synced (not
+/// kept in the data directory, nor its state directory), its status
+/// says it never synced (not
 /// the deleted one's failure naming its source), and its Activity lists
 /// neither the deleted one's syncs nor its delete (which names the tree
 /// it kept on the server).
@@ -341,8 +342,12 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     assert!(log.exists(), "{}", log.display());
     let st = s.json(&["status", "mir"]);
     assert_eq!(st["sync"]["state"], "failed", "{st}");
+    // What its syncs keep beside its tree goes with it.
+    let state = s.dir.path().join("data/storages/main/state/mir");
+    assert!(state.is_dir(), "{}", state.display());
 
     cli_ok(&s, "repo delete mir -y");
+    assert!(!state.exists(), "the deleted mir's state is kept");
     mirror("new-source");
 
     assert_eq!(s.json(&["jobs", "mir"]), json!([]), "mir's jobs");
