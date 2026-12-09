@@ -262,15 +262,24 @@ pub(crate) fn rights_of(
             }
             (_, None) => (None, String::new(), String::new()),
         };
+        // No one uploads to a proxy: what more than reading gives there
+        // is its cache's pins and fetches, not "Upload".
+        let (can, because) = match (r.kind, role) {
+            (pkgpod_engine::Kind::Proxy, Some(Role::Write)) => ("Read", PROXY_WRITE.to_string()),
+            _ => (can_words(role), because),
+        };
         out.push(RightRow {
             repo: r.name.clone(),
-            can: can_words(role),
+            can,
             only,
             because,
         });
     }
     Ok(out)
 }
+
+/// Why who may upload elsewhere reads a proxy ([`rights_of`]).
+pub(crate) const PROXY_WRITE: &str = "a proxy is read only";
 
 /// Why a grant counts, to whom (`to`; empty: the subject itself), and
 /// where: "given here", "given to team web on every repository".
@@ -1153,6 +1162,45 @@ mod tests {
         .unwrap();
         let secret = rows.iter().find(|r| r.repo == "secret").unwrap();
         assert_eq!((secret.can, secret.because.as_str()), ("Nothing", only));
+    }
+
+    /// No one uploads to a proxy: a token (or a person) that may write
+    /// it reads it, and why says so; one that manages it manages it.
+    #[test]
+    fn a_proxy_is_read_by_who_may_write_it() {
+        let (_d, app) = app();
+        let up = json!({"upstream": "http://127.0.0.1:9/"});
+        repo(&app, "npmjs", Kind::Proxy, up.clone());
+        repo(&app, "cache", Kind::Proxy, up);
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth.grant("npmjs", "user:dev", Role::Write).unwrap();
+        app.auth.grant("cache", "user:dev", Role::Admin).unwrap();
+        let t = TokenInfo {
+            id: 1,
+            user: "dev".into(),
+            name: "ci".into(),
+            kind: "user".into(),
+            repos: Vec::new(),
+            role: Role::Write,
+            expires: None,
+            created: 0,
+            used: None,
+        };
+        let ops = Caller {
+            user: Some(app.auth.create_user("ops", "ops-password", true).unwrap()),
+            scope: None,
+        };
+        let repos = readable(&app, &ops).unwrap();
+        for who in [Subject::Token(t, dev.clone()), Subject::User(dev)] {
+            let rows = rights_of(&app, &who, &repos, &|_| true).unwrap();
+            let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.can, r.because.as_str())).collect();
+            // The token uploads at most: it reads the proxy dev manages.
+            let cache = match &who {
+                Subject::Token(..) => ("Read", PROXY_WRITE),
+                _ => ("Manage", "given here"),
+            };
+            assert_eq!(got, [cache, ("Read", PROXY_WRITE)], "{who:?}");
+        }
     }
 
     #[test]

@@ -717,20 +717,31 @@ pub(crate) fn pypi_doc(name: &str, file: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A stand-in upstream on a port (0: any): answers each path with its
-/// body, and 404.
-pub(crate) fn stub_upstream_on(port: u16, files: Vec<(String, Vec<u8>)>) -> u16 {
-    stub_upstream_log(port, files).0
+/// A stand-in upstream: answers each path with its body, and 404. Its
+/// port: the one it listens on.
+pub(crate) fn stub_upstream_on(files: Vec<(String, Vec<u8>)>) -> u16 {
+    stub_upstream_log(files).0
 }
 
 /// [`stub_upstream_on`], with the paths it was asked for.
 pub(crate) fn stub_upstream_log(
-    port: u16,
     files: Vec<(String, Vec<u8>)>,
 ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    stub_upstream_at(|_| files)
+}
+
+/// [`stub_upstream_log`] of the files `files` makes of its port, for an
+/// upstream that names its own address. It listens before it is told
+/// its port, on one the system picks, and keeps it: none other takes
+/// that port meanwhile, as one picked and given back before (a fixed
+/// port, [`free_port`]'s too) may be taken.
+pub(crate) fn stub_upstream_at(
+    files: impl FnOnce(u16) -> Vec<(String, Vec<u8>)>,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, Write};
-    let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let files = files(port);
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log2 = log.clone();
     std::thread::spawn(move || {

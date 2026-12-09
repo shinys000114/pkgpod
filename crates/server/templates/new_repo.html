@@ -51,10 +51,11 @@
   </div>
   <div id="new-grp"{% if kind != "group" %} hidden{% endif %}>
     <div class="choices" id="new-members">
-      {% for m in members %}<label class="choice" data-format="{{ m.format }}"{% if m.format != format %} hidden{% endif %}><input type="checkbox" name="members" value="{{ m.name }}" checked><div><b>{{ m.name }}</b><span>{{ m.kind }}</span></div></label>
+      {% for m in members %}<label class="choice" data-format="{{ m.format }}"{% if m.format != format %} hidden{% endif %}><input type="checkbox" name="members" value="{{ m.name }}" checked><div><b>{{ m.name }}</b><span>{{ m.kind }}, read by {{ m.readers }}</span></div></label>
       {% endfor %}
     </div>
     <p class="empty-hint" id="new-members-none" hidden>No other repositories of this format yet.</p>
+    <div class="help">A group is no more open than any of its members: who can read it, below, is at most who can read each one it reads.</div>
     <label class="switch" id="new-team-on"><input type="checkbox" name="team" value="1" id="new-team"{% if team %} checked{% endif %}><span><b>Also make the two it reads, now</b><span class="kind" id="new-team-what">A hosted repository for your own packages, and a cache of the public registry. Yours come first.</span></span></label>
   </div>
 </section>

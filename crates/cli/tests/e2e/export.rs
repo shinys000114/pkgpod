@@ -67,7 +67,7 @@ fn static_server(dir: &Path) -> String {
             (format!("/{rel}"), std::fs::read(&p).unwrap())
         })
         .collect();
-    format!("http://127.0.0.1:{}/", stub_upstream_on(0, files))
+    format!("http://127.0.0.1:{}/", stub_upstream_on(files))
 }
 
 /// A labelled version of a signed deb repository, exported, unpacked

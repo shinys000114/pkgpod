@@ -410,13 +410,10 @@ fn go_group_answers_404_in_and_above_a_hosted_module_and_403_to_kept_ones() {
         return;
     }
     let s = Server::start();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            ("/example.com/hello/@v/list".into(), b"v1.0.0\n".to_vec()),
-            ("/example.com/acme/to/@v/list".into(), b"v0.1.0\n".to_vec()),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        ("/example.com/hello/@v/list".into(), b"v1.0.0\n".to_vec()),
+        ("/example.com/acme/to/@v/list".into(), b"v0.1.0\n".to_vec()),
+    ]);
     let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
     repos(
         &s,
@@ -535,7 +532,7 @@ fn go_group_gets_a_package_inside_a_hosted_module_with_go() {
         return;
     }
     let s = Server::start();
-    let (port, log) = stub_upstream_log(0, Vec::new());
+    let (port, log) = stub_upstream_log(Vec::new());
     let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
     repos(
         &s,
@@ -586,16 +583,13 @@ fn go_group_answers_404_above_a_hosted_module_and_asks_no_proxy() {
         return;
     }
     let s = Server::start();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            (
-                "/example.com/acme/tool/@v/list".into(),
-                b"v1.2.0\n".to_vec(),
-            ),
-            ("/example.com/acme/tool/@latest".into(), b"{}".to_vec()),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        (
+            "/example.com/acme/tool/@v/list".into(),
+            b"v1.2.0\n".to_vec(),
+        ),
+        ("/example.com/acme/tool/@latest".into(), b"{}".to_vec()),
+    ]);
     let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
     repos(
         &s,

@@ -79,6 +79,12 @@ fn yes() -> bool {
     true
 }
 
+/// Error `e` of a file in staging directory `staging` (an index read),
+/// by its path in the source: where the server keeps it is not said.
+fn in_staging(e: String, staging: &std::path::Path) -> String {
+    e.replace(&format!("{}/", staging.display()), "")
+}
+
 /// A directory on the server, as one that is there: its path resolved.
 fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
     let d = p
@@ -239,8 +245,10 @@ fn run(
 ) -> Result<(bool, String, Value), String> {
     let (staging, cache) = staging(r);
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    // Where on the server is none of the job's readers' business.
+    let room = |e: std::io::Error| format!("the import's work directory: {e}");
+    std::fs::create_dir_all(&staging).map_err(room)?;
+    std::fs::create_dir_all(&cache).map_err(room)?;
     let res = fetch_and_take_in(app, r, req, src, out, actor, cancel, log, &staging, &cache);
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&cache);
@@ -328,8 +336,8 @@ fn fetch_and_take_in(
     let mut plan = Vec::new();
     for d in &req.dists {
         let rel_path = staging.join("dists").join(d).join("Release");
-        let text = std::fs::read_to_string(&rel_path)
-            .map_err(|e| format!("{}: {e}", rel_path.display()))?;
+        let text =
+            std::fs::read_to_string(&rel_path).map_err(|e| format!("dists/{d}/Release: {e}"))?;
         let rel = pkgpod_mirror::release::Release::parse(&text).map_err(|e| e.to_string())?;
         let all_comps: Vec<String> = rel
             .list("Components")
@@ -355,7 +363,8 @@ fn fetch_and_take_in(
                     .join(d)
                     .join(c)
                     .join(format!("binary-{a}"));
-                let Some(text) = crate::jobs::mirror_pkgs::read_packages(&dir)? else {
+                let read = crate::jobs::mirror_pkgs::read_packages(&dir);
+                let Some(text) = read.map_err(|e| in_staging(e, staging))? else {
                     continue;
                 };
                 for f in pkgpod_mirror::release::packages_files(&text).map_err(|e| e.to_string())? {
@@ -369,16 +378,18 @@ fn fetch_and_take_in(
         if req.sources {
             for c in &comps {
                 let dir = staging.join("dists").join(d).join(c).join("source");
-                let Some(text) = crate::jobs::mirror_pkgs::read_sources(&dir)? else {
+                let read = crate::jobs::mirror_pkgs::read_sources(&dir);
+                let Some(text) = read.map_err(|e| in_staging(e, staging))? else {
                     continue;
                 };
+                let at = format!("dists/{d}/{c}/source");
                 for p in pkgpod_deb::control::parse_paragraphs(&text)
-                    .map_err(|e| format!("{}: {e}", dir.display()))?
+                    .map_err(|e| format!("{at}: {e}"))?
                 {
                     // Listed by Checksums-Sha256, else Checksums-Sha512
                     // (as the sync checked them).
                     let mut names: Vec<String> = pkgpod_mirror::release::source_files(&p)
-                        .map_err(|e| format!("{}: {e}", dir.display()))?
+                        .map_err(|e| format!("{at}: {e}"))?
                         .into_iter()
                         .map(|f| f.path)
                         .collect();
@@ -688,9 +699,16 @@ fn take_in_tree(
     let mut links = 0usize;
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
-        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // A staging directory's place on the server is not said: what
+        // is in it is (the source's paths).
+        let at = match dir.strip_prefix(root) {
+            Ok(p) if staged && p.as_os_str().is_empty() => "the files fetched".to_string(),
+            Ok(p) if staged => format!("{}/", p.display()),
+            _ => dir.display().to_string(),
+        };
+        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{at}: {e}"))?;
         for d in rd {
-            let d = d.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let d = d.map_err(|e| format!("{at}: {e}"))?;
             let name = d.file_name().to_string_lossy().into_owned();
             if staged && pkgpod_files::engine_name(&name) {
                 continue;
@@ -1024,6 +1042,22 @@ mod tests {
     use pkgpod_engine::{Kind, NewRepo};
 
     use super::*;
+
+    /// An index in staging that cannot be read is said by its path in
+    /// the source, not where the server keeps it.
+    #[test]
+    fn import_staging_errors_name_no_server_path() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("dists/noble/main/binary-amd64");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Packages.xz"), b"not xz").unwrap();
+        let e = crate::jobs::mirror_pkgs::read_packages(&dir).unwrap_err();
+        let said = in_staging(e, d.path());
+        assert!(
+            said.starts_with("dists/noble/main/binary-amd64/Packages.xz: "),
+            "{said}"
+        );
+    }
 
     /// A new dist publishes the Origin and Label of the source, and no
     /// field the source has none of (the repository's notwithstanding),

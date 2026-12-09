@@ -177,19 +177,23 @@ pub fn list(app: &App) -> Result<Vec<Value>> {
         .collect::<rusqlite::Result<Vec<_>>>()
     })?;
     let listeners = crate::ops::listeners::list(&app.db)?;
+    let console = crate::ops::cli_dl::console_url(app);
     for p in &pages {
         if hosts.contains_key(&p.host) {
             continue;
         }
         // A host no address names as it is: what its root serves (the
         // repositories without an address, or those of the host without
-        // its port), by the scheme of those addresses, or else of the
-        // listener on its port.
+        // its port), by the scheme of those addresses, or else as it is
+        // reached ([`page_scheme`]).
         let scheme = table
             .routes
             .iter()
             .find(|r| r.host == crate::routes::host_name(&p.host))
-            .map_or_else(|| listener_scheme(&listeners, &p.host), |r| r.scheme());
+            .map_or_else(
+                || page_scheme(&listeners, console.as_deref(), &p.host),
+                |r| r.scheme(),
+            );
         let (repos, root) = match table.route(&p.host, &[]) {
             Hit::Repo { repo, .. } => (vec![repo.clone()], Some(repo)),
             Hit::Index(l) => {
@@ -227,14 +231,51 @@ pub fn list(app: &App) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// The scheme of a host no address names: TLS if a serving listener on
-/// its port (443 when it names none) has a certificate, else plain HTTP.
-fn listener_scheme<'a>(listeners: &[crate::ops::listeners::Listener], host: &str) -> &'a str {
-    let port = |s: &str| s.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
-    let want = port(host).unwrap_or(443);
+/// The port an address (`host:port`, `[::1]:port`) names, if any.
+fn port_of(s: &str) -> Option<u16> {
+    s.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+/// The scheme a host no address names is reached with (`host`, with
+/// its port where it names one). Where no serving listener takes its
+/// port itself (443 or 80 where it names none; one on the loopback
+/// takes nothing from elsewhere), it is behind a proxy: that of the
+/// console where the console's address (`console_url`) names the same
+/// port, or neither names one, as it is reached over that scheme. Else
+/// the listener's on its port ([`listener_scheme`]).
+fn page_scheme(
+    listeners: &[crate::ops::listeners::Listener],
+    console_url: Option<&str>,
+    host: &str,
+) -> &'static str {
+    let at = port_of(host);
+    let takes = |p: u16| {
+        listeners.iter().any(|l| {
+            let here = crate::console::bound_origin(&l.addr, false);
+            l.enabled && port_of(&l.addr) == Some(p) && !here.is_some_and(|(_, here)| here)
+        })
+    };
+    let served = match at {
+        Some(p) => takes(p),
+        None => takes(443) || takes(80),
+    };
+    if !served
+        && let Some((scheme, rest)) = console_url.and_then(|c| c.split_once("://"))
+        && port_of(rest) == at
+    {
+        return if scheme == "https" { "https" } else { "http" };
+    }
+    listener_scheme(listeners, host)
+}
+
+/// The scheme of a host no address names as its port's listener serves
+/// it: TLS if a serving listener on its port (443 when it names none)
+/// has a certificate, else plain HTTP.
+fn listener_scheme(listeners: &[crate::ops::listeners::Listener], host: &str) -> &'static str {
+    let want = port_of(host).unwrap_or(443);
     let tls = listeners
         .iter()
-        .any(|l| l.enabled && !l.cert.is_empty() && port(&l.addr) == Some(want));
+        .any(|l| l.enabled && !l.cert.is_empty() && port_of(&l.addr) == Some(want));
     if tls { "https" } else { "http" }
 }
 
@@ -712,6 +753,39 @@ mod tests {
     use super::*;
     use crate::auth::User;
     use crate::serving::proxy::tests::app;
+
+    /// A host no address names is reached over https behind a proxy as
+    /// the console is (console_url's scheme, at the same port or none);
+    /// as its listener serves it where one takes its port itself, or
+    /// where the console is elsewhere or not said.
+    #[test]
+    fn hosts_a_page_host_is_reached_as_the_console_is() {
+        let l = |addr: &str, tls: bool| crate::ops::listeners::Listener {
+            name: "x".into(),
+            addr: addr.into(),
+            cert: if tls { "c".into() } else { String::new() },
+            key: String::new(),
+            enabled: true,
+        };
+        let behind = [l("127.0.0.1:8091", false)];
+        let tls = Some("https://pod.example.org");
+        assert_eq!(page_scheme(&behind, tls, "pkg.example.org"), "https");
+        assert_eq!(page_scheme(&behind, None, "pkg.example.org"), "http");
+        let plain = Some("http://pod.example.org");
+        assert_eq!(page_scheme(&behind, plain, "pkg.example.org"), "http");
+        // Another port than the console's: its listener's.
+        assert_eq!(page_scheme(&behind, tls, "pkg.example.org:8091"), "http");
+        let at = Some("https://pod.example.org:8443");
+        assert_eq!(page_scheme(&behind, at, "pkg.example.org:8443"), "https");
+        assert_eq!(page_scheme(&behind, at, "pkg.example.org"), "http");
+        // A listener takes its port itself: as it serves it.
+        let open = [l("0.0.0.0:443", true)];
+        assert_eq!(page_scheme(&open, plain, "pkg.example.org"), "https");
+        let open = [l("[::]:80", false)];
+        assert_eq!(page_scheme(&open, tls, "pkg.example.org"), "http");
+        let open = [l("192.0.2.7:8443", true)];
+        assert_eq!(page_scheme(&open, None, "pkg.example.org:8443"), "https");
+    }
 
     fn repo(app: &App, name: &str, format: &str, kind: Kind, settings: Value) -> RepoInfo {
         let n = pkgpod_engine::NewRepo {

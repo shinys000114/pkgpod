@@ -660,7 +660,7 @@ fn visibility_surface_api_and_cli_show_set_and_list_it() {
 /// The console shows a repository's visibility as it is read: the list
 /// and the header tag a public group with an internal member internal,
 /// its settings form keeps its own; the Access tab says every user who
-/// logs in may read an internal one, and How to use begins with the
+/// logs in may read an internal one, and How to install begins with the
 /// line on logging in.
 #[test]
 fn visibility_surface_console_shows_how_it_is_read() {

@@ -309,19 +309,16 @@ fn answers_of_each_kind(s: &Server, admin: (&str, &str)) -> Seen {
         args.extend(["-s", set]);
     }
     s.cli(&args).unwrap();
-    let port = stub_upstream_on(
-        0,
-        vec![
-            (
-                "/org/acme/hello/maven-metadata.xml".into(),
-                b"<metadata><groupId>org.acme</groupId></metadata>".to_vec(),
-            ),
-            (
-                "/org/acme/hello/1.0.0/hello-1.0.0.jar".into(),
-                b"JAR".to_vec(),
-            ),
-        ],
-    );
+    let port = stub_upstream_on(vec![
+        (
+            "/org/acme/hello/maven-metadata.xml".into(),
+            b"<metadata><groupId>org.acme</groupId></metadata>".to_vec(),
+        ),
+        (
+            "/org/acme/hello/1.0.0/hello-1.0.0.jar".into(),
+            b"JAR".to_vec(),
+        ),
+    ]);
     let upstream = format!("upstream=http://127.0.0.1:{port}/");
     s.mkrepo(&format!(
         "mp -f maven -k proxy -s {upstream} -s visibility=public"
@@ -968,7 +965,7 @@ fn answered(
 /// not there; neither finds it on the host's index, in the API or on a
 /// badge. Whoever may read the group reads every member through it, the
 /// private one too: the answers are theirs alone (kept from shared
-/// caches, apart by Authorization), and How to use asks for a token.
+/// caches, apart by Authorization), and How to install asks for a token.
 #[test]
 fn effective_public_group_with_a_private_member_is_read_as_private() {
     let s = Server::start();
@@ -1095,7 +1092,7 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!((st, &v["auth-required"]), (200, &json!(true)), "{body}");
     // The host's index and the API's list: none of the groups to an
-    // anonymous caller or to dev; to gr, with How to use asking for a
+    // anonymous caller or to dev; to gr, with How to install asking for a
     // token.
     for who in [None, dev] {
         let (st, _, _, _, index) = answered(&s, M::GET, "/", who, None);
@@ -1189,17 +1186,13 @@ fn effective_public_ends_when_a_member_turns_private() {
 fn group_answers_are_revalidated() {
     let s = Server::start();
     let dir = "org/lib/lib/1.0";
-    let port = stub_upstream_on(
-        0,
-        vec![
-            (
-                "/org/lib/lib/maven-metadata.xml".into(),
-                b"<metadata><groupId>org.lib</groupId><artifactId>lib</artifactId></metadata>"
-                    .to_vec(),
-            ),
-            (format!("/{dir}/lib-1.0.jar"), b"UPSTREAM-JAR".to_vec()),
-        ],
-    );
+    let port = stub_upstream_on(vec![
+        (
+            "/org/lib/lib/maven-metadata.xml".into(),
+            b"<metadata><groupId>org.lib</groupId><artifactId>lib</artifactId></metadata>".to_vec(),
+        ),
+        (format!("/{dir}/lib-1.0.jar"), b"UPSTREAM-JAR".to_vec()),
+    ]);
     s.mkrepo("mh -f maven -s visibility=public");
     let upstream = format!("upstream=http://127.0.0.1:{port}/");
     s.mkrepo(&format!(

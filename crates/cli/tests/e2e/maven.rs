@@ -103,7 +103,7 @@ fn maven_group_keeps_its_proxy_member_s_exclude() {
     let meta =
         b"<metadata><groupId>org.example</groupId><artifactId>public-tool</artifactId></metadata>";
     let path = "/org/example/public-tool/maven-metadata.xml";
-    let (port, log) = stub_upstream_log(0, vec![(path.into(), meta.to_vec())]);
+    let (port, log) = stub_upstream_log(vec![(path.into(), meta.to_vec())]);
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=org.example:secret-tool");
     let spec = format!("mp -f maven -k proxy -s {up} -s visibility=public");
     repos(
@@ -251,17 +251,14 @@ fn maven_proxy_cache() {
     succeeded(mvn_sh(&work, &format!("cd app && {mvn} compile")));
     // A SHA-1 that is not the upstream's.
     let sha1 = b"0123456789012345678901234567890123456789".to_vec();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            (
-                "/m/org/x/bad/1.0/bad-1.0.jar".into(),
-                b"not what it says".to_vec(),
-            ),
-            ("/m/org/x/bad/1.0/bad-1.0.jar.sha1".into(), sha1),
-            ("/m/org/x/good/1.0/good-1.0.jar".into(), b"good".to_vec()),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        (
+            "/m/org/x/bad/1.0/bad-1.0.jar".into(),
+            b"not what it says".to_vec(),
+        ),
+        ("/m/org/x/bad/1.0/bad-1.0.jar.sha1".into(), sha1),
+        ("/m/org/x/good/1.0/good-1.0.jar".into(), b"good".to_vec()),
+    ]);
     let upstream = format!("upstream=http://127.0.0.1:{port}/m/");
     let spec = format!("bad -f maven -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);

@@ -142,13 +142,10 @@ fn console_proxy_offline_and_forget_lists() {
     })
     .to_string()
     .into_bytes();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            ("/simple/hello/".into(), page),
-            ("/files/hello-1.0.0.tar.gz".into(), file.clone()),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        ("/simple/hello/".into(), page),
+        ("/files/hello-1.0.0.tar.gz".into(), file.clone()),
+    ]);
     let host = format!("127.0.0.1:{port}");
     s.add_repo_with(
         &format!("pp pypi proxy upstream=http://{host}/simple/ visibility=public"),

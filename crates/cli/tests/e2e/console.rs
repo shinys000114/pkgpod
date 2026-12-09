@@ -778,7 +778,7 @@ fn console_login_pages_and_csrf() {
     assert!(made, "{preview}");
     let r = ann.send(&format!("/c/plans/{}/apply", plan_of(&preview)), &[]);
     assert!(r.contains("Applied") && r.contains("version 2"), "{r}");
-    // How to use names the dist just made.
+    // How to install names the dist just made.
     let usage = ann.text("/r/web/use");
     assert!(usage.contains(" noble main"), "{usage}");
     // The forms offer the dists there are, and picking one to change
@@ -1242,7 +1242,7 @@ fn console_errors_stay_in_place() {
     assert_eq!(to.as_deref(), Some("#s-access"));
     let (to, _) = post("/c/r/f/grants/user%3Ard/delete", &[]);
     assert_eq!(to.as_deref(), Some("#s-access"));
-    // How to use: a token made goes in place of the tab.
+    // How to install: a token made goes in place of the tab.
     let u = er.text("/r/f/use");
     assert!(u.contains("hx-target=\"#use-result\""), "{u}");
     let (to, body) = post("/c/r/f/use-token", &[("days", "30")]);
@@ -1981,7 +1981,7 @@ fn console_page(c: &Console, p: &str) -> (u16, String) {
     (r.status().as_u16(), r.text().unwrap())
 }
 
-/// A repository's How to use in ways to pick, with what signs it and
+/// A repository's How to install in ways to pick, with what signs it and
 /// its public page; a package's page from the catalog: how to install
 /// it, its versions, what it depends on and what depends on it among
 /// what the viewer reads, its details and where it came from. Each to
@@ -2032,7 +2032,7 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
     assert!(versions.contains(">stable</button>"), "{versions}");
     let head = ann.text("/r/web");
     assert!(!head.contains("data-drawer=\"d-upload\""), "{head}");
-    // How to use: the ways, each in the page; the key that signs.
+    // How to install: the ways, each in the page; the key that signs.
     let fpr = s.json(&["key", "list"])[0]["fingerprint"]
         .as_str()
         .unwrap()
@@ -2251,7 +2251,7 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
     assert!(page.contains("hx-get=\"/r/acme/versions?v=4\""), "{page}");
 }
 
-/// How to use's Pin a snapshot (hosted deb): the current version's time
+/// How to install's Pin a snapshot (hosted deb): the current version's time
 /// at first, with `apt --snapshot` and a deb822 `Snapshot:` where the
 /// Release names the snapshots; a time or a label chosen there; what is
 /// neither said so; without an address of its own, the time's address.
@@ -2638,7 +2638,7 @@ fn console_versions_of_a_mirror_and_export_for_readers() {
     assert_eq!(st, 404);
 }
 
-/// How to use of a deb mirror that keeps its syncs as versions, signed
+/// How to install of a deb mirror that keeps its syncs as versions, signed
 /// by its upstream alone, whose Release (the upstream's) names the
 /// upstream's own snapshots: Pin a snapshot gives apt's setting that
 /// asks this mirror for them instead (by the Release's Label), with

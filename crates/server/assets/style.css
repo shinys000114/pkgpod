@@ -1002,42 +1002,6 @@ table.repos td.acts { vertical-align: top; }
 .pre-line { white-space: pre-line; overflow-wrap: anywhere; }
 tr.on td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 
-/* ---- the server's status --------------------------------------------- */
-/* div.status only: the repository list has td.status cells, which must stay table cells. */
-div.status { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 1rem; }
-.job-card {
-  display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; padding: .8rem 1.1rem;
-  border-color: color-mix(in srgb, var(--run) 35%, var(--line)); background: color-mix(in srgb, var(--run-soft) 60%, var(--surface));
-}
-.job-what { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
-.job-progress { display: block; }
-.checks-head { display: flex; align-items: center; gap: .8rem 1rem; flex-wrap: wrap; padding: 1rem 1.1rem; }
-.checks-title { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
-.checks-title b { font-size: 1.1rem; font-weight: 650; }
-.mark { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; flex: none; }
-.mark-ok { background: var(--ok-soft); color: var(--ok); }
-.mark-warn { background: var(--warn-soft); color: var(--warn); }
-.mark-bad { background: var(--bad-soft); color: var(--bad); }
-details.check { border-top: 1px solid var(--line); }
-details.check > summary { display: flex; align-items: baseline; gap: .3rem .7rem; padding: .6rem 1.1rem; cursor: pointer; list-style: none; flex-wrap: wrap; }
-details.check > summary::-webkit-details-marker { display: none; }
-details.check > summary:hover { background: var(--surface-2); }
-details.check > summary b { flex: 0 0 12rem; font-weight: 600; overflow-wrap: anywhere; }
-details.check .check-text { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
-details.check .dot { width: 9px; height: 9px; background: var(--ok); align-self: center; }
-details.check-warn .dot { background: var(--warn); }
-details.check-warn .check-text { color: var(--warn); }
-details.check-bad .dot { background: var(--bad); }
-details.check-bad .check-text { color: var(--bad); }
-details.check-run .dot { background: var(--run); }
-details.check-info .dot { background: var(--muted); }
-.check-more { padding: .5rem 1.1rem .8rem 2.6rem; background: var(--surface-2); font-size: 13.5px; overflow-wrap: anywhere; }
-.summary-line { color: var(--muted); overflow-wrap: anywhere; }
-@media (max-width: 640px) {
-  details.check > summary b { flex-basis: auto; }
-  .check-more { padding-left: 1.1rem; }
-}
-
 /* ---- a repository's versions: the label band, the list with its
    lineage, one version in detail ------------------------------------- */
 .ver-band { display: flex; align-items: center; gap: .5rem .6rem; flex-wrap: wrap; padding: .75rem 1.1rem; margin-bottom: 1rem; }
@@ -1433,3 +1397,9 @@ button.link.quiet:hover { color: var(--bad); background: var(--bad-soft); }
    line. */
 .table.r-list td { overflow-wrap: break-word; }
 .table.r-list td.num { white-space: nowrap; }
+
+/* == C7 lane b == */
+/* A card's list of links (Mirror status): a link a line, no bullets. */
+ul.plain-list { list-style: none; margin: 0; }
+ul.plain-list > li + li { margin-top: .35rem; }
+ul.plain-list a { overflow-wrap: anywhere; }

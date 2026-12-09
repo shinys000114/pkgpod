@@ -884,13 +884,10 @@ const INTERNAL: &str = ": an internal address is for server admins (or upstream_
 #[test]
 fn egress_untrusted_mirror_source_on_the_loopback_is_refused() {
     let s = Server::start_without_allow();
-    let (port, asked) = stub_upstream_log(
-        0,
-        vec![
-            ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
-            ("/hello.txt".into(), b"hello".to_vec()),
-        ],
-    );
+    let (port, asked) = stub_upstream_log(vec![
+        ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
+        ("/hello.txt".into(), b"hello".to_vec()),
+    ]);
     s.add_repo(&format!(
         "m files mirror source=http://localhost:{port}/ visibility=public"
     ));
@@ -959,13 +956,10 @@ fn ended_job(s: &Server, repo: &str) -> (String, String) {
 #[test]
 fn import_addr_reach_is_the_callers() {
     let s = Server::start_without_allow();
-    let (port, asked) = stub_upstream_log(
-        0,
-        vec![
-            ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
-            ("/hello.txt".into(), b"hello".to_vec()),
-        ],
-    );
+    let (port, asked) = stub_upstream_log(vec![
+        ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
+        ("/hello.txt".into(), b"hello".to_vec()),
+    ]);
     s.add_repo("f files visibility=public");
     s.add_repo("d deb");
     s.add_repo("o oci");
@@ -3439,7 +3433,7 @@ fn dump_tokens_go_over_and_work_with_their_secrets() {
 /// cache row with the fetch it came from.
 #[test]
 fn schema_a_dump_carries_the_upstream_generation() {
-    let up = stub_upstream_on(0, vec![("/f.txt".into(), b"hello".to_vec())]);
+    let up = stub_upstream_on(vec![("/f.txt".into(), b"hello".to_vec())]);
     let s = Server::start();
     cli_ok(
         &s,
@@ -3473,7 +3467,7 @@ fn schema_a_dump_carries_the_upstream_generation() {
     assert!(cache[0]["seq"].as_i64().unwrap() > 0, "{cache:?}");
     // Another upstream: the next generation, and what the old one gave
     // is forgotten.
-    let other = stub_upstream_on(0, vec![("/f.txt".into(), b"acme".to_vec())]);
+    let other = stub_upstream_on(vec![("/f.txt".into(), b"acme".to_vec())]);
     let out = cli_ok(
         &s,
         &format!("repo set fp upstream=http://127.0.0.1:{other}/"),

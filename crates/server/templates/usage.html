@@ -1,7 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Storage's disk use: a count running (asked for again until it ends),
    why it failed, or its result. #}
-{% if !failed.is_empty() %}<p class="error">The count failed: {{ failed }} <button class="link" type="button" hx-get="/admin/usage?again=1" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
+{% if !failed.is_empty() %}<p class="error">The count failed: {{ failed }}{% if !failed.ends_with(".") %}.{% endif %} <button class="link" type="button" hx-get="/admin/usage?again=1" hx-target="#usage" hx-indicator="#usage">Count again</button></p>
 {% else if !counting.is_empty() %}<p class="empty-hint" hx-get="/admin/usage?poll=1" hx-trigger="load delay:2s" hx-target="#usage"><span class="state run">Counting since {{ counting }}.</span> Large mirrors take a while: the count shows here when it ends, and it goes on if you leave.</p>
 {% else %}
 <p class="empty-hint">Counted at {{ counted }}. Hosted repositories and proxies' caches: {{ unique }} stored ({{ saved }} saved by keeping each file once); with mirrors' trees {{ total }}.{% if capped %} Some mirror trees or proxy caches were too large to count whole: their sizes are at least these.{% endif %} <button class="link" type="button" hx-get="/admin/usage?again=1" hx-target="#usage" hx-indicator="#usage">Count again</button></p>

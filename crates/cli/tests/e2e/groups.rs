@@ -707,7 +707,7 @@ fn group_member_names_on_the_host_index_and_in_the_api() {
 }
 
 /// The console names a group's members as the host index and the API
-/// do: its header, its Members tab, How to use and its settings (read
+/// do: its header, its Members tab, How to install and its settings (read
 /// only to a reader) name only the members the viewer sees and count
 /// the rest; the repository list counts them all.
 #[test]
@@ -1008,23 +1008,20 @@ fn group_with_a_proxy_member_reads_through_it_and_stops_where_it_fails() {
     let s = Server::start();
     let krate = json!({"name": "remote_crate", "vers": "1.0.0", "deps": [],
                        "cksum": "0".repeat(64), "features": {}, "yanked": false});
-    let port = stub_upstream_on(
-        0,
-        vec![
-            (
-                "/simple/remote-pkg/".into(),
-                pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
-            ),
-            (
-                "/simple/shared-pkg/".into(),
-                pypi_doc("shared-pkg", "shared_pkg-9.9.tar.gz"),
-            ),
-            (
-                "/re/mo/remote_crate".into(),
-                format!("{krate}\n").into_bytes(),
-            ),
-        ],
-    );
+    let port = stub_upstream_on(vec![
+        (
+            "/simple/remote-pkg/".into(),
+            pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
+        ),
+        (
+            "/simple/shared-pkg/".into(),
+            pypi_doc("shared-pkg", "shared_pkg-9.9.tar.gz"),
+        ),
+        (
+            "/re/mo/remote_crate".into(),
+            format!("{krate}\n").into_bytes(),
+        ),
+    ]);
     let (up, dead) = (
         format!("127.0.0.1:{port}"),
         format!("127.0.0.1:{}", dead_port()),
@@ -1085,13 +1082,10 @@ fn listing_server() -> Server {
 /// none of whose members could be read answers as it did.
 #[test]
 fn group_listing_says_a_member_could_not_be_read() {
-    let live = stub_upstream_on(
-        0,
-        vec![(
-            "/".into(),
-            b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
-        )],
-    );
+    let live = stub_upstream_on(vec![(
+        "/".into(),
+        b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
+    )]);
     let s = listing_server();
     let proxy = format!("repo create flive -f files -k proxy -s upstream=http://127.0.0.1:{live}/");
     cli_ok(&s, &format!("{proxy} -s visibility=public"));
@@ -1757,13 +1751,10 @@ const KEPT: &str = "kept for this group's own members; not looked up upstream";
 #[test]
 fn choose_a_held_name_comes_from_no_proxy_until_released() {
     let s = Server::start();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            ("/hello".into(), upstream_packument("hello")),
-            ("/acme".into(), upstream_packument("acme")),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        ("/hello".into(), upstream_packument("hello")),
+        ("/acme".into(), upstream_packument("acme")),
+    ]);
     cli_each(
         &s,
         &format!(
@@ -1810,13 +1801,10 @@ fn choose_a_held_name_comes_from_no_proxy_until_released() {
 #[test]
 fn choose_reserved_blocked_and_excluded_names_ask_no_upstream() {
     let s = Server::start();
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            ("/hello".into(), upstream_packument("hello")),
-            ("/@vendor%2Fkit".into(), upstream_packument("@vendor/kit")),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        ("/hello".into(), upstream_packument("hello")),
+        ("/@vendor%2Fkit".into(), upstream_packument("@vendor/kit")),
+    ]);
     let up = format!("http://127.0.0.1:{port}/");
     cli_each(
         &s,
@@ -1892,17 +1880,14 @@ fn choose_reserved_blocked_and_excluded_names_ask_no_upstream() {
 /// from no proxy, nor is it asked of its upstream, until released.
 #[test]
 fn choose_a_files_group_blocks_and_reserves_paths() {
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            (
-                "/".into(),
-                b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
-            ),
-            ("/up.txt".into(), b"up\n".to_vec()),
-            ("/own/x.txt".into(), b"theirs\n".to_vec()),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        (
+            "/".into(),
+            b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
+        ),
+        ("/up.txt".into(), b"up\n".to_vec()),
+        ("/own/x.txt".into(), b"theirs\n".to_vec()),
+    ]);
     let s = Server::start();
     cli_ok(&s, "repo create h -f files -s visibility=public");
     upload_text(&s, "h", "secret/a.txt", "secret");
@@ -2341,7 +2326,7 @@ fn deploy_label_paths_through_a_group_are_not_found() {
 #[test]
 fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
     let s = Server::start();
-    let (port, log) = stub_upstream_log(0, vec![("/lodash".into(), upstream_packument("lodash"))]);
+    let (port, log) = stub_upstream_log(vec![("/lodash".into(), upstream_packument("lodash"))]);
     cli_each(
         &s,
         &format!(
@@ -2366,7 +2351,7 @@ fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
 
 /// A group with a deploy member says so to every reader, member names
 /// aside: its note gives the line that publishes through it, to that
-/// member, and the token line; its How to use the same, with the
+/// member, and the token line; its How to install the same, with the
 /// format's publish lines at the group's address (`pkgpod upload`,
 /// which writes through the API, left out). Without one, publishing
 /// goes to a member.
@@ -2424,10 +2409,10 @@ fn deploy_lines_are_in_the_group_s_note_and_how_to_use() {
 #[test]
 fn history_group_serves_a_member_s_file_before_another_s_made_answer() {
     let s = Server::start();
-    let port = stub_upstream_on(
-        0,
-        vec![("/d/tool.bin.sha256".into(), b"upstream sum\n".to_vec())],
-    );
+    let port = stub_upstream_on(vec![(
+        "/d/tool.bin.sha256".into(),
+        b"upstream sum\n".to_vec(),
+    )]);
     let dead = dead_port();
     cli_each(
         &s,

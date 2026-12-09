@@ -15,13 +15,10 @@ use crate::common::*;
 #[test]
 fn files_proxy_listing_read_is_marked_used() {
     let s = Server::start();
-    let port = stub_upstream_on(
-        0,
-        vec![(
-            "/".into(),
-            b"<html><body><a href=\"a.txt\">a.txt</a></body></html>\n".to_vec(),
-        )],
-    );
+    let port = stub_upstream_on(vec![(
+        "/".into(),
+        b"<html><body><a href=\"a.txt\">a.txt</a></body></html>\n".to_vec(),
+    )]);
     s.mkrepo(&format!(
         "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
     ));
@@ -593,16 +590,13 @@ fn files_d16_a_pinned_proxy_file_stays_when_the_upstream_drops_it() {
 #[test]
 fn files_proxy_head_says_what_its_get_does() {
     let s = Server::start();
-    let port = stub_upstream_on(
-        0,
-        vec![
-            (
-                "/".into(),
-                b"<html><body><a href=\"a.bin\">a.bin</a></body></html>\n".to_vec(),
-            ),
-            ("/a.bin".into(), b"hello bytes\n".to_vec()),
-        ],
-    );
+    let port = stub_upstream_on(vec![
+        (
+            "/".into(),
+            b"<html><body><a href=\"a.bin\">a.bin</a></body></html>\n".to_vec(),
+        ),
+        ("/a.bin".into(), b"hello bytes\n".to_vec()),
+    ]);
     s.mkrepo(&format!(
         "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
     ));
@@ -836,13 +830,10 @@ fn listing_head_says_the_get_length() {
     s.upload_text("h", "hello.txt", "hello");
     s.upload_text("h", "a/hello.txt", "hello");
     s.upload_text("h", ".HEADER.md", "# Acme files\n\nThe *team's* builds.\n");
-    let up = stub_upstream_on(
-        0,
-        vec![(
-            "/".into(),
-            b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
-        )],
-    );
+    let up = stub_upstream_on(vec![(
+        "/".into(),
+        b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
+    )]);
     s.mkrepo(&format!(
         "p -f files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
     ));

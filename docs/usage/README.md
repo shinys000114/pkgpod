@@ -30,7 +30,13 @@ as `https://pkg.example.org/ppa/`): a request goes to the repository
 whose address has its host (and port, if the address names one) and the
 longest matching path. A repository without addresses is reached at
 `/<name>/` on every serving listener. A reverse proxy in front only
-provides certificates.
+provides certificates. The console gives such a repository the address
+of a host whose page lists it, over the scheme that host is reached
+with (its own address's, else `console_url`'s for a host behind the
+same proxy, else its listener's), else of the first serving listener
+as it is bound, alike to every reader; one on the loopback is said to
+be on this machine alone, and to who may give the repository an
+address, to give it one behind the proxy.
 
 Caches in front (a CDN, a caching proxy) are told what they may keep.
 Indexes, documents made per request, the notes at an address, and
@@ -1820,7 +1826,8 @@ admin, given here, on every repository, a team's grant, the team named
 to its members and server admins, the repository's visibility, a
 token's limits), of the repositories the viewer may read alone. A
 token for paths of a files repository (`storage:monthly/`) uploads
-there: Upload to monthly/, on that repository only. Server admins
+there: Upload to monthly/, on that repository only. One that may
+upload reads a proxy, which no one uploads to: Read, and why. Server admins
 see everyone and every token, invite people, add teams, reset a
 password, lock someone out, change teams and give rights on every
 repository there; a team's admins see their teams and the people in
@@ -1849,7 +1856,9 @@ warns of a note only. Storage's disk use counts, when asked, what each
 repository takes, its files and the storage they are on: the count
 runs in the background and shows when it ends, also if the page was
 left meanwhile; the last count stays until Count again (until the
-server restarts). Its upkeep
+server restarts). A count that failed says why, and is tried again
+when the page is opened again or Count again is pressed, never while
+the page waits for it. Its upkeep
 has the last cleanup (Run now), the last full check (Check all now
 reads every stored file, as a job) and the last backup: Make a backup
 writes one, as a job, into a new directory, named by its time, of the

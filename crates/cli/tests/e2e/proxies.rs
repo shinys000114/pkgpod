@@ -126,7 +126,7 @@ fn upstream(files: &[(&str, &'static str, &[u8])], etags: bool) -> Upstream {
 fn proxy_502s_and_note_upstream_hidden() {
     let s = Server::start();
     let dead = format!("http://127.0.0.1:{}", dead_port());
-    let live = stub_upstream_on(0, vec![("/npm/bad".into(), b"not json".to_vec())]);
+    let live = stub_upstream_on(vec![("/npm/bad".into(), b"not json".to_vec())]);
     proxy(&s, "np", "npm", &format!("{dead}/npm/"), "");
     proxy(
         &s,
@@ -185,7 +185,7 @@ fn proxy_502s_and_note_upstream_hidden() {
 /// "proxy" to the others, and a mirror's row of the mirrors' table its
 /// source to them and its host name alone to the others; the API's repository leaves the setting out
 /// of its settings for the others, and says so in `hidden`; the
-/// console's repository page, How to use, Settings and Sync tabs name
+/// console's repository page, How to install, Settings and Sync tabs name
 /// it to them alone. A writer who is not an admin sees it, as an admin
 /// does.
 #[test]
@@ -293,17 +293,14 @@ fn proxy_documents_read_are_marked_used() {
         .to_string()
         .into_bytes()
     };
-    let port = stub_upstream_on(
-        0,
-        vec![
-            ("/hello".into(), packument("hello")),
-            ("/tagged".into(), packument("tagged")),
-            (
-                "/simple/hello/".into(),
-                pypi_doc("hello", "hello-1.0.0.tar.gz"),
-            ),
-        ],
-    );
+    let port = stub_upstream_on(vec![
+        ("/hello".into(), packument("hello")),
+        ("/tagged".into(), packument("tagged")),
+        (
+            "/simple/hello/".into(),
+            pypi_doc("hello", "hello-1.0.0.tar.gz"),
+        ),
+    ]);
     proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
     proxy(
         &s,
@@ -658,13 +655,10 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
         ],
         false,
     );
-    let (new, new_log) = stub_upstream_log(
-        0,
-        vec![
-            (zip.into(), b"NEW".to_vec()),
-            ("/f.txt".into(), b"NEW".to_vec()),
-        ],
-    );
+    let (new, new_log) = stub_upstream_log(vec![
+        (zip.into(), b"NEW".to_vec()),
+        ("/f.txt".into(), b"NEW".to_vec()),
+    ]);
     let s = Server::start();
     for (name, format, path) in [("gp", "go", zip), ("fp", "files", "/f.txt")] {
         proxy(

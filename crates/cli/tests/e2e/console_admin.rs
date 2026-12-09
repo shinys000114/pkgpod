@@ -219,6 +219,29 @@ fn people_rights_a_token_once_and_a_team_admin() {
     let row = "<td><a href=\"/r/acme\">acme</a></td><td><span class=\"kind\">Nothing</span></td><td class=\"kind\">this token is for hello only</td>";
     assert!(drawer.contains(row), "{drawer}");
 
+    // Server admin taken away by a quiet Remove…, as People's are.
+    s.cli_in(
+        &["user", "add", "ops", "--admin", "--password-stdin"],
+        "ops-password",
+    )
+    .unwrap();
+    let ops = boss.text("/people/rights?subject=user:ops");
+    let remove = "<button class=\"link quiet\" type=\"button\" hx-post=\"/c/users/ops\" \
+                  hx-vals='{\"admin\": \"false\"}' hx-target=\"#who-result\" \
+                  hx-confirm=\"Remove server admin from ops? They keep what they are \
+                  given on each repository.\">Remove…</button>";
+    assert!(ops.contains(remove), "{ops}");
+    // Another's token deleted: audited as theirs, not the admin's.
+    let devs = token_of(&s, "dev", "dev-password");
+    let at = "/api/v1/tokens";
+    let (_, mine, _) = call(&s, Method::GET, at, As::Token(&devs), Value::Null);
+    let theirs = mine[0]["id"].as_i64().unwrap();
+    let gone = boss.send(&format!("/c/tokens/{theirs}/delete"), &[]);
+    assert_eq!(gone, "", "token delete");
+    let rows = audited_rows(&s, "dev", "token delete");
+    assert_eq!(rows, [theirs.to_string()], "{rows:?}");
+    assert!(audited_rows(&s, "boss", "token delete").is_empty());
+
     // The team's admin: its people, not the others; what they can do
     // where the admin reads.
     let lead = Console::login(&s, "lead", "lead-password");
@@ -328,6 +351,54 @@ fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
         drawer.contains("<h2>What quietbox upload can do</h2>"),
         "{drawer}"
     );
+}
+
+/// Storage's disk use when its count fails (here a tree object it
+/// reads spoiled): why, in a sentence, and Count again, asking nothing
+/// more; the page asking again shows the failure and never counts again
+/// (it would fail again each time); Count again counts.
+#[test]
+fn server_disk_use_count_failed() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.cli_upload_text("a.txt", "a", "hello");
+    let boss = Console::admin(&s, "boss");
+    let db = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let root: Vec<u8> = db
+        .query_row(
+            "SELECT v.root FROM versions v JOIN repos r ON r.id = v.repo
+             WHERE r.name = 'hello' ORDER BY v.seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let data: Vec<u8> = db
+        .query_row("SELECT data FROM objects WHERE id = ?1", [&root], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let set = |d: &[u8]| {
+        let q = "UPDATE objects SET data = ?2 WHERE id = ?1";
+        assert_eq!(db.execute(q, rusqlite::params![root, d]).unwrap(), 1);
+    };
+    set(b"{");
+    let failed = crate::console::usage_counted(&boss, "/admin/usage");
+    let said = "<p class=\"error\">The count failed: internal error. <button class=\"link\" \
+                type=\"button\" hx-get=\"/admin/usage?again=1\"";
+    assert!(failed.contains(said), "{failed}");
+    assert!(failed.contains(">Count again</button>"), "{failed}");
+    assert!(!failed.contains("hx-trigger"), "asks again: {failed}");
+    // Mended: asked again, it is the failure still; counted again, it
+    // counts.
+    set(&data);
+    for _ in 0..3 {
+        let polled = boss.text("/admin/usage?poll=1");
+        assert!(polled.contains(said), "{polled}");
+    }
+    let usage = crate::console::usage_counted(&boss, "/admin/usage?again=1");
+    let counted = usage.contains("Counted at ") && usage.contains("<a href=\"/r/hello\">hello</a>");
+    assert!(counted, "{usage}");
 }
 
 /// The Server's sections down the side, each at its own address; in

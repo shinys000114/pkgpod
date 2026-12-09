@@ -277,7 +277,7 @@ fn npm_audit_is_a_query_not_a_stale_rev_write() {
 #[test]
 fn group_and_proxy_ask_for_no_lone_npm_scope() {
     let s = Server::start();
-    let (port, log) = stub_upstream_log(0, vec![]);
+    let (port, log) = stub_upstream_log(vec![]);
     let (up, down) = (port, dead_port());
     let w = repo_token(&s, "nh -f npm -s visibility=public");
     repos(
@@ -449,7 +449,7 @@ fn npm_refused_bodies_are_read_off() {
 fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
     let s = Server::start();
     let doc = json!({"name": "hello", "versions": {}}).to_string();
-    let (port, log) = stub_upstream_log(0, vec![("/hello".into(), doc.into_bytes())]);
+    let (port, log) = stub_upstream_log(vec![("/hello".into(), doc.into_bytes())]);
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=mine*");
     repos(
         &s,
@@ -618,14 +618,11 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
         .to_string()
         .into_bytes()
     };
-    let (port, log) = stub_upstream_log(
-        0,
-        vec![
-            ("/hello".into(), doc("hello")),
-            ("/@team%2Flib".into(), doc("@team/lib")),
-            ("/hidden-pkg".into(), doc("hidden-pkg")),
-        ],
-    );
+    let (port, log) = stub_upstream_log(vec![
+        ("/hello".into(), doc("hello")),
+        ("/@team%2Flib".into(), doc("@team/lib")),
+        ("/hidden-pkg".into(), doc("hidden-pkg")),
+    ]);
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=hidden*");
     let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
@@ -710,7 +707,7 @@ fn npm_proxy_packument_is_revalidated_by_its_etag() {
         "versions": {"1.0.0": {"name": "hello", "version": "1.0.0", "dist": {"tarball": tarball}}},
         "dist-tags": {"latest": "1.0.0"},
     });
-    let (port, log) = stub_upstream_log(0, vec![("/hello".into(), doc.to_string().into_bytes())]);
+    let (port, log) = stub_upstream_log(vec![("/hello".into(), doc.to_string().into_bytes())]);
     let up = format!("upstream=http://127.0.0.1:{port}/");
     let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
@@ -824,22 +821,20 @@ fn npm_proxy_cache() {
     assert_eq!(get(&s.url("/np/@acme%2fsecret"), None).0, 404);
     assert!(!s.json(&["cache", "np"]).to_string().contains("acme"));
     // A tarball whose integrity is not the document's.
-    let sport = free_port();
     let integrity = format!("sha512-{}==", "A".repeat(86));
-    let doc = json!({
-        "name": "bad", "dist-tags": {"latest": "1.0.0"},
-        "versions": {"1.0.0": {"name": "bad", "version": "1.0.0", "dist": {
-            "tarball": format!("http://127.0.0.1:{sport}/r/bad/-/bad-1.0.0.tgz"),
-            "integrity": integrity,
-        }}},
-    });
-    stub_upstream_on(
-        sport,
+    let (sport, _) = stub_upstream_at(|sport| {
+        let doc = json!({
+            "name": "bad", "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"name": "bad", "version": "1.0.0", "dist": {
+                "tarball": format!("http://127.0.0.1:{sport}/r/bad/-/bad-1.0.0.tgz"),
+                "integrity": integrity,
+            }}},
+        });
         vec![
             ("/r/bad".into(), doc.to_string().into_bytes()),
             ("/r/bad/-/bad-1.0.0.tgz".into(), b"not a tarball".to_vec()),
-        ],
-    );
+        ]
+    });
     let up = format!("upstream=http://127.0.0.1:{sport}/r/");
     let spec = format!("bp -f npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);

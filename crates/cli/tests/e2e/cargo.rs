@@ -244,7 +244,7 @@ fn group_of_cargo_registries() {
     };
     let (ok, out) = cargo_with(&home, &home, &search, Some(&gt), None);
     assert!(ok && found(&out), "cargo search: {out}");
-    // cargo login as How to use says (the token on its stdin), into
+    // cargo login as How to install says (the token on its stdin), into
     // cargo's own credentials: its search then sends that token.
     let (ok, out) = cargo_with(&home, &home, &login, None, Some(&format!("{gt}\n")));
     assert!(ok, "cargo login: {out}");
@@ -317,11 +317,9 @@ fn cargo_proxy_cache() {
     let (ok, out) = run("c2");
     assert!(ok && out.contains("hello_pod 0.1.0"), "{out}");
     // A crate whose checksum is not the index's.
-    let sport = free_port();
     let line = json!({"name": "bad_crate", "vers": "1.0.0", "deps": [], "features": {},
                       "cksum": "0".repeat(64)});
-    stub_upstream_on(
-        sport,
+    let (sport, _) = stub_upstream_at(|sport| {
         vec![
             (
                 "/index/config.json".into(),
@@ -334,8 +332,8 @@ fn cargo_proxy_cache() {
                 format!("{line}\n").into_bytes(),
             ),
             ("/dl/bad_crate/1.0.0/download".into(), b"not it".to_vec()),
-        ],
-    );
+        ]
+    });
     let up = format!("upstream=http://127.0.0.1:{sport}/index/");
     let spec = format!("bp -f cargo -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
@@ -354,10 +352,10 @@ fn cargo_proxy_cache() {
 fn cargo_names_that_are_not_crate_names() {
     let s = Server::start();
     let w = repo_token(&s, "ch -f cargo -s visibility=public");
-    let port = free_port();
-    let cfg = json!({"dl": format!("http://127.0.0.1:{port}/dl")}).to_string();
-    let (port, log) =
-        stub_upstream_log(port, vec![("/index/config.json".into(), cfg.into_bytes())]);
+    let (port, log) = stub_upstream_at(|port| {
+        let cfg = json!({"dl": format!("http://127.0.0.1:{port}/dl")}).to_string();
+        vec![("/index/config.json".into(), cfg.into_bytes())]
+    });
     let up = format!("upstream=http://127.0.0.1:{port}/index/");
     let spec = format!("cpx -f cargo -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);

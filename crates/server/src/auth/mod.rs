@@ -1408,19 +1408,23 @@ impl Auth {
         })?)
     }
 
-    /// Deletes a token; `user`, if given, must own it.
-    pub fn delete_token(&self, id: i64, user: Option<&str>) -> Result<()> {
-        let n = self.db.write(|tx| match user {
-            Some(u) => tx.execute(
-                "DELETE FROM tokens WHERE id = ?1 AND user = (SELECT id FROM users WHERE name = ?2)",
-                params![id, u],
-            ),
-            None => tx.execute("DELETE FROM tokens WHERE id = ?1", [id]),
+    /// Deletes a token; `user`, if given, must own it. Its owner's name.
+    pub fn delete_token(&self, id: i64, user: Option<&str>) -> Result<String> {
+        let owner = self.db.write(|tx| {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT COALESCE(u.name, '') FROM tokens t LEFT JOIN users u ON u.id = t.user
+                     WHERE t.id = ?1 AND (?2 IS NULL OR u.name = ?2)",
+                    params![id, user],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if owner.is_some() {
+                tx.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
+            }
+            Ok::<_, rusqlite::Error>(owner)
         })?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("no token {id}")));
-        }
-        Ok(())
+        owner.ok_or_else(|| Error::NotFound(format!("no token {id}")))
     }
 
     // ---- sessions ----
@@ -1924,11 +1928,19 @@ impl Auth {
     /// rows alone, by its id, which no other repository has, and of
     /// nothing else of its name (a user, a webhook).
     pub fn audit_for(&self, repo: i64, limit: usize) -> Result<Vec<serde_json::Value>> {
+        self.audit_for_each(&[repo], limit)
+    }
+
+    /// [`Auth::audit_for`] of the repositories of ids `repos` at once:
+    /// the newest `limit` rows of them all, in one query.
+    pub fn audit_for_each(&self, repos: &[i64], limit: usize) -> Result<Vec<serde_json::Value>> {
+        let ids = serde_json::to_string(repos).unwrap_or_else(|_| "[]".into());
         self.audit_rows(
             &format!(
-                "{AUDIT_ROWS} WHERE a.repo = ?2 AND a.kind = 'repo' ORDER BY a.id DESC LIMIT ?1"
+                "{AUDIT_ROWS} WHERE a.repo IN (SELECT value FROM json_each(?2))
+                 AND a.kind = 'repo' ORDER BY a.id DESC LIMIT ?1"
             ),
-            rusqlite::params![limit as i64, repo],
+            rusqlite::params![limit as i64, ids],
         )
     }
 
@@ -2634,7 +2646,8 @@ mod tests {
             .create_token("dev", "old", &[], Role::Write, Some(1), TokenKind::User)
             .unwrap();
         assert!(a.token(&old).is_none());
-        a.delete_token(info.id, Some("dev")).unwrap();
+        assert!(a.delete_token(info.id, Some("root")).is_err());
+        assert_eq!(a.delete_token(info.id, None).unwrap(), "dev");
         assert!(a.token(&tok).is_none());
     }
 

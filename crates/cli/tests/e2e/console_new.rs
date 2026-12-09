@@ -113,6 +113,11 @@ fn console_new_page_is_an_admins_and_presets_answer_it() {
             && page.contains("Also make the two it reads, now"),
         "{page}"
     );
+    // Who reads each, and what that makes of who may read the group.
+    let web = "<div><b>web</b><span>Hosted, read by people given access</span></div>";
+    let rule = "A group is no more open than any of its members: who can read it, below, \
+                is at most who can read each one it reads.";
+    assert!(page.contains(web) && page.contains(rule), "{page}");
 }
 
 /// Each kind made from the page's answers, with only what they set:
@@ -389,23 +394,26 @@ fn hit<'a>(page: &'a str, name: &str) -> &'a str {
 fn console_new_search_rows_by_name_with_filters() {
     let s = Server::start();
     // A registry with hello 1.0.0 and 2.0.0, and hello-tool 0.1.0.
-    let port = free_port();
-    let up = format!("http://127.0.0.1:{port}");
-    let mut files = Vec::new();
-    for (name, versions) in [
-        ("hello", &["1.0.0", "2.0.0"][..]),
-        ("hello-tool", &["0.1.0"]),
-    ] {
-        let mut doc = json!({"name": name, "versions": {}});
-        for v in versions {
-            let path = format!("/{name}/-/{name}-{v}.tgz");
-            let tarball = format!("{up}{path}");
-            doc["versions"][v] = json!({"name": name, "version": v, "dist": {"tarball": tarball}});
-            files.push((path, format!("{name} {v}").into_bytes()));
+    let (port, _) = stub_upstream_at(|port| {
+        let up = format!("http://127.0.0.1:{port}");
+        let mut files = Vec::new();
+        for (name, versions) in [
+            ("hello", &["1.0.0", "2.0.0"][..]),
+            ("hello-tool", &["0.1.0"]),
+        ] {
+            let mut doc = json!({"name": name, "versions": {}});
+            for v in versions {
+                let path = format!("/{name}/-/{name}-{v}.tgz");
+                let tarball = format!("{up}{path}");
+                doc["versions"][v] =
+                    json!({"name": name, "version": v, "dist": {"tarball": tarball}});
+                files.push((path, format!("{name} {v}").into_bytes()));
+            }
+            files.push((format!("/{name}"), doc.to_string().into_bytes()));
         }
-        files.push((format!("/{name}"), doc.to_string().into_bytes()));
-    }
-    stub_upstream_on(port, files);
+        files
+    });
+    let up = format!("http://127.0.0.1:{port}");
     s.add_repo("team-npm npm visibility=public");
     s.add_repo(&format!("npmjs npm proxy upstream={up}/ visibility=public"));
     s.add_repo("npm-all npm group members=team-npm,npmjs");
@@ -523,6 +531,35 @@ fn console_new_search_rows_by_name_with_filters() {
     }
     let npm = boss.text("/search?q=hello-tool");
     assert!(npm.contains("try installing it through npm-all."), "{npm}");
+    // Who reads a group reads its members through it: what a member
+    // they may not read has is found, in the group alone, the member
+    // named nowhere; not by who does not read the group.
+    s.add_repo("inner npm");
+    s.add_repo("inner-all npm group members=inner");
+    let wi = s.add_token("wi --repos inner --write");
+    npm_publish(&s, &wi, "inner", "zeta", "1.0.0");
+    s.add_user("gr", &[("inner-all", "read")]);
+    let gr = Console::login(&s, "gr", "gr-password");
+    let page = gr.text("/search?q=zeta");
+    let row = hit(&page, "zeta");
+    let group = "<a href=\"/r/inner-all\">inner-all</a> <span class=\"kind\">Group</span>";
+    assert!(row.contains(group) && count(&page) == 1, "{page}");
+    assert!(row.contains("<span class=\"name\">zeta</span>"), "{row}");
+    assert!(
+        !row.contains("/r/inner\"") && !row.contains("/r/inner/"),
+        "{row}"
+    );
+    let none = rd.text("/search/rows?q=zeta");
+    assert!(none.contains("Nothing matches."), "{none}");
+    // Not a member read at a label: what it has now the group does not
+    // serve.
+    s.pkgpod("label inner stable");
+    npm_publish(&s, &wi, "inner", "zeta-later", "1.0.0");
+    s.add_repo("pinned-all npm group members=inner@stable");
+    s.add_user("pr", &[("pinned-all", "read")]);
+    let pr = Console::login(&s, "pr", "pr-password");
+    let none = pr.text("/search/rows?q=zeta");
+    assert!(none.contains("Nothing matches."), "{none}");
 }
 
 /// A sha256 one current file has goes to it; one several paths had

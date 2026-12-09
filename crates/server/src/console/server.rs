@@ -161,20 +161,26 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
         .map(|e| e.time / 1000)
         .collect();
     let bad_now = g.iter().any(|x| x.state == "bad");
-    let (value, state) = logged_words(
+    let warnings = logged.len() - errors.len();
+    g.push(logged_glance(
         &errors,
-        logged.len() - errors.len(),
+        warnings,
         bad_now,
         pkgpod_base::now(),
-    );
-    g.push(Glance {
+    ));
+    g
+}
+
+/// What was logged since the start, at a glance ([`logged_words`]).
+fn logged_glance(errors: &[i64], warnings: usize, bad_now: bool, now: i64) -> Glance {
+    let (value, state) = logged_words(errors, warnings, bad_now, now);
+    Glance {
         label: "Logged since the start".to_string(),
         value,
         state,
         href: "/admin/server/logs?level=warn",
         remedy: String::new(),
-    });
-    g
+    }
 }
 
 /// How long an error logged stays a problem of its own: after that, it
@@ -1063,14 +1069,7 @@ fn checks_of(items: Vec<crate::ops::doctor::Item>) -> Vec<Check> {
 pub(crate) fn status_part_of(app: &App) -> StatusPart {
     let mut checks: Vec<Check> = server_glance(app, &listener_rows(app), &key_rows(app))
         .into_iter()
-        .map(|g| Check {
-            name: g.label,
-            state: if g.state.is_empty() { "info" } else { g.state },
-            text: g.value,
-            remedy: g.remedy,
-            action: action_of(g.href),
-            href: g.href.to_string(),
-        })
+        .map(check_of)
         .collect();
     let mut cache = checks_of(crate::ops::cache::doctor(app));
     for c in &mut cache {
@@ -1083,6 +1082,19 @@ pub(crate) fn status_part_of(app: &App) -> StatusPart {
         checks,
         version: pkgpod_base::version(),
         up: took(pkgpod_base::now() - app.started),
+    }
+}
+
+/// A figure at a glance as Health lists it: one that is neither ok nor
+/// a problem (a past error, warnings) a note.
+fn check_of(g: Glance) -> Check {
+    Check {
+        name: g.label,
+        state: if g.state.is_empty() { "info" } else { g.state },
+        text: g.value,
+        remedy: g.remedy,
+        action: action_of(g.href),
+        href: g.href.to_string(),
     }
 }
 
@@ -1388,5 +1400,55 @@ mod tests {
             (format!("2 errors, the last at {at}, cleared"), "")
         );
         assert_eq!(w(&[now - 3600], 0, true).1, "bad");
+    }
+
+    /// Health as it draws them: an error past and cleared a note, with
+    /// when it was and where the log is, every check passing; one that
+    /// is not past a problem that needs someone.
+    #[test]
+    fn health_draws_a_past_error_as_a_note() {
+        let now = 1_800_000_000;
+        let part = |errors: &[i64], bad_now: bool| {
+            let ok = Glance {
+                label: "Addresses".into(),
+                value: "1 listening".into(),
+                state: "ok",
+                href: "/admin/server/serving",
+                remedy: String::new(),
+            };
+            let mut checks: Vec<Check> = [ok, logged_glance(errors, 0, bad_now, now)]
+                .into_iter()
+                .map(check_of)
+                .collect();
+            worst_first(&mut checks);
+            StatusPart {
+                needing: needing(&checks),
+                checks,
+                version: "0.1.0",
+                up: "1 hour".into(),
+            }
+            .render()
+            .unwrap()
+        };
+        let at = clock_words(now - 3600, now);
+        let past = part(&[now - 3600], false);
+        let note = format!(
+            "<li><span class=\"state info\">Logged since the start</span>\
+             <span class=\"d\">1 error at {at}, cleared</span>\
+             <a class=\"btn small\" href=\"/admin/server/logs?level=warn\">Logs</a></li>"
+        );
+        assert!(past.contains(&note), "{past}");
+        assert!(past.contains(">Every check passes</h2>"), "{past}");
+        let now_bad = part(&[now - 60], false);
+        let bad = "<li><span class=\"state bad\">Logged since the start</span>\
+                   <span class=\"d\">1 error, 0 warnings</span>";
+        assert!(now_bad.contains(bad), "{now_bad}");
+        assert!(
+            now_bad.contains(">1 of 2 checks needs you</h2>"),
+            "{now_bad}"
+        );
+        let first = now_bad.find("Logged since").unwrap() < now_bad.find("Addresses").unwrap();
+        assert!(first, "the worst first: {now_bad}");
+        assert!(part(&[now - 3600], true).contains("state bad"));
     }
 }

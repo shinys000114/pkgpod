@@ -8,32 +8,38 @@ use super::*;
 // ---- repositories ----
 
 /// Where a repository without an address of its own is reached: an
-/// origin (`<origin>/<name>/`; empty where not shown) and a word on it
-/// (empty, or one of [`HERE_ALONE`], [`HERE_ALONE_HIDDEN`]).
+/// origin (`<origin>/<name>/`) and a word on it (empty, or one of
+/// [`HERE_ALONE`], [`HERE_ALONE_FIX`]).
 pub(crate) struct Unaddressed {
     pub(crate) origin: String,
     pub(crate) note: &'static str,
 }
 
 /// Said after the loopback address a serving listener is bound to.
-pub(crate) const HERE_ALONE: &str =
+pub(crate) const HERE_ALONE: &str = "on this machine alone";
+/// Said in its place to who can give the repository an address.
+pub(crate) const HERE_ALONE_FIX: &str =
     "on this machine alone: behind your proxy, give it its own address";
-/// Said in its place to who is not shown that address.
-pub(crate) const HERE_ALONE_HIDDEN: &str = "served on this machine alone";
 
 /// Where repository `name` (a new one: None), without an address of its
 /// own, is reached, the console reached at `host`. A host whose page
 /// lists such repositories at its root covers it: that host (the one
 /// reached first). Else the first serving listener as it is bound: one
 /// bound to every address of the machine at the console's host name;
-/// one bound to the loopback at that address (to who is `shown` it;
-/// else only that it is there alone), with [`HERE_ALONE`]; another at
-/// its own address. Not the console's host name with the listener's
+/// one bound to the loopback at that address, with [`HERE_ALONE`] (to
+/// who `can_change` its address, [`HERE_ALONE_FIX`]); another at its
+/// own address. Every reader is told the same address: it is the one
+/// they install from. Not the console's host name with the listener's
 /// port where the listener is not on it: behind a proxy, that is no
 /// address at all. Every address the console gives such a repository
 /// starts so ([`base_url`]).
-pub(crate) fn unaddressed(app: &App, host: &str, name: Option<&str>, shown: bool) -> Unaddressed {
-    Unaddressing::read(app, host).of(name, shown)
+pub(crate) fn unaddressed(
+    app: &App,
+    host: &str,
+    name: Option<&str>,
+    can_change: bool,
+) -> Unaddressed {
+    Unaddressing::read(app, host).of(name, can_change)
 }
 
 /// What [`unaddressed`] reads, read once for a page of many
@@ -82,7 +88,7 @@ impl Unaddressing {
     }
 
     /// [`unaddressed`] of `name`.
-    pub(crate) fn of(&self, name: Option<&str>, shown: bool) -> Unaddressed {
+    pub(crate) fn of(&self, name: Option<&str>, can_change: bool) -> Unaddressed {
         let at = |origin: &str, note| Unaddressed {
             origin: origin.to_string(),
             note,
@@ -104,7 +110,7 @@ impl Unaddressing {
         }
         match &self.bound {
             None => at(&self.any, ""),
-            Some((_, true)) if !shown => at("", HERE_ALONE_HIDDEN),
+            Some((o, true)) if can_change => at(o, HERE_ALONE_FIX),
             Some((o, true)) => at(o, HERE_ALONE),
             Some((o, false)) => at(o, ""),
         }
@@ -252,11 +258,13 @@ pub struct NewUpstream {
     pub name: String,
 }
 
-/// A repository a new group may read: name, format, and its kind said.
+/// A repository a new group may read: name, format, its kind said, and
+/// who may read it (a group is no more open than any of its members).
 pub struct NewMember {
     pub name: String,
     pub format: String,
     pub kind: &'static str,
+    pub readers: &'static str,
 }
 
 /// What a repository of a format and kind needs that the questions do
@@ -524,6 +532,12 @@ async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap, q: NewQ) -> 
                 Kind::Hosted => "Hosted",
                 Kind::Mirror => "Mirror",
                 _ => "Proxy",
+            },
+            // As "Who can read it" says it.
+            readers: match crate::serving::visibility(&app, &r).as_str() {
+                "public" => "anyone",
+                "internal" => "anyone with an account",
+                _ => "people given access",
             },
             name: r.name,
             format: r.format,

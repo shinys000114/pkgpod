@@ -109,18 +109,21 @@ pub fn plan<'a>(
         .filter(|a| pick.architectures.is_empty() || pick.architectures.contains(a))
         .collect();
 
+    // An index is said by its path in the mirror, not on the server.
+    let tree_at = format!("{}/", tree.display());
+    let unrooted = |e: String| Error::Invalid(e.replace(&tree_at, ""));
     // The chosen pool files, once each: (component, path, sums, size).
     let mut chosen: BTreeMap<String, (String, pkgpod_mirror::fetch::Sums, u64)> = BTreeMap::new();
     for c in &comps {
         for a in &archs {
             let dir = dist_dir.join(c).join(format!("binary-{a}"));
-            let Some(text) =
-                crate::jobs::mirror_pkgs::read_packages(&dir).map_err(Error::Invalid)?
+            let Some(text) = crate::jobs::mirror_pkgs::read_packages(&dir).map_err(unrooted)?
             else {
                 continue;
             };
+            let at = format!("dists/{}/{c}/binary-{a}", pick.dist);
             let entries = pkgpod_mirror::release::packages_entries(&text)
-                .map_err(|e| Error::Invalid(format!("{}: {e}", dir.display())))?;
+                .map_err(|e| Error::Invalid(format!("{at}: {e}")))?;
             for en in entries {
                 if !pick.architectures.is_empty()
                     && en.arch != "all"

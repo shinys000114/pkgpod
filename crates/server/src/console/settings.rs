@@ -787,8 +787,10 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         }
         _ => Vec::new(),
     };
-    // As the serving listener is bound; its loopback address to admins.
-    let at = unaddressed(app, host, Some(&r.name), can_admin || server_admin);
+    // As the serving listener is bound, to every reader as How to
+    // install says it; what to do of a loopback one to who may give it
+    // an address (server admins).
+    let at = unaddressed(app, host, Some(&r.name), server_admin);
     let path_url = match at.origin.is_empty() {
         true => String::new(),
         false => format!("{}/{}/", at.origin, r.name),

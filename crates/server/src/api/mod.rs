@@ -527,14 +527,42 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
 pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
     let mut rows = app.auth.audit_for(r.id, limit)?;
     for a in &mut rows {
-        let detail = a["detail"].as_str().unwrap_or_default();
-        if a["action"] == "repo settings" {
-            a["detail"] = json!(settings_detail(app, c, r, detail));
-        } else if a["action"] == "change" {
-            a["detail"] = json!(shown_summary(app, c, detail));
-        }
+        shown_row(app, c, r, a);
     }
     Ok(rows)
+}
+
+/// [`repo_audit`] of each of `repos` at once: the newest `limit` rows
+/// of them all, read in one query.
+pub(crate) fn repos_audit(
+    app: &App,
+    c: &Caller,
+    repos: &[&RepoInfo],
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let ids: Vec<i64> = repos.iter().map(|r| r.id).collect();
+    let mut rows = app.auth.audit_for_each(&ids, limit)?;
+    // Each of its repository by its name now; one renamed since the
+    // repositories were read is left out, not shown as it was written.
+    rows.retain_mut(|a| {
+        let Some(r) = repos.iter().find(|r| a["repo"] == r.name.as_str()) else {
+            return false;
+        };
+        shown_row(app, c, r, a);
+        true
+    });
+    Ok(rows)
+}
+
+/// Audit row `a` of repository `r` as caller `c` is shown it
+/// ([`repo_audit`]).
+fn shown_row(app: &App, c: &Caller, r: &RepoInfo, a: &mut Value) {
+    let detail = a["detail"].as_str().unwrap_or_default();
+    if a["action"] == "repo settings" {
+        a["detail"] = json!(settings_detail(app, c, r, detail));
+    } else if a["action"] == "change" {
+        a["detail"] = json!(shown_summary(app, c, detail));
+    }
 }
 
 /// Detail `d` of a "repo settings" row of repository `r` as caller `c`
@@ -3485,9 +3513,10 @@ pub(crate) async fn token_delete(
     } else {
         Some(u.name.as_str())
     };
-    app.auth.delete_token(id, owner)?;
+    // Audited by whose it was: an admin's delete of another's token too.
+    let whose = app.auth.delete_token(id, owner)?;
     app.auth
-        .audit(c.name(), "token delete", &u.name, &id.to_string());
+        .audit(c.name(), "token delete", &whose, &id.to_string());
     Ok(StatusCode::NO_CONTENT)
 }
 

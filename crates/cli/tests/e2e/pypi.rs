@@ -70,16 +70,13 @@ fn dists(s: &Server, name: &str) -> PathBuf {
 /// stand-in upstream with remote-pkg and a?b, and a public group pg of
 /// the two: the paths the upstream was asked for.
 fn trio(s: &Server) -> Arc<Mutex<Vec<String>>> {
-    let (port, asked) = stub_upstream_log(
-        0,
-        vec![
-            (
-                "/simple/remote-pkg/".into(),
-                pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
-            ),
-            ("/simple/a%3Fb/".into(), pypi_doc("a?b", "a_b-1.0.tar.gz")),
-        ],
-    );
+    let (port, asked) = stub_upstream_log(vec![
+        (
+            "/simple/remote-pkg/".into(),
+            pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
+        ),
+        ("/simple/a%3Fb/".into(), pypi_doc("a?b", "a_b-1.0.tar.gz")),
+    ]);
     repo(s, "ph -f pypi -s visibility=public");
     let w = make_dist(&dists(s, "dists"), "hello", "1.0", "wheel", "", 0);
     s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
@@ -215,20 +212,18 @@ fn pypi_proxy_cache() {
     let t = s.dir.path().join("t2");
     succeeded(pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t));
     // A file whose hash is not the page's.
-    let sport = free_port();
-    let doc = serde_json::json!({
-        "meta": {"api-version": "1.0"}, "name": "bad",
-        "files": [{"filename": "bad-1.0.tar.gz",
-                   "url": format!("http://127.0.0.1:{sport}/files/bad-1.0.tar.gz"),
-                   "hashes": {"sha256": "0".repeat(64)}}],
-    });
-    stub_upstream_on(
-        sport,
+    let (sport, _) = stub_upstream_at(|sport| {
+        let doc = serde_json::json!({
+            "meta": {"api-version": "1.0"}, "name": "bad",
+            "files": [{"filename": "bad-1.0.tar.gz",
+                       "url": format!("http://127.0.0.1:{sport}/files/bad-1.0.tar.gz"),
+                       "hashes": {"sha256": "0".repeat(64)}}],
+        });
         vec![
             ("/simple/bad/".into(), doc.to_string().into_bytes()),
             ("/files/bad-1.0.tar.gz".into(), b"not it".to_vec()),
-        ],
-    );
+        ]
+    });
     let upstream = format!("upstream=http://127.0.0.1:{sport}/simple/");
     let spec = format!("bp -f pypi -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);

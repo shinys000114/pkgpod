@@ -16,10 +16,9 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::jobs::{self, Job};
 
-/// Audit rows a server admin's page reads, the newest.
+/// Audit rows a page reads, the newest: of the server for its admins,
+/// of the repositories they change for others.
 const AUDIT_ROWS: usize = 400;
-/// What a repository's changer is shown of each.
-const REPO_ROWS: usize = 100;
 /// Jobs read, the newest.
 const JOB_ROWS: usize = 500;
 /// Lines the page shows at most.
@@ -63,16 +62,22 @@ pub(crate) fn seen(app: &App, c: &Caller) -> Result<Seen> {
         });
     }
     let mut mine = HashMap::new();
-    let mut audit = Vec::new();
     for r in app.engine.repos()? {
         let Some(role) = crate::serving::role(app, c, &r) else {
             continue;
         };
-        if role >= Role::Write {
-            audit.extend(api::repo_audit(app, c, &r, REPO_ROWS)?);
-        }
         mine.insert(r.name.clone(), (r, role));
     }
+    // What was done to those they change, in one read.
+    let changed: Vec<&pkgpod_engine::RepoInfo> = mine
+        .values()
+        .filter(|(_, role)| *role >= Role::Write)
+        .map(|(r, _)| r)
+        .collect();
+    let audit = match changed.is_empty() {
+        true => Vec::new(),
+        false => api::repos_audit(app, c, &changed, AUDIT_ROWS)?,
+    };
     // The newest of theirs, not theirs of the server's newest.
     let f = jobs::Filter {
         repo_ids: Some(mine.values().map(|(r, _)| r.id).collect()),
@@ -662,6 +667,15 @@ mod tests {
         let s = seen(&app, &admin).unwrap();
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 4 && *stop));
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 3 && !*stop));
+        // Of two repositories they change, both, newest first.
+        app.auth.grant("hello", "user:dev", Role::Write).unwrap();
+        let both: Vec<String> = lines(&dev).into_iter().map(|l| l.0).collect();
+        let uploads: Vec<&str> = both
+            .iter()
+            .map(|l| l.as_str())
+            .filter(|l| l.contains("uploaded"))
+            .collect();
+        assert_eq!(uploads, ["ann uploaded to hello", "ann uploaded to acme"]);
     }
 
     /// A reader's jobs are looked for among those of the repositories

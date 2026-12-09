@@ -395,15 +395,17 @@ fn console_settings_address_and_delete() {
 
 /// Where a repository without an address is reached, as the serving
 /// listener is bound (here the loopback: said to be this machine alone,
-/// its address to admins), or the host page's address where one lists
-/// such repositories at its root; not the console's host name with the
-/// listener's port.
+/// to server admins with what to do of it; its address alike to every
+/// reader, as How to install gives it), or the host page's address
+/// where one lists such repositories at its root; not the console's
+/// host name with the listener's port.
 #[test]
 fn console_settings_address_as_the_listener_is() {
     let s = Server::start();
     s.add_repo("web files");
     s.add_repo("tools files");
     s.add_user("rd", &[("web", "read")]);
+    s.add_user("ra", &[("web", "admin")]);
     let boss = Console::admin(&s, "boss");
     let here = |name: &str| {
         format!(
@@ -423,11 +425,20 @@ fn console_settings_address_as_the_listener_is() {
     assert!(new.contains(&want), "{new}");
     let rd = Console::login(&s, "rd", "rd-password");
     let set = rd.text("/r/web/settings");
-    assert!(
-        set.contains("Without one it is served on this machine alone."),
-        "{set}"
+    let alike = format!(
+        "Without one it is at http://127.0.0.1:{}/web/, on this machine alone.",
+        s.serve_port
     );
-    assert!(!set.contains(&format!(":{}/web/", s.serve_port)), "{set}");
+    assert!(set.contains(&alike), "{set}");
+    assert!(!set.contains("behind your proxy"), "{set}");
+    // Its admin, who cannot give it an address, is told the same.
+    let ra = Console::login(&s, "ra", "ra-password");
+    let theirs = ra.text("/r/web/settings");
+    assert!(theirs.contains(&alike), "{theirs}");
+    assert!(!theirs.contains("behind your proxy"), "{theirs}");
+    let usage = rd.text("/r/web/use");
+    let used = format!("http://127.0.0.1:{}/web/", s.serve_port);
+    assert!(usage.contains(&used), "{usage}");
 
     // A host page lists them at its root: its address.
     s.pkgpod("host set pkg.example.org --title Packages");
@@ -448,6 +459,13 @@ fn console_settings_address_as_the_listener_is() {
         ),
         "{new}"
     );
+    // Behind the proxy the console is behind: over the console's scheme.
+    s.cli(&["settings", "--console-url", "https://pod.example.org"])
+        .unwrap();
+    let set = rd.text("/r/web/settings");
+    let https = "Without one it is at https://pkg.example.org/web/.";
+    assert!(set.contains(https), "{set}");
+    s.cli(&["settings", "--console-url", ""]).unwrap();
     // Not where a repository has the host's root.
     s.pkgpod("repo set web urls=http://pkg.example.org/");
     let page = boss.text("/r/tools/settings");

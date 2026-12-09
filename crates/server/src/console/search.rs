@@ -246,7 +246,8 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
         format: some(&a.format),
         kind: if group { None } else { some(&a.kind) },
     };
-    let repos = api::searched_repos(app, c, &ask)?;
+    let mut repos = api::searched_repos(app, c, &ask)?;
+    let hidden = through_groups(app, c, a, group, &mut repos)?;
     let ids: Vec<i64> = repos
         .iter()
         .filter(|r| r.kind == Kind::Hosted)
@@ -304,6 +305,8 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             }
         }
     }
+    // A member read through a group alone is named nowhere.
+    preparing.retain(|m| !hidden.contains(m));
     let kinds: HashMap<&str, Kind> = repos.iter().map(|r| (r.name.as_str(), r.kind)).collect();
     // By (name, format), in the order found (by name), each repository's
     // versions.
@@ -384,7 +387,7 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             .collect();
         let href = found
             .iter()
-            .find(|x| x.kind == "Hosted")
+            .find(|x| x.kind == "Hosted" && !hidden.contains(&x.repo))
             .map(|x| x.href.clone())
             .unwrap_or_default();
         for (g, gf, members) in &groups {
@@ -398,10 +401,12 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
                 });
             }
         }
-        // Only where the kind and the repository asked are.
+        // Only where the kind and the repository asked are, and the
+        // caller may be told of.
         found.retain(|x| {
             (a.kind.is_empty() || x.kind.eq_ignore_ascii_case(&a.kind))
                 && (a.repo.is_empty() || x.repo == a.repo)
+                && !hidden.contains(&x.repo)
         });
         if found.is_empty() {
             continue;
@@ -437,6 +442,42 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
 
 /// A repository's name and the versions found there of a name.
 type Versions = (String, Vec<String>);
+
+/// The members of the groups caller `c` reads that it does not read
+/// itself (of the format asked; where no other repository is asked,
+/// or a group), added to `repos`: a group reads every member, so what
+/// they have is found, in the group alone. Their names, said nowhere.
+/// Not one a group reads at a label: what it has now is not what the
+/// group serves.
+fn through_groups(
+    app: &App,
+    c: &Caller,
+    a: &SearchArgs,
+    group: bool,
+    repos: &mut Vec<pkgpod_engine::RepoInfo>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut hidden = std::collections::HashSet::new();
+    if !a.repo.is_empty() && !group {
+        return Ok(hidden);
+    }
+    let all = app.engine.repos()?;
+    let read = |r: &pkgpod_engine::RepoInfo| crate::serving::role(app, c, r).is_some();
+    for g in all.iter().filter(|g| g.kind == Kind::Group && read(g)) {
+        for m in g.setting_list("members") {
+            let (m, None) = pkgpod_engine::group::member_entry(&m) else {
+                continue;
+            };
+            let Some(r) = all.iter().find(|r| r.name == m && r.kind != Kind::Group) else {
+                continue;
+            };
+            let asked = a.format.is_empty() || r.format == a.format;
+            if asked && !read(r) && hidden.insert(r.name.clone()) {
+                repos.push(r.clone());
+            }
+        }
+    }
+    Ok(hidden)
+}
 
 /// A kind as the rows say it.
 fn kind_said(k: Kind) -> &'static str {
