@@ -1,44 +1,94 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A new repository in four questions: what it holds, where its packages
+   come from, which upstream (or which repositories a group reads), its
+   name and who may read it; between the third and the fourth, what its
+   format needs that they do not ask. A preset (?preset=) answers some.
+   app.js fades the questions not reachable yet, leaves out the choices
+   a format has not, fills in a picked upstream and the name; without it
+   the hosted case still works, posted as a plain form (the CSRF token
+   in its body). #}
 {% extends "base.html" %}
-{% import "macros.html" as m %}
 {% block title %}New repository · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>New repository</b>{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>New</b>{% endblock %}
 {% block main %}
-<div class="page-head">
-  <div class="title"><h1>New repository</h1><p class="sub">Choose what it holds, then name it. <a href="/repos">Back to the repositories</a></p></div>
-</div>
-<div class="card" id="new">
-  {% for k in kinds %}
-  <h3 class="chooser-kind" id="kind-{{ k.kind }}">{{ k.title }} <span class="hint">{{ k.hint }}</span></h3>
-  <div class="card-body chooser">
-  {% for f in k.formats %}
-    <input type="radio" name="newrepo" id="new-{{ f.id }}-{{ f.kind }}" class="choice-input"{% if f.id == "deb" && f.kind == "hosted" %} checked{% endif %}>
-    <label for="new-{{ f.id }}-{{ f.kind }}" class="choice"><span class="choice-title"><span class="fmt fmt-{{ f.id }}">{{ f.title }}</span>{% if f.kind != "hosted" %}<span class="tag">{{ f.kind }}</span>{% endif %}</span><small>{{ f.blurb }}</small></label>
-    <form class="choice-form" hx-post="/c/repos" hx-target="next .result">
-      <input type="hidden" name="format" value="{{ f.id }}">
-      <input type="hidden" name="kind" value="{{ f.kind }}">
-      {% if (f.id == "deb" || f.id == "rpm" || f.id == "arch") && f.kind == "hosted" && !has_key %}
-      <div class="notice warn">
-        <p><b>No signing key yet.</b> {% if f.id == "deb" %}apt checks the signature of a Debian repository's indexes{% else if f.id == "rpm" %}dnf checks the signature of an RPM repository's repodata{% else %}pacman checks the signatures of an Arch repository's packages and databases{% endif %}; pkgpod signs them with the server's key.</p>
-        <button type="button" class="primary" hx-post="/c/keys/generate" hx-vals='{"name": "main", "uid": "{{ key_uid }}"}' hx-target="next .result">Make a signing key</button>
-        <span class="muted small">or add an existing one in <a href="/admin/server/keys">Server, Signing keys</a></span>
-      </div>
-      {% endif %}
-      <div class="fields">
-        <label class="field"><span>Name</span><input name="name" placeholder="{% if f.kind == "mirror" && f.id == "deb" %}e.g. debian{% else if f.kind == "mirror" %}e.g. {{ f.id }}-mirror{% else if f.kind == "proxy" %}e.g. {{ f.id }}-public{% else if f.kind == "group" %}e.g. {{ f.id }}-all{% else %}e.g. team{% endif %}" required pattern="[a-z0-9][a-z0-9._-]*" autocomplete="off" autocapitalize="off" spellcheck="false"><small>Lowercase letters, digits, '.', '_', '-'.</small></label>
-        {% if f.id == "deb" && f.kind == "hosted" %}
-        <label class="field wide"><span>Dists</span><textarea name="dists" rows="3" spellcheck="false" autocapitalize="off" placeholder="focal jammy noble: rockchip amlogic&#10;resolute: internal-realtek"></textarea><small>A line per group: the dists clients put in sources.list, then after a colon their components (none: main). More can be added or changed later.</small></label>
-        {% endif %}
-        {% if storages.len() > 1 %}<label class="field"><span>Storage</span><select name="storage">{% for st in storages %}<option{% if st == "main" %} selected{% endif %}>{{ st }}</option>{% endfor %}</select></label>{% endif %}
-      </div>
-      <details class="more"{% if f.kind != "hosted" %} open{% endif %}><summary>{% if f.kind == "mirror" || f.kind == "proxy" %}Upstream and settings{% else if f.kind == "group" %}Members and settings{% else %}More settings{% endif %}</summary>
-      {% call m::fields(f.fields) %}{% endcall %}
-      </details>
-      <div class="form-foot"><button type="submit">Create {{ f.title }}{% if f.kind != "hosted" %} {{ f.kind }}{% endif %}</button></div>
-    </form>
-    <div class="choice-result result"></div>
-  {% endfor %}
+<div class="head"><div><h1>New repository</h1></div></div>
+<form class="newrepo" id="new-form" method="post" action="/c/repos" hx-post="/c/repos" hx-target="#new-result">
+<input type="hidden" name="csrf" value="{{ s.csrf }}">
+<section class="q" id="new-q1" aria-labelledby="new-q1-h">
+  <h2 id="new-q1-h">What will it hold?</h2>
+  <div class="tiles">
+    {% for f in main %}<label class="tile"><input type="radio" name="format" value="{{ f.id }}" data-kinds="{{ f.kinds }}" data-registry="{{ f.registry }}" data-cache="{{ f.cache }}"{% if f.id == format %} checked{% endif %} required><b>{{ f.title }}</b><span>{{ f.blurb }}</span></label>
+    {% endfor %}{% if !more.is_empty() %}<label class="tile more-formats"><input type="radio" name="format" value=""><b>More formats…</b><span>{{ more_line }}</span></label>{% endif %}
+  </div>
+  {% if !more.is_empty() %}<div class="tiles more-tiles">
+    {% for f in more %}<label class="tile"><input type="radio" name="format" value="{{ f.id }}" data-kinds="{{ f.kinds }}" data-registry="{{ f.registry }}" data-cache="{{ f.cache }}"><b>{{ f.title }}</b><span>{{ f.blurb }}</span></label>
+    {% endfor %}
+  </div>{% endif %}
+  <p class="fixed">Set now; cannot change later.</p>
+</section>
+<section class="q" id="new-q2" aria-labelledby="new-q2-h">
+  <h2 id="new-q2-h">Where do the packages come from?</h2>
+  <div class="choices" id="new-kinds">
+    <label class="choice" data-k="hosted"><input type="radio" name="kind" value="hosted"{% if kind == "hosted" %} checked{% endif %} required><div><b>You and your CI upload them</b><span>Hosted. Every change is kept as a version you can go back to.</span></div></label>
+    <label class="choice" data-k="mirror"><input type="radio" name="kind" value="mirror"{% if kind == "mirror" %} checked{% endif %}><div><b>Copy an archive on a schedule</b><span>Mirror. A full local copy: synced now, then on a schedule you set.</span></div></label>
+    <label class="choice" data-k="proxy"><input type="radio" name="kind" value="proxy"{% if kind == "proxy" %} checked{% endif %}><div><b>Fetch from a public registry when someone asks</b><span>Proxy. Only what is installed gets kept.</span></div></label>
+    <label class="choice" data-k="group"><input type="radio" name="kind" value="group"{% if kind == "group" %} checked{% endif %}><div><b>Combine repositories behind one address</b><span>Group. Looks in your repositories in an order you set.</span></div></label>
+  </div>
+</section>
+<section class="q" id="new-q3" aria-labelledby="new-q3-h">
+  <h2 id="new-q3-h">{% if kind == "group" %}Which repositories does it read, in order?{% else %}Which upstream?{% endif %}</h2>
+  <p class="empty-hint" id="new-q3-skip"{% if kind == "mirror" || kind == "proxy" || kind == "group" %} hidden{% endif %}>Not needed: a hosted repository has no upstream.</p>
+  <div class="tiles" id="new-ups">
+    {% for u in upstreams %}<label class="tile" data-format="{{ u.format }}" data-kind="{{ u.kind }}"{% if u.format != format || u.kind != kind %} hidden{% endif %}><input type="radio" name="up" value="{{ u.title }}" data-url="{{ u.url }}" data-dists="{{ u.dists }}" data-components="{{ u.components }}" data-architectures="{{ u.architectures }}" data-name="{{ u.name }}"><b>{{ u.title }}</b><span>{% if u.url.is_empty() %}Type the address{% else %}{{ u.url }}{% endif %}</span></label>
+    {% endfor %}
+  </div>
+  <div class="row2" id="new-addr" hidden>
+    <div class="field" data-kind="mirror"><label for="new-source">Address</label><input class="in" id="new-source" name="source" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">The archive to copy: http(s):// or rsync://.</div></div>
+    <div class="field" data-kind="proxy"><label for="new-upstream">Address</label><input class="in" id="new-upstream" name="upstream" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">The registry, as its clients would use it.</div></div>
+    <div class="field" data-deb><label for="new-dists">Releases</label><input class="in" id="new-dists" name="dists" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">Filled in from the upstream; remove what you do not need.</div></div>
+    <div class="field" data-deb><label for="new-components">Components</label><input class="in" id="new-components" name="components" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div class="field" data-deb><label for="new-architectures">Architectures</label><input class="in" id="new-architectures" name="architectures" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  </div>
+  <div id="new-grp"{% if kind != "group" %} hidden{% endif %}>
+    <div class="choices" id="new-members">
+      {% for m in members %}<label class="choice" data-format="{{ m.format }}"{% if m.format != format %} hidden{% endif %}><input type="checkbox" name="members" value="{{ m.name }}" checked><div><b>{{ m.name }}</b><span>{{ m.kind }}</span></div></label>
+      {% endfor %}
+    </div>
+    <p class="empty-hint" id="new-members-none" hidden>No other repositories of this format yet.</p>
+    <label class="switch" id="new-team-on"><input type="checkbox" name="team" value="1" id="new-team"{% if team %} checked{% endif %}><span><b>Also make the two it reads, now</b><span class="kind" id="new-team-what">A hosted repository for your own packages, and a cache of the public registry. Yours come first.</span></span></label>
+  </div>
+</section>
+<section class="q" id="new-need" aria-labelledby="new-need-h" hidden>
+  <h2 id="new-need-h">Needed for this format</h2>
+  {% for n in needs %}<div data-need="{{ n.format }} {{ n.kind }}" hidden>
+    {% if !n.sign.is_empty() %}<div class="notice warn">
+      <p><b>No signing key yet.</b> {% if n.sign == "deb" %}apt checks the signature of a Debian repository's indexes{% else if n.sign == "rpm" %}dnf checks the signature of an RPM repository's repodata{% else %}pacman checks the signatures of an Arch repository's packages and databases{% endif %}; pkgpod signs them with the server's key. Or add one in <a href="/admin/server/keys">Server, Signing keys</a>.</p>
+      <button type="button" class="btn small" hx-post="/c/keys/generate" hx-vals='{"name": "main", "uid": "{{ key_uid }}"}' hx-target="next .result">Make a signing key</button>
+    </div>
+    <div class="result"></div>{% endif %}
+    {% if n.dists %}<div class="field"><label for="new-dist-groups">Dists</label><textarea class="in" id="new-dist-groups" name="dists" rows="3" spellcheck="false" autocapitalize="off" placeholder="noble: main" data-must></textarea><div class="help">The dists clients put in sources.list, a line a group, then after a colon their components (none: main). It takes no upload before it has one.</div></div>{% endif %}
+    {% for f in n.fields %}<div class="field"><label for="new-{{ n.format }}-{{ f.name }}">{{ f.label }}</label><input class="in" id="new-{{ n.format }}-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" placeholder="comma separated" autocomplete="off" autocapitalize="off" spellcheck="false" data-must{% if !f.list.is_empty() %} list="{{ f.list }}"{% endif %}>{% if !f.list.is_empty() %}<datalist id="{{ f.list }}">{% for o in f.suggest %}<option value="{{ o }}">{% endfor %}</datalist>{% endif %}<div class="help">{{ f.help }}</div></div>
+    {% endfor %}
   </div>
   {% endfor %}
-</div>
+</section>
+<section class="q" id="new-q4" aria-labelledby="new-q4-h">
+  <h2 id="new-q4-h">Name and who may read it</h2>
+  <div class="field"><label for="new-name">Name</label><input class="in" id="new-name" name="name" required pattern="[a-z0-9][a-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">Lowercase letters, digits, '.', '_', '-'. Part of its address: {{ origin }}/<b id="new-prev">name</b>/</div></div>
+  <div class="field"><span class="lab">Who can read it</span>
+    <div class="choices">
+      <label class="choice"><input type="radio" name="visibility" value="public"><div><b>Anyone</b><span>Install without logging in.</span></div></label>
+      <label class="choice"><input type="radio" name="visibility" value="internal" checked><div><b>Anyone with an account</b><span>Logged in, or with a token.</span></div></label>
+      <label class="choice"><input type="radio" name="visibility" value="private"><div><b>Only people given access</b><span>You choose them after it is made.</span></div></label>
+    </div>
+  </div>
+  {% if storages.len() > 1 %}<div class="field"><label for="new-storage">Kept on</label><select class="in" id="new-storage" name="storage">{% for st in storages %}<option{% if st == "main" %} selected{% endif %}>{{ st }}</option>{% endfor %}</select><div class="help">The storage its files go to.</div></div>{% endif %}
+  <div class="go">
+    <button class="btn primary" type="submit" id="new-create">Create repository</button>
+    <span class="kind" id="new-why" hidden>Answer the questions above first.</span>
+  </div>
+  <div class="result" id="new-result"></div>
+  <p class="empty-hint">Everything else (signing, cleanup, access) has a sensible default and lives in Settings.</p>
+</section>
+</form>
 {% endblock %}

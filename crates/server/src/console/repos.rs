@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Making a repository, and the words the console says repositories
-//! and their syncs in.
+//! Making a repository (four questions; a format's team set of three),
+//! and the words the console says repositories and their syncs in.
 
 use super::*;
 
@@ -25,14 +25,6 @@ pub(crate) fn sync_words(
     (words.into(), when(at), colour.into())
 }
 
-/// The new-repository choices of one kind.
-pub struct KindChoices {
-    pub kind: String,
-    pub title: &'static str,
-    pub hint: &'static str,
-    pub formats: Vec<FormatChoice>,
-}
-
 pub(crate) fn kind_rank(kind: &str) -> u8 {
     match kind {
         "hosted" => 0,
@@ -40,36 +32,6 @@ pub(crate) fn kind_rank(kind: &str) -> u8 {
         "proxy" => 3,
         _ => 4,
     }
-}
-
-pub(crate) fn kind_words(kind: &str) -> (&'static str, &'static str) {
-    match kind {
-        "hosted" => (
-            "Your own packages",
-            "uploaded by you and your CI; every change a version",
-        ),
-        "mirror" => (
-            "Mirrors",
-            "follow an upstream archive or file server, served as received",
-        ),
-        "proxy" => (
-            "Proxy caches",
-            "fetch from a public registry when asked, and keep it",
-        ),
-        _ => (
-            "Groups",
-            "one address that reads other repositories of the format in order",
-        ),
-    }
-}
-
-pub struct FormatChoice {
-    pub id: String,
-    pub title: String,
-    pub kind: String,
-    /// What a repository of this format and kind is for.
-    pub blurb: String,
-    pub fields: Vec<FormField>,
 }
 
 /// A kind's tab on the list: `Hosted`, `Proxies`.
@@ -108,227 +70,736 @@ pub(crate) fn strs(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().map(s).collect()
 }
 
+// ---- a new repository: four questions ----
+
+/// A format to pick: what a repository holds.
+pub struct NewFormat {
+    pub id: String,
+    pub title: String,
+    pub blurb: String,
+    /// The kinds it may be, in the questions' order, space separated.
+    pub kinds: String,
+    /// The public registry its proxies fetch from unless told, said
+    /// (empty: none, and no team set).
+    pub registry: String,
+    /// The name the team set gives the cache of that registry.
+    pub cache: String,
+}
+
+/// An upstream to pick: an archive to mirror or a registry to proxy,
+/// with the settings it fills in (the address alone: another one).
+pub struct NewUpstream {
+    pub format: String,
+    pub kind: &'static str,
+    pub title: String,
+    pub url: String,
+    pub dists: String,
+    pub components: String,
+    pub architectures: String,
+    /// The name it suggests for the repository.
+    pub name: String,
+}
+
+/// A repository a new group may read: name, format, and its kind said.
+pub struct NewMember {
+    pub name: String,
+    pub format: String,
+    pub kind: &'static str,
+}
+
+/// What a repository of a format and kind needs that the questions do
+/// not ask: settings it is refused or useless without.
+pub struct NewNeed {
+    pub format: String,
+    pub kind: &'static str,
+    pub fields: Vec<FormField>,
+    /// A hosted Debian repository's dists (it takes no upload without
+    /// one), a group a line.
+    pub dists: bool,
+    /// The format whose clients check what the server signs, when there
+    /// is no key to sign with yet (deb, rpm, arch); else empty.
+    pub sign: &'static str,
+}
+
 #[derive(Template)]
 #[template(path = "new_repo.html")]
 pub(crate) struct NewRepoPage {
     pub(crate) s: Shell,
-    /// The new-repository choices, by kind.
-    pub(crate) kinds: Vec<KindChoices>,
+    /// The formats most ask for, then the others.
+    pub(crate) main: Vec<NewFormat>,
+    pub(crate) more: Vec<NewFormat>,
+    /// Some of the others, for the "More formats…" tile.
+    pub(crate) more_line: String,
+    pub(crate) upstreams: Vec<NewUpstream>,
+    pub(crate) members: Vec<NewMember>,
+    pub(crate) needs: Vec<NewNeed>,
     pub(crate) storages: Vec<String>,
-    /// A signing key exists (signed Debian repositories need one).
-    pub(crate) has_key: bool,
     /// The user id offered for a first key.
     pub(crate) key_uid: String,
+    /// Where a repository's address starts: the serving listener's.
+    pub(crate) origin: String,
+    /// What a preset answered: a format, a kind, the team set.
+    pub(crate) format: String,
+    pub(crate) kind: String,
+    pub(crate) team: bool,
 }
 
-/// A new repository: what it holds, then its name and settings.
-pub(crate) async fn new_repo_page(st: St, v: Viewer, headers: HeaderMap) -> Response {
+/// The formats the first question shows as tiles, in order, as people
+/// call them, and what they hold.
+const MAIN_FORMATS: [(&str, &str, &str); 5] = [
+    ("deb", "Debian / Ubuntu", "apt packages"),
+    ("pypi", "Python", "pip packages"),
+    ("npm", "npm", "JavaScript packages"),
+    ("oci", "Containers", "docker and OCI images"),
+    ("files", "Files", "images, tarballs, anything"),
+];
+
+/// The archives a Debian mirror is made of with a pick: name, address,
+/// dists, components, architectures.
+const DEB_MIRRORS: [(&str, &str, &str, &str, &str, &str); 3] = [
+    (
+        "Debian",
+        "debian",
+        "http://deb.debian.org/debian/",
+        "trixie, trixie-updates",
+        "main",
+        "amd64",
+    ),
+    (
+        "Ubuntu",
+        "ubuntu",
+        "http://archive.ubuntu.com/ubuntu/",
+        "noble, noble-updates, noble-security",
+        "main, restricted, universe, multiverse",
+        "amd64",
+    ),
+    (
+        "Ubuntu ports",
+        "ubuntu-ports",
+        "http://ports.ubuntu.com/ubuntu-ports/",
+        "noble, noble-updates, noble-security",
+        "main, restricted, universe, multiverse",
+        "arm64",
+    ),
+];
+
+/// A format's public registry as people call it, and the name of a
+/// cache of it (empty: the format's proxies have none).
+pub(crate) fn registry_of(f: &dyn pkgpod_engine::Format) -> (String, String) {
+    let up = f.proxy_upstream();
+    if !f.proxy() || up.is_empty() {
+        return (String::new(), String::new());
+    }
+    let (title, name) = match f.id() {
+        "pypi" => ("pypi.org", "pypi"),
+        "npm" => ("registry.npmjs.org", "npmjs"),
+        "oci" => ("Docker Hub", "docker-hub"),
+        "cargo" => ("crates.io", "crates-io"),
+        "go" => ("proxy.golang.org", "golang"),
+        "maven" => ("Maven Central", "maven-central"),
+        _ => {
+            let host = up.split("://").last().unwrap_or(up);
+            let host = host.split('/').next().unwrap_or(host);
+            return (host.to_string(), format!("{}-proxy", f.id()));
+        }
+    };
+    (title.into(), name.into())
+}
+
+/// What a hosted repository of a format holds, for its tile.
+fn format_blurb(id: &str) -> &'static str {
+    match id {
+        "cargo" => "Rust crates for cargo",
+        "go" => "Go modules",
+        "apk" => "Alpine packages",
+        "rpm" => "RPM packages for dnf and yum",
+        "helm" => "Helm charts",
+        "maven" => "Java artifacts for Maven and Gradle",
+        "gems" => "Ruby gems",
+        "arch" => "Arch packages for pacman",
+        "nuget" => ".NET packages",
+        "composer" => "PHP packages for Composer",
+        "conda" => "conda packages",
+        "cran" => "R packages",
+        "pub" => "Dart and Flutter packages",
+        "ipk" => "opkg feeds for OpenWrt and Yocto",
+        "terraform" => "Terraform providers and modules",
+        "galaxy" => "Ansible collections",
+        "conan" => "C and C++ packages for Conan",
+        "swift" => "Swift packages",
+        _ => "",
+    }
+}
+
+/// The settings of a format and kind a repository is refused or useless
+/// without, which the questions do not ask: an http mirror's places
+/// (its format checks them when it is made), a hosted Debian
+/// repository's dists (taken apart from its settings).
+fn needed_fields(format: &str, kind: Kind) -> &'static [&'static str] {
+    match (format, kind) {
+        ("apk", Kind::Mirror) => &["branches", "repos", "architectures"],
+        ("arch", Kind::Mirror) => &["repos", "architectures"],
+        _ => &[],
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct NewQ {
+    #[serde(default)]
+    preset: String,
+}
+
+/// A new repository: four questions, some answered by a preset.
+pub(crate) async fn new_repo_page(
+    st: St,
+    v: Viewer,
+    headers: HeaderMap,
+    Query(q): Query<NewQ>,
+) -> Response {
     let s = v.shell("repos").await;
-    page(s, new_repo_of(st, v, headers).await)
+    page(s, new_repo_of(st, v, headers, q).await)
 }
 
-async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Response> {
+async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap, q: NewQ) -> Result<Response> {
     app.require_admin(&v.caller)?;
     let host = host_of(&headers);
     let hints = settings_hints(&app);
-    let formats: Vec<FormatChoice> = app
-        .engine
-        .formats()
-        .flat_map(|f| {
-            let mut kinds = f.kinds().to_vec();
-            if f.groups() {
-                kinds.push(Kind::Group);
+    let has_key = !app.keys.list()?.is_empty();
+    let mut main = Vec::new();
+    let mut more = Vec::new();
+    let mut upstreams = Vec::new();
+    let mut needs = Vec::new();
+    for f in app.engine.formats() {
+        let mut kinds: Vec<Kind> = f.kinds().to_vec();
+        if f.proxy() {
+            kinds.push(Kind::Proxy);
+        }
+        if f.groups() {
+            kinds.push(Kind::Group);
+        }
+        kinds.sort_by_key(|k| kind_rank(k.as_str()));
+        kinds.dedup();
+        let (registry, cache) = registry_of(f.as_ref());
+        for k in &kinds {
+            match k {
+                Kind::Mirror if f.id() == "deb" => {
+                    upstreams.extend(DEB_MIRRORS.iter().map(|(t, n, u, d, c, a)| NewUpstream {
+                        format: "deb".into(),
+                        kind: "mirror",
+                        title: t.to_string(),
+                        url: u.to_string(),
+                        dists: d.to_string(),
+                        components: c.to_string(),
+                        architectures: a.to_string(),
+                        name: n.to_string(),
+                    }));
+                }
+                Kind::Proxy if !registry.is_empty() => upstreams.push(NewUpstream {
+                    format: f.id().into(),
+                    kind: "proxy",
+                    title: registry.clone(),
+                    url: f.proxy_upstream().into(),
+                    dists: String::new(),
+                    components: String::new(),
+                    architectures: String::new(),
+                    name: cache.clone(),
+                }),
+                _ => {}
             }
-            if f.proxy() {
-                kinds.push(Kind::Proxy);
+            if matches!(k, Kind::Mirror | Kind::Proxy) {
+                upstreams.push(NewUpstream {
+                    format: f.id().into(),
+                    kind: if *k == Kind::Mirror {
+                        "mirror"
+                    } else {
+                        "proxy"
+                    },
+                    title: "Another address…".into(),
+                    url: String::new(),
+                    dists: String::new(),
+                    components: String::new(),
+                    architectures: String::new(),
+                    name: String::new(),
+                });
             }
-            kinds
+            let sign = match (f.id(), k) {
+                ("deb" | "rpm" | "arch", Kind::Hosted) if !has_key => f.id(),
+                _ => "",
+            };
+            let dists = f.id() == "deb" && *k == Kind::Hosted;
+            let wanted = needed_fields(f.id(), *k);
+            if sign.is_empty() && !dists && wanted.is_empty() {
+                continue;
+            }
+            let all = app.engine.fields(f.id(), *k)?;
+            let fields: Vec<Field> = all
                 .into_iter()
-                .map(|k| FormatChoice {
-                    id: f.id().to_string(),
-                    title: f.title().to_string(),
-                    kind: k.as_str().to_string(),
-                    blurb: match (f.id(), k) {
-                        (_, Kind::Group) => {
-                            "read other repositories of this format through one address"
-                        }
-                        ("oci", Kind::Proxy) => {
-                            "Docker Hub, ghcr.io, …: images pulled through here and kept"
-                        }
-                        ("npm", Kind::Proxy) => {
-                            "registry.npmjs.org: packages installed through here and kept"
-                        }
-                        ("pypi", Kind::Proxy) => {
-                            "pypi.org: packages installed through here and kept"
-                        }
-                        ("maven", Kind::Proxy) => {
-                            "Maven Central: artifacts resolved through here and kept"
-                        }
-                        ("go", Kind::Proxy) => {
-                            "proxy.golang.org: modules fetched through here and kept"
-                        }
-                        ("cargo", Kind::Proxy) => "crates.io: crates fetched through here and kept",
-                        ("files", Kind::Proxy) => {
-                            "a file server (cloud images, ISOs): files fetched through here and kept"
-                        }
-                        (_, Kind::Proxy) => "fetch from a registry when asked, and keep it",
-                        ("deb", Kind::Mirror) => "follow an apt archive; served as received",
-                        ("deb", _) => "apt packages you upload, signed per version",
-                        ("files", Kind::Mirror) => "follow a file server (rsync, HTTP)",
-                        ("rpm", Kind::Mirror) => {
-                            "follow dnf repositories (Rocky, Alma, EPEL, Fedora); served as received"
-                        }
-                        ("apk", Kind::Mirror) => {
-                            "follow an Alpine mirror (branches, main, community); served as received"
-                        }
-                        ("arch", Kind::Mirror) => {
-                            "follow an Arch Linux (or Arch Linux ARM) mirror; served as received"
-                        }
-                        ("files", _) => "any files by path: builds, images, tools",
-                        ("oci", _) => "container images for docker and podman",
-                        ("pypi", _) => "Python packages for pip, uploaded with twine",
-                        ("npm", _) => "JavaScript packages for npm",
-                        ("cargo", _) => "Rust crates for cargo (sparse index)",
-                        ("go", _) => "Go modules for go (GOPROXY)",
-                        ("apk", _) => "Alpine packages for apk, signed per version",
-                        ("rpm", _) => "RPM packages for dnf and yum, signed repodata",
-                        ("helm", _) => "Helm charts for helm (index.yaml)",
-                        ("maven", _) => "Java artifacts for Maven and Gradle",
-                        ("gems", _) => "Ruby gems for gem and bundler",
-                        ("arch", _) => "Arch packages for pacman, signed",
-                        ("nuget", _) => ".NET packages for dotnet and NuGet",
-                        ("composer", _) => "PHP packages for Composer",
-                        ("conda", _) => "conda packages for conda and mamba",
-                        ("cran", _) => "R packages for install.packages",
-                        ("pub", _) => "Dart and Flutter packages for dart pub",
-                        ("ipk", _) => "opkg feeds for OpenWrt and Yocto, signed",
-                        ("terraform", _) => "providers and modules for Terraform and OpenTofu",
-                        ("galaxy", _) => "Ansible collections for ansible-galaxy",
-                        ("conan", _) => "C and C++ packages for Conan 2",
-                        ("swift", _) => "a Swift package registry for SwiftPM",
-                        _ => "",
-                    }
-                    .to_string(),
-                    fields: form_fields(
-                        &app.engine.fields(f.id(), k).unwrap_or_default(),
-                        &Value::Null,
-                        "settings",
-                        &hints,
-                    ),
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    // By what a repository does, then the names people read; hosted
-    // Debian first chosen.
-    let mut formats: Vec<FormatChoice> = formats;
-    formats.sort_by(|a, b| {
-        (kind_rank(&a.kind), a.title.to_lowercase())
-            .cmp(&(kind_rank(&b.kind), b.title.to_lowercase()))
-    });
-    let mut kinds: Vec<KindChoices> = Vec::new();
-    for f in formats {
-        match kinds.last_mut() {
-            Some(k) if k.kind == f.kind => k.formats.push(f),
-            _ => {
-                let (title, hint) = kind_words(&f.kind);
-                kinds.push(KindChoices {
-                    kind: f.kind.clone(),
-                    title,
-                    hint,
-                    formats: vec![f],
-                })
-            }
+                .filter(|x| wanted.contains(&x.name))
+                .collect();
+            needs.push(NewNeed {
+                format: f.id().into(),
+                kind: k.as_str(),
+                fields: form_fields(&fields, &Value::Null, "settings", &hints),
+                dists,
+                sign,
+            });
+        }
+        let one = |title: &str, blurb: &str| NewFormat {
+            id: f.id().into(),
+            title: title.into(),
+            blurb: blurb.into(),
+            kinds: kinds.iter().map(Kind::as_str).collect::<Vec<_>>().join(" "),
+            registry: registry.clone(),
+            cache: cache.clone(),
+        };
+        match MAIN_FORMATS.iter().position(|(id, ..)| *id == f.id()) {
+            Some(i) => main.push((i, one(MAIN_FORMATS[i].1, MAIN_FORMATS[i].2))),
+            None => more.push(one(f.title(), format_blurb(f.id()))),
         }
     }
-    let storages = if v.caller.is_admin() {
-        app.engine.storages()?.into_iter().map(|(n, _)| n).collect()
-    } else {
-        vec![]
+    main.sort_by_key(|(i, _)| *i);
+    more.sort_by_key(|f| f.title.to_lowercase());
+    let mut members: Vec<NewMember> = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|r| r.kind != Kind::Group)
+        .map(|r| NewMember {
+            kind: match r.kind {
+                Kind::Hosted => "Hosted",
+                Kind::Mirror => "Mirror",
+                _ => "Proxy",
+            },
+            name: r.name,
+            format: r.format,
+        })
+        .collect();
+    members.sort_by(|a, b| (member_rank(a.kind), &a.name).cmp(&(member_rank(b.kind), &b.name)));
+    let (format, kind, team) = match q.preset.as_str() {
+        "hosted" => ("", "hosted", false),
+        "mirror" => ("deb", "mirror", false),
+        "proxy" => ("pypi", "proxy", false),
+        "team" => ("npm", "group", true),
+        _ => ("", "", false),
     };
-    let host = crate::routes::host_name(&host);
+    let storages = app.engine.storages()?.into_iter().map(|(n, _)| n).collect();
+    let more_line = more
+        .iter()
+        .take(5)
+        .map(|f| f.title.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+        + "…";
+    let name = crate::routes::host_name(&host).to_string();
+    let origin = api::blocking(&app, move |app| Ok(serving_origin(app, &host))).await?;
     Ok(render(&NewRepoPage {
         s: v.shell("repos").await,
-        kinds,
+        main: main.into_iter().map(|(_, f)| f).collect(),
+        more,
+        more_line,
+        upstreams,
+        members,
+        needs,
         storages,
-        has_key: !app.keys.list()?.is_empty(),
         key_uid: format!(
             "pkgpod packages <packages@{}>",
-            if host.is_empty() { "localhost" } else { host }
+            if name.is_empty() { "localhost" } else { &name }
         ),
+        origin,
+        format: format.into(),
+        kind: kind.into(),
+        team,
     }))
 }
 
+/// Where a member is listed: what a group reads first, first.
+fn member_rank(kind: &str) -> u8 {
+    match kind {
+        "Hosted" => 0,
+        "Mirror" => 1,
+        _ => 2,
+    }
+}
+
+/// The console page of the person who sent a form: by the session's
+/// cookie and its CSRF token, which htmx sends as a header and a form
+/// posted without the console's script in its body (`csrf`).
+fn form_viewer(
+    app: &Arc<App>,
+    h: &HeaderMap,
+    form: &[(String, String)],
+) -> Result<Viewer, Box<Response>> {
+    let sid = api::cookie(h, api::session_cookie(app, h))
+        .ok_or_else(|| Box::new(ToLogin.into_response()))?;
+    let (user, csrf) = app
+        .auth
+        .session(&sid)
+        .ok_or_else(|| Box::new(ToLogin.into_response()))?;
+    let sent = match h.get("x-csrf-token") {
+        Some(v) => v.to_str().unwrap_or(""),
+        None => form_get(form, "csrf"),
+    };
+    if sent.is_empty() || sent != csrf {
+        let e = Error::Forbidden("missing or wrong X-CSRF-Token; reload the page".into());
+        // Posted without the console's script: a page of its own.
+        return Err(Box::new(if h.contains_key("x-csrf-token") {
+            err_part(e)
+        } else {
+            page_err(
+                Shell {
+                    user: user.name.clone(),
+                    admin: user.admin,
+                    csrf,
+                    ..Shell::anon()
+                },
+                e,
+            )
+        }));
+    }
+    Ok(Viewer {
+        caller: Caller {
+            user: Some(user.clone()),
+            scope: None,
+        },
+        s: Shell {
+            user: user.name.clone(),
+            admin: user.admin,
+            csrf,
+            ..Shell::anon()
+        },
+        app: app.clone(),
+        attn: std::sync::OnceLock::new(),
+    })
+}
+
+/// What was made, where to go, what to say there, and the drawer to
+/// open there (empty: none).
+struct Made {
+    name: String,
+    to: String,
+    said: String,
+    open: &'static str,
+}
+
+/// Makes the repository the new-repository page's answers describe (or
+/// the three of a team set), then goes to it: by `HX-Redirect` where
+/// htmx sent the form (its CSRF token a header), saying what was made
+/// on the next page; by a 303 where the form was posted without the
+/// console's script (the token in its body), whose errors are a page.
 pub(crate) async fn repo_create(
     State(app): St,
-    v: Viewer,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let format = form_get(&form, "format").to_string();
-    let kind = Kind::parse(form_get(&form, "kind")).unwrap_or(Kind::Hosted);
-    let fields = match app.engine.fields(&format, kind) {
-        Ok(f) => f,
-        Err(e) => return err_part(e.into()),
+    let v = match form_viewer(&app, &headers, &form) {
+        Ok(v) => v,
+        Err(r) => return *r,
     };
-    let settings = match form_json(&fields, &form) {
-        Ok(s) => s,
-        Err(e) => return err_part(e),
-    };
-    let storage = Some(form_get(&form, "storage").to_string()).filter(|s| !s.is_empty());
-    let req = api::CreateReq {
-        name: form_get(&form, "name").trim().to_string(),
-        format,
-        kind: form_get(&form, "kind").to_string(),
-        storage,
-        settings,
-    };
-    // A hosted Debian repository's dists, made with it (a group a line).
-    let dists = if req.format == "deb" && req.kind == "hosted" {
-        match pkgpod_deb::format::parse_dist_groups(form_get(&form, "dists")) {
-            Ok(d) => d,
-            Err(e) => return err_part(e.into()),
-        }
-    } else {
-        Vec::new()
-    };
-    let actor = v.caller.name().to_string();
-    match api::repo_create(State(app.clone()), v.who(), Json(req)).await {
-        Ok((_, Json(r))) => {
-            let name = s(&r["name"]);
-            // A Debian repository takes uploads once it has a dist; all of
-            // them in one version.
-            if !dists.is_empty() {
-                let (app2, name2) = (app.clone(), name.clone());
-                let made = tokio::task::spawn_blocking(move || {
-                    let r = app2.engine.repo(&name2)?;
-                    let f = app2.engine.format(&r.format)?.clone();
-                    app2.engine.change(&r, &actor, |cx, e| {
-                        let mut done = Vec::new();
-                        for (d, comps) in &dists {
-                            let p = json!({"name": d, "components": comps});
-                            done.push(f.op(cx, "dist-set", &p, e)?);
-                        }
-                        Ok(done.join("; "))
-                    })
-                })
-                .await;
-                match made {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        let e = told(e);
-                        return msg(false, format!("created {name}, but not its dists: {e}"));
-                    }
-                    Err(_) => return msg(false, panicked()),
-                }
+    let htmx = headers.contains_key("x-csrf-token");
+    let made = create_of(&app, &v, &form).await;
+    if !htmx {
+        return match made {
+            Ok(m) => Redirect::to(&m.to).into_response(),
+            Err(e) => {
+                let s = v.shell("repos").await;
+                page_err(s, e)
             }
-            let mut resp = msg(true, format!("created {name}"));
-            if let Ok(h) = HeaderValue::from_str(&format!("/r/{name}")) {
-                resp.headers_mut().insert("HX-Redirect", h);
+        };
+    }
+    match made {
+        Ok(m) => {
+            // Not shown: the page goes. What made says is the next
+            // page's (app.js keeps it over the redirect).
+            let mut r = msg(true, format!("created {}", m.name));
+            let h = r.headers_mut();
+            if let Ok(to) = HeaderValue::from_str(&m.to) {
+                h.insert("HX-Redirect", to);
             }
-            resp
+            let said = json!({ "pkgpod-made": { "text": m.said, "open": m.open } }).to_string();
+            if let Ok(t) = HeaderValue::from_str(&said) {
+                h.insert("HX-Trigger", t);
+            }
+            r
         }
         Err(e) => err_part(e),
     }
+}
+
+/// The answers of the new-repository form, made.
+async fn create_of(app: &Arc<App>, v: &Viewer, form: &[(String, String)]) -> Result<Made> {
+    app.require_admin(&v.caller)?;
+    // What was left empty is not an answer: the setting keeps its
+    // default (an input of a question not asked is sent empty).
+    let form: Vec<(String, String)> = form
+        .iter()
+        .filter(|(_, x)| !x.trim().is_empty())
+        .cloned()
+        .collect();
+    let format = form_get(&form, "format").to_string();
+    let kind = Kind::parse(form_get(&form, "kind")).map_err(|e| Error::field("kind", e))?;
+    let name = form_get(&form, "name").trim().to_string();
+    let storage = Some(form_get(&form, "storage").to_string()).filter(|s| !s.is_empty());
+    if kind == Kind::Group && matches!(form_get(&form, "team"), "1" | "on" | "true") {
+        return team_create(app, v, &form, &format, &name, storage).await;
+    }
+    let mut settings = form_settings(app, &form, &format, kind).await?;
+    if kind == Kind::Group {
+        settings["members"] = json!(members_of(app, &form, &format, &[], &[]).await?);
+    }
+    // A hosted Debian repository's dists, made with it (a group a line).
+    let dists = if format == "deb" && kind == Kind::Hosted {
+        pkgpod_deb::format::parse_dist_groups(form_get(&form, "dists"))?
+    } else {
+        Vec::new()
+    };
+    // Signed dists need a key: none made rather than one without them.
+    if !dists.is_empty() && settings["sign"] != json!(false) && app.keys.list()?.is_empty() {
+        return Err(Error::Invalid(
+            "no signing key yet: make one (Make a signing key, above) first".into(),
+        ));
+    }
+    let req = api::CreateReq {
+        name: name.clone(),
+        format,
+        kind: kind.as_str().to_string(),
+        storage,
+        settings,
+    };
+    let (_, Json(r)) = api::repo_create(State(app.clone()), v.who(), Json(req)).await?;
+    let name = s(&r["name"]);
+    if !dists.is_empty() {
+        add_dists(app, &name, v.caller.name(), dists)
+            .await
+            .map_err(|e| Error::Invalid(format!("created {name}, but not its dists: {e}")))?;
+    }
+    let at = format!("/r/{name}");
+    Ok(match kind {
+        Kind::Hosted => Made {
+            to: at,
+            said: format!("Made {name}. Add packages, or set up a machine to use it."),
+            open: "install",
+            name,
+        },
+        Kind::Mirror => {
+            let started = api::sync(State(app.clone()), v.who(), Path(name.clone())).await;
+            Made {
+                to: at,
+                said: match started {
+                    Ok(_) => format!("Made {name}. The first sync has started."),
+                    Err(e) => format!("Made {name}, but its first sync did not start: {}", told(e)),
+                },
+                open: "",
+                name,
+            }
+        }
+        _ => Made {
+            to: at,
+            said: format!("Made {name}."),
+            open: "",
+            name,
+        },
+    })
+}
+
+/// The settings `form` answers for a repository of `format` and `kind`:
+/// those it sent alone, by the schema, so that every other keeps its
+/// default (a box not sent is not false).
+async fn form_settings(
+    app: &Arc<App>,
+    form: &[(String, String)],
+    format: &str,
+    kind: Kind,
+) -> Result<Value> {
+    let fields = app.engine.fields(format, kind)?;
+    // Taken apart: a group's members (one a box), a hosted Debian
+    // repository's dists (no setting).
+    let sent: Vec<(String, String)> = form
+        .iter()
+        .filter(|(k, _)| k != "members" && !(k == "dists" && kind == Kind::Hosted))
+        .cloned()
+        .collect();
+    form_values(&fields, &sent, true)
+}
+
+/// The members a new group of `format` reads, in order: `first` (made
+/// with it), the repositories ticked that are no proxy, `then` (made
+/// with it), the proxies ticked. One of another format is left out: the
+/// boxes of every format are sent where the page's script is not there
+/// to leave them out.
+async fn members_of(
+    app: &Arc<App>,
+    form: &[(String, String)],
+    format: &str,
+    first: &[String],
+    then: &[String],
+) -> Result<Vec<String>> {
+    let ticked: Vec<String> = form
+        .iter()
+        .filter(|(k, _)| k == "members")
+        .map(|(_, x)| x.trim().to_string())
+        .collect();
+    let format = format.to_string();
+    let kinds: HashMap<String, Kind> = api::blocking(app, move |app| {
+        Ok(app
+            .engine
+            .repos()?
+            .into_iter()
+            .filter(|r| r.format == format && r.kind != Kind::Group)
+            .map(|r| (r.name, r.kind))
+            .collect())
+    })
+    .await?;
+    let mut ticked: Vec<(String, Kind)> = ticked
+        .into_iter()
+        .filter_map(|m| kinds.get(&m).map(|k| (m, *k)))
+        .collect();
+    ticked.dedup();
+    let (proxies, others): (Vec<_>, Vec<_>) =
+        ticked.into_iter().partition(|(_, k)| *k == Kind::Proxy);
+    Ok(first
+        .iter()
+        .cloned()
+        .chain(others.into_iter().map(|(m, _)| m))
+        .chain(then.iter().cloned())
+        .chain(proxies.into_iter().map(|(m, _)| m))
+        .collect())
+}
+
+/// A hosted Debian repository's first dists, in one version.
+async fn add_dists(
+    app: &Arc<App>,
+    name: &str,
+    actor: &str,
+    dists: Vec<(String, Vec<String>)>,
+) -> Result<(), String> {
+    let (app2, name2, actor) = (app.clone(), name.to_string(), actor.to_string());
+    let made = tokio::task::spawn_blocking(move || {
+        let r = app2.engine.repo(&name2)?;
+        let f = app2.engine.format(&r.format)?.clone();
+        app2.engine.change(&r, &actor, |cx, e| {
+            let mut done = Vec::new();
+            for (d, comps) in &dists {
+                let p = json!({"name": d, "components": comps});
+                done.push(f.op(cx, "dist-set", &p, e)?);
+            }
+            Ok(done.join("; "))
+        })
+    })
+    .await;
+    match made {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(told(e)),
+        Err(_) => Err(panicked()),
+    }
+}
+
+/// A team set: a hosted repository for the team's own packages, a cache
+/// of the format's public registry, and the group `name` reading them
+/// (the hosted one first, with what else was ticked), all as open as
+/// the group is asked to be (a group is read as its least open
+/// member). All three or none: the names are checked first, and what
+/// was made goes again if a later one fails.
+async fn team_create(
+    app: &Arc<App>,
+    v: &Viewer,
+    form: &[(String, String)],
+    format: &str,
+    name: &str,
+    storage: Option<String>,
+) -> Result<Made> {
+    let f = app.engine.format(format)?.clone();
+    let (registry, cache) = registry_of(f.as_ref());
+    if registry.is_empty() || !f.groups() {
+        return Err(Error::Invalid(format!(
+            "{} has no public registry to cache: make the group's members first",
+            f.title()
+        )));
+    }
+    let hosted = format!("team-{format}");
+    let names = [hosted.clone(), cache.clone(), name.to_string()];
+    if names[2] == names[0] || names[2] == names[1] {
+        return Err(Error::Invalid(format!(
+            "{name} is the name of one of the two it reads: give the group another"
+        )));
+    }
+    let taken: Vec<String> = {
+        let names = names.to_vec();
+        api::blocking(app, move |app| {
+            Ok(names
+                .into_iter()
+                .filter(|n| app.engine.repo(n).is_ok())
+                .collect())
+        })
+        .await?
+    };
+    if !taken.is_empty() {
+        return Err(Error::Conflict(format!(
+            "made none of the three: {} {} there already",
+            taken.join(" and "),
+            if taken.len() == 1 { "is" } else { "are" }
+        )));
+    }
+    let visibility = form_get(form, "visibility");
+    let open = |more: Value| {
+        let mut s = json!({});
+        if !visibility.is_empty() {
+            s["visibility"] = json!(visibility);
+        }
+        if let (Some(s), Some(m)) = (s.as_object_mut(), more.as_object()) {
+            s.extend(m.clone());
+        }
+        s
+    };
+    let members = members_of(app, form, format, &names[..1], &names[1..2]).await?;
+    // The cache's registry: the public one, unless one is given (the
+    // page asks none; a form posted otherwise may).
+    let upstream = form_get(form, "upstream");
+    let cached = if upstream.is_empty() {
+        json!({})
+    } else {
+        json!({ "upstream": upstream })
+    };
+    let plan = [
+        (Kind::Hosted, open(json!({}))),
+        (Kind::Proxy, open(cached)),
+        (Kind::Group, open(json!({ "members": members }))),
+    ];
+    let mut made: Vec<String> = Vec::new();
+    for ((kind, settings), n) in plan.into_iter().zip(&names) {
+        let req = api::CreateReq {
+            name: n.clone(),
+            format: format.to_string(),
+            kind: kind.as_str().to_string(),
+            storage: storage.clone(),
+            settings,
+        };
+        if let Err(e) = api::repo_create(State(app.clone()), v.who(), Json(req)).await {
+            let why = told(e);
+            let (gone, actor) = (made.clone(), v.caller.name().to_string());
+            let undone = api::blocking(app, move |app| {
+                for m in gone.iter().rev() {
+                    app.delete_repo(m, &actor, true)?;
+                }
+                Ok(())
+            })
+            .await;
+            return Err(match undone {
+                Ok(()) => Error::Invalid(format!("made none of the three: {n} failed: {why}")),
+                Err(e) => Error::Invalid(format!(
+                    "{n} failed: {why}; and {} could not be deleted again: {}",
+                    made.join(" and "),
+                    told(e)
+                )),
+            });
+        }
+        made.push(n.clone());
+    }
+    Ok(Made {
+        to: format!("/r/{name}"),
+        said: format!("Made 3 repositories: {hosted}, {cache} and {name}. Install from {name}."),
+        open: "",
+        name: name.to_string(),
+    })
 }
 
 /// A new repository like `repo`: its format, kind, storage and settings

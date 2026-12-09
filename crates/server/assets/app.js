@@ -1016,6 +1016,153 @@
 
   // == lane n: new repository, search ==
 
+  // The new-repository page (#new-form): a question is open once those
+  // before it are answered; a format leaves out the kinds it has not, a
+  // kind the upstreams and the members of others; a picked upstream
+  // fills in its address and settings, the answers the name. What is
+  // hidden is disabled: not sent. The server drew the preset's answers.
+  document.addEventListener("DOMContentLoaded", function newRepo() {
+    var form = document.getElementById("new-form");
+    if (!form) return;
+    var one = function (s) { return form.querySelector(s); };
+    var all = function (s) { return Array.prototype.slice.call(form.querySelectorAll(s)); };
+    var name = one("#new-name");
+    var lastUp = null;
+    function shown(el) {
+      return !(el.parentElement && el.parentElement.closest("[hidden]"));
+    }
+    function picked(n) {
+      return all('[name="' + n + '"]:checked').filter(shown)[0] || null;
+    }
+    function off(sel, yes) {
+      var el = one(sel);
+      el.classList.toggle("off", yes);
+      if (yes) el.setAttribute("inert", "");
+      else el.removeAttribute("inert");
+    }
+    function refresh(prefill) {
+      var f = picked("format");
+      var fmt = f ? f.value : "";
+      var kinds = fmt ? (f.getAttribute("data-kinds") || "").split(" ") : [];
+      all("#new-kinds .choice").forEach(function (c) {
+        var ok = !fmt || kinds.indexOf(c.getAttribute("data-k")) >= 0;
+        c.hidden = !ok;
+        if (!ok) c.querySelector("input").checked = false;
+      });
+      var k = fmt ? picked("kind") : null;
+      var kind = k ? k.value : "";
+      var up = kind === "mirror" || kind === "proxy";
+      var grp = kind === "group";
+      off("#new-q2", !fmt);
+      off("#new-q3", !kind);
+      one("#new-q3-h").textContent = grp ? "Which repositories does it read, in order?" : "Which upstream?";
+      one("#new-q3-skip").hidden = kind !== "hosted";
+      all("#new-ups .tile").forEach(function (t) {
+        var ok = up && t.getAttribute("data-format") === fmt && t.getAttribute("data-kind") === kind;
+        t.hidden = !ok;
+        if (!ok) t.querySelector("input").checked = false;
+      });
+      var u = up ? picked("up") : null;
+      one("#new-addr").hidden = !u;
+      all("#new-addr [data-kind]").forEach(function (el) {
+        el.hidden = el.getAttribute("data-kind") !== kind;
+      });
+      all("#new-addr [data-deb]").forEach(function (el) {
+        el.hidden = !(fmt === "deb" && kind === "mirror");
+      });
+      var address = kind === "mirror" ? one("#new-source") : one("#new-upstream");
+      if (u && u !== lastUp) {
+        address.value = u.getAttribute("data-url") || "";
+        ["dists", "components", "architectures"].forEach(function (n) {
+          one("#new-" + n).value = u.getAttribute("data-" + n) || "";
+        });
+        if (!address.value) setTimeout(function () { address.focus(); });
+      }
+      lastUp = u;
+      // A group: the repositories of its format, and the two made with it.
+      one("#new-grp").hidden = !grp;
+      var members = 0;
+      all("#new-members .choice").forEach(function (c) {
+        var ok = c.getAttribute("data-format") === fmt;
+        c.hidden = !ok;
+        if (ok) members++;
+      });
+      one("#new-members-none").hidden = !grp || members > 0;
+      var registry = f ? f.getAttribute("data-registry") || "" : "";
+      var cache = f ? f.getAttribute("data-cache") || "" : "";
+      one("#new-team-on").hidden = !registry;
+      if (registry) {
+        one("#new-team-what").textContent = "team-" + fmt + " for your own packages, and " + cache +
+          ", a cache of " + registry + ". Yours come first.";
+      }
+      // What the format needs besides.
+      var needs = false;
+      all("#new-need > [data-need]").forEach(function (b) {
+        var ok = b.getAttribute("data-need") === fmt + " " + kind;
+        b.hidden = !ok;
+        if (ok) needs = true;
+      });
+      one("#new-need").hidden = !needs;
+      var answered = !!(fmt && kind && (!up || u && address.value.trim()));
+      off("#new-q4", !answered);
+      if (answered && prefill !== false && !name.dataset.touched) {
+        var n = u && u.getAttribute("data-name") || "";
+        if (!n) n = kind === "hosted" ? "team-" + fmt : kind === "group" ? fmt + "-all" : fmt + "-" + kind;
+        name.value = n;
+      }
+      one("#new-prev").textContent = name.value.trim() || "name";
+      all("input, textarea, select").forEach(function (i) {
+        if (i.type !== "hidden") i.disabled = !shown(i);
+      });
+      var filled = all("[data-must]").every(function (i) { return i.disabled || i.value.trim(); });
+      var create = one("#new-create");
+      create.disabled = !(answered && filled && name.value.trim());
+      var why = one("#new-why");
+      why.hidden = !create.disabled;
+      why.textContent = !answered ? "Answer the questions above first." :
+        !filled ? "Fill in what this format needs first." : "Give it a name first.";
+    }
+    form.addEventListener("change", function () { refresh(); });
+    form.addEventListener("input", function (ev) {
+      // A name typed is kept; one emptied is filled in again at the
+      // next answer, not while it is being typed.
+      if (ev.target === name) {
+        if (name.value.trim()) name.dataset.touched = "1";
+        else delete name.dataset.touched;
+        refresh(false);
+      } else {
+        refresh();
+      }
+    });
+    refresh();
+  });
+  // What a change made, said on the page it leads to (HX-Trigger
+  // "pkgpod-made" with an HX-Redirect): kept over the redirect, then
+  // toasted there, the drawer it names opened (as ?open= does).
+  document.addEventListener("pkgpod-made", function (ev) {
+    var d = ev.detail || {};
+    try {
+      sessionStorage.setItem("pkgpod-made", JSON.stringify({ text: d.text || "", open: d.open || "" }));
+    } catch (e) {
+      /* not kept: said nowhere */
+    }
+  });
+  document.addEventListener("DOMContentLoaded", function () {
+    var said = null;
+    try {
+      said = JSON.parse(sessionStorage.getItem("pkgpod-made") || "null");
+      sessionStorage.removeItem("pkgpod-made");
+    } catch (e) {
+      said = null;
+    }
+    var open = said && said.open || new URLSearchParams(location.search).get("open");
+    if (open) {
+      var b = document.querySelector('[data-drawer="' + CSS.escape(open) + '"]');
+      if (b) b.click();
+    }
+    if (said && said.text) toast(said.text);
+  });
+
   // == lane a: people, activity, server ==
 
   // == C3: settings ==

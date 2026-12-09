@@ -702,10 +702,10 @@ mod tests {
         );
     }
 
-    /// The settings form, and the new-repository form, set who may read
-    /// a repository with a select of public, internal and private (the
-    /// current one chosen), not a box; a save sets it, and a value that
-    /// is none of them is refused.
+    /// The settings form sets who may read a repository with a select of
+    /// public, internal and private (the current one chosen), not a box,
+    /// and the new-repository form with three choices; a save sets it,
+    /// and a value that is none of them is refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn visibility_surface_settings_form_has_a_visibility_select() {
         let d = tempfile::tempdir().unwrap();
@@ -752,9 +752,14 @@ mod tests {
             "<select name=\"visibility\"><option>public</option>\
              <option selected>internal</option><option>private</option>"
         );
+        // The new-repository page asks it as three choices, one chosen.
         let new = page("/new").await;
+        for v in ["public", "internal", "private"] {
+            let choice = format!("name=\"visibility\" value=\"{v}\"");
+            assert!(new.contains(&choice), "{v}: {new}");
+        }
         assert!(
-            select(&new).contains("<option selected>private</option>"),
+            new.contains("name=\"visibility\" value=\"internal\" checked"),
             "{new}"
         );
         let saved = save(&app, &sid, &csrf, "hello", "visibility=public").await;

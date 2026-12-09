@@ -798,7 +798,7 @@ fn console_login_pages_and_csrf() {
     let src = s.url("/web/");
     let dists = "noble\nfocal jammy: rockchip, amlogic\nresolute: internal-realtek";
     let mut choices = vec![
-        ("deb", "hosted", vec![("dists", dists)]),
+        ("deb", "hosted", vec![("dists", dists), ("sign", "false")]),
         (
             "deb",
             "mirror",

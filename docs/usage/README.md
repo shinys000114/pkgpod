@@ -1716,8 +1716,17 @@ order) followed as syncs run, and its contents (how many packages or
 members; a mirror's or a proxy's size). Copy on a row copies its
 address. On a server without repositories, server admins get four ways
 to start (`/new?preset=`); others are told nothing is shared yet.
-Server admins make new ones from its New repository page (a format and
-kind, a name, then the settings). Search finds
+Server admins make new ones from its New repository page (`/new`), in
+four questions: what it holds, where its packages come from (as the
+format allows), which upstream (a Debian archive, a public registry or
+another address) or which repositories a group reads, then its name
+and who may read it; what else the format needs (a deb repository's
+dists and signing key) is asked under them. Only what the answers set
+is sent; every other setting keeps its default, in Settings. A group
+of a format with a public registry can be made with the two it reads
+(Also make the two it reads, now): `team-<format>` for your own
+packages, a cache of the registry (`npmjs`, `pypi`, ...), and the
+group reading them in that order; all three or none. Search finds
 packages across repositories by part of their name, and a file by its
 sha256 (`sha256:` before it or not): each path of a repository you may
 read that held it, from which version and when, whether the current
