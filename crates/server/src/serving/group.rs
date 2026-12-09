@@ -1281,6 +1281,154 @@ fn tagged(mut r: Response, etag: &str) -> Response {
     r
 }
 
+/// Where a package a group is asked for would come from
+/// ([`which`]): the member, by its index in [`Which::members`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// This member has it (a proxy: keeps it, fetched before).
+    Has(usize),
+    /// This proxy keeps nothing of it: its upstream is asked when
+    /// someone installs it, and answers whether it has it.
+    Upstream(usize),
+    /// This proxy is offline and keeps nothing of it: the group fails.
+    Offline(usize),
+    /// No member has it.
+    NotFound,
+    /// The group blocks it.
+    Blocked,
+    /// The group holds it (a hosted member had it), or reserves it: never
+    /// from a proxy, and no hosted or mirror member has it now.
+    Held,
+    Reserved,
+}
+
+/// What [`which`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Which {
+    pub(crate) source: Source,
+    /// The members the group reads, in the order it asks them: their
+    /// names and kinds.
+    pub(crate) members: Vec<(String, Kind)>,
+    /// The members asked before the one found that have it not.
+    pub(crate) not: Vec<usize>,
+}
+
+/// The request path a package `name` of `format` is asked at, as a
+/// client asks for it, which [`GroupRules::key`] reads its name from:
+/// none for a format whose groups answer paths, not names (files, oci).
+fn name_rel(format: &str, name: &str) -> Option<Vec<String>> {
+    let parts = |s: &str| s.split('/').map(String::from).collect::<Vec<_>>();
+    let mut rel = match format {
+        "pypi" => vec!["simple".to_string(), name.to_string()],
+        "npm" => parts(name),
+        "cargo" => ["api", "v1", "crates", name].map(String::from).to_vec(),
+        "go" => {
+            let mut r = parts(name);
+            r.extend(["@v".to_string(), "list".to_string()]);
+            r
+        }
+        "maven" => {
+            let (g, a) = name.split_once(':')?;
+            let mut r = parts(&g.replace('.', "/"));
+            r.extend([a.to_string(), "maven-metadata.xml".to_string()]);
+            r
+        }
+        _ => return None,
+    };
+    rel.retain(|s| !s.is_empty());
+    Some(rel)
+}
+
+/// Whether group `g`'s format names packages, so that [`which`] can
+/// say where one would come from.
+pub(crate) fn names_packages(g: &pkgpod_engine::RepoInfo) -> bool {
+    name_rel(&g.format, "x").is_some() && rules(&g.format).is_some()
+}
+
+/// Where package `name` would come from through group `g`, as it
+/// answers a request for it ([`serve`]'s rule), asking no upstream: a
+/// proxy member says what it keeps, else that its upstream is asked.
+/// `None` where the format names no packages, or `name` is none.
+pub(crate) async fn which(
+    app: &Arc<App>,
+    g: &pkgpod_engine::RepoInfo,
+    name: &str,
+) -> Option<Which> {
+    let own = rules(&g.format)?;
+    let key = own.key(&name_rel(&g.format, name)?, false)?;
+    let (app2, g2) = (app.clone(), g.clone());
+    let ms: Vec<Served> = tokio::task::spawn_blocking(move || {
+        pkgpod_engine::read_members(&g2, |m, l| pinned(&app2, m, l), |s| &s.repo)
+    })
+    .await
+    .unwrap_or_default();
+    let c = Chooser::of(app, g, &ms);
+    let held = held(app, g, &ms, own.held_keys(&key.canon)).await;
+    let sought = Sought {
+        key: Some(&key.canon),
+        held,
+        pinned: false,
+    };
+    let mut probed = vec![None; ms.len()];
+    let mut out = Which {
+        source: Source::NotFound,
+        members: ms
+            .iter()
+            .map(|m| (m.repo.name.clone(), m.repo.kind))
+            .collect(),
+        not: vec![],
+    };
+    let mut looked_above = false;
+    out.source = loop {
+        match choose(&c.policy, &c.members, &sought, &probed) {
+            Step::Ask(i) => {
+                let m = &ms[i];
+                if m.repo.kind == Kind::Proxy && !looked_above {
+                    looked_above = true;
+                    if hosted_has_dir(app, &ms, own.above(&key.canon)).await {
+                        break Source::NotFound;
+                    }
+                }
+                let said = if m.repo.kind == Kind::Proxy {
+                    match crate::serving::proxy::kept_name(app, m, &key.exact).await {
+                        crate::serving::proxy::Kept::Has => Probe::Has,
+                        crate::serving::proxy::Kept::Not => Probe::Not,
+                        crate::serving::proxy::Kept::Unknown if m.repo.setting_bool("offline") => {
+                            break Source::Offline(i);
+                        }
+                        crate::serving::proxy::Kept::Unknown => break Source::Upstream(i),
+                    }
+                } else {
+                    let (app2, m2, key2) = (app.clone(), m.clone(), key.exact.clone());
+                    let pin = mirror_pin(g, m).is_some();
+                    let has = tokio::task::spawn_blocking(move || has(&app2, &m2, &key2, pin))
+                        .await
+                        .unwrap_or(false);
+                    if has { Probe::Has } else { Probe::Not }
+                };
+                if said == Probe::Not {
+                    out.not.push(i);
+                }
+                probed[i] = Some(said);
+            }
+            Step::Done(Choice::Member(i)) => break Source::Has(i),
+            Step::Done(Choice::Failed(i)) => break Source::Offline(i),
+            Step::Done(Choice::NotFound) => break Source::NotFound,
+            Step::Done(Choice::Blocked) => break Source::Blocked,
+            Step::Done(Choice::Kept(why)) => {
+                if hosted_has_dir(app, &ms, own.enclosing(&key.canon)).await {
+                    break Source::NotFound;
+                }
+                break match why {
+                    pkgpod_proto::group::Why::Held => Source::Held,
+                    pkgpod_proto::group::Why::Reserved => Source::Reserved,
+                };
+            }
+        }
+    };
+    Some(out)
+}
+
 /// Checks the members of a group as `who` makes or changes it, its
 /// members read as the engine stores the list: who may add which. A
 /// member `who` may not read is refused as one there is not, before

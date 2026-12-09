@@ -37,7 +37,11 @@ impl Host for App {
         &self,
         repo: i64,
     ) -> Result<(i64, Arc<dyn fetch::Upstream>, Vec<fetch::Fallback>), fetch::Fault> {
-        self.oci_upstreams.of(self, repo)
+        let up = self.oci_upstreams.of(self, repo)?;
+        // Whether it is offline, read here, off the request's thread,
+        // for the lookup that follows.
+        proxy::read_offline(self, repo);
+        Ok(up)
     }
 
     fn cached(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, pkgpod_proto::Failed> {
@@ -47,7 +51,11 @@ impl Host for App {
     fn lookup(&self, want: fetch::Want) -> BoxFuture<'_, fetch::Answer> {
         // A blob is sent on as it comes, and a manifest by digest read
         // whole into memory: neither is read from the store after.
-        Box::pin(self.fetch.lookup_as(want, crate::fetch::Ends::Checked))
+        let (name, offline) = self.upstreams.offline(want.key.repo);
+        Box::pin(async move {
+            let ends = crate::fetch::Ends::Checked;
+            proxy::ask(self, name.as_deref(), want, ends, offline).await
+        })
     }
 
     fn serve_blob(

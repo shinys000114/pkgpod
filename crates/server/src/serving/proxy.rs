@@ -44,6 +44,7 @@ use pkgpod_proto::group::Names;
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
+use crate::serving::health::{self, Cause, Event, Outcome};
 use crate::serving::{At, percent_encode, status};
 use crate::{App, Error, Result, Served};
 
@@ -168,6 +169,9 @@ impl ProxyCx for Cx<'_> {
                 }
                 _ => {}
             }
+            if self.up.offline {
+                return None;
+            }
             let from = fetch::From::Url(from_of(self.up, &a).ok()?);
             let key = Key::get(self.r.id, self.up.generation, a.path);
             let bytes = self.app.fetch.side(key, from, None, max).await.ok()??;
@@ -198,6 +202,8 @@ struct Upstream {
     /// Its format, whose key of a name its `names` compare (none: a
     /// name as it is).
     format: Option<Arc<dyn pkgpod_engine::Format>>,
+    /// Its upstream is not asked at all: only what is kept is served.
+    offline: bool,
 }
 
 impl Upstream {
@@ -236,6 +242,7 @@ impl Upstream {
             ttl: n("metadata_minutes", 30) * 60,
             names: Names::of(r, &|n| format.as_ref().and_then(|f| f.name_key(n))),
             format,
+            offline: r.setting_bool("offline"),
         })
     }
 
@@ -341,6 +348,18 @@ pub(crate) fn tell(marks: &Marks, repo: &str, kind: Failure, now: i64) -> Option
 /// again, with how many of its kind were not logged since the last.
 /// An OCI proxy's are logged here too.
 pub(crate) fn log_failed(repo: &str, kind: Failure, why: &str) {
+    // Not asked, as it is offline: no failure of its upstream.
+    if why.contains(OFFLINE) {
+        return;
+    }
+    if let Some(cause) = Cause::of(kind, why) {
+        let mut m = causes().lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        m.retain(|_, (_, at)| {
+            now.duration_since(*at) < std::time::Duration::from_secs(QUIET_SECS as u64)
+        });
+        m.insert(repo.to_string(), (cause, now));
+    }
     let Some(untold) = tell(failing(), repo, kind, pkgpod_base::now()) else {
         return;
     };
@@ -353,6 +372,100 @@ pub(crate) fn log_failed(repo: &str, kind: Failure, why: &str) {
         why.escape_debug()
     );
 }
+
+/// Why each proxy's upstream failed last, and when, as [`log_failed`]
+/// was told it (by proxy name, for a minute): what [`ask`] reads where
+/// what is kept is served for want of the upstream's answer.
+type Causes = Mutex<HashMap<String, (Cause, std::time::Instant)>>;
+
+fn causes() -> &'static Causes {
+    static C: OnceLock<Causes> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Why proxy `repo`'s upstream failed, as [`log_failed`] was told it
+/// since `since`.
+fn cause_since(repo: &str, since: std::time::Instant) -> Option<Cause> {
+    let m = causes().lock().unwrap_or_else(|e| e.into_inner());
+    m.get(repo).filter(|(_, at)| *at >= since).map(|(c, _)| *c)
+}
+
+/// What a proxy that is offline answers where nothing is kept: its
+/// upstream is not asked.
+pub(crate) const OFFLINE: &str = "offline: its upstream is not asked";
+
+/// The answer to `want`, of proxy `name` (where known), as the fetch
+/// coordinator gives it (a file's follower ending as `ends` says), told
+/// to the proxy's upstream health ([`crate::serving::health`]). Where
+/// the proxy is `offline`, its upstream is never asked: what is kept
+/// answers, however old; nothing kept fails, as an upstream that could
+/// not be asked does ([`OFFLINE`]).
+pub(crate) async fn ask(
+    app: &App,
+    name: Option<&str>,
+    want: Want,
+    ends: crate::fetch::Ends,
+    offline: bool,
+) -> Answer {
+    let (repo, generation, path) = (want.key.repo, want.key.generation, want.key.path.clone());
+    let t0 = pkgpod_base::now();
+    let asks = !health::kept_answers(&want, t0);
+    if offline {
+        let a = match want.have.clone() {
+            Some(row) if row.kind == CacheKind::Miss => Answer::Missing,
+            Some(row) if !asks => Answer::Fresh(row),
+            Some(row) => Answer::Stale(row),
+            None => Answer::Failed(Fault::Upstream(Failure::Nowhere, OFFLINE.into())),
+        };
+        if matches!(a, Answer::Failed(_)) {
+            let e = Event::Offline(Outcome::Offline { status: 502 });
+            app.upstreams.note(repo, generation, &path, e, t0);
+        }
+        return a;
+    }
+    let started = std::time::Instant::now();
+    let a = app.fetch.lookup_as(want, ends).await;
+    let known = app.upstreams.state(repo);
+    // What is kept, served for want of an answer: the failure the log
+    // was told meanwhile; else no answer in time, where it was waited
+    // for; else the one before (it is quiet).
+    let hint = name
+        .and_then(|n| cause_since(n, started))
+        .or_else(|| (started.elapsed() >= STALE_WAIT).then_some(Cause::TimedOut))
+        .or(known.cause);
+    let e = health::event(&a, asks, t0, known.failing_since, hint);
+    app.upstreams
+        .note(repo, generation, &path, e, pkgpod_base::now());
+    a
+}
+
+/// Reads whether proxy `repo` is offline, with its name, for the
+/// lookups that follow ([`crate::serving::health::Health::offline`]):
+/// an OCI proxy's, whose lookups are not told its settings. Blocks.
+pub(crate) fn read_offline(app: &App, repo: i64) {
+    let row: Option<(String, String)> = app
+        .db
+        .read(|c| {
+            use rusqlite::OptionalExtension;
+            c.query_row(
+                "SELECT name, settings FROM repos WHERE id = ?1",
+                [repo],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten();
+    if let Some((name, settings)) = row {
+        let v: Value = serde_json::from_str(&settings).unwrap_or_default();
+        let offline = v["offline"].as_bool().unwrap_or(false);
+        app.upstreams.set_offline(repo, name, offline);
+    }
+}
+
+/// About as long as the coordinator waits for the upstream before it
+/// serves what is kept.
+const STALE_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Logs that proxy `repo`'s answer of a file it sent as it came from
 /// its upstream ended before its end, as `why` says (which names the
@@ -387,6 +500,12 @@ pub(crate) fn answer_cut(repo: &str, why: &str, left: bool) {
 /// shown ([`crate::serving::sees_upstream`]); why is logged
 /// ([`log_failed`]).
 pub(crate) fn upstream_failed(repo: &str, kind: Failure, why: &str) -> Response {
+    if why.contains(OFFLINE) {
+        return text(
+            StatusCode::BAD_GATEWAY,
+            format!("{repo} is offline: its upstream is not asked, and this is not kept here"),
+        );
+    }
     log_failed(repo, kind, why);
     text(
         StatusCode::BAD_GATEWAY,
@@ -453,6 +572,7 @@ impl From<Fault> for Failed {
 pub(crate) fn forget_all(app: &App, repo: &str) -> Result<usize> {
     let r = app.engine.repo(repo)?;
     app.fetch.abort_repo(r.id, app.engine.upstream_gen(r.id)?);
+    app.upstreams.forget(r.id);
     let paths: Vec<String> = app
         .engine
         .cache_list(repo, "", i64::MAX as usize)?
@@ -545,7 +665,15 @@ async fn get(
     let key = Key::get(r.id, up.generation, a.path.clone());
     let mut want = want_of(r, up, a, key, kept_row(app, r, &a.path).await?)?;
     want.fallbacks = super::fallback::of(app, r, up.generation, &up.fallbacks, a);
-    match app.fetch.lookup(want).await {
+    match ask(
+        app,
+        Some(&r.name),
+        want,
+        crate::fetch::Ends::Stored,
+        up.offline,
+    )
+    .await
+    {
         Answer::Fresh(row) | Answer::Stale(row) => Ok(Got::Row(Box::new(row))),
         Answer::Stream(f) => Ok(Got::Row(Box::new(whole(a, f).await?))),
         Answer::Missing => Ok(Got::Missing),
@@ -646,6 +774,63 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
         Ok(Got::Row(_)) => Has::Yes,
         Ok(Got::Missing | Got::Moved(_)) => Has::No,
         Err(e) => Has::Failed(e.to_string()),
+    }
+}
+
+/// What a proxy keeps of a package, asked of no upstream (a group's
+/// "where would it come from", [`kept_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Its upstream had it when last asked: its metadata is kept.
+    Has,
+    /// Its upstream has it not, as last asked, or it is never asked
+    /// for it (excluded, not included).
+    Not,
+    /// Nothing kept of it: its upstream is asked when someone installs
+    /// it.
+    Unknown,
+}
+
+/// What proxy member `m` keeps of package `name` (as a group names it),
+/// read from its cache alone: the metadata [`has_name`] reads, never
+/// asked of its upstream here.
+pub(crate) async fn kept_name(app: &Arc<App>, m: &Served, name: &str) -> Kept {
+    let own = rules(&m.repo.format);
+    let (Some(path), Some(name)) = (
+        own.and_then(|x| x.name_doc(name)),
+        own.and_then(|x| x.proxy_name(name)),
+    ) else {
+        return Kept::Not;
+    };
+    let format = app.engine.format(&m.repo.format).ok().cloned();
+    let key_of = |n: &str| format.as_ref().and_then(|f| f.name_key(n));
+    let key = key_of(&name);
+    if !Names::of(&m.repo, &key_of).asks(key.as_deref().unwrap_or(&name)) {
+        return Kept::Not;
+    }
+    match kept_row(app, &m.repo, &path).await {
+        Ok(Some(row)) if row.kind == CacheKind::Miss => Kept::Not,
+        Ok(Some(_)) => Kept::Has,
+        _ => Kept::Unknown,
+    }
+}
+
+/// The host proxy `r` fetches from, as its upstream setting names it
+/// (with its port where that is not its scheme's): what its pages say
+/// to those who may see it ([`crate::serving::sees_upstream`]).
+pub(crate) fn upstream_host(r: &RepoInfo) -> String {
+    let at = match Address::parse(
+        r.setting_str("upstream"),
+        Use::ProxyUpstream { format: &r.format },
+    ) {
+        Ok(Address::Http(a)) => a,
+        Ok(Address::Registry(a)) => a.root().clone(),
+        _ => return String::new(),
+    };
+    let usual = if at.secure() { 443 } else { 80 };
+    match at.port() {
+        p if p == usual => at.host().to_string(),
+        p => format!("{}:{p}", at.host()),
     }
 }
 
@@ -911,7 +1096,15 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ok(w) => w,
         Err(e) => return e.answer(&r.name),
     };
-    match app.fetch.lookup(want).await {
+    match ask(
+        &app,
+        Some(&r.name),
+        want,
+        crate::fetch::Ends::Stored,
+        up.offline,
+    )
+    .await
+    {
         Answer::Fresh(row) | Answer::Stale(row) => files_kept(&app, &r, &a, row, req).await,
         Answer::Stream(f) if head && !kept => files_head(&f),
         // A kept file's HEAD, changed upstream: answered once it is kept
@@ -1807,6 +2000,7 @@ pub(crate) mod tests {
             ttl: 60,
             names: Names::default(),
             format: None,
+            offline: false,
         };
         let r = proxy_repo(&app, "snap", "maven", "http://127.0.0.1:9/");
         let snap = "org/acme/up/1.0-SNAPSHOT";
@@ -1985,6 +2179,7 @@ pub(crate) mod tests {
             ttl: 60,
             names: Names::default(),
             format: None,
+            offline: false,
         };
         let asked = |kind| Asked {
             path: "a".into(),
@@ -2094,6 +2289,7 @@ pub(crate) mod tests {
                 exclude: v(&["example.com/internal/*", "corp.example/x"]),
             },
             format: None,
+            offline: false,
         };
         assert!(up.excluded("example.com/internal/tool") && up.excluded("corp.example/x"));
         assert!(!up.excluded("corp.example/xy") && !up.excluded("example.com/greet"));
@@ -2119,6 +2315,7 @@ pub(crate) mod tests {
             ttl: 0,
             names,
             format,
+            offline: false,
         };
         for (name, asked) in [
             ("acme-tools", true),
@@ -3376,5 +3573,56 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(log.of("fleft: ").len(), 1);
+    }
+
+    /// An upstream that refuses the connection is told as failing, with
+    /// its cause in plain words and the request kept; offline, it is
+    /// never asked, and a name not kept fails in its own words.
+    #[tokio::test]
+    async fn upstream_health_and_offline() {
+        use crate::serving::health::{Cause, Outcome};
+        let (_d, app) = app();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let r = proxy_repo(&app, "down", "pypi", &format!("http://127.0.0.1:{port}/"));
+        let m = app.served("down").unwrap();
+        assert!(matches!(has_name(&app, &m, "hello").await, Has::Failed(_)));
+        let st = app.upstreams.state(r.id);
+        assert!(st.failing_since.is_some());
+        assert_eq!((st.failures, st.total), (1, 1));
+        assert_eq!(st.cause, Some(Cause::Refused));
+        let asked = app.upstreams.requests(r.id);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "simple/hello/");
+        assert_eq!(
+            asked[0].outcome,
+            Outcome::Failed {
+                cause: Cause::Refused,
+                status: 502
+            }
+        );
+        // What is kept answers what it asks no upstream for.
+        assert_eq!(kept_name(&app, &m, "hello").await, Kept::Unknown);
+        app.engine
+            .update_settings("down", &json!({"offline": true}))
+            .unwrap();
+        let m = app.served("down").unwrap();
+        match has_name(&app, &m, "hello").await {
+            Has::Failed(why) => assert!(why.contains(OFFLINE), "{why}"),
+            _ => panic!("not failed"),
+        }
+        let st = app.upstreams.state(r.id);
+        assert_eq!((st.failures, st.total), (1, 1), "offline is no failure");
+        assert_eq!(
+            app.upstreams.requests(r.id)[0].outcome,
+            Outcome::Offline { status: 502 }
+        );
+        let resp = upstream_failed("down", Failure::Nowhere, OFFLINE);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        // Its upstream changed: nothing known of the new one.
+        forget_all(&app, "down").unwrap();
+        assert_eq!(app.upstreams.state(r.id).failing_since, None);
     }
 }

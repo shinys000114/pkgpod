@@ -1,0 +1,14 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A proxy's Requests tab (RequestsPart): its last requests to its
+   upstream, kept in memory since the server started. #}
+<div id="requests">
+  <p class="greyline">The last 100 requests to {{ upstream }}, kept in memory: a restart forgets them.</p>
+  {% if rows.is_empty() %}<p class="empty-hint">No requests since the server started.</p>{% else %}
+  <table class="table">
+    <thead><tr><th>Time</th><th>Asked {{ upstream }} for</th><th>Result</th></tr></thead>
+    <tbody>{% for r in rows %}<tr>
+      <td>{{ r.at }}</td><td><code>{{ r.path }}</code></td>
+      <td><span class="state{% if !r.state.is_empty() %} {{ r.state }}{% endif %}">{{ r.result }}</span>{% if !r.sub.is_empty() %}<span class="sub">{{ r.sub }}</span>{% endif %}</td>
+    </tr>{% endfor %}</tbody>
+  </table>{% endif %}
+</div>

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A proxy's page: its numbers (its upstream to who may see it, what
-//! it keeps) and its tabs.
+//! A proxy's page: what it is a cache of (its upstream's host to who
+//! may see it, [`crate::serving::sees_upstream`]), whether its upstream
+//! answers (its health, kept in memory: [`crate::serving::health`]),
+//! and its tabs: the packages it keeps, its last requests to its
+//! upstream, its settings.
 
 use pkgpod_engine::RepoInfo;
+
+use crate::serving::health::{Entry, Outcome};
 
 use super::*;
 
@@ -12,14 +17,38 @@ use super::*;
 pub(crate) struct RepoProxyPage {
     pub(crate) s: Shell,
     pub(crate) h: RepoHead,
+    /// What it is, in a sentence or two.
+    pub(crate) what: String,
+    /// What it keeps, and how much it is used.
+    pub(crate) meta: String,
+    pub(crate) can_admin: bool,
+    pub(crate) offline: bool,
+    /// Its upstream's host, to who may see it (empty: "the upstream").
+    pub(crate) upstream: String,
+    /// Since when its upstream fails, and why (none: it does not).
+    pub(crate) failing: Option<Failing>,
+    /// The viewer sees its requests (the Requests tab).
+    pub(crate) sees: bool,
+    /// The viewer may change who has access (its Access part).
+    pub(crate) access: bool,
 }
 
-/// A proxy's tabs: what it keeps, how to use it, its settings.
+/// A failing upstream, in words.
+pub(crate) struct Failing {
+    /// "12:41".
+    pub(crate) since: String,
+    /// "timed out, 37 requests".
+    pub(crate) why: String,
+}
+
+/// A proxy's tabs: the packages it keeps, its requests to its upstream
+/// (to who may see it: see [`proxy_page`]), its settings; and who has
+/// access, linked beside them.
 pub(crate) fn proxy_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     let n = &r.name;
     let mut v = vec![
-        tab("cache", "Cache", format!("/r/{n}/cache")),
-        tab("use", "How to use", format!("/r/{n}/use")),
+        tab("cache", "Packages", format!("/r/{n}/cache")),
+        tab("requests", "Requests", format!("/r/{n}/requests")),
         tab("settings", "Settings", format!("/r/{n}/settings")),
     ];
     if can_admin {
@@ -28,14 +57,493 @@ pub(crate) fn proxy_tabs(r: &RepoInfo, can_admin: bool) -> Vec<TabLink> {
     v
 }
 
-/// A proxy's numbers: where it fetches from to who may see that
-/// ([`crate::serving::sees_upstream`]), and how much it keeps.
-pub(crate) fn proxy_stats(app: &App, c: &Caller, r: &RepoInfo) -> Vec<Stat> {
-    let mut stats = Vec::new();
-    if crate::serving::sees_upstream(app, c, r) {
-        stats.push(stat("Upstream", r.setting_str("upstream").to_string(), ""));
+/// A proxy's numbers: none, as its page says them in words
+/// ([`proxy_page`]).
+pub(crate) fn proxy_stats(_app: &App, _c: &Caller, _r: &RepoInfo) -> Vec<Stat> {
+    vec![]
+}
+
+/// Who may read repository `r`, in a sentence, as its visibility is
+/// enforced.
+pub(crate) fn who_reads(app: &App, r: &RepoInfo) -> &'static str {
+    match crate::serving::visibility(app, r).as_str() {
+        "public" => "Anyone can read it, without logging in.",
+        "internal" => "Anyone with an account can read it.",
+        _ => "Only those given access can read it.",
     }
-    let (files, _) = app.engine.cache_size(&r.name).unwrap_or_default();
-    stats.push(stat("Cached", crate::serving::human(files), ""));
-    stats
+}
+
+/// `n` with its thousands separated: 3,412.
+pub(crate) fn with_commas(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Time `t` on the server's clock, as a notice says since when: its
+/// hour and minute where that is today, with its day before.
+pub(crate) fn clock_words(t: i64, now: i64) -> String {
+    let w = when(Some(t));
+    match (w.split_once(' '), when(Some(now)).split_once(' ')) {
+        (Some((d, hm)), Some((today, _))) if d == today => hm.to_string(),
+        _ => w,
+    }
+}
+
+/// "1 request", "37 requests".
+fn requests_words(n: u64) -> String {
+    match n {
+        1 => "1 request".into(),
+        n => format!("{} requests", with_commas(n)),
+    }
+}
+
+/// Proxy `r`'s upstream failing, as its health says, at `now` (none:
+/// it answers, or it is offline, not asked).
+pub(crate) fn failing_of(app: &App, r: &RepoInfo, now: i64) -> Option<Failing> {
+    if r.setting_bool("offline") {
+        return None;
+    }
+    let st = app.upstreams.state(r.id);
+    let since = st.failing_since?;
+    let cause = st.cause.map_or("no answer".to_string(), |c| c.words());
+    Some(Failing {
+        since: clock_words(since, now),
+        why: format!("{cause}, {}", requests_words(st.failures)),
+    })
+}
+
+/// Proxy `r`'s page, its head `h` drawn for `c`. Blocking.
+pub(crate) fn proxy_page(
+    app: &App,
+    c: &Caller,
+    s: Shell,
+    mut h: RepoHead,
+    r: &RepoInfo,
+) -> Response {
+    let now = pkgpod_base::now();
+    let role = crate::serving::role(app, c, r);
+    let sees = crate::serving::sees_upstream(app, c, r);
+    let upstream = match sees {
+        true => crate::serving::proxy::upstream_host(r),
+        false => String::new(),
+    };
+    // Its requests name what was asked of its upstream: to who may see
+    // the upstream.
+    if !sees {
+        h.tabs.retain(|t| t.id != "requests");
+        if h.active == "requests" {
+            h.active = "cache".into();
+            h.active_part = format!("/r/{}/cache", r.name);
+        }
+    }
+    let access = h.tabs.iter().any(|t| t.id == "access");
+    let (n, bytes, _) = app
+        .engine
+        .cache_counts()
+        .ok()
+        .and_then(|m| m.get(&r.name).copied())
+        .unwrap_or_default();
+    let downloads = crate::serving::stats::total(app, &r.name, 30, None).unwrap_or(0);
+    let files = match n {
+        1 => "1 file kept".to_string(),
+        n => format!("{} files kept", with_commas(n)),
+    };
+    let meta = format!(
+        "{files}, {}, {} download{} in 30 days",
+        crate::serving::human(bytes),
+        with_commas(downloads as u64),
+        if downloads == 1 { "" } else { "s" }
+    );
+    let of = match upstream.as_str() {
+        "" => "a public registry",
+        host => host,
+    };
+    let what = format!(
+        "A cache of {of}. Packages are fetched the first time someone asks, then kept here. {}",
+        who_reads(app, r)
+    );
+    render(&RepoProxyPage {
+        s,
+        what,
+        meta,
+        can_admin: role == Some(Role::Admin),
+        offline: r.setting_bool("offline"),
+        upstream,
+        failing: failing_of(app, r, now),
+        sees,
+        access,
+        h,
+    })
+}
+
+// ---- Packages: what it keeps ----
+
+#[derive(Template)]
+#[template(path = "cache.html")]
+pub(crate) struct CachePart {
+    pub(crate) repo: String,
+    /// A path as the format's clients ask for one, for the fetch box
+    /// (none: the format's proxy cannot prefetch, an image's).
+    pub(crate) example: &'static str,
+    pub(crate) q: String,
+    pub(crate) can_write: bool,
+    pub(crate) total: String,
+    pub(crate) pkgs: Vec<CachePkg>,
+    /// What a change did, or why it failed (`bad`).
+    pub(crate) note: String,
+    pub(crate) bad: bool,
+}
+
+/// A package it keeps files of.
+pub(crate) struct CachePkg {
+    pub(crate) name: String,
+    /// Its versions kept, in the order first seen.
+    pub(crate) versions: String,
+    pub(crate) size: String,
+    pub(crate) used: String,
+    /// One of its files is pinned (kept over the size limit).
+    pub(crate) pinned: bool,
+    /// Its files' paths, a line each: what a change of it sends.
+    pub(crate) paths: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct CacheQ {
+    #[serde(default)]
+    pub(crate) q: String,
+}
+
+pub(crate) async fn cache_part(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Query(q): Query<CacheQ>,
+) -> Response {
+    cache_view(&app, &v, repo, q.q, String::new(), false)
+}
+
+/// The packages cache rows `rows` keep files of, by name (a file of
+/// none, by its path), the most recently used first, at `now`.
+fn packages_of(rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<CachePkg> {
+    struct P {
+        name: String,
+        versions: Vec<String>,
+        size: u64,
+        used: i64,
+        pinned: bool,
+        paths: Vec<String>,
+    }
+    let mut out: Vec<P> = Vec::new();
+    for c in rows
+        .into_iter()
+        .filter(|c| c.kind == pkgpod_engine::cache::CacheKind::File)
+    {
+        let name = match c.name.as_str() {
+            "" => c.path.clone(),
+            n => n.to_string(),
+        };
+        let i = match out.iter().position(|p| p.name == name) {
+            Some(i) => i,
+            None => {
+                out.push(P {
+                    name,
+                    versions: vec![],
+                    size: 0,
+                    used: 0,
+                    pinned: false,
+                    paths: vec![],
+                });
+                out.len() - 1
+            }
+        };
+        let p = &mut out[i];
+        if !c.version.is_empty() && !p.versions.contains(&c.version) {
+            p.versions.push(c.version.clone());
+        }
+        p.size += c.size;
+        p.used = p.used.max(c.used);
+        p.pinned |= c.pinned;
+        p.paths.push(c.path);
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.used));
+    out.into_iter()
+        .map(|p| {
+            let versions = match p.versions.len() {
+                n if n > 6 => format!("{} and {} more", p.versions[..5].join(", "), n - 5),
+                _ => p.versions.join(", "),
+            };
+            CachePkg {
+                name: p.name,
+                versions,
+                size: crate::serving::human(p.size),
+                used: since(p.used, now),
+                pinned: p.pinned,
+                paths: p.paths.join("\n"),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn cache_view(
+    app: &App,
+    v: &Viewer,
+    repo: String,
+    q: String,
+    note: String,
+    bad: bool,
+) -> Response {
+    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
+        Ok(r) => r,
+        Err(e) => return err_part(e),
+    };
+    let (files, _) = app.engine.cache_size(&repo).unwrap_or_default();
+    // A package's name or a path, anywhere in it.
+    let want = q.trim().to_lowercase();
+    let limit = if want.is_empty() { 500 } else { 5000 };
+    let rows = app
+        .engine
+        .cache_list(&repo, "", limit)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| {
+            want.is_empty()
+                || c.name.to_lowercase().contains(&want)
+                || c.path.to_lowercase().contains(&want)
+        })
+        .collect();
+    render(&CachePart {
+        example: match r.format.as_str() {
+            "go" => "example.com/mod/@v/v1.2.3.zip",
+            "npm" => "lodash/-/lodash-4.17.21.tgz",
+            "pypi" => "simple/requests/",
+            "cargo" => "api/v1/crates/serde/1.0.0/download",
+            "maven" => "org/example/lib/1.0/lib-1.0.jar",
+            "oci" => "",
+            _ => "images/latest/disk.qcow2",
+        },
+        can_write: crate::serving::role(app, &v.caller, &r) >= Some(Role::Write),
+        total: crate::serving::human(files),
+        pkgs: packages_of(rows, pkgpod_base::now()),
+        repo,
+        q,
+        note,
+        bad,
+    })
+}
+
+pub(crate) async fn cache_change(
+    State(app): St,
+    v: Viewer,
+    Path((repo, action)): Path<(String, String)>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let paths: Vec<String> = form
+        .iter()
+        .filter(|(k, _)| k == "path")
+        .flat_map(|(_, p)| p.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let res = api::cache_change(
+        State(app.clone()),
+        v.who(),
+        Path((repo.clone(), action.clone())),
+        Json(api::CacheReq { paths }),
+    )
+    .await;
+    if action == "forget-lists" {
+        // Said in a toast: the tab shown stays as it is.
+        let (mut r, said) = match res {
+            Ok(Json(r)) => {
+                let said = match r["changed"].as_u64().unwrap_or(0) {
+                    1 => "Forgot 1 cached list; kept files stay.".to_string(),
+                    n => format!("Forgot {n} cached lists; kept files stay."),
+                };
+                (msg(true, said.clone()), said)
+            }
+            Err(e) => {
+                let said = told(e);
+                (msg(false, said.clone()), said)
+            }
+        };
+        let trigger = json!({ "pkgpod-toast": said }).to_string();
+        if let Ok(h) = HeaderValue::from_str(&trigger) {
+            r.headers_mut().insert("HX-Trigger", h);
+        }
+        return r;
+    }
+    let (note, bad) = match res {
+        Ok(Json(r)) => match r.as_array() {
+            Some(a) => (
+                a.iter()
+                    .map(|x| format!("{}: {}", s(&x["path"]), s(&x["state"])))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                false,
+            ),
+            None => {
+                let n = r["changed"].as_u64().unwrap_or(0);
+                let files = if n == 1 { "file" } else { "files" };
+                let done = match action.as_str() {
+                    "pin" => "pinned",
+                    "unpin" => "unpinned",
+                    _ => "removed from the cache",
+                };
+                (format!("{n} {files} {done}."), false)
+            }
+        },
+        // Said in the part, which the answer replaces: one line in its
+        // place would leave no list and no form to try again.
+        Err(e) => (told(e), true),
+    };
+    cache_view(&app, &v, repo, String::new(), note, bad)
+}
+
+// ---- Requests: its last requests to its upstream ----
+
+#[derive(Template)]
+#[template(path = "proxy_requests.html")]
+pub(crate) struct RequestsPart {
+    /// Who was asked: its upstream's host.
+    pub(crate) upstream: String,
+    pub(crate) rows: Vec<RequestRow>,
+}
+
+pub(crate) struct RequestRow {
+    pub(crate) at: String,
+    pub(crate) path: String,
+    /// ok, warn, bad; empty: none.
+    pub(crate) state: &'static str,
+    pub(crate) result: String,
+    /// What the client got, where that is not what was fetched.
+    pub(crate) sub: String,
+}
+
+/// Request `e` as a row, at `now`.
+fn request_row(e: &Entry, now: i64) -> RequestRow {
+    let kept = "Client got 502; nothing kept for this name";
+    let (state, result, sub) = match &e.outcome {
+        Outcome::Fetched(Some(n)) => (
+            "ok",
+            format!("Fetched, {}", crate::serving::human(*n)),
+            String::new(),
+        ),
+        Outcome::Fetched(None) => ("ok", "Fetched".to_string(), String::new()),
+        Outcome::NotThere => ("", "Not there".to_string(), "Client got 404".to_string()),
+        Outcome::Moved => ("", "Moved elsewhere".to_string(), String::new()),
+        Outcome::Kept { cause, kept_at } => (
+            "warn",
+            format!(
+                "{}; served what was kept at {}",
+                cause.sentence(),
+                clock_words(*kept_at, now)
+            ),
+            String::new(),
+        ),
+        Outcome::Failed { cause, status } => (
+            "bad",
+            cause.sentence(),
+            kept.replace("502", &status.to_string()),
+        ),
+        Outcome::Offline { status } => (
+            "warn",
+            "Not asked: offline".to_string(),
+            kept.replace("502", &status.to_string()),
+        ),
+    };
+    RequestRow {
+        at: clock_words(e.at, now),
+        path: e.path.clone(),
+        state,
+        result,
+        sub,
+    }
+}
+
+/// A proxy's last requests to its upstream, to who may see its
+/// upstream ([`crate::serving::sees_upstream`]): what they asked names
+/// it.
+pub(crate) async fn requests_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
+    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
+        Ok(r) => r,
+        Err(e) => return err_part(e),
+    };
+    if r.kind != Kind::Proxy {
+        return err_part(Error::Invalid(format!("{repo} is not a proxy")));
+    }
+    if !crate::serving::sees_upstream(&app, &v.caller, &r) {
+        return err_part(Error::Forbidden(
+            "its requests are shown to those who may see its upstream".into(),
+        ));
+    }
+    let now = pkgpod_base::now();
+    let host = crate::serving::proxy::upstream_host(&r);
+    render(&RequestsPart {
+        upstream: match host.as_str() {
+            "" => "the upstream".into(),
+            _ => host,
+        },
+        rows: app
+            .upstreams
+            .requests(r.id)
+            .iter()
+            .map(|e| request_row(e, now))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_in_words() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(3412), "3,412");
+        assert_eq!(with_commas(1234567), "1,234,567");
+        assert_eq!(requests_words(1), "1 request");
+        assert_eq!(requests_words(37), "37 requests");
+    }
+
+    /// The files a proxy keeps, by package: their versions, size and
+    /// paths; its lists are none.
+    #[test]
+    fn packages_kept_by_name() {
+        use pkgpod_engine::cache::{CacheKind, CacheRow};
+        let row = |path: &str, kind, name: &str, version: &str, used| CacheRow {
+            path: path.into(),
+            kind,
+            sha256: None,
+            size: 10,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: used,
+            used,
+            pinned: false,
+            name: name.into(),
+            version: version.into(),
+        };
+        let rows = vec![
+            row("simple/hello/", CacheKind::Meta, "hello", "", 50),
+            row("f/hello-1.0.tar.gz", CacheKind::File, "hello", "1.0", 10),
+            row("f/hello-2.0.tar.gz", CacheKind::File, "hello", "2.0", 30),
+            row("f/acme-1.0.tar.gz", CacheKind::File, "acme", "1.0", 20),
+            row("loose.bin", CacheKind::File, "", "", 5),
+        ];
+        let p = packages_of(rows, 100);
+        let names: Vec<&str> = p.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["hello", "acme", "loose.bin"]);
+        assert_eq!(p[0].versions, "1.0, 2.0");
+        assert_eq!(p[0].size, crate::serving::human(20));
+        assert_eq!(p[0].paths, "f/hello-1.0.tar.gz\nf/hello-2.0.tar.gz");
+        assert_eq!(p[0].used, "1 min ago");
+    }
 }

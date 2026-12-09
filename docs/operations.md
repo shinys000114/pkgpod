@@ -1790,7 +1790,11 @@ What the server guards by itself is under [Disk space](#disk-space),
   compare has none);
 - `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
   kept that the server stopped under, and that ran one again);
-- `pkgpod_proxy_cache_bytes`;
+- `pkgpod_proxy_cache_bytes`; a proxy's upstream as the server saw it
+  since it started: `pkgpod_proxy_upstream_failures_total` (requests
+  it failed), `pkgpod_proxy_upstream_failing_since_timestamp_seconds`
+  (while it has not answered since) and
+  `pkgpod_proxy_upstream_last_success_timestamp_seconds`;
 - `pkgpod_served_files_total`, `pkgpod_downloads_total` (counters since
   the process started);
 - to server admins, the server's own:

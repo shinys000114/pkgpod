@@ -190,7 +190,54 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
             wide: false,
         });
     }
+    out.extend(proxies_failing(app, c, now));
     out.sort_by_key(|n| n.level != "bad");
+    out
+}
+
+/// How long a proxy's upstream fails before it needs its readers.
+pub(crate) const FAILING_FOR: i64 = 180;
+
+/// The proxies `c` may read whose upstream has failed for
+/// [`FAILING_FOR`] and more, at `now` (none offline): read from memory,
+/// the repositories only where there is one.
+fn proxies_failing(app: &App, c: &Caller, now: i64) -> Vec<Notice> {
+    let long: HashMap<i64, i64> = app
+        .upstreams
+        .failing()
+        .into_iter()
+        .filter(|(_, since)| now - since >= FAILING_FOR)
+        .collect();
+    if long.is_empty() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for r in app.engine.repos().unwrap_or_default() {
+        let Some(t) = long.get(&r.id) else {
+            continue;
+        };
+        if r.kind != Kind::Proxy
+            || r.setting_bool("offline")
+            || crate::serving::role(app, c, &r).is_none()
+        {
+            continue;
+        }
+        let sees = crate::serving::sees_upstream(app, c, &r);
+        out.push(Notice {
+            level: "bad",
+            subject: r.name.clone(),
+            text: format!(
+                "cannot reach its upstream since {}; packages fetched before still install.",
+                super::repo_proxy::clock_words(*t, now)
+            ),
+            href: match sees {
+                true => format!("/r/{}?tab=requests", r.name),
+                false => format!("/r/{}", r.name),
+            },
+            action: if sees { "See requests" } else { "Open" },
+            wide: false,
+        });
+    }
     out
 }
 
@@ -238,6 +285,57 @@ mod tests {
         let again = v.shell("repos").await;
         assert_eq!(again.attention.len(), s.attention.len());
         assert_eq!(ATTENTION_READS.with(std::cell::Cell::get), before);
+    }
+
+    /// A proxy whose upstream has failed for a few minutes needs those
+    /// who read it; one that fails since a minute, or is offline, not.
+    #[test]
+    fn a_proxy_failing_a_while_needs_its_readers() {
+        use crate::serving::health::{Cause, Event, Outcome};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let r = crate::serving::proxy::tests::proxy_repo(&app, "px", "pypi", "http://127.0.0.1:9/");
+        let admin = app.auth.users().unwrap().into_iter().next();
+        let c = Caller {
+            user: admin,
+            scope: None,
+        };
+        let now = pkgpod_base::now();
+        let bad = Event::Failed(
+            Cause::TimedOut,
+            Outcome::Failed {
+                cause: Cause::TimedOut,
+                status: 502,
+            },
+        );
+        let generation = app.engine.upstream_gen(r.id).unwrap();
+        app.upstreams
+            .note(r.id, generation, "simple/hello/", bad.clone(), now - 60);
+        let ours = |app: &App| {
+            attention(app, &c)
+                .into_iter()
+                .filter(|n| n.subject == "px")
+                .collect::<Vec<_>>()
+        };
+        assert!(ours(&app).is_empty(), "a minute");
+        app.upstreams.forget(r.id);
+        app.upstreams
+            .note(r.id, generation, "simple/hello/", bad, now - 600);
+        let n = ours(&app);
+        assert_eq!(n.len(), 1);
+        assert!(
+            n[0].text.starts_with("cannot reach its upstream since")
+                && n[0]
+                    .text
+                    .ends_with("; packages fetched before still install."),
+            "{}",
+            n[0].text
+        );
+        assert_eq!(n[0].href, "/r/px?tab=requests");
+        assert_eq!(n[0].action, "See requests");
+        app.engine
+            .update_settings("px", &serde_json::json!({"offline": true}))
+            .unwrap();
+        assert!(ours(&app).is_empty(), "offline");
     }
 
     #[test]

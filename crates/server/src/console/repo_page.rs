@@ -248,8 +248,14 @@ async fn repo_page_of(
     Ok(match r.kind {
         Kind::Hosted => hosted_page(&app, &v.caller, s, h, &r, &q.tab).await?,
         Kind::Mirror => mirror_page(&app, &v.caller, s, h, &r, &q.tab).await?,
-        Kind::Proxy => render(&RepoProxyPage { s, h }),
-        Kind::Group => render(&RepoGroupPage { s, h }),
+        Kind::Proxy => {
+            let c = v.caller.clone();
+            api::blocking(&app, move |app| Ok(proxy_page(app, &c, s, h, &r))).await?
+        }
+        Kind::Group => {
+            let c = v.caller.clone();
+            api::blocking(&app, move |app| Ok(group_page(app, &c, s, h, &r))).await?
+        }
     })
 }
 

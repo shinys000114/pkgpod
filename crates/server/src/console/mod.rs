@@ -127,6 +127,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/r/{repo}/members", get(members_part))
         .route("/r/{repo}/cache", get(cache_part))
         .route("/c/r/{repo}/cache/{action}", post(cache_change))
+        .route("/r/{repo}/requests", get(requests_part))
+        .route("/r/{repo}/which", get(which_part))
         .route("/c/r/{repo}/badge-token", post(badge_token_new))
         .route("/c/r/{repo}/cleanup", post(cleanup))
         .route("/c/r/{repo}/badge-token/delete", post(badge_token_drop))

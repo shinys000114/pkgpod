@@ -219,6 +219,8 @@ pub struct App {
     /// What proxies fetch from their upstreams, stopped as the server
     /// stops ([`run`]).
     pub fetch: fetch::Coordinator,
+    /// How proxies' upstreams answered lately, in memory alone.
+    pub(crate) upstreams: serving::health::Health,
     pub resigner: resign::Resigner,
     pub stats: stats::Stats,
     /// Trusted publishing: issuers' keys, tokens exchanged.
@@ -370,6 +372,7 @@ impl App {
             oci: Default::default(),
             oci_upstreams: Default::default(),
             fetch: fetch::Coordinator::wired(me.clone(), last_seq),
+            upstreams: Default::default(),
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),

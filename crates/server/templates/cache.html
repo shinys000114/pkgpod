@@ -1,26 +1,36 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="card" id="cache">
-  <div class="card-head"><h2>Cache</h2><span class="hint">{{ total }} of files; files stay until evicted (pinned ones also over the size limit), metadata is asked for again after its time</span>
-    <form class="inline" hx-get="/r/{{ repo }}/cache" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input delay:300ms, change">
-      <input type="search" id="cache-q" name="q" value="{{ q }}" placeholder="path starts with" autocomplete="off" spellcheck="false">
-    </form>
+{# A proxy's Packages tab (CachePart): the packages it keeps files of. #}
+<div id="cache">
+  <p class="greyline">Only packages someone has installed through here are listed; the files kept take {{ total }}.</p>
+  <div class="bar">
+    <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter packages" aria-label="Filter packages" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
   </div>
-  {% if !note.is_empty() %}<p class="card-body small">{{ note }}</p>{% endif %}
-  {% if rows.is_empty() %}<p class="empty">Nothing cached{% if !q.is_empty() %} there{% endif %} yet: clients fetch through it, or prefetch below.</p>{% else %}
-  <div class="table-wrap"><table class="sortable">
-    <thead><tr><th>Path</th><th>Kind</th><th class="num">Size</th><th>Last used</th><th></th></tr></thead>
-    <tbody>{% for c in rows %}<tr>
-      <td class="mono-wrap">{{ c.path }}{% if c.pinned %} <span class="tag">pinned</span>{% endif %}</td><td>{{ c.kind }}</td><td class="num">{{ c.size }}</td><td class="nowrap muted">{{ c.used }}</td>
-      <td class="acts nowrap">{% if can_write %}{% if c.kind == "file" %}<button type="button" class="link" hx-post="/c/r/{{ repo }}/cache/{% if c.pinned %}unpin{% else %}pin{% endif %}" hx-vals='{"path": "{{ c.path }}"}' hx-target="#cache" hx-swap="outerHTML">{% if c.pinned %}unpin{% else %}pin{% endif %}</button> {% endif %}<button type="button" class="link danger" hx-post="/c/r/{{ repo }}/cache/evict" hx-vals='{"path": "{{ c.path }}"}' hx-target="#cache" hx-swap="outerHTML">evict</button>{% endif %}</td>
+  {% if !note.is_empty() %}<div class="notice {% if bad %}bad{% else %}ok{% endif %}" role="status"><p>{% if bad %}<span class="error">{{ note }}</span>{% else %}{{ note }}{% endif %}</p></div>{% endif %}
+  {% if pkgs.is_empty() %}<p class="empty-hint">Nothing kept{% if !q.is_empty() %} by that name{% endif %} yet: clients fetch through it{% if can_write && !example.is_empty() %}, or fetch paths now below{% endif %}.</p>{% else %}
+  <form id="cache-pick">
+  <table class="table">
+    <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all"></th>{% endif %}<th>Package</th><th>Versions kept</th><th class="num hide-s">Size</th><th>Last used</th></tr></thead>
+    <tbody>{% for p in pkgs %}<tr>
+      {% if can_write %}<td><input type="checkbox" name="path" value="{{ p.paths }}" aria-label="Choose {{ p.name }}"></td>{% endif %}
+      <td class="name">{{ p.name }}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
+      <td>{{ p.versions }}</td><td class="num hide-s">{{ p.size }}</td><td>{{ p.used }}</td>
     </tr>{% endfor %}</tbody>
-  </table></div>
+  </table>
+  {% if can_write %}<div class="selbar" id="cache-sel"><span class="grow"><b class="pick-count">0</b> chosen</span>
+    <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/cache/pin" hx-include="#cache-pick" hx-target="#cache" hx-swap="outerHTML">Pin</button>
+    <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/cache/unpin" hx-include="#cache-pick" hx-target="#cache" hx-swap="outerHTML">Unpin</button>
+    <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/cache/evict" hx-include="#cache-pick" hx-target="#cache" hx-swap="outerHTML">Remove from cache</button>
+  </div>
+  <p class="empty-hint">Pinned files stay over the size limit; files removed are fetched again when next asked for.</p>{% endif %}
+  </form>
   {% endif %}
   {% if can_write && !example.is_empty() %}
-  <div class="card-body">
-  <form hx-post="/c/r/{{ repo }}/cache/prefetch" hx-target="#cache" hx-swap="outerHTML">
-    <label class="field wide"><span>Prefetch (a path a line, as clients ask for them)</span><textarea name="path" rows="2" placeholder="{{ example }}" spellcheck="false"></textarea></label>
-    <div class="form-foot"><button type="submit">Fetch now</button></div>
-  </form>
-  </div>
+  <details class="more">
+    <summary>Fetch paths now</summary>
+    <form hx-post="/c/r/{{ repo }}/cache/prefetch" hx-target="#cache" hx-swap="outerHTML">
+      <label class="field"><span>Paths, one a line, as clients ask for them</span><textarea class="in" name="path" rows="2" placeholder="{{ example }}" spellcheck="false"></textarea></label>
+      <p><button class="btn small" type="submit">Fetch now</button></p>
+    </form>
+  </details>
   {% endif %}
 </div>

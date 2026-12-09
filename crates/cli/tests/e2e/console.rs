@@ -405,6 +405,13 @@ fn console_changes_need_their_rights() {
         ch(ServerAdmin, "/c/settings", "kept 30 days").form("downloads_days=30"),
         ch(ServerAdmin, "/c/settings/ci", "").form("console_url=http://pkg.example.org/"),
         ch(ServerAdmin, &format!("/c/tokens/:id={spare}/delete"), ""),
+        // lane x (proxy, group): a proxy's lists are forgotten by its
+        // admins alone, though its other cache changes need write.
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=px/cache/:action=forget-lists",
+            "kept files stay",
+        ),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -982,18 +989,20 @@ fn console_offers_what_the_kind_has() {
         assert_eq!(st.contains("Republish"), republish, "{repo}: {st}");
         assert_eq!(st.contains("name=\"remove_tree\""), tree, "{repo}: {st}");
     }
-    // A kind tag on every kind but hosted; the upstream named alike.
-    for (repo, tag) in [("p", "proxy"), ("g", "group")] {
-        let page = ki.text(&format!("/r/{repo}"));
-        let tagged = page.contains(&format!("<span class=\"tag\">{tag}</span>"));
-        assert!(tagged, "{repo}: {page}");
-    }
+    // A kind tag on every kind but hosted; the upstream named alike. A
+    // proxy and a group say what they are in a sentence.
+    let page = ki.text("/r/p");
+    let host = up.trim_start_matches("http://").trim_end_matches("/h/");
+    let said = page.contains(&format!("<p class=\"what\">A cache of {host}. "));
+    assert!(said, "{page}");
+    let page = ki.text("/r/g");
+    assert!(
+        page.contains("<p class=\"what\">One address for "),
+        "{page}"
+    );
     let page = ki.text("/r/h");
     let ok = !page.contains("<span class=\"tag\">hosted</span>");
     assert!(ok, "{page}");
-    let page = ki.text("/r/p");
-    let ok = page.contains("<span class=\"k\">Upstream</span>");
-    assert!(ok, "p: {page}");
     // A mirror's kind beside its format, its upstream in its sentence.
     let page = ki.text("/r/m");
     let ok = page.contains("</span><span class=\"kind\">Mirror</span></h1>")
@@ -1019,7 +1028,7 @@ fn console_offers_what_the_kind_has() {
         );
     }
     let u = ki.text("/r/p/use");
-    assert!(u.contains("this proxy&#39;s Cache tab"), "{u}");
+    assert!(u.contains("this proxy&#39;s Packages tab"), "{u}");
     // A files proxy's prefetch example is a file's path.
     let cache = ki.text("/r/p/cache");
     let prefetch = !cache.contains("@v/") && cache.contains("/cache/prefetch");
@@ -1222,10 +1231,10 @@ fn console_errors_stay_in_place() {
             && !b.contains(&bt),
         "{b}"
     );
-    // A cache change that fails is said in the cache card, which stays.
+    // A cache change that fails is said in the cache part, which stays.
     s.add_repo(&format!("fp files proxy upstream={}", s.url("/f/")));
     let (_, body) = post("/c/r/fp/cache/bogus", &[("path", "a.txt")]);
-    let card = body.contains("<div class=\"card\" id=\"cache\">");
+    let card = body.contains("<div id=\"cache\">");
     assert!(card && body.contains("no cache action bogus"), "{body}");
     // Read only: the settings are shown, not offered.
     let rs = rd.text("/r/priv/settings");

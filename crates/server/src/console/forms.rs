@@ -52,6 +52,8 @@ pub(crate) fn label_of(name: &str) -> String {
         "cleanup_unused_days" => "Unused versions kept (days, cleanup)",
         "cleanup_max" => "Held for review above (versions, cleanup)",
         "downloads_days" => "Download counts kept (days)",
+        "show_upstream" => "Show the upstream to readers",
+        "offline" => "Offline: never ask the upstream",
         _ => "",
     };
     if !fixed.is_empty() {

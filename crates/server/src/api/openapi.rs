@@ -2259,9 +2259,9 @@ fn ops() -> Vec<Op> {
                 ], &["path", "kind", "size", "sha256", "fetched", "used", "pinned", "name", "version"])),
                 "more": {"type": "boolean", "description": "There were more rows than the limit."},
             }, "required": ["files_bytes", "bytes", "rows", "more"]})),
-        op("post", "/api/v1/repos/{repo}/cache/{action}", "cache_change", "pin, unpin (pinned files stay over the size limit), evict (forgotten; the blobs go at the next garbage collection) or prefetch (fetched now, as a client asking would) paths of a proxy's cache.")
+        op("post", "/api/v1/repos/{repo}/cache/{action}", "cache_change", "pin, unpin (pinned files stay over the size limit), evict (forgotten; the blobs go at the next garbage collection) or prefetch (fetched now, as a client asking would) paths of a proxy's cache; forget-lists (the proxy's admins) forgets every document kept that is not pinned (version lists, tags, names not upstream), the paths given none: asked again at their next request, the files staying.")
             .body("CachePaths")
-            .reply(200, "pin, unpin, evict: {changed}; prefetch: each path's state.", json!({"oneOf": [
+            .reply(200, "pin, unpin, evict, forget-lists: {changed}; prefetch: each path's state.", json!({"oneOf": [
                 {"type": "object", "properties": {"changed": integer()}, "required": ["changed"]},
                 array(object("A path prefetched.", vec![("path", string()), ("state", string())], &["path", "state"])),
             ]})),
@@ -2608,7 +2608,7 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
             "A file's sha256: 64 hex digits (sha256: before them taken too).",
         ),
         "action" => (
-            json!({"type": "string", "enum": ["pin", "unpin", "evict", "prefetch"]}),
+            json!({"type": "string", "enum": ["pin", "unpin", "evict", "prefetch", "forget-lists"]}),
             "What to do with the paths.",
         ),
         "subject" => (string(), "user:<name> or team:<name>."),

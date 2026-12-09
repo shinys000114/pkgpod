@@ -1158,7 +1158,8 @@ pub(crate) struct CacheReq {
     pub(crate) paths: Vec<String>,
 }
 
-/// pin, unpin, evict or prefetch cache paths. Its row is the proxy's
+/// pin, unpin, evict or prefetch cache paths, or forget the lists kept
+/// (forget-lists, of the proxy's admins). Its row is the proxy's
 /// checked, as every write's: written with the names held through a
 /// change of the cache, and while the proxy is there after a prefetch
 /// (which waits on the upstream, so holds no names).
@@ -1213,9 +1214,33 @@ pub(crate) async fn cache_change(
             .await?;
             json!({"changed": n})
         }
+        "forget-lists" => {
+            // The documents kept (version lists, tags) and that names
+            // are not there, not pinned: asked again at their next
+            // request; the files stay. The proxy's admins'.
+            let c2 = c.clone();
+            let n = blocking(&app, move |app| {
+                let _held = app.hold_names();
+                proxy_for(app, &c2, &repo, Role::Admin)?;
+                let paths: Vec<String> = app
+                    .engine
+                    .cache_list(&repo, "", i64::MAX as usize)?
+                    .into_iter()
+                    .filter(|row| row.kind != pkgpod_engine::cache::CacheKind::File && !row.pinned)
+                    .map(|row| row.path)
+                    .collect();
+                let n = app.engine.cache_evict(&repo, &paths)?;
+                if n > 0 {
+                    app.auth.audit(c2.name(), &what, &repo, "");
+                }
+                Ok(n)
+            })
+            .await?;
+            json!({"changed": n})
+        }
         _ => {
             return Err(Error::NotFound(format!(
-                "no cache action {action}: pin, unpin, evict or prefetch"
+                "no cache action {action}: pin, unpin, evict, prefetch or forget-lists"
             )));
         }
     };

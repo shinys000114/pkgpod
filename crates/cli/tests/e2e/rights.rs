@@ -702,8 +702,9 @@ fn visibility_surface_console_shows_how_it_is_read() {
         assert_eq!(row, shown, "{r}");
         let page = con.page(&format!("/r/{r}"));
         if r == "pkgs" {
-            let head = tags(&page, "<h1>", "</h1>");
-            assert_eq!(head, want, "{r}");
+            // A group says how it is read in its sentence.
+            let said = "Most people install from here. Anyone with an account can read it.";
+            assert!(page.contains(said), "{r}: {page}");
         } else {
             // A hosted one's head says who may install from it.
             let said = match want.first() {

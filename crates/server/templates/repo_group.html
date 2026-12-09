@@ -1,20 +1,34 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A group's page (RepoHead `h`). #}
+{# A group's page (RepoGroupPage): its head, a member that fails, its
+   address and tabs. #}
 {% extends "base.html" %}
-{% import "repo_macros.html" as rm %}
 {% block title %}{{ h.name }} · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
-<div class="page-head">
-  <div class="title">
-    <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span><span class="tag">group</span>{% if h.visibility != "private" %}<span class="tag">{{ h.visibility }}</span>{% endif %}{% if !h.signed.is_empty() %}<span class="tag st-ok">signed · {{ h.signed }}</span>{% endif %}</h1>
-    {% if !h.description.is_empty() %}<p class="sub">{{ h.description }}</p>{% endif %}
+<div class="head">
+  <div>
+    <h1>{{ h.name }}</h1>
+    {% if !h.description.is_empty() %}<p class="what">{{ h.description }}</p>{% endif %}
+    <p class="what">{{ what }}</p>
   </div>
-  {% if !h.public_url.is_empty() %}<div class="actions">
-    <a class="button" href="{{ h.public_url }}">Public page</a>
-  </div>{% endif %}
+  <div class="acts">
+    <button class="btn primary" type="button" data-drawer="install" aria-haspopup="dialog">How to install</button>
+  </div>
 </div>
-{% call rm::stats(h) %}{% endcall %}
-{% call rm::addrs(h) %}{% endcall %}
-{% call rm::tabs(h) %}{% endcall %}
+{% if let Some(f) = failing %}<div class="notice warn" role="status">
+  <p><b>{{ f.head }}</b>: {{ f.text }}</p>
+  {% if !f.href.is_empty() %}<a class="btn small" href="{{ f.href }}">{{ f.open }}</a>{% endif %}
+</div>{% endif %}
+<div class="addr">{% for u in h.urls %}<code>{{ u }}</code><button class="btn small copyx" type="button" data-copy="{{ u }}">Copy address</button>{% endfor %}
+  {% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving listener; give it its own address in Settings.</span>{% endif %}</div>
+<nav class="tabs" role="tablist" aria-label="{{ h.name }}" data-x-tabs>
+  {% for t in h.tabs %}{% if t.id != "access" %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" data-tab="{{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.id == h.active %}true{% else %}false{% endif %}">{{ t.label }}{% if t.id == "members" %} <small>{{ count }}</small>{% endif %}</a>{% endif %}{% endfor %}
+  {% if access %}<a class="aside" href="/r/{{ h.name }}?tab=access" hx-get="/r/{{ h.name }}/access" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=access"{% if h.active == "access" %} aria-current="page"{% endif %}>Access</a>{% endif %}
+</nav>
+<div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty-hint">Loading…</p></div>
+<aside class="drawer" id="install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ h.name }}/use">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Install from {{ h.name }}</h2>
+  <div data-body><p class="empty-hint">Loading…</p></div>
+</aside>
 {% endblock %}

@@ -1170,6 +1170,22 @@ ul.up-results li code { flex: 1; min-width: 200px; }
 
 /* == lane x: proxy, group == */
 
+/* A repository's address under its head (.addr: a code and its copy
+   button), and a group's "where would it come from" (.lookup, its
+   answer .ans). */
+.addr { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.addr code { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); padding: 6px 10px; overflow-wrap: anywhere; }
+.lookup {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--paper);
+  border: 1px solid var(--line); border-radius: var(--r2); padding: 12px 16px; margin-top: 14px;
+}
+.lookup .in { width: auto; max-width: 220px; }
+.lookup .ans { font-weight: 600; flex-basis: 100%; }
+.lookup .ans:empty { display: none; }
+.members-why { text-align: left; }
+.members-deploy { margin-top: 14px; max-width: 320px; }
+#cache textarea.in { height: auto; padding: 8px 11px; }
+
 /* == lane n: new repository, search == */
 
 /* == lane a: people, activity, server == */

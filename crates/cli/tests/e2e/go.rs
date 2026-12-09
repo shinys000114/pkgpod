@@ -291,7 +291,8 @@ fn go_proxy_cache() {
         (r.status().as_u16(), r.text().unwrap())
     };
     let (st, body) = page("/r/gp");
-    let shown = body.contains("Cached") && body.contains(&upstream);
+    let host = format!("A cache of 127.0.0.1:{}.", up.serve_port);
+    let shown = body.contains("files kept") && body.contains(&host);
     assert!(st == 200 && shown, "{body}");
     let (st, body) = page("/r/gp/cache");
     let shown = body.contains("example.com/big/@v/v1.0.0.zip") && body.contains("pinned");
@@ -303,7 +304,7 @@ fn go_proxy_cache() {
     let r = r.header("cookie", &cookie).header("x-csrf-token", &csrf);
     let r = r.form(&[("path", "example.com/big/@v/v1.0.0.zip")]);
     let said = r.send().unwrap().text().unwrap();
-    assert!(said.contains("unpin: 3 changed"), "{said}");
+    assert!(said.contains("3 files unpinned."), "{said}");
 }
 
 #[test]

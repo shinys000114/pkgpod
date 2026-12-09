@@ -947,6 +947,73 @@
 
   // == lane x: proxy, group ==
 
+  // A proxy's or a group's tabs ([data-x-tabs]): the one opened is
+  // selected; [data-tab-go=ID] (a notice's "See requests") opens one.
+  document.addEventListener("click", function (ev) {
+    var t = ev.target.closest && ev.target.closest("[data-x-tabs] [role=tab], [data-x-tabs] .aside");
+    if (t) {
+      var bar = t.closest("[data-x-tabs]");
+      bar.querySelectorAll("[role=tab]").forEach(function (o) {
+        o.setAttribute("aria-selected", o === t ? "true" : "false");
+      });
+      var aside = bar.querySelector(".aside");
+      if (aside) {
+        if (aside === t) aside.setAttribute("aria-current", "page");
+        else aside.removeAttribute("aria-current");
+      }
+      return;
+    }
+    var go = ev.target.closest && ev.target.closest("[data-tab-go]");
+    if (!go) return;
+    var tab = document.querySelector('[data-x-tabs] [data-tab="' + go.getAttribute("data-tab-go") + '"]');
+    if (!tab) return;
+    ev.preventDefault();
+    tab.click();
+    tab.scrollIntoView({ block: "nearest" });
+  });
+  // What a part's answer says, as text: its error's words.
+  function answerText(xhr) {
+    var doc = new DOMParser().parseFromString((xhr && xhr.responseText) || "", "text/html");
+    return (doc.body.textContent || "").trim();
+  }
+  // A switch that saves at once ([data-x-save]: said once saved; a
+  // refusal's words said instead), then shows what it changed: the
+  // page again ([data-x-reload=page]), or a part ([data-x-part]) in
+  // [data-x-reload].
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var elt = ev.detail.elt;
+    if (!elt || !elt.hasAttribute || !elt.hasAttribute("data-x-save")) return;
+    var xhr = ev.detail.xhr;
+    if (!ev.detail.successful || !xhr) return;
+    if (/class="error"/.test(xhr.responseText || "")) {
+      toast(answerText(xhr) || "Not saved.");
+      return;
+    }
+    toast(elt.getAttribute("data-x-save"));
+    var to = elt.getAttribute("data-x-reload");
+    if (to === "page") {
+      window.location.reload();
+    } else if (to && elt.getAttribute("data-x-part") && window.htmx) {
+      window.htmx.ajax("GET", elt.getAttribute("data-x-part"), { target: to, swap: "innerHTML" });
+    }
+  });
+  // A proxy's packages chosen (#cache-pick): all of them, how many, and
+  // the bar of what to do with them.
+  document.addEventListener("change", function (ev) {
+    var form = ev.target.closest && ev.target.closest("#cache-pick");
+    if (!form) return;
+    if (ev.target.classList.contains("pick-all")) {
+      form.querySelectorAll("input[name=path]").forEach(function (c) {
+        c.checked = ev.target.checked;
+      });
+    }
+    var n = form.querySelectorAll("input[name=path]:checked").length;
+    var out = form.querySelector(".pick-count");
+    if (out) out.textContent = String(n);
+    var bar = form.querySelector(".selbar");
+    if (bar) bar.classList.toggle("on", n > 0);
+  });
+
   // == lane n: new repository, search ==
 
   // == lane a: people, activity, server ==

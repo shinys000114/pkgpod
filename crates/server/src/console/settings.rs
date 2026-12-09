@@ -14,177 +14,6 @@ pub struct GrantRow {
 }
 
 #[derive(Template)]
-#[template(path = "cache.html")]
-pub(crate) struct CachePart {
-    pub(crate) repo: String,
-    /// A path as the format's clients ask for one, for the prefetch box
-    /// (none: the format's proxy cannot prefetch, an image's).
-    pub(crate) example: &'static str,
-    pub(crate) q: String,
-    pub(crate) can_write: bool,
-    pub(crate) total: String,
-    pub(crate) rows: Vec<CacheLine>,
-    pub(crate) note: String,
-}
-
-pub(crate) struct CacheLine {
-    pub(crate) path: String,
-    pub(crate) kind: String,
-    pub(crate) size: String,
-    pub(crate) used: String,
-    pub(crate) pinned: bool,
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct CacheQ {
-    #[serde(default)]
-    pub(crate) q: String,
-}
-
-pub(crate) async fn cache_part(
-    State(app): St,
-    v: Viewer,
-    Path(repo): Path<String>,
-    Query(q): Query<CacheQ>,
-) -> Response {
-    cache_view(&app, &v, repo, q.q, String::new())
-}
-
-pub(crate) fn cache_view(app: &App, v: &Viewer, repo: String, q: String, note: String) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
-    let (files, _) = app.engine.cache_size(&repo).unwrap_or_default();
-    let rows = app
-        .engine
-        .cache_list(&repo, &q, 500)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| CacheLine {
-            kind: format!("{:?}", c.kind).to_lowercase(),
-            size: crate::serving::human(c.size),
-            used: when(Some(c.used)),
-            pinned: c.pinned,
-            path: c.path,
-        })
-        .collect();
-    render(&CachePart {
-        example: match r.format.as_str() {
-            "go" => "example.com/mod/@v/v1.2.3.zip",
-            "npm" => "lodash/-/lodash-4.17.21.tgz",
-            "pypi" => "simple/requests/",
-            "cargo" => "api/v1/crates/serde/1.0.0/download",
-            "maven" => "org/example/lib/1.0/lib-1.0.jar",
-            "oci" => "",
-            _ => "images/latest/disk.qcow2",
-        },
-        can_write: crate::serving::role(app, &v.caller, &r) >= Some(Role::Write),
-        total: crate::serving::human(files),
-        repo,
-        q,
-        rows,
-        note,
-    })
-}
-
-pub(crate) async fn cache_change(
-    State(app): St,
-    v: Viewer,
-    Path((repo, action)): Path<(String, String)>,
-    Form(form): Form<Vec<(String, String)>>,
-) -> Response {
-    let paths: Vec<String> = form
-        .iter()
-        .filter(|(k, _)| k == "path")
-        .flat_map(|(_, p)| p.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let res = api::cache_change(
-        State(app.clone()),
-        v.who(),
-        Path((repo.clone(), action.clone())),
-        Json(api::CacheReq { paths }),
-    )
-    .await;
-    let note = match res {
-        Ok(Json(r)) => match r.as_array() {
-            Some(a) => a
-                .iter()
-                .map(|x| format!("{}: {}", s(&x["path"]), s(&x["state"])))
-                .collect::<Vec<_>>()
-                .join("; "),
-            None => format!("{action}: {} changed", s(&r["changed"])),
-        },
-        // Said in the card, which the answer replaces: one line in its
-        // place would leave no list and no form to try again.
-        Err(e) => told(e),
-    };
-    cache_view(&app, &v, repo, String::new(), note)
-}
-
-#[derive(Template)]
-#[template(path = "members.html")]
-pub(crate) struct MembersPart {
-    pub(crate) repo: String,
-    /// The members the viewer may see, in order.
-    pub(crate) rows: Vec<MemberRow>,
-    /// How many others there are, in words (empty: none).
-    pub(crate) hidden: String,
-    pub(crate) can_admin: bool,
-}
-
-pub(crate) struct MemberRow {
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    /// Its own visibility: public, internal or private ("" for one not
-    /// there).
-    pub(crate) visibility: &'static str,
-    /// The viewer may open it (else it is read through the group only).
-    pub(crate) readable: bool,
-}
-
-pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
-    // Named as far as the viewer may see them, the rest counted.
-    let (shown, hidden) = crate::serving::group::shown_members(&app, &v.caller, &r);
-    let rows: Vec<MemberRow> = shown
-        .into_iter()
-        .map(|m| {
-            let info = app.engine.repo(&m).ok();
-            MemberRow {
-                kind: info
-                    .as_ref()
-                    .map_or("missing", |i| i.kind.as_str())
-                    .to_string(),
-                readable: info
-                    .as_ref()
-                    .is_some_and(|i| crate::serving::role(&app, &v.caller, i).is_some()),
-                visibility: info
-                    .as_ref()
-                    .map_or("", |i| pkgpod_proto::Visibility::of(i).as_str()),
-                name: m,
-            }
-        })
-        .collect();
-    let s = if hidden == 1 { "" } else { "s" };
-    let hidden = match hidden {
-        0 => String::new(),
-        n if rows.is_empty() => format!("{n} member{s}, not named here"),
-        n => format!("And {n} other member{s}, not named here"),
-    };
-    render(&MembersPart {
-        can_admin: crate::serving::role(&app, &v.caller, &r) == Some(Role::Admin),
-        repo,
-        rows,
-        hidden,
-    })
-}
-
-#[derive(Template)]
 #[template(path = "badges.html")]
 pub(crate) struct BadgesPart {
     pub(crate) repo: String,
@@ -331,12 +160,23 @@ pub(crate) fn field_groups(
     let general = |n: &str| {
         matches!(
             n,
-            "description" | "urls" | "visibility" | "upstream" | "fallbacks" | "members" | "source"
+            "description"
+                | "urls"
+                | "visibility"
+                | "upstream"
+                | "fallbacks"
+                | "members"
+                | "source"
+                | "show_upstream"
         )
     };
     let keeping = |n: &str| n.starts_with("keep_") || n.starts_with("cleanup_");
     let cache = |n: &str| {
-        kind == Kind::Proxy && matches!(n, "metadata_minutes" | "max_mib" | "include" | "exclude")
+        kind == Kind::Proxy
+            && matches!(
+                n,
+                "metadata_minutes" | "max_mib" | "include" | "exclude" | "offline"
+            )
     };
     let mut g: Vec<FieldGroup> = vec![
         FieldGroup {
@@ -683,7 +523,11 @@ pub(crate) async fn settings_save(
         Ok(f) => f,
         Err(e) => return err_part(e.into()),
     };
-    let settings = match form_json(&fields, &form) {
+    // A page's own switch (a proxy's offline, a group's order) sends
+    // only what it changes, marked `_sparse`: what it does not send is
+    // kept, a switch not sent too.
+    let sparse = form_get(&form, "_sparse") == "1";
+    let settings = match form_values(&fields, &form, sparse) {
         Ok(s) => s,
         Err(e) => return err_part(e),
     };

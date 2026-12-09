@@ -1861,11 +1861,11 @@ pub(crate) fn use_lines(
             label: "Note".into(),
             text: if r.kind == Kind::Proxy && crate::serving::sees_upstream(app, caller, r) {
                 format!(
-                    "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\nPublish to a hosted repository; this proxy's Cache tab lists, pins and evicts what is kept.",
+                    "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\nPublish to a hosted repository; this proxy's Packages tab lists what is kept, to pin or remove.",
                     r.setting_str("upstream")
                 )
             } else if r.kind == Kind::Proxy {
-                "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\nPublish to a hosted repository; this proxy's Cache tab lists, pins and evicts what is kept.".to_string()
+                "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\nPublish to a hosted repository; this proxy's Packages tab lists what is kept, to pin or remove.".to_string()
             } else {
                 let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
                 let publish = match &deploy {

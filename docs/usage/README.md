@@ -576,7 +576,21 @@ an anonymous caller, 405 `<proxy> is read through: push to a hosted
 repository` to any who logged in and may read it. A HEAD has the GET's
 headers, `Content-Length` too.
 `pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
-console's Cache tab manage what is kept.
+console's Packages tab manage what is kept; Forget cached lists (the
+proxy's admins, `POST /api/v1/repos/<proxy>/cache/forget-lists`)
+forgets the documents it keeps that are not pinned (version lists,
+tags, names not upstream), to be asked again, and keeps the files.
+
+A proxy with `offline` set asks its upstream nothing: what it keeps is
+served, a list past its time too, and a name it keeps nothing of is
+answered 502, `<proxy> is offline: its upstream is not asked, and this
+is not kept here`. How its upstream answered lately is kept in memory,
+and a restart forgets it: the proxy's page says since when it has not
+answered and why (timed out, connection refused, an HTTP status), its
+Requests tab lists the last 100 requests to it and what came of each,
+and the home page's row and what needs you say so too (the latter once
+it has failed for three minutes). `/metrics` counts each proxy's
+failed requests to its upstream ([Operations](../operations.md)).
 
 A proxy of a private registry is given an upstream secret to log in
 with: Basic (a user and a password) or Bearer (a token), for one
@@ -642,7 +656,8 @@ pkgpod repo set hub fallbacks=mirror.gcr.io            # OCI: Docker Hub's mirro
 ```
 
 A proxy's upstream and fallbacks, and a mirror's source, are shown only
-to those who may write the repository (and its admins): to anyone else,
+to those who may write the repository (and its admins), and to its
+readers too where its admins set `show_upstream`: to anyone else,
 a reader of a public one too, a proxy's row on a host page says `proxy`
 (not `proxy of <upstream>`), the API's repository leaves the settings out
 of `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
@@ -693,6 +708,8 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
 | `include` | Only asked upstream | none (every name) | proxy | Where it lists some, the only names asked for upstream (a `*` at the end matches the rest). |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
+| `offline` | Offline | false | proxy | Its upstream is not asked at all; only what is kept is served (see above). |
+| `show_upstream` | Show the upstream to readers | false | proxy, mirror | Those who may only read it are shown its upstream or source too, and a proxy's Requests tab. |
 
 An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's
 `source`) is read
@@ -1772,8 +1789,9 @@ ones depends on its kind and your role):
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | A hosted repository's writers: Upload in a drawer (files dropped or chosen, all in one version, with the format's upload fields, each file said with the version it went into or why it was refused; not for OCI and npm, whose clients publish); More changes… under ⋮, the format's operations (each previewed as a plan before it is applied), Import (deb, files, oci) and Promote into another repository of the format (`?tab=actions` still opens them all). |
 | Syncs | Mirrors (opened first after a failed sync): each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it. |
-| Members | Groups: the repositories it reads, in order. |
-| Cache | Proxies: what is kept, with pin, unpin, evict, and fetching paths now. |
+| Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
+| Packages | Proxies: the packages kept, by name, with their versions, size and last use; pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
+| Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |
 | Settings | The settings in one form, by what they are about (the repository, versions and cleanup, a proxy's cache, the format's own; changed by repository admins, the addresses by server admins), Republish (indexes made and signed again, contents as they are), Cleanup preview, Badges, Make a repository like this one, Delete. |
 | Access | Repository admins: Rights (grants), Who has access (as the server decides it), Trusted publishing (rules for CI jobs that publish here); server admins also Webhooks. |
 

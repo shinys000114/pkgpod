@@ -1,20 +1,46 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A proxy's page (RepoHead `h`). #}
+{# A proxy's page (RepoProxyPage): its head, whether its upstream
+   answers, its address and tabs. #}
 {% extends "base.html" %}
-{% import "repo_macros.html" as rm %}
 {% block title %}{{ h.name }} · pkgpod{% endblock %}
-{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
-<div class="page-head">
-  <div class="title">
-    <h1>{{ h.name }} <span class="fmt fmt-{{ h.format }}">{{ h.format_title }}</span><span class="tag">proxy</span>{% if h.visibility != "private" %}<span class="tag">{{ h.visibility }}</span>{% endif %}{% if !h.signed.is_empty() %}<span class="tag st-ok">signed · {{ h.signed }}</span>{% endif %}</h1>
-    {% if !h.description.is_empty() %}<p class="sub">{{ h.description }}</p>{% endif %}
+<div class="head">
+  <div>
+    <h1>{{ h.name }}</h1>
+    {% if !h.description.is_empty() %}<p class="what">{{ h.description }}</p>{% endif %}
+    <p class="what">{{ what }}</p>
+    <p class="meta">{{ meta }}</p>
   </div>
-  {% if !h.public_url.is_empty() %}<div class="actions">
-    <a class="button" href="{{ h.public_url }}">Public page</a>
-  </div>{% endif %}
+  <div class="acts">
+    <button class="btn primary" type="button" data-drawer="install" aria-haspopup="dialog">How to install</button>
+    {% if can_admin %}<button class="btn icon" type="button" data-pop="proxy-menu" aria-haspopup="true" aria-expanded="false" aria-label="More actions">⋮</button>
+    <div class="pop" id="proxy-menu" hidden>
+      {% if offline %}<button class="item" type="button" hx-post="/c/r/{{ h.name }}/settings" hx-vals='{"_sparse": "1", "offline": "false"}' hx-swap="none" data-x-save="Brought online." data-x-reload="page">Bring online</button>
+      {% else %}<button class="item" type="button" hx-post="/c/r/{{ h.name }}/settings" hx-vals='{"_sparse": "1", "offline": "true"}' hx-swap="none" data-x-save="Taken offline." data-x-reload="page">Take offline</button>{% endif %}
+      <button class="item" type="button" hx-post="/c/r/{{ h.name }}/cache/forget-lists" hx-swap="none">Forget cached lists</button>
+      <div class="hint">Lists are asked again; kept files stay.</div>
+    </div>{% endif %}
+  </div>
 </div>
-{% call rm::stats(h) %}{% endcall %}
-{% call rm::addrs(h) %}{% endcall %}
-{% call rm::tabs(h) %}{% endcall %}
+{% if offline %}<div class="notice info" role="status">
+  <p><b>Offline</b>: {% if upstream.is_empty() %}the upstream{% else %}{{ upstream }}{% endif %} is not asked; only kept packages are served.</p>
+  {% if can_admin %}<button class="btn small" type="button" hx-post="/c/r/{{ h.name }}/settings" hx-vals='{"_sparse": "1", "offline": "false"}' hx-swap="none" data-x-save="Brought online." data-x-reload="page">Bring online</button>{% endif %}
+</div>{% endif %}
+{% if let Some(f) = failing %}<div class="notice bad" role="status">
+  <p><b>{% if upstream.is_empty() %}The upstream{% else %}{{ upstream }}{% endif %} has not answered since {{ f.since }}</b> ({{ f.why }}). Clients still get packages kept here; packages never fetched before fail until it answers.</p>
+  {% if sees %}<a class="btn small" href="/r/{{ h.name }}?tab=requests" data-tab-go="requests">See requests</a>{% endif %}
+</div>{% endif %}
+<div class="addr">{% for u in h.urls %}<code>{{ u }}</code><button class="btn small copyx" type="button" data-copy="{{ u }}">Copy address</button>{% endfor %}
+  {% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving listener; give it its own address in Settings.</span>{% endif %}</div>
+<nav class="tabs" role="tablist" aria-label="{{ h.name }}" data-x-tabs>
+  {% for t in h.tabs %}{% if t.id != "access" %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" data-tab="{{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.id == h.active %}true{% else %}false{% endif %}">{{ t.label }}</a>{% endif %}{% endfor %}
+  {% if access %}<a class="aside" href="/r/{{ h.name }}?tab=access" hx-get="/r/{{ h.name }}/access" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab=access"{% if h.active == "access" %} aria-current="page"{% endif %}>Access</a>{% endif %}
+</nav>
+<div id="tab" hx-get="{{ h.active_part }}" hx-trigger="load"><p class="empty-hint">Loading…</p></div>
+<aside class="drawer" id="install" role="dialog" aria-modal="true" aria-label="How to install" data-src="/r/{{ h.name }}/use">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Install from {{ h.name }}</h2>
+  <div data-body><p class="empty-hint">Loading…</p></div>
+</aside>
 {% endblock %}

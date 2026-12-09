@@ -247,6 +247,53 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         let (files, _) = app.engine.cache_size(&r.name)?;
         o.line("pkgpod_proxy_cache_bytes", &[("repo", &r.name)], files);
     }
+    // Its upstream's health, as this server saw it since it started
+    // (`crate::serving::health`).
+    let proxies: Vec<_> = repos
+        .iter()
+        .filter(|r| r.kind == Kind::Proxy)
+        .map(|r| (r.name.as_str(), app.upstreams.state(r.id)))
+        .collect();
+    o.help(
+        "pkgpod_proxy_upstream_failures_total",
+        "counter",
+        "Requests a proxy's upstream failed (no answer, an error, what cannot be used) since the server started.",
+    );
+    for (name, st) in &proxies {
+        o.line(
+            "pkgpod_proxy_upstream_failures_total",
+            &[("repo", name)],
+            st.total,
+        );
+    }
+    o.help(
+        "pkgpod_proxy_upstream_failing_since_timestamp_seconds",
+        "gauge",
+        "Since when a proxy's upstream fails, where it has not answered since: none once it answers.",
+    );
+    for (name, st) in &proxies {
+        if let Some(t) = st.failing_since {
+            o.line(
+                "pkgpod_proxy_upstream_failing_since_timestamp_seconds",
+                &[("repo", name)],
+                t,
+            );
+        }
+    }
+    o.help(
+        "pkgpod_proxy_upstream_last_success_timestamp_seconds",
+        "gauge",
+        "When a proxy's upstream last answered, since the server started.",
+    );
+    for (name, st) in &proxies {
+        if let Some(t) = st.last_ok {
+            o.line(
+                "pkgpod_proxy_upstream_last_success_timestamp_seconds",
+                &[("repo", name)],
+                t,
+            );
+        }
+    }
     o.help(
         "pkgpod_served_files_total",
         "counter",

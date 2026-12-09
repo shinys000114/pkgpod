@@ -134,6 +134,8 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
         .map(|f| (f.id().to_string(), f.title().to_string()))
         .collect();
     let origin = serving_origin(app, host);
+    // The proxies whose upstream fails ([`crate::serving::health`]).
+    let failing: HashSet<i64> = app.upstreams.failing().into_iter().map(|f| f.0).collect();
     let mut rows = Vec::new();
     for r in list.as_array().into_iter().flatten() {
         let Ok(info) = app.engine.repo(&s(&r["name"])) else {
@@ -158,7 +160,7 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
                     0 => "nothing kept".to_string(),
                     _ => format!("{} kept", crate::serving::human(bytes)),
                 };
-                (proxy_sentence(used, now), kept)
+                (proxy_state(app, c, &info, used, now), kept)
             }
             Kind::Group => {
                 // Those the viewer may see, and how many others.
@@ -170,7 +172,26 @@ fn home_rows(app: &App, c: &Caller, list: &Value, host: &str) -> Result<Vec<Home
                     1 => "1 member".to_string(),
                     n => format!("{n} members"),
                 };
-                (group_sentence(&shown, hidden), members)
+                // Its proxy members whose upstream fails, counted.
+                let bad = match failing.is_empty() {
+                    true => 0,
+                    false => info
+                        .setting_list("members")
+                        .iter()
+                        .filter_map(|m| app.engine.repo(pkgpod_engine::group::member_repo(m)).ok())
+                        .filter(|m| failing.contains(&m.id) && !m.setting_bool("offline"))
+                        .count(),
+                };
+                let state = match bad {
+                    0 => group_sentence(&shown, hidden),
+                    n => Sentence::linked(
+                        format!("{n} member{} failing", if n == 1 { "" } else { "s" }),
+                        "warn",
+                        format!("/r/{name}"),
+                        "See which",
+                    ),
+                };
+                (state, members)
             }
         };
         let mut follow = info.kind == Kind::Mirror;
@@ -231,12 +252,49 @@ pub(crate) fn hosted_sentence(updated: Option<i64>, by: &str, now: i64) -> Sente
     }
 }
 
-/// A proxy's state: when it last served what it keeps (`used`, 0:
-/// never).
+/// Proxy `r`'s state, as `c` is shown it, at `now`: whether it is
+/// offline, whether its upstream answers ([`crate::serving::health`]:
+/// its host to who may see it), and when it last served what it keeps
+/// (`used`, 0: never).
+pub(crate) fn proxy_state(app: &App, c: &Caller, r: &RepoInfo, used: i64, now: i64) -> Sentence {
+    if r.setting_bool("offline") {
+        let used = match used {
+            0 => "not used yet".to_string(),
+            t => format!("used {}", since(t, now)),
+        };
+        return Sentence::plain(format!("Offline, {used}"), "warn");
+    }
+    let Some(t) = app.upstreams.state(r.id).failing_since else {
+        return proxy_sentence(used, now);
+    };
+    let at = super::repo_proxy::clock_words(t, now);
+    let host = crate::serving::proxy::upstream_host(r);
+    if crate::serving::sees_upstream(app, c, r) {
+        let who = match host.as_str() {
+            "" => "The upstream",
+            h => h,
+        };
+        return Sentence::linked(
+            format!("{who} not answering since {at}"),
+            "bad",
+            format!("/r/{}?tab=requests", r.name),
+            "See why",
+        );
+    }
+    Sentence::linked(
+        format!("The upstream is not answering since {at}"),
+        "bad",
+        format!("/r/{}", r.name),
+        "See why",
+    )
+}
+
+/// A proxy's state where its upstream answers: when it last served
+/// what it keeps (`used`, 0: never).
 pub(crate) fn proxy_sentence(used: i64, now: i64) -> Sentence {
     match used {
         0 => Sentence::plain("Not used yet", ""),
-        t => Sentence::plain(format!("Used {}", since(t, now)), "ok"),
+        t => Sentence::plain(format!("Up, used {}", since(t, now)), "ok"),
     }
 }
 
@@ -517,7 +575,7 @@ mod tests {
         assert_eq!(hosted_sentence(None, "", now).text, "Nothing uploaded yet");
         assert_eq!(
             s(proxy_sentence(now - 300, now)),
-            ("Used 5 min ago".into(), "ok", "")
+            ("Up, used 5 min ago".into(), "ok", "")
         );
         assert_eq!(proxy_sentence(0, now).text, "Not used yet");
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

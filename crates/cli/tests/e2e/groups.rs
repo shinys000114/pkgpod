@@ -129,7 +129,10 @@ fn group_of_files_repositories() {
     // The console's pages of a group.
     let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
     let body = con.page("/r/g");
-    assert!(body.contains("Members") && body.contains("a, b"), "{body}");
+    assert!(
+        body.contains("Members") && body.contains("One address for a and b."),
+        "{body}"
+    );
     let body = con.page("/r/g/members");
     assert!(body.contains("href=\"/r/a\""), "{body}");
     con.page("/r/g/use");
@@ -725,7 +728,7 @@ fn group_member_names_in_the_console() {
         // The page and what it says there.
         let says: &[(&str, &[&str])] = if sees {
             &[
-                ("/r/pkgs", &["hello, acme"]),
+                ("/r/pkgs", &["One address for hello and acme."]),
                 ("/r/pkgs/use", &["A group of hello, acme:"]),
             ]
         } else {

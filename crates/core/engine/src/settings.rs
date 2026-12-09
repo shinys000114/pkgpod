@@ -385,6 +385,18 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "exclude",
             "Names never asked for upstream (a * at the end matches the rest): your own packages' names, so they are not looked up in a public registry.",
         ));
+        v.push(Field::bool(
+            "offline",
+            false,
+            "Do not ask the upstream at all; serve only what is kept.",
+        ));
+    }
+    if matches!(kind, crate::Kind::Proxy | crate::Kind::Mirror) {
+        v.push(Field::bool(
+            "show_upstream",
+            false,
+            "Those who may only read it are shown its upstream's address too, not only those who may write it.",
+        ));
     }
     if kind == crate::Kind::Group {
         v.insert(0, Field::list(

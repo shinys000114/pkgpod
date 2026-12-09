@@ -1,12 +1,28 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="card">
-  <div class="card-head"><h2>Members</h2><span class="hint">read in this order: for each package, the first member that has it answers alone; publishing goes to a member</span></div>
-  {% if rows.is_empty() && hidden.is_empty() %}<p class="empty">No members yet{% if can_admin %}: add them in <a href="/r/{{ repo }}?tab=settings">Settings</a> (members){% endif %}.</p>{% else %}
-  {% if !rows.is_empty() %}<div class="table-wrap"><table>
-    <thead><tr><th>#</th><th>Repository</th><th>Kind</th><th>Read by</th></tr></thead>
-    <tbody>{% for m in rows %}<tr><td class="num">{{ loop.index }}</td><td>{% if m.readable %}<a href="/r/{{ m.name }}">{{ m.name }}</a>{% else %}{{ m.name }}{% endif %}</td><td>{{ m.kind }}</td><td class="muted">{% if m.visibility == "public" %}anyone{% else if m.visibility == "internal" %}every user who logs in, and the group's readers{% else %}its readers, and the group's{% endif %}</td></tr>{% endfor %}</tbody>
-  </table></div>{% endif %}
-  {% if !hidden.is_empty() %}<p class="muted">{{ hidden }}: a member is named to the group's admins and to those who may read it.</p>{% endif %}
-  <p class="muted small">The group is no more open than its least open member: a public group with an internal member is read as internal, with a private one as private.</p>
+{# A group's Members tab (MembersPart): what it reads, in order; where
+   uploads through it go; where a package would come from. #}
+<div id="members">
+  {% if rows.is_empty() && hidden.is_empty() %}<p class="empty-hint">No members yet{% if can_admin %}: <a href="/r/{{ repo }}?tab=settings">add them in Settings</a>{% endif %}.</p>{% else %}
+  {% if !rows.is_empty() %}<ul class="members">
+    {% for m in rows %}<li><span class="ord">{{ m.ord }}</span>
+      <div class="grow">{% if m.href.is_empty() %}<span class="name">{{ m.name }}</span>{% else %}<a class="name" href="{{ m.href }}">{{ m.name }}</a>{% endif %} <span class="kind">{{ m.kind }}</span><span class="sub"><span class="state{% if !m.state.state.is_empty() %} {{ m.state.state }}{% endif %}">{{ m.state.text }}</span></span></div>
+      {% if can_admin %}<div class="mv">
+        {% if !m.up.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} up" hx-post="/c/r/{{ repo }}/settings" hx-vals='{{ m.up.vals }}' hx-swap="none" data-x-save="{{ m.up.said }}" data-x-reload="#tab" data-x-part="/r/{{ repo }}/members">↑</button>{% else if !m.up.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up" title="{{ m.up.why }}" aria-describedby="{{ m.up.off }}">↑</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up">↑</button>{% endif %}
+        {% if !m.down.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} down" hx-post="/c/r/{{ repo }}/settings" hx-vals='{{ m.down.vals }}' hx-swap="none" data-x-save="{{ m.down.said }}" data-x-reload="#tab" data-x-part="/r/{{ repo }}/members">↓</button>{% else if !m.down.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down" title="{{ m.down.why }}" aria-describedby="{{ m.down.off }}">↓</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down">↓</button>{% endif %}
+      </div>{% endif %}
+    </li>{% endfor %}
+  </ul>{% endif %}
+  {% if !hidden.is_empty() %}<p class="empty-hint">{{ hidden }}: a member is named to the group's admins and to those who may read it.</p>{% endif %}
+  {% for (id, why) in whys %}<p class="why-off members-why" id="{{ id }}">Some moves are off. {{ why }}</p>{% endfor %}
   {% endif %}
+  {% if !deploy.is_empty() %}<label class="field members-deploy"><span>Uploads through this address go to</span>
+    <select class="in" name="deploy" hx-post="/c/r/{{ repo }}/settings" hx-vals='{"_sparse": "1"}' hx-trigger="change" hx-swap="none" data-x-save="Saved where uploads go." data-x-reload="#tab" data-x-part="/r/{{ repo }}/members">
+      {% for (value, label, on) in deploy %}<option value="{{ value }}"{% if *on %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></label>{% endif %}
+  {% if !deploy_said.is_empty() %}<p class="empty-hint">{{ deploy_said }}</p>{% endif %}
+  {% if lookup %}<form class="lookup" hx-get="/r/{{ repo }}/which" hx-target="#which-ans" hx-swap="innerHTML">
+    <label for="which-q">Where would</label><input class="in" id="which-q" name="name" required autocomplete="off" spellcheck="false"><span>come from?</span><button class="btn small" type="submit">Check</button><span class="ans" id="which-ans" aria-live="polite"></span>
+  </form>{% endif %}
+  {% if can_admin %}<p class="empty-hint"><a href="/r/{{ repo }}?tab=settings">Add a member…</a></p>{% endif %}
+  <p class="empty-hint">The group is no more open than its least open member: a public group with an internal member is read as internal, with a private one as private.</p>
 </div>
