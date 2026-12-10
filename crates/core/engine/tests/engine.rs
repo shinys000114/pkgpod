@@ -3634,6 +3634,37 @@ fn origin_is_kept_with_each_version() {
         e.set_checks("r", 99, &json!({})),
         Err(Error::NotFound(_))
     ));
+    // What hooks note of a version after it is published: kept beside
+    // what its checks found, by hook, an answer again in place of the
+    // one before; no notes take a hook's out.
+    let notes = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let checks = |seq| e.checks("r", Some(seq)).unwrap().remove(&seq);
+    let (five, four) = (e.version("r", 5).unwrap().id, e.version("r", 4).unwrap().id);
+    assert!(
+        e.set_hook_notes(five, "cve", &notes(&["libfoo: none"]))
+            .unwrap()
+    );
+    assert!(e.set_hook_notes(five, "sbom", &notes(&["kept"])).unwrap());
+    assert!(
+        e.set_hook_notes(five, "cve", &notes(&["libfoo: 1 old"]))
+            .unwrap()
+    );
+    assert_eq!(
+        checks(5),
+        Some(json!({"ok": true, "hooks": {"cve": ["libfoo: 1 old"], "sbom": ["kept"]}}))
+    );
+    assert!(e.set_hook_notes(five, "sbom", &[]).unwrap());
+    assert!(e.set_hook_notes(five, "other", &[]).unwrap());
+    assert_eq!(
+        checks(5),
+        Some(json!({"ok": true, "hooks": {"cve": ["libfoo: 1 old"]}}))
+    );
+    // A version its checks did not run on has them from the notes.
+    assert!(e.set_hook_notes(four, "cve", &notes(&["fine"])).unwrap());
+    assert_eq!(checks(4), Some(json!({"hooks": {"cve": ["fine"]}})));
+    assert!(e.set_hook_notes(four, "cve", &[]).unwrap());
+    assert_eq!(checks(4), None);
+    assert!(!e.set_hook_notes(i64::MAX, "cve", &notes(&["x"])).unwrap());
 }
 
 /// Every path of a served tree that held a blob is kept, from the

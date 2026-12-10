@@ -1736,3 +1736,71 @@ fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
     );
     assert!(tree_files(&inside).is_empty());
 }
+
+/// A command hook of the server's that a hosted repository names in
+/// `hooks_after` is told of each new version once it is published (the
+/// version's event on its standard input); what it notes is shown with
+/// the version's checks in the API. A name the server has no hook of is
+/// refused as the setting is saved, and the setting is shown to the
+/// repository's admins alone.
+#[test]
+fn hooks_after_publish_notes_show_with_the_version() {
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    let script = r#"read -r l; v=$(echo "$l" | sed 's/.*"version":\([0-9]*\).*/\1/')
+        case "$l" in *'"event":"version"'*'"repo":"pub"'*) ;; *) exit 4;; esac
+        echo "{\"notes\": [\"seen version $v\"]}""#;
+    let argv = serde_json::json!(["/bin/sh", "-c", script]).to_string();
+    sql(
+        &s,
+        &format!(
+            "INSERT INTO hooks (name, kind, argv, created) VALUES ('notes', 'command', '{}', 0)",
+            argv.replace('\'', "''")
+        ),
+    );
+    let e = s
+        .cli(&[
+            "repo",
+            "create",
+            "pub",
+            "-f",
+            "files",
+            "-s",
+            "hooks_after=nope",
+        ])
+        .unwrap_err();
+    assert!(e.contains(r#"no hook "nope""#), "{e}");
+    s.mkrepo("pub -f files -s visibility=public -s hooks_after=notes");
+    s.upload_text("pub", "hello.txt", "hello 1.0.0");
+    let versions = |who| {
+        let url = format!("{}/api/v1/repos/pub/versions", s.api);
+        let r = send_as(reqwest::Method::GET, &url, who, "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    let t = Instant::now();
+    let v = loop {
+        let v = versions(Who::Anon);
+        if v[0]["checks"]["hooks"].is_object() && v[1]["checks"]["hooks"].is_object() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "no notes: {v}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(v[0]["seq"], 2, "{v}");
+    let notes = |i: usize| v[i]["checks"]["hooks"]["notes"].clone();
+    assert_eq!(notes(0), serde_json::json!(["seen version 2"]), "{v}");
+    assert_eq!(notes(1), serde_json::json!(["seen version 1"]), "{v}");
+    // The hooks it tells: its admins' to see, not a reader's.
+    let repo = |who| {
+        let url = format!("{}/api/v1/repos/pub", s.api);
+        let r = send_as(reqwest::Method::GET, &url, who, "");
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    assert_eq!(repo(Who::Anon)["settings"].get("hooks_after"), None);
+    let admin = s.json(&["repo", "show", "pub"]);
+    assert_eq!(
+        admin["settings"]["hooks_after"],
+        serde_json::json!(["notes"])
+    );
+}

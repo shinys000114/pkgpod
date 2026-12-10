@@ -16,6 +16,11 @@
 //! `X-Pkgpod-Signature-256`: `sha256=` and the HMAC-SHA256 of
 //! `<timestamp>.<body>`, as webhooks are signed. An answer that is not
 //! a 2xx, or later than its time, is a failure.
+//!
+//! A hook told of a version after it was published (a repository's
+//! `hooks_after`, [`super::after`]) is run the same way, given the
+//! event's JSON instead of an upload ([`after_command`],
+//! [`after_http`]): what it notes is kept, and its result does nothing.
 
 use std::io::{self, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -27,7 +32,7 @@ use std::time::Duration;
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_net::{Egress, Options, Scope};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{Hook, HookInput, HookKind, HookResult, Verdict};
 use crate::checks::{self, Finding, Limits};
@@ -92,18 +97,72 @@ fn last(s: &str, max: usize) -> String {
 /// Runs the command `argv` on `input`, for at most `timeout`.
 pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput) -> HookResult {
     let fail = |why: String| HookResult::failure(name, why);
-    let Some((program, args)) = argv.split_first() else {
-        return fail("no command to run".into());
-    };
     let mut body = match serde_json::to_vec(input) {
         Ok(b) => b,
         Err(e) => return fail(format!("its input: {e}")),
     };
     body.push(b'\n');
-    let dir = match tempfile::Builder::new().prefix("pkgpod-hook-").tempdir() {
-        Ok(d) => d,
-        Err(e) => return fail(format!("a directory to run in: {e}")),
+    let ran = match run_command(argv, timeout, body) {
+        Ok(r) => r,
+        Err(why) => return fail(why),
     };
+    if let Some(r) = answer(name, &ran.stdout) {
+        return r;
+    }
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    let said = if stdout.trim().is_empty() {
+        &stderr
+    } else {
+        &stdout
+    };
+    let verdict = match ran.status.code() {
+        Some(0) => Verdict::Pass,
+        Some(1) => Verdict::Reject,
+        _ => return fail(ran.failure()),
+    };
+    HookResult {
+        hook: name.to_string(),
+        verdict,
+        message: last(said, MAX_TEXT),
+        findings: Vec::new(),
+        notes: Vec::new(),
+        failed: None,
+    }
+}
+
+/// What a command run to its end gave: how it ended, all it wrote to
+/// stdout ([`MAX_ANSWER`] at most) and the end of its stderr.
+struct Ran {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Ran {
+    /// Why an end other than an answer is a failure: its exit code, with
+    /// the end of its stderr, or the signal that killed it.
+    fn failure(&self) -> String {
+        let stderr = String::from_utf8_lossy(&self.stderr);
+        match self.status.code() {
+            Some(n) if stderr.trim().is_empty() => format!("exited with {n}"),
+            Some(n) => format!("exited with {n}: {}", last(&stderr, 300)),
+            None => format!("killed by signal {}", self.status.signal().unwrap_or(0)),
+        }
+    }
+}
+
+/// Runs the command `argv`, `body` on its standard input, for at most
+/// `timeout` (as the module says): what it gave, or why it gave
+/// nothing whole.
+fn run_command(argv: &[String], timeout: Duration, body: Vec<u8>) -> Result<Ran, String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("no command to run".into());
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("pkgpod-hook-")
+        .tempdir()
+        .map_err(|e| format!("a directory to run in: {e}"))?;
     let spawned = Command::new(program)
         .args(args)
         .env_clear()
@@ -115,10 +174,7 @@ pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => return fail(format!("{program} could not be run: {e}")),
-    };
+    let mut child = spawned.map_err(|e| format!("{program} could not be run: {e}"))?;
     let pid = Pid::from_child(&child);
     if let Some(mut stdin) = child.stdin.take() {
         // A hook that does not read all of it has not failed for that.
@@ -155,46 +211,20 @@ pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput
     let (stderr, _) = err.recv_timeout(GRACE).unwrap_or_default();
     drop(dir);
     if timed_out {
-        return fail(format!("timed out after {}", secs(timeout)));
+        return Err(format!("timed out after {}", secs(timeout)));
     }
     let Some((stdout, over)) = stdout else {
-        return fail("its output did not end".to_string());
+        return Err("its output did not end".to_string());
     };
-    let status = match status {
-        Ok(s) => s,
-        Err(e) => return fail(format!("could not be waited for: {e}")),
-    };
+    let status = status.map_err(|e| format!("could not be waited for: {e}"))?;
     if over {
-        return fail(format!("it wrote more than {} MiB", MAX_ANSWER >> 20));
+        return Err(format!("it wrote more than {} MiB", MAX_ANSWER >> 20));
     }
-    if let Some(r) = answer(name, &stdout) {
-        return r;
-    }
-    let stdout = String::from_utf8_lossy(&stdout);
-    let stderr = String::from_utf8_lossy(&stderr);
-    let said = if stdout.trim().is_empty() {
-        &stderr
-    } else {
-        &stdout
-    };
-    let verdict = match status.code() {
-        Some(0) => Verdict::Pass,
-        Some(1) => Verdict::Reject,
-        Some(n) if stderr.trim().is_empty() => return fail(format!("exited with {n}")),
-        Some(n) => return fail(format!("exited with {n}: {}", last(&stderr, 300))),
-        None => {
-            let sig = status.signal().unwrap_or(0);
-            return fail(format!("killed by signal {sig}"));
-        }
-    };
-    HookResult {
-        hook: name.to_string(),
-        verdict,
-        message: last(said, MAX_TEXT),
-        findings: Vec::new(),
-        notes: Vec::new(),
-        failed: None,
-    }
+    Ok(Ran {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Reads all `r` gives on a thread of its own, keeping the first `max`
@@ -233,17 +263,10 @@ fn keep<R: Read + Send + 'static>(
     rx
 }
 
-/// A hook's answer, when it wrote JSON with a `result` (all it wrote,
-/// or what follows its log from the last line that starts with `{`):
+/// A hook's answer, when it wrote JSON with a `result` ([`object`]):
 /// None when it did not.
 fn answer(name: &str, out: &[u8]) -> Option<HookResult> {
-    let out = String::from_utf8_lossy(out);
-    let out = out.trim();
-    let v: Value = serde_json::from_str(out).ok().or_else(|| {
-        let at = out.rfind("\n{")? + 1;
-        serde_json::from_str(&out[at..]).ok()
-    })?;
-    let o = v.as_object()?;
+    let o = object(out)?;
     let result = o.get("result")?;
     let Some(verdict) = result.as_str().and_then(Verdict::parse) else {
         return Some(HookResult::failure(
@@ -258,19 +281,38 @@ fn answer(name: &str, out: &[u8]) -> Option<HookResult> {
         Some(Value::Array(a)) => a.iter().filter_map(finding).take(MAX_FINDINGS).collect(),
         _ => Vec::new(),
     };
-    let notes = match o.get("notes") {
-        Some(Value::Array(a)) => a.iter().take(MAX_NOTES).map(text).collect(),
-        Some(Value::Null) | None => Vec::new(),
-        Some(v) => vec![text(v)],
-    };
     Some(HookResult {
         hook: name.to_string(),
         verdict,
         message: o.get("message").map(text).unwrap_or_default(),
         findings,
-        notes,
+        notes: notes(&o),
         failed: None,
     })
+}
+
+/// The JSON object a hook wrote: all it wrote, or what follows its log
+/// from the last line that starts with `{`.
+fn object(out: &[u8]) -> Option<Map<String, Value>> {
+    let out = String::from_utf8_lossy(out);
+    let out = out.trim();
+    let v: Value = serde_json::from_str(out).ok().or_else(|| {
+        let at = out.rfind("\n{")? + 1;
+        serde_json::from_str(&out[at..]).ok()
+    })?;
+    match v {
+        Value::Object(o) => Some(o),
+        _ => None,
+    }
+}
+
+/// The notes of a hook's answer: a list of them, or one.
+fn notes(o: &Map<String, Value>) -> Vec<String> {
+    match o.get("notes") {
+        Some(Value::Array(a)) => a.iter().take(MAX_NOTES).map(text).collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(v) => vec![text(v)],
+    }
 }
 
 /// A value of a hook's answer as text: a string as it is, other JSON
@@ -321,54 +363,142 @@ pub async fn http(
     egress: &Egress,
 ) -> HookResult {
     let fail = |why: String| HookResult::failure(name, why);
-    let addr = match Address::parse(url.trim(), Use::Webhook) {
-        Ok(Address::Http(a)) => a,
-        Ok(_) => return fail("a URL is http(s)://host/path".into()),
-        Err(e) => return fail(e.to_string()),
-    };
-    let opts = Options::new(format!("pkgpod-hook/{}", pkgpod_base::version())).timeout(timeout);
-    let client = match egress.client(Scope::Admin, &opts) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("an HTTP client: {e}")),
-    };
     let body = match serde_json::to_string(input) {
         Ok(b) => b,
         Err(e) => return fail(format!("its input: {e}")),
     };
-    let time = pkgpod_base::now();
-    let mut req = match client.post(&addr) {
-        Ok(r) => r,
-        Err(e) => return fail(e.to_string()),
+    let to = Post {
+        url,
+        secret,
+        timeout,
+        event: &input.event,
+        delivery: None,
     };
+    match post(&to, body, egress).await {
+        Ok((_, got)) => {
+            answer(name, &got).unwrap_or_else(|| fail("its answer has no result".into()))
+        }
+        Err((_, why)) => fail(why),
+    }
+}
+
+/// Where a hook's request goes and how: its URL, the secret it is
+/// signed with ("" for none), how long it may take, the event it tells
+/// (`X-Pkgpod-Event`) and the delivery it is (`X-Pkgpod-Delivery`).
+struct Post<'a> {
+    url: &'a str,
+    secret: &'a str,
+    timeout: Duration,
+    event: &'a str,
+    delivery: Option<i64>,
+}
+
+/// Posts `body` (JSON) as `to` says: its status and what it answered
+/// ([`MAX_ANSWER`] at most), a 2xx; else the status, where there was
+/// one, and why it did not go.
+async fn post(
+    to: &Post<'_>,
+    body: String,
+    egress: &Egress,
+) -> Result<(u16, Vec<u8>), (Option<u16>, String)> {
+    let addr = match Address::parse(to.url.trim(), Use::Webhook) {
+        Ok(Address::Http(a)) => a,
+        Ok(_) => return Err((None, "a URL is http(s)://host/path".into())),
+        Err(e) => return Err((None, e.to_string())),
+    };
+    let opts = Options::new(format!("pkgpod-hook/{}", pkgpod_base::version())).timeout(to.timeout);
+    let client = egress
+        .client(Scope::Admin, &opts)
+        .map_err(|e| (None, format!("an HTTP client: {e}")))?;
+    let time = pkgpod_base::now();
+    let mut req = client.post(&addr).map_err(|e| (None, e.to_string()))?;
     req = req
         .header("content-type", "application/json")
-        .header("x-pkgpod-event", input.event.as_str())
+        .header("x-pkgpod-event", to.event)
         .header("x-pkgpod-timestamp", time.to_string());
-    if !secret.is_empty() {
-        req = req.header("x-pkgpod-signature-256", signature(secret, time, &body));
+    if let Some(id) = to.delivery {
+        req = req.header("x-pkgpod-delivery", id.to_string());
     }
-    let mut resp = match req.body(body).send().await {
-        Ok(r) => r,
-        Err(e) => return fail(unanswered(e, timeout)),
-    };
+    if !to.secret.is_empty() {
+        req = req.header("x-pkgpod-signature-256", signature(to.secret, time, &body));
+    }
+    let mut resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| (None, unanswered(e, to.timeout)))?;
     let status = resp.status();
+    let code = Some(status.as_u16());
     let mut got = Vec::new();
     loop {
         match resp.chunk().await {
             Ok(Some(c)) if got.len() + c.len() > MAX_ANSWER => {
-                return fail(format!("it answered more than {} MiB", MAX_ANSWER >> 20));
+                let why = format!("it answered more than {} MiB", MAX_ANSWER >> 20);
+                return Err((code, why));
             }
             Ok(Some(c)) => got.extend_from_slice(&c),
             Ok(None) => break,
-            Err(e) => return fail(unanswered(e, timeout)),
+            Err(e) => return Err((code, unanswered(e, to.timeout))),
         }
     }
     if !status.is_success() {
         let said = last(&String::from_utf8_lossy(&got), 300);
         let sep = if said.is_empty() { "" } else { ": " };
-        return fail(format!("answered {}{sep}{said}", status.as_u16()));
+        return Err((code, format!("answered {}{sep}{said}", status.as_u16())));
     }
-    answer(name, &got).unwrap_or_else(|| fail("its answer has no result".into()))
+    Ok((status.as_u16(), got))
+}
+
+/// What a hook told of something after it happened (a version
+/// published: [`after_command`], [`after_http`]) said: the notes it asks
+/// to be kept with it; or why it gave no answer, and is told again
+/// later. A result it gives does nothing: what it was told of is done.
+pub type Told = Result<Vec<String>, String>;
+
+/// Tells the command `argv` of `event` (its JSON on standard input),
+/// run as a hook before publishing is ([`command`]), for at most
+/// `timeout`. It answered when it wrote a hook's JSON (with a `result`
+/// or `notes`), whatever its exit code, or exited with 0.
+pub fn after_command(argv: &[String], timeout: Duration, event: &Value) -> Told {
+    let mut body = event.to_string().into_bytes();
+    body.push(b'\n');
+    let ran = run_command(argv, timeout, body)?;
+    let answered =
+        object(&ran.stdout).filter(|o| o.contains_key("result") || o.contains_key("notes"));
+    match answered {
+        Some(o) => Ok(notes(&o)),
+        None if ran.status.code() == Some(0) => Ok(Vec::new()),
+        None => Err(ran.failure()),
+    }
+}
+
+/// Tells the HTTP hook at `url` of `event` (named `name`, its JSON
+/// `body`), delivery `delivery`, signed with `secret` as a hook before
+/// publishing is ([`http`]): its status, where there was one, and what
+/// it said. A 2xx answered; its notes are those of a hook's JSON, if it
+/// gave one.
+pub async fn after_http(
+    url: &str,
+    secret: &str,
+    timeout: Duration,
+    (name, delivery): (&str, i64),
+    body: String,
+    egress: &Egress,
+) -> (Option<u16>, Told) {
+    let to = Post {
+        url,
+        secret,
+        timeout,
+        event: name,
+        delivery: Some(delivery),
+    };
+    match post(&to, body, egress).await {
+        Ok((status, got)) => (
+            Some(status),
+            Ok(object(&got).map(|o| notes(&o)).unwrap_or_default()),
+        ),
+        Err((status, why)) => (status, Err(why)),
+    }
 }
 
 /// Why a request got no answer: its time ran out, the Egress refused
@@ -606,6 +736,19 @@ mod tests {
     async fn receiver() -> String {
         use axum::http::{HeaderMap, StatusCode};
         use axum::routing::post;
+        // Told of a version: notes when it is signed, of delivery 7.
+        let after = |h: HeaderMap, body: String| async move {
+            let time: i64 = h["x-pkgpod-timestamp"].to_str().unwrap().parse().unwrap();
+            let sig = h
+                .get("x-pkgpod-signature-256")
+                .map(|v| v.to_str().unwrap().to_string());
+            let good = sig == Some(signature("s3cret", time, &body))
+                && h["x-pkgpod-event"] == "version"
+                && h["x-pkgpod-delivery"] == "7"
+                && body.contains(r#""repo":"acme""#);
+            let notes = if good { "seen" } else { "not signed" };
+            axum::Json(serde_json::json!({"notes": [notes]}))
+        };
         let check = |h: HeaderMap, body: String| async move {
             let time: i64 = h["x-pkgpod-timestamp"].to_str().unwrap().parse().unwrap();
             let sig = h
@@ -634,7 +777,8 @@ mod tests {
                     "late"
                 }),
             )
-            .route("/text", post(|| async { "fine" }));
+            .route("/text", post(|| async { "fine" }))
+            .route("/after", post(after));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -673,6 +817,68 @@ mod tests {
         let r = http("scan", "http://169.254.169.254/", "", t, &i, &egress).await;
         let why = r.failed.unwrap();
         assert!(why.contains("an internal address"), "{why}");
+    }
+
+    /// Told of something after it happened, a command answers by its
+    /// JSON (its result does nothing) or by exiting with 0; anything else
+    /// is no answer, told again later.
+    #[test]
+    fn commands_after_answer_with_notes_or_exit_0() {
+        let ev = serde_json::json!({"event": "version", "repo": "acme", "version": 3});
+        let after = |script: &str| {
+            let argv = ["/bin/sh", "-c", script].map(String::from);
+            after_command(&argv, Duration::from_secs(30), &ev)
+        };
+        let seen =
+            r#"read -r l; case "$l" in *'"version":3'*) echo '{"notes": ["1 file"]}';; esac"#;
+        assert_eq!(after(seen), Ok(vec!["1 file".to_string()]));
+        let r = after(r#"echo checking; echo '{"result": "reject", "notes": "one"}'; exit 1"#);
+        assert_eq!(r, Ok(vec!["one".to_string()]));
+        assert_eq!(after("cat >/dev/null; echo fine"), Ok(Vec::new()));
+        let r = after("echo 'no database' >&2; exit 1");
+        assert_eq!(r, Err("exited with 1: no database".to_string()));
+        assert_eq!(
+            after(r#"echo '{"other": 1}'; exit 2"#),
+            Err("exited with 2".into())
+        );
+        let short = Duration::from_millis(300);
+        let slow = ["/bin/sh", "-c", "sleep 5"].map(String::from);
+        let r = after_command(&slow, short, &ev);
+        assert_eq!(r, Err("timed out after 300 ms".to_string()));
+        let r = after_command(&[], short, &ev);
+        assert_eq!(r, Err("no command to run".to_string()));
+    }
+
+    /// Told of something after it happened, an HTTP hook is posted it
+    /// signed, as a delivery; a 2xx is its answer, with the notes of its
+    /// JSON if it gave one.
+    #[tokio::test]
+    async fn http_hooks_after_are_told_signed() {
+        let at = receiver().await;
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
+        let t = Duration::from_secs(30);
+        let body = serde_json::json!({"event": "version", "repo": "acme"}).to_string();
+        let to = |path: &str| format!("{at}{path}");
+        let told = |path: &str, secret: &'static str| {
+            let (url, body, egress) = (to(path), body.clone(), &egress);
+            async move { after_http(&url, secret, t, ("version", 7), body, egress).await }
+        };
+        assert_eq!(
+            told("/after", "s3cret").await,
+            (Some(200), Ok(vec!["seen".into()]))
+        );
+        assert_eq!(
+            told("/after", "other").await,
+            (Some(200), Ok(vec!["not signed".into()]))
+        );
+        assert_eq!(told("/text", "").await, (Some(200), Ok(Vec::new())));
+        let (status, r) = told("/broken", "").await;
+        assert_eq!(
+            (status, r),
+            (Some(500), Err("answered 500: database down".into()))
+        );
+        let (status, r) = told("/nowhere", "").await;
+        assert_eq!((status, r), (Some(404), Err("answered 404".into())));
     }
 
     /// A file holding a GitHub token, made now: no file holds one.

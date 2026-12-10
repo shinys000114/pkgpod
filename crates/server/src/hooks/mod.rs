@@ -17,7 +17,11 @@
 //! said something else) has [`HookResult::failed`] set and no verdict
 //! of its own: the repository says what a failure counts as
 //! ([`HookResult::verdict_or`]).
+//!
+//! A repository may also name hooks told of each new version once it
+//! is published ([`after`]): what they note is kept with the version.
 
+pub mod after;
 pub mod defs;
 pub mod gate;
 pub mod run;

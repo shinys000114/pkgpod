@@ -276,8 +276,10 @@ impl App {
     }
 
     /// Checks addresses against the other repositories', a schedule's
-    /// syntax and that a named signing key exists.
+    /// syntax, that a named signing key exists and that the hooks named
+    /// after publish do.
     pub fn check_urls(&self, repo: &str, settings: &Value) -> Result<()> {
+        crate::hooks::after::check_names(self, settings)?;
         if let Some(k) = settings.get("key").and_then(Value::as_str)
             && !k.trim().is_empty()
         {
@@ -448,11 +450,13 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
             h.address |= s.remove(*key).is_some();
         }
     }
-    // The checks before publishing, its admins' alone.
+    // The checks before publishing and the hooks told of its versions:
+    // its admins' alone.
     if crate::serving::role(app, c, r) != Some(Role::Admin) {
         for key in crate::hooks::GATE_SETTINGS {
             s.remove(key);
         }
+        s.remove(crate::hooks::after::SETTING);
     }
     h
 }

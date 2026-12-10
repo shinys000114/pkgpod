@@ -67,6 +67,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 
 use crate::fetch::SourceChange;
+use crate::hooks::after::NewVersion;
 use crate::{App, Error, Result};
 
 pub const EVENTS: &[&str] = &[
@@ -86,7 +87,7 @@ pub const PLACEHOLDERS: &[&str] = &[
 /// The largest template, in bytes.
 const MAX_TEMPLATE: usize = 16 << 10;
 /// When a failed delivery is tried again (after the first attempt).
-const RETRY: &[i64] = &[60, 300, 1800, 7200];
+pub(crate) const RETRY: &[i64] = &[60, 300, 1800, 7200];
 const KEPT_DAYS: i64 = 30;
 /// How often a proxy's sources may be told failing: once an hour.
 const UPSTREAM_EVERY: i64 = 3600;
@@ -779,6 +780,9 @@ struct Event {
     /// The source a `failing` tells of: where it went is kept for its
     /// `recovered` ([`Gate::record`]).
     failing: Option<SourceKey>,
+    /// The new version a `version` tells of: the repository's hooks
+    /// after publish are told too ([`crate::hooks::after`]).
+    version: Option<NewVersion>,
 }
 
 impl Event {
@@ -792,6 +796,7 @@ impl Event {
             payload,
             only: None,
             failing: None,
+            version: None,
         }
     }
 }
@@ -823,10 +828,11 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
         return Ok((Vec::new(), None));
     };
     let mut out = Vec::new();
-    type VersionRow = (i64, String, String, i64, String, String, i64, bool);
+    type VersionRow = (i64, String, String, i64, String, String, i64, bool, i64);
     let versions: Vec<VersionRow> = app.db.read(|c| {
         let mut st = c.prepare(
-            "SELECT v.id, r.name, r.format, v.seq, v.summary, v.actor, v.created, v.detached
+            "SELECT v.id, r.name, r.format, v.seq, v.summary, v.actor, v.created, v.detached,
+                    v.repo
              FROM versions v JOIN repos r ON r.id = v.repo WHERE v.id > ?1 ORDER BY v.id LIMIT 500",
         )?;
         st.query_map([cur.version], |r| {
@@ -839,20 +845,27 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })?;
-    for (id, repo, format, seq, summary, actor, time, detached) in versions {
+    for (id, repo, format, seq, summary, actor, time, detached, repo_id) in versions {
         cur.version = id;
         // A detached version (a hotfix on a label) is not the current
         // one: a deploy that follows the current version skips it.
-        out.push(Event::at(
+        let mut e = Event::at(
             "version",
             &repo,
             json!({"event": "version", "repo": repo, "format": format, "version": seq,
                    "detached": detached, "summary": summary, "actor": actor, "time": time}),
-        ));
+        );
+        e.version = Some(NewVersion {
+            repo: repo_id,
+            id,
+            time,
+        });
+        out.push(e);
     }
     let labels: Vec<(i64, String, String, i64, String, i64)> = app.db.read(|c| {
         let mut st = c.prepare(
@@ -1114,6 +1127,18 @@ fn fan_out(app: &App, events: &[Event], cursor: Option<&Cursor>) -> Result<Vec<V
     if events.is_empty() && cursor.is_none() {
         return Ok(Vec::new());
     }
+    // The new versions' hooks after publish, queued with them.
+    let new: Vec<(usize, (&str, NewVersion))> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((i, (e.repo.as_str(), e.version?))))
+        .collect();
+    let told = crate::hooks::after::targets(app, &new.iter().map(|(_, v)| *v).collect::<Vec<_>>())?;
+    let after: HashMap<usize, (i64, Vec<i64>)> = new
+        .iter()
+        .zip(told)
+        .map(|((i, (_, v)), to)| (*i, (v.id, to)))
+        .collect();
     let all: Vec<(i64, Vec<String>, Vec<String>, i64)> = app.db.read(|c| {
         let mut st =
             c.prepare("SELECT id, events, repos, created FROM webhooks WHERE active = 1")?;
@@ -1129,7 +1154,7 @@ fn fan_out(app: &App, events: &[Event], cursor: Option<&Cursor>) -> Result<Vec<V
     })?;
     app.db.write(|tx| {
         let mut sent = Vec::with_capacity(events.len());
-        for e in events {
+        for (i, e) in events.iter().enumerate() {
             let mut to = Vec::new();
             for (id, evs, repos, created) in &all {
                 // job-failed is a job too: a hook on job takes it.
@@ -1142,6 +1167,11 @@ fn fan_out(app: &App, events: &[Event], cursor: Option<&Cursor>) -> Result<Vec<V
                 if wants && here && took {
                     queue_in(tx, *id, &e.kind, &e.payload)?;
                     to.push(*id);
+                }
+            }
+            if let Some((version, hooks)) = after.get(&i) {
+                for h in hooks {
+                    crate::hooks::after::queue_in(tx, *h, *version, &e.kind, &e.payload)?;
                 }
             }
             sent.push(to);
@@ -1377,6 +1407,7 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut rounds: u64 = 0;
         let mut gate = Gate::default();
+        let hooks_running = crate::hooks::after::Running::default();
         loop {
             tick.tick().await;
             rounds += 1;
@@ -1421,6 +1452,9 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
             }
             if let Err(e) = deliver(&app).await {
                 tracing::warn!("webhooks: {e}");
+            }
+            if let Err(e) = crate::hooks::after::deliver(&app, &hooks_running).await {
+                tracing::warn!("hooks after publish: {e}");
             }
             // Old deliveries go, once an hour.
             if rounds % 3600 == 1 {
@@ -2188,5 +2222,123 @@ mod tests {
             &json!({"event": "job", "repo": "debian", "kind": "sync", "state": "failed", "summary": "rsync exited 23"}),
         );
         assert_eq!(t, "debian: sync failed: rsync exited 23");
+    }
+
+    /// A command hook `name` of the server's, running `script` with sh,
+    /// made at `created`.
+    fn server_hook(app: &App, name: &str, script: &str, created: i64) {
+        let argv = json!(["/bin/sh", "-c", script]).to_string();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO hooks (name, kind, argv, timeout_secs, created)
+                     VALUES (?1, 'command', ?2, 30, ?3)",
+                    params![name, argv, created],
+                )
+            })
+            .unwrap();
+    }
+
+    /// The deliveries to hooks after publish, oldest first: (hook,
+    /// state, attempts, error, version number).
+    fn told(app: &App) -> Vec<(String, String, i64, String, i64)> {
+        app.db
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT k.name, d.state, d.attempts, d.error, json_extract(d.payload, '$.version')
+                     FROM webhook_deliveries d JOIN hooks k ON k.id = d.server_hook ORDER BY d.id",
+                )?;
+                st.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    }
+
+    /// The hooks a hosted repository names in hooks_after, made by
+    /// then, are told of each new version of it, each a delivery of its
+    /// own, a command given the version's event; what one notes is kept
+    /// with the version's checks, and one that fails is tried again
+    /// later. A hook not named, or made after, is told nothing; so is a
+    /// hook of another repository's versions.
+    #[tokio::test]
+    async fn hooks_after_are_told_of_new_versions_and_their_notes_kept() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(seen(&app).is_empty());
+        let now = pkgpod_base::now();
+        let notes = r#"read -r l; v=$(echo "$l" | sed 's/.*"version":\([0-9]*\).*/\1/')
+            case "$l" in *'"event":"version"'*'"repo":"acme"'*) ;; *) exit 4;; esac
+            echo "{\"notes\": [\"seen $v\"]}""#;
+        server_hook(&app, "notes", notes, now - 10);
+        server_hook(&app, "broken", "echo 'no database' >&2; exit 3", now - 10);
+        server_hook(&app, "idle", "exit 0", now - 10);
+        server_hook(&app, "late", "exit 0", now + 3600);
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({"hooks_after": ["notes", "broken", "late", "notes"]}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        hosted(&app, "other");
+        put(&app, "acme", "a.txt");
+        put(&app, "other", "b.txt");
+        seen(&app);
+        let queued: Vec<(String, i64)> = told(&app).into_iter().map(|t| (t.0, t.4)).collect();
+        let want = [("notes", 1), ("broken", 1), ("notes", 2), ("broken", 2)];
+        assert_eq!(queued, want.map(|(h, v)| (h.to_string(), v)));
+        let running = crate::hooks::after::Running::default();
+        let started = crate::hooks::after::deliver(&app, &running).await.unwrap();
+        assert_eq!(started, 4);
+        let t = std::time::Instant::now();
+        while !running.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(30), "hooks still run");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let checks = app.engine.checks("acme", None).unwrap();
+        assert_eq!(
+            checks.get(&2),
+            Some(&json!({"hooks": {"notes": ["seen 2"]}}))
+        );
+        assert_eq!(
+            checks.get(&1),
+            Some(&json!({"hooks": {"notes": ["seen 1"]}}))
+        );
+        assert!(app.engine.checks("other", None).unwrap().is_empty());
+        let after: Vec<(String, String, i64, String)> = told(&app)
+            .into_iter()
+            .map(|t| (t.0, t.1, t.2, t.3))
+            .collect();
+        let row =
+            |h: &str, st: &str, err: &str| (h.to_string(), st.to_string(), 1, err.to_string());
+        let failed = "exited with 3: no database";
+        assert_eq!(
+            after,
+            [
+                row("notes", "ok", ""),
+                row("broken", "pending", failed),
+                row("notes", "ok", ""),
+                row("broken", "pending", failed)
+            ]
+        );
+        // Not due again before its retry.
+        assert_eq!(
+            crate::hooks::after::deliver(&app, &running).await.unwrap(),
+            0
+        );
+        // A hook's names are checked as settings are saved.
+        let check = |v: Value| crate::hooks::after::check_names(&app, &v);
+        assert!(check(json!({"hooks_after": ["notes", "idle"]})).is_ok());
+        assert!(check(json!({"hooks_after": "notes, idle"})).is_ok());
+        let e = check(json!({"hooks_after": "notes,nope"})).unwrap_err();
+        assert!(
+            matches!(e, Error::Field { ref field, .. } if field == "hooks_after"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("no hook \"nope\""), "{e}");
     }
 }

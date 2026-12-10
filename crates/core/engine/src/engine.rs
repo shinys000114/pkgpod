@@ -2979,6 +2979,58 @@ impl Engine {
         Ok(())
     }
 
+    /// Keeps what hook `hook` noted of version `id` (a hook told of it
+    /// after it was published) in its checks, under `hooks` by the
+    /// hook's name, beside what else they hold: its notes of an answer
+    /// before are replaced, and none takes them out. Whether the version
+    /// is there (retention may have taken it since).
+    pub fn set_hook_notes(&self, id: i64, hook: &str, notes: &[String]) -> Result<bool> {
+        Ok(self.db.write(|tx| {
+            let found: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT k.body FROM versions v LEFT JOIN checks k ON k.id = v.checks
+                     WHERE v.id = ?1",
+                    [id],
+                    |x| x.get(0),
+                )
+                .optional()?;
+            let Some(body) = found else {
+                return Ok::<_, rusqlite::Error>(false);
+            };
+            let mut all = match body.as_deref().map(serde_json::from_str::<Value>) {
+                None => serde_json::Map::new(),
+                Some(Ok(Value::Object(m))) => m,
+                // Not a check's: left as it is.
+                Some(_) => return Ok(true),
+            };
+            let mut hooks = match all.remove("hooks") {
+                Some(Value::Object(m)) => m,
+                _ => serde_json::Map::new(),
+            };
+            let had = hooks.contains_key(hook);
+            if notes.is_empty() {
+                if !had {
+                    return Ok(true);
+                }
+                hooks.remove(hook);
+            } else {
+                hooks.insert(hook.to_string(), serde_json::json!(notes));
+            }
+            if !hooks.is_empty() {
+                all.insert("hooks".into(), Value::Object(hooks));
+            }
+            let checks = match all.is_empty() {
+                true => None,
+                false => Some(checks_row(tx, &Value::Object(all).to_string())?),
+            };
+            tx.execute(
+                "UPDATE versions SET checks = ?1 WHERE id = ?2",
+                params![checks, id],
+            )?;
+            Ok(true)
+        })?)
+    }
+
     /// Sets when a repository was made (a dump's time, taken in again).
     pub fn set_created(&self, repo: &str, created: i64) -> Result<()> {
         let n = self.db.write(|tx| {

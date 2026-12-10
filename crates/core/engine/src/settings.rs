@@ -481,6 +481,12 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "Exact names that come from a proxy member again where no hosted or mirror member has them, though the group holds or reserves them.",
         ));
     }
+    if kind == crate::Kind::Hosted {
+        v.push(Field::list(
+            "hooks_after",
+            "Hooks of the server's (pkgpod hooks list) told of each new version once it is published, tried again when they fail; what each notes is kept with the version.",
+        ));
+    }
     v
 }
 

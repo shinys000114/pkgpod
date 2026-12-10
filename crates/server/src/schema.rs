@@ -247,10 +247,15 @@ CREATE TABLE webhooks (
     created INTEGER NOT NULL
 );
 -- A delivery's id is never given again (a removed hook's last one's
--- neither): receivers take each `X-Pkgpod-Delivery` once.
+-- neither): receivers take each `X-Pkgpod-Delivery` once. It goes to a
+-- webhook (`hook`), or to a hook a repository tells of its new
+-- versions after they are published (`server_hook`, of table hooks),
+-- whose notes go with version `version` (its id: none is given again).
 CREATE TABLE webhook_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    hook INTEGER NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+    hook INTEGER REFERENCES webhooks(id) ON DELETE CASCADE,
+    server_hook INTEGER REFERENCES hooks(id) ON DELETE CASCADE,
+    version INTEGER,
     event TEXT NOT NULL,
     payload TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -259,9 +264,11 @@ CREATE TABLE webhook_deliveries (
     error TEXT NOT NULL DEFAULT '',
     created INTEGER NOT NULL,
     next_try INTEGER,
-    done INTEGER
+    done INTEGER,
+    CHECK ((hook IS NULL) != (server_hook IS NULL))
 );
 CREATE INDEX webhook_deliveries_hook ON webhook_deliveries(hook, id);
+CREATE INDEX webhook_deliveries_server_hook ON webhook_deliveries(server_hook, id);
 CREATE INDEX webhook_deliveries_due ON webhook_deliveries(state, next_try);
 -- Checks a server admin defines, which repositories pick to run on what
 -- is uploaded to them: a command run without a shell (`argv`, a JSON

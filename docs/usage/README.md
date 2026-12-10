@@ -1619,6 +1619,37 @@ Take the body as the bytes received, before any JSON parsing; a
 delivery tried again has a new time and signature, and the same
 `X-Pkgpod-Delivery` (to take it once).
 
+### Hooks after publish
+
+A hosted repository's `hooks_after` names hooks of the server's
+(server admins define them: `pkgpod hooks list`) that are told of each
+new version of it once it is published: an upload, an operation, a
+promotion, a rollback, a cleanup, a hotfix's. Each is told as a webhook
+is, a delivery of its own tried again after 1, 5 and 30 minutes and 2
+hours when it fails, with the `version` event's JSON (above): a
+command on its standard input, an HTTP hook in a POST signed as a
+`json` webhook is (`X-Pkgpod-Event: version`, `X-Pkgpod-Delivery`,
+`X-Pkgpod-Timestamp`, and `X-Pkgpod-Signature-256` with the hook's
+secret). A hook made after a version is not told of it.
+
+```sh
+pkgpod repo set ppa hooks_after=cve-scan,sbom
+```
+
+A hook answers as one before publishing does: JSON with a `result` or
+`notes` (all a command writes, or its last line that starts with `{`;
+an HTTP hook's body), or a command by exiting with 0. A command that
+exits otherwise without that JSON, runs past its time or cannot be
+run, and an HTTP answer that is not a 2xx, are no answer: tried again.
+Its `notes` (a list of strings, or one) are kept with the version, in
+its checks under `hooks` by the hook's name, and shown with them by
+`GET /api/v1/repos/<repo>/versions`:
+`"checks": {"hooks": {"cve-scan": ["libfoo 1.2: no known CVE"]}}`. A
+later answer of the same hook replaces them. Its `result` does nothing
+here: the version is out. A name the server has no hook of is refused
+as the setting is saved, and the setting is shown to the repository's
+admins only.
+
 ## Badges and status
 
 `/.well-known/pkgpod/badges/<repo>/<kind>.svg`, on every serving
