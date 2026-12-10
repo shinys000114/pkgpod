@@ -14,13 +14,21 @@
 //! takes it; a path changed since is a conflict, which refuses the whole
 //! change, unless its format says it is a pointer (an npm dist-tag, an
 //! OCI tag): that one is left as it is now, said. The released change
-//! is committed as any change is, its format's checks run again.
+//! is committed as any change is, its format's checks run again, and
+//! who may replace or publish what read as its maker's (whether they
+//! administered the repository as they made it), not its releaser's.
+//!
+//! However it ends (released, rejected, expired), its row goes in the
+//! transaction that records the end ([`End`]): with the version a
+//! release makes, so no change ends unrecorded, none is recorded that
+//! did not end, and none is released twice.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use pkgpod_base::store::Store;
 use pkgpod_base::{Digest, now};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -45,6 +53,9 @@ pub struct Held {
     pub origin: Origin,
     /// Where a deploy came from ([`crate::Version::provenance`]).
     pub provenance: Option<Value>,
+    /// Whether who made it administered the repository as they made it
+    /// ([`Actor::admin`]): its release is checked as theirs.
+    pub admin: bool,
     /// What the checks of it said.
     pub verdicts: Value,
     pub summary: String,
@@ -62,6 +73,16 @@ impl Held {
     }
 }
 
+/// What records how a held change ended (released, rejected, expired)
+/// in the transaction that deletes its row, given the change: the
+/// server's audit row of it. An error undoes the end.
+pub type End<'a> = &'a dyn Fn(&Transaction, &Held) -> Result<()>;
+
+/// An [`End`] that records nothing (the engine's own tests).
+pub fn unrecorded(_: &Transaction, _: &Held) -> Result<()> {
+    Ok(())
+}
+
 /// A change re-applied to a tree ([`Engine::reapply`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reapplied {
@@ -72,7 +93,7 @@ pub struct Reapplied {
 }
 
 const COLS: &str = "id, repo, base, changes, items, actor, origin, provenance, verdicts, summary,
-                    created, expires";
+                    created, expires, admin";
 
 fn json<T: serde::de::DeserializeOwned>(id: i64, what: &str, s: &str) -> rusqlite::Result<T> {
     serde_json::from_str(s).map_err(|e| {
@@ -101,6 +122,7 @@ fn held_row(r: &Row) -> rusqlite::Result<Held> {
         actor: r.get(5)?,
         origin: json(id, "origin", &r.get::<_, String>(6)?)?,
         provenance: provenance.map(|p| json(id, "provenance", &p)).transpose()?,
+        admin: r.get(12)?,
         verdicts: json(id, "verdicts", &r.get::<_, String>(8)?)?,
         summary: r.get(9)?,
         created: r.get(10)?,
@@ -241,11 +263,12 @@ impl Engine {
     /// committed: computed on its version `base` (its number), its
     /// `changes` (each path with the entry it held and the one it gets),
     /// the package versions it brings (`items`: name, version), who made
-    /// it (`actor`), where it came from (`origin`, `provenance`), what
-    /// its checks said (`verdicts`), its `summary`; it goes at
-    /// `expires` unless released (none: never). Its id, never given
-    /// again. Garbage collection keeps the blobs its changes put from
-    /// here on. Only an upload, a change or a promotion is held.
+    /// it (`actor`, not an admin of the repository), where it came from
+    /// (`origin`, `provenance`), what its checks said (`verdicts`), its
+    /// `summary`; it goes at `expires` unless released (none: never).
+    /// Its id, never given again. Garbage collection keeps the blobs its
+    /// changes put from here on. Only an upload, a change or a
+    /// promotion is held.
     #[allow(clippy::too_many_arguments)]
     pub fn hold(
         &self,
@@ -260,7 +283,7 @@ impl Engine {
         summary: &str,
         expires: Option<i64>,
     ) -> Result<i64> {
-        let what = (changes, items, actor, origin, provenance, verdicts);
+        let what = (changes, items, (actor, false), origin, provenance, verdicts);
         self.hold_as(false, repo, base, what, summary, expires)
             .map(|(id, _)| id)
     }
@@ -268,22 +291,31 @@ impl Engine {
     /// [`Engine::hold`], unless a change held in the repository, not
     /// expired, puts what `changes` put ([`puts`]: a push again of what
     /// was pushed): then that one's id, and nothing is added. Whether it
-    /// was added. Looked up and added in one transaction.
+    /// was added. Looked up and added in one transaction. `actor` says
+    /// whether its maker administers the repository ([`Held::admin`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn hold_once(
+    pub fn hold_once<'a>(
         &self,
         repo: i64,
         base: Option<i64>,
         changes: &[Change],
         items: &[(String, String)],
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         origin: &Origin,
         provenance: Option<&Value>,
         verdicts: &Value,
         summary: &str,
         expires: Option<i64>,
     ) -> Result<(i64, bool)> {
-        let what = (changes, items, actor, origin, provenance, verdicts);
+        let actor = actor.into();
+        let what = (
+            changes,
+            items,
+            (actor.name, actor.admin),
+            origin,
+            provenance,
+            verdicts,
+        );
         self.hold_as(true, repo, base, what, summary, expires)
     }
 
@@ -294,10 +326,10 @@ impl Engine {
         once: bool,
         repo: i64,
         base: Option<i64>,
-        (changes, items, actor, origin, provenance, verdicts): (
+        (changes, items, (actor, admin), origin, provenance, verdicts): (
             &[Change],
             &[(String, String)],
-            &str,
+            (&str, bool),
             &Origin,
             Option<&Value>,
             &Value,
@@ -337,8 +369,8 @@ impl Engine {
             }
             tx.execute(
                 "INSERT INTO held (repo, base, changes, items, actor, origin, provenance,
-                                   verdicts, summary, created, expires)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                   verdicts, summary, created, expires, admin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     r.id,
                     base,
@@ -350,7 +382,8 @@ impl Engine {
                     verdicts.to_string(),
                     summary,
                     created,
-                    expires
+                    expires,
+                    admin
                 ],
             )?;
             Ok::<_, rusqlite::Error>((tx.last_insert_rowid(), true))
@@ -384,28 +417,30 @@ impl Engine {
 
     /// Rejects held change `id`, said by `actor`: its row goes (the
     /// blobs only it put go with the next collection after their grace
-    /// period). What it was; the engine keeps no record of who rejected
-    /// it, its caller does. With its repository's lock, so a release of
-    /// it comes first or finds it gone.
-    pub fn reject(&self, id: i64, actor: &str) -> Result<Held> {
+    /// period), and `end` records it in the same transaction (the engine
+    /// keeps no record of who rejected it, its caller does). What it
+    /// was. With its repository's lock, so a release of it comes first
+    /// or finds it gone.
+    pub fn reject(&self, id: i64, actor: &str, end: End<'_>) -> Result<Held> {
         if actor.trim().is_empty() {
             return Err(Error::Invalid("a rejection is someone's".into()));
         }
         let h = self.held_one(id)?;
         let l = self.lock(h.repo);
         let _g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let n = self
-            .db()
-            .write(|tx| tx.execute("DELETE FROM held WHERE id = ?1", [id]))?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("no held change {id}")));
-        }
+        self.db().write(|tx| {
+            if tx.execute("DELETE FROM held WHERE id = ?1", [id])? == 0 {
+                return Err(Error::NotFound(format!("no held change {id}")));
+            }
+            end(tx, &h)
+        })?;
         Ok(h)
     }
 
     /// Removes the held changes that expire at `now` or before, as
-    /// [`Engine::reject`] does: those removed.
-    pub fn expire_held(&self, now: i64) -> Result<Vec<Held>> {
+    /// [`Engine::reject`] does, each recorded by `end` as its row goes:
+    /// those removed.
+    pub fn expire_held(&self, now: i64, end: End<'_>) -> Result<Vec<Held>> {
         let due: Vec<Held> = self.db().read(|c| {
             let mut st = c.prepare_cached(&format!(
                 "SELECT {COLS} FROM held WHERE expires IS NOT NULL AND expires <= ?1 ORDER BY id"
@@ -417,13 +452,17 @@ impl Engine {
         for h in due {
             let l = self.lock(h.repo);
             let _g = l.lock().unwrap_or_else(|e| e.into_inner());
-            let n = self.db().write(|tx| {
-                tx.execute(
+            let gone = self.db().write(|tx| {
+                let n = tx.execute(
                     "DELETE FROM held WHERE id = ?1 AND expires <= ?2",
                     params![h.id, now],
-                )
+                )?;
+                if n > 0 {
+                    end(tx, &h)?;
+                }
+                Ok::<_, Error>(n > 0)
             })?;
-            if n > 0 {
+            if gone {
                 out.push(h);
             }
         }
@@ -455,22 +494,25 @@ impl Engine {
     /// tree as it is now ([`reapply`], `pointer` saying which paths are
     /// pointers), then commits that as any change is committed, its
     /// format's checks run again (as `by` reads the repositories they
-    /// read). The version is its maker's, with its origin and
-    /// provenance; its summary says who released it. The held row goes
-    /// once the version is written, or where the change is there already
-    /// (no version). Refused ([`Error::Conflict`]) where a path changed
-    /// since, the checks refuse it, or, for a change written through a
-    /// group ([`Held::via`]), that group's guard (`via`, its caller's:
-    /// the group as it is now) refuses it as it would the write: the
-    /// row stays. With the repository's lock throughout, so a rejection
-    /// of it, another release of it, and the changes queued before it,
-    /// come first or after.
+    /// read), who may replace or publish what as its maker
+    /// ([`Held::admin`], not `by`'s). The version is its maker's, with
+    /// its origin and provenance; its summary says who released it. The
+    /// held row goes, and `end` records it, in the transaction that
+    /// writes the version, or in one of their own where the change is
+    /// there already (no version). Refused ([`Error::Conflict`]) where a
+    /// path changed since, the checks refuse it, or, for a change
+    /// written through a group ([`Held::via`]), that group's guard
+    /// (`via`, its caller's: the group as it is now) refuses it as it
+    /// would the write: the row stays. With the repository's lock
+    /// throughout, so a rejection of it, another release of it, and the
+    /// changes queued before it, come first or after.
     pub fn release<'a>(
         &self,
         id: i64,
         by: impl Into<Actor<'a>>,
         pointer: impl Fn(&str) -> bool,
         via: Option<&crate::group::Via>,
+        end: End<'_>,
     ) -> Result<Outcome> {
         let by = by.into();
         let h = self.held_one(id)?;
@@ -487,7 +529,8 @@ impl Engine {
         let h = self.held_one(id)?;
         let actor = Actor {
             name: &h.actor,
-            ..by
+            reads: by.reads,
+            admin: h.admin,
         };
         let mut left = Vec::new();
         let summary = format!("{} (held change {id}, released by {})", h.summary, by.name);
@@ -496,6 +539,15 @@ impl Engine {
             left = reapply(e, &h.changes, &pointer)?;
             Ok(summary)
         })?;
+        let ended = Cell::new(false);
+        let ends = |tx: &Transaction| -> Result<()> {
+            if tx.execute("DELETE FROM held WHERE id = ?1", [id])? == 0 {
+                return Err(Error::NotFound(format!("no held change {id}")));
+            }
+            end(tx, &h)?;
+            ended.set(true);
+            Ok(())
+        };
         let v = self.commit_locked(
             r,
             p.base,
@@ -507,9 +559,11 @@ impl Engine {
             h.provenance.as_ref(),
             &p.made,
             None,
+            Some(&ends),
         )?;
-        self.db()
-            .write(|tx| tx.execute("DELETE FROM held WHERE id = ?1", [id]))?;
+        if !ended.get() {
+            self.db().write(|tx| ends(tx))?;
+        }
         drop(g);
         if v.is_some() {
             self.bump();
@@ -908,6 +962,7 @@ mod tests {
                 actor: "dev".into(),
                 origin: Origin::Upload,
                 provenance: Some(json!({"ref": "main"})),
+                admin: false,
                 verdicts: json!({"secrets": "quarantine"}),
                 summary: "upload hello_1".into(),
                 created: h.created,
@@ -919,13 +974,29 @@ mod tests {
         };
         assert_eq!(ids(r.id), [a, b]);
         assert_eq!(ids(other.id), [c]);
-        assert!(matches!(e.reject(b, " "), Err(Error::Invalid(_))));
-        assert_eq!(e.reject(b, "admin").unwrap().id, b);
-        assert!(matches!(e.reject(b, "admin"), Err(Error::NotFound(_))));
+        assert!(matches!(
+            e.reject(b, " ", &unrecorded),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(e.reject(b, "admin", &unrecorded).unwrap().id, b);
+        assert!(matches!(
+            e.reject(b, "admin", &unrecorded),
+            Err(Error::NotFound(_))
+        ));
         assert!(matches!(e.held_one(b), Err(Error::NotFound(_))));
-        let gone: Vec<i64> = e.expire_held(99).unwrap().iter().map(|h| h.id).collect();
+        let gone: Vec<i64> = e
+            .expire_held(99, &unrecorded)
+            .unwrap()
+            .iter()
+            .map(|h| h.id)
+            .collect();
         assert_eq!(gone, [c]);
-        let gone: Vec<i64> = e.expire_held(100).unwrap().iter().map(|h| h.id).collect();
+        let gone: Vec<i64> = e
+            .expire_held(100, &unrecorded)
+            .unwrap()
+            .iter()
+            .map(|h| h.id)
+            .collect();
         assert_eq!(gone, [a]);
         assert!(ids(r.id).is_empty());
         assert!(matches!(hold(99, None), Err(Error::NotFound(_))));
@@ -1002,7 +1073,9 @@ mod tests {
         let id = hold(&[change("a/Hello_1", None, Some(&one))]);
         // Meanwhile.
         put(&e, &r, "a/acme_1", two.clone());
-        let out = e.release(id, "admin", no_pointer, None).unwrap();
+        let out = e
+            .release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap();
         let v = out.version.unwrap();
         assert_eq!(v.actor, "dev");
         assert_eq!(v.origin, Origin::Upload);
@@ -1029,19 +1102,23 @@ mod tests {
         assert_eq!(seen["1"].at, v.created);
         assert_eq!(seen["1"].since, v.created);
         assert!(matches!(
-            e.release(id, "admin", no_pointer, None),
+            e.release(id, "admin", no_pointer, None, &unrecorded),
             Err(Error::NotFound(_))
         ));
 
         // A path changed since: refused, held still.
         let id = hold(&[change("a/acme_1", Some(&one), Some(&bad))]);
-        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
+        let err = e
+            .release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err}");
         assert!(err.to_string().contains("a/acme_1"), "{err}");
         assert!(e.held_one(id).is_ok());
         // The checks run again: refused, held still.
         let id = hold(&[change("broken_1", None, Some(&bad))]);
-        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
+        let err = e
+            .release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap_err();
         assert_eq!(err.to_string(), "a broken file");
         assert!(e.held_one(id).is_ok());
         // A row from elsewhere (a dump) with an origin not held here.
@@ -1053,11 +1130,15 @@ mod tests {
                 )
             })
             .unwrap();
-        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
+        let err = e
+            .release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap_err();
         assert!(matches!(err, Error::Invalid(_)), "{err}");
         // Its change there already: no version, and it is no longer held.
         let id = hold(&[change("a/acme_1", None, Some(&two))]);
-        let out = e.release(id, "admin", no_pointer, None).unwrap();
+        let out = e
+            .release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap();
         assert!(out.version.is_none());
         assert!(matches!(e.held_one(id), Err(Error::NotFound(_))));
     }
@@ -1109,7 +1190,7 @@ mod tests {
         e.gc(Duration::ZERO, false).unwrap();
         assert!(store.has(&kept) && store.has(&secret));
         assert!(e.mirrors_only().unwrap().is_empty());
-        e.reject(id, "admin").unwrap();
+        e.reject(id, "admin", &unrecorded).unwrap();
         e.unredact(r.id, &secret).unwrap();
         age();
         let rep = e.gc(Duration::ZERO, false).unwrap();
@@ -1171,7 +1252,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        e.release(id, "admin", no_pointer, None).unwrap();
+        e.release(id, "admin", no_pointer, None, &unrecorded)
+            .unwrap();
         let kept: Vec<Digest> = e
             .file_history(&r, "p/hello_1")
             .unwrap()
@@ -1183,5 +1265,90 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(kept, [sha(&two), sha(&one)]);
+    }
+
+    /// A release is checked as its maker's: a new name publish_rules
+    /// give to admins, held from a writer, is refused though an admin
+    /// releases it, and stays held; held from an admin, it is released.
+    /// Its end is recorded in the transaction that writes the version:
+    /// an end that fails undoes the release (no version, still held);
+    /// a change there already ends in a transaction of its own; a
+    /// rejection's end that fails leaves it held too.
+    #[test]
+    fn release_is_checked_as_its_makers_and_ends_with_its_version() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        hosted(&e, "hello");
+        let rules = json!({"publish_rules": [{"pattern": "acme*", "role": "admin"}]});
+        let r = e.update_settings("hello", &rules).unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        let seq = || e.current(&e.repo("hello").unwrap()).unwrap().map(|v| v.seq);
+        let hold = |path: &str, x: &Entry, admin: bool| {
+            let base = seq();
+            let by = Actor {
+                name: "dev",
+                reads: None,
+                admin,
+            };
+            let changes = [change(path, None, Some(x))];
+            e.hold_once(
+                r.id,
+                base,
+                &changes,
+                &[],
+                by,
+                &Origin::Upload,
+                None,
+                &json!({}),
+                "upload",
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        let ended = std::cell::RefCell::new(Vec::new());
+        let record = |_: &Transaction, h: &Held| {
+            ended.borrow_mut().push(h.id);
+            Ok(())
+        };
+        let fail = |_: &Transaction, _: &Held| Err(Error::Invalid("not recorded".into()));
+
+        let writer = hold("a/acme_1", &one, false);
+        assert!(!e.held_one(writer).unwrap().admin);
+        let err = e
+            .release(writer, "admin", no_pointer, None, &record)
+            .unwrap_err();
+        assert!(err.to_string().contains("publish_rules"), "{err}");
+        assert!(e.held_one(writer).is_ok());
+
+        let admin = hold("a/acme_2", &two, true);
+        assert!(e.held_one(admin).unwrap().admin);
+        let before = seq();
+        let err = e.release(admin, "admin", no_pointer, None, &fail);
+        assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+        assert_eq!(seq(), before);
+        assert!(e.held_one(admin).is_ok());
+        assert!(ended.borrow().is_empty());
+        let out = e
+            .release(admin, "admin", no_pointer, None, &record)
+            .unwrap();
+        assert_eq!(out.version.map(|v| v.seq), seq());
+        assert_eq!(*ended.borrow(), [admin]);
+        assert!(matches!(e.held_one(admin), Err(Error::NotFound(_))));
+
+        // There already: no version, its end recorded as its row goes.
+        let again = hold("a/acme_2", &two, true);
+        let out = e
+            .release(again, "admin", no_pointer, None, &record)
+            .unwrap();
+        assert!(out.version.is_none());
+        assert_eq!(*ended.borrow(), [admin, again]);
+        assert!(matches!(e.held_one(again), Err(Error::NotFound(_))));
+
+        let err = e.reject(writer, "admin", &fail);
+        assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+        assert!(e.held_one(writer).is_ok());
+        e.reject(writer, "admin", &record).unwrap();
+        assert_eq!(*ended.borrow(), [admin, again, writer]);
     }
 }

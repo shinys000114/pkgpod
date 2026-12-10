@@ -580,8 +580,9 @@ fn first_path(app: &App, r: &RepoInfo, sha: &Digest) -> Option<String> {
 }
 
 /// Releases a package name of a hosted repository (repository admin;
-/// audited), once it has no version of it: the name uploaded or claimed
-/// there is held no more, so proxies of its format fetch it again.
+/// audited), once no version of it is left, none of the versions it
+/// keeps either (409 while one is): the name uploaded or claimed there
+/// is held no more, so proxies of its format fetch it again.
 pub(crate) async fn name_release(
     State(app): St,
     Who(c): Who,

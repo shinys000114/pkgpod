@@ -730,7 +730,8 @@ fn npm_proxy_cooldown() {
 /// npm (404, saying where it is published to a caller who may read that
 /// registry), unless the proxy's include names it exactly; a name a
 /// proxy fetched first is uploaded to a hosted registry once claimed,
-/// and one a hosted registry has no version of left is released.
+/// and one a hosted registry has no version of left (kept ones too) is
+/// released.
 #[test]
 fn names_published_here_and_claimed() {
     let (port, asked) = stub_upstream_at(|port| {
@@ -766,7 +767,9 @@ fn names_published_here_and_claimed() {
     assert_eq!(r.status, 404);
     assert_eq!(
         r.h("x-pkgpod-why").as_deref(),
-        Some("published here by js (once js has no version of it: pkgpod names release js hello)")
+        Some(
+            "published here by js (once no version js keeps has it: pkgpod names release js hello)"
+        )
     );
     assert!(!asked.lock().unwrap().iter().any(|p| p == "/hello"));
     // Its include names it: fetched.
@@ -802,10 +805,17 @@ fn names_published_here_and_claimed() {
     assert_eq!(put().0, 201);
     // Published here now: the proxy fetches it no more.
     assert_eq!(anon(&s, "/np/acme").status, 404);
-    // Released once no version of it is left: fetched again.
+    // Released once no version of it is left, kept ones too (until
+    // retention lets them go): fetched again.
     let e = cli_fails(&s, "names release js hello");
     assert!(e.contains("js still has hello 1.0.0"), "{e}");
     cli_ok(&s, "rm js hello -y");
+    let e = cli_fails(&s, "names release js hello");
+    let kept =
+        "js still has hello 1.0.0 in version 3: a name is released once no version kept has it";
+    assert!(e.contains(kept), "{e}");
+    cli_ok(&s, "repo set js -s keep_versions=0 -s keep_days=0");
+    cli_ok(&s, "gc");
     let out = cli_ok(&s, "names release js hello");
     assert!(out.contains("hello released by js"), "{out}");
     assert_eq!(audited_rows(&s, "js", "name release"), ["hello"]);
@@ -1005,4 +1015,96 @@ fn state_set_stays_when_its_republish_fails() {
         !pk.contains("Version: 1.0\n") && pk.contains("Version: 2.0\n"),
         "{pk}"
     );
+}
+
+/// A promotion takes nothing its source does not serve: a .deb
+/// redacted there and one of a version quarantined there are refused
+/// (409), each named, and nothing is promoted. A hotfix that pulls
+/// dependencies from it takes the newest version available there, not
+/// a newer one quarantined.
+#[test]
+fn promote_refuses_what_its_source_does_not_serve() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    for r in ["testing", "stable"] {
+        s.mkrepo(&format!("{r} -f deb -s sign=false"));
+        let dist = ["op", r, "dist-set", "name=noble", "components=main"];
+        s.cli(&[&dist[..], &["architectures=amd64", "-y"]].concat())
+            .unwrap();
+    }
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let up = |repo: &str, name: &str, version: &str, extra: &str| {
+        let p = build_deb(&debs, name, version, "amd64", "xz", extra);
+        s.cli(&["upload", repo, p.to_str().unwrap()]).unwrap();
+        p
+    };
+    let hello = up("testing", "hello", "1.0", "");
+    up("testing", "tool", "1.0", "");
+    up("testing", "app", "1.0", "Depends: libfoo (>= 1)\n");
+    up("testing", "libfoo", "1.0", "");
+    up("testing", "libfoo", "2.0", "");
+    let sha = pkgpod_deb::hash::hash_bytes(&std::fs::read(&hello).unwrap()).sha256;
+    let redact = ["redact", "testing", &format!("sha256:{sha}")];
+    s.cli(&[&redact[..], &["--reason", "holds a key"]].concat())
+        .unwrap();
+    for pv in ["tool@1.0", "libfoo@2.0"] {
+        cli_ok(&s, &format!("state testing {pv} quarantined"));
+    }
+    let at = |p: &str| format!("dists/noble/main/{p}_amd64.deb");
+    let (h, t) = (at("hello_1.0"), at("tool_1.0"));
+    let n = |s: &Server| s.json(&["versions", "stable"]).as_array().unwrap().len();
+    let before = n(&s);
+    let err = s
+        .cli(&["promote", "testing", "stable", &h, &t, "-y"])
+        .unwrap_err();
+    let said = format!(
+        "testing does not serve what this copies: {h} (redacted), {t} (tool 1.0 is quarantined)"
+    );
+    assert!(err.contains(&said), "{err}");
+    assert_eq!(n(&s), before);
+
+    // A hotfix with its dependencies: libfoo 1.0, not 2.0.
+    up("stable", "base", "1.0", "");
+    cli_ok(&s, "label stable prod");
+    let out = cli_ok(
+        &s,
+        &format!(
+            "hotfix stable --on prod --as prod-fix1 --from testing {} --with-deps -y",
+            at("app_1.0")
+        ),
+    );
+    assert!(out.contains("1 dependency pulled: libfoo 1.0"), "{out}");
+    let listed = cli_ok(&s, "ls stable dists/noble/main -v prod-fix1");
+    assert!(
+        listed.contains("libfoo_1.0_amd64.deb") && !listed.contains("libfoo_2.0"),
+        "{listed}"
+    );
+}
+
+/// A name a hosted registry has by a promotion (from one that protects
+/// no names) is published there once a client uploads a version of it:
+/// npm's proxies fetch it no more.
+#[test]
+fn names_an_upload_publishes_a_promoted_name() {
+    let s = Server::start();
+    cli_ok(&s, "repo create dev -f npm -s protect_names=false");
+    cli_ok(&s, "repo create js -f npm");
+    let w = cli_token(&s, "w --repos dev,js --write");
+    npm_publish(&s, &w, "dev", "hello", "1.0.0");
+    cli_ok(&s, "promote dev js hello -y");
+    cli_ok(
+        &s,
+        "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/ -s visibility=public",
+    );
+    assert_ne!(
+        anon(&s, "/np/hello").h("x-pkgpod-why").as_deref(),
+        Some("published here")
+    );
+    npm_publish(&s, &w, "js", "hello", "2.0.0");
+    let r = anon(&s, "/np/hello");
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("published here"));
 }

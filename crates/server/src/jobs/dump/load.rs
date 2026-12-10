@@ -13,14 +13,15 @@
 //! none in a dump an older build made), each from when the old server
 //! first held it and by the kind of commit it came in by there. So too
 //! when it first saw each package version (the dump's times, not the
-//! import's), its package versions' states, its redacted blobs (each
-//! whether its blob is anywhere or not: one that comes back is not
-//! served) and its held changes, under their ids, each with the blobs
+//! import's) and its held changes, under their ids, each with the blobs
 //! its changes put (one whose blobs are nowhere is left out, said).
-//! That commit is an import's version, which names the
-//! version it was and where that came from, and keeps what its checks
-//! found; it holds the paths of its tree that held each blob, as of
-//! itself. Its labels come back on it as they were (pinned or rolling,
+//! Its package versions' states and its redacted blobs (each whether
+//! its blob is anywhere or not: one that comes back is not served) go
+//! in before its tree, so the indexes its commit publishes leave out
+//! what is not available, and no redacted file is served meanwhile.
+//! Its tree's commit is an import's version, which names the version it
+//! was and where that came from, and keeps what its checks found; it
+//! holds the paths of its tree that held each blob, as of itself. Its labels come back on it as they were (pinned or rolling,
 //! protected or not, when set and by whom), whatever the repository's
 //! label settings ask of a label set by hand.
 //!
@@ -1068,6 +1069,15 @@ fn import_repo(
     let dir = from.join("repos").join(name);
     let store = info.store();
     let mut seen: HashSet<Digest> = HashSet::new();
+    // Its states and redactions before its tree: the indexes its commit
+    // publishes leave out what is hidden or quarantined, and no file
+    // redacted is served a moment.
+    (out.states, out.redactions) = states(
+        app,
+        &info,
+        &dir.join("states.jsonl"),
+        &dir.join("redactions.jsonl"),
+    )?;
     match kind {
         Kind::Hosted => {
             let f = app.engine.format(&info.format)?.clone();
@@ -1226,12 +1236,6 @@ fn import_repo(
     }
     held_names(app, &info, &dir.join("names.jsonl"))?;
     out.first_seen = first_seen(app, &info, &dir.join("first_seen.jsonl"))?;
-    (out.states, out.redactions) = states(
-        app,
-        &info,
-        &dir.join("states.jsonl"),
-        &dir.join("redactions.jsonl"),
-    )?;
     let f = app.engine.format(&info.format)?.clone();
     let mut put = |d: &Digest, size: Option<u64>, p: &str| {
         if !seen.contains(d) {
@@ -1456,11 +1460,18 @@ fn held_changes(
             Some(v) => Some(v.to_string()),
         };
         let s = |k: &str| l.get(k).and_then(Value::as_str).unwrap_or_default();
+        // Whether its uploader administered the repository: not unless
+        // said (a dump an older build made).
+        let admin = match l.get("admin") {
+            Some(Value::Bool(b)) => *b,
+            Some(v) => v.as_i64().is_some_and(|n| n != 0),
+            None => false,
+        };
         app.db.write(|tx| {
             tx.execute(
                 "INSERT INTO held (id, repo, base, changes, items, actor, origin, provenance,
-                                   verdicts, summary, created, expires)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                   verdicts, summary, created, expires, admin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     id,
                     r.id,
@@ -1474,6 +1485,7 @@ fn held_changes(
                     s("summary"),
                     created,
                     l.get("expires").and_then(Value::as_i64),
+                    admin,
                 ],
             )
         })?;
@@ -3133,6 +3145,73 @@ mod tests {
         assert!(now[0].1 > was[0][1].1, "{now:?} {was:?}");
     }
 
+    /// A dump's states and redactions go in before its tree: the index
+    /// the import's commit publishes leaves out a quarantined version,
+    /// and a redacted file is withheld from the start.
+    #[test]
+    fn dump_states_go_in_before_the_tree_is_published() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let n = NewRepo {
+            name: "py".into(),
+            format: "pypi".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = old.engine.create_repo(n, "test").unwrap();
+        old.engine
+            .change(&r, "test", |cx, e| {
+                for v in ["1.0", "2.0"] {
+                    let path = format!("hello/hello-{v}.tar.gz");
+                    let (sha, size) = cx.store.put_bytes(path.as_bytes())?;
+                    let meta = json!({"name": "hello", "version": v});
+                    e.put(&path, Entry::blob(sha, size, meta))?;
+                }
+                Ok("put".into())
+            })
+            .unwrap();
+        let q = Some(pkgpod_engine::State::Quarantined);
+        old.engine
+            .set_state(r.id, "hello", "1.0", q, "a bad build", "admin")
+            .unwrap();
+        let two = Digest::of(b"hello/hello-2.0.tar.gz");
+        old.engine
+            .redact(r.id, &two, "holds a key", "admin")
+            .unwrap();
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let py = new.engine.repo("py").unwrap();
+        let vs = new.engine.versions("py").unwrap();
+        let made = vs
+            .iter()
+            .find(|v| matches!(v.origin, Origin::Import { .. }))
+            .expect("the import's version");
+        let view = made.view.expect("pypi publishes pages");
+        let Some(Entry::Blob { sha256, .. }) = new
+            .engine
+            .objects()
+            .resolve(&view, "simple/hello/index.html")
+            .unwrap()
+        else {
+            panic!("no page of hello");
+        };
+        let page = std::fs::read_to_string(py.store().path(&sha256)).unwrap();
+        assert!(page.contains("hello-2.0.tar.gz"), "{page}");
+        assert!(!page.contains("hello-1.0.tar.gz"), "{page}");
+        let w = crate::serving::withheld::of(&new, &py).unwrap();
+        assert_eq!(w.redacted(&two), Some("holds a key"));
+        assert_eq!(w.quarantined("hello", "1.0"), Some("a bad build"));
+    }
+
     /// The versions of files a files repository keeps go with its dump
     /// (`history.jsonl`) and their blobs with them, which no version of
     /// the repository names any more (retention took those): a file's
@@ -3368,10 +3447,11 @@ mod tests {
         old.db
             .write(|tx| {
                 let ins = "INSERT INTO held (id, repo, base, changes, items, actor, origin,
-                                             provenance, verdicts, summary, created, expires)
+                                             provenance, verdicts, summary, created, expires,
+                                             admin)
                            VALUES (?1, ?2, 2, ?3, '[[\"acme\",\"2.0.0\"]]', 'dev',
                                    '{\"kind\":\"upload\"}', '{\"ref\":\"main\"}',
-                                   '{\"secrets\":\"quarantine\"}', 'upload acme', 7, ?4)";
+                                   '{\"secrets\":\"quarantine\"}', 'upload acme', 7, ?4, 1)";
                 tx.execute(ins, rusqlite::params![5, tree.id, held(&put), 100])?;
                 tx.execute(ins, rusqlite::params![6, tree.id, held(&lost), None::<i64>])?;
                 let (t, x) = (tree.id, prox.id);
@@ -3425,6 +3505,7 @@ mod tests {
         );
         let held_lines = lines(&one.join("repos/tree/held.jsonl"));
         assert_eq!(held_lines.len(), 2);
+        assert_eq!(held_lines[0]["admin"], 1);
         assert_eq!(held_lines[0]["changes"][0]["path"], "acme-2.0.0.txt");
         assert_eq!(held_lines[0]["provenance"], json!({"ref": "main"}));
         assert_eq!(held_lines[0]["items"], json!([["acme", "2.0.0"]]));
@@ -3473,7 +3554,7 @@ mod tests {
             "SELECT r.name, n.name, n.first, n.via FROM names n
              JOIN repos r ON r.id = n.repo ORDER BY 1, 2",
             "SELECT r.name, h.id, h.changes, h.items, h.actor, h.origin, h.provenance,
-                    h.verdicts, h.summary, h.created, h.expires
+                    h.verdicts, h.summary, h.created, h.expires, h.admin
              FROM held h JOIN repos r ON r.id = h.repo WHERE h.id = 5",
             "SELECT s.hash, r.name, s.path, s.expires, s.max_uses, s.uses, s.actor, s.created,
                     s.note FROM share_links s JOIN repos r ON r.id = s.repo",
@@ -3541,7 +3622,16 @@ mod tests {
         // Taken in, the held change is the engine's to release.
         let h = new.engine.held_one(5).unwrap();
         assert_eq!(h.items, [("acme".to_string(), "2.0.0".to_string())]);
-        let out = new.engine.release(5, "admin", |_| false, None).unwrap();
+        let out = new
+            .engine
+            .release(
+                5,
+                "admin",
+                |_| false,
+                None,
+                &pkgpod_engine::held::unrecorded,
+            )
+            .unwrap();
         assert_eq!(out.version.unwrap().actor, "dev");
         let tree = new.engine.repo("tree").unwrap();
         let root = new.engine.current(&tree).unwrap().unwrap().root;

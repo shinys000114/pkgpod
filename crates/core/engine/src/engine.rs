@@ -2,7 +2,7 @@
 
 //! Repositories, versions and labels.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -324,6 +324,10 @@ pub(crate) struct Detach {
 /// Puts blob `sha256`, which a mirror's version names at `path` (of its
 /// received tree), into the mirror's store again ([`Engine::commit_sync`]).
 pub type Ensure<'a> = &'a dyn Fn(&str, &Digest) -> Result<()>;
+
+/// What [`Engine::commit_locked`] writes last in a version's
+/// transaction, with it.
+pub(crate) type Then<'a> = &'a dyn Fn(&rusqlite::Transaction) -> Result<()>;
 
 /// A versioned mirror's sync as [`Engine::commit_sync`] commits it:
 /// what puts its blobs back, and which of its paths are recorded.
@@ -1211,7 +1215,9 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, made, None)?;
+        let v = self.commit_locked(
+            r, base, root, summary, actor, force, None, None, made, None, None,
+        )?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -1285,6 +1291,7 @@ impl Engine {
             None,
             &made,
             Some((ensure, recorded)),
+            None,
         )?;
         drop(g);
         if v.is_some() {
@@ -1312,7 +1319,9 @@ impl Engine {
     /// (ensure, recorded), a versioned mirror's sync
     /// ([`Engine::commit_sync`]): the blobs it names are put back where
     /// missing, only the paths `recorded` takes are recorded, and it is
-    /// written lean.
+    /// written lean. `then`, what else is written with the version, in
+    /// its transaction, last (a held change's end: [`Engine::release`]);
+    /// not run where no version is written, nor for a sync.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_locked(
         &self,
@@ -1326,6 +1335,7 @@ impl Engine {
         provenance: Option<&Value>,
         made: &Made,
         sync: Option<SyncWith<'_>>,
+        then: Option<Then<'_>>,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -1639,10 +1649,17 @@ impl Engine {
             )?;
             // Every name it holds, from the first version that has it
             // on, and how it came in: a package removed, rolled back or
-            // cleaned up away stays held (see the names table).
-            let mut held = tx.prepare_cached(
-                "INSERT OR IGNORE INTO names (repo, name, first, via) VALUES (?1, ?2, ?3, ?4)",
-            )?;
+            // cleaned up away stays held (see the names table). An
+            // upload of one that came in otherwise (an import, a
+            // promotion) publishes it here, as its first upload would:
+            // its format's proxies leave it to this repository.
+            let mut held = tx.prepare_cached(if made.origin == Origin::Upload {
+                "INSERT INTO names (repo, name, first, via) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (repo, name) DO UPDATE SET via = 'upload'
+                 WHERE via NOT IN ('upload', 'claim')"
+            } else {
+                "INSERT OR IGNORE INTO names (repo, name, first, via) VALUES (?1, ?2, ?3, ?4)"
+            })?;
             // Every package version it holds, from the first version
             // that has it on (a yank or a removal keeps the time).
             let mut first = tx.prepare_cached(
@@ -1707,6 +1724,9 @@ impl Engine {
                         forget.execute(params![r.id, name])?;
                     }
                 }
+            }
+            if let Some(then) = then {
+                then(tx)?;
             }
             Ok::<_, Error>(id)
         })?;
@@ -2046,11 +2066,12 @@ impl Engine {
                     )));
                 }
                 Verdict::Quarantine => {
+                    self.protected(&r, &plan.made, &plan.changes)?;
                     let held = GateInput::held(input.as_ref(), &plan.changes);
                     return self.held_back(
                         &r,
                         (plan.base, &held, &items),
-                        (actor, &plan.made.origin, None, None),
+                        (actor, &plan.made, None, None),
                         &plan.summary,
                         &plan.warnings,
                         (gate.as_ref(), &judged),
@@ -2146,7 +2167,7 @@ impl Engine {
             return self.gated(r, p, gate, actor, via, provenance, named);
         }
         let v = self.commit_locked(
-            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
+            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None, None,
         )?;
         drop(g);
         drop(gc);
@@ -2187,6 +2208,7 @@ impl Engine {
         match judged.verdict {
             Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
             Verdict::Quarantine => {
+                self.protected(r, &p.made, &p.changes)?;
                 if let Some(v) = via {
                     self.guarded(r, v, &p.changes, f.as_ref())?;
                 }
@@ -2196,7 +2218,7 @@ impl Engine {
                     (p.base, &held, &items),
                     (
                         actor.name,
-                        &p.made.origin,
+                        &p.made,
                         provenance,
                         via.map(|v| v.group.name.as_str()),
                     ),
@@ -2217,7 +2239,7 @@ impl Engine {
             p.warnings.extend(judged.warnings.iter().cloned());
         }
         let v = self.commit_locked(
-            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
+            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None, None,
         )?;
         drop(g);
         if v.is_some() {
@@ -2288,8 +2310,9 @@ impl Engine {
     }
 
     /// Holds change (`base`, `changes`, `items`) of repository `r` back
-    /// for review, made by (`actor`, `origin`, `provenance`, through
-    /// group `via`), as `gate` `judged` it ([`Engine::hold`]): it goes
+    /// for review, made by (`actor`, as `made` says: its origin, whether
+    /// it administers `r`; `provenance`, through group `via`), as
+    /// `gate` `judged` it ([`Engine::hold`]): it goes
     /// after the repository's `held_days`. The group is kept with its
     /// verdicts ([`crate::held::Held::via`]), so its release is guarded
     /// as the write was. The outcome says it is held, why first. A
@@ -2301,7 +2324,7 @@ impl Engine {
         &self,
         r: &RepoInfo,
         (base, changes, items): (Option<i64>, &[Change], &[(String, String)]),
-        (actor, origin, provenance, via): (&str, &Origin, Option<&Value>, Option<&str>),
+        (actor, made, provenance, via): (&str, &Made, Option<&Value>, Option<&str>),
         summary: &str,
         warnings: &[String],
         (gate, judged): (&dyn crate::gate::Gate, &crate::gate::Judged),
@@ -2311,13 +2334,18 @@ impl Engine {
         if let (Some(g), Some(o)) = (via, verdicts.as_object_mut()) {
             o.insert("via".into(), Value::String(g.to_string()));
         }
+        let maker = Actor {
+            name: actor,
+            reads: None,
+            admin: made.admin,
+        };
         let (id, added) = self.hold_once(
             r.id,
             base,
             changes,
             items,
-            actor,
-            origin,
+            maker,
+            &made.origin,
             provenance,
             &verdicts,
             summary,
@@ -2335,6 +2363,17 @@ impl Engine {
             warnings: said,
             held: Some(id),
         })
+    }
+
+    /// Refuses ([`Error::Conflict`]) `changes` of `r`, made as `made`
+    /// says, where its settings refuse their commit now, as that commit
+    /// would ([`crate::protect::check_commit`]): a change about to be
+    /// held for review is refused as it would be unheld, never held to
+    /// be refused as it is released.
+    fn protected(&self, r: &RepoInfo, made: &Made, changes: &[Change]) -> Result<()> {
+        let f = self.format(&r.format)?;
+        self.db
+            .read(|c| crate::protect::check_commit(c, r, f.as_ref(), made, changes))
     }
 
     /// Refuses ([`Error::Conflict`]) `changes` of `r` written through a
@@ -2597,7 +2636,10 @@ impl Engine {
     /// Puts `picked`, entries of repository `src`'s tree at their paths,
     /// into `e`, a change of repository `to` (as its format allows a
     /// copy: [`Format::check_copy`]), their bytes into `to`'s storage
-    /// where it is another, with their side files.
+    /// where it is another, with their side files. Refused
+    /// ([`Error::Conflict`], naming them) where `src` withholds any:
+    /// a blob redacted there (or one it references), a file of a
+    /// package version quarantined there ([`Engine::withheld_in`]).
     pub fn copy_entries(
         &self,
         e: &mut Edit,
@@ -2608,6 +2650,24 @@ impl Engine {
         let (src_store, dst_store) = (src.store(), to.store());
         let f = self.format(&to.format)?.clone();
         f.check_copy(e, picked)?;
+        let withheld = self.withheld_in(src, picked)?;
+        if !withheld.is_empty() {
+            let n = withheld.len();
+            let more = match n > 10 {
+                true => format!(" and {} more", n - 10),
+                false => String::new(),
+            };
+            let named: Vec<String> = withheld
+                .into_iter()
+                .take(10)
+                .map(|(p, why)| format!("{p} ({why})"))
+                .collect();
+            return Err(Error::Conflict(format!(
+                "{} does not serve what this copies: {}{more}",
+                src.name,
+                named.join(", ")
+            )));
+        }
         for (p, entry) in picked {
             if let Entry::Blob { sha256, .. } = entry {
                 // Another storage: the bytes are copied once, with what
@@ -2634,6 +2694,50 @@ impl Engine {
             e.put(p, entry.clone())?;
         }
         Ok(())
+    }
+
+    /// Of `picked`, entries of repository `src`'s tree at their paths,
+    /// those `src` does not serve, each with why: a blob redacted there
+    /// (or one its format says it references: an image's layers), a
+    /// file of a package version quarantined there (as its format's
+    /// catalog names it). A hidden version's files are served still.
+    pub fn withheld_in(
+        &self,
+        src: &RepoInfo,
+        picked: &[(String, Entry)],
+    ) -> Result<Vec<(String, String)>> {
+        let f = self.format(&src.format)?.clone();
+        let states = self.states(src.id)?;
+        let redacted: HashSet<Digest> = self
+            .redactions(src.id)?
+            .into_iter()
+            .map(|x| x.sha256)
+            .collect();
+        if states.is_empty() && redacted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = src.store();
+        let mut out = Vec::new();
+        for (p, entry) in picked {
+            if let Entry::Blob { sha256, .. } = entry {
+                let mut need = vec![*sha256];
+                need.extend(f.references(entry, &store));
+                if need.iter().any(|d| redacted.contains(d)) {
+                    out.push((p.clone(), "redacted".to_string()));
+                    continue;
+                }
+            }
+            if let Some(it) = f.catalog(p, entry)
+                && let Some((crate::State::Quarantined, _)) =
+                    states.get(&(it.name.clone(), it.version.clone()))
+            {
+                out.push((
+                    p.clone(),
+                    format!("{} {} is quarantined", it.name, it.version),
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// The differences between two versions.

@@ -990,8 +990,8 @@ pub fn export(
         let st = Store::new(&store);
         rep.held += lines_of(
             &c,
-            "SELECT id, base, changes, items, actor, origin, provenance, verdicts, summary,
-                    created, expires
+            "SELECT id, base, changes, items, actor, origin, provenance, admin, verdicts,
+                    summary, created, expires
              FROM held WHERE repo = ?1 ORDER BY id",
             r.id,
             &dir.join("held.jsonl"),

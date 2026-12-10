@@ -652,6 +652,7 @@ mod tests {
             actor: "bob".into(),
             origin: pkgpod_engine::Origin::Upload,
             provenance: None,
+            admin: false,
             verdicts,
             summary: "upload".into(),
             created: 0,

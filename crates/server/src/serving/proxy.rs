@@ -1075,7 +1075,7 @@ pub(crate) async fn published_here(
         });
         Some(match seen {
             Some(h) => format!(
-                "published here by {h} (once {h} has no version of it: pkgpod names release {h} {name})"
+                "published here by {h} (once no version {h} keeps has it: pkgpod names release {h} {name})"
             ),
             None => "published here".to_string(),
         })

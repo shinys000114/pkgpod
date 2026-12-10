@@ -202,19 +202,20 @@ fn protects(settings: &Value) -> bool {
         .unwrap_or(true)
 }
 
-/// A proxy of format `format` that saw package `key` upstream (its first
-/// sights), if one did.
-fn upstream_first(tx: &Connection, format: &str, key: &str) -> Result<Option<String>> {
+/// Whether a proxy of format `format` saw package `key` upstream (its
+/// first sights).
+fn upstream_first(tx: &Connection, format: &str, key: &str) -> Result<bool> {
     Ok(tx
         .query_row(
-            "SELECT r.name FROM repos r
+            "SELECT 1 FROM repos r
              WHERE r.format = ?1 AND r.kind = 'proxy'
                AND EXISTS (SELECT 1 FROM first_seen f WHERE f.repo = r.id AND f.name = ?2)
-             ORDER BY r.name LIMIT 1",
+             LIMIT 1",
             params![format, key],
-            |x| x.get(0),
+            |_| Ok(()),
         )
-        .optional()?)
+        .optional()?
+        .is_some())
 }
 
 /// Refuses the commit of `changes` to hosted repository `r` (format
@@ -304,13 +305,11 @@ pub(crate) fn check_commit(
                 it.name, r.name
             )));
         }
-        if upload
-            && protect
-            && let Some(proxy) = upstream_first(tx, &r.format, &key)?
-        {
+        // Which proxy is not said: the uploader may not read it.
+        if upload && protect && upstream_first(tx, &r.format, &key)? {
             return Err(Error::Conflict(format!(
-                "{} came from upstream first ({proxy} has fetched it): to publish it here, claim it first (pkgpod names claim {} {})",
-                it.name, r.name, it.name
+                "{} came from upstream first (a proxy of {} repositories here has fetched it): to publish it here, claim it first (pkgpod names claim {} {})",
+                it.name, r.format, r.name, it.name
             )));
         }
         new.insert(key);
@@ -360,8 +359,10 @@ impl Engine {
     /// Lets go of package `name` in hosted repository `repo`: its names
     /// row (the name uploaded or claimed there) goes, so proxies of its
     /// format fetch the name again and its next upload here is a first
-    /// one. Refused while the repository has a version of it (in its
-    /// current version). The name in the format's key.
+    /// one. Refused while the repository has a version of it: in its
+    /// current version, or in any it keeps (an older one retention
+    /// keeps, a labelled one, a hotfix's), which is served still at its
+    /// number or label. The name in the format's key.
     pub fn release_name(&self, repo: &str, name: &str) -> Result<String> {
         let r = self.repo(repo)?;
         if r.kind != Kind::Hosted {
@@ -403,6 +404,16 @@ impl Engine {
                 "{repo} still has {named}: a name is released once its versions are removed"
             )));
         }
+        if let Some((seq, labels, it)) = self.kept_with(&r, f.as_ref(), &key)? {
+            let labels = match labels.is_empty() {
+                true => String::new(),
+                false => format!(" (label {})", labels.join(", ")),
+            };
+            return Err(Error::Conflict(format!(
+                "{repo} still has {} {} in version {seq}{labels}: a name is released once no version kept has it (retention: keep_versions, keep_days; a label keeps its version)",
+                it.name, it.version
+            )));
+        }
         let n = self.db().write(|tx| {
             tx.execute(
                 "DELETE FROM names WHERE repo = ?1 AND name = ?2",
@@ -416,6 +427,34 @@ impl Engine {
             )));
         }
         Ok(key)
+    }
+
+    /// A version repository `r` (of format `f`) keeps besides its current
+    /// one that has a package of name `key` (in the format's key), the
+    /// newest first: its number, its labels and the package version it
+    /// has. Each kept tree is read where it is not the current one's.
+    fn kept_with(
+        &self,
+        r: &RepoInfo,
+        f: &dyn Format,
+        key: &str,
+    ) -> Result<Option<(i64, Vec<String>, crate::Item)>> {
+        let cur = self.current(r)?.map_or_else(crate::tree::empty, |v| v.root);
+        let mut read = HashSet::from([cur]);
+        for v in self.versions_where(r.id, "?2 = ?2", 0)? {
+            if !read.insert(v.root) {
+                continue;
+            }
+            for c in self.objects().diff(&cur, &v.root)? {
+                if let Some(e) = &c.new
+                    && let Some(it) = f.catalog(&c.path, e)
+                    && f.name_key(&it.name).as_deref() == Some(key)
+                {
+                    return Ok(Some((v.seq, v.labels, it)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The hosted repositories of format `format` that publish package
@@ -651,9 +690,10 @@ mod tests {
             })
             .unwrap();
         let one = blob(&r, "one");
+        // Which proxy is not said: the uploader may not read it.
         conflict(
             upload(&e, &r, "p/Left-Pad_1", Some(one.clone()), true),
-            "pkgpod names claim acme Left-Pad",
+            "Left-Pad came from upstream first (a proxy of toy repositories here has fetched it): to publish it here, claim it first (pkgpod names claim acme Left-Pad)",
         );
         upload(&e, &open, "p/left-pad_1", Some(one.clone()), false).unwrap();
         assert_eq!(
@@ -672,6 +712,43 @@ mod tests {
         );
         upload(&e, &r, "p/hello_1", Some(one), false).unwrap();
         assert_eq!(e.published_here("toy", "hello").unwrap(), ["acme"]);
+    }
+
+    /// A name that came in by an import (or a promotion) is not
+    /// published here to proxies; an upload of it makes it so, as a
+    /// first upload would. A claim stays a claim.
+    #[test]
+    fn an_upload_publishes_a_name_that_came_in_otherwise() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "acme", json!({})).unwrap();
+        e.change(&r, "admin", |_, ed| {
+            ed.set_origin(Origin::Import {
+                version: None,
+                was: None,
+            });
+            ed.put("p/hello_1", blob(&r, "one"))?;
+            ed.put("p/world_1", blob(&r, "world"))?;
+            Ok("import".into())
+        })
+        .unwrap();
+        assert!(e.published_here("toy", "hello").unwrap().is_empty());
+        upload(&e, &r, "p/hello_2", Some(blob(&r, "two")), false).unwrap();
+        assert_eq!(e.published_here("toy", "hello").unwrap(), ["acme"]);
+        assert!(e.published_here("toy", "world").unwrap().is_empty());
+        e.claim_name("acme", "world", "admin").unwrap();
+        upload(&e, &r, "p/world_2", Some(blob(&r, "two")), false).unwrap();
+        let via: String = e
+            .db()
+            .read(|c| {
+                c.query_row(
+                    "SELECT via FROM names WHERE repo = ?1 AND name = 'world'",
+                    [r.id],
+                    |x| x.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(via, "claim");
     }
 
     /// A tag an immutable_tags pattern matches is not moved or deleted
@@ -805,10 +882,11 @@ mod tests {
         assert_eq!(at("tags/app_v1"), None);
     }
 
-    /// A name is released once the repository has no version of it:
-    /// proxies may fetch it again. Its first sights went with its last
-    /// version, as a cleanup's or a removal's; one with versions left
-    /// keeps them.
+    /// A name is released once the repository has no version of it,
+    /// in its current version or any it keeps (an older one, a labelled
+    /// one): proxies may fetch it again. Its first sights went with its
+    /// last version, as a cleanup's or a removal's; one with versions
+    /// left keeps them.
     #[test]
     fn names_released_once_no_version_is_left() {
         let d = tempfile::tempdir().unwrap();
@@ -834,6 +912,27 @@ mod tests {
         );
         remove("p/Hello_2", Origin::Cleanup);
         assert!(e.first_seen(r.id, "Hello").unwrap().is_empty());
+        // Kept versions have it still: the newest of them is named.
+        let seq = e.current(&e.repo("acme").unwrap()).unwrap().unwrap().seq;
+        conflict(
+            e.release_name("acme", "hello").map(|_| ()),
+            &format!(
+                "acme still has Hello 2 in version {}: a name is released once no version kept has it",
+                seq - 1
+            ),
+        );
+        // Retention takes them, but a labelled one.
+        e.label("acme", "lts", Some(seq - 2), "", false, "admin")
+            .unwrap();
+        let none = json!({"keep_versions": 0, "keep_days": 0});
+        let r = e.update_settings("acme", &none).unwrap();
+        e.prune(&r).unwrap();
+        conflict(
+            e.release_name("acme", "hello").map(|_| ()),
+            &format!("acme still has Hello 1 in version {} (label lts)", seq - 2),
+        );
+        e.unlabel("acme", "lts").unwrap();
+        e.prune(&r).unwrap();
         assert_eq!(e.release_name("acme", "HELLO").unwrap(), "hello");
         assert!(e.published_here("toy", "hello").unwrap().is_empty());
         assert!(matches!(

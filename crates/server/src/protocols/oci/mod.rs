@@ -1255,7 +1255,11 @@ mod tests {
         let f = app.engine.format("oci").unwrap().clone();
         let changes = app.engine.held_one(id).unwrap().changes;
         let p = pkgpod_engine::held::pointers(&*f, &changes);
-        let out = app.engine.release(id, "admin", p, None).unwrap();
+        let unrecorded = pkgpod_engine::held::unrecorded;
+        let out = app
+            .engine
+            .release(id, "admin", p, None, &unrecorded)
+            .unwrap();
         assert!(out.version.is_some());
         assert_eq!(get("app/manifests/1.0".into()).await.0, 200);
         assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
@@ -1276,7 +1280,7 @@ mod tests {
 
         // Rejected: the index goes; the children a digest push put are
         // served again by their digest.
-        app.engine.reject(id2, "admin").unwrap();
+        app.engine.reject(id2, "admin", &unrecorded).unwrap();
         assert_eq!(get(format!("app/manifests/{di}")).await.0, 404);
         assert_eq!(get(format!("app/manifests/{child}")).await.0, 200);
         assert_eq!(get(format!("app/manifests/{dc}")).await.0, 200);

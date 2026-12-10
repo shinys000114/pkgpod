@@ -238,7 +238,8 @@ format:
   refused until the name is claimed.
 - `pkgpod names claim REPO NAME` claims a name before its first
   upload; `pkgpod names release REPO NAME` lets one with no version
-  left go, for proxies to fetch again (`POST
+  left go, for proxies to fetch again, once no version the repository
+  keeps (`keep_versions`, `keep_days`, a label) has it either (`POST
   /api/v1/repos/<repo>/names/claim` with `{"name": ...}`, `DELETE
   /api/v1/repos/<repo>/names/<name>`; a package named `claim` is
   released at the same path).

@@ -491,6 +491,43 @@ fn promotion_copies_entries_not_bytes() {
     );
 }
 
+/// A promotion copies nothing its source does not serve: a file
+/// redacted there, or one of a package version quarantined there, is
+/// refused (409), naming each; a hidden version's file (served still)
+/// is copied, as is one quarantined in another repository.
+#[test]
+fn promotion_refuses_what_its_source_withholds() {
+    let (_d, e) = engine();
+    hosted(&e, "testing");
+    hosted(&e, "stable");
+    for (p, body) in [("x/foo_1", "foo"), ("x/bar_1", "bar"), ("x/baz_1", "baz")] {
+        upload(&e, "testing", p, body);
+    }
+    let t = e.repo("testing").unwrap();
+    let sha = |body: &str| Digest::of(body.as_bytes());
+    e.redact(t.id, &sha("foo"), "holds a key", "admin").unwrap();
+    let q = Some(pkgpod_engine::State::Quarantined);
+    e.set_state(t.id, "bar", "1", q, "a bad build", "admin")
+        .unwrap();
+    let hidden = Some(pkgpod_engine::State::Hidden);
+    e.set_state(t.id, "baz", "1", hidden, "", "admin").unwrap();
+    let stable = e.repo("stable").unwrap();
+    e.set_state(stable.id, "baz", "1", q, "", "admin").unwrap();
+    let all: Vec<String> = ["x/foo_1", "x/bar_1", "x/baz_1"].map(String::from).into();
+    let err = e
+        .plan_promote("testing", None, &all, "stable", "test")
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "testing does not serve what this copies: x/foo_1 (redacted), x/bar_1 (bar 1 is quarantined)"
+    );
+    let p = e
+        .plan_promote("testing", None, &["x/baz_1".into()], "stable", "test")
+        .unwrap();
+    assert_eq!(p.changes.len(), 1);
+}
+
 /// D16: a plan says which links it leaves pointing at nothing: the
 /// target removed (a whole directory too), a lone link promoted, a link
 /// made to nothing; never one that still reaches its target (through

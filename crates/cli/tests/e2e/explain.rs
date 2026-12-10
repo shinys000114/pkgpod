@@ -398,7 +398,7 @@ fn npm_proxy_cooldown_opened_early() {
     assert!(said.starts_with(&r.h("x-pkgpod-why").unwrap()), "{said}");
     assert_eq!(
         said,
-        "published here by js (once js has no version of it: pkgpod names release js left-pad): np does not fetch left-pad (404)"
+        "published here by js (once no version js keeps has it: pkgpod names release js left-pad): np does not fetch left-pad (404)"
     );
 }
 

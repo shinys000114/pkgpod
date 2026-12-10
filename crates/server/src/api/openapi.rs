@@ -2861,7 +2861,7 @@ fn ops() -> Vec<Op> {
                 ("changed", boolean()),
             ], &["name", "changed"])),
         // Lane b (P9c): a name let go.
-        op("delete", "/api/v1/repos/{repo}/names/{name}", "name_release", "Release a package name of a hosted repository (repository admin; audited), once the repository has no version of it: the name is held there no more (uploaded or claimed), so proxies of its format fetch it again. 409, naming the versions, while some are left.")
+        op("delete", "/api/v1/repos/{repo}/names/{name}", "name_release", "Release a package name of a hosted repository (repository admin; audited), once no version the repository keeps (by retention or a label) has it: the name is held there no more (uploaded or claimed), so proxies of its format fetch it again. 409, naming the versions, while some are left.")
             .reply(200, "The name released, in its format's key.", object("", vec![
                 ("name", string()),
                 ("released", boolean()),

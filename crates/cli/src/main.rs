@@ -691,8 +691,8 @@ pub(crate) enum NamesCmd {
     /// pkgpod names claim js acme-tool
     Claim { repo: String, name: String },
     /// Release a package name of a hosted repository (repository
-    /// admins) once it has no version of it left: proxies of its format
-    /// fetch the name again.
+    /// admins) once no version it keeps (by retention or a label) has
+    /// it: proxies of its format fetch the name again.
     ///
     /// pkgpod names release js acme-tool
     Release { repo: String, name: String },

@@ -5,12 +5,15 @@
 //! current one (detached: the current one and the rolling labels stay)
 //! that gets a label of its own. Its files are uploaded (a raw body or a
 //! form, as an upload's, with its params) or, in a JSON body, paths of a
-//! hosted repository's version (`{from, version?, paths}`). With
-//! `with_deps` (deb), the packages that meet what its dists leave unmet
-//! are pulled too, from that repository's version, or for uploaded
-//! files from the repository's current one.
+//! hosted repository's version (`{from, version?, paths}`): refused
+//! (409, naming them) where that repository does not serve one (a file
+//! redacted there, a version quarantined there). With `with_deps`
+//! (deb), the packages that meet what its dists leave unmet are pulled
+//! too, from that repository's version, or for uploaded files from the
+//! repository's current one: of those, only versions available there
+//! (not hidden, quarantined or redacted).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{FromRequest, Path, Query, Request, State};
@@ -184,8 +187,9 @@ const PULL_ROUNDS: usize = 8;
 
 /// Pulls into `e`, a hotfix of deb repository `r`, from version `v` of
 /// `src` the packages that meet what the dists of `e` leave unmet (in
-/// the dist of the same name there: the newest that meets each), and
-/// again for what those need; what it pulled, said. What `r`'s
+/// the dist of the same name there: the newest available there that
+/// meets each, not one hidden, quarantined or redacted), and again for
+/// what those need; what it pulled, said. What `r`'s
 /// `deps_from` meets is not pulled, of the repositories `reads` names
 /// alone (those its caller may read: what it pulls says nothing of
 /// another).
@@ -199,8 +203,22 @@ fn pull_deps(
 ) -> pkgpod_engine::Result<String> {
     use pkgpod_deb::deps::{best, tree_pkgs, unmet_in};
     let leaves = app.engine.objects().walk(&v.root, "dists")?;
+    let f = app.engine.format(&src.format)?.clone();
+    let states = app.engine.states(src.id)?;
+    let redacted: HashSet<pkgpod_base::Digest> = app
+        .engine
+        .redactions(src.id)?
+        .into_iter()
+        .map(|x| x.sha256)
+        .collect();
     let mut by_dist: BTreeMap<String, Cands> = BTreeMap::new();
     for (path, entry, p) in tree_pkgs(leaves) {
+        if matches!(&entry, Entry::Blob { sha256, .. } if redacted.contains(sha256))
+            || f.catalog(&path, &entry)
+                .is_some_and(|it| states.contains_key(&(it.name, it.version)))
+        {
+            continue;
+        }
         let d = path.split('/').nth(1).unwrap_or("").to_string();
         by_dist.entry(d).or_default().push(((path, entry), p));
     }

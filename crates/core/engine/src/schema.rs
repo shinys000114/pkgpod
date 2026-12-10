@@ -289,12 +289,13 @@ CREATE TABLE redactions (
 -- changed paths (`changes`, JSON: each path with the entry it held and
 -- the one it gets), the package versions it brings (`items`, JSON
 -- [name, version] pairs), who made it, where it came from (`origin`,
--- as a version's) and from which CI (`provenance`), what the checks of
--- it said (`verdicts`, JSON), its summary; when it was held and when it
--- goes unless released (`expires`, NULL: never). Released, it is
--- applied to the repository's current tree; rejected or expired, its
--- row goes. Garbage collection keeps the blobs its changes put. An id
--- is never given again.
+-- as a version's) and from which CI (`provenance`), whether who made it
+-- administered the repository then (`admin`: its release is checked as
+-- theirs), what the checks of it said (`verdicts`, JSON), its summary;
+-- when it was held and when it goes unless released (`expires`, NULL:
+-- never). Released, it is applied to the repository's current tree;
+-- rejected or expired, its row goes. Garbage collection keeps the blobs
+-- its changes put. An id is never given again.
 CREATE TABLE held (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
@@ -304,6 +305,7 @@ CREATE TABLE held (
     actor TEXT NOT NULL,
     origin TEXT NOT NULL,
     provenance TEXT,
+    admin INTEGER NOT NULL DEFAULT 0,
     verdicts TEXT NOT NULL,
     summary TEXT NOT NULL,
     created INTEGER NOT NULL,

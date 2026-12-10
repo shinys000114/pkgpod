@@ -539,3 +539,116 @@ fn held_release_keeps_file_history() {
     assert_eq!(at("hello.img.xz?version=1"), first);
     assert_eq!(at("hello-20261001.img.xz"), first);
 }
+
+/// npm's publish of `name` `version` to `repo` with token `t`: the
+/// status and body of its answer.
+fn npm_put(s: &Server, t: &str, repo: &str, name: &str, version: &str) -> (u16, String) {
+    let tgz = format!("{name} {version}").into_bytes();
+    let file = format!("{name}-{version}.tgz");
+    let doc = json!({
+        "name": name,
+        "versions": {version: {"name": name, "version": version}},
+        "dist-tags": {"latest": version},
+        "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/{repo}/{name}")))
+        .bearer_auth(t)
+        .json(&doc)
+        .send()
+        .unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+/// What a repository's settings refuse is refused at upload, never
+/// held: a writer's new name that publish_rules give to the admins (as
+/// npm answers a refusal, 403), with nothing held. A held upload is
+/// released as its uploader's: a writer's, whose name publish_rules
+/// gave to the admins since, is refused (409) and stays held; an
+/// admin's is published, its audit row written with its end.
+#[test]
+fn held_uploads_are_checked_as_their_uploaders() {
+    let s = Server::start();
+    cli_ok(&s, "repo create js -f npm");
+    let w = cli_token(&s, "w --repos js --write");
+    let a = cli_token(&s, "a --repos js --admin");
+    hold_uploads(&s, "js");
+    let rules = |p: &str| json!({"settings": {"publish_rules": [{"pattern": p, "role": "admin"}]}});
+    let (st, v) = api(&s, M::PATCH, "/api/v1/repos/js", Some(rules("corp-*")));
+    assert_eq!(st, 200, "{v}");
+    let (st, body) = npm_put(&s, &w, "js", "corp-tool", "1.0.0");
+    assert_eq!(st, 403, "{body}");
+    assert!(
+        body.contains("corp-tool is a new name in js, whose publish_rules give it to its admins"),
+        "{body}"
+    );
+    assert_eq!(s.json(&["held", "list", "js"]), json!([]));
+
+    // A writer's upload held, then its name given to the admins.
+    assert_eq!(npm_put(&s, &w, "js", "hello", "1.0.0").0, 202);
+    let id = held_id(&s, "js");
+    let (st, v) = api(&s, M::PATCH, "/api/v1/repos/js", Some(rules("hello*")));
+    assert_eq!(st, 200, "{v}");
+    let release = format!("/api/v1/repos/js/held/{id}/release");
+    let (st, v) = api(&s, M::POST, &release, None);
+    assert_eq!(st, 409, "{v}");
+    assert!(
+        v.to_string()
+            .contains("hello is a new name in js, whose publish_rules give it to its admins"),
+        "{v}"
+    );
+    assert_eq!(held_id(&s, "js"), id);
+    assert!(audited_rows(&s, "js", "held release").is_empty());
+    let (st, v) = api(
+        &s,
+        M::POST,
+        &format!("/api/v1/repos/js/held/{id}/reject"),
+        None,
+    );
+    assert_eq!(st, 200, "{v}");
+    let rejected = audited_rows(&s, "js", "held reject");
+    let said = format!("held change {id} of admin: publish hello@1.0.0 (latest)");
+    assert_eq!(rejected, [said]);
+
+    // An admin's: held, released by the admin, published.
+    assert_eq!(npm_put(&s, &a, "js", "corp-tool", "1.0.0").0, 202);
+    let id = held_id(&s, "js");
+    let (st, v) = api(
+        &s,
+        M::POST,
+        &format!("/api/v1/repos/js/held/{id}/release"),
+        None,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(v["version"].is_i64(), "{v}");
+    assert_eq!(audited_rows(&s, "js", "held release").len(), 1);
+    assert_eq!(s.json(&["held", "list", "js"]), json!([]));
+}
+
+/// An OCI push over an immutable tag is refused (409) though a key in
+/// its config would have held it for review: never answered 201 and
+/// held. Pushed to another tag, it is held.
+#[test]
+fn an_oci_push_over_an_immutable_tag_is_refused_not_held() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s immutable_tags=v*");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    reg.push_image("img/app", "v1", b"hello layer");
+    let cfg = reg.blob("img/app", secret_text().as_bytes());
+    let l2 = reg.blob("img/app", b"acme layer");
+    let m2 = image_manifest(&cfg, &[(&l2, 10)], None);
+    let (st, body) = reg.manifest("img/app", "v1", OCI_M, &m2);
+    assert_eq!(st, 409, "{body}");
+    assert!(
+        body.contains("app:v1 is an immutable tag of img (immutable_tags)"),
+        "{body}"
+    );
+    assert_eq!(s.json(&["held", "list", "img"]), json!([]));
+    let (st, body) = reg.manifest("img/app", "next", OCI_M, &m2);
+    assert_eq!(st, 201, "{body}");
+    assert_eq!(
+        s.json(&["held", "list", "img"]).as_array().map(Vec::len),
+        Some(1)
+    );
+}

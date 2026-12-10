@@ -3,15 +3,18 @@
 //! A repository's uploads held for review (`/api/v1/repos/{repo}/held`),
 //! its admins': what each brings, who uploaded it, what its checks said
 //! and found, its files; released (published as uploaded, its checks
-//! not run again; one written through a group guarded by it again) or
+//! not run again; who may replace or publish what read as its
+//! uploader's; one written through a group guarded by it again) or
 //! rejected, with a reason or none. A held change not released goes
-//! when it expires (`held_days`). Each is audited and told to webhooks
-//! (`released`, `rejected`).
+//! when it expires (`held_days`). Each is audited in the transaction
+//! that ends it ([`end_record`]), and told to webhooks (`released`,
+//! `rejected`).
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
 use pkgpod_engine::held::Held;
 use pkgpod_engine::tree::Entry;
+use rusqlite::Transaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,6 +34,22 @@ fn held_of(app: &App, c: &Caller, repo: &str, id: i64) -> Result<(pkgpod_engine:
         Err(e) => return Err(e.into()),
     };
     Ok((r, h))
+}
+
+/// Writes the audit row of how a held change of repository `repo` (its
+/// id and name) ended, `action` by `actor`, in `tx`: the transaction
+/// that deletes the change's row ([`pkgpod_engine::held::End`]), so
+/// none ends unrecorded and none is recorded that did not end.
+pub(crate) fn end_record(
+    tx: &Transaction,
+    actor: &str,
+    action: &str,
+    (repo, name): (i64, &str),
+    detail: &str,
+) -> pkgpod_engine::Result<()> {
+    let now = pkgpod_base::now();
+    crate::auth::audit::append(tx, now, actor, action, "repo", name, Some(repo), detail)?;
+    Ok(())
 }
 
 /// What a held change's checks found, each with the hook that did.
@@ -142,8 +161,11 @@ pub(crate) async fn held_file(
 
 /// Publishes a held change as it was uploaded, its checks not run
 /// again (repository admin): 409, naming the paths, where they changed
-/// since. One written through a group is refused where the group's
-/// guard refuses it now, as it would the write ([`Held::via`]).
+/// since, or where the repository's settings refuse it as its
+/// uploader's ([`Held::admin`]: whether they administered it as they
+/// uploaded). One written through a group is refused where the
+/// group's guard refuses it now, as it would the write
+/// ([`Held::via`]).
 pub(crate) async fn held_release(
     State(app): St,
     Who(c): Who,
@@ -153,10 +175,7 @@ pub(crate) async fn held_release(
         let (r, h) = held_of(app, &c, &repo, id)?;
         let f = app.engine.format(&r.format)?.clone();
         let reads = super::deps_reads(app, &c, &r.name);
-        let by = pkgpod_engine::Actor {
-            admin: true,
-            ..pkgpod_engine::Actor::reading(c.name(), &reads)
-        };
+        let by = pkgpod_engine::Actor::reading(c.name(), &reads);
         let pointer = pkgpod_engine::held::pointers(&*f, &h.changes);
         let group = match h.via() {
             Some(g) => match app.engine.repo(g) {
@@ -177,14 +196,11 @@ pub(crate) async fn held_release(
             group: g,
             lets: &lets,
         });
-        let out = app.engine.release(id, by, pointer, via.as_ref())?;
-        app.auth.audit_repo(
-            c.name(),
-            "held release",
-            r.id,
-            &r.name,
-            &format!("held change {id} of {}: {}", h.actor, h.summary),
-        );
+        let end = |tx: &Transaction, h: &Held| {
+            let detail = format!("held change {id} of {}: {}", h.actor, h.summary);
+            end_record(tx, c.name(), "held release", (r.id, &r.name), &detail)
+        };
+        let out = app.engine.release(id, by, pointer, via.as_ref(), &end)?;
         let version = out.version.as_ref().map(|v| v.seq);
         let told = json!({"id": id, "version": version, "actor": c.name()});
         crate::ops::webhooks::emit_or_log(app, "released", &r.name, told);
@@ -218,14 +234,15 @@ pub(crate) async fn held_reject(
     };
     blocking(&app, move |app| {
         let (r, _) = held_of(app, &c, &repo, id)?;
-        let h = app.engine.reject(id, c.name())?;
         let reason = reason.trim();
-        let mut detail = format!("held change {id} of {}: {}", h.actor, h.summary);
-        if !reason.is_empty() {
-            detail.push_str(&format!(" (because: {reason})"));
-        }
-        app.auth
-            .audit_repo(c.name(), "held reject", r.id, &r.name, &detail);
+        let end = |tx: &Transaction, h: &Held| {
+            let mut detail = format!("held change {id} of {}: {}", h.actor, h.summary);
+            if !reason.is_empty() {
+                detail.push_str(&format!(" (because: {reason})"));
+            }
+            end_record(tx, c.name(), "held reject", (r.id, &r.name), &detail)
+        };
+        let h = app.engine.reject(id, c.name(), &end)?;
         let told = json!({"id": id, "summary": h.summary, "reason": reason, "actor": c.name()});
         crate::ops::webhooks::emit_or_log(app, "rejected", &r.name, told);
         Ok(Json(

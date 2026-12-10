@@ -327,7 +327,7 @@ mod tests {
     use crate::format::NoSigner;
     use crate::{Engine, Error, Item, Kind, NewRepo, Outcome};
 
-    /// Files named `<name>_<version>`.
+    /// Files named `<name>_<version>`, names in lower case.
     struct Toy;
 
     impl Format for Toy {
@@ -347,6 +347,9 @@ mod tests {
                 version: version.into(),
                 extra: String::new(),
             })
+        }
+        fn name_key(&self, name: &str) -> Option<String> {
+            Some(name.to_ascii_lowercase())
         }
     }
 
@@ -529,11 +532,55 @@ mod tests {
         assert_eq!(h.expires, Some(h.created + 3 * 86_400));
         assert_eq!(*s.gate.held.lock().unwrap(), [(id, "alice".to_string())]);
         let out =
-            s.e.release(id, "admin", crate::held::pointers(&Toy, &h.changes), None)
-                .unwrap();
+            s.e.release(
+                id,
+                "admin",
+                crate::held::pointers(&Toy, &h.changes),
+                None,
+                &crate::held::unrecorded,
+            )
+            .unwrap();
         let v = out.version.expect("released");
         assert_eq!(v.actor, "alice");
         assert!(s.at("hello_1").is_some());
+    }
+
+    /// An upload its repository's settings refuse is refused as it
+    /// would be unheld, though the gate would hold it: a writer's new
+    /// name that publish_rules give to admins is never held. An admin's
+    /// is held as theirs, and released as theirs by another admin.
+    #[test]
+    fn gate_holds_no_upload_its_settings_refuse() {
+        let rules = json!({"publish_rules": [{"pattern": "acme*", "role": "admin"}]});
+        let s = Setup::new(rules);
+        s.says(Verdict::Quarantine);
+        let err = s.upload("acme_1", "one").unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict(m) if m.contains("publish_rules give it to its admins")),
+            "{err}"
+        );
+        assert!(s.e.held_changes(s.r.id).unwrap().is_empty());
+        assert!(s.gate.held.lock().unwrap().is_empty());
+        let admin = Actor {
+            name: "alice",
+            reads: None,
+            admin: true,
+        };
+        let out =
+            s.e.change(&s.r, admin, |_, ed| {
+                ed.set_origin(Origin::Upload);
+                ed.put("acme_1", s.blob("one"))?;
+                Ok("put".into())
+            })
+            .unwrap();
+        let id = out.held.expect("held");
+        let h = s.e.held_one(id).unwrap();
+        assert!(h.admin);
+        let pointer = crate::held::pointers(&Toy, &h.changes);
+        let out =
+            s.e.release(id, "bob", pointer, None, &crate::held::unrecorded)
+                .unwrap();
+        assert_eq!(out.version.expect("released").actor, "alice");
     }
 
     /// A collection while an upload is checked, of no grace period,
