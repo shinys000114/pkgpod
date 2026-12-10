@@ -130,8 +130,8 @@ pub(super) async fn get_manifest(
             format!("{}:{re} is not here", cx.name),
         );
     };
-    // Redacted, or of a tag quarantined: refused by every tag and by
-    // its digest.
+    // Redacted, or of a tag quarantined (named by it, or reached by
+    // quarantined tags alone): refused by every tag and by its digest.
     let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
     if let Some(Some(no)) = blocking(move || withheld_manifest(&*app, &r, &image, &d)).await {
         return no;
@@ -245,26 +245,11 @@ pub(super) fn blob_held_for(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Option<
 }
 
 /// The refusal of manifest `d` of `image` in hosted repository `r`, if
-/// it is not served: redacted, or named by a tag that is quarantined
-/// (the version its tag names). Blocks.
+/// it is not served: redacted, or of a quarantined tag's image
+/// ([`hosted_manifest`]). Blocks.
 fn withheld_manifest(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) -> Option<Response> {
-    if let Some(no) = app.withheld(r, Some(d), None) {
-        return Some(no);
-    }
-    let v = app.engine().current(r).ok()??;
-    let objs = app.engine().objects();
-    let Entry::Dir { id } = objs
-        .resolve(&v.root, &format!("{image}/{}", crate::TAGS))
-        .ok()??
-    else {
-        return None;
-    };
-    let want = manifest_path(image, d);
-    objs.get(&id)
-        .ok()?
-        .iter()
-        .filter(|(_, e)| matches!(e, Entry::Ref { target } if *target == want))
-        .find_map(|(tag, _)| app.withheld(r, None, Some((image, tag))))
+    app.withheld(r, Some(d), None)
+        .or_else(|| hosted_manifest(app, r, image, d))
 }
 
 /// The first tag of `image` that names the manifest `d`.

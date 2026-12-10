@@ -542,6 +542,140 @@ fn oci_redacted_and_quarantined() {
     );
 }
 
+/// A quarantined tag's whole image is refused by its digests, hosted
+/// and in a proxy: its index's platform manifests, their layers, and
+/// its manifests asked for as blobs, at any image's address; a config
+/// or a layer a tag that is not quarantined reaches is served, and a
+/// tag naming the quarantined index is refused too. A writer's HEAD of
+/// such a layer finds it (a fixed image that shares it is pushed), and
+/// none mounts it into another repository. A proxy knows what it kept.
+#[test]
+fn oci_quarantined_image_by_digest() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public");
+    s.mkrepo("dst -f oci");
+    let w = s.mktoken("w --repos img --write");
+    let other = s.mktoken("o --repos dst --write");
+    let reg = Reg::of(&s, Some(&w));
+    let anon_reg = Reg::of(&s, None);
+    let ask = |r: &Reg, m: Method, p: &str| seen(r.req(m, p).send().unwrap());
+    let cfg = reg.blob("img/app", b"{}");
+    let shared = b"hello shared layer";
+    let ls = reg.blob("img/app", shared);
+    let mut platforms = Vec::new();
+    let mut layers = Vec::new();
+    for layer in [&b"hello amd64"[..], b"hello arm64"] {
+        let l = reg.blob("img/app", layer);
+        let m = image_manifest(&cfg, &[(&l, layer.len()), (&ls, shared.len())], None);
+        let d = format!("sha256:{}", sha_of(m.as_bytes()));
+        assert_eq!(reg.manifest("img/app", &d, OCI_M, &m).0, 201);
+        platforms.push((d, m.len()));
+        layers.push(l);
+    }
+    let listed: Vec<String> = platforms
+        .iter()
+        .map(|(d, n)| format!(r#"{{"mediaType":"{OCI_M}","digest":"{d}","size":{n}}}"#))
+        .collect();
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{}]}}"#,
+        listed.join(",")
+    );
+    let (st, multi) = reg.manifest("img/app", "multi", OCI_INDEX, &index);
+    assert_eq!(st, 201);
+    assert_eq!(reg.manifest("img/app", "latest", OCI_INDEX, &index).0, 201);
+    // Another tag's image shares the config and a layer.
+    let fixed = image_manifest(&cfg, &[(&ls, shared.len())], None);
+    assert_eq!(reg.manifest("img/app", "1.1", OCI_M, &fixed).0, 201);
+
+    cli_ok(&s, "state img app@multi quarantined --reason broken");
+    let (amd, arm) = (&platforms[0].0, &platforms[1].0);
+    let refused = [
+        format!("/v2/img/app/manifests/{amd}"),
+        format!("/v2/img/app/manifests/{arm}"),
+        "/v2/img/app/manifests/latest".to_string(),
+        format!("/v2/img/app/blobs/{}", layers[0]),
+        format!("/v2/img/app/blobs/{}", layers[1]),
+        format!("/v2/img/app/blobs/{multi}"),
+        format!("/v2/img/app/blobs/{amd}"),
+        // At another image's address of the repository.
+        format!("/v2/img/other/blobs/{}", layers[0]),
+    ];
+    for p in &refused {
+        let r = ask(&anon_reg, Method::GET, p);
+        assert_eq!(r.status, 403, "{p}: {}", r.body);
+        assert!(
+            r.body.contains("app multi is quarantined: broken"),
+            "{p}: {}",
+            r.body
+        );
+    }
+    for p in [
+        format!("/v2/img/app/blobs/{cfg}"),
+        format!("/v2/img/app/blobs/{ls}"),
+        "/v2/img/app/manifests/1.1".to_string(),
+    ] {
+        assert_eq!(ask(&anon_reg, Method::GET, &p).status, 200, "{p}");
+    }
+    let layer = format!("/v2/img/app/blobs/{}", layers[0]);
+    assert_eq!(ask(&anon_reg, Method::HEAD, &layer).status, 403);
+    assert_eq!(ask(&reg, Method::HEAD, &layer).status, 200);
+    assert_eq!(ask(&reg, Method::GET, &layer).status, 403);
+    let oreg = Reg::of(&s, Some(&other));
+    let mount = |d: &str| {
+        let p = format!("/v2/dst/app/blobs/uploads/?mount={d}&from=img/app");
+        oreg.status(Method::POST, &p)
+    };
+    assert_eq!(mount(&layers[0]), 202);
+    assert_eq!(mount(&ls), 201);
+    cli_ok(&s, "state img app@multi available");
+    for p in &refused {
+        assert_eq!(ask(&anon_reg, Method::GET, p).status, 200, "{p}");
+    }
+
+    // A proxy of it: what it kept of the tag before it was quarantined.
+    let p = Server::start();
+    let upstream = format!("upstream=http://127.0.0.1:{}/img", s.serve_port);
+    p.mkrepo(&format!(
+        "op -f oci -k proxy -s {upstream} -s visibility=public"
+    ));
+    let preg = Reg::of(&p, None);
+    for path in [
+        "/v2/op/app/manifests/multi".to_string(),
+        format!("/v2/op/app/manifests/{amd}"),
+        "/v2/op/app/manifests/1.1".to_string(),
+    ] {
+        assert_eq!(ask(&preg, Method::GET, &path).status, 200, "{path}");
+    }
+    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    for path in [
+        format!("/v2/op/app/manifests/{amd}"),
+        // Listed by the index it kept, itself never fetched.
+        format!("/v2/op/app/manifests/{arm}"),
+        "/v2/op/app/manifests/latest".to_string(),
+        format!("/v2/op/app/blobs/{}", layers[0]),
+        format!("/v2/op/app/blobs/{multi}"),
+        format!("/v2/op/app/blobs/{amd}"),
+    ] {
+        let r = ask(&preg, Method::GET, &path);
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert!(
+            r.body.contains("app multi is quarantined: broken"),
+            "{path}: {}",
+            r.body
+        );
+    }
+    for path in [
+        format!("/v2/op/app/blobs/{cfg}"),
+        format!("/v2/op/app/blobs/{ls}"),
+        "/v2/op/app/manifests/1.1".to_string(),
+    ] {
+        assert_eq!(ask(&preg, Method::GET, &path).status, 200, "{path}");
+    }
+    cli_ok(&p, "state op app@multi available");
+    let path = format!("/v2/op/app/blobs/{}", layers[0]);
+    assert_eq!(ask(&preg, Method::GET, &path).status, 200);
+}
+
 /// An image held for review, pushed again, is the same held change. It
 /// keeps its blobs as its manifests are kept:
 /// its config and the layers only it has are refused by their digest

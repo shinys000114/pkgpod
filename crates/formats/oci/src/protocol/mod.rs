@@ -52,12 +52,14 @@ mod group;
 mod lists;
 mod manifests;
 mod proxy;
+mod quarantine;
 mod uploads;
 
 use group::*;
 use lists::*;
 use manifests::*;
 use proxy::*;
+use quarantine::*;
 use uploads::*;
 
 pub use proxy::pin_closure;
@@ -243,12 +245,14 @@ struct Refs {
 type Referenced = HashMap<String, (Digest, Arc<Refs>)>;
 
 /// What the registry keeps in memory, one for the server: uploads in
-/// progress, and what each repository's manifests reference (by the
-/// version's root).
+/// progress, what each repository's manifests reference (by the
+/// version's root), and what its quarantined tags withhold
+/// ([`quarantine`]).
 #[derive(Default)]
 pub struct State {
     sessions: Mutex<HashMap<String, Session>>,
     referenced: Mutex<Referenced>,
+    quarantine: quarantine::Cache,
 }
 
 /// Blobs a repository's manifests reference (and the manifests), and

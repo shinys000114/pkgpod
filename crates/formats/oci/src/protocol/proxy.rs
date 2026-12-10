@@ -26,69 +26,22 @@ async fn withheld(
     .flatten()
 }
 
-/// The refusal of manifest `d` of `image` (`named` in its format's key)
-/// in proxy `r`, asked for by its digest, where a tag of the image that
-/// is quarantined names it in the cache, or names an index kept there
-/// that lists it (a platform's manifest; [`lists`]) ([`Host::withheld`]
-/// of that tag).
-async fn quarantined_digest(
+/// The refusal of `d` of `image` (`named` in its format's key) in proxy
+/// `r`, of a quarantined tag's image there ([`proxied_refusal`]; a tag
+/// that is not quarantined names `d` where `by_tag`).
+async fn quarantined(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
     image: &str,
     named: &str,
     d: Digest,
+    by_tag: bool,
 ) -> Option<Response> {
     let (app, r) = (app.clone(), r.clone());
     let (image, named) = (image.to_string(), named.to_string());
-    blocking(move || {
-        let states = app.engine().state_rows(r.id).ok()?;
-        states
-            .iter()
-            .filter(|s| s.name == named && s.state == pkgpod_engine::State::Quarantined)
-            .find_map(|s| {
-                let at = format!("{image}/manifests/{}", s.version);
-                let row = app.engine().cache_row(r.id, &at).ok()??;
-                let top = row.sha256?;
-                if top != d && !lists(&r, top, &d) {
-                    return None;
-                }
-                app.withheld(&r, None, Some((&named, &s.version)))
-            })
-    })
-    .await
-    .flatten()
-}
-
-/// Whether the index of digest `top` in proxy `r`'s store lists
-/// manifest `d`, itself or through an index it lists that is kept too.
-/// Only indexes are read (a manifest's entry in one says whether it is
-/// one), a few at most.
-fn lists(r: &RepoInfo, top: Digest, d: &Digest) -> bool {
-    let (mut todo, mut read) = (vec![top], HashSet::new());
-    while let Some(m) = todo.pop() {
-        if !read.insert(m) || read.len() > 16 {
-            continue;
-        }
-        let Ok(body) = std::fs::read(r.store().path(&m)) else {
-            continue;
-        };
-        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-        for e in v["manifests"].as_array().into_iter().flatten() {
-            let Some(c) = e["digest"].as_str().and_then(|x| parse_digest(x).ok()) else {
-                continue;
-            };
-            if c == *d {
-                return true;
-            }
-            if matches!(
-                e["mediaType"].as_str(),
-                Some(crate::OCI_INDEX | crate::DOCKER_LIST)
-            ) {
-                todo.push(c);
-            }
-        }
-    }
-    false
+    blocking(move || proxied_refusal(&*app, &r, &image, &named, &d, by_tag))
+        .await
+        .flatten()
 }
 
 pub(super) fn used(app: &Arc<dyn Host>, r: &RepoInfo, path: &str) {
@@ -401,11 +354,14 @@ pub(super) async fn proxy(
     if let Some(no) = withheld(app, r, asked.0, asked.1).await {
         return (Said::Answer, no);
     }
-    // A manifest asked for by its digest that a quarantined tag names
-    // in the cache: refused as the tag is.
-    if let Target::Manifest(re) = target
-        && let Ok(d) = parse_digest(re)
-        && let Some(no) = quarantined_digest(app, r, image, &named, d).await
+    // A manifest asked for by its digest, or a blob, of a quarantined
+    // tag's image as the proxy keeps it: refused as the tag is.
+    let by_digest = match target {
+        Target::Manifest(re) => parse_digest(re).ok(),
+        _ => blob,
+    };
+    if let Some(d) = by_digest
+        && let Some(no) = quarantined(app, r, image, &named, d, false).await
     {
         return (Said::Answer, no);
     }
@@ -508,8 +464,12 @@ pub(super) async fn proxy(
                     return failed(Failure::Unusable, &format!("{path}: moved to {to}"));
                 }
             };
-            // The manifest a tag names, redacted.
+            // The manifest a tag names, redacted, or named by a
+            // quarantined tag too.
             if by_tag && let Some(no) = withheld(app, r, Some(sha), None).await {
+                return (Said::Answer, no);
+            }
+            if by_tag && let Some(no) = quarantined(app, r, image, &named, sha, true).await {
                 return (Said::Answer, no);
             }
             // As a hosted repository's: its ETag the digest, a 304 to
