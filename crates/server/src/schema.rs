@@ -63,19 +63,21 @@ CREATE TABLE trust_rules (
     created INTEGER NOT NULL,
     used INTEGER
 );
--- A user's API tokens. `kind` is how it was made: 'user' by token
--- create, 'login' by pkgpod login, 'trust' given by the trust rule
--- `rule` for a CI's OIDC token (it goes with the rule). `role` is the
--- most it may do, whatever its user may: read, write, or admin (when
--- asked for, never a trust rule's). `claims` is where a trust rule's
--- token deploys from, which the versions it writes keep: what its CI
--- job's OIDC token said of it (JSON), NULL when it said none.
+-- API tokens, a user's but for a repository token. `kind` is how it
+-- was made: 'user' by token create, 'login' by pkgpod login, 'trust'
+-- given by the trust rule `rule` for a CI's OIDC token (it goes with
+-- the rule), 'repo' a repository's, which no person holds (`user`
+-- NULL). `role` is the most it may do, whatever its user may: read,
+-- write, or admin (when asked for, never a trust rule's). `claims` is
+-- where a trust rule's token deploys from, which the versions it
+-- writes keep: what its CI job's OIDC token said of it (JSON), NULL
+-- when it said none.
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
-    user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     hash BLOB NOT NULL UNIQUE,
-    kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust')),
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust', 'repo')),
     rule INTEGER REFERENCES trust_rules(id) ON DELETE CASCADE,
     repos TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
@@ -84,6 +86,7 @@ CREATE TABLE tokens (
     used INTEGER,
     claims TEXT,
     CHECK ((kind = 'trust') = (rule IS NOT NULL)),
+    CHECK ((kind = 'repo') = (user IS NULL)),
     CHECK (kind != 'trust' OR (expires IS NOT NULL AND role != 'admin')),
     CHECK (kind = 'trust' OR claims IS NULL)
 );
@@ -156,7 +159,8 @@ CREATE TABLE state (
 );
 -- Who did what to what. `kind` is what `target` names: a repository,
 -- a user, a team, a host, a webhook, a trust rule, a listener, a key, a
--- storage, or the server (target ''); `repo` that repository's id (no
+-- storage, a share link, or the server (target ''); `repo` that
+-- repository's id (no
 -- reference: rows outlive it), NULL when no repository had the name
 -- (`*`, every repository's grant). A repository's Activity is its
 -- rows by id. `hash` chains each row to the one before, so that a
@@ -167,7 +171,8 @@ CREATE TABLE audit (
     actor TEXT NOT NULL,
     action TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('repo', 'user', 'team', 'host', 'webhook',
-                                       'trust', 'listener', 'key', 'storage', 'server')),
+                                       'trust', 'listener', 'key', 'storage', 'share',
+                                       'server')),
     target TEXT NOT NULL,
     repo INTEGER,
     detail TEXT NOT NULL,
@@ -258,6 +263,40 @@ CREATE TABLE webhook_deliveries (
 );
 CREATE INDEX webhook_deliveries_hook ON webhook_deliveries(hook, id);
 CREATE INDEX webhook_deliveries_due ON webhook_deliveries(state, next_try);
+-- Checks a server admin defines, which repositories pick to run on what
+-- is uploaded to them: a command run without a shell (`argv`, a JSON
+-- array) or an HTTP POST to `url`, given at most `timeout_secs`;
+-- `secret` signs an HTTP hook's requests, kept as a webhook's is.
+CREATE TABLE hooks (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('command', 'http')),
+    argv TEXT,
+    url TEXT,
+    timeout_secs INTEGER NOT NULL DEFAULT 60 CHECK (timeout_secs BETWEEN 1 AND 600),
+    secret TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL,
+    CHECK ((kind = 'command') = (argv IS NOT NULL)),
+    CHECK ((kind = 'http') = (url IS NOT NULL))
+);
+-- Links that let whoever has one download a path of a repository (a
+-- file, or one of a version's) until `expires`, at most `max_uses`
+-- times (NULL: no count; `uses` so far): `hash` the link's secret's
+-- sha256, never the secret. Who made it, when, and a note. They go
+-- with their repository; an id is never given again.
+CREATE TABLE share_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash BLOB NOT NULL UNIQUE,
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    max_uses INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+    uses INTEGER NOT NULL DEFAULT 0 CHECK (uses >= 0),
+    actor TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX share_links_repo ON share_links(repo);
 -- A host's front page (its root, when no repository has it): a title and
 -- Markdown above and below the list of its repositories.
 CREATE TABLE host_pages (
@@ -344,6 +383,23 @@ mod tests {
         token(1, "user", "NULL", "read", "NULL").unwrap();
         token(2, "login", "NULL", "admin", "100").unwrap();
         token(3, "trust", "1", "write", "100").unwrap();
+        // A repository's token is no person's; every other kind is one's.
+        let repo_token = |n: i64, kind: &str, user: &str| {
+            run(&format!(
+                "INSERT INTO tokens (user, name, hash, kind, repos, role, created)
+                   VALUES ({user}, 'r', x'{n:02x}', '{kind}', '[\"hello\"]', 'read', 1)"
+            ))
+        };
+        repo_token(0x20, "repo", "NULL").unwrap();
+        assert!(
+            repo_token(0x21, "repo", "1").is_err(),
+            "a repo token of a user"
+        );
+        assert!(
+            repo_token(0x22, "user", "NULL").is_err(),
+            "a user token of no one"
+        );
+        run("DELETE FROM tokens WHERE hash = x'20'").unwrap();
         for (n, kind, rule, role, expires, why) in [
             (4, "session", "NULL", "read", "NULL", "kind"),
             (5, "user", "NULL", "owner", "NULL", "role"),
@@ -433,13 +489,69 @@ mod tests {
                    VALUES (1, 'admin', 'test', '{kind}', 'hello', '')"
             ))
         };
-        for kind in [
-            "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage",
-            "server",
-        ] {
+        for kind in crate::auth::AUDIT_KINDS {
             audit(kind).unwrap();
         }
         assert!(audit("thing").is_err());
+
+        // A hook is a command (its argv) or an HTTP one (its URL), given
+        // a minute unless told, ten at most.
+        let hook = |name: &str, kind: &str, argv: &str, url: &str, timeout: &str| {
+            run(&format!(
+                "INSERT INTO hooks (name, kind, argv, url, timeout_secs, created)
+                   VALUES ('{name}', '{kind}', {argv}, {url}, {timeout}, 1)"
+            ))
+        };
+        let (argv, url) = ("'[\"/usr/bin/true\"]'", "'https://scan.example.invalid/'");
+        hook("scan", "command", argv, "NULL", "60").unwrap();
+        hook("remote", "http", "NULL", url, "600").unwrap();
+        let t: i64 = db
+            .read(|c| {
+                c.query_row(
+                    "SELECT timeout_secs FROM hooks WHERE name = 'scan'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(t, 60);
+        for (name, kind, argv, url, timeout, why) in [
+            ("a", "shell", argv, "NULL", "60", "kind"),
+            ("b", "command", "NULL", url, "60", "a command without argv"),
+            (
+                "c",
+                "http",
+                argv,
+                "NULL",
+                "60",
+                "an HTTP hook without a URL",
+            ),
+            ("d", "command", argv, url, "60", "both"),
+            ("e", "command", argv, "NULL", "601", "too long"),
+            ("f", "command", argv, "NULL", "0", "no time"),
+            ("scan", "command", argv, "NULL", "60", "a name twice"),
+        ] {
+            assert!(hook(name, kind, argv, url, timeout).is_err(), "{why}");
+        }
+
+        // A share link: its hash once, a count above none, of a
+        // repository that is there; it goes with it.
+        let share = |n: i64, repo: i64, max: &str| {
+            run(&format!(
+                "INSERT INTO share_links (hash, repo, path, expires, max_uses, actor, created)
+                   VALUES (x'{n:02x}', {repo}, 'hello.txt', 100, {max}, 'admin', 1)"
+            ))
+        };
+        share(1, 1, "NULL").unwrap();
+        share(2, 1, "3").unwrap();
+        for (n, repo, max, why) in [
+            (1, 1, "NULL", "a hash twice"),
+            (3, 1, "0", "no use"),
+            (4, 9, "NULL", "of no repository"),
+        ] {
+            assert!(share(n, repo, max).is_err(), "{why}");
+        }
+        assert!(run("UPDATE share_links SET uses = -1").is_err());
 
         // A webhook of another kind than a template has none.
         run(
@@ -481,10 +593,16 @@ mod tests {
                VALUES ('oci', 1, 'ab', x'', 1);",
         )
         .unwrap();
+        run(
+            "INSERT INTO share_links (hash, repo, path, expires, actor, created)
+               VALUES (x'01', 1, 'hello.txt', 100, 'dev', 1)",
+        )
+        .unwrap();
         let of_hello = "SELECT (SELECT count(*) FROM grants WHERE repo = 1)
                           + (SELECT count(*) FROM jobs WHERE repo = 1)
-                          + (SELECT count(*) FROM format_state WHERE repo = 1)";
-        assert_eq!(count(of_hello), 3);
+                          + (SELECT count(*) FROM format_state WHERE repo = 1)
+                          + (SELECT count(*) FROM share_links WHERE repo = 1)";
+        assert_eq!(count(of_hello), 4);
         run("DELETE FROM repos WHERE id = 1").unwrap();
         assert_eq!(count(of_hello), 0, "gone with hello");
         assert_eq!(

@@ -5,12 +5,19 @@
 //! server's rows (in one transaction, before any repository), then the
 //! repositories, each whole or not at all, groups after their members,
 //! then the grants on them (a repository's by its id here) and the API
-//! tokens of a dump made with `--tokens` (whose entries name them).
+//! tokens and share links of a dump made with `--tokens` (whose entries
+//! name them).
 //!
 //! A repository holds again the names its tree has, as its commit of
 //! the tree goes in, then those the dump says it held (`names.jsonl`,
 //! none in a dump an older build made), each from when the old server
-//! first held it. That commit is an import's version, which names the
+//! first held it and by the kind of commit it came in by there. So too
+//! when it first saw each package version (the dump's times, not the
+//! import's), its package versions' states, its redacted blobs (each
+//! whether its blob is anywhere or not: one that comes back is not
+//! served) and its held changes, under their ids, each with the blobs
+//! its changes put (one whose blobs are nowhere is left out, said).
+//! That commit is an import's version, which names the
 //! version it was and where that came from, and keeps what its checks
 //! found; it holds the paths of its tree that held each blob, as of
 //! itself. Its labels come back on it as they were (pinned or rolling,
@@ -80,6 +87,12 @@ pub struct RepoReport {
     pub cache_skipped: u64,
     /// Versions of its files taken in.
     pub history: u64,
+    /// Package versions first seen, not available, blobs redacted and
+    /// changes held, taken in.
+    pub first_seen: u64,
+    pub states: u64,
+    pub redactions: u64,
+    pub held: u64,
     /// Whether its tree is the one exported (the same root).
     pub same_root: Option<bool>,
 }
@@ -93,6 +106,8 @@ pub struct ImportReport {
     pub remake: Vec<String>,
     /// API tokens taken in (of a dump made with `--tokens`).
     pub tokens: usize,
+    /// Share links taken in (of a dump made with `--tokens`).
+    pub share_links: usize,
     /// Repositories taken in whose address (a mirror's source, a
     /// proxy's upstream) is, or resolves to, one on an internal network
     /// that `upstream_allow` does not list: `repo: setting address`.
@@ -394,6 +409,26 @@ pub fn import(
                 &w,
             )?;
         }
+        for h in rows(&server, "hooks") {
+            let mut h = h.clone();
+            if let Some(url) = h.get("name").and_then(|n| addrs.checks.get(n.as_str()?)) {
+                h["url"] = Value::String(url.clone());
+            }
+            insert(
+                tx,
+                "hooks",
+                &[
+                    "name",
+                    "kind",
+                    "argv",
+                    "url",
+                    "timeout_secs",
+                    "secret",
+                    "created",
+                ],
+                &h,
+            )?;
+        }
         for h in rows(&server, "host_pages") {
             insert(
                 tx,
@@ -538,6 +573,10 @@ pub fn import(
         rep.tokens = take_tokens(app, &server, &mut rep.warnings)?;
         log(&format!("{} API token(s) taken in", rep.tokens));
     }
+    if server.get("share_links").is_some() {
+        rep.share_links = take_share_links(app, &server, &mut rep.warnings)?;
+        log(&format!("{} share link(s) taken in", rep.share_links));
+    }
 
     match internal(app, &addrs.fetched, &rep.repos) {
         Ok(v) => rep.internal = v,
@@ -570,17 +609,21 @@ struct Readdressed {
     fetched: Vec<(String, &'static str, Address)>,
     /// Each webhook's URL in its normal form, by the hook's name.
     hooks: HashMap<String, String>,
+    /// Each HTTP hook's (of those that check uploads), as a webhook's.
+    checks: HashMap<String, String>,
 }
 
 /// Reads every address of the dump again, as this pkgpod reads them:
 /// each repository's address settings (for its format and kind; one
 /// whose format or kind this pkgpod does not know is left to fail on
-/// its own) and each webhook's URL. Refused, when one is, naming each
-/// (never with more of the text than the parser's words quote).
+/// its own), each webhook's URL and each HTTP hook's. Refused, when one
+/// is, naming each (never with more of the text than the parser's
+/// words quote).
 fn readdress(app: &App, server: &Value, repos: &[(String, Value)]) -> Result<Readdressed> {
     let mut out = Readdressed {
         fetched: Vec::new(),
         hooks: HashMap::new(),
+        checks: HashMap::new(),
     };
     let mut refused = Vec::new();
     for (name, r) in repos {
@@ -621,6 +664,18 @@ fn readdress(app: &App, server: &Value, repos: &[(String, Value)]) -> Result<Rea
                 out.hooks.insert(name.to_string(), a.to_string());
             }
             Err(e) => refused.push(format!("webhook {name}: {e}")),
+        }
+    }
+    for h in rows(server, "hooks") {
+        let name = h.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(url) = h.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        match Address::parse(url.trim(), Use::Webhook) {
+            Ok(a) => {
+                out.checks.insert(name.to_string(), a.to_string());
+            }
+            Err(e) => refused.push(format!("hook {name}: {e}")),
         }
     }
     if !refused.is_empty() {
@@ -1139,7 +1194,309 @@ fn import_repo(
         Kind::Group => warnings.extend(group_read(app, &info)),
     }
     held_names(app, &info, &dir.join("names.jsonl"))?;
+    out.first_seen = first_seen(app, &info, &dir.join("first_seen.jsonl"))?;
+    (out.states, out.redactions) = states(
+        app,
+        &info,
+        &dir.join("states.jsonl"),
+        &dir.join("redactions.jsonl"),
+    )?;
+    let f = app.engine.format(&info.format)?.clone();
+    let mut put = |d: &Digest, size: Option<u64>, p: &str| {
+        if !seen.contains(d) {
+            place(&store, sources, d, size, p, &mut out)?;
+            seen.insert(*d);
+        }
+        Ok(())
+    };
+    let held = held_changes(
+        app,
+        &info,
+        r,
+        &dir.join("held.jsonl"),
+        warnings,
+        &mut put,
+        &|e| f.references(e, &store),
+    )?;
+    out.held = held;
     Ok(out)
+}
+
+/// Takes in when repository `r` first saw each package version, the
+/// lines of `p` (none if it is not there): the dump's times in place of
+/// those its tree's commit wrote. How many.
+fn first_seen(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<u64> {
+    let mut rows = Vec::new();
+    for l in read_lines(p)? {
+        let s = |k: &str| l.get(k).and_then(Value::as_str);
+        let n = |k: &str| l.get(k).and_then(Value::as_i64);
+        match (s("name"), s("version"), n("at"), n("since")) {
+            (Some(name), Some(version), Some(at), Some(since)) if !name.is_empty() => {
+                rows.push((name.to_string(), version.to_string(), at, since))
+            }
+            _ => {
+                return Err(bad(
+                    p,
+                    format!(
+                        "a line without its name, version or times: {}",
+                        Value::Object(l.clone())
+                    ),
+                ));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    app.db.write(|tx| {
+        let mut st = tx.prepare_cached(
+            "INSERT INTO first_seen (repo, name, version, at, since) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (repo, name, version) DO UPDATE SET at = excluded.at,
+                 since = excluded.since",
+        )?;
+        for (name, version, at, since) in &rows {
+            st.execute(rusqlite::params![r.id, name, version, at, since])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(rows.len() as u64)
+}
+
+/// Takes in the states of repository `r`'s package versions and its
+/// redacted blobs, the lines of `states` and `redactions` (none where
+/// one is not there), in one transaction that raises its state
+/// generation. How many of each.
+fn states(
+    app: &App,
+    r: &pkgpod_engine::RepoInfo,
+    states: &Path,
+    redactions: &Path,
+) -> Result<(u64, u64)> {
+    let mut st = Vec::new();
+    for l in read_lines(states)? {
+        let s = |k: &str| l.get(k).and_then(Value::as_str);
+        match (
+            s("name"),
+            s("version"),
+            s("state"),
+            l.get("at").and_then(Value::as_i64),
+        ) {
+            (Some(name), Some(version), Some(state @ ("hidden" | "quarantined")), Some(at))
+                if !name.is_empty() =>
+            {
+                st.push((
+                    name.to_string(),
+                    version.to_string(),
+                    state.to_string(),
+                    s("reason").unwrap_or_default().to_string(),
+                    s("actor").unwrap_or("import").to_string(),
+                    at,
+                ))
+            }
+            _ => {
+                return Err(bad(
+                    states,
+                    format!(
+                        "a line without its name, version, state (hidden or quarantined) or time: {}",
+                        Value::Object(l.clone())
+                    ),
+                ));
+            }
+        }
+    }
+    let mut red = Vec::new();
+    for l in read_lines(redactions)? {
+        let s = |k: &str| l.get(k).and_then(Value::as_str);
+        match (
+            s("sha256").and_then(|h| h.parse::<Digest>().ok()),
+            l.get("at").and_then(Value::as_i64),
+        ) {
+            (Some(d), Some(at)) => red.push((
+                d,
+                s("reason").unwrap_or_default().to_string(),
+                s("actor").unwrap_or("import").to_string(),
+                at,
+            )),
+            _ => {
+                return Err(bad(
+                    redactions,
+                    format!(
+                        "a line without its sha256 or time: {}",
+                        Value::Object(l.clone())
+                    ),
+                ));
+            }
+        }
+    }
+    if st.is_empty() && red.is_empty() {
+        return Ok((0, 0));
+    }
+    app.db.write(|tx| {
+        let mut ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO pkg_state (repo, name, version, state, reason, actor, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for (name, version, state, reason, actor, at) in &st {
+            ins.execute(rusqlite::params![
+                r.id, name, version, state, reason, actor, at
+            ])?;
+        }
+        let mut ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO redactions (repo, sha256, reason, actor, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (d, reason, actor, at) in &red {
+            ins.execute(rusqlite::params![r.id, d, reason, actor, at])?;
+        }
+        tx.execute(
+            "UPDATE repos SET state_gen = state_gen + 1 WHERE id = ?1",
+            [r.id],
+        )?;
+        Ok::<_, Error>(())
+    })?;
+    Ok((st.len() as u64, red.len() as u64))
+}
+
+/// Puts a blob (its sha256, its size where known) a dump's line at a
+/// path names in a repository's storage ([`place`]).
+type Place<'a> = dyn FnMut(&Digest, Option<u64>, &str) -> Result<()> + 'a;
+
+/// Takes in repository `r`'s held changes (its `repo.json` `j`), the
+/// lines of `p` (none if it is not there), each under its id, its blobs
+/// (and what they reference, `refs`) put in its storage first by
+/// `place`. One whose blobs are nowhere is left out, said in
+/// `warnings`. Its base is the version the import made where it was the
+/// dump's current one; else not known here. How many.
+fn held_changes(
+    app: &App,
+    r: &pkgpod_engine::RepoInfo,
+    j: &Value,
+    p: &Path,
+    warnings: &mut Vec<String>,
+    place: &mut Place<'_>,
+    refs: &dyn Fn(&Entry) -> Vec<Digest>,
+) -> Result<u64> {
+    let lines = read_lines(p)?;
+    if lines.is_empty() {
+        return Ok(0);
+    }
+    let was = j["current"].get("seq").and_then(Value::as_i64);
+    let now = app
+        .engine
+        .current(&app.engine.repo(&r.name)?)?
+        .map(|v| v.seq);
+    let mut n = 0;
+    for l in lines {
+        let l = Value::Object(l);
+        let id = l.get("id").and_then(Value::as_i64);
+        let created = l.get("created").and_then(Value::as_i64);
+        let (Some(id), Some(created)) = (id, created) else {
+            return Err(bad(p, format!("a line without its id or time: {l}")));
+        };
+        let puts = super::held_puts(&l["changes"])
+            .map_err(|e| bad(p, format!("held change {id}: {e}")))?;
+        let mut lost = None;
+        for (path, e) in &puts {
+            let Entry::Blob { sha256, size, .. } = e else {
+                continue;
+            };
+            let at = format!("held change {id}: {path}");
+            let mut need = vec![(*sha256, Some(*size))];
+            need.extend(refs(e).into_iter().map(|d| (d, None)));
+            if let Some(e) = need
+                .into_iter()
+                .find_map(|(d, size)| place(&d, size, &at).err())
+            {
+                lost = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = lost {
+            warnings.push(format!("{}: held change {id} is left out: {e}", r.name));
+            continue;
+        }
+        let base = l
+            .get("base")
+            .and_then(Value::as_i64)
+            .filter(|b| Some(*b) == was)
+            .and(now);
+        let text = |k: &str| match l.get(k) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.to_string()),
+        };
+        let s = |k: &str| l.get(k).and_then(Value::as_str).unwrap_or_default();
+        app.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO held (id, repo, base, changes, items, actor, origin, provenance,
+                                   verdicts, summary, created, expires)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    id,
+                    r.id,
+                    base,
+                    text("changes").unwrap_or_else(|| "[]".into()),
+                    text("items").unwrap_or_else(|| "[]".into()),
+                    s("actor"),
+                    text("origin").unwrap_or_else(|| r#"{"kind":"upload"}"#.into()),
+                    text("provenance"),
+                    text("verdicts").unwrap_or_else(|| "{}".into()),
+                    s("summary"),
+                    created,
+                    l.get("expires").and_then(Value::as_i64),
+                ],
+            )
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Takes in the share links of a dump made with `--tokens`, after the
+/// repositories they are of: each as the old server kept it (its hash,
+/// path, times and uses). One of a repository not taken in, or whose
+/// hash is not a sha256, is left out (a warning each). How many.
+fn take_share_links(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize> {
+    app.db.write(|tx| {
+        let mut n = 0;
+        for l in rows(server, "share_links") {
+            let repo = l.get("repo").and_then(Value::as_str).unwrap_or("?");
+            let path = l.get("path").and_then(Value::as_str).unwrap_or("?");
+            let who = format!("share link of {repo} {path}");
+            let Some(hash) = l
+                .get("hash")
+                .and_then(Value::as_str)
+                .and_then(|h| h.parse::<Digest>().ok())
+            else {
+                warnings.push(format!("{who} is left out: its hash is not a sha256"));
+                continue;
+            };
+            let id: Option<i64> = tx
+                .query_row("SELECT id FROM repos WHERE name = ?1", [repo], |r| r.get(0))
+                .optional()?;
+            let Some(id) = id else {
+                warnings.push(format!("{who} is left out: {repo} was not taken in"));
+                continue;
+            };
+            tx.execute(
+                "INSERT INTO share_links (hash, repo, path, expires, max_uses, uses, actor,
+                                          created, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ifnull(?6, 0), ?7, ?8, ifnull(?9, ''))",
+                rusqlite::params![
+                    hash,
+                    id,
+                    path,
+                    sql(l.get("expires")),
+                    sql(l.get("max_uses")),
+                    sql(l.get("uses")),
+                    sql(l.get("actor")),
+                    sql(l.get("created")),
+                    sql(l.get("note")),
+                ],
+            )?;
+            n += 1;
+        }
+        Ok::<_, Error>(n)
+    })
 }
 
 /// Takes in the versions of files repository `name` keeps, the lines of
@@ -1225,16 +1582,19 @@ fn history_seq(app: &App, info: &pkgpod_engine::RepoInfo, r: &Value) -> Result<(
 
 /// Takes in the names repository `r` has held, the lines of `p` (none
 /// if it is not there): each as the old server held it, from when it
-/// first did; one its tree's commit holds again keeps the earlier time.
+/// first did and by the kind of commit it came in by there; one its
+/// tree's commit holds again keeps the earlier time and the dump's kind
+/// (where the dump says one): an import's commit is not how it came.
 fn held_names(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<()> {
     let mut rows = Vec::new();
     for l in read_lines(p)? {
         let name = l.get("name").and_then(Value::as_str).unwrap_or("");
         let first = l.get("first").and_then(Value::as_i64);
         let origin = l.get("origin").and_then(Value::as_str).unwrap_or("");
+        let via = l.get("via").and_then(Value::as_str).unwrap_or("");
         match first {
             Some(first) if !name.is_empty() => {
-                rows.push((name.to_string(), first, origin.to_string()))
+                rows.push((name.to_string(), first, origin.to_string(), via.to_string()))
             }
             _ => {
                 return Err(bad(
@@ -1252,11 +1612,12 @@ fn held_names(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<()> {
     }
     app.db.write(|tx| {
         let mut st = tx.prepare_cached(
-            "INSERT INTO names (repo, name, first, origin) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(repo, name) DO UPDATE SET first = min(first, excluded.first)",
+            "INSERT INTO names (repo, name, first, origin, via) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, name) DO UPDATE SET first = min(first, excluded.first),
+                 via = CASE WHEN excluded.via = '' THEN via ELSE excluded.via END",
         )?;
-        for (name, first, origin) in &rows {
-            st.execute(rusqlite::params![r.id, name, first, origin])?;
+        for (name, first, origin, via) in &rows {
+            st.execute(rusqlite::params![r.id, name, first, origin, via])?;
         }
         Ok::<_, Error>(())
     })
@@ -2680,7 +3041,7 @@ mod tests {
         let l = lines(&dump.join("repos/g/names.jsonl"));
         assert_eq!(
             Value::Array(l.into_iter().map(Value::Object).collect()),
-            json!([{"name": "acme", "first": was[2][0].1, "origin": "py2"}])
+            json!([{"name": "acme", "first": was[2][0].1, "origin": "py2", "via": ""}])
         );
         assert_eq!(json_file(&dump.join("DUMP.json"))["counts"]["names"], 4);
 
@@ -2898,5 +3259,226 @@ mod tests {
             rep.failed
         );
         assert!(new.engine.repo("tree").is_err());
+    }
+
+    /// What a repository keeps of its packages and blobs besides its
+    /// tree goes over with it: when each version was first seen (a
+    /// proxy's too), the versions not available, the blobs redacted (one
+    /// whose blob is nowhere too, so that it is not served if it comes
+    /// back) and the changes held, under their ids, with the blobs they
+    /// put (one whose blobs are nowhere left out, said); the kind of
+    /// commit each name came in by; the hooks, and with --tokens the
+    /// share links. Exported again, they are the same.
+    #[test]
+    fn dump_carries_states_redactions_holds_and_hooks() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let make = |name: &str, kind: Kind, settings: Value| {
+            let n = NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            old.engine.create_repo(n, "test").unwrap()
+        };
+        let tree = make("tree", Kind::Hosted, json!({}));
+        let prox = make(
+            "prox",
+            Kind::Proxy,
+            json!({"upstream": "http://127.0.0.1:9/"}),
+        );
+        old.engine
+            .change(&tree, "test", |cx, e| {
+                let (sha, size) = cx.store.put_bytes(b"hello 1.0.0")?;
+                e.put("hello-1.0.0.txt", Entry::blob(sha, size, Value::Null))?;
+                Ok("put hello".into())
+            })
+            .unwrap();
+        let shown = Digest::of(b"hello 1.0.0");
+        // Put by a held change: in the store, named by no version.
+        let (put, size) = tree.store().put_bytes(b"acme 2.0.0").unwrap();
+        let (lost, nowhere) = (Digest::of(b"acme 3.0.0"), Digest::of(b"gone"));
+        let held = |sha: &Digest| {
+            json!([
+                {"path": "acme-2.0.0.txt", "old": null,
+                 "new": {"t": "blob", "sha256": sha, "size": size}},
+                {"path": "hello-1.0.0.txt",
+                 "old": {"t": "blob", "sha256": shown, "size": 11}, "new": null},
+            ])
+            .to_string()
+        };
+        old.db
+            .write(|tx| {
+                let ins = "INSERT INTO held (id, repo, base, changes, items, actor, origin,
+                                             provenance, verdicts, summary, created, expires)
+                           VALUES (?1, ?2, 2, ?3, '[[\"acme\",\"2.0.0\"]]', 'dev',
+                                   '{\"kind\":\"upload\"}', '{\"ref\":\"main\"}',
+                                   '{\"secrets\":\"quarantine\"}', 'upload acme', 7, ?4)";
+                tx.execute(ins, rusqlite::params![5, tree.id, held(&put), 100])?;
+                tx.execute(ins, rusqlite::params![6, tree.id, held(&lost), None::<i64>])?;
+                let (t, x) = (tree.id, prox.id);
+                tx.execute(
+                    "INSERT INTO first_seen (repo, name, version, at, since) VALUES
+                       (?1, 'hello', '1.0.0', 10, 10), (?2, 'left-pad', '1.0.0', 20, 0),
+                       (?2, 'left-pad', '1.1.0', 30, 25)",
+                    [t, x],
+                )?;
+                tx.execute(
+                    "INSERT INTO pkg_state (repo, name, version, state, reason, actor, at)
+                       VALUES (?1, 'hello', '1.0.0', 'quarantined', 'a secret', 'admin', 40),
+                              (?2, 'left-pad', '1.1.0', 'hidden', '', 'admin', 41)",
+                    [t, x],
+                )?;
+                tx.execute(
+                    "INSERT INTO redactions (repo, sha256, reason, actor, at)
+                       VALUES (?1, ?2, 'holds a key', 'admin', 50), (?1, ?3, '', 'admin', 51)",
+                    rusqlite::params![t, shown, nowhere],
+                )?;
+                tx.execute(
+                    "INSERT INTO names (repo, name, first, via) VALUES (?1, 'hello', 3, 'upload')",
+                    [t],
+                )?;
+                tx.execute(
+                    "INSERT INTO share_links (hash, repo, path, expires, max_uses, uses, actor,
+                                              created, note)
+                       VALUES (?1, ?2, 'hello-1.0.0.txt', 4000000000, 3, 1, 'admin', 5, 'acme')",
+                    rusqlite::params![Digest::of(b"link"), t],
+                )?;
+                tx.execute_batch(
+                    "INSERT INTO hooks (name, kind, argv, url, timeout_secs, secret, created)
+                       VALUES ('scan', 'command', '[\"/usr/bin/true\"]', NULL, 30, '', 1),
+                              ('remote', 'http', NULL, 'HTTPS://Scan.Example.invalid:443/in', 60,
+                               's3cret', 2);
+                     UPDATE repos SET state_gen = 3;",
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let one = d.path().join("one");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        let rep = export(&old, &one, opt, &mut |_| {}).unwrap();
+        assert_eq!(
+            (rep.first_seen, rep.states, rep.redactions, rep.held),
+            (3, 2, 2, 2)
+        );
+        let held_lines = lines(&one.join("repos/tree/held.jsonl"));
+        assert_eq!(held_lines.len(), 2);
+        assert_eq!(held_lines[0]["changes"][0]["path"], "acme-2.0.0.txt");
+        assert_eq!(held_lines[0]["provenance"], json!({"ref": "main"}));
+        assert_eq!(held_lines[0]["items"], json!([["acme", "2.0.0"]]));
+        assert!(Store::new(one.join("blobs")).has(&put));
+        assert_eq!(rep.missing.len(), 1, "{:?}", rep.missing);
+        assert_eq!(rep.missing[0].path, "held change 6: acme-2.0.0.txt");
+        let s = json_file(&one.join("server.json"));
+        assert_eq!(s["hooks"].as_array().unwrap().len(), 2);
+        assert_eq!(s["share_links"][0]["repo"], "tree");
+        assert_eq!(s["share_links"][0]["hash"], Digest::of(b"link").hex());
+        // Without --tokens, no share link.
+        let bare = d.path().join("bare");
+        let opt = ExportOptions {
+            tokens: false,
+            ..all()
+        };
+        export(&old, &bare, opt, &mut |_| {}).unwrap();
+        assert!(
+            json_file(&bare.join("server.json"))
+                .get("share_links")
+                .is_none()
+        );
+
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &one, &ImportOptions::default(), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.share_links, 1);
+        let left = "tree: held change 6 is left out: blob ";
+        assert_eq!(
+            rep.warnings.iter().filter(|w| w.starts_with(left)).count(),
+            1,
+            "{:?}",
+            rep.warnings
+        );
+        let t = rep.repos.iter().find(|r| r.name == "tree").unwrap();
+        assert_eq!((t.first_seen, t.states, t.redactions, t.held), (1, 1, 2, 1));
+        // The same rows, by repository name.
+        let q = |a: &App, sql: &str| a.db.read(|c| super::super::rows(c, sql)).unwrap();
+        for sql in [
+            "SELECT r.name, f.name, f.version, f.at, f.since FROM first_seen f
+             JOIN repos r ON r.id = f.repo ORDER BY 1, 2, 3",
+            "SELECT r.name, s.name, s.version, s.state, s.reason, s.actor, s.at FROM pkg_state s
+             JOIN repos r ON r.id = s.repo ORDER BY 1, 2, 3",
+            "SELECT r.name, x.sha256, x.reason, x.actor, x.at FROM redactions x
+             JOIN repos r ON r.id = x.repo ORDER BY 1, 2",
+            "SELECT r.name, n.name, n.first, n.via FROM names n
+             JOIN repos r ON r.id = n.repo ORDER BY 1, 2",
+            "SELECT r.name, h.id, h.changes, h.items, h.actor, h.origin, h.provenance,
+                    h.verdicts, h.summary, h.created, h.expires
+             FROM held h JOIN repos r ON r.id = h.repo WHERE h.id = 5",
+            "SELECT s.hash, r.name, s.path, s.expires, s.max_uses, s.uses, s.actor, s.created,
+                    s.note FROM share_links s JOIN repos r ON r.id = s.repo",
+        ] {
+            let was = q(&old, sql);
+            assert!(!was.is_empty(), "{sql}");
+            let mut was = Value::Array(was);
+            if sql.contains("FROM held") {
+                // Its JSON as this build writes it.
+                for k in ["changes", "items", "origin", "provenance", "verdicts"] {
+                    let v: Value = serde_json::from_str(was[0][k].as_str().unwrap()).unwrap();
+                    was[0][k] = Value::String(v.to_string());
+                }
+            }
+            assert_eq!(Value::Array(q(&new, sql)), was, "{sql}");
+        }
+        // Held on the version the dump held, the import's here.
+        let now = new
+            .engine
+            .current(&new.engine.repo("tree").unwrap())
+            .unwrap();
+        let base: Option<i64> = new
+            .db
+            .read(|c| c.query_row("SELECT base FROM held", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(base, now.map(|v| v.seq));
+        assert!(new.engine.repo("tree").unwrap().store().has(&put));
+        let state_gen = |a: &App, r: &str| -> i64 {
+            a.db.read(|c| {
+                c.query_row("SELECT state_gen FROM repos WHERE name = ?1", [r], |x| {
+                    x.get(0)
+                })
+            })
+            .unwrap()
+        };
+        assert!(state_gen(&new, "tree") > 0 && state_gen(&new, "prox") > 0);
+        let hooks = q(
+            &new,
+            "SELECT name, kind, argv, url, timeout_secs, secret, created FROM hooks ORDER BY name",
+        );
+        assert_eq!(hooks[0]["url"], "https://scan.example.invalid/in");
+        assert_eq!(hooks[0]["secret"], "s3cret");
+        assert_eq!(hooks[1]["argv"], "[\"/usr/bin/true\"]");
+
+        // Exported again: the same.
+        let two = d.path().join("two");
+        export(&new, &two, all(), &mut |_| {}).unwrap();
+        for f in [
+            "repos/tree/first_seen.jsonl",
+            "repos/prox/first_seen.jsonl",
+            "repos/tree/states.jsonl",
+            "repos/prox/states.jsonl",
+            "repos/tree/redactions.jsonl",
+            "repos/tree/names.jsonl",
+        ] {
+            assert_eq!(lines(&one.join(f)), lines(&two.join(f)), "{f}");
+        }
+        let (a, b) = (
+            json_file(&one.join("server.json")),
+            json_file(&two.join("server.json")),
+        );
+        assert_eq!(a["share_links"], b["share_links"]);
+        assert_eq!(b["hooks"][1], a["hooks"][1]);
     }
 }

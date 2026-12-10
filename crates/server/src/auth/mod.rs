@@ -1974,7 +1974,8 @@ const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.
 /// The kinds of thing an audit row is done to (`audit_kind`), as the
 /// schema has them.
 pub const AUDIT_KINDS: &[&str] = &[
-    "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage", "server",
+    "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage", "share",
+    "server",
 ];
 
 /// What an audit row of `action` is done to (its `kind`): a user (its

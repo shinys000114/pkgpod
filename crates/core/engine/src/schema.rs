@@ -41,7 +41,11 @@ CREATE TABLE repos (
     last_seq INTEGER NOT NULL DEFAULT 0,
     -- A mirror's last good sync (JSON, the server's): its jobs are
     -- pruned and are not in a dump, this is.
-    synced TEXT
+    synced TEXT,
+    -- Raised with each change of its packages' states or its blobs'
+    -- redactions, in the transaction that writes it: what a reader
+    -- keeps of those is good while this is the same.
+    state_gen INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX repos_storage ON repos(storage);
 -- Version and label ids are never given again either (a deleted
@@ -223,18 +227,90 @@ CREATE TABLE file_history_seq (
 ) WITHOUT ROWID;
 -- Every name (a format's normal key of it) a hosted repository has
 -- held, from its first commit of it on; kept when the package goes.
--- A group's rows (`repo` the group) are those of a hosted member that
--- left it, `origin` that member's name: the group keeps them from its
--- proxies. Written by the engine as versions are committed and as
--- members leave.
+-- `via` is the kind of that commit's origin (upload, import, promote,
+-- ...): a name that came in by an upload is one published here. A
+-- group's rows (`repo` the group) are those of a hosted member that
+-- left it, `origin` that member's name, `via` its row's: the group
+-- keeps them from its proxies. Written by the engine as versions are
+-- committed and as members leave.
 CREATE TABLE names (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     first INTEGER NOT NULL,
     origin TEXT NOT NULL DEFAULT '',
+    via TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, name)
 ) WITHOUT ROWID;
 CREATE INDEX names_name ON names(name);
+-- When this server first saw each version of a repository's packages
+-- (`name` and `version` as its format's catalog says them): `at`, when
+-- it did, and `since`, when a cooldown counts from: the upstream's
+-- publish time where it gives one; else 0 for a version in the first
+-- document the repository got for the name (old news to everyone);
+-- else `at`. A hosted repository's are written as its versions are
+-- committed, a proxy's as it reads its upstream's metadata; never a
+-- mirror's. Kept when the cache is emptied or the package goes; they
+-- go with their repository.
+CREATE TABLE first_seen (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (repo, name, version)
+) WITHOUT ROWID;
+-- A package version that is not available (`name` and `version` as
+-- its format's catalog says them): hidden (left out of the indexes,
+-- its files still served) or quarantined (left out, and its files
+-- refused); why, who said so and when. Available is no row.
+CREATE TABLE pkg_state (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('hidden', 'quarantined')),
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, name, version)
+) WITHOUT ROWID;
+-- A blob of a repository that is not served (it holds a secret): why,
+-- who said so and when. Garbage collection keeps it, so that it can be
+-- looked at; it goes with its repository.
+CREATE TABLE redactions (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    sha256 BLOB NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, sha256)
+) WITHOUT ROWID;
+-- A change to a hosted repository held back, not committed: computed on
+-- its version `base` (its number; NULL where that is not known), its
+-- changed paths (`changes`, JSON: each path with the entry it held and
+-- the one it gets), the package versions it brings (`items`, JSON
+-- [name, version] pairs), who made it, where it came from (`origin`,
+-- as a version's) and from which CI (`provenance`), what the checks of
+-- it said (`verdicts`, JSON), its summary; when it was held and when it
+-- goes unless released (`expires`, NULL: never). Released, it is
+-- applied to the repository's current tree; rejected or expired, its
+-- row goes. Garbage collection keeps the blobs its changes put. An id
+-- is never given again.
+CREATE TABLE held (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    base INTEGER,
+    changes TEXT NOT NULL,
+    items TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    provenance TEXT,
+    verdicts TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    expires INTEGER
+);
+CREATE INDEX held_repo ON held(repo, id);
+CREATE INDEX held_expires ON held(expires) WHERE expires IS NOT NULL;
 -- What a proxy logs in to its upstream with, given for that origin
 -- (scheme://host[:port]) only: `kind` basic or bearer, `secret` the
 -- value sealed (the server's key, bound to the row's repo, origin and
@@ -408,6 +484,60 @@ mod tests {
         db.write(|tx| tx.execute("DELETE FROM repos WHERE name = 'deps'", []))
             .unwrap();
         assert_eq!(count("SELECT count(*) FROM checks"), 0);
+    }
+
+    /// A package version is hidden or quarantined, nothing else; a
+    /// name's first sight, a version's state, a redaction and a held
+    /// change go with their repository, and a held change's id is not
+    /// given again.
+    #[test]
+    fn schema_states_sights_redactions_and_holds_go_with_their_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("e.db")).unwrap();
+        super::migrate(&db).unwrap();
+        let run = |q: &str| db.write(|tx| tx.execute_batch(q));
+        let count = |q: &str| -> i64 { db.read(|c| c.query_row(q, [], |r| r.get(0))).unwrap() };
+        run("INSERT INTO storages (name, path) VALUES ('main', '/a');
+             INSERT INTO repos (id, name, format, kind, storage, settings, created)
+               VALUES (1, 'hello', 'files', 'hosted', 'main', '{}', 1);")
+        .unwrap();
+        let state = |s: &str| {
+            run(&format!(
+                "INSERT OR REPLACE INTO pkg_state (repo, name, version, state, actor, at)
+                   VALUES (1, 'hello', '1.0.0', '{s}', 'admin', 1)"
+            ))
+        };
+        state("hidden").unwrap();
+        state("quarantined").unwrap();
+        assert!(state("available").is_err(), "available is no row");
+        let held = || {
+            run(
+                "INSERT INTO held (repo, changes, items, actor, origin, verdicts, summary, created)
+                   VALUES (1, '[]', '[]', 'dev', '{\"kind\":\"upload\"}', '{}', 'hello', 1)",
+            )
+            .unwrap();
+            count("SELECT max(id) FROM held")
+        };
+        let first = held();
+        run(
+            "INSERT INTO first_seen (repo, name, version, at, since) VALUES (1, 'hello', '1.0.0', 2, 0);
+             INSERT INTO redactions (repo, sha256, actor, at) VALUES (1, x'00', 'admin', 3);
+             INSERT INTO names (repo, name, first) VALUES (1, 'hello', 1);
+             UPDATE repos SET state_gen = state_gen + 1;",
+        )
+        .unwrap();
+        assert_eq!(count("SELECT state_gen FROM repos"), 1);
+        assert_eq!(count("SELECT count(*) FROM names WHERE via = ''"), 1);
+        run("DELETE FROM held WHERE id = 1").unwrap();
+        assert!(held() > first, "held change {first}'s id again");
+        run("DELETE FROM repos WHERE id = 1").unwrap();
+        for t in ["first_seen", "pkg_state", "redactions", "held"] {
+            assert_eq!(count(&format!("SELECT count(*) FROM {t}")), 0, "{t}");
+        }
+        let none = run(
+            "INSERT INTO first_seen (repo, name, version, at, since) VALUES (1, 'a', '1', 1, 1)",
+        );
+        assert!(none.is_err(), "none of a repository not there");
     }
 
     #[test]

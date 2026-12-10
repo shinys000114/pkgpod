@@ -5,20 +5,23 @@
 //! goes back into the schema that made it.
 //!
 //! Rows are written by name, not by id: the server's people, rights,
-//! pages, settings and listeners, its signing keys' files, each hosted
-//! repository's current state tree (a line per entry, with when its
-//! catalog row came in) and the versions of its files it keeps, each
-//! proxy's cache rows, the names each repository has held. Not in a
-//! dump, on purpose: sessions, jobs and their logs, formats' state of
-//! their repositories (as OCI's uploads), webhook deliveries, publish
-//! tokens, proxies' upstream secrets (given again after an import),
-//! versions before the current one and the labels on them (a protected
-//! one only when asked: the export is refused otherwise), a mirror's
-//! versions and labels (of one that keeps its syncs), the paths that
-//! held each blob (an import holds those of the tree it takes in), the
-//! OIDC tokens exchanged and the API tokens trust rules gave for them,
-//! login locks, the server's own markers; API tokens, downloads and the
-//! audit log only when asked.
+//! pages, settings, listeners and hooks, its signing keys' files, each
+//! hosted repository's current state tree (a line per entry, with when
+//! its catalog row came in) and the versions of its files it keeps,
+//! each proxy's cache rows, the names each repository has held (and by
+//! what kind of commit), when it first saw each package version, the
+//! states of its package versions, its redacted blobs and its held
+//! changes (with the blobs they put). Not in a dump, on purpose:
+//! sessions, jobs and their logs, formats' state of their repositories
+//! (as OCI's uploads), webhook deliveries, publish tokens, proxies'
+//! upstream secrets (given again after an import), versions before the
+//! current one and the labels on them (a protected one only when asked:
+//! the export is refused otherwise), a mirror's versions and labels (of
+//! one that keeps its syncs), the paths that held each blob (an import
+//! holds those of the tree it takes in), the OIDC tokens exchanged and
+//! the API tokens trust rules gave for them, login locks, the server's
+//! own markers; API tokens and share links, downloads and the audit log
+//! only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -32,9 +35,10 @@
 //! DUMP.json                 format, made_by, made, source_schema, options,
 //!                           repositories, counts, missing blobs
 //! server.json               users, teams, members (with their roles),
-//!                           grants, trust rules, webhooks, host pages,
-//!                           settings, listeners, badge tokens, keys
-//!                           (tokens with --tokens)
+//!                           grants, trust rules, webhooks, hooks, host
+//!                           pages, settings, listeners, badge tokens,
+//!                           keys (tokens and share links, by their
+//!                           hashes, with --tokens)
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
@@ -52,10 +56,20 @@
 //!                           fetch it came from: seq, gen)
 //! repos/<name>/names.jsonl  the names it has held, when any: name (its
 //!                           format's key), first (when), origin (a
-//!                           group's: the member that held it)
+//!                           group's: the member that held it), via
+//!                           (the kind of commit that first wrote it)
 //! repos/<name>/history.jsonl the versions of its files it keeps, when
 //!                           any (a files repository's): path, seq,
 //!                           sha256, size, added, name, meta
+//! repos/<name>/first_seen.jsonl when it first saw each package version,
+//!                           when any: name, version, at, since
+//! repos/<name>/states.jsonl its package versions not available, when
+//!                           any: name, version, state, reason, actor, at
+//! repos/<name>/redactions.jsonl its blobs not served, when any: sha256,
+//!                           reason, actor, at
+//! repos/<name>/held.jsonl   its held changes, when any: id, base,
+//!                           changes, items, actor, origin, provenance,
+//!                           verdicts, summary, created, expires
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported): each row
 //!                           with its kind, repository id and hash
@@ -137,6 +151,12 @@ pub struct ExportReport {
     pub names: u64,
     /// Versions of files the repositories keep.
     pub history: u64,
+    /// Package versions first seen, not available, blobs redacted and
+    /// changes held.
+    pub first_seen: u64,
+    pub states: u64,
+    pub redactions: u64,
+    pub held: u64,
     /// Blobs named (once per storage), and their bytes.
     pub blobs: u64,
     pub bytes: u64,
@@ -291,6 +311,10 @@ const SERVER: &[(&str, &str)] = &[
          FROM webhooks ORDER BY name",
     ),
     (
+        "hooks",
+        "SELECT name, kind, argv, url, timeout_secs, secret, created FROM hooks ORDER BY name",
+    ),
+    (
         "host_pages",
         "SELECT host, title, header, footer, updated, actor FROM host_pages ORDER BY host",
     ),
@@ -315,6 +339,13 @@ const SERVER: &[(&str, &str)] = &[
 const TOKENS: &str =
     "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.expires, k.created, k.used
      FROM tokens k JOIN users u ON u.id = k.user WHERE k.kind != 'trust' ORDER BY k.id";
+
+/// The share links a dump made with `--tokens` carries, as its API
+/// tokens: by their hashes, of repositories by name.
+const SHARE_LINKS: &str =
+    "SELECT s.hash, r.name AS repo, s.path, s.expires, s.max_uses, s.uses, s.actor, s.created,
+            s.note
+     FROM share_links s JOIN repos r ON r.id = s.repo ORDER BY s.id";
 
 /// Tables a dump carries (some only in part, or when asked) and tables
 /// it leaves out on purpose; every table of the schema is one or the
@@ -346,6 +377,14 @@ pub const CARRIED: &[&str] = &[
     "names",
     "file_history",
     "file_history_seq",
+    "first_seen",
+    "pkg_state",
+    "redactions",
+    // With the blobs their changes put.
+    "held",
+    "hooks",
+    // As API tokens: only when asked.
+    "share_links",
 ];
 pub const LEFT_OUT: &[&str] = &[
     // The paths that held each blob name versions a dump does not
@@ -429,6 +468,52 @@ fn tree_line(path: &str, e: &Entry, added: Option<i64>) -> Result<Map<String, Va
         m.insert("added".into(), a.into());
     }
     Ok(m)
+}
+
+/// The rows of `sql` (of repository `repo`, its `?1`) as the lines of
+/// file `p`, each first given to `f`; the file is made only when there
+/// is a row. How many.
+fn lines_of(
+    c: &Connection,
+    sql: &str,
+    repo: i64,
+    p: &Path,
+    f: &mut dyn FnMut(&mut Map<String, Value>) -> Result<()>,
+) -> Result<u64> {
+    let mut l: Option<Lines> = None;
+    each(c, sql, [repo], &mut |mut m| {
+        f(&mut m)?;
+        let l = match &mut l {
+            Some(l) => l,
+            None => l.insert(Lines::create(p.to_path_buf())?),
+        };
+        l.push(&m)
+    })?;
+    l.map_or(Ok(0), Lines::finish)
+}
+
+/// The paths a held change's `changes` (as JSON: each a path, the entry
+/// it held and the one it gets) put an entry at, with those entries.
+pub(crate) fn held_puts(changes: &Value) -> std::result::Result<Vec<(String, Entry)>, String> {
+    let Some(list) = changes.as_array() else {
+        return Err("its changes are not a list".into());
+    };
+    let mut out = Vec::new();
+    for c in list {
+        let path = c.get("path").and_then(Value::as_str).unwrap_or_default();
+        if path.is_empty() {
+            return Err("a change without its path".into());
+        }
+        match c.get("new") {
+            None | Some(Value::Null) => {}
+            Some(e) => {
+                let e: Entry =
+                    serde_json::from_value(e.clone()).map_err(|e| format!("{path}: {e}"))?;
+                out.push((path.to_string(), e));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A blob the dump names: where it should be, and who names it.
@@ -552,6 +637,7 @@ pub fn export(
     }
     if opt.tokens {
         server.insert("tokens".into(), Value::Array(rows(&c, TOKENS)?));
+        server.insert("share_links".into(), Value::Array(rows(&c, SHARE_LINKS)?));
     }
     // How many there are, in any case: an import says to make them again.
     let tokens: i64 = c.query_row(
@@ -829,22 +915,13 @@ pub fn export(
         // The names it has held (a hosted repository's, and those a
         // group kept of members that left it), which keep a group's
         // proxies from them: written when it holds any.
-        let mut l: Option<Lines> = None;
-        each(
+        rep.names += lines_of(
             &c,
-            "SELECT name, first, origin FROM names WHERE repo = ?1 ORDER BY name",
-            [r.id],
-            &mut |m| {
-                let l = match &mut l {
-                    Some(l) => l,
-                    None => l.insert(Lines::create(dir.join("names.jsonl"))?),
-                };
-                l.push(&m)
-            },
+            "SELECT name, first, origin, via FROM names WHERE repo = ?1 ORDER BY name",
+            r.id,
+            &dir.join("names.jsonl"),
+            &mut |_| Ok(()),
         )?;
-        if let Some(l) = l {
-            rep.names += l.finish()?;
-        }
         // The versions of its files it keeps, whose blobs no version of
         // it may name: written when it keeps any.
         let mut l: Option<Lines> = None;
@@ -877,12 +954,82 @@ pub fn export(
         if let Some(l) = l {
             rep.history += l.finish()?;
         }
+        // When it first saw each package version, which a cooldown
+        // counts from (a proxy's, whose cache may be emptied, too), the
+        // states of its package versions and its redacted blobs: each
+        // written when it has any.
+        rep.first_seen += lines_of(
+            &c,
+            "SELECT name, version, at, since FROM first_seen WHERE repo = ?1
+             ORDER BY name, version",
+            r.id,
+            &dir.join("first_seen.jsonl"),
+            &mut |_| Ok(()),
+        )?;
+        rep.states += lines_of(
+            &c,
+            "SELECT name, version, state, reason, actor, at FROM pkg_state WHERE repo = ?1
+             ORDER BY name, version",
+            r.id,
+            &dir.join("states.jsonl"),
+            &mut |_| Ok(()),
+        )?;
+        rep.redactions += lines_of(
+            &c,
+            "SELECT sha256, reason, actor, at FROM redactions WHERE repo = ?1 ORDER BY sha256",
+            r.id,
+            &dir.join("redactions.jsonl"),
+            &mut |_| Ok(()),
+        )?;
+        // Its held changes, and the blobs they put (with what those
+        // reference), which no version may name.
+        let f = app.engine.format(&r.format)?.clone();
+        let st = Store::new(&store);
+        rep.held += lines_of(
+            &c,
+            "SELECT id, base, changes, items, actor, origin, provenance, verdicts, summary,
+                    created, expires
+             FROM held WHERE repo = ?1 ORDER BY id",
+            r.id,
+            &dir.join("held.jsonl"),
+            &mut |m| {
+                let id = m["id"].as_i64().unwrap_or_default();
+                // Its JSON columns as JSON, not as the text they are
+                // kept in.
+                for k in ["changes", "items", "origin", "provenance", "verdicts"] {
+                    if let Some(Value::String(t)) = m.get(k) {
+                        let v = serde_json::from_str(t).map_err(|e| {
+                            Error::Invalid(format!("{}: held change {id}: its {k}: {e}", r.name))
+                        })?;
+                        m.insert(k.into(), v);
+                    }
+                }
+                for (p, e) in held_puts(&m["changes"])
+                    .map_err(|e| Error::Invalid(format!("{}: held change {id}: {e}", r.name)))?
+                {
+                    if let Entry::Blob { sha256, size, .. } = &e {
+                        let at = format!("held change {id}: {p}");
+                        need(*sha256, Some(*size), &at);
+                        for d in f.references(&e, &st) {
+                            need(d, None, &at);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
         rep.repos += 1;
     }
     log(&format!(
         "{} repositories written ({} tree entries, {} cache rows, {} names held, {} file versions)",
         rep.repos, rep.entries, rep.cache_rows, rep.names, rep.history
     ));
+    if rep.first_seen + rep.states + rep.redactions + rep.held > 0 {
+        log(&format!(
+            "{} versions first seen, {} states, {} redactions, {} held changes written",
+            rep.first_seen, rep.states, rep.redactions, rep.held
+        ));
+    }
     drop(c);
     drop(objs);
     drop(db);
@@ -979,6 +1126,10 @@ pub fn export(
                 "cache_rows": rep.cache_rows,
                 "names": rep.names,
                 "history": rep.history,
+                "first_seen": rep.first_seen,
+                "states": rep.states,
+                "redactions": rep.redactions,
+                "held": rep.held,
                 "blobs": rep.blobs,
                 "bytes": rep.bytes,
             },
