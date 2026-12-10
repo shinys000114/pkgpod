@@ -5,7 +5,7 @@
 //! the read caches of its storages, its daily run and the last runs of its collections and checks,
 //! recent log, metrics, outgoing webhooks, what fetches from elsewhere
 //! go out by, the CLI it hands out, Markdown notes, and what is wrong
-//! with it (doctor).
+//! with it (doctor), and the held changes past their time.
 
 pub mod cache;
 pub mod cli_dl;
@@ -14,6 +14,7 @@ pub mod disk;
 pub mod doctor;
 pub mod egress;
 pub mod health;
+pub mod held_expiry;
 pub mod limit;
 pub mod listeners;
 pub mod logs;

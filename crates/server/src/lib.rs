@@ -754,6 +754,8 @@ impl App {
             // By its id: the name is no repository's now.
             self.auth
                 .audit_repo(actor, "repo delete", r.id, repo, &detail);
+            let told = serde_json::json!({"actor": actor});
+            webhooks::emit_or_log(self, "delete", repo, told);
             aside?.then(|| r.storage_path.join("trees"))
         };
         if let Some(trees) = trees {
@@ -976,6 +978,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let counts = stats::writer(app.clone());
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
+    let held = ops::held_expiry::spawn(app.clone());
     let lag = serving::mirrors::watch(app.clone());
     let disks = ops::disk::watch(app.clone());
     let caches = ops::cache::watch(app.clone());
@@ -1026,6 +1029,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     republish.abort();
     daily.abort();
     hooks.abort();
+    held.abort();
     lag.abort();
     disks.abort();
     caches.abort();

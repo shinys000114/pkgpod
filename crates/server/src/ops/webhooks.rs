@@ -6,7 +6,12 @@
 //!
 //! Events: `version` (a new version of a repository: an upload, an
 //! operation, a promotion, a rollback, a cleanup; `detached` for a
-//! hotfix's, made beside the current one), `label` (a label set),
+//! hotfix's, made beside the current one), `label` (a label set; and a
+//! rolling label that followed a new version, `rolling`), `unlabel` (a
+//! label taken off), `delete` (a repository deleted), `held`,
+//! `released` and `rejected` (a change held for review, and what became
+//! of it), `state` (a package version hidden, quarantined or available
+//! again), `redacted` and `unredacted` (a file),
 //! `job` (a sync or import that ended; `job-failed` for those that did
 //! not end well only), `upstream` (a proxy's source, its upstream or
 //! a fallback, that began to fail, `failing`, as its `fallbacks` rule
@@ -16,7 +21,9 @@
 //! [`server_event`]) and `mirror-lag` (a mirror behind its upstream
 //! past its `lag_alert_hours`, `behind`, and `caught-up` after;
 //! [`mirror_lag`]). A hook takes some of them, for all repositories or
-//! some; `server` only a hook of every repository.
+//! some; `server` only a hook of every repository. Those the watch
+//! cannot find in the database ([`EMITTED`]) are told by what does them
+//! ([`emit`]).
 //!
 //! A hook's kind says how a delivery is sent:
 //!
@@ -78,6 +85,26 @@ pub const EVENTS: &[&str] = &[
     "upstream",
     "server",
     "mirror-lag",
+    "unlabel",
+    "delete",
+    "held",
+    "released",
+    "rejected",
+    "state",
+    "redacted",
+    "unredacted",
+];
+/// The events of a repository told by what does them ([`emit`]): no
+/// row of the database says they happened.
+pub const EMITTED: &[&str] = &[
+    "unlabel",
+    "delete",
+    "held",
+    "released",
+    "rejected",
+    "state",
+    "redacted",
+    "unredacted",
 ];
 pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
 /// What a template may hold, each as `{{name}}`.
@@ -474,7 +501,7 @@ fn render(t: &str, json: bool, event: &str, p: &Value, console: Option<&str>) ->
 /// What placeholder `name` is for a delivery of `event`: the delivery's
 /// event (`job-failed` for a job that failed), the repository (none
 /// for a ping or the server's own), the version number (a version's, a
-/// label's), what happened in a few words (never empty), who did it,
+/// label's; a package's version, of `state`), what happened in a few words (never empty), who did it,
 /// when (RFC 3339, UTC), the repository's page in the console (the
 /// console where it is not a repository's; none where `console_url` is
 /// not set).
@@ -483,10 +510,11 @@ fn fill(name: &str, event: &str, p: &Value, console: Option<&str>) -> String {
     match name {
         "event" => event.to_string(),
         "repo" => s("repo"),
-        "version" => p["version"]
-            .as_i64()
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
+        "version" => match &p["version"] {
+            Value::Number(n) => n.to_string(),
+            Value::String(v) => v.clone(),
+            _ => String::new(),
+        },
         "summary" => summary(p),
         "actor" => s("actor"),
         "time" => p["time"]
@@ -720,6 +748,64 @@ pub fn mirror_lag(app: &App, repo: &str, payload: &Value) -> Result<usize> {
     Ok(to.first().map_or(0, Vec::len))
 }
 
+/// Tells `event` (one of [`EMITTED`]) of repository `repo` to the
+/// active webhooks made by then that take it, of every repository or of
+/// `repo`: queued at once, sent with the watch's next round. `payload`
+/// says what happened (an object, or null for nothing more); its
+/// `event` and `repo` are set here, and its `time` (Unix seconds) unless
+/// it has one. The repository is not looked up: one deleted is told of.
+/// Not in a write of the database (it writes). How many webhooks it was
+/// queued for.
+///
+/// What each event's payload holds besides, as its caller gives it:
+///
+/// - `unlabel`: `label`, `version` (the number it named), `actor`;
+/// - `delete`: `actor`;
+/// - `held`: `id` (the held change), `summary`, `reason`, `actor`;
+/// - `released`: `id`, `version` (the number of the version it made),
+///   `actor`;
+/// - `rejected`: `id`, `reason`, `actor` (`pkgpod` for one that
+///   expired);
+/// - `state`: `name`, `version` (the package's), `state` (`hidden`,
+///   `quarantined`, `available`), `reason`, `actor`;
+/// - `redacted`, `unredacted`: `sha256`, `path` (where known),
+///   `reason`, `actor`.
+pub fn emit(app: &App, event: &str, repo: &str, payload: Value) -> Result<usize> {
+    let Some(event) = EMITTED.iter().find(|e| **e == event) else {
+        return Err(Error::Invalid(format!(
+            "event {event:?}: {}",
+            EMITTED.join(", ")
+        )));
+    };
+    let mut p = match payload {
+        Value::Object(m) => m,
+        Value::Null => serde_json::Map::new(),
+        other => {
+            return Err(Error::Invalid(format!(
+                "event {event}: a payload is a JSON object, not {other}"
+            )));
+        }
+    };
+    p.insert("event".into(), json!(event));
+    p.insert("repo".into(), json!(repo));
+    let time = p
+        .get("time")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(pkgpod_base::now);
+    p.insert("time".into(), json!(time));
+    let e = Event::at(event, repo, Value::Object(p));
+    let to = fan_out(app, std::slice::from_ref(&e), None)?;
+    Ok(to.first().map_or(0, Vec::len))
+}
+
+/// [`emit`], what fails logged: an event lost is not what it tells of
+/// undone.
+pub fn emit_or_log(app: &App, event: &str, repo: &str, payload: Value) {
+    if let Err(e) = emit(app, event, repo, payload) {
+        tracing::warn!("{repo}: webhooks of {event}: {e}");
+    }
+}
+
 /// A ping to one hook, delivered with the next round.
 pub fn ping(app: &App, name: &str) -> Result<i64> {
     let id = hook_id(app, name)?;
@@ -828,6 +914,8 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
         return Ok((Vec::new(), None));
     };
     let mut out = Vec::new();
+    // The labels there were before this round's.
+    let labels_before = cur.label;
     type VersionRow = (i64, String, String, i64, String, String, i64, bool, i64);
     let versions: Vec<VersionRow> = app.db.read(|c| {
         let mut st = c.prepare(
@@ -866,6 +954,19 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
             time,
         });
         out.push(e);
+        // The rolling labels followed it, in place (their rows kept):
+        // those there before this round and rolling still (one set
+        // since is told as set).
+        if !detached {
+            for label in rolling(app, repo_id, labels_before)? {
+                out.push(Event::at(
+                    "label",
+                    &repo,
+                    json!({"event": "label", "repo": repo, "label": label, "version": seq,
+                           "rolling": true, "actor": actor, "time": time}),
+                ));
+            }
+        }
     }
     let labels: Vec<(i64, String, String, i64, String, i64)> = app.db.read(|c| {
         let mut st = c.prepare(
@@ -933,6 +1034,19 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
     }
     let moved = (!out.is_empty()).then_some(cur);
     Ok((out, moved))
+}
+
+/// The rolling labels of repository `repo` (its id) of an id up to
+/// `upto`, by name.
+fn rolling(app: &App, repo: i64, upto: i64) -> Result<Vec<String>> {
+    Ok(app.db.read(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT name FROM labels WHERE repo = ?1 AND kind = 'rolling' AND id <= ?2
+             ORDER BY name",
+        )?;
+        st.query_map(params![repo, upto], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })?)
 }
 
 /// A source as the [`Gate`] keys it: proxy, generation, fallback.
@@ -1220,7 +1334,38 @@ fn summary(p: &Value) -> String {
     match p["event"].as_str().unwrap_or("") {
         "version" if !s("summary").is_empty() => s("summary"),
         "version" => format!("version {}", p["version"]),
+        "label" if p["rolling"] == true => {
+            format!("rolling label {} on version {}", s("label"), p["version"])
+        }
         "label" => format!("label {} on version {}", s("label"), p["version"]),
+        "unlabel" if p["version"].is_i64() => {
+            format!("label {} taken off version {}", s("label"), p["version"])
+        }
+        "unlabel" => format!("label {} taken off", s("label")),
+        "delete" => "repository deleted".to_string(),
+        "held" => because(format!("change {} held for review", p["id"]), &s("reason")),
+        "released" if p["version"].is_i64() => format!(
+            "held change {} released as version {}",
+            p["id"], p["version"]
+        ),
+        "released" => format!("held change {} released", p["id"]),
+        "rejected" => because(format!("held change {} rejected", p["id"]), &s("reason")),
+        "state" => because(
+            format!("{} {} {}", s("name"), s("version"), s("state")),
+            &s("reason"),
+        ),
+        "redacted" | "unredacted" => {
+            let what = match s("path") {
+                p if p.is_empty() => s("sha256"),
+                p => p,
+            };
+            let did = if s("event") == "redacted" {
+                "redacted"
+            } else {
+                "redacted no more"
+            };
+            because(format!("{what} {did}"), &s("reason"))
+        }
         "job" if s("summary").is_empty() => format!("{} {}", s("kind"), s("state")),
         "job" => format!("{} {}: {}", s("kind"), s("state"), s("summary")),
         "ping" => format!("pkgpod webhook {}: ping", s("hook")),
@@ -1234,6 +1379,14 @@ fn summary(p: &Value) -> String {
         "server" if !s("summary").is_empty() => s("summary"),
         "server" => format!("pkgpod: {} {}", s("subject"), s("state")),
         e => format!("pkgpod: {e}"),
+    }
+}
+
+/// `what`, and `why` after it where there is one.
+fn because(what: String, why: &str) -> String {
+    match why.trim() {
+        "" => what,
+        why => format!("{what}: {why}"),
     }
 }
 
@@ -2222,6 +2375,152 @@ mod tests {
             &json!({"event": "job", "repo": "debian", "kind": "sync", "state": "failed", "summary": "rsync exited 23"}),
         );
         assert_eq!(t, "debian: sync failed: rsync exited 23");
+    }
+
+    /// The events told by what does them go at once to the active
+    /// hooks that take them, of every repository or of that one, with
+    /// the event, the repository and the time set (a time given kept:
+    /// a hook made after it is not told); one the watch finds cannot be
+    /// told so, nor a payload that is no object. Each has a summary of
+    /// its own.
+    #[test]
+    fn webhooks_emitted_events_are_queued_for_the_hooks_that_take_them() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hosted(&app, "acme");
+        put_hook(&app, hook("all", "json", &["held", "rejected"])).unwrap();
+        let mut acme = hook("acme", "slack", &["held", "state", "delete"]);
+        acme.repos = vec!["acme".into()];
+        put_hook(&app, acme).unwrap();
+        put_hook(&app, hook("none", "json", &["version"])).unwrap();
+        let held = json!({"id": 3, "summary": "upload hello", "reason": "a key", "actor": "dev"});
+        assert_eq!(emit(&app, "held", "acme", held).unwrap(), 2);
+        assert_eq!(emit(&app, "held", "other", json!({"id": 4})).unwrap(), 1);
+        assert_eq!(emit(&app, "delete", "other", Value::Null).unwrap(), 0);
+        // Its time kept: a hook made after it is not told of it.
+        let at =
+            |t: i64| json!({"name": "hello", "version": "1.0.0", "state": "hidden", "time": t});
+        assert_eq!(emit(&app, "state", "acme", at(7)).unwrap(), 0);
+        let t = pkgpod_base::now() + 60;
+        assert_eq!(emit(&app, "state", "acme", at(t)).unwrap(), 1);
+        for bad in ["version", "label", "server", "nope"] {
+            let e = emit(&app, bad, "acme", Value::Null).unwrap_err();
+            assert!(
+                e.to_string().contains("unlabel, delete, held"),
+                "{bad}: {e}"
+            );
+        }
+        assert!(emit(&app, "held", "acme", json!([1])).is_err());
+        let queued: Vec<(String, Value)> = app
+            .db
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT w.name, d.payload FROM webhook_deliveries d
+                     JOIN webhooks w ON w.id = d.hook ORDER BY d.id",
+                )?;
+                st.query_map([], |r| {
+                    let p: String = r.get(1)?;
+                    Ok((r.get(0)?, serde_json::from_str(&p).unwrap()))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        let to: Vec<&str> = queued.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(to, ["all", "acme", "all", "acme"]);
+        let p = &queued[0].1;
+        assert_eq!(p["event"], "held");
+        assert_eq!(p["repo"], "acme");
+        assert_eq!(p["id"], 3);
+        assert!(p["time"].as_i64().unwrap() > 0);
+        assert_eq!(queued[3].1["time"], t);
+        assert_eq!(summary(p), "change 3 held for review: a key");
+        assert_eq!(summary(&queued[3].1), "hello 1.0.0 hidden");
+        let says = |p: Value| summary(&p);
+        assert_eq!(
+            says(json!({"event": "released", "id": 3, "version": 9})),
+            "held change 3 released as version 9"
+        );
+        assert_eq!(
+            says(json!({"event": "rejected", "id": 3, "reason": "expired after 7 days"})),
+            "held change 3 rejected: expired after 7 days"
+        );
+        assert_eq!(
+            says(json!({"event": "unlabel", "label": "rel", "version": 2})),
+            "label rel taken off version 2"
+        );
+        assert_eq!(
+            says(json!({"event": "redacted", "path": "a/key.txt", "sha256": "ab"})),
+            "a/key.txt redacted"
+        );
+        assert_eq!(
+            says(json!({"event": "unredacted", "sha256": "ab", "reason": "no key"})),
+            "ab redacted no more: no key"
+        );
+        assert_eq!(says(json!({"event": "delete"})), "repository deleted");
+        assert_eq!(
+            text(
+                &json!({"event": "state", "repo": "acme", "name": "hello", "version": "1.0.0",
+                         "state": "quarantined"})
+            ),
+            "acme: hello 1.0.0 quarantined"
+        );
+        assert_eq!(
+            fill("version", "state", &json!({"version": "1.0.0"}), None),
+            "1.0.0"
+        );
+    }
+
+    /// A rolling label that follows a new version is told as a label
+    /// set, `rolling`, with each version it follows after the round it
+    /// was set in (a detached one it does not follow); a pinned label
+    /// is not told again.
+    #[test]
+    fn webhooks_rolling_labels_are_told_as_they_follow() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(seen(&app).is_empty());
+        hosted(&app, "acme");
+        let rolling = pkgpod_engine::LabelSet {
+            version: None,
+            note: "",
+            force: false,
+            kind: pkgpod_engine::LabelKind::Rolling,
+        };
+        app.engine
+            .set_label("acme", "edge", &rolling, "test")
+            .unwrap();
+        app.engine
+            .label("acme", "rel", None, "", false, "test")
+            .unwrap();
+        let first: Vec<String> = seen(&app).iter().map(|e| e.kind.clone()).collect();
+        assert_eq!(first, ["version", "label", "label"]);
+        put(&app, "acme", "a.txt");
+        put(&app, "acme", "b.txt");
+        let events = seen(&app);
+        let got: Vec<(String, Value, Value)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.kind.clone(),
+                    e.payload["version"].clone(),
+                    e.payload["label"].clone(),
+                )
+            })
+            .collect();
+        let want = |k: &str, v: i64, l: Value| (k.to_string(), json!(v), l);
+        assert_eq!(
+            got,
+            [
+                want("version", 2, Value::Null),
+                want("label", 2, json!("edge")),
+                want("version", 3, Value::Null),
+                want("label", 3, json!("edge")),
+            ]
+        );
+        assert_eq!(events[1].payload["rolling"], true);
+        assert_eq!(events[1].payload["actor"], "test");
+        assert_eq!(
+            summary(&events[1].payload),
+            "rolling label edge on version 2"
+        );
     }
 
     /// A command hook `name` of the server's, running `script` with sh,

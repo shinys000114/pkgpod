@@ -352,7 +352,10 @@ pub enum WebhookCmd {
         /// failing, or answering again), server (a disk filling, a
         /// failed garbage collection, a scrub's problems; not with
         /// --repos), mirror-lag (a mirror behind its upstream past its
-        /// lag_alert_hours, and caught up after).
+        /// lag_alert_hours, and caught up after), unlabel, delete (a
+        /// repository), held, released, rejected (a change held for
+        /// review), state (a package version hidden, quarantined or
+        /// available again), redacted, unredacted (a file).
         #[arg(long, value_delimiter = ',', required = true)]
         events: Vec<String>,
         /// Only these repositories (default: all).

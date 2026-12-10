@@ -1474,7 +1474,12 @@ kind changed are not sent where it goes now: they fail, and
 | Event | When |
 | --- | --- |
 | `version` | A repository has a new version: an upload, an operation, a promotion, a rollback, a cleanup; a hotfix's too, made beside the current one (`detached`: true). |
-| `label` | A label is set. |
+| `label` | A label is set; and a rolling label followed a new version (`rolling`: true), with that version. |
+| `unlabel` | A label is taken off. |
+| `delete` | A repository is deleted. |
+| `held`, `released`, `rejected` | A change is held for review, and released as a version, or rejected (by hand, or `actor` `pkgpod` when it was held past its time: `reason` `expired after N days`). |
+| `state` | A package version is hidden, quarantined, or available again. |
+| `redacted`, `unredacted` | A file is redacted, or no longer. |
 | `job` | A sync or import ended, well or not. |
 | `job-failed` | Only one that did not end well. |
 | `upstream` | A proxy's source, its upstream or a fallback, began to fail (`failing`), or answers again after (`recovered`). |
@@ -1491,15 +1496,23 @@ kind changed are not sent where it goes now: they fail, and
 The event's fields: `event`, `repo`, `time`, and for a version
 `format`, `version`, `detached` (true for a hotfix's, which is not the
 current version: see [Versions](#versions-labels-and-snapshots)),
-`summary`, `actor`; for a label `label`, `version`; for a job `job`,
+`summary`, `actor`; for a label `label`, `version` (with `rolling`
+and `actor` for a rolling label that followed); for `unlabel` `label`,
+`version`, `actor`; for `delete` `actor`; for a held change `id`
+(`held`: `summary`, `reason`; `released`: the `version` it made;
+`rejected`: `reason`) and `actor`; for `state` `name`, `version` (the
+package's), `state` (`hidden`, `quarantined`, `available`), `reason`,
+`actor`; for `redacted` and `unredacted` `sha256`, `path`, `reason`,
+`actor`; for a job `job`,
 `kind`, `state`, `summary`; for an upstream `origin`
 (`https://host[:port]`) and `state`, nothing of the file asked;
 for a `server` event no `repo`, but `subject`, `state` and `summary`
 (below); for a `mirror-lag` `state`, `behind` and `limit` (seconds),
 `since` (Unix seconds), `serial` and `upstream_serial` (the archive
 serials, where traces give them).
-Events other than `upstream`, `server` and `mirror-lag` are taken from
-what the server records, so none is missed whatever caused it. A webhook is sent what happens from
+`version`, `label` and `job` are taken from what the server records,
+so none is missed whatever caused it; the others are queued by what
+does them, as it does them. A webhook is sent what happens from
 the second it is made on, never what happened before, however late the
 server reads it. A delivery that fails is tried again after 1, 5 and 30
 minutes and 2 hours, and deliveries are kept 30 days.
@@ -1540,9 +1553,9 @@ placeholders filled in:
 
 | Placeholder | Filled with |
 | --- | --- |
-| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, `server`, `mirror-lag`, or `ping` for `webhook ping`. |
+| `{{event}}` | The event: `version`, `label`, `unlabel`, `delete`, `held`, `released`, `rejected`, `state`, `redacted`, `unredacted`, `job`, `job-failed`, `upstream`, `server`, `mirror-lag`, or `ping` for `webhook ping`. |
 | `{{repo}}` | The repository; empty for a ping and a `server` event. |
-| `{{version}}` | A version's or a label's version number; else empty. |
+| `{{version}}` | A version's or a label's version number (a package's version, of `state`); else empty. |
 | `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `upstream https://host: failing`, `garbage collection failed: <why>`, `pkgpod webhook <name>: ping`. |
 | `{{actor}}` | Who did it; empty for an upstream, a `server` event and a ping. |
 | `{{time}}` | When, in RFC 3339 UTC: `2026-12-03T10:00:00Z`. |

@@ -2905,8 +2905,12 @@ pub(crate) async fn unlabel(
             app.served(g)
                 .is_ok_and(|s| crate::serving::role(app, &c, &s.repo).is_some())
         };
+        let named = app.engine.labels(&repo)?.into_iter().find(|x| x.name == l);
         app.engine.unlabel_shown(&repo, &l, &sees)?;
         app.auth.audit(c.name(), "unlabel", &repo, &l);
+        let version = named.map(|x| x.version);
+        let told = json!({"label": l, "version": version, "actor": c.name()});
+        crate::ops::webhooks::emit_or_log(app, "unlabel", &repo, told);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
