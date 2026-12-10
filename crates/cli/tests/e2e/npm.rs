@@ -1348,27 +1348,42 @@ fn npm_publish_held_for_review() {
     );
 }
 
-/// A publish the repository's checks reject is a conflict (409) in the
-/// checks' words; a version there already stays forbidden (403), as
-/// npm's registry answers it.
+/// A publish the repository's checks reject is forbidden (403) in the
+/// checks' words, as a version there already is: npm prints them, for
+/// a new package too, and puts it once (a 409 would have it read the
+/// packument again, a 404 for a new package, and put it twice).
 #[test]
-fn npm_publish_rejected_by_checks_is_a_conflict() {
+fn npm_publish_rejected_by_checks_is_forbidden_in_their_words() {
     let s = Server::start();
     let tok = repo_token(&s, "js -f npm");
     assert_eq!(
         put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0").0,
         201
     );
-    let say = "echo '{\"result\":\"reject\",\"message\":\"r looked\"}'";
-    s.cli(&["hooks", "add", "r", "--command", "/bin/sh", "-c", say])
+    let runs = s.dir.path().join("runs");
+    let say = format!(
+        "echo run >> {}; echo '{{\"result\":\"reject\",\"message\":\"r looked\"}}'",
+        runs.display()
+    );
+    s.cli(&["hooks", "add", "r", "--command", "/bin/sh", "-c", &say])
         .unwrap();
     s.cli(&["repo", "set", "js", "hooks_before=r"]).unwrap();
     let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.1.0");
-    assert_eq!(st, 409, "{body}");
+    assert_eq!(st, 403, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let said = v["error"].as_str().unwrap_or("");
     assert!(said.starts_with("rejected by the checks: "), "{v}");
     assert!(said.contains("r looked"), "{v}");
+    if have("npm") {
+        std::fs::remove_file(&runs).unwrap();
+        let reg = s.url("/js/");
+        let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
+        let src = s.dir.path().join("npmsrc");
+        let (ok, out) = npm(&home, &npm_package(&src, "acme-new", "1.0.0"), &["publish"]);
+        assert!(!ok, "{out}");
+        assert!(out.contains("403") && out.contains("r looked"), "{out}");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    }
     s.cli(&["repo", "set", "js", "hooks_before="]).unwrap();
     let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0");
     assert_eq!(st, 403, "{body}");

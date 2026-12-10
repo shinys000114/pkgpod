@@ -638,14 +638,13 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
             };
             match w.change("publish", Box::new(edit)) {
                 Ok(o) => Ok(o),
-                // Refused by the repository's checks: a conflict, as
-                // other formats answer it.
-                Err(e) if pkgpod_engine::gate::rejected(&e) => {
-                    Err((StatusCode::CONFLICT, e.to_string()))
-                }
                 // A version there already, a name taken (protect_names,
-                // publish_rules, a group's): forbidden, as npm's registry
-                // answers.
+                // publish_rules, a group's), the repository's checks'
+                // rejection: forbidden, as npm's registry answers, which
+                // npm prints with its reason. Not a 409: npm takes that
+                // for a race, reads the packument again and puts it once
+                // more, so the checks run twice, and a new package's
+                // read answers 404, which npm prints instead.
                 Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
                 Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
                 Err(e) => Err(match app2.failed(&e) {
