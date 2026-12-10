@@ -767,16 +767,17 @@ impl App {
     /// Drops what is kept by repository name `repo` outside the engine:
     /// its place in publisher trust rules and in groups (a delete takes
     /// it out of its groups itself; a group taken in from a dump may
-    /// list a name no repository has), its downloads and badge token.
-    /// Each is tried, a failure logged; the first is returned. (What is
-    /// kept by its id, its grants, jobs and the formats' state, goes
-    /// with its row.)
+    /// list a name no repository has), its downloads, badge token and
+    /// repository tokens. Each is tried, a failure logged; the first is
+    /// returned. (What is kept by its id, its grants, jobs and the
+    /// formats' state, goes with its row.)
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
             ("place in trust rules", oidc::forget_repo(self, repo)),
             ("downloads", self.stats.forget(self, repo)),
             ("badge token", crate::serving::badge::drop_token(self, repo)),
             ("place in groups", self.leave_groups(repo, actor)),
+            ("tokens", self.auth.forget_repo_tokens(repo)),
         ];
         let mut first = None;
         for (what, r) in dropped {
@@ -1641,6 +1642,26 @@ mod tests {
         }
         assert_eq!(kept(&app), [1; 7], "hello's own");
         assert_eq!(app.auth.grants(Some("*")).unwrap().len(), 1);
+    }
+
+    /// A repository's tokens go with its name: deleted with it; one a
+    /// deleted repository left is dropped as its name is made again,
+    /// which it does not read.
+    #[test]
+    fn a_repositorys_tokens_go_with_its_name() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        app.auth.create_repo_token("hello", "ci", None).unwrap();
+        app.auth.create_repo_token("acme", "ci", None).unwrap();
+        app.delete_repo("hello", "test", false).unwrap();
+        assert!(app.auth.repo_tokens("hello").unwrap().is_empty());
+        assert_eq!(app.auth.repo_tokens("acme").unwrap().len(), 1);
+        let (left, _) = app.auth.create_repo_token("hello", "old", None).unwrap();
+        app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        assert!(app.auth.token(&left).is_none());
+        assert_eq!(app.auth.repo_tokens("acme").unwrap().len(), 1);
     }
 
     /// `hello`, and dev, who has `role` on it, as a caller.

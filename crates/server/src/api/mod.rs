@@ -28,6 +28,7 @@ pub(crate) mod lineage;
 pub mod logins;
 pub mod openapi;
 pub(crate) mod places;
+pub(crate) mod repo_tokens;
 pub(crate) mod rotation;
 pub mod secrets;
 pub(crate) mod share;
@@ -270,6 +271,10 @@ impl App {
         match &c.user {
             Some(u) => Ok(u),
             None if c.is_anonymous() => Err(Error::Unauthorized),
+            None if c.is_repo_token() => Err(Error::Forbidden(format!(
+                "{} reads its repository, and does nothing else",
+                c.name()
+            ))),
             None => Err(Error::Forbidden(format!(
                 "{} is a trust rule's token, of no user",
                 c.name()
@@ -1000,6 +1005,15 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/repos/{repo}/share/{id}",
             delete(share::share_revoke),
+        )
+        // Lane x (P9c): repository tokens.
+        .route(
+            "/api/v1/repos/{repo}/tokens",
+            get(repo_tokens::repo_tokens).post(repo_tokens::repo_token_create),
+        )
+        .route(
+            "/api/v1/repos/{repo}/tokens/{id}",
+            delete(repo_tokens::repo_token_revoke),
         )
 }
 

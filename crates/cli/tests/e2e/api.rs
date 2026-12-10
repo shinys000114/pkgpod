@@ -1163,6 +1163,17 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(listed[0]["path"], "a.txt", "{listed}");
     let gone = format!("/api/v1/repos/sh/share/{}", v["id"]);
     a.ok("delete", &gone, None, 204);
+    // Lane x (P9c): a repository token.
+    let rt = "/api/v1/repos/sh/tokens";
+    let v = a.ok(
+        "post",
+        rt,
+        Some(json!({"name": "ci", "expires_in": 3600})),
+        201,
+    );
+    assert_eq!(v["info"]["repo"], "sh", "{v}");
+    assert_eq!(len(&a.get(rt)), 1);
+    a.ok("delete", &format!("{rt}/{}", v["info"]["id"]), None, 204);
 
     // Every route was called.
     if tools {

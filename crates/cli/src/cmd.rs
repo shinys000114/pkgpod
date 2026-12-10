@@ -106,6 +106,33 @@ pub enum RepoCmd {
         #[command(subcommand)]
         cmd: SecretCmd,
     },
+    // Lane x (P9c): repository tokens.
+    /// Tokens of no user that read one repository alone (its admins):
+    /// for a machine that only downloads from it. Not a group's, never
+    /// a write; deleting the repository revokes them.
+    #[command(subcommand)]
+    Token(RepoTokenCmd),
+}
+
+/// `pkgpod repo token`.
+#[derive(Subcommand)]
+pub enum RepoTokenCmd {
+    /// Make one: the token is printed once.
+    ///
+    /// pkgpod repo token create docs build-farm --expires 30d
+    Create {
+        repo: String,
+        /// Its name, the repository's once.
+        name: String,
+        /// How long it works, as 90m, 12h, 30d (or seconds); default:
+        /// until it is revoked.
+        #[arg(long, value_parser = share_life)]
+        expires: Option<i64>,
+    },
+    /// The repository's tokens, none's secret.
+    List { repo: String },
+    /// Revoke one, by its id (pkgpod repo token list).
+    Revoke { repo: String, id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -3102,8 +3129,9 @@ pub fn run(
     Ok(())
 }
 
-/// `pkgpod share`'s life of a link (`--expires`): seconds, or a number
-/// of minutes, hours or days (90m, 12h, 7d).
+/// `pkgpod share`'s life of a link (`--expires`), and `pkgpod repo
+/// token create`'s of a token: seconds, or a number of minutes, hours
+/// or days (90m, 12h, 7d).
 pub(crate) fn share_life(s: &str) -> Result<i64, String> {
     let t = s.trim();
     let (n, unit) = match t.char_indices().last() {
@@ -3810,6 +3838,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             x.print(&v, |v| print_packages(v, more));
         }
         RepoCmd::Secret { repo, cmd } => secret(x, &repo, cmd)?,
+        RepoCmd::Token(t) => repo_token_cmd(x, t)?,
         RepoCmd::Formats => {
             let v = c.get("/api/v1/formats")?;
             x.print(&v, |v| {
@@ -3864,6 +3893,63 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                     }
                 }
             });
+        }
+    }
+    Ok(())
+}
+
+/// `pkgpod repo token`.
+fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
+    let c = &x.c;
+    let at = |repo: &str| format!("/api/v1/repos/{}/tokens", enc(repo));
+    match cmd {
+        RepoTokenCmd::Create {
+            repo,
+            name,
+            expires,
+        } => {
+            let v = c.post(&at(&repo), &json!({"name": name, "expires_in": expires}))?;
+            x.print(&v, |v| {
+                println!("{}", s(&v["token"]));
+                let i = &v["info"];
+                let until = match i["expires"].as_i64() {
+                    Some(e) => format!("until {}", when(Some(e))),
+                    None => "until it is revoked".into(),
+                };
+                eprintln!(
+                    "token {} ({}) reads {repo} alone, {until}; it is shown once",
+                    i["id"],
+                    s(&i["name"])
+                );
+            });
+        }
+        RepoTokenCmd::List { repo } => {
+            let v = c.get(&at(&repo))?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "ID".into(),
+                    "NAME".into(),
+                    "EXPIRES".into(),
+                    "CREATED".into(),
+                    "USED".into(),
+                ]];
+                for t in v.as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        t["id"].to_string(),
+                        s(&t["name"]),
+                        when(t["expires"].as_i64()),
+                        when(t["created"].as_i64()),
+                        when(t["used"].as_i64()),
+                    ]);
+                }
+                table(rows);
+            });
+        }
+        RepoTokenCmd::Revoke { repo, id } => {
+            c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
+            if !x.json {
+                println!("token {id} of {repo} revoked");
+            }
         }
     }
     Ok(())

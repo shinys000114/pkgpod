@@ -45,6 +45,7 @@ mod oci;
 mod ops;
 mod proxies;
 mod pypi;
+mod repo_tokens;
 mod rights;
 mod server;
 mod serving;

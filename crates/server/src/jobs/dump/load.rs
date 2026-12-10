@@ -843,11 +843,11 @@ fn take_tokens(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<
     app.db.write(|tx| {
         let mut n = 0;
         for t in rows(server, "tokens") {
-            let who = format!(
-                "API token {} of {}",
-                t.get("name").and_then(Value::as_str).unwrap_or("?"),
-                t.get("user").and_then(Value::as_str).unwrap_or("?")
-            );
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("?");
+            let who = match t.get("user").and_then(Value::as_str) {
+                Some(u) => format!("API token {name} of {u}"),
+                None => format!("API token {name}"),
+            };
             let mut dropped = Vec::new();
             let k = match kept_token(tx, t, &mut dropped)? {
                 Ok(k) => k,
@@ -880,14 +880,22 @@ fn kept_token(
 ) -> Result<std::result::Result<crate::auth::KeptToken, String>> {
     use crate::auth::{Role, TokenKind};
     let s = |k: &str| t.get(k).and_then(Value::as_str);
-    let Some(user) = s("user") else {
-        return Ok(Err("it names no user".into()));
-    };
-    let found = tx
-        .query_row("SELECT id FROM users WHERE name = ?1", [user], |r| r.get(0))
-        .optional()?;
-    let Some(user_id) = found else {
-        return Ok(Err(format!("its user {user} is not in the dump")));
+    // A repository's token is of no user, and reads that repository
+    // alone.
+    let of_repo = s("kind") == Some("repo");
+    let user_id = match (s("user"), of_repo) {
+        (None, true) => None,
+        (Some(_), true) => return Ok(Err("a repository's token names a user".into())),
+        (None, false) => return Ok(Err("it names no user".into())),
+        (Some(user), false) => {
+            let found = tx
+                .query_row("SELECT id FROM users WHERE name = ?1", [user], |r| r.get(0))
+                .optional()?;
+            let Some(id) = found else {
+                return Ok(Err(format!("its user {user} is not in the dump")));
+            };
+            Some(id)
+        }
     };
     let name = s("name").unwrap_or_default().trim();
     if name.is_empty() {
@@ -899,6 +907,7 @@ fn kept_token(
     let kind = match s("kind") {
         Some("user") => TokenKind::User,
         Some("login") => TokenKind::Login,
+        Some("repo") => TokenKind::Repo,
         Some(k) => return Ok(Err(format!("its kind {k} is not one this pkgpod knows"))),
         None => return Ok(Err("it has no kind".into())),
     };
@@ -940,6 +949,11 @@ fn kept_token(
             "none of its entries is left ({})",
             std::mem::take(dropped).join("; ")
         )));
+    }
+    if of_repo && (repos.len() != 1 || repos[0].contains(':') || role != Role::Read) {
+        return Ok(Err(
+            "a repository's token reads one repository, whole, and no more".into(),
+        ));
     }
     Ok(Ok(crate::auth::KeptToken {
         user: user_id,

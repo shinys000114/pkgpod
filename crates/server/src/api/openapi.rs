@@ -2283,6 +2283,8 @@ fn schemas() -> Value {
         ("Explanation", lane_x_explanation()),
         ("ShareCreate", lane_x_share_create()),
         ("ShareLink", lane_x_share_link()),
+        ("RepoTokenCreate", lane_x_repo_token_create()),
+        ("RepoToken", lane_x_repo_token()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2879,7 +2881,62 @@ fn ops() -> Vec<Op> {
             .reply(200, "The links.", array(sref("ShareLink"))),
         op("delete", "/api/v1/repos/{repo}/share/{id}", "share_revoke", "Revoke a share link (a writer of the repository): its address answers 404 from now on. Audited (kind share).")
             .empty(204, "Revoked."),
+        // Lane x (P9c): repository tokens.
+        op("post", "/api/v1/repos/{repo}/tokens", "repo_token_create", "Make a repository token (its admins; not of a group): a token of no user that reads this repository alone, as anyone given it, whatever is granted (not a group the repository is a member of, never a write, nothing of an admin's), acting as <name> (repo token). A name is the repository's once; it lasts no longer than the token that makes it. The token is shown once. Audited. A dump made with --tokens carries it.")
+            .body("RepoTokenCreate")
+            .reply(201, "The token and its description.", object("", vec![
+                ("token", text("The secret: shown once.")),
+                ("info", sref("RepoToken")),
+            ], &["token", "info"])),
+        op("get", "/api/v1/repos/{repo}/tokens", "repo_tokens", "The repository's tokens, the oldest first (its admins); none's secret.")
+            .reply(200, "The tokens.", array(sref("RepoToken"))),
+        op("delete", "/api/v1/repos/{repo}/tokens/{id}", "repo_token_revoke", "Revoke a repository token (its admins): it is refused from now on. Audited. Deleting the repository, or making one of its name, revokes them all.")
+            .empty(204, "Revoked."),
     ]
+}
+
+/// A repository token asked for (lane x).
+fn lane_x_repo_token_create() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "name",
+                text("Its name: the repository's once, 64 characters at most."),
+            ),
+            (
+                "expires_in",
+                json!({"type": ["integer", "null"], "minimum": 1,
+                       "description": "Seconds it works for; null or left out: until it is revoked."}),
+            ),
+        ],
+        &["name"],
+    )
+}
+
+/// A repository token's description (lane x), never its secret.
+fn lane_x_repo_token() -> Value {
+    object(
+        "A repository token (never its secret).",
+        vec![
+            ("id", integer()),
+            ("name", string()),
+            ("repo", string()),
+            (
+                "expires",
+                nullable(
+                    "integer",
+                    "When it stops working (unix seconds); null: never.",
+                ),
+            ),
+            ("created", integer()),
+            (
+                "used",
+                nullable("integer", "When it was last used, to the minute."),
+            ),
+        ],
+        &["id", "name", "repo", "expires", "created", "used"],
+    )
 }
 
 /// A share link asked for (lane x).
@@ -3127,6 +3184,7 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
         "id" if path.starts_with("/api/v1/webhooks/") => (integer(), "Delivery id."),
         "id" if path.contains("/held/") => (integer(), "Held change id."),
         "id" if path.contains("/share/") => (integer(), "Share link id."),
+        "id" if path.ends_with("/tokens/{id}") => (integer(), "Token id."),
         "path" if path.contains("/held/") => (
             string(),
             "The file's path in the change, its slashes as %2F.",

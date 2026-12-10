@@ -336,11 +336,12 @@ const SERVER: &[(&str, &str)] = &[
 ];
 
 /// The API tokens a dump made with `--tokens` carries: those of users
-/// and logins. One a trust rule gave is not (the rule is made again
-/// from the dump, and a CI job exchanges its OIDC token anew).
+/// and logins, and repositories' (of no user: `user` null). One a trust
+/// rule gave is not (the rule is made again from the dump, and a CI job
+/// exchanges its OIDC token anew).
 const TOKENS: &str =
     "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.expires, k.created, k.used
-     FROM tokens k JOIN users u ON u.id = k.user WHERE k.kind != 'trust' ORDER BY k.id";
+     FROM tokens k LEFT JOIN users u ON u.id = k.user WHERE k.kind != 'trust' ORDER BY k.id";
 
 /// The share links a dump made with `--tokens` carries, as its API
 /// tokens: by their hashes, of repositories by name.

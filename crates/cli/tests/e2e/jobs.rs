@@ -4896,3 +4896,61 @@ fn jobs_repo_scan_finds_a_secret_only_an_older_version_has() {
     s.cli(&["redact", "acme", &file, "--reason", why]).unwrap();
     assert_eq!(get(&s.url(&old), None).0, 410);
 }
+
+/// Lane x (P9c): repositories' tokens (of no user) go over in a dump
+/// made with --tokens, as they were, and read their repositories on the
+/// new server with their secrets.
+#[test]
+fn dump_carries_repository_tokens() {
+    let mut s = Server::start();
+    s.add_repo("docs files");
+    s.add_repo("other files");
+    upload_text(&s, "docs", "a.txt", "hello");
+    let t = s.pkgpod("repo token create docs build-farm");
+    let t = t.trim().to_string();
+    s.pkgpod("repo token create other gone");
+    let a = s.url("/docs/a.txt");
+    assert_eq!(get(&a, Some(("token", &t))), (200, "hello".into()));
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let old = s.dir.path().join("data");
+    let rows = |data: &Path| -> Vec<String> {
+        let c = rusqlite::Connection::open(data.join("pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT json_array(name, hex(hash), repos, role, expires, created, used)
+                 FROM tokens WHERE kind = 'repo' AND user IS NULL ORDER BY name",
+            )
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let was = rows(&old);
+    assert_eq!(was.len(), 2, "{was:?}");
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap(), "--tokens"]);
+    assert!(ok, "{out}");
+
+    let (cfg2, d2, mport) = elsewhere(&s, "taken");
+    let old_main = old.join("storages/main/store");
+    let (ok, out) = admin_of(
+        &cfg2,
+        &[
+            "import",
+            dump.to_str().unwrap(),
+            "--blobs-from",
+            old_main.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(!out.contains("warning:"), "{out}");
+    assert_eq!(rows(&d2), was);
+    s.api = format!("http://127.0.0.1:{mport}");
+    s.child = serve(&cfg2, Stdio::inherit());
+    s.wait_api();
+    s.wait_listening(s.serve_port, Some("default"));
+    assert_eq!(get(&a, Some(("token", &t))), (200, "hello".into()));
+}

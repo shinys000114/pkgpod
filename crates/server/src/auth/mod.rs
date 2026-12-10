@@ -18,6 +18,7 @@ pub mod audit;
 pub mod keys;
 pub mod lockout;
 pub mod oidc;
+pub mod repo_token;
 pub mod rsa_key;
 pub mod seal;
 pub mod usign_key;
@@ -156,6 +157,9 @@ pub enum TokenKind {
     Login,
     /// Given by the trust rule of this id for a CI's OIDC token.
     Trust { rule: i64 },
+    /// A repository's, of no user: it reads that repository alone
+    /// ([`repo_token`]).
+    Repo,
 }
 
 impl TokenKind {
@@ -164,6 +168,7 @@ impl TokenKind {
             TokenKind::User => "user",
             TokenKind::Login => "login",
             TokenKind::Trust { .. } => "trust",
+            TokenKind::Repo => "repo",
         }
     }
 
@@ -1283,7 +1288,9 @@ impl Auth {
             .ok()?;
         // `exchanged`: a trust rule gave it, for a CI's OIDC token.
         let Some((user, repos, role, expires, id, used, exchanged, claims)) = found else {
-            return self.publisher_token(&h, t);
+            return self
+                .repo_token(&h, t)
+                .or_else(|| self.publisher_token(&h, t));
         };
         if user.disabled || expires.is_some_and(|e| e <= t) {
             return None;
@@ -1409,12 +1416,14 @@ impl Auth {
     }
 
     /// Deletes a token; `user`, if given, must own it. Its owner's name.
+    /// A repository's token is its repository's to revoke
+    /// ([`Auth::revoke_repo_token`]), not this.
     pub fn delete_token(&self, id: i64, user: Option<&str>) -> Result<String> {
         let owner = self.db.write(|tx| {
             let owner: Option<String> = tx
                 .query_row(
                     "SELECT COALESCE(u.name, '') FROM tokens t LEFT JOIN users u ON u.id = t.user
-                     WHERE t.id = ?1 AND (?2 IS NULL OR u.name = ?2)",
+                     WHERE t.id = ?1 AND (?2 IS NULL OR u.name = ?2) AND t.kind != 'repo'",
                     params![id, user],
                     |r| r.get(0),
                 )
@@ -2041,8 +2050,8 @@ pub(crate) fn insert_token(
 /// A token as a dump keeps it, which an import puts back
 /// ([`insert_kept_token`]).
 pub(crate) struct KeptToken {
-    /// Its user's id here.
-    pub user: i64,
+    /// Its user's id here; none for a repository's token.
+    pub user: Option<i64>,
     pub name: String,
     /// The sha256 of its secret, as kept: the secret works as before.
     pub hash: pkgpod_base::Digest,
