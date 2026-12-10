@@ -228,8 +228,19 @@ pub trait Host: pkgpod_proto::host::Host {
     fn repo(&self, name: &str) -> Option<RepoInfo>;
 }
 
+/// What a version's manifests reference ([`referenced`]): every blob
+/// (and manifest), and those its tags reach.
+#[derive(Default)]
+struct Refs {
+    all: HashSet<Digest>,
+    /// The manifests its tags reach ([`Images::reachable`], of every
+    /// image), and their configs and layers: what no held change is
+    /// needed to reach.
+    tagged: HashSet<Digest>,
+}
+
 /// What a repository's manifests reference, by the version's root.
-type Referenced = HashMap<String, (Digest, Arc<HashSet<Digest>>)>;
+type Referenced = HashMap<String, (Digest, Arc<Refs>)>;
 
 /// What the registry keeps in memory, one for the server: uploads in
 /// progress, and what each repository's manifests reference (by the
@@ -240,32 +251,42 @@ pub struct State {
     referenced: Mutex<Referenced>,
 }
 
-/// Blobs a repository's manifests reference (and the manifests), by
-/// the version's root.
-fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<HashSet<Digest>> {
+/// Blobs a repository's manifests reference (and the manifests), and
+/// those its tags reach, by the version's root.
+fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<Refs> {
     let c = &app.state().referenced;
     let Ok(Some(v)) = app.engine().current(r) else {
-        return Arc::new(HashSet::new());
+        return Arc::new(Refs::default());
     };
     if let Some((root, set)) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&r.name)
         && *root == v.root
     {
         return set.clone();
     }
-    let mut set = HashSet::new();
-    for (p, e) in app.engine().objects().walk(&v.root, "").unwrap_or_default() {
-        if let Entry::Blob { sha256, meta, .. } = &e
-            && crate::split_path(&p).is_some()
+    let mut refs = Refs::default();
+    let leaves = app.engine().objects().walk(&v.root, "").unwrap_or_default();
+    for (p, e) in &leaves {
+        if let Entry::Blob { sha256, meta, .. } = e
+            && crate::split_path(p).is_some()
         {
-            set.insert(*sha256);
-            set.extend(Parsed::from_meta(meta).blobs);
+            refs.all.insert(*sha256);
+            refs.all.extend(Parsed::from_meta(meta).blobs);
         }
     }
-    let set = Arc::new(set);
+    let im = Images::of(&leaves);
+    for (image, ms) in &im.manifests {
+        for d in im.reachable(image) {
+            refs.tagged.insert(d);
+            if let Some(p) = ms.get(&d) {
+                refs.tagged.extend(p.blobs.iter().copied());
+            }
+        }
+    }
+    let refs = Arc::new(refs);
     c.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(r.name.clone(), (v.root, set.clone()));
-    set
+        .insert(r.name.clone(), (v.root, refs.clone()));
+    refs
 }
 
 /// The registry's state of repository `r`, which the server keeps: the
@@ -310,7 +331,7 @@ fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
     if !store.has(d) || store.damaged(d) {
         return false;
     }
-    referenced(app, r).contains(d) || uploaded(app, r).has(&upload_key(d))
+    referenced(app, r).all.contains(d) || uploaded(app, r).has(&upload_key(d))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {

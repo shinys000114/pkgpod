@@ -3152,6 +3152,15 @@ fn lane_s_redaction() -> Value {
                 "new",
                 text_bool("Answering a redaction: it was not redacted before."),
             ),
+            // Lane s (P9d): what is served beside it, redacted with it.
+            (
+                "beside",
+                array(object(
+                    "Answering a redaction: the files served beside it from the same upload (a wheel's .metadata), redacted with it now; unredacting it serves them again, unless another redacted file has them beside it too.",
+                    vec![("sha256", string()), ("path", string())],
+                    &["sha256", "path"],
+                )),
+            ),
         ],
         &["sha256", "reason", "actor", "at", "paths"],
     )

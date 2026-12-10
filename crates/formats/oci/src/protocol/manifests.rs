@@ -194,6 +194,56 @@ pub(super) fn held_for(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) ->
     }
 }
 
+/// The manifests of `image` that held changes alone name in a version
+/// whose images are `im`, each with the first such change's id: put or
+/// kept by one of `held` ([`held_for`]), where no tag of the version
+/// reaches them.
+pub(super) fn held_only(
+    held: &[pkgpod_engine::held::Held],
+    im: &Images,
+    image: &str,
+) -> HashMap<Digest, i64> {
+    let served = im.reachable(image);
+    let mut out = HashMap::new();
+    for h in held {
+        for c in &h.changes {
+            if let (Some(Entry::Blob { sha256, .. }), Some((i, crate::MANIFESTS, _))) =
+                (&c.new, crate::split_path(&c.path))
+                && i == image
+                && !served.contains(sha256)
+            {
+                out.entry(*sha256).or_insert(h.id);
+            }
+        }
+    }
+    out
+}
+
+/// The held change that alone reaches blob `d` of hosted repository
+/// `r` (a config, a layer, a manifest asked for as a blob): one a
+/// manifest of which names it, where no manifest a tag of the current
+/// version reaches does ([`Refs::tagged`]: a layer a served image
+/// shares is served). What a tag reaches is known without a query; the
+/// rest reads the held changes once. Blocks.
+pub(super) fn blob_held_for(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Option<i64> {
+    if referenced(app, r).tagged.contains(d) {
+        return None;
+    }
+    let held = app.engine().held_changes(r.id).ok()?;
+    held.iter()
+        .find(|h| {
+            h.changes
+                .iter()
+                .any(|c| match (&c.new, crate::split_path(&c.path)) {
+                    (Some(Entry::Blob { sha256, meta, .. }), Some((_, crate::MANIFESTS, _))) => {
+                        sha256 == d || Parsed::from_meta(meta).blobs.contains(d)
+                    }
+                    _ => false,
+                })
+        })
+        .map(|h| h.id)
+}
+
 /// The refusal of manifest `d` of `image` in hosted repository `r`, if
 /// it is not served: redacted, or named by a tag that is quarantined
 /// (the version its tag names). Blocks.

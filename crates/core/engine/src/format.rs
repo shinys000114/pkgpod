@@ -713,6 +713,15 @@ pub trait Format: Send + Sync {
         let _ = (entry, store);
         vec![]
     }
+    /// The paths of files served beside the file at `path` (of a served
+    /// tree, or of a proxy's cache) that are made from the same upload
+    /// and hold what it holds (pypi's `<wheel>.metadata`, its core
+    /// metadata, PEP 658): a redaction of the file covers them, and
+    /// serving it again serves them. None by default.
+    fn beside(&self, path: &str) -> Vec<String> {
+        let _ = path;
+        vec![]
+    }
     /// Checks a promotion or copy of `paths` into a repository whose tree
     /// is `edit`; formats with rules across paths (one content per pool
     /// file) refuse here.

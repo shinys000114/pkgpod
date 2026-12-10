@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use crate::common::*;
 use crate::formats::{main_key, repo};
 
+/// An OCI index's media type.
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+
 /// npm's publish of `name` `version` to `repo` with token `w`.
 fn npm_publish(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
     let tgz = format!("{name} {version}").into_bytes();
@@ -316,6 +319,50 @@ fn redacted_file_of_a_hosted_repository() {
     assert_eq!(audited_rows(&s, "docs", "redacted file read").len(), 1);
 }
 
+/// A redacted wheel takes its core metadata with it (served beside it
+/// as `.metadata`, PEP 658, it holds the wheel's METADATA and README):
+/// both answer 410, saying why, and are listed; unredacted, both are
+/// served again. Each is audited.
+#[test]
+fn redacted_wheel_takes_its_metadata() {
+    if !have("python3") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ph -f pypi -s visibility=public");
+    let dir = s.dir.path().join("dists");
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = make_dist(&dir, "hello", "1.0", "wheel", "", 0);
+    s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
+    let name = w.file_name().unwrap().to_str().unwrap();
+    let at = format!("files/hello/{name}");
+    let (whl, meta) = (format!("/ph/{at}"), format!("/ph/{at}.metadata"));
+    assert_eq!(anon(&s, &meta).status, 200);
+
+    let out = s
+        .cli(&["redact", "ph", &at, "--reason", "holds a key"])
+        .unwrap();
+    assert!(out.contains(&format!("with it ({at}.metadata)")), "{out}");
+    for p in [&whl, &meta] {
+        let r = anon(&s, p);
+        assert_eq!(r.status, 410, "{p}: {}", r.body);
+        assert_eq!(
+            r.h("x-pkgpod-why").as_deref(),
+            Some("redacted: holds a key")
+        );
+    }
+    let listed = s.json(&["redactions", "ph"]);
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(audited_rows(&s, "ph", "redact").len(), 2);
+
+    cli_ok(&s, &format!("unredact ph {at}"));
+    for p in [&whl, &meta] {
+        assert_eq!(anon(&s, p).status, 200, "{p}");
+    }
+    assert_eq!(s.json(&["redactions", "ph"]), json!([]));
+    assert_eq!(audited_rows(&s, "ph", "unredact").len(), 2);
+}
+
 /// A file a proxy keeps, redacted, answers 410; and a version of a
 /// package quarantined on a proxy (its name in its format's key) is
 /// refused before its upstream is asked.
@@ -372,7 +419,8 @@ fn redacted_and_quarantined_on_a_proxy() {
 
 /// A redacted blob of an OCI registry, hosted or a proxy, answers 410
 /// by its digest; a redacted manifest, by its tag too; a quarantined
-/// tag's manifest is refused (403), by its digest too.
+/// tag's manifest is refused (403), by its digest too, and in a proxy
+/// so are the platforms' manifests its index lists.
 #[test]
 fn oci_redacted_and_quarantined() {
     let s = Server::start();
@@ -380,6 +428,25 @@ fn oci_redacted_and_quarantined() {
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let (_, d1, l1) = reg.push_image("img/app", "1.0.0", b"hello layer");
+    // An index of two platforms' manifests, pushed by digest first.
+    let cfg = reg.blob("img/app", b"{}");
+    let mut platforms = Vec::new();
+    for layer in [&b"hello amd64"[..], b"hello arm64"] {
+        let l = reg.blob("img/app", layer);
+        let m = image_manifest(&cfg, &[(&l, layer.len())], None);
+        let d = format!("sha256:{}", sha_of(m.as_bytes()));
+        assert_eq!(reg.manifest("img/app", &d, OCI_M, &m).0, 201);
+        platforms.push((d, m.len()));
+    }
+    let listed: Vec<String> = platforms
+        .iter()
+        .map(|(d, n)| format!(r#"{{"mediaType":"{OCI_M}","digest":"{d}","size":{n}}}"#))
+        .collect();
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{}]}}"#,
+        listed.join(",")
+    );
+    assert_eq!(reg.manifest("img/app", "multi", OCI_INDEX, &index).0, 201);
     let anon_reg = Reg::of(&s, None);
     let ask = |r: &Reg, p: &str| seen(r.req(Method::GET, p).send().unwrap());
     let blob = format!("/v2/img/app/blobs/{l1}");
@@ -414,6 +481,8 @@ fn oci_redacted_and_quarantined() {
     let pblob = format!("/v2/op/app/blobs/{l1}");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 200);
     assert_eq!(ask(&preg, &pblob).status, 200);
+    // Kept once its client had it whole: redacted by its path then.
+    crate::oci::cached_all(&p, "op", &[&format!("app/blobs/{l1}")]);
     cli_ok(&p, &format!("redact op app/blobs/{l1} --reason leaked"));
     let r = ask(&preg, &pblob);
     assert_eq!(r.status, 410, "{}", r.body);
@@ -429,6 +498,128 @@ fn oci_redacted_and_quarantined() {
     // Asked for by its digest: refused as its tag is.
     let r = ask(&preg, &format!("/v2/op/app/manifests/{d1}"));
     assert_eq!(r.status, 403, "{}", r.body);
+    // An index's tag quarantined: the platforms' manifests its index
+    // (kept by the proxy) lists are refused by their digest too, as the
+    // tag is; another tag's are not.
+    assert_eq!(ask(&preg, "/v2/op/app/manifests/multi").status, 200);
+    let one = format!("/v2/op/app/manifests/{}", platforms[0].0);
+    assert_eq!(ask(&preg, &one).status, 200);
+    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    for (d, _) in &platforms {
+        let r = ask(&preg, &format!("/v2/op/app/manifests/{d}"));
+        assert_eq!(r.status, 403, "{d}: {}", r.body);
+        assert!(
+            r.body.contains("app multi is quarantined: broken"),
+            "{}",
+            r.body
+        );
+    }
+    cli_ok(&p, "state op app@1.0.0 available");
+    assert_eq!(
+        ask(&preg, &format!("/v2/op/app/manifests/{d1}")).status,
+        200
+    );
+}
+
+/// An image held for review keeps its blobs as its manifests are kept:
+/// its config and the layers only it has are refused by their digest
+/// to who may not write (403 with the held change's id, a HEAD 404) and
+/// mounted by none of them into another repository (nor is a redacted
+/// blob); a layer an image served shares is served; a writer reads them
+/// all. A referrer that
+/// held changes alone name is left out of the referrers list for them.
+/// Released, its blobs are served.
+#[test]
+fn oci_held_image_blobs_and_referrers() {
+    let s = Server::start();
+    s.mkrepo("src -f oci -s visibility=public");
+    s.mkrepo("dst -f oci");
+    let w = s.mktoken("w --repos src --write");
+    let other = s.mktoken("o --repos dst --write");
+    let reg = Reg::of(&s, Some(&w));
+    let anon_reg = Reg::of(&s, None);
+    let ask = |r: &Reg, m: Method, p: &str| seen(r.req(m, p).send().unwrap());
+    let shared = b"shared layer";
+    reg.push_image("src/app", "base", shared);
+    crate::held::hold_uploads(&s, "src");
+
+    let cfg = reg.blob("src/app", br#"{"held":1}"#);
+    let sl = format!("sha256:{}", sha_of(shared));
+    let own = reg.blob("src/app", b"held layer");
+    let m = image_manifest(&cfg, &[(&sl, shared.len()), (&own, 10)], None);
+    assert_eq!(reg.manifest("src/app", "1.0", OCI_M, &m).0, 201);
+    let id = crate::held::held_id(&s, "src");
+    for d in [&cfg, &own] {
+        let at = format!("/v2/src/app/blobs/{d}");
+        let r = ask(&anon_reg, Method::GET, &at);
+        assert_eq!(r.status, 403, "{d}: {}", r.body);
+        assert!(
+            r.body.contains(&format!("is held for review; id {id}")),
+            "{}",
+            r.body
+        );
+        assert_eq!(ask(&anon_reg, Method::HEAD, &at).status, 404, "{d}");
+        assert_eq!(ask(&reg, Method::GET, &at).status, 200, "{d}");
+    }
+    let at = format!("/v2/src/app/blobs/{sl}");
+    assert_eq!(ask(&anon_reg, Method::GET, &at).status, 200);
+    // A writer of another repository mounts none of them from it (a new
+    // upload is begun instead); one served is mounted.
+    let oreg = Reg::of(&s, Some(&other));
+    let mount = |d: &str| {
+        let p = format!("/v2/dst/app/blobs/uploads/?mount={d}&from=src/app");
+        oreg.status(Method::POST, &p)
+    };
+    assert_eq!(mount(&own), 202);
+    assert_eq!(mount(&cfg), 202);
+    assert_eq!(mount(&sl), 201);
+    // Nor one redacted there.
+    let empty = reg.blob("src/app", b"{}");
+    let gone = reg.blob("src/app", b"redacted layer");
+    let gm = image_manifest(&empty, &[(&gone, 14)], None);
+    let gd = format!("sha256:{}", sha_of(gm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &gd, OCI_M, &gm).0, 201);
+    cli_ok(&s, &format!("redact src {gone}"));
+    assert_eq!(mount(&gone), 202);
+    cli_ok(&s, &format!("unredact src {gone}"));
+    assert_eq!(mount(&gone), 201);
+
+    // A referrer pushed by digest, then kept by a held index: listed to
+    // a writer alone.
+    let subject_cfg = reg.blob("src/app", b"{}");
+    let sm = image_manifest(&subject_cfg, &[], None);
+    let subject = format!("sha256:{}", sha_of(sm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &subject, OCI_M, &sm).0, 201);
+    let rm = image_manifest(&subject_cfg, &[], Some(&subject));
+    let referrer = format!("sha256:{}", sha_of(rm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &referrer, OCI_M, &rm).0, 201);
+    let listed = |r: &Reg| -> Vec<String> {
+        let got = ask(r, Method::GET, &format!("/v2/src/app/referrers/{subject}"));
+        assert_eq!(got.status, 200, "{}", got.body);
+        let v: Value = serde_json::from_str(&got.body).unwrap();
+        v["manifests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["digest"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(listed(&anon_reg), std::slice::from_ref(&referrer));
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"mediaType":"{OCI_M}","digest":"{referrer}","size":{}}}]}}"#,
+        rm.len()
+    );
+    assert_eq!(reg.manifest("src/app", "multi", OCI_INDEX, &index).0, 201);
+    assert!(listed(&anon_reg).is_empty());
+    assert_eq!(listed(&reg), std::slice::from_ref(&referrer));
+
+    // Released: its blobs are served.
+    assert_eq!(crate::held::release_all(&s, "src"), 2);
+    for d in [&cfg, &own] {
+        let at = format!("/v2/src/app/blobs/{d}");
+        assert_eq!(ask(&anon_reg, Method::GET, &at).status, 200, "{d}");
+    }
+    assert_eq!(listed(&anon_reg), [referrer]);
 }
 
 /// Time `t` as `fmt` writes it, in UTC.

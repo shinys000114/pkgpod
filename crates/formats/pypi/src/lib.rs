@@ -364,6 +364,19 @@ impl Format for Pypi {
             .collect()
     }
 
+    /// A wheel's core metadata, served beside it (`files/<project>/<wheel>`
+    /// of a served tree and of a proxy's cache alike) as
+    /// `<wheel>.metadata`: it holds the wheel's METADATA, its README
+    /// text too.
+    fn beside(&self, path: &str) -> Vec<String> {
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["files", p, f] if !p.is_empty() && f.len() > 4 && f.ends_with(".whl") => {
+                vec![format!("{path}.metadata")]
+            }
+            _ => vec![],
+        }
+    }
+
     fn catalog(&self, path: &str, entry: &Entry) -> Option<Item> {
         let (_, f) = path.split_once('/')?;
         let (_, _, m) = file_meta(entry)?;
@@ -502,6 +515,24 @@ mod tests {
     use pkgpod_engine::format::{Hidden, Scratch};
 
     use super::*;
+
+    /// A wheel's core metadata is served beside it, in a served tree
+    /// and a proxy's cache alike; an sdist, a page or the metadata itself
+    /// has nothing beside it.
+    #[test]
+    fn a_wheel_has_its_metadata_beside_it() {
+        let whl = "files/hello/hello-1.0-py3-none-any.whl";
+        assert_eq!(Pypi.beside(whl), [format!("{whl}.metadata")]);
+        for none in [
+            "files/hello/hello-1.0.tar.gz",
+            "files/hello/hello-1.0-py3-none-any.whl.metadata",
+            "simple/hello/index.html",
+            "hello/hello-1.0-py3-none-any.whl",
+            "files/.whl",
+        ] {
+            assert!(Pypi.beside(none).is_empty(), "{none}");
+        }
+    }
 
     /// A version left out goes from its project's pages, its files
     /// served still; a project with none left goes from the index. With

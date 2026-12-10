@@ -51,6 +51,9 @@ pub(super) async fn tags(cx: &Ctx, q: &str) -> Response {
     resp
 }
 
+/// The referrers of a manifest: those of its image whose subject it
+/// is. One that held changes alone name ([`held_only`]) is listed only
+/// to who may write, as it is pulled.
 pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
     let Ok(subject) = parse_digest(d) else {
         return oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", d.to_string());
@@ -61,7 +64,16 @@ pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
     let list = blocking(move || {
         let im = images(&*app, &r);
         let mut out = Vec::new();
-        for (dg, p) in im.manifests.get(&image).into_iter().flatten() {
+        let ms = im.manifests.get(&image);
+        // The held changes read once, where there is a referrer.
+        let held = match ms.is_some_and(|ms| ms.values().any(|p| p.subject == Some(subject))) {
+            true => {
+                let all = app.engine().held_changes(r.id).unwrap_or_default();
+                held_only(&all, &im, &image)
+            }
+            false => HashMap::new(),
+        };
+        for (dg, p) in ms.into_iter().flatten() {
             if p.subject != Some(subject) {
                 continue;
             }
@@ -83,12 +95,24 @@ pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
             if v["annotations"].as_object().is_some_and(|a| !a.is_empty()) {
                 e["annotations"] = v["annotations"].clone();
             }
-            out.push(e);
+            out.push((e, held.contains_key(dg)));
         }
         out
     })
     .await
     .unwrap_or_default();
+    let writes = match list.iter().any(|(_, held)| *held) {
+        true => {
+            let vis = visibility(&*cx.app, &cx.r);
+            role_of(&cx.caller, &cx.r.name, vis).await >= Some(Role::Write)
+        }
+        false => true,
+    };
+    let list: Vec<Value> = list
+        .into_iter()
+        .filter(|(_, held)| writes || !held)
+        .map(|(e, _)| e)
+        .collect();
     let mut resp = pkgpod_proto::reply::json(
         StatusCode::OK,
         &json!({"schemaVersion": 2, "mediaType": crate::OCI_INDEX, "manifests": list}),

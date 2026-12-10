@@ -305,9 +305,54 @@ fn holds(app: &App, r: &RepoInfo, sha: &Digest) -> Result<bool> {
         .any(|(_, e)| f.references(e, &store).contains(sha)))
 }
 
+/// The blobs repository `r` serves beside blob `sha`, made from the
+/// same upload ([`pkgpod_engine::Format::beside`]: a wheel's core
+/// metadata), each with its path: at the paths beside those that held
+/// `sha` (20 at most), in its current version's served tree, else in a
+/// kept one's ([`pkgpod_engine::Engine::held_before`]), or in a proxy's
+/// cache. Never `sha` itself.
+fn beside(app: &App, r: &RepoInfo, sha: &Digest) -> Result<Vec<(Digest, String)>> {
+    let f = app.engine.format(&r.format)?;
+    let mut out: Vec<(Digest, String)> = Vec::new();
+    let mut current = None;
+    for p in app.engine.blob_paths(r.id, sha, PATHS)? {
+        for q in f.beside(&p) {
+            let found = if r.kind == Kind::Proxy {
+                app.engine.cache_row(r.id, &q)?.and_then(|row| row.sha256)
+            } else {
+                if current.is_none() {
+                    current = Some(app.engine.current(r)?);
+                }
+                let now = match current.as_ref().and_then(Option::as_ref) {
+                    Some(v) => app.engine.objects().resolve(&v.served(), &q)?,
+                    None => None,
+                };
+                let now = match now {
+                    Some(e @ Entry::Blob { .. }) => Some(e),
+                    _ => app.engine.held_before(r, &q, i64::MAX)?,
+                };
+                match now {
+                    Some(Entry::Blob { sha256, .. }) => Some(sha256),
+                    _ => None,
+                }
+            };
+            if let Some(d) = found
+                && d != *sha
+                && !out.iter().any(|(x, _)| *x == d)
+            {
+                out.push((d, q));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Redacts a blob of the repository: by its path, or by its sha256
 /// where the repository holds or held it (never one only another
-/// repository on its storage names).
+/// repository on its storage names). What the repository serves beside
+/// it from the same upload ([`beside`]: a wheel's core metadata, which
+/// holds its README) is redacted with it, for the same reason, where it
+/// is not already.
 pub(crate) async fn redact(
     State(app): St,
     Who(c): Who,
@@ -354,14 +399,37 @@ pub(crate) async fn redact(
             .engine
             .redacted(r.id, &sha)?
             .ok_or_else(|| Error::NotFound(format!("sha256:{} is not redacted", sha.hex())))?;
+        let mut also = Vec::new();
+        for (d, path) in beside(app, &r, &sha)? {
+            if app.engine.redacted(r.id, &d)?.is_some() {
+                continue;
+            }
+            let new = app.engine.redact(r.id, &d, reason, c.name())?;
+            let detail = match reason {
+                "" => format!("sha256:{} (beside sha256:{})", d.hex(), sha.hex()),
+                why => format!("sha256:{} (beside sha256:{}): {why}", d.hex(), sha.hex()),
+            };
+            app.auth
+                .audit_repo(c.name(), "redact", r.id, &r.name, &detail);
+            if new {
+                let told = json!({"sha256": d.hex(), "path": path, "reason": reason,
+                                  "actor": c.name()});
+                crate::ops::webhooks::emit_or_log(app, "redacted", &r.name, told);
+            }
+            also.push(json!({"sha256": d.hex(), "path": path}));
+        }
         let mut out = redaction_json(app, &r, &x)?;
         out["new"] = json!(new);
+        out["beside"] = json!(also);
         Ok(Json(out))
     })
     .await
 }
 
-/// Serves a redacted blob again.
+/// Serves a redacted blob again, and what is served beside it from the
+/// same upload ([`beside`]) where that is redacted, unless another file
+/// still redacted has it beside it too (two wheels of a version may
+/// hold the same core metadata).
 pub(crate) async fn unredact(
     State(app): St,
     Who(c): Who,
@@ -387,6 +455,30 @@ pub(crate) async fn unredact(
         let path = first_path(app, &r, &sha);
         let told = json!({"sha256": sha.hex(), "path": path, "reason": "", "actor": c.name()});
         crate::ops::webhooks::emit_or_log(app, "unredacted", &r.name, told);
+        let with = beside(app, &r, &sha)?;
+        let mut still = None;
+        for (d, path) in with {
+            if app.engine.redacted(r.id, &d)?.is_none() {
+                continue;
+            }
+            // What the other redactions keep redacted beside them, read
+            // once.
+            if still.is_none() {
+                let mut kept = Vec::new();
+                for x in app.engine.redactions(r.id)? {
+                    kept.extend(beside(app, &r, &x.sha256)?.into_iter().map(|(d, _)| d));
+                }
+                still = Some(kept);
+            }
+            if still.as_ref().is_some_and(|k| k.contains(&d)) || !app.engine.unredact(r.id, &d)? {
+                continue;
+            }
+            let detail = format!("sha256:{} (beside sha256:{})", d.hex(), sha.hex());
+            app.auth
+                .audit_repo(c.name(), "unredact", r.id, &r.name, &detail);
+            let told = json!({"sha256": d.hex(), "path": path, "reason": "", "actor": c.name()});
+            crate::ops::webhooks::emit_or_log(app, "unredacted", &r.name, told);
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await

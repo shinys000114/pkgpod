@@ -28,7 +28,9 @@ async fn withheld(
 
 /// The refusal of manifest `d` of `image` (`named` in its format's key)
 /// in proxy `r`, asked for by its digest, where a tag of the image that
-/// is quarantined names it in the cache ([`Host::withheld`] of that tag).
+/// is quarantined names it in the cache, or names an index kept there
+/// that lists it (a platform's manifest; [`lists`]) ([`Host::withheld`]
+/// of that tag).
 async fn quarantined_digest(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
@@ -46,7 +48,8 @@ async fn quarantined_digest(
             .find_map(|s| {
                 let at = format!("{image}/manifests/{}", s.version);
                 let row = app.engine().cache_row(r.id, &at).ok()??;
-                if row.sha256 != Some(d) {
+                let top = row.sha256?;
+                if top != d && !lists(&r, top, &d) {
                     return None;
                 }
                 app.withheld(&r, None, Some((&named, &s.version)))
@@ -54,6 +57,38 @@ async fn quarantined_digest(
     })
     .await
     .flatten()
+}
+
+/// Whether the index of digest `top` in proxy `r`'s store lists
+/// manifest `d`, itself or through an index it lists that is kept too.
+/// Only indexes are read (a manifest's entry in one says whether it is
+/// one), a few at most.
+fn lists(r: &RepoInfo, top: Digest, d: &Digest) -> bool {
+    let (mut todo, mut read) = (vec![top], HashSet::new());
+    while let Some(m) = todo.pop() {
+        if !read.insert(m) || read.len() > 16 {
+            continue;
+        }
+        let Ok(body) = std::fs::read(r.store().path(&m)) else {
+            continue;
+        };
+        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+        for e in v["manifests"].as_array().into_iter().flatten() {
+            let Some(c) = e["digest"].as_str().and_then(|x| parse_digest(x).ok()) else {
+                continue;
+            };
+            if c == *d {
+                return true;
+            }
+            if matches!(
+                e["mediaType"].as_str(),
+                Some(crate::OCI_INDEX | crate::DOCKER_LIST)
+            ) {
+                todo.push(c);
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn used(app: &Arc<dyn Host>, r: &RepoInfo, path: &str) {

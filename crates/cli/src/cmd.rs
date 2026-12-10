@@ -3039,6 +3039,14 @@ pub fn run(
                     " (again)"
                 };
                 println!("redacted sha256:{}{again}", s(&v["sha256"]));
+                // Lane s (P9d): what is served beside it.
+                for b in v["beside"].as_array().into_iter().flatten() {
+                    println!(
+                        "redacted sha256:{} with it ({})",
+                        s(&b["sha256"]),
+                        s(&b["path"])
+                    );
+                }
             });
         }
         Cmd::Unredact { repo, path } => {

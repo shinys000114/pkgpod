@@ -2578,7 +2578,7 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
 /// Waits until proxy `repo`'s cache lists each of `paths`, and returns
 /// its rows: a blob (or a manifest by digest) fetched as it is sent is
 /// kept just after its client had it whole.
-fn cached_all(s: &Server, repo: &str, paths: &[&String]) -> Value {
+pub(crate) fn cached_all(s: &Server, repo: &str, paths: &[&String]) -> Value {
     let t = std::time::Instant::now();
     loop {
         let rows = s.json(&["cache", repo])["rows"].clone();
