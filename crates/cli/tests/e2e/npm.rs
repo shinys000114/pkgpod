@@ -1347,3 +1347,29 @@ fn npm_publish_held_for_review() {
         "{v}"
     );
 }
+
+/// A publish the repository's checks reject is a conflict (409) in the
+/// checks' words; a version there already stays forbidden (403), as
+/// npm's registry answers it.
+#[test]
+fn npm_publish_rejected_by_checks_is_a_conflict() {
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    assert_eq!(
+        put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0").0,
+        201
+    );
+    let say = "echo '{\"result\":\"reject\",\"message\":\"r looked\"}'";
+    s.cli(&["hooks", "add", "r", "--command", "/bin/sh", "-c", say])
+        .unwrap();
+    s.cli(&["repo", "set", "js", "hooks_before=r"]).unwrap();
+    let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.1.0");
+    assert_eq!(st, 409, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let said = v["error"].as_str().unwrap_or("");
+    assert!(said.starts_with("rejected by the checks: "), "{v}");
+    assert!(said.contains("r looked"), "{v}");
+    s.cli(&["repo", "set", "js", "hooks_before="]).unwrap();
+    let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0");
+    assert_eq!(st, 403, "{body}");
+}

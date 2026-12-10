@@ -7,7 +7,7 @@
 //! within its time. The heaviest verdict holds; a hook that failed
 //! counts as the repository's `hooks_on_failure` (reject unless it says
 //! pass). An upload held, rejected or warned of is in the repository's
-//! audit log.
+//! audit log; one held is told to webhooks too (`held`).
 //!
 //! A hook reads each file at its path in the store. An HTTP hook, which
 //! may run elsewhere, is given a signed address for each too
@@ -126,6 +126,15 @@ impl Gate for HookGate {
             let detail = format!("held change {id}: {}", judged.message);
             app.auth
                 .audit_repo(actor, "upload held", repo.id, &repo.name, &detail);
+            let summary = app
+                .engine
+                .held_one(id)
+                .map(|h| h.summary)
+                .unwrap_or_default();
+            let told = serde_json::json!({
+                "id": id, "summary": summary, "reason": judged.message, "actor": actor,
+            });
+            crate::ops::webhooks::emit_or_log(&app, "held", &repo.name, told);
         }
     }
 }

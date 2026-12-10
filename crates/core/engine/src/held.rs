@@ -53,6 +53,15 @@ pub struct Held {
     pub expires: Option<i64>,
 }
 
+impl Held {
+    /// The group it was written through, to its deploy member: kept with
+    /// its verdicts (`via`), so its release is guarded as the write was
+    /// ([`crate::Via`]).
+    pub fn via(&self) -> Option<&str> {
+        self.verdicts.get("via").and_then(Value::as_str)
+    }
+}
+
 /// A change re-applied to a tree ([`Engine::reapply`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reapplied {
@@ -368,15 +377,18 @@ impl Engine {
     /// provenance; its summary says who released it. The held row goes
     /// once the version is written, or where the change is there already
     /// (no version). Refused ([`Error::Conflict`]) where a path changed
-    /// since, or the checks refuse it: the row stays. With the
-    /// repository's lock throughout, so a rejection of it, another
-    /// release of it, and the changes queued before it, come first or
-    /// after.
+    /// since, the checks refuse it, or, for a change written through a
+    /// group ([`Held::via`]), that group's guard (`via`, its caller's:
+    /// the group as it is now) refuses it as it would the write: the
+    /// row stays. With the repository's lock throughout, so a rejection
+    /// of it, another release of it, and the changes queued before it,
+    /// come first or after.
     pub fn release<'a>(
         &self,
         id: i64,
         by: impl Into<Actor<'a>>,
         pointer: impl Fn(&str) -> bool,
+        via: Option<&crate::group::Via>,
     ) -> Result<Outcome> {
         let by = by.into();
         let h = self.held_one(id)?;
@@ -409,7 +421,7 @@ impl Engine {
             &p.summary,
             &h.actor,
             false,
-            None,
+            via,
             h.provenance.as_ref(),
             &p.made,
             None,
@@ -513,6 +525,12 @@ mod tests {
         }
         fn kinds(&self) -> &'static [Kind] {
             &[Kind::Hosted]
+        }
+        fn settings(&self, _: Kind) -> Vec<crate::settings::Field> {
+            vec![crate::settings::Field::list(
+                crate::history::SETTING,
+                "Files kept as versions.",
+            )]
         }
         fn catalog(&self, path: &str, _: &Entry) -> Option<Item> {
             let (name, version) = path.rsplit('/').next()?.split_once('_')?;
@@ -835,7 +853,7 @@ mod tests {
         let id = hold(&[change("a/Hello_1", None, Some(&one))]);
         // Meanwhile.
         put(&e, &r, "a/acme_1", two.clone());
-        let out = e.release(id, "admin", no_pointer).unwrap();
+        let out = e.release(id, "admin", no_pointer, None).unwrap();
         let v = out.version.unwrap();
         assert_eq!(v.actor, "dev");
         assert_eq!(v.origin, Origin::Upload);
@@ -862,19 +880,19 @@ mod tests {
         assert_eq!(seen["1"].at, v.created);
         assert_eq!(seen["1"].since, v.created);
         assert!(matches!(
-            e.release(id, "admin", no_pointer),
+            e.release(id, "admin", no_pointer, None),
             Err(Error::NotFound(_))
         ));
 
         // A path changed since: refused, held still.
         let id = hold(&[change("a/acme_1", Some(&one), Some(&bad))]);
-        let err = e.release(id, "admin", no_pointer).unwrap_err();
+        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err}");
         assert!(err.to_string().contains("a/acme_1"), "{err}");
         assert!(e.held_one(id).is_ok());
         // The checks run again: refused, held still.
         let id = hold(&[change("broken_1", None, Some(&bad))]);
-        let err = e.release(id, "admin", no_pointer).unwrap_err();
+        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
         assert_eq!(err.to_string(), "a broken file");
         assert!(e.held_one(id).is_ok());
         // A row from elsewhere (a dump) with an origin not held here.
@@ -886,11 +904,11 @@ mod tests {
                 )
             })
             .unwrap();
-        let err = e.release(id, "admin", no_pointer).unwrap_err();
+        let err = e.release(id, "admin", no_pointer, None).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)), "{err}");
         // Its change there already: no version, and it is no longer held.
         let id = hold(&[change("a/acme_1", None, Some(&two))]);
-        let out = e.release(id, "admin", no_pointer).unwrap();
+        let out = e.release(id, "admin", no_pointer, None).unwrap();
         assert!(out.version.is_none());
         assert!(matches!(e.held_one(id), Err(Error::NotFound(_))));
     }
@@ -968,5 +986,53 @@ mod tests {
             .unwrap();
         let err = e.gc(Duration::ZERO, true).unwrap_err();
         assert!(matches!(err, Error::Corrupt(_)), "{err}");
+    }
+
+    /// A released change keeps the versions of the files it replaces
+    /// where the repository keeps them (file_history), as a direct
+    /// upload does.
+    #[test]
+    fn release_keeps_file_history() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "hello");
+        e.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = '{\"file_history\": [\"p/=0\"]}' WHERE id = ?1",
+                    [r.id],
+                )
+            })
+            .unwrap();
+        let r = e.repo("hello").unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        put(&e, &r, "p/hello_1", one.clone());
+        let base = e.current(&r).unwrap().unwrap().seq;
+        let id = e
+            .hold(
+                r.id,
+                Some(base),
+                &[change("p/hello_1", Some(&one), Some(&two))],
+                &[],
+                "dev",
+                &Origin::Upload,
+                None,
+                &json!({}),
+                "upload hello_1",
+                None,
+            )
+            .unwrap();
+        e.release(id, "admin", no_pointer, None).unwrap();
+        let kept: Vec<Digest> = e
+            .file_history(&r, "p/hello_1")
+            .unwrap()
+            .into_iter()
+            .map(|v| v.sha256)
+            .collect();
+        let sha = |x: &Entry| match x {
+            Entry::Blob { sha256, .. } => *sha256,
+            _ => unreachable!(),
+        };
+        assert_eq!(kept, [sha(&two), sha(&one)]);
     }
 }

@@ -23,16 +23,18 @@
 //!   admin releases or rejects it, or it expires after the
 //!   repository's `held_days`;
 //! - reject: refused ([`crate::Error::Conflict`]) with the gate's
-//!   message.
+//!   message, after "rejected by the checks: " ([`rejected`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tree::{Change, Entry};
-use crate::{Actor, Format, Origin, RepoInfo, Result};
+use pkgpod_base::Digest;
+
+use crate::{Actor, Engine, Error, Format, Origin, RepoInfo, Result};
 
 /// What the gate says of a change, from the lightest: of several
 /// checks, the heaviest holds.
@@ -173,6 +175,101 @@ pub fn items_of(f: &dyn Format, changes: &[Change]) -> Vec<(String, String)> {
         .map(|it| (it.name, it.version))
         .filter(|x| seen.insert(x.clone()))
         .collect()
+}
+
+/// An object of a storage: its name, the object's digest.
+pub(crate) type Stored = (String, Digest);
+
+/// A change the gate checks now, kept from garbage collection
+/// ([`Engine::name_checked`]): its repository's storage, the tree it
+/// makes, and the blobs it puts with what those reference.
+pub(crate) struct Checked {
+    pub(crate) storage: String,
+    pub(crate) root: Digest,
+    pub(crate) blobs: Vec<Digest>,
+}
+
+/// The changes the gate checks now, by a number of their own.
+#[derive(Default)]
+pub(crate) struct CheckedNow {
+    next: u64,
+    pub(crate) all: HashMap<u64, Checked>,
+}
+
+/// A change named as checked while it lives ([`Engine::name_checked`]).
+pub(crate) struct Checking<'a> {
+    e: &'a Engine,
+    id: u64,
+}
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        let mut m = self.e.checking.lock().unwrap_or_else(|e| e.into_inner());
+        m.all.remove(&self.id);
+    }
+}
+
+impl Engine {
+    /// Names change `changes` of repository `r`, which makes tree
+    /// `root`, as checked while what is returned lives: garbage
+    /// collection keeps that tree's objects, the blobs the change puts
+    /// and what format `f` says those reference, whatever its grace
+    /// period. Its caller holds the collection's lock shared, so a
+    /// round of removals that begins after this keeps them.
+    pub(crate) fn name_checked(
+        &self,
+        r: &RepoInfo,
+        f: &dyn Format,
+        changes: &[Change],
+        root: Digest,
+    ) -> Checking<'_> {
+        let store = r.store();
+        let mut blobs = Vec::new();
+        for e in changes.iter().filter_map(|c| c.new.as_ref()) {
+            if let Entry::Blob { sha256, .. } = e {
+                blobs.push(*sha256);
+                blobs.extend(f.references(e, &store));
+            }
+        }
+        let mut m = self.checking.lock().unwrap_or_else(|e| e.into_inner());
+        m.next += 1;
+        let id = m.next;
+        let c = Checked {
+            storage: r.storage.clone(),
+            root,
+            blobs,
+        };
+        m.all.insert(id, c);
+        Checking { e: self, id }
+    }
+
+    /// The blobs of the changes the gate checks now, by storage, and the
+    /// trees they make.
+    pub(crate) fn checked_now(&self) -> (Vec<Stored>, Vec<Stored>) {
+        let m = self.checking.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blobs = Vec::new();
+        let mut roots = Vec::new();
+        for c in m.all.values() {
+            blobs.extend(c.blobs.iter().map(|d| (c.storage.clone(), *d)));
+            roots.push((c.storage.clone(), c.root));
+        }
+        (blobs, roots)
+    }
+}
+
+/// What the refusal of a change the gate rejects starts with: then the
+/// gate's message.
+const REJECTED: &str = "rejected by the checks: ";
+
+/// The refusal of a change the gate rejected, saying why.
+pub(crate) fn refusal(message: &str) -> Error {
+    Error::Conflict(format!("{REJECTED}{message}"))
+}
+
+/// Whether `e` is the refusal of a change the gate rejected ([`refusal`]):
+/// a protocol may answer it apart from other conflicts.
+pub fn rejected(e: &Error) -> bool {
+    matches!(e, Error::Conflict(m) if m.starts_with(REJECTED))
 }
 
 /// Days a held change of repository `r` is kept before it expires
@@ -365,9 +462,11 @@ mod tests {
         s.says(Verdict::Reject);
         let err = s.upload("hello_3", "three").unwrap_err();
         assert!(
-            matches!(&err, Error::Conflict(m) if m == "the toy says reject"),
+            matches!(&err, Error::Conflict(m) if m == "rejected by the checks: the toy says reject"),
             "{err}"
         );
+        assert!(rejected(&err));
+        assert!(!rejected(&Error::Conflict("the toy says reject".into())));
         assert_eq!(s.at("hello_3"), None);
         assert!(s.e.held_changes(s.r.id).unwrap().is_empty());
         assert!(s.gate.held.lock().unwrap().is_empty());
@@ -396,11 +495,32 @@ mod tests {
         assert_eq!(h.expires, Some(h.created + 3 * 86_400));
         assert_eq!(*s.gate.held.lock().unwrap(), [(id, "alice".to_string())]);
         let out =
-            s.e.release(id, "admin", crate::held::pointers(&Toy, &h.changes))
+            s.e.release(id, "admin", crate::held::pointers(&Toy, &h.changes), None)
                 .unwrap();
         let v = out.version.expect("released");
         assert_eq!(v.actor, "alice");
         assert!(s.at("hello_1").is_some());
+    }
+
+    /// A collection while an upload is checked, of no grace period,
+    /// keeps what the upload puts: it is published whole.
+    #[test]
+    fn gc_keeps_a_change_being_checked() {
+        let s = Setup::new(json!({}));
+        let (e, took) = (s.e.clone(), Arc::new(Mutex::new(None)));
+        let t = took.clone();
+        *s.gate.during.lock().unwrap() = Some(Box::new(move || {
+            let rep = e.gc(std::time::Duration::ZERO, false).unwrap();
+            *t.lock().unwrap() = Some(rep.blobs);
+        }));
+        let out = s.upload("hello_1", "one").unwrap();
+        assert!(out.version.is_some());
+        assert_eq!(*took.lock().unwrap(), Some(0));
+        let Some(Entry::Blob { sha256, .. }) = s.at("hello_1") else {
+            panic!("not published");
+        };
+        assert!(s.r.store().has(&sha256));
+        assert!(s.e.checked_now().1.is_empty());
     }
 
     /// Only an upload that puts a file, to a repository with checks

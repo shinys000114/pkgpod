@@ -16,7 +16,14 @@
 //!   claimed ([`Engine::claim_name`]); and the names published here or
 //!   claimed are not fetched by proxies of the same format
 //!   ([`Engine::published_here`]).
-//! - `immutable_tags` (OCI): a tag matching one is not moved or deleted.
+//! - `immutable_tags` (OCI): a tag matching one is not moved or deleted
+//!   by an upload, a change or a promotion; a cleanup keeps it, saying
+//!   so in its summary; a rollback or an import may move it, its
+//!   summary naming the tags moved.
+//!
+//! A name a hosted repository has held stays in its names (so proxies
+//! do not fetch it) until it is released, once no version of it is
+//! left ([`Engine::release_name`]).
 //!
 //! Names are compared in the format's key ([`Format::name_key`]), as the
 //! names table, a proxy's first sights and its states keep them.
@@ -97,9 +104,72 @@ pub(crate) fn publish_rules(settings: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Checks the settings of a repository made or changed: its rules read.
-pub(crate) fn check_settings(settings: &Value) -> Result<()> {
-    publish_rules(settings).map(|_| ())
+/// Whether format `f` names packages in a key ([`Format::name_key`]):
+/// what `protect_names` and `publish_rules` go by. A format without
+/// (deb, files, ...) has neither.
+pub fn has_names(f: &dyn Format) -> bool {
+    f.name_key("hello").is_some_and(|k| !k.is_empty())
+}
+
+/// Checks the settings of a repository of format `f` made or changed:
+/// its rules read, and none is set where the format has no names.
+pub(crate) fn check_settings(f: &dyn Format, settings: &Value) -> Result<()> {
+    if !publish_rules(settings)?.is_empty() && !has_names(f) {
+        return Err(Error::Invalid(format!(
+            "publish_rules: {} repositories have no package names for a rule to match; leave it empty",
+            f.id()
+        )));
+    }
+    Ok(())
+}
+
+/// What a rollback's or an import's summary says, after it, of the
+/// immutable tags it moves ([`moved_note`]).
+const MOVES: &str = " (moves immutable tags ";
+
+/// The note of immutable tags `tags` moved, for a rollback's or an
+/// import's summary.
+pub(crate) fn moved_note(tags: &[&str]) -> String {
+    format!("{MOVES}{})", tags.join(", "))
+}
+
+/// Whether a version's summary `s` says it moved immutable tags (a
+/// rollback's or an import's): who made it is audited saying so.
+pub fn moves_immutable(s: &str) -> bool {
+    s.contains(MOVES)
+}
+
+/// Whether tag `tag` of image (package) `name` matches one of
+/// repository `r`'s `immutable_tags`: by the tag, or as `name:tag`.
+pub fn immutable_tag(r: &RepoInfo, name: &str, tag: &str) -> bool {
+    let tags = r.setting_list("immutable_tags");
+    !tags.is_empty() && (matches(&tags, tag) || matches(&tags, &format!("{name}:{tag}")))
+}
+
+/// The tags of repository `r` (format `f`) matching its
+/// `immutable_tags` that `changes` move or delete, each as `name:tag`
+/// with its change, in order.
+pub(crate) fn immutable_moved<'c>(
+    r: &RepoInfo,
+    f: &dyn Format,
+    changes: &'c [Change],
+) -> Vec<(String, &'c Change)> {
+    if r.setting_list("immutable_tags").is_empty() {
+        return Vec::new();
+    }
+    changes
+        .iter()
+        .filter(|c| f.pointer_path(&c.path))
+        .filter_map(|c| {
+            let old = c.old.as_ref()?;
+            if c.new.as_ref() == Some(old) {
+                return None;
+            }
+            let it = f.catalog(&c.path, old)?;
+            immutable_tag(r, &it.name, &it.version)
+                .then(|| (format!("{}:{}", it.name, it.version), c))
+        })
+        .collect()
 }
 
 /// Whether repository `r` protects the names it holds ([`protect_names`],
@@ -147,7 +217,13 @@ pub(crate) fn check_commit(
         return Ok(());
     }
     let replace = r.setting_str("replace");
-    let tags = r.setting_list("immutable_tags");
+    // A tag that is not moved or deleted.
+    if let Some((tag, _)) = immutable_moved(r, f, changes).first() {
+        return Err(Error::Conflict(format!(
+            "{tag} is an immutable tag of {} (immutable_tags): it is not moved or deleted",
+            r.name
+        )));
+    }
     let rules: Vec<String> = publish_rules(&r.settings)?
         .iter()
         .map(|p| canon(f, p))
@@ -156,20 +232,6 @@ pub(crate) fn check_commit(
     let key_of = |name: &str| f.name_key(name).filter(|k| !k.is_empty());
     let mut new = HashSet::new();
     for c in changes {
-        // A tag that is not moved or deleted.
-        if !tags.is_empty()
-            && f.pointer_path(&c.path)
-            && let Some(old) = &c.old
-            && c.new.as_ref() != Some(old)
-            && let Some(it) = f.catalog(&c.path, old)
-            && (matches(&tags, &it.version)
-                || matches(&tags, &format!("{}:{}", it.name, it.version)))
-        {
-            return Err(Error::Conflict(format!(
-                "{}:{} is an immutable tag of {} (immutable_tags): it is not moved or deleted",
-                it.name, it.version, r.name
-            )));
-        }
         // A package version's file replaced.
         if !replace.is_empty()
             && let (
@@ -274,6 +336,67 @@ impl Engine {
         Ok((key, changed))
     }
 
+    /// Lets go of package `name` in hosted repository `repo`: its names
+    /// row (the name uploaded or claimed there) goes, so proxies of its
+    /// format fetch the name again and its next upload here is a first
+    /// one. Refused while the repository has a version of it (in its
+    /// current version). The name in the format's key.
+    pub fn release_name(&self, repo: &str, name: &str) -> Result<String> {
+        let r = self.repo(repo)?;
+        if r.kind != Kind::Hosted {
+            return Err(Error::Invalid(format!(
+                "{repo} is a {}: names are released in hosted repositories",
+                r.kind.as_str()
+            )));
+        }
+        let f = self.format(&r.format)?;
+        let key_of = |n: &str| f.name_key(n.trim()).filter(|k| !k.is_empty());
+        let key = key_of(name).ok_or_else(|| {
+            Error::Invalid(format!(
+                "{} names no packages a proxy fetches: nothing to release",
+                r.format
+            ))
+        })?;
+        // Under its lock: no commit brings a version of it meanwhile.
+        let l = self.lock(r.id);
+        let _g = l.lock().unwrap_or_else(|e| e.into_inner());
+        let rows: Vec<(String, String)> = self.db().read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT name, version FROM catalog WHERE repo = ?1 ORDER BY name, version",
+            )?;
+            st.query_map([r.id], |x| Ok((x.get(0)?, x.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let left: Vec<String> = rows
+            .into_iter()
+            .filter(|(n, _)| key_of(n).as_deref() == Some(key.as_str()))
+            .map(|(n, v)| format!("{n} {v}"))
+            .collect();
+        if !left.is_empty() {
+            let more = left.len().saturating_sub(5);
+            let mut named = left.into_iter().take(5).collect::<Vec<_>>().join(", ");
+            if more > 0 {
+                named.push_str(&format!(" and {more} more"));
+            }
+            return Err(Error::Conflict(format!(
+                "{repo} still has {named}: a name is released once its versions are removed"
+            )));
+        }
+        let n = self.db().write(|tx| {
+            tx.execute(
+                "DELETE FROM names WHERE repo = ?1 AND name = ?2",
+                params![r.id, key],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!(
+                "{repo} holds no name {}",
+                name.trim()
+            )));
+        }
+        Ok(key)
+    }
+
     /// The hosted repositories of format `format` that publish package
     /// `key` (in the format's key) and protect their names: uploaded
     /// there or claimed. A proxy of the format fetches it not.
@@ -349,12 +472,27 @@ mod tests {
         }
     }
 
+    /// Files with no package names.
+    struct Plain;
+
+    impl Format for Plain {
+        fn id(&self) -> &'static str {
+            "plain"
+        }
+        fn title(&self) -> &'static str {
+            "Plain"
+        }
+        fn kinds(&self) -> &'static [Kind] {
+            &[Kind::Hosted]
+        }
+    }
+
     fn engine(dir: &std::path::Path) -> Engine {
         let db = Arc::new(Db::open(&dir.join("pkgpod.db")).unwrap());
         Engine::open(
             db,
             &dir.join("main"),
-            vec![Arc::new(Toy)],
+            vec![Arc::new(Toy), Arc::new(Plain)],
             Arc::new(NoSigner),
         )
         .unwrap()
@@ -531,5 +669,121 @@ mod tests {
         );
         conflict(upload(&e, &r, "tags/app_v1", None, true), "immutable tag");
         upload(&e, &r, "tags/app_latest", Some(two), true).unwrap();
+    }
+
+    /// publish_rules are refused where the format has no package names
+    /// for them to match; an empty list is not.
+    #[test]
+    fn publish_rules_need_package_names() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let plain = |name: &str, settings: Value| {
+            let n = NewRepo {
+                name: name.into(),
+                format: "plain".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            e.create_repo(n, "test")
+        };
+        let rules = json!({"publish_rules": [{"pattern": "acme-*", "role": "admin"}]});
+        let err = plain("docs", rules.clone()).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("plain repositories have no package names"),
+            "{err}"
+        );
+        plain("docs", json!({"publish_rules": []})).unwrap();
+        hosted(&e, "acme", rules).unwrap();
+        assert!(has_names(&Toy) && !has_names(&Plain));
+    }
+
+    /// A cleanup keeps a tag immutable_tags name, and says so in its
+    /// summary; a rollback moves one, and says which.
+    #[test]
+    fn immutable_tags_kept_by_cleanup_moved_by_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "img", json!({"immutable_tags": ["v*"]})).unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        upload(&e, &r, "tags/app_latest", Some(one.clone()), false).unwrap();
+        let now = || e.current(&e.repo("img").unwrap()).unwrap().unwrap();
+        let before = now().seq;
+        upload(&e, &r, "tags/app_v1", Some(one.clone()), false).unwrap();
+        upload(&e, &r, "tags/app_latest", Some(two), true).unwrap();
+        let out = e
+            .change(&r, "pkgpod", |_, ed| {
+                ed.set_origin(Origin::Cleanup);
+                ed.remove("tags/app_v1")?;
+                ed.remove("tags/app_latest")?;
+                Ok("cleanup: removed 2 tags".into())
+            })
+            .unwrap();
+        assert_eq!(
+            out.summary,
+            "cleanup: removed 2 tags; kept immutable tags app:v1"
+        );
+        let at = |p: &str| e.objects().resolve(&now().root, p).unwrap();
+        assert_eq!(at("tags/app_v1"), Some(one));
+        assert_eq!(at("tags/app_latest"), None);
+        let plan = e.plan_rollback("img", before, "admin").unwrap();
+        assert_eq!(
+            plan.summary,
+            format!("rollback to version {before} (moves immutable tags app:v1)")
+        );
+        assert!(moves_immutable(&plan.summary) && !moves_immutable(&out.summary));
+        e.apply(&plan, "admin").unwrap();
+        assert_eq!(at("tags/app_v1"), None);
+    }
+
+    /// A name is released once the repository has no version of it:
+    /// proxies may fetch it again. Its first sights went with its last
+    /// version, as a cleanup's or a removal's; one with versions left
+    /// keeps them.
+    #[test]
+    fn names_released_once_no_version_is_left() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "acme", json!({})).unwrap();
+        upload(&e, &r, "p/Hello_1", Some(blob(&r, "one")), false).unwrap();
+        upload(&e, &r, "p/Hello_2", Some(blob(&r, "two")), false).unwrap();
+        assert_eq!(e.published_here("toy", "hello").unwrap(), ["acme"]);
+        let remove = |path: &str, origin: Origin| {
+            e.change(&r, "dev", |_, ed| {
+                ed.set_origin(origin);
+                ed.remove(path)?;
+                Ok(format!("remove {path}"))
+            })
+            .unwrap()
+        };
+        remove("p/Hello_1", Origin::Change);
+        let seen = e.first_seen(r.id, "Hello").unwrap();
+        assert_eq!(seen.keys().collect::<Vec<_>>(), ["1", "2"]);
+        conflict(
+            e.release_name("acme", "hello").map(|_| ()),
+            "acme still has Hello 2",
+        );
+        remove("p/Hello_2", Origin::Cleanup);
+        assert!(e.first_seen(r.id, "Hello").unwrap().is_empty());
+        assert_eq!(e.release_name("acme", "HELLO").unwrap(), "hello");
+        assert!(e.published_here("toy", "hello").unwrap().is_empty());
+        assert!(matches!(
+            e.release_name("acme", "hello"),
+            Err(Error::NotFound(_))
+        ));
+        let plain = NewRepo {
+            name: "docs".into(),
+            format: "plain".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        e.create_repo(plain, "test").unwrap();
+        assert!(matches!(
+            e.release_name("docs", "hello"),
+            Err(Error::Invalid(_))
+        ));
     }
 }

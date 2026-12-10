@@ -33,16 +33,25 @@ pub fn text(st: StatusCode, msg: impl Into<String>) -> Response {
 /// The header that names the held change an upload became: its id.
 pub const HELD_HEADER: &str = "x-pkgpod-held";
 
+/// Where an admin of repository `repo` reviews its held change `id`.
+pub fn held_path(repo: &str, id: i64) -> String {
+    format!("/r/{repo}/held/{id}")
+}
+
+/// What a client is told of held change `id` of repository `repo`, held
+/// for `why`: `held for review: <why>; id <n>; <where an admin reviews
+/// it>` ([`held_path`]).
+pub fn held_line(repo: &str, id: i64, why: &str) -> String {
+    let why = if why.is_empty() { "its checks" } else { why };
+    format!("held for review: {why}; id {id}; {}", held_path(repo, id))
+}
+
 /// What a client is told of its upload to repository `repo` that `out`
-/// says is held for review ([`pkgpod_engine::Outcome::held`]): `held
-/// for review: <why>; id <n>; <where an admin reviews it>`. None where
-/// it was not held.
+/// says is held for review ([`pkgpod_engine::Outcome::held`]): its
+/// [`held_line`]. None where it was not held.
 pub fn held_text(repo: &str, out: &pkgpod_engine::Outcome) -> Option<String> {
     let id = out.held?;
-    let why = out.held_why().unwrap_or("its checks");
-    Some(format!(
-        "held for review: {why}; id {id}; /r/{repo}/held/{id}"
-    ))
+    Some(held_line(repo, id, out.held_why().unwrap_or("")))
 }
 
 /// The answer to an upload to repository `repo` held for review:

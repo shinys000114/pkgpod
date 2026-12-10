@@ -428,24 +428,30 @@ pub enum HooksCmd {
     Test { name: String },
 }
 
+/// `pkgpod held`: each its own word, so no repository's name (release,
+/// say) is read as one.
 #[derive(Args)]
-#[command(args_conflicts_with_subcommands = true)]
 pub struct HeldArgs {
     #[command(subcommand)]
-    pub cmd: Option<HeldCmd>,
-    /// The repository: its held changes.
-    pub repo: Option<String>,
-    /// One held change: what it brings, its checks' findings, its files.
-    pub id: Option<i64>,
+    pub cmd: HeldCmd,
 }
 
 #[derive(Subcommand)]
 pub enum HeldCmd {
+    /// A repository's held changes; with an id, one of them: what it
+    /// brings, its checks' findings, its files.
+    List { repo: String, id: Option<i64> },
     /// Publish a held change as it was uploaded (its checks are not run
-    /// again).
+    /// again; one written through a group is guarded by it again).
     Release { repo: String, id: i64 },
     /// Reject a held change: it goes, never published.
-    Reject { repo: String, id: i64 },
+    Reject {
+        repo: String,
+        id: i64,
+        /// Why: kept in the audit log, told to webhooks.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
 }
 
 /// A held change in a line: id, what, who, why, until when.
@@ -1899,24 +1905,28 @@ pub fn run(
                 });
             }
         },
-        Cmd::Held(h) => match (h.cmd, h.repo, h.id) {
-            (Some(HeldCmd::Release { repo, id }), ..) => {
+        Cmd::Held(h) => match h.cmd {
+            HeldCmd::Release { repo, id } => {
                 let v = c.post(
                     &format!("/api/v1/repos/{}/held/{id}/release", enc(&repo)),
                     &Value::Null,
                 )?;
                 x.print(&v, show_outcome);
             }
-            (Some(HeldCmd::Reject { repo, id }), ..) => {
+            HeldCmd::Reject { repo, id, reason } => {
+                let body = match reason.trim() {
+                    "" => Value::Null,
+                    why => json!({"reason": why}),
+                };
                 let v = c.post(
                     &format!("/api/v1/repos/{}/held/{id}/reject", enc(&repo)),
-                    &Value::Null,
+                    &body,
                 )?;
                 x.print(&v, |v| {
                     println!("held change {id} rejected: {}", s(&v["summary"]))
                 });
             }
-            (None, Some(repo), None) => {
+            HeldCmd::List { repo, id: None } => {
                 let v = c.get(&format!("/api/v1/repos/{}/held", enc(&repo)))?;
                 x.print(&v, |v| {
                     let mut rows = vec![vec![
@@ -1931,7 +1941,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            (None, Some(repo), Some(id)) => {
+            HeldCmd::List { repo, id: Some(id) } => {
                 let v = c.get(&format!("/api/v1/repos/{}/held/{id}", enc(&repo)))?;
                 x.print(&v, |v| {
                     println!("held change {}: {}", s(&v["id"]), s(&v["summary"]));
@@ -1963,11 +1973,6 @@ pub fn run(
                         println!("  file {} {}", s(&f["path"]), s(&f["sha256"]));
                     }
                 });
-            }
-            (None, None, _) => {
-                return Err(CliError::usage(
-                    "pkgpod held REPO [ID], pkgpod held release REPO ID, pkgpod held reject REPO ID",
-                ));
             }
         },
         Cmd::Webhook(w) => match w {
@@ -3049,6 +3054,11 @@ pub fn run(
                 println!("{} claimed for {repo}{again}", s(&v["name"]));
             });
         }
+        Cmd::Names(crate::NamesCmd::Release { repo, name }) => {
+            let at = format!("/api/v1/repos/{}/names/{}", enc(&repo), enc(&name));
+            let v = c.send(Method::DELETE, &at, &Value::Null)?;
+            x.print(&v, |v| println!("{} released by {repo}", s(&v["name"])));
+        }
         Cmd::Redactions { repo } => {
             let v = c.get(&format!("/api/v1/repos/{}/redactions", enc(&repo)))?;
             x.print(&v, |v| {
@@ -3133,6 +3143,9 @@ fn state_cmd(
             (false, _) => println!("{what} (already)"),
             (true, Some(n)) => println!("{what} (version {n} published)"),
             (true, None) => println!("{what}"),
+        }
+        if let Some(f) = v["republish_failed"].as_str() {
+            eprintln!("warning: {f}");
         }
     });
     Ok(())

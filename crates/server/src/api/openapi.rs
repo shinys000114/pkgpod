@@ -1002,6 +1002,13 @@ fn schemas() -> Value {
                         ),
                     ),
                     (
+                        "via",
+                        nullable(
+                            "string",
+                            "The group it was written through, whose guard its release passes again; none: written to this repository.",
+                        ),
+                    ),
+                    (
                         "base",
                         nullable("integer", "The version it was checked against."),
                     ),
@@ -2790,10 +2797,16 @@ fn ops() -> Vec<Op> {
             .reply(200, "The held change.", sref("HeldChange")),
         op("get", "/api/v1/repos/{repo}/held/{id}/files/{path}", "held_file", "A file a held change puts, as a download (repository admin).")
             .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string"})),
-        op("post", "/api/v1/repos/{repo}/held/{id}/release", "held_release", "Publish a held change as it was uploaded, its checks not run again; a tag or link moved since is left as it is now (a warning says so). 409, naming the paths, where a file it puts changed since (repository admin).")
+        op("post", "/api/v1/repos/{repo}/held/{id}/release", "held_release", "Publish a held change as it was uploaded, its checks not run again; a tag or link moved since is left as it is now (a warning says so). 409, naming the paths, where a file it puts changed since; 409 too where it came through a group (via) whose guard refuses it now (repository admin).")
             .reply(200, "What was done.", sref("Outcome")),
-        op("post", "/api/v1/repos/{repo}/held/{id}/reject", "held_reject", "Reject a held change: it goes, never published (repository admin).")
-            .reply(200, "The change rejected.", object("", vec![("rejected", integer()), ("summary", string())], &["rejected", "summary"])),
+        op("post", "/api/v1/repos/{repo}/held/{id}/reject", "held_reject", "Reject a held change, with a reason {reason?} or an empty body: it goes, never published (repository admin). The reason is kept in the audit log and told to webhooks (rejected).")
+            .map(|mut o| {
+                o.v["requestBody"] = json!({"required": false, "content": {"application/json": {"schema": object("", vec![
+                    ("reason", text("Why it was rejected.")),
+                ], &[])}}});
+                o
+            })
+            .reply(200, "The change rejected.", object("", vec![("rejected", integer()), ("summary", string()), ("reason", string())], &["rejected", "summary"])),
         // Lane s (P9b): states, redactions.
         op("get", "/api/v1/repos/{repo}/states", "states", "The package versions of a hosted repository or a proxy that are not available (repository admin): hidden (left out of the indexes, its files served still, as a yank) or quarantined (left out, its files refused, 403), with why, who said so and when. A hosted repository's name a package as its catalog does; a proxy's in its format's key of a name.")
             .reply(200, "The states, by name and version.", array(lane_s_state())),
@@ -2813,6 +2826,7 @@ fn ops() -> Vec<Op> {
                 ("state", json!({"type": "string", "enum": ["hidden", "quarantined", "available"]})),
                 ("changed", boolean()),
                 ("published", nullable("integer", "The version published again for it, if one was.")),
+                ("republish_failed", text("Where publishing it again failed: what happened (the state is set; a republish of the repository finishes it).")),
             ], &["name", "version", "state", "changed", "published"])),
         op("get", "/api/v1/repos/{repo}/redactions", "redactions", "The redacted blobs of a hosted repository or a proxy (repository admin), the latest first: each answers 410 at every address of the repository, with why (X-Pkgpod-Why); garbage collection keeps it.")
             .reply(200, "The redactions.", array(lane_s_redaction())),
@@ -2839,6 +2853,12 @@ fn ops() -> Vec<Op> {
                 ("name", string()),
                 ("changed", boolean()),
             ], &["name", "changed"])),
+        // Lane b (P9c): a name let go.
+        op("delete", "/api/v1/repos/{repo}/names/{name}", "name_release", "Release a package name of a hosted repository (repository admin; audited), once the repository has no version of it: the name is held there no more (uploaded or claimed), so proxies of its format fetch it again. 409, naming the versions, while some are left.")
+            .reply(200, "The name released, in its format's key.", object("", vec![
+                ("name", string()),
+                ("released", boolean()),
+            ], &["name", "released"])),
         op("get", "/api/v1/repos/{repo}/redactions/{sha256}/file", "redacted_file", "A redacted blob, for the repository's admins to look at: as an attachment, kept by no cache; each download audited.")
             .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string", "format": "binary"})),
     ]
@@ -3194,7 +3214,6 @@ mod tests {
                                 | "webhook_retry"
                                 | "hook_test"
                                 | "held_release"
-                                | "held_reject"
                                 | "storage_adopt"
                         )
                     );

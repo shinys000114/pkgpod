@@ -416,8 +416,17 @@ async fn publish(
     })
     .await;
     match res {
+        // Accepted, not published: where its review is, as SE-0292
+        // asks of a 202.
         Ok(Ok(o)) if o.held.is_some() => {
-            versioned(pkgpod_proto::reply::held(&a.repo.name, &o).expect("held"))
+            let mut r = versioned(pkgpod_proto::reply::held(&a.repo.name, &o).expect("held"));
+            if let Some(id) = o.held
+                && let Ok(h) =
+                    HeaderValue::from_str(&pkgpod_proto::reply::held_path(&a.repo.name, id))
+            {
+                r.headers_mut().insert(header::LOCATION, h);
+            }
+            r
         }
         Ok(Ok(_)) => {
             let mut r = versioned(pkgpod_proto::reply::status(StatusCode::CREATED));

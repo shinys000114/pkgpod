@@ -1319,12 +1319,25 @@ fn client(app: &App) -> std::result::Result<Client, String> {
         .map_err(|e| format!("an HTTP client: {e}"))
 }
 
-/// Why a request got no answer: what the Egress refused, in its words.
-fn unanswered(e: &reqwest::Error) -> String {
-    match pkgpod_net::refused(e) {
-        Some(r) => r.to_string(),
-        None => e.to_string(),
+/// Why a request got no answer: what the Egress refused, in its words;
+/// else the error, its URL without its query and its user and password
+/// (a hook's address may carry a token), as a delivery keeps it.
+fn unanswered(mut e: reqwest::Error) -> String {
+    if let Some(r) = pkgpod_net::refused(&e) {
+        return r.to_string();
     }
+    if let Some(u) = e.url_mut() {
+        bare_url(u);
+    }
+    e.to_string()
+}
+
+/// `u` without its query, fragment, user and password.
+fn bare_url(u: &mut reqwest::Url) {
+    u.set_query(None);
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
 }
 
 /// What happened, in a few words and never none, without the
@@ -1473,7 +1486,7 @@ async fn send(
             }
             Err((Some(st), format!("answered {st}: {}", t.trim())))
         }
-        Err(e) => Err((None, unanswered(&e))),
+        Err(e) => Err((None, unanswered(e))),
     }
 }
 
@@ -1689,6 +1702,32 @@ mod tests {
         let e = send(&c, &to, 1, "ping", &json!({}), None).await;
         let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
         assert_eq!(e, Err((None, why.to_string())));
+    }
+
+    /// A delivery that got no answer keeps why without the URL's query,
+    /// which may carry a token.
+    #[tokio::test]
+    async fn hooks_unanswered_keep_no_query() {
+        let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
+        let opts = Options::new("pkgpod-test").timeout(Duration::from_secs(5));
+        let c = egress.client(Scope::Admin, &opts).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let to = Target {
+            url: format!("http://127.0.0.1:{port}/hook?token=s3cret#x"),
+            kind: "json".into(),
+            secret: String::new(),
+            template: String::new(),
+            content_type: String::new(),
+        };
+        let Err((None, why)) = send(&c, &to, 1, "ping", &json!({}), None).await else {
+            panic!("answered");
+        };
+        assert!(why.contains(&format!("127.0.0.1:{port}/hook")), "{why}");
+        assert!(!why.contains("s3cret") && !why.contains("token"), "{why}");
     }
 
     /// A webhook `name` of `kind` for `events`, of every repository.

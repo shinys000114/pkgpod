@@ -660,19 +660,36 @@ pub(crate) type Reads = BTreeMap<String, bool>;
 /// Version `v` in JSON, with what its checks found (`checks`, read
 /// apart from it: [`pkgpod_engine::Engine::checks`]) where they ran, as
 /// caller `c` is shown them ([`shown_checks`]); `reads` is what the
-/// page's earlier versions found of the repositories they name.
+/// page's earlier versions found of the repositories they name. What
+/// its hooks noted (`hooks`) and what the publish gate said (`gate`)
+/// may carry internal detail: shown to the repository's admins
+/// (`admin`) alone.
 pub(crate) fn version_json(
     app: &App,
     c: &Caller,
     v: &pkgpod_engine::Version,
     checks: Option<&Value>,
     reads: &mut Reads,
+    admin: bool,
 ) -> Value {
     let mut j = json!(v);
     if let Some(found) = checks {
-        j["checks"] = shown_checks(app, c, found.clone(), reads);
+        let mut shown = shown_checks(app, c, found.clone(), reads);
+        if !admin && let Some(o) = shown.as_object_mut() {
+            o.remove("hooks");
+            o.remove("gate");
+        }
+        if shown.as_object().is_none_or(|o| !o.is_empty()) {
+            j["checks"] = shown;
+        }
     }
     j
+}
+
+/// Whether caller `c` administers repository `r`: who is shown what a
+/// version's hooks and gate said ([`version_json`]).
+pub(crate) fn admin_of(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
+    crate::serving::role(app, c, r) == Some(Role::Admin)
 }
 
 /// What a version's checks found, as caller `c` is shown it: of a deb
@@ -966,6 +983,11 @@ pub fn router() -> Router<Arc<App>> {
             get(states::redacted_file),
         )
         .route("/api/v1/repos/{repo}/names/claim", post(states::name_claim))
+        // Lane b (P9c): a name let go.
+        .route(
+            "/api/v1/repos/{repo}/names/{name}",
+            delete(states::name_release),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -1875,7 +1897,8 @@ pub(crate) async fn versions(
     Path(repo): Path<String>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
-        app.repo_for(&c, &repo, Role::Read)?;
+        let r = app.repo_for(&c, &repo, Role::Read)?;
+        let admin = admin_of(app, &c, &r);
         let list = app.engine.versions(&repo)?;
         let checks = app.engine.checks(&repo, None)?;
         let mut reads = Reads::new();
@@ -1883,7 +1906,7 @@ pub(crate) async fn versions(
             .into_iter()
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
-                version_json(app, &c, &v, checks.get(&v.seq), &mut reads)
+                version_json(app, &c, &v, checks.get(&v.seq), &mut reads, admin)
             })
             .collect();
         Ok(Json(json!(list)))
@@ -1897,7 +1920,8 @@ pub(crate) async fn version(
     Path((repo, seq)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
-        app.repo_for(&c, &repo, Role::Read)?;
+        let r = app.repo_for(&c, &repo, Role::Read)?;
+        let admin = admin_of(app, &c, &r);
         let mut v = app.engine.resolve(&repo, &seq)?;
         let checks = app.engine.checks(&repo, Some(v.seq))?;
         shown_version(app, &c, &mut v);
@@ -1908,6 +1932,7 @@ pub(crate) async fn version(
             &v,
             checks.get(&v.seq),
             &mut reads,
+            admin,
         )))
     })
     .await
@@ -4558,6 +4583,35 @@ mod tests {
         reads.insert("corp".into(), true);
         let three = shown_checks(&app, &c, json!({"deps": {"from": ["corp"]}}), &mut reads);
         assert_eq!(three["deps"]["from"], json!(["corp"]), "{three}");
+    }
+
+    /// What a version's hooks noted and what the publish gate said go
+    /// to the repository's admins alone; a version its readers are
+    /// shown nothing of the checks of has no checks.
+    #[test]
+    fn version_checks_of_hooks_and_gate_go_to_admins() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "r".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"visibility": "public"}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let v = app.engine.current(&r).unwrap().unwrap();
+        let c = Caller::anonymous();
+        let mut reads = Reads::new();
+        let mut shown = |checks: &Value, admin: bool| {
+            version_json(&app, &c, &v, Some(checks), &mut reads, admin)
+        };
+        let all = json!({"hooks": {"notes": ["seen 2"]}, "gate": {"verdict": "warn"},
+                         "scan": {"found": 0}});
+        assert_eq!(shown(&all, true)["checks"], all);
+        assert_eq!(shown(&all, false)["checks"], json!({"scan": {"found": 0}}));
+        let hooks = json!({"hooks": {"notes": ["seen 2"]}});
+        assert_eq!(shown(&hooks, true)["checks"], hooks);
+        assert_eq!(shown(&hooks, false).get("checks"), None);
     }
 
     /// Diffs by package run four at once, two for one client: past them

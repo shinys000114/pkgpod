@@ -4301,7 +4301,8 @@ fn origin_kind_is_its_stored_kind() {
 
 /// A hosted repository's commits record when each package version and
 /// name first came in (the name with the kind of commit: an upload's),
-/// kept when the file changes or goes; a mirror's syncs record neither.
+/// kept when the file changes, gone with the package's last version
+/// (the name stays); a mirror's syncs record neither.
 #[test]
 fn first_seen_hosted_commits_record_it_mirror_syncs_do_not() {
     let (_d, e) = engine();
@@ -4315,10 +4316,11 @@ fn first_seen_hosted_commits_record_it_mirror_syncs_do_not() {
         .write(|tx| tx.execute("UPDATE first_seen SET at = 1, since = 1", []))
         .unwrap();
     upload(&e, "h", "f/hello_1", "two");
-    let p = e.plan_remove("h", &["f/hello_1".into()], "t").unwrap();
-    e.apply(&p, "t").unwrap();
     let kept = pkgpod_engine::FirstSeen { at: 1, since: 1 };
     assert_eq!(e.first_seen(id, "hello").unwrap()["1"], kept);
+    let p = e.plan_remove("h", &["f/hello_1".into()], "t").unwrap();
+    e.apply(&p, "t").unwrap();
+    assert!(e.first_seen(id, "hello").unwrap().is_empty());
     let via: String = e
         .db()
         .read(|c| c.query_row("SELECT via FROM names WHERE repo = ?1", [id], |r| r.get(0)))

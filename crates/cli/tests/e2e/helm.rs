@@ -105,6 +105,8 @@ fn helm_bug_force_forms_order_and_audit() {
     ] {
         let (st, out) = push(q, raw, chart("0.2.0", "two"));
         assert_eq!(st, 409, "{q}: {out}");
+        // In the engine's words.
+        assert!(out.contains("web 0.2.0 is already there"), "{q}: {out}");
     }
     for (q, values) in [
         ("?force", "two"),

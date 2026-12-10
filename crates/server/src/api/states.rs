@@ -6,11 +6,14 @@
 //! quarantined: left out, and its files refused, 403), and a blob's
 //! redaction, `/api/v1/repos/{repo}/redactions` (a file that holds a
 //! secret: 410 at every address of the repository, kept for its admins
-//! to look at). Each change is in the audit log. A hosted repository's
-//! state change publishes it again, its indexes made without the
-//! versions not available ("hide hello 1.0.0"), where its format makes
-//! them as a version is committed; the formats that make theirs per
-//! request read the states as they do.
+//! to look at). Each change is in the audit log and told to webhooks
+//! (`state`, `redacted`, `unredacted`). A hosted repository's state
+//! change publishes it again, its indexes made without the versions not
+//! available ("hide hello 1.0.0"), where its format makes them as a
+//! version is committed; the formats that make theirs per request read
+//! the states as they do. A state set stays set where that publish
+//! fails: the answer says so (`republish_failed`), and a republish of
+//! the repository finishes it.
 //!
 //! A hosted repository's states name a package and a version as its
 //! catalog does (a name given otherwise, as its format's clients take
@@ -136,6 +139,7 @@ pub(crate) async fn state_set(
             .set_state(r.id, &name, &version, state, reason, c.name())?;
         let what = state.map_or("available", PkgState::as_str);
         let mut published = None;
+        let mut failed = None;
         if changed {
             let detail = match reason {
                 "" => format!("{name} {version} {what}"),
@@ -143,25 +147,46 @@ pub(crate) async fn state_set(
             };
             app.auth
                 .audit_repo(c.name(), "state", r.id, &r.name, &detail);
+            let told = json!({"name": name, "version": version, "state": what,
+                              "reason": reason, "actor": c.name()});
+            crate::ops::webhooks::emit_or_log(app, "state", &r.name, told);
             if r.kind == Kind::Hosted {
                 let summary = match state {
                     Some(PkgState::Hidden) => format!("hide {name} {version}"),
                     Some(PkgState::Quarantined) => format!("quarantine {name} {version}"),
                     None => format!("make {name} {version} available"),
                 };
-                published = app
-                    .engine
-                    .republish_with(&r.name, c.name(), &summary)?
-                    .map(|v| v.seq);
+                // The state holds whether or not this publish does: its
+                // files are refused, and the next publish leaves it out.
+                match app.engine.republish_with(&r.name, c.name(), &summary) {
+                    Ok(v) => published = v.map(|v| v.seq),
+                    Err(e) => {
+                        let e = Error::from(e);
+                        tracing::error!(
+                            "{}: {name} {version} {what}, then publishing it again failed: {e}",
+                            r.name
+                        );
+                        failed = Some(format!(
+                            "{name} {version} is {what}, but {} was not published again ({}): publish it again (pkgpod repo republish {})",
+                            r.name,
+                            e.told(),
+                            r.name
+                        ));
+                    }
+                }
             }
         }
-        Ok(Json(json!({
+        let mut out = json!({
             "name": name,
             "version": version,
             "state": what,
             "changed": changed,
             "published": published,
-        })))
+        });
+        if let Some(f) = failed {
+            out["republish_failed"] = json!(f);
+        }
+        Ok(Json(out))
     })
     .await
 }
@@ -295,6 +320,15 @@ pub(crate) async fn redact(
         };
         app.auth
             .audit_repo(c.name(), "redact", r.id, &r.name, &detail);
+        if new {
+            let path = match q.path.as_deref() {
+                Some(p) => Some(p.trim().trim_matches('/').to_string()),
+                None => first_path(app, &r, &sha),
+            };
+            let told = json!({"sha256": sha.hex(), "path": path, "reason": reason,
+                              "actor": c.name()});
+            crate::ops::webhooks::emit_or_log(app, "redacted", &r.name, told);
+        }
         let x = app
             .engine
             .redacted(r.id, &sha)?
@@ -329,6 +363,9 @@ pub(crate) async fn unredact(
             &r.name,
             &format!("sha256:{}", sha.hex()),
         );
+        let path = first_path(app, &r, &sha);
+        let told = json!({"sha256": sha.hex(), "path": path, "reason": "", "actor": c.name()});
+        crate::ops::webhooks::emit_or_log(app, "unredacted", &r.name, told);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -417,4 +454,107 @@ pub(crate) async fn name_claim(
         Ok(Json(json!({"name": key, "changed": changed})))
     })
     .await
+}
+
+/// A path of repository `r` that holds or held blob `sha`, for a
+/// webhook to name: none where none is found (or the lookup failed,
+/// which leaves the redaction as it is).
+fn first_path(app: &App, r: &RepoInfo, sha: &Digest) -> Option<String> {
+    let paths = app.engine.blob_paths(r.id, sha, 1);
+    paths.ok().and_then(|p| p.into_iter().next())
+}
+
+/// Releases a package name of a hosted repository (repository admin;
+/// audited), once it has no version of it: the name uploaded or claimed
+/// there is held no more, so proxies of its format fetch it again.
+pub(crate) async fn name_release(
+    State(app): St,
+    Who(c): Who,
+    Path((repo, name)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    blocking(&app, move |app| {
+        let _held = app.hold_names();
+        let r = app.repo_for(&c, &repo, Role::Admin)?;
+        let key = app.engine.release_name(&r.name, &name)?;
+        app.auth
+            .audit_repo(c.name(), "name release", r.id, &r.name, &key);
+        Ok(Json(json!({"name": key, "released": true})))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::held::tests::{admin, queued, told_of};
+    use crate::serving::proxy::tests::app;
+
+    /// A state set, a blob redacted and served again are told to
+    /// webhooks (`state`, `redacted`, `unredacted`), each once.
+    #[tokio::test]
+    async fn states_and_redactions_are_told_to_webhooks() {
+        let (_d, app) = app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let (sha256, size) = r.store().put_bytes(b"hello 1.0.0").unwrap();
+        let up = pkgpod_engine::Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        let path = "hello/1.0.0/hello.txt";
+        app.engine
+            .upload(&r, &up, &json!({ "path": path }), "dev")
+            .unwrap();
+        told_of(&app, &["state", "redacted", "unredacted"]);
+        let set = |state: &str| {
+            let q = json!({"name": "hello.txt", "version": "1.0.0", "state": state, "reason": "yanked"});
+            state_set(
+                State(app.clone()),
+                Who(admin()),
+                Path("acme".into()),
+                Json(serde_json::from_value(q).unwrap()),
+            )
+        };
+        for changed in [true, false] {
+            let said = set("hidden").await.unwrap();
+            assert_eq!(said.0["changed"], changed, "{}", said.0);
+        }
+        let q = json!({"path": path, "reason": "leaked"});
+        let at = || Path("acme".to_string());
+        for new in [true, false] {
+            let red = Json(serde_json::from_value(q.clone()).unwrap());
+            let said = redact(State(app.clone()), Who(admin()), at(), red)
+                .await
+                .unwrap();
+            assert_eq!(said.0["new"], new, "{}", said.0);
+        }
+        let sha = Path(("acme".to_string(), sha256.hex()));
+        unredact(State(app.clone()), Who(admin()), sha)
+            .await
+            .unwrap();
+        let q = queued(&app);
+        let events: Vec<&str> = q.iter().map(|p| p["event"].as_str().unwrap()).collect();
+        assert_eq!(events, ["state", "redacted", "unredacted"]);
+        let state = json!({"name": "hello.txt", "version": "1.0.0", "state": "hidden",
+                           "reason": "yanked", "actor": "admin"});
+        for (k, v) in state.as_object().unwrap() {
+            assert_eq!(&q[0][k], v, "{k}: {}", q[0]);
+        }
+        assert_eq!(
+            (&q[1]["sha256"], &q[1]["path"]),
+            (&json!(sha256.hex()), &json!(path))
+        );
+        assert_eq!(q[1]["reason"], "leaked");
+        assert_eq!(
+            (&q[2]["sha256"], &q[2]["path"]),
+            (&json!(sha256.hex()), &json!(path))
+        );
+    }
 }

@@ -5,13 +5,14 @@
 //!
 //! A hosted repository's rows are written as its versions are
 //! committed: a package version's first commit, whatever comes of it
-//! after (a yank, a removal). A proxy's are written as it reads its
-//! upstream's metadata ([`Engine::saw_versions`]): a cooldown counts
-//! from the upstream's publish time where the metadata gives one;
-//! else, for a version in the first document the repository got for
-//! the name, from 0 (it is old news to everyone, and a new proxy does
-//! not hold back all it finds); else from when the proxy saw it. A
-//! mirror writes none. Rows stay when a proxy's cache is emptied (its
+//! after (a yank, a removal), until a cleanup or a removal (the API's,
+//! a client's delete) takes the package's last version: then its rows
+//! go. A proxy's are written as it reads its upstream's metadata
+//! ([`Engine::saw_versions`]): a cooldown counts from the upstream's
+//! publish time where the metadata gives one; else, for a version in
+//! the first document the repository got for the name, from 0 (it is
+//! old news to everyone, and a new proxy does not hold back all it
+//! finds); else from when the proxy saw it. A mirror writes none. Rows stay when a proxy's cache is emptied (its
 //! upstream changed, its rows evicted) and go with their repository.
 
 use std::collections::BTreeMap;

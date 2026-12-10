@@ -1038,7 +1038,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
 /// repository of its format publishes it and protects its names
 /// ([`pkgpod_engine::Engine::published_here`]), unless `r`'s `include`
 /// names it exactly: "published here by <repo>", the first such
-/// repository `caller` may read; else "published here".
+/// repository `caller` may read, with how that one lets go of a name it
+/// has no version of left; else "published here".
 pub(crate) async fn published_here(
     app: &Arc<App>,
     r: &RepoInfo,
@@ -1078,7 +1079,9 @@ pub(crate) async fn published_here(
             })
         });
         Some(match seen {
-            Some(h) => format!("published here by {h}"),
+            Some(h) => format!(
+                "published here by {h} (once {h} has no version of it: pkgpod names release {h} {name})"
+            ),
             None => "published here".to_string(),
         })
     })

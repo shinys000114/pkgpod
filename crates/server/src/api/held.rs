@@ -3,13 +3,16 @@
 //! A repository's uploads held for review (`/api/v1/repos/{repo}/held`),
 //! its admins': what each brings, who uploaded it, what its checks said
 //! and found, its files; released (published as uploaded, its checks
-//! not run again) or rejected. A held change not released goes when it
-//! expires (`held_days`).
+//! not run again; one written through a group guarded by it again) or
+//! rejected, with a reason or none. A held change not released goes
+//! when it expires (`held_days`). Each is audited and told to webhooks
+//! (`released`, `rejected`).
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
 use pkgpod_engine::held::Held;
 use pkgpod_engine::tree::Entry;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking, outcome_json};
@@ -65,6 +68,7 @@ pub(crate) fn held_json(h: &Held) -> Value {
         "items": h.items.iter().map(|(n, v)| json!({"name": n, "version": v})).collect::<Vec<_>>(),
         "actor": h.actor,
         "origin": h.origin,
+        "via": h.via(),
         "base": h.base,
         "verdict": h.verdicts["verdict"],
         "message": h.verdicts["message"],
@@ -138,7 +142,8 @@ pub(crate) async fn held_file(
 
 /// Publishes a held change as it was uploaded, its checks not run
 /// again (repository admin): 409, naming the paths, where they changed
-/// since.
+/// since. One written through a group is refused where the group's
+/// guard refuses it now, as it would the write ([`Held::via`]).
 pub(crate) async fn held_release(
     State(app): St,
     Who(c): Who,
@@ -153,7 +158,26 @@ pub(crate) async fn held_release(
             ..pkgpod_engine::Actor::reading(c.name(), &reads)
         };
         let pointer = pkgpod_engine::held::pointers(&*f, &h.changes);
-        let out = app.engine.release(id, by, pointer)?;
+        let group = match h.via() {
+            Some(g) => match app.engine.repo(g) {
+                Ok(g) => Some(g),
+                Err(pkgpod_engine::Error::NotFound(_)) => {
+                    return Err(Error::Conflict(format!(
+                        "held change {id} came through group {g}, which is gone: reject it, and publish it again"
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            },
+            None => None,
+        };
+        let lets = |g: &pkgpod_engine::RepoInfo, key: &str| {
+            crate::protocols::write::lets(app, g, key)
+        };
+        let via = group.as_ref().map(|g| pkgpod_engine::Via {
+            group: g,
+            lets: &lets,
+        });
+        let out = app.engine.release(id, by, pointer, via.as_ref())?;
         app.auth.audit_repo(
             c.name(),
             "held release",
@@ -161,28 +185,182 @@ pub(crate) async fn held_release(
             &r.name,
             &format!("held change {id} of {}: {}", h.actor, h.summary),
         );
+        let version = out.version.as_ref().map(|v| v.seq);
+        let told = json!({"id": id, "version": version, "actor": c.name()});
+        crate::ops::webhooks::emit_or_log(app, "released", &r.name, told);
         Ok(Json(outcome_json(&out)))
     })
     .await
 }
 
-/// Rejects a held change: it goes, never published (repository admin).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RejectReq {
+    /// Why, kept in the audit log and told to webhooks.
+    #[serde(default)]
+    pub(crate) reason: String,
+}
+
+/// Rejects a held change, with a reason or none (an empty body, of any
+/// type): it goes, never published (repository admin).
 pub(crate) async fn held_reject(
     State(app): St,
     Who(c): Who,
     Path((repo, id)): Path<(String, i64)>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
+    let reason = if body.trim_ascii().is_empty() {
+        String::new()
+    } else {
+        let req: RejectReq = serde_json::from_slice(&body)
+            .map_err(|e| Error::Invalid(format!("not a rejection {{\"reason\": ...}}: {e}")))?;
+        req.reason
+    };
     blocking(&app, move |app| {
         let (r, _) = held_of(app, &c, &repo, id)?;
         let h = app.engine.reject(id, c.name())?;
-        app.auth.audit_repo(
-            c.name(),
-            "held reject",
-            r.id,
-            &r.name,
-            &format!("held change {id} of {}: {}", h.actor, h.summary),
-        );
-        Ok(Json(json!({"rejected": id, "summary": h.summary})))
+        let reason = reason.trim();
+        let mut detail = format!("held change {id} of {}: {}", h.actor, h.summary);
+        if !reason.is_empty() {
+            detail.push_str(&format!(" (because: {reason})"));
+        }
+        app.auth
+            .audit_repo(c.name(), "held reject", r.id, &r.name, &detail);
+        let told = json!({"id": id, "summary": h.summary, "reason": reason, "actor": c.name()});
+        crate::ops::webhooks::emit_or_log(app, "rejected", &r.name, told);
+        Ok(Json(
+            json!({"rejected": id, "summary": h.summary, "reason": reason}),
+        ))
     })
     .await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::auth::{Caller, User};
+    use crate::serving::proxy::tests::app;
+
+    /// A server admin.
+    pub(crate) fn admin() -> Caller {
+        Caller {
+            user: Some(User {
+                id: 1,
+                name: "admin".into(),
+                admin: true,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        }
+    }
+
+    /// A webhook of every repository that takes `events`.
+    pub(crate) fn told_of(app: &App, events: &[&str]) {
+        let h = json!({"name": "all", "url": "http://127.0.0.1:9/hook", "events": events});
+        crate::ops::webhooks::put_hook(app, serde_json::from_value(h).unwrap()).unwrap();
+    }
+
+    /// What was queued for webhooks, oldest first.
+    pub(crate) fn queued(app: &App) -> Vec<Value> {
+        app.db
+            .read(|c| {
+                let mut st = c.prepare("SELECT payload FROM webhook_deliveries ORDER BY id")?;
+                st.query_map([], |r| {
+                    let p: String = r.get(0)?;
+                    Ok(serde_json::from_str(&p).unwrap())
+                })?
+                .collect::<rusqlite::Result<Vec<Value>>>()
+            })
+            .unwrap()
+    }
+
+    /// A change held for review is told to webhooks (`held`, why), and
+    /// so is its release (`released`, the version it made) or its
+    /// rejection (`rejected`, the reason given, none with no body).
+    #[tokio::test]
+    async fn held_changes_are_told_to_webhooks() {
+        let (_d, app) = app();
+        let say = r#"echo '{"result":"quarantine","message":"q looked"}'"#;
+        let argv = json!(["/bin/sh", "-c", say]).to_string();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO hooks (name, kind, argv, timeout_secs, created)
+                     VALUES ('q', 'command', ?1, 30, 0)",
+                    [argv],
+                )
+            })
+            .unwrap();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({"hooks_before": ["q"]}),
+        };
+        let r = app
+            .engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        told_of(&app, &["held", "released", "rejected"]);
+        let up = |path: &str| {
+            let (sha256, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let out = app.engine.upload(&r, &up, &json!({ "path": path }), "dev");
+            out.unwrap().held.expect("held")
+        };
+        let ids = [up("a.txt"), up("b.txt"), up("c.txt")];
+        let at = |id: i64| Path(("acme".to_string(), id));
+        let out = held_release(State(app.clone()), Who(admin()), at(ids[0]))
+            .await
+            .unwrap();
+        assert!(out.0["version"].is_i64(), "{}", out.0);
+        let why = axum::body::Bytes::from_static(br#"{"reason": " looked bad "}"#);
+        let said = held_reject(State(app.clone()), Who(admin()), at(ids[1]), why)
+            .await
+            .unwrap();
+        assert_eq!(said.0["reason"], "looked bad");
+        let bad = axum::body::Bytes::from_static(b"looked bad");
+        let e = held_reject(State(app.clone()), Who(admin()), at(ids[2]), bad).await;
+        assert!(matches!(e, Err(Error::Invalid(_))));
+        let none = axum::body::Bytes::from_static(b" ");
+        let said = held_reject(State(app.clone()), Who(admin()), at(ids[2]), none)
+            .await
+            .unwrap();
+        assert_eq!(said.0["reason"], "");
+        let q = queued(&app);
+        let events: Vec<&str> = q.iter().map(|p| p["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            events,
+            ["held", "held", "held", "released", "rejected", "rejected"]
+        );
+        assert_eq!(
+            (&q[0]["id"], &q[0]["actor"]),
+            (&json!(ids[0]), &json!("dev"))
+        );
+        assert!(
+            q[0]["reason"].as_str().unwrap().contains("q looked"),
+            "{}",
+            q[0]
+        );
+        assert!(!q[0]["summary"].as_str().unwrap().is_empty(), "{}", q[0]);
+        let r = app.engine.repo("acme").unwrap();
+        let made = app.engine.current(&r).unwrap().unwrap().seq;
+        assert_eq!(
+            (&q[3]["id"], &q[3]["version"]),
+            (&json!(ids[0]), &json!(made))
+        );
+        assert_eq!(q[3]["actor"], "admin");
+        assert_eq!(out.0["version"], made);
+        assert_eq!(
+            (&q[4]["id"], &q[4]["reason"]),
+            (&json!(ids[1]), &json!("looked bad"))
+        );
+        assert_eq!((&q[5]["id"], &q[5]["reason"]), (&json!(ids[2]), &json!("")));
+    }
 }

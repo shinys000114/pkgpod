@@ -1026,6 +1026,11 @@ fn run_oci(
             ))
         })
         .map_err(|e| e.to_string())?;
+    // Immutable tags it moved: audited, named, as a rollback's are.
+    if out.version.is_some() && pkgpod_engine::moves_immutable(&out.summary) {
+        app.auth
+            .audit_repo(actor, "import", r.id, &r.name, &out.summary);
+    }
     let summary = match &out.version {
         Some(v) => format!("{}: version {}", out.summary, v.seq),
         None => format!("{}: nothing changed", out.summary),

@@ -21,14 +21,14 @@ pub(crate) fn hold_uploads(s: &Server, repo: &str) {
 
 /// The id of the only change held in `repo`.
 pub(crate) fn held_id(s: &Server, repo: &str) -> String {
-    let v = s.json(&["held", repo]);
+    let v = s.json(&["held", "list", repo]);
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
     v[0]["id"].to_string()
 }
 
 /// Releases every change held in `repo`: how many there were.
 pub(crate) fn release_all(s: &Server, repo: &str) -> usize {
-    let v = s.json(&["held", repo]);
+    let v = s.json(&["held", "list", repo]);
     let all = v.as_array().unwrap();
     for h in all {
         s.cli(&["held", "release", repo, &h["id"].to_string()])
@@ -121,12 +121,12 @@ fn a_secret_holds_an_upload_for_review() {
         None,
     );
     assert_eq!((st, f), (200, Value::String(secret_text())));
-    let out = cli_ok(&s, "held acme");
+    let out = cli_ok(&s, "held list acme");
     assert!(
         out.contains("conf/hello.txt") && out.contains("secrets"),
         "{out}"
     );
-    let out = cli_ok(&s, &format!("held acme {id}"));
+    let out = cli_ok(&s, &format!("held list acme {id}"));
     assert!(
         out.contains("found gitlab-token in conf/hello.txt"),
         "{out}"
@@ -165,9 +165,11 @@ fn a_secret_holds_an_upload_for_review() {
         .unwrap()
         .parse()
         .unwrap();
-    // Rejected: gone, never published.
-    let out = cli_ok(&s, &format!("held reject acme {id2}"));
+    // Rejected: gone, never published; why kept in the audit log.
+    let out = cli_ok(&s, &format!("held reject acme {id2} --reason looked-bad"));
     assert!(out.contains("rejected"), "{out}");
+    let rows = audited_rows(&s, "acme", "held reject");
+    assert!(rows[0].contains("because: looked-bad"), "{rows:?}");
     assert_eq!(served(&s, "/acme/conf/two.txt").0, 404);
     let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id2}"), None);
     assert_eq!(st, 404);
@@ -277,6 +279,10 @@ fn hooks_decide_what_is_published() {
     }
     let e = cli_fails(&s, "hooks remove r");
     assert!(e.contains("acme"), "{e}");
+    // Named after publishing only: kept too, the repository named.
+    repo(&s, "later -f files -s hooks_after=w");
+    let e = cli_fails(&s, "hooks remove w");
+    assert!(e.contains("hooks_after of later"), "{e}");
 
     // A reject: refused, the hook's words.
     let r = api_upload(&s, "acme", "a.txt", "hello\n");
@@ -292,6 +298,22 @@ fn hooks_decide_what_is_published() {
     assert_eq!(v[0]["checks"]["gate"]["verdict"], "warn", "{v}");
     let warned = v[0]["checks"]["gate"]["warnings"][0].as_str().unwrap();
     assert!(warned.contains("w said so"), "{v}");
+    // Its readers are not shown what the checks said.
+    let seq = v[0]["seq"].as_i64().unwrap();
+    for at in [
+        "versions".to_string(),
+        format!("versions/{seq}"),
+        "lineage".into(),
+    ] {
+        let r = send_as(
+            M::GET,
+            &format!("{}/api/v1/repos/acme/{at}", s.api),
+            Who::User("reader"),
+            "",
+        );
+        assert_eq!(r.status, 200, "{at}: {}", r.body);
+        assert!(!r.body.contains("w said so"), "{at}: {}", r.body);
+    }
 
     // A hook that fails: rejected, or passed, as the repository says.
     cli_ok(&s, "repo set acme hooks_before=boom");
@@ -427,4 +449,88 @@ fn twine_and_chart_uploads_are_held() {
         st == 200 && index.contains("version: 0.1.0"),
         "{st} {index}"
     );
+}
+
+/// A change held for review that came through a group is guarded by
+/// the group again as it is released: a name another member took
+/// meanwhile is refused, as the write would be now; one no other member
+/// has is released.
+#[test]
+fn held_release_through_a_group_is_guarded_again() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create xd -f npm
+         repo create xh -f npm
+         repo create xg -f npm -k group -s members=xd,xh -s deploy=xd",
+    );
+    hold_uploads(&s, "xd");
+    let w = s.add_token("w --repos xd,xh,xg --write");
+    let publish = |repo: &str, name: &str| {
+        let tgz = format!("{name} 1.0.0").into_bytes();
+        let doc = json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"},
+            "_attachments": {format!("{name}-1.0.0.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let r = reqwest::blocking::Client::new()
+            .put(s.url(&format!("/{repo}/{name}")))
+            .bearer_auth(&w)
+            .json(&doc)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, body) = publish("xg", "hello");
+    assert_eq!(st, 202, "{body}");
+    let id = held_id(&s, "xd");
+    let (_, h) = api(&s, M::GET, &format!("/api/v1/repos/xd/held/{id}"), None);
+    assert_eq!(h["via"], "xg", "{h}");
+    let (st, body) = publish("xh", "hello");
+    assert_eq!(st, 201, "{body}");
+    let (st, v) = api(
+        &s,
+        M::POST,
+        &format!("/api/v1/repos/xd/held/{id}/release"),
+        None,
+    );
+    assert_eq!(st, 409, "{v}");
+    let why = "group xg has this name from another of its members";
+    assert!(v.to_string().contains(why), "{v}");
+    assert_eq!(held_id(&s, "xd"), id);
+    cli_ok(&s, &format!("held reject xd {id}"));
+    // A name no other member has: released through the group's guard.
+    let (st, body) = publish("xg", "acme");
+    assert_eq!(st, 202, "{body}");
+    let id = held_id(&s, "xd");
+    let at = format!("/api/v1/repos/xd/held/{id}/release");
+    let (st, v) = api(&s, M::POST, &at, None);
+    assert_eq!(st, 200, "{v}");
+    let names = s.json(&["repo", "packages", "xd"]);
+    assert_eq!(names.as_array().map(Vec::len), Some(1), "{names}");
+}
+
+/// A held upload to a path file_history keeps is released as the upload
+/// would be published: the file it replaces stays a version of it.
+#[test]
+fn held_release_keeps_file_history() {
+    let s = Server::start();
+    s.add_repo("storage files visibility=public file_history=monthly/=3");
+    hold_uploads(&s, "storage");
+    let dir = s.dir.path().join("up");
+    std::fs::create_dir_all(&dir).unwrap();
+    for m in ["20261001", "20261101"] {
+        let f = dir.join(format!("hello-{m}.img.xz"));
+        std::fs::write(&f, format!("image {m}")).unwrap();
+        let at = "path=monthly/acme/hello.img.xz";
+        s.cli(&["upload", "storage", f.to_str().unwrap(), "-s", at])
+            .unwrap();
+        assert_eq!(release_all(&s, "storage"), 1);
+    }
+    let at = |p: &str| get(&s.url(&format!("/storage/monthly/acme/{p}")), None);
+    assert_eq!(at("hello.img.xz"), (200, "image 20261101".to_string()));
+    let first = (200, "image 20261001".to_string());
+    assert_eq!(at("hello.img.xz?version=1"), first);
+    assert_eq!(at("hello-20261001.img.xz"), first);
 }

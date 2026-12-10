@@ -26,6 +26,36 @@ async fn withheld(
     .flatten()
 }
 
+/// The refusal of manifest `d` of `image` (`named` in its format's key)
+/// in proxy `r`, asked for by its digest, where a tag of the image that
+/// is quarantined names it in the cache ([`Host::withheld`] of that tag).
+async fn quarantined_digest(
+    app: &Arc<dyn Host>,
+    r: &RepoInfo,
+    image: &str,
+    named: &str,
+    d: Digest,
+) -> Option<Response> {
+    let (app, r) = (app.clone(), r.clone());
+    let (image, named) = (image.to_string(), named.to_string());
+    blocking(move || {
+        let states = app.engine().state_rows(r.id).ok()?;
+        states
+            .iter()
+            .filter(|s| s.name == named && s.state == pkgpod_engine::State::Quarantined)
+            .find_map(|s| {
+                let at = format!("{image}/manifests/{}", s.version);
+                let row = app.engine().cache_row(r.id, &at).ok()??;
+                if row.sha256 != Some(d) {
+                    return None;
+                }
+                app.withheld(&r, None, Some((&named, &s.version)))
+            })
+    })
+    .await
+    .flatten()
+}
+
 pub(super) fn used(app: &Arc<dyn Host>, r: &RepoInfo, path: &str) {
     let (app2, name, path) = (app.clone(), r.name.clone(), path.to_string());
     tokio::spawn(async move {
@@ -334,6 +364,14 @@ pub(super) async fn proxy(
         _ => (blob, None),
     };
     if let Some(no) = withheld(app, r, asked.0, asked.1).await {
+        return (Said::Answer, no);
+    }
+    // A manifest asked for by its digest that a quarantined tag names
+    // in the cache: refused as the tag is.
+    if let Target::Manifest(re) = target
+        && let Ok(d) = parse_digest(re)
+        && let Some(no) = quarantined_digest(app, r, image, &named, d).await
+    {
         return (Said::Answer, no);
     }
     // Where its upstream could not be asked: logged (`why` names the

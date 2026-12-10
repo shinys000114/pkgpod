@@ -317,7 +317,7 @@ pub fn remove(app: &App, name: &str) -> Result<()> {
     let used = used_by(app, name)?;
     if !used.is_empty() {
         return Err(Error::Conflict(format!(
-            "hook {name} is run by {}: take it out of their settings first",
+            "hook {name} is named in hooks_before or hooks_after of {}: take it out of their settings first",
             used.join(", ")
         )));
     }

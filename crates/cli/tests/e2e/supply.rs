@@ -426,6 +426,9 @@ fn oci_redacted_and_quarantined() {
     cli_ok(&p, &format!("unredact op {d1}"));
     cli_ok(&p, "state op app@1.0.0 quarantined");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 403);
+    // Asked for by its digest: refused as its tag is.
+    let r = ask(&preg, &format!("/v2/op/app/manifests/{d1}"));
+    assert_eq!(r.status, 403, "{}", r.body);
 }
 
 /// Time `t` as `fmt` writes it, in UTC.
@@ -509,7 +512,8 @@ fn npm_proxy_cooldown() {
 /// A name a hosted npm registry publishes is not fetched by a proxy of
 /// npm (404, saying where it is published to a caller who may read that
 /// registry), unless the proxy's include names it exactly; a name a
-/// proxy fetched first is uploaded to a hosted registry once claimed.
+/// proxy fetched first is uploaded to a hosted registry once claimed,
+/// and one a hosted registry has no version of left is released.
 #[test]
 fn names_published_here_and_claimed() {
     let (port, asked) = stub_upstream_at(|port| {
@@ -543,7 +547,10 @@ fn names_published_here_and_claimed() {
         "",
     );
     assert_eq!(r.status, 404);
-    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("published here by js"));
+    assert_eq!(
+        r.h("x-pkgpod-why").as_deref(),
+        Some("published here by js (once js has no version of it: pkgpod names release js hello)")
+    );
     assert!(!asked.lock().unwrap().iter().any(|p| p == "/hello"));
     // Its include names it: fetched.
     cli_ok(&s, "repo set np -s include=hello,acme");
@@ -578,6 +585,16 @@ fn names_published_here_and_claimed() {
     assert_eq!(put().0, 201);
     // Published here now: the proxy fetches it no more.
     assert_eq!(anon(&s, "/np/acme").status, 404);
+    // Released once no version of it is left: fetched again.
+    let e = cli_fails(&s, "names release js hello");
+    assert!(e.contains("js still has hello 1.0.0"), "{e}");
+    cli_ok(&s, "rm js hello -y");
+    let out = cli_ok(&s, "names release js hello");
+    assert!(out.contains("hello released by js"), "{out}");
+    assert_eq!(audited_rows(&s, "js", "name release"), ["hello"]);
+    assert_eq!(anon(&s, "/np/hello").status, 200);
+    let e = cli_fails(&s, "names release js hello");
+    assert!(e.contains("js holds no name hello"), "{e}");
     // A repository that protects no names leaves them to its proxies.
     cli_ok(&s, "repo set js -s protect_names=false");
     assert_eq!(anon(&s, "/np/hello").status, 200);
@@ -673,7 +690,8 @@ fn withheld_through_a_group() {
 }
 
 /// A tag an `immutable_tags` pattern matches is not moved by a push of
-/// another manifest, nor deleted (409); another tag is moved.
+/// another manifest, nor deleted (409); another tag is moved. A
+/// rollback moves it, its audit row naming it.
 #[test]
 fn oci_immutable_tags() {
     let s = Server::start();
@@ -696,5 +714,60 @@ fn oci_immutable_tags() {
     assert_eq!(
         reg.status(Method::DELETE, "/v2/img/app/manifests/latest"),
         202
+    );
+    // A rollback may move it: its audit row names the tags moved.
+    cli_ok(&s, "rollback img 1 -y");
+    let moved = "rollback to version 1 (moves immutable tags app:v1)";
+    let rows = audited_rows(&s, "img", "change");
+    assert!(rows.iter().any(|r| r == moved), "{rows:?}");
+    assert_eq!(reg.status(Method::GET, "/v2/img/app/manifests/v1"), 404);
+}
+
+/// A state set where publishing the repository again fails stays set:
+/// the answer says the publish failed, in words that name nothing of
+/// the server, and how to finish it; a republish then leaves the
+/// version out of apt's Packages.
+#[test]
+fn state_set_stays_when_its_republish_fails() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "ppa -s visibility=public");
+    let dist = [
+        "op",
+        "ppa",
+        "dist-set",
+        "name=noble",
+        "components=main",
+        "-y",
+    ];
+    s.cli(&dist).unwrap();
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    for v in ["1.0", "2.0"] {
+        let d = build_deb(&debs, "hello", v, "all", "xz", "");
+        s.cli(&["upload", "ppa", d.to_str().unwrap()]).unwrap();
+    }
+    let packages = || anon(&s, "/ppa/dists/noble/main/binary-all/Packages").body;
+    no_versions(&s);
+    let v = s.json(&["state", "ppa", "hello@1.0", "hidden"]);
+    let said = (&v["changed"], &v["published"]);
+    assert_eq!(said, (&json!(true), &Value::Null), "{v}");
+    let failed = v["republish_failed"].as_str().unwrap_or("");
+    let first = "hello 1.0 is hidden, but ppa was not published again";
+    assert!(failed.starts_with(first), "{v}");
+    assert!(failed.ends_with("(pkgpod repo republish ppa)"), "{v}");
+    assert!(!failed.contains(NO_VERSIONS), "{v}");
+    let listed = s.json(&["state", "ppa"]);
+    assert_eq!(listed[0]["state"], "hidden", "{listed}");
+    assert!(packages().contains("Version: 1.0\n"));
+    versions_again(&s);
+    cli_ok(&s, "repo republish ppa");
+    let pk = packages();
+    assert!(
+        !pk.contains("Version: 1.0\n") && pk.contains("Version: 2.0\n"),
+        "{pk}"
     );
 }

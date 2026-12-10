@@ -577,7 +577,7 @@ fn cargo_publish_held_for_review() {
     let publish = std::thread::spawn(move || cargo(&h2, &krate, &PUBLISH, &t2));
     // Released while cargo waits for it.
     let id = loop {
-        let v = s.json(&["held", "crates"]);
+        let v = s.json(&["held", "list", "crates"]);
         if let Some(id) = v[0]["id"].as_i64() {
             break id.to_string();
         }

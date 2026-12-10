@@ -1740,9 +1740,9 @@ fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
 /// A command hook of the server's that a hosted repository names in
 /// `hooks_after` is told of each new version once it is published (the
 /// version's event on its standard input); what it notes is shown with
-/// the version's checks in the API. A name the server has no hook of is
-/// refused as the setting is saved, and the setting is shown to the
-/// repository's admins alone.
+/// the version's checks in the API, to the repository's admins alone. A
+/// name the server has no hook of is refused as the setting is saved,
+/// and the setting is shown to the repository's admins alone.
 #[test]
 fn hooks_after_publish_notes_show_with_the_version() {
     use std::time::{Duration, Instant};
@@ -1778,9 +1778,10 @@ fn hooks_after_publish_notes_show_with_the_version() {
         assert_eq!(r.status, 200, "{}", r.body);
         serde_json::from_str::<Value>(&r.body).unwrap()
     };
+    let pw = admin_password(&s);
     let t = Instant::now();
     let v = loop {
-        let v = versions(Who::Anon);
+        let v = versions(Who::Pw("admin", &pw));
         if v[0]["checks"]["hooks"].is_object() && v[1]["checks"]["hooks"].is_object() {
             break v;
         }
@@ -1791,6 +1792,8 @@ fn hooks_after_publish_notes_show_with_the_version() {
     let notes = |i: usize| v[i]["checks"]["hooks"]["notes"].clone();
     assert_eq!(notes(0), serde_json::json!(["seen version 2"]), "{v}");
     assert_eq!(notes(1), serde_json::json!(["seen version 1"]), "{v}");
+    let read = versions(Who::Anon);
+    assert!(read[0].get("checks").is_none(), "{read}");
     // The hooks it tells: its admins' to see, not a reader's.
     let repo = |who| {
         let url = format!("{}/api/v1/repos/pub", s.api);

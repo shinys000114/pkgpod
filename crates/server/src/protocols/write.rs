@@ -29,7 +29,7 @@ struct RequestWrites {
 /// Whether group `g` lets canonical key `key` be published new through
 /// it whatever its other members have: it reserves or releases it (its
 /// patterns in the form its format's keys give names).
-fn lets(app: &App, g: &RepoInfo, key: &str) -> bool {
+pub(crate) fn lets(app: &App, g: &RepoInfo, key: &str) -> bool {
     let f = app.engine.format(&g.format).ok();
     let canon = |n: &str| f.and_then(|f| f.name_key(n));
     let p = pkgpod_proto::group::Policy::of(g, &canon);

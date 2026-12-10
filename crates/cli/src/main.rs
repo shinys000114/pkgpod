@@ -301,8 +301,8 @@ pub(crate) enum Cmd {
     /// Uploads held for review by a repository's checks: list them,
     /// show one, release or reject it (repository admins).
     ///
-    /// `pkgpod held REPO [ID]`, `pkgpod held release REPO ID`,
-    /// `pkgpod held reject REPO ID`
+    /// `pkgpod held list REPO [ID]`, `pkgpod held release REPO ID`,
+    /// `pkgpod held reject REPO ID [--reason T]`
     Held(cmd::HeldArgs),
     /// Serving listeners.
     #[command(subcommand)]
@@ -637,6 +637,12 @@ pub(crate) enum NamesCmd {
     ///
     /// pkgpod names claim js acme-tool
     Claim { repo: String, name: String },
+    /// Release a package name of a hosted repository (repository
+    /// admins) once it has no version of it left: proxies of its format
+    /// fetch the name again.
+    ///
+    /// pkgpod names release js acme-tool
+    Release { repo: String, name: String },
 }
 
 #[derive(Args)]

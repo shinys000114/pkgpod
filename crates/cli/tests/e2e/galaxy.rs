@@ -161,3 +161,52 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
     assert_eq!(coll["highest_version"]["version"], "1.0.0");
     assert_eq!((&coll["created_at"], &coll["updated_at"]), (&first, &last));
 }
+
+/// An upload held for review ends its import task held, a warning
+/// saying why and where it is reviewed (ansible-galaxy shows it and
+/// stops waiting); once released, the import is completed.
+#[test]
+fn galaxy_import_of_a_held_upload_says_held() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "ans -f galaxy");
+    crate::held::hold_uploads(&s, "ans");
+    let d = s.dir.path().join("galaxyheld");
+    let manifest =
+        r#"{"collection_info": {"namespace": "acme", "name": "hello", "version": "1.0.0"}}"#;
+    write_files(&d, &[("MANIFEST.json", manifest)]);
+    let data = tar_gz(&d, &["MANIFEST.json"]);
+    use reqwest::blocking::multipart::{Form, Part};
+    let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
+    let r = reqwest::blocking::Client::new()
+        .post(s.url("/ans/api/v3/artifacts/collections/"))
+        .basic_auth("token", Some(&tok))
+        .multipart(form)
+        .send()
+        .unwrap();
+    let (st, body) = (r.status().as_u16(), r.text().unwrap());
+    assert_eq!(st, 202, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let task = v["task"].as_str().unwrap().to_string();
+    let read = || {
+        let r = reqwest::blocking::Client::new()
+            .get(&task)
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        r.json::<Value>().unwrap()
+    };
+    let t = read();
+    assert_eq!(t["state"], "held", "{t}");
+    assert!(t["finished_at"].is_string(), "{t}");
+    let id = crate::held::held_id(&s, "ans");
+    let said = t["messages"][0]["message"].as_str().unwrap_or("");
+    assert_eq!(t["messages"][0]["level"], "WARNING", "{t}");
+    assert!(said.starts_with("held for review: q: q looked"), "{t}");
+    assert!(said.ends_with(&format!("/r/ans/held/{id}")), "{t}");
+    assert_eq!(crate::held::release_all(&s, "ans"), 1);
+    assert_eq!(read()["state"], "completed");
+}

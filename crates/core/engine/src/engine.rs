@@ -376,6 +376,9 @@ pub struct Engine {
     /// Held by a garbage collection that removes (not a dry run) from its
     /// start to its end: one runs at a time, another waits for it.
     pub(crate) collecting: Mutex<()>,
+    /// The changes the gate checks now: garbage collection keeps what
+    /// they make ([`Engine::name_checked`]).
+    pub(crate) checking: Mutex<crate::gate::CheckedNow>,
     /// Bumped by every change to repositories, versions or labels, so
     /// readers can cache what they looked up.
     generation: AtomicU64,
@@ -423,6 +426,7 @@ impl Engine {
             locks: Mutex::new(HashMap::new()),
             gc_lock: RwLock::new(()),
             collecting: Mutex::new(()),
+            checking: Mutex::new(Default::default()),
             generation: AtomicU64::new(1),
             used: Mutex::new(crate::cache::Used::new()),
             seq: AtomicI64::new(seq),
@@ -730,7 +734,7 @@ impl Engine {
         if !matches!(n.kind, Kind::Group | Kind::Proxy) {
             f.check_settings(n.kind, &settings, &addrs)?;
         }
-        crate::protect::check_settings(&settings)?;
+        crate::protect::check_settings(f.as_ref(), &settings)?;
         let storage = n.storage.unwrap_or_else(|| "main".into());
         let exists = self.db.read(|c| {
             c.query_row("SELECT 1 FROM storages WHERE name = ?1", [&storage], |_| {
@@ -878,10 +882,11 @@ impl Engine {
                 group::deploy_setting(&s),
             )?;
         }
+        let f = self.format(&r.format)?;
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {
-            self.format(&r.format)?.check_settings(r.kind, &s, &addrs)?;
+            f.check_settings(r.kind, &s, &addrs)?;
         }
-        crate::protect::check_settings(&s)?;
+        crate::protect::check_settings(f.as_ref(), &s)?;
         self.db.write(|tx| {
             let (was, trusted): (String, bool) = tx.query_row(
                 "SELECT settings, addr_trusted FROM repos WHERE id = ?1",
@@ -1673,6 +1678,27 @@ impl Engine {
                     first.execute(params![r.id, it.name, it.version, created])?;
                 }
             }
+            // A hosted repository's package whose last version a cleanup
+            // or a removal took: its first sights go with it.
+            if current
+                && r.kind == Kind::Hosted
+                && matches!(made.origin, Origin::Cleanup | Origin::Change)
+            {
+                let gone: BTreeSet<String> = changes
+                    .iter()
+                    .filter_map(|c| f.catalog(&c.path, c.old.as_ref()?))
+                    .map(|it| it.name)
+                    .collect();
+                let mut left =
+                    tx.prepare_cached("SELECT 1 FROM catalog WHERE repo = ?1 AND name = ?2")?;
+                let mut forget =
+                    tx.prepare_cached("DELETE FROM first_seen WHERE repo = ?1 AND name = ?2")?;
+                for name in gone {
+                    if !left.exists(params![r.id, name])? {
+                        forget.execute(params![r.id, name])?;
+                    }
+                }
+            }
             Ok::<_, Error>(id)
         })?;
         Ok(self.versions_where(r.id, "v.id = ?2", id)?.pop())
@@ -1746,8 +1772,37 @@ impl Engine {
                 from,
             };
         }
-        let new = edit.finish()?;
-        let changes = self.objects.diff(&root, &new)?;
+        let mut new = edit.finish()?;
+        let mut changes = self.objects.diff(&root, &new)?;
+        let mut summary = summary;
+        // A tag its immutable_tags name: a cleanup keeps it; a rollback
+        // or an import may move it, and says so.
+        let fmt = self.format(&r.format)?.clone();
+        let moved: Vec<(String, Change)> =
+            crate::protect::immutable_moved(r, fmt.as_ref(), &changes)
+                .into_iter()
+                .map(|(t, c)| (t, c.clone()))
+                .collect();
+        if !moved.is_empty() {
+            let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
+            match origin {
+                Origin::Cleanup => {
+                    let mut e = Edit::new(&self.objects, new);
+                    for (_, c) in &moved {
+                        if let Some(old) = &c.old {
+                            e.put(&c.path, old.clone())?;
+                        }
+                    }
+                    new = e.finish()?;
+                    changes = self.objects.diff(&root, &new)?;
+                    summary = format!("{summary}; kept immutable tags {}", tags.join(", "));
+                }
+                Origin::Rollback { .. } | Origin::Import { .. } => {
+                    summary.push_str(&crate::protect::moved_note(&tags));
+                }
+                _ => {}
+            }
+        }
         let mut warnings = dangling(&self.objects, &root, &new, &changes)?;
         let base_checks = match &on {
             Some(v) if !changes.is_empty() => self.checks_of(v.id)?,
@@ -1948,14 +2003,20 @@ impl Engine {
         }
         let mut warnings = plan.warnings.clone();
         let mut warned = None;
+        // Its blobs, kept while it is checked, until it is committed.
+        let mut _named = None;
         // A client's upload (a hotfix of uploaded files), checked with
         // no lock held as a change of one is.
         if let Some(gate) = self.gate_of(&r, &plan.made.origin, &plan.changes) {
             let f = self.format(&r.format)?.clone();
+            _named = {
+                let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+                Some(self.name_checked(&r, f.as_ref(), &plan.changes, plan.root))
+            };
             let items = crate::gate::items_of(f.as_ref(), &plan.changes);
             let judged = gate.check(&r, &items, &plan.changes, Actor::from(actor))?;
             match judged.verdict {
-                Verdict::Reject => return Err(Error::Conflict(judged.message)),
+                Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
                 // Its label is made with it: it cannot wait for a review.
                 Verdict::Quarantine if plan.made.detach.is_some() => {
                     return Err(Error::Conflict(format!(
@@ -1967,7 +2028,7 @@ impl Engine {
                     return self.held_back(
                         &r,
                         (plan.base, &plan.changes, &items),
-                        (actor, &plan.made.origin, None),
+                        (actor, &plan.made.origin, None, None),
                         &plan.summary,
                         &plan.warnings,
                         (gate.as_ref(), &judged),
@@ -2053,9 +2114,13 @@ impl Engine {
         // A client's upload where the repository checks one: checked
         // with no lock held, then committed as the gate says.
         if let Some(gate) = self.gate_of(r, &p.made.origin, &p.changes) {
+            // Its blobs, uploaded a moment ago, are kept while it is
+            // checked: named before the collection's lock is let go.
+            let f = self.format(&r.format)?.clone();
+            let named = self.name_checked(r, f.as_ref(), &p.changes, p.root);
             drop(g);
             drop(gc);
-            return self.gated(r, p, gate.as_ref(), actor, via, provenance);
+            return self.gated(r, p, gate.as_ref(), actor, via, provenance, named);
         }
         let v = self.commit_locked(
             r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
@@ -2079,7 +2144,8 @@ impl Engine {
     /// ([`crate::gate`]), previewed under the locks, which are not held
     /// now: checked, then refused, held back, or committed on the tree
     /// as it is then, as the gate says. A write through a group is
-    /// guarded before it is held too: a release is not.
+    /// guarded before it is held, and again as it is released.
+    #[allow(clippy::too_many_arguments)]
     fn gated(
         &self,
         r: &RepoInfo,
@@ -2088,12 +2154,13 @@ impl Engine {
         actor: Actor<'_>,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
+        _named: crate::gate::Checking<'_>,
     ) -> Result<Outcome> {
         let f = self.format(&r.format)?.clone();
         let items = crate::gate::items_of(f.as_ref(), &p.changes);
         let judged = gate.check(r, &items, &p.changes, actor)?;
         match judged.verdict {
-            Verdict::Reject => return Err(Error::Conflict(judged.message)),
+            Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
             Verdict::Quarantine => {
                 if let Some(v) = via {
                     self.guarded(r, v, &p.changes, f.as_ref())?;
@@ -2101,7 +2168,12 @@ impl Engine {
                 return self.held_back(
                     r,
                     (p.base, &p.changes, &items),
-                    (actor.name, &p.made.origin, provenance),
+                    (
+                        actor.name,
+                        &p.made.origin,
+                        provenance,
+                        via.map(|v| v.group.name.as_str()),
+                    ),
                     &p.summary,
                     &p.warnings,
                     (gate, &judged),
@@ -2190,20 +2262,26 @@ impl Engine {
     }
 
     /// Holds change (`base`, `changes`, `items`) of repository `r` back
-    /// for review, made by (`actor`, `origin`, `provenance`), as `gate`
-    /// `judged` it ([`Engine::hold`]): it goes after the repository's
-    /// `held_days`. The outcome says it is held, why first.
+    /// for review, made by (`actor`, `origin`, `provenance`, through
+    /// group `via`), as `gate` `judged` it ([`Engine::hold`]): it goes
+    /// after the repository's `held_days`. The group is kept with its
+    /// verdicts ([`crate::held::Held::via`]), so its release is guarded
+    /// as the write was. The outcome says it is held, why first.
     #[allow(clippy::type_complexity)]
     fn held_back(
         &self,
         r: &RepoInfo,
         (base, changes, items): (Option<i64>, &[Change], &[(String, String)]),
-        (actor, origin, provenance): (&str, &Origin, Option<&Value>),
+        (actor, origin, provenance, via): (&str, &Origin, Option<&Value>, Option<&str>),
         summary: &str,
         warnings: &[String],
         (gate, judged): (&dyn crate::gate::Gate, &crate::gate::Judged),
     ) -> Result<Outcome> {
         let expires = now() + crate::gate::held_days(r) * 86_400;
+        let mut verdicts = judged.verdicts();
+        if let (Some(g), Some(o)) = (via, verdicts.as_object_mut()) {
+            o.insert("via".into(), Value::String(g.to_string()));
+        }
         let id = self.hold(
             r.id,
             base,
@@ -2212,7 +2290,7 @@ impl Engine {
             actor,
             origin,
             provenance,
-            &judged.verdicts(),
+            &verdicts,
             summary,
             Some(expires),
         )?;

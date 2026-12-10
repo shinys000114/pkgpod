@@ -6,10 +6,12 @@
 //! too), the trees they reach (state and served), the blobs those name,
 //! and what formats say those blobs reference; the blobs of files'
 //! versions ([`crate::history`]); the blobs held changes put (and what
-//! those reference, [`crate::held`]) and redacted blobs
-//! ([`crate::state`]). A mirror's received tree is no part of it: only
-//! the store is swept, and a blob linked from a tree loses only its
-//! store's name, and mirrors' rows of it in [`crate::seen`].
+//! those reference, [`crate::held`]), redacted blobs
+//! ([`crate::state`]), and those of the changes the publish gate is
+//! checking ([`crate::gate`]), whatever the grace period. A mirror's
+//! received tree is no part of it: only the store is swept, and a blob
+//! linked from a tree loses only its store's name, and mirrors' rows of
+//! it in [`crate::seen`].
 //! Objects and blobs younger than the grace period stay too (a blob's
 //! time as [`Store::time`] tells, a linked one's too), since a computed
 //! plan may name them before it is applied.
@@ -333,11 +335,31 @@ impl Engine {
         Ok(())
     }
 
-    /// Marks the blobs held changes put (and what those reference) and
-    /// redacted blobs: roots of their own.
+    /// Marks the blobs held changes put (and what those reference),
+    /// redacted blobs, and the trees and blobs of the changes the gate
+    /// checks now ([`Engine::name_checked`]): roots of their own.
     fn mark_held(&self, m: &mut Marks) -> Result<()> {
-        for (storage, d) in self.held_blobs()?.into_iter().chain(self.redacted_blobs()?) {
+        let (checked, roots) = self.checked_now();
+        let blobs = self.held_blobs()?.into_iter().chain(self.redacted_blobs()?);
+        for (storage, d) in blobs.chain(checked) {
             m.blobs.entry(storage).or_default().insert(d);
+        }
+        // The trees the changes being checked make, which no version
+        // names yet.
+        for (storage, root) in roots {
+            let objects = m.objects.entry(storage.clone()).or_default();
+            let keep = m.blobs.entry(storage).or_default();
+            let reached = self.objects().reach(&root, objects, &mut |e| {
+                if let Entry::Blob { sha256, .. } = e {
+                    keep.insert(*sha256);
+                }
+            });
+            match reached {
+                // Not there whole (taken before it was named): its
+                // commit is refused, and nothing else is kept by it.
+                Err(Error::Corrupt(_)) => {}
+                r => r?,
+            }
         }
         Ok(())
     }

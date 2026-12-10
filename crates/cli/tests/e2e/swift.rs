@@ -293,3 +293,37 @@ fn swift_release_paths_versions_and_downloads() {
         "{at}"
     );
 }
+
+/// A publish held for review is answered 202 with the held change's
+/// path as its Location, as SE-0292 asks of a 202.
+#[test]
+fn swift_publish_held_for_review_says_where() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "sw -f swift");
+    crate::held::hold_uploads(&s, "sw");
+    let work = s.dir.path().join("swiftheld");
+    let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";
+    write_files(&work, &[("G/Package.swift", manifest)]);
+    let zip = zip_of(&work, &["G"]);
+    let part = reqwest::blocking::multipart::Part::bytes(zip).file_name("g.zip");
+    let form = reqwest::blocking::multipart::Form::new().part("source-archive", part);
+    let r = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .put(s.url("/sw/team/Greeting/1.0.0"))
+        .bearer_auth(&tok)
+        .multipart(form)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 202);
+    let at = r
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    let id = crate::held::held_id(&s, "sw");
+    assert_eq!(at, Some(format!("/r/sw/held/{id}")));
+}

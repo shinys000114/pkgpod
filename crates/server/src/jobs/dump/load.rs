@@ -3527,7 +3527,7 @@ mod tests {
         // Taken in, the held change is the engine's to release.
         let h = new.engine.held_one(5).unwrap();
         assert_eq!(h.items, [("acme".to_string(), "2.0.0".to_string())]);
-        let out = new.engine.release(5, "admin", |_| false).unwrap();
+        let out = new.engine.release(5, "admin", |_| false, None).unwrap();
         assert_eq!(out.version.unwrap().actor, "dev");
         let tree = new.engine.repo("tree").unwrap();
         let root = new.engine.current(&tree).unwrap().unwrap().root;

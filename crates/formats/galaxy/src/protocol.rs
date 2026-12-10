@@ -258,16 +258,61 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (m, ["api", "v3", "imports", "collections", id])
             if *m == Method::GET || *m == Method::HEAD =>
         {
-            // Imported when uploaded: done (failures were the upload's).
-            let t = crate::time(pkgpod_base::now());
-            reply(
-                StatusCode::OK,
-                json!({"id": id, "state": "completed", "created_at": t, "started_at": t,
-                       "finished_at": t, "messages": [], "error": null}),
-            )
+            // Imported when uploaded: done (failures were the upload's),
+            // or held for review, which ends the import as ansible-galaxy
+            // waits for it, with a warning saying so.
+            let now = crate::time(pkgpod_base::now());
+            match held_import(&app, &a, id).await {
+                Some((t, said)) => reply(
+                    StatusCode::OK,
+                    json!({"id": id, "state": "held", "created_at": t, "started_at": t,
+                           "finished_at": t, "error": null,
+                           "messages": [{"level": "WARNING", "message": said, "time": t}]}),
+                ),
+                None => reply(
+                    StatusCode::OK,
+                    json!({"id": id, "state": "completed", "created_at": now,
+                           "started_at": now, "finished_at": now, "messages": [],
+                           "error": null}),
+                ),
+            }
         }
         _ => error(StatusCode::NOT_FOUND, "not found"),
     }
+}
+
+/// The import task `id` (an artifact's sha256, its first 16 hex digits)
+/// where a change held for review in `a`'s repository brings that
+/// artifact: when it was held, and what its uploader and the
+/// repository's admins are told of it (others: that it is held).
+async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, String)> {
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (app, r, who, id) = (
+        app.clone(),
+        a.repo.clone(),
+        a.caller.clone(),
+        id.to_ascii_lowercase(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let held = app.engine().held_changes(r.id).ok()?;
+        let h = held.into_iter().find(|h| {
+            h.changes.iter().any(|c| {
+                matches!(&c.new, Some(Entry::Blob { sha256, .. }) if sha256.hex().starts_with(&id))
+            })
+        })?;
+        let said = if who.admin(&r) || (!who.anonymous() && who.name() == h.actor) {
+            let why = h.verdicts["message"].as_str().unwrap_or("");
+            pkgpod_proto::reply::held_line(&r.name, h.id, why)
+        } else {
+            "held for review".to_string()
+        };
+        Some((crate::time(h.created), said))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Base64 that comes in pieces, decoded four characters at a time:

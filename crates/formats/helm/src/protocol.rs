@@ -289,9 +289,10 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     match res {
         Ok(Ok(o)) if o.held.is_some() => pkgpod_proto::reply::held(&repo.name, &o).expect("held"),
         Ok(Ok(_)) => reply(StatusCode::CREATED, json!({"saved": true})),
-        Ok(Err(pkgpod_engine::Error::Conflict(_))) => {
-            error(StatusCode::CONFLICT, "file already exists")
-        }
+        // In the engine's words: a version there already (push with
+        // force), a replacement or a name the repository refuses, or its
+        // checks' rejection.
+        Ok(Err(pkgpod_engine::Error::Conflict(m))) => error(StatusCode::CONFLICT, m),
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => error(StatusCode::NOT_FOUND, m),
         Ok(Err(pkgpod_engine::Error::Invalid(m))) => error(StatusCode::BAD_REQUEST, m),
         Ok(Err(e)) => engine_err(&**app, e),

@@ -39,6 +39,7 @@ pub(crate) async fn lineage(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Read)?;
+        let admin = crate::api::admin_of(app, &c, &r);
         let current = app.engine.current(&r)?.map(|v| v.seq);
         let (list, checks) = match &q.version {
             Some(v) => {
@@ -54,7 +55,7 @@ pub(crate) async fn lineage(
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
                 let chain = chain(app, &c, &repo, &v);
-                let mut j = version_json(app, &c, &v, checks.get(&v.seq), &mut reads);
+                let mut j = version_json(app, &c, &v, checks.get(&v.seq), &mut reads, admin);
                 j["current"] = json!(Some(v.seq) == current);
                 j["chain"] = json!(chain);
                 j
