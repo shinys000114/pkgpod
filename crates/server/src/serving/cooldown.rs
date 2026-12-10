@@ -304,6 +304,12 @@ pub(crate) fn open_early(
     Ok(Some(at))
 }
 
+/// The formats whose proxies' cooldown holds versions back: those whose
+/// rules read a package's versions from its upstream's documents
+/// ([`pkgpod_proto::rules::ProxyRules::versions`]). Another's
+/// `cooldown_days` has no effect.
+pub(crate) const COOLDOWN_FORMATS: [&str; 5] = ["npm", "pypi", "cargo", "go", "maven"];
+
 /// When each version of package `name` that proxy `r`'s cooldown holds
 /// back now opens, by version (`path`: a file of the package, beside
 /// which go's `.info` is read): none where it has no cooldown or exempts

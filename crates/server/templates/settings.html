@@ -49,6 +49,40 @@
       {% if let Some(f) = s.get("metadata_minutes") %}<div class="set-f" data-f="metadata_minutes"><p class="sentence">Ask {{ host }} for new versions at most every <input class="in num" type="number" min="0" name="metadata_minutes" form="set-form" value="{{ f.value }}" aria-label="Minutes"> minutes.</p><div class="help">Until then the list it fetched last is used; while {{ host }} is down, too.</div></div>{% endif %}
       {% if let Some(f) = s.get("max_mib") %}<div class="set-f" data-f="max_mib"><p class="sentence">Keep at most <input class="in num" type="number" min="0" name="max_mib" form="set-form" value="{{ f.value }}" aria-label="MiB"> MiB of what it fetched.</p><div class="help">0: no limit. Files used least lately go first; pinned ones stay.</div></div>{% endif %}
       {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-cool" %}
+      <p class="why">Time to catch a bad release upstream before anyone here installs it.</p>
+      {% if let Some(f) = s.get("cooldown_days") %}<div class="set-f" data-f="cooldown_days"><p class="sentence">Hold back new versions for <input class="in num" type="number" min="0" name="cooldown_days" form="set-form" value="{{ f.value }}" aria-label="Days"> days after they are published upstream.</p><div class="help">0: no cooldown. Counted from the upstream's publish time where it gives one, else from when this proxy first saw the version. Versions in the first list it gets for a name count as old.</div></div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-before" %}
+      <p class="why">Each upload is checked before anyone can install it.</p>
+      {% if let Some(f) = s.get("scan_secrets") %}{% call sm::field(f) %}{% endcall %}{% endif %}
+      {% if let Some(f) = s.get("scan_verdict") %}<div class="set-f" data-f="scan_verdict"><p class="sentence">When one is found, <select class="in" name="scan_verdict" form="set-form" aria-label="When a secret is found">{% for (c, on) in f.choices.iter() %}<option value="{{ c }}"{% if on %} selected{% endif %}>{% if c == "warn" %}publish the upload with a warning{% else if c == "quarantine" %}hold the upload for review{% else if c == "reject" %}refuse the upload{% else %}{{ c }}{% endif %}</option>{% endfor %}</select>.</p></div>{% endif %}
+      {% if s.get("hooks_before").is_some() %}<div class="set-f" data-f="hooks_before"><span class="lab">Server hooks that check each upload</span>
+        <input type="hidden" name="hooks_before" value="" form="set-form">
+        {% if hooks_before.is_empty() %}<p class="muted">No hooks yet.</p>{% else %}<div class="choices">{% for h in hooks_before %}<label class="choice"><input type="checkbox" name="hooks_before" value="{{ h.name }}" form="set-form"{% if h.on %} checked{% endif %}><div><b>{{ h.name }}</b><span>{{ h.said }}</span></div></label>{% endfor %}</div>{% endif %}
+        <div class="help">Server admins add hooks under {% if server_admin %}<a href="/admin/server/hooks">Server, Hooks</a>{% else %}Server, Hooks{% endif %}. All run at once; the strictest answer holds.</div>
+      </div>{% endif %}
+      {% if let Some(f) = s.get("hooks_on_failure") %}<div class="set-f" data-f="hooks_on_failure"><p class="sentence">If a hook fails or runs out of time, <select class="in" name="hooks_on_failure" form="set-form" aria-label="When a hook fails">{% for (c, on) in f.choices.iter() %}<option value="{{ c }}"{% if on %} selected{% endif %}>{% if c == "reject" %}refuse the upload{% else if c == "pass" %}let the upload through{% else %}{{ c }}{% endif %}</option>{% endfor %}</select>.</p></div>{% endif %}
+      {% if let Some(f) = s.get("held_days") %}<div class="set-f" data-f="held_days"><p class="sentence">Uploads held for review wait <input class="in num" type="number" min="1" name="held_days" form="set-form" value="{{ f.value }}" aria-label="Days to wait"> days for an admin, then go.</p></div>{% endif %}
+      <p class="preview">{% if held_now == 0 %}No uploads are held now.{% else if held_now == 1 %}1 upload is held now. <a href="/r/{{ repo }}?tab=held">Review it</a>{% else %}{{ held_now }} uploads are held now. <a href="/r/{{ repo }}?tab=held">Review them</a>{% endif %}</p>
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {% if versioned %}<p class="empty-hint">Files published before these checks were on have not been looked through. <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/scan" hx-swap="none">Scan for secrets</button></p>{% endif %}
+    {% else if s.id() == "s-after" %}
+      <p class="why">Server hooks told of each new version once it is published. What they note is kept with the version.</p>
+      {% if s.get("hooks_after").is_some() %}<div class="set-f" data-f="hooks_after">
+        <input type="hidden" name="hooks_after" value="" form="set-form">
+        {% if hooks_after.is_empty() %}<p class="muted">No hooks yet.</p>{% else %}<div class="choices">{% for h in hooks_after %}<label class="choice"><input type="checkbox" name="hooks_after" value="{{ h.name }}" form="set-form"{% if h.on %} checked{% endif %}><div><b>{{ h.name }}</b><span>{{ h.said }}</span></div></label>{% endfor %}</div>{% endif %}
+        <div class="help">A hook that fails is tried again later, as webhooks are. It cannot stop a version that is published already.</div>
+      </div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+    {% else if s.id() == "s-names" %}
+      {% if let Some(f) = s.get("protect_names") %}{% call sm::field(f) %}{% endcall %}
+      <p class="set-claim"><button class="btn small" type="button" data-modal="m-claim">Claim a name…</button></p>{% endif %}
+      {% if s.get("publish_rules").is_some() %}<div class="set-f" data-f="publish_rules"><label for="set-publish_rules">New names only admins may publish</label><input class="in" id="set-publish_rules" name="publish_rules" form="set-form" value="{{ rules_text }}" placeholder="acme-*" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help">A * at the end matches the rest. Someone who may only upload is refused the first version of a matching name; later versions are not affected.</div></div>{% endif %}
+      {% if let Some(f) = s.get("replace") %}<div class="set-f" data-f="replace"><span class="lab">Who may replace a version's file with other content</span>
+        <div class="choices">{% for (c, on) in f.choices.iter() %}<label class="choice"><input type="radio" name="replace" value="{{ c }}" form="set-form"{% if on %} checked{% endif %}><div>{% if c == "never" %}<b>Nobody</b><span>A published file never changes.</span>{% else if c == "admin" %}<b>Admins of {{ repo }}</b><span>Their upload that asks to replace it goes through.</span>{% else if c == "write" %}<b>Anyone who may upload</b><span>Any upload that asks to replace it goes through.</span>{% else %}<b>{{ c }}</b>{% endif %}</div></label>{% endfor %}</div>
+        <div class="help">This says who may. An upload still has to ask for it.</div></div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
     {% else if s.id() == "s-members" %}
       <p class="why">Looked in this order. <a href="/r/{{ repo }}?tab=members">Change the order on the Members tab</a>.</p>
       {% if members.is_empty() %}{% if members_hidden.is_empty() %}<p class="empty">No members yet.</p>{% endif %}{% else %}<ol class="set-members">{% for (m, k) in members %}<li>{{ m }} <span class="kind">{{ k }}</span></li>{% endfor %}</ol>{% endif %}
@@ -112,6 +146,16 @@
     <div class="set-f"><label for="secret-value">Password or token</label><input class="in" id="secret-value" type="password" name="secret" required autocomplete="new-password"><div class="help">Kept sealed; nobody sees it again, here or anywhere.</div></div>
     <div id="m-secret-said"></div>
     <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Save password</button></div>
+  </form>
+</div>{% endif %}
+{% if can_admin && hosted %}
+<div class="modal" id="m-claim" role="dialog" aria-modal="true" aria-labelledby="m-claim-h">
+  <h2 id="m-claim-h">Claim a name for {{ repo }}</h2>
+  <form hx-post="/c/r/{{ repo }}/names/claim" hx-target="#m-claim-said" data-done-close>
+    <p>For a name a proxy already saw upstream: its first upload here goes through, and proxies stop fetching it from their upstream.</p>
+    <div class="set-f"><label for="claim-name">Name</label><input class="in" id="claim-name" name="name" required autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div id="m-claim-said"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Claim</button></div>
   </form>
 </div>{% endif %}
 {% if server_admin %}

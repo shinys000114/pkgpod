@@ -274,6 +274,10 @@ fn console_changes_need_their_rights() {
         let d = sha2::Sha256::digest(b"p one");
         d.iter().map(|b| format!("{b:02x}")).collect()
     };
+    // A name to claim (npm's names are keys), a hook nobody runs.
+    s.add_repo("np npm");
+    s.cli(&["hooks", "add", "t-rm", "--command", "/bin/true"])
+        .unwrap();
     for (u, role) in [("reader", "read"), ("writer", "write"), ("lead", "admin")] {
         s.add_user(u, &[("*", role)]);
     }
@@ -466,6 +470,23 @@ fn console_changes_need_their_rights() {
             .form(&format!("sha256={p_sha} what=p reason=leaked")),
         ch(RepoAdmin, "/c/r/:repo=sr/unredact", "Serving p again")
             .form(&format!("sha256={p_sha} what=p")),
+        // A name claimed, a scan for secrets started, by the
+        // repository's admins; the server's hooks, by server admins.
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=np/names/claim",
+            "Claimed hello for np",
+        )
+        .form("name=hello"),
+        ch(RepoAdmin, "/c/r/:repo=sr/scan", "Scan started"),
+        ch(ServerAdmin, "/c/hooks", "Added hook t-add")
+            .form("mode=add name=t-add kind=command argv=/bin/true"),
+        ch(ServerAdmin, "/c/hooks/remove", "Removed hook t-rm").form("name=t-rm"),
+        ch(
+            ServerAdmin,
+            "/c/hooks/:name=q/test",
+            "q said hold for review",
+        ),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -589,11 +610,13 @@ fn console_links_lead_to_pages_there() {
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
     s.add_repo(&format!("px files proxy upstream={dead}"));
     s.add_repo("py pypi");
-    // P9c lane c: a version hidden, an upload held for review.
+    // P9c lane c: a version hidden, an upload held for review (its
+    // hook on Server → Hooks), a scan for secrets.
     s.pkgpod("state fl tool.tar.gz@1.0 hidden --reason old");
     s.add_repo("hd files");
     crate::held::hold_uploads(&s, "hd");
     s.upload_text("hd", "h/1/h.txt", "h one");
+    s.pkgpod("repo scan fl --wait");
     s.add_user("reader", &[("*", "read")]);
     let boss = Console::admin(&s, "boss");
     let reader = Console::login(&s, "reader", "reader-password");

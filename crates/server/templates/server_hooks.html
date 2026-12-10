@@ -1,0 +1,61 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Server → Hooks (HooksPart): the server's hooks, Test and a menu of
+   each; the drawer Add hook and Change… open (filled by the button:
+   data-fill, app.js lane c) and Remove…'s modal. #}
+<div class="head">
+  <div><h2 class="sec first">Hooks</h2>
+    <p class="what">Checks an upload goes through before it is published, or programs told of each new version after; unlike a webhook, a hook can hold or refuse an upload. Each repository picks its own in its settings.</p></div>
+  <div class="acts"><button class="btn primary" type="button" data-drawer="d-hook" data-fill="{{ add }}">Add hook</button></div>
+</div>
+<div class="greyline">The secret scan is built in: each repository turns it on in its settings.</div>
+{% if hooks.is_empty() %}<p class="empty">No hooks yet.</p>{% else %}
+<table class="table" id="hooks-t">
+  <thead><tr><th>Hook</th><th>Runs</th><th class="hide-s">Time limit</th><th>Used by</th><th></th></tr></thead>
+  <tbody>{% for h in hooks %}<tr><td class="name nowrap">{{ h.name }}</td><td>{{ h.runs }}<span class="sub"><code class="wrap">{{ h.what }}</code></span></td><td class="hide-s nowrap">{{ h.time }}</td><td class="used">{% if h.used_by.is_empty() %}<span class="kind">Nobody</span>{% endif %}{% for r in h.used_by %}<a href="/r/{{ r }}?tab=settings">{{ r }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</td>
+    <td class="rowmenu"><button class="btn small" type="button" hx-post="/c/hooks/{{ h.name|urlencode }}/test" hx-target="#hook-test">Test</button> <button class="btn small icon" type="button" data-pop="hm-{{ loop.index }}" aria-label="More for {{ h.name }}" aria-haspopup="true" aria-expanded="false">⋮</button>
+      <div class="pop" id="hm-{{ loop.index }}" hidden><button class="item" type="button" data-drawer="d-hook" data-fill="{{ h.change }}">Change…</button>{% if h.off.is_empty() %}<button class="item" type="button" data-modal="m-hook-rm" data-fill="{{ h.remove }}">Remove…</button>{% else %}<button class="item" type="button" disabled>Remove…</button><div class="hint">{{ h.off }}</div>{% endif %}</div></td></tr>{% endfor %}</tbody>
+</table>
+{% endif %}
+<div id="hook-test"></div>
+
+<aside class="drawer" id="d-hook" role="dialog" aria-modal="true" aria-labelledby="d-hook-h">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <form hx-post="/c/hooks" hx-target="#d-hook-result" autocomplete="off">
+    <input type="hidden" name="mode">
+    <h2 id="d-hook-h"><span data-for="add">Add a hook</span><span data-for="change" hidden>Change <span data-what="name"></span></span></h2>
+    <p class="lead">A check uploads go through before they are published, or a program told of each new version. Repositories pick it in their settings.</p>
+    <div data-for="add">
+      <label class="field"><span>Name</span><input class="in" name="name" required autocapitalize="off" spellcheck="false"><small>Letters, digits, - _ and . ; repositories pick it by this name.</small></label>
+    </div>
+    <div data-for="change" hidden><input type="hidden" name="name"></div>
+    <div data-kinds>
+      <div class="field" data-for="add"><span>It</span>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="kind" value="command" checked><div><b>Runs a command on this server</b><span>With no shell, as the server's own user. It gets the upload as JSON on its input, and reads the files where they are.</span></div></label>
+          <label class="choice"><input type="radio" name="kind" value="http"><div><b>Calls an HTTP address</b><span>Posted the same JSON. It downloads the files by links that work for its time limit.</span></div></label>
+        </div>
+      </div>
+      <label class="field" data-kind-of="command"><span>Command</span><textarea class="in" name="argv" rows="4" spellcheck="false" autocapitalize="off" placeholder="/usr/local/bin/license-check&#10;--strict"></textarea><small>The program, then each argument, one a line. No shell: no pipes, quotes or $VARIABLES.</small></label>
+      <div data-kind-of="http" hidden>
+        <label class="field"><span>Address</span><input class="in" name="url" placeholder="https://hooks.example.org/check" autocapitalize="off" spellcheck="false"></label>
+        <label class="field"><span>Secret (optional)</span><input class="in" name="secret" type="password" autocomplete="new-password"><small>Signs each request, so the hook can tell it came from here. Saved, and never shown again.<span data-for="change" hidden> Left empty, the one saved stays.</span></small></label>
+      </div>
+    </div>
+    <div class="field"><p class="sentence">Stop it after <input class="in num" type="number" min="1" max="600" name="timeout_secs" value="60" aria-label="Seconds"> seconds.</p><small>1 to 600. A hook that has not answered by then has failed; each repository says whether that refuses the upload or lets it through.</small></div>
+    <details class="more"><summary>How a hook answers</summary>
+      <div class="cmd">{"result": "pass", "message": "License MIT is allowed.", "findings": [], "notes": []}</div>
+      <p class="empty-hint">result is pass, warn, quarantine (hold the upload for review) or reject. A command may answer with its exit code instead: 0 passes, 1 refuses. After publishing, notes are kept with the version.</p>
+    </details>
+    <div id="d-hook-result" data-result></div>
+    <div class="row"><button class="btn primary" type="submit"><span data-for="add">Add hook</span><span data-for="change" hidden>Save changes</span></button></div>
+  </form>
+</aside>
+<div class="modal" id="m-hook-rm" role="dialog" aria-modal="true" aria-labelledby="m-hook-rm-h">
+  <form hx-post="/c/hooks/remove" hx-target="#m-hook-rm-result">
+    <input type="hidden" name="name">
+    <h2 id="m-hook-rm-h">Remove <span data-what="name"></span>?</h2>
+    <p>No repository runs it. Repositories can no longer pick it.</p>
+    <div id="m-hook-rm-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Remove</button></div>
+  </form>
+</div>

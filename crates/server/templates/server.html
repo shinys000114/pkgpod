@@ -183,7 +183,7 @@
   </div>
 </div>
 <div class="card" id="webhooks">
-  <div class="card-head"><h2>Webhooks</h2><span class="hint">new versions, labels and ended jobs sent to other services: a deploy after a publish (GitHub repository_dispatch), a chat line when a sync fails</span></div>
+  <div class="card-head"><h2>Webhooks</h2><span class="hint">new versions, labels and ended jobs told to other services once they happen (a deploy after a publish, a chat line when a sync fails); to check uploads before they are published, see <a href="/admin/server/hooks">Hooks</a></span></div>
   {% if hooks.is_empty() %}<p class="empty">No webhooks.</p>{% else %}
   <div class="table-wrap"><table><thead><tr><th>Name</th><th>Sends</th><th>To</th><th>Last deliveries</th><th></th></tr></thead><tbody>
   {% for h in hooks %}<tr><td><b>{{ h.name }}</b>{% if !h.active %} <span class="tag">off</span>{% endif %}<div class="muted small">{{ h.kind }}{% if h.has_secret %}, with a secret{% endif %}</div></td>
@@ -197,5 +197,7 @@
   {% include "hook_form.html" %}
   </details>
 </div>
+{% else if tab == "hooks" %}
+{{ server_hooks|safe }}
 {% endif %}
 {% endblock %}

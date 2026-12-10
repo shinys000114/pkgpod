@@ -17,6 +17,7 @@
   </div>
 </div>
 {% endif %}
+{% if let Some(sc) = scan %}{% include "scan_found.html" %}{% endif %}
 <div class="card">
   {% include "job_log.html" %}
 </div>

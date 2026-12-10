@@ -210,6 +210,8 @@ pub(crate) struct JobPage {
     pub(crate) allows: bool,
     /// The viewer may allow them (an admin of the repository).
     pub(crate) can_allow: bool,
+    /// What a scan for secrets found ([`super::scan::scan_view`]).
+    pub(crate) scan: Option<super::scan::ScanView>,
 }
 
 /// The files a mirror sync found gone upstream and not yet allowed.
@@ -263,6 +265,11 @@ pub(crate) async fn job_page(st: St, v: Viewer, id: Path<i64>) -> Response {
 async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<Response> {
     let (job, log, whole) = job_with_log(&app, &v, id).await?;
     let missing = still_missing(&app, &job);
+    let (app2, c, j) = (app.clone(), v.caller.clone(), job.clone());
+    let scan = api::blocking(&app, move |_| {
+        Ok(super::scan::scan_view(&app2, &c, &j, whole))
+    })
+    .await?;
     let repo = app.engine.repo(&job.repo).ok();
     let allows = repo.as_ref().is_some_and(|r| {
         app.engine
@@ -276,6 +283,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
         missing,
         allows,
         can_allow,
+        scan,
         s: v.shell("repos").await,
         id: job.id,
         state: job.state.clone(),

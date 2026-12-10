@@ -1478,16 +1478,17 @@
 
   // == P9c lane c: supply chain ==
 
-  // A modal asked about one row (a version's state, a file to redact):
-  // the button that opens it names, in its data-fill (JSON), the
-  // values of the modal's inputs of those names and of its
-  // [data-what=KEY] words; of the modal's blocks [data-for], the one
-  // its "for" names shows. What the modal said last is cleared. Run
-  // before the kit opens the modal (a capturing listener).
+  // A modal or drawer asked about one row (a version's state, a file
+  // to redact, a hook to change): the button that opens it names, in
+  // its data-fill (JSON), the values of its controls of those names (a
+  // choice's box ticked where its value is named) and of its
+  // [data-what=KEY] words; of its blocks [data-for], the one its "for"
+  // names shows, the others' controls off. What it said last is
+  // cleared. Run before the kit opens it (a capturing listener).
   document.addEventListener("click", function (ev) {
-    var b = ev.target.closest && ev.target.closest("[data-modal][data-fill]");
+    var b = ev.target.closest && ev.target.closest("[data-modal][data-fill], [data-drawer][data-fill]");
     if (!b) return;
-    var m = document.getElementById(b.getAttribute("data-modal"));
+    var m = document.getElementById(b.getAttribute("data-modal") || b.getAttribute("data-drawer"));
     if (!m) return;
     var vals = {};
     try {
@@ -1499,15 +1500,56 @@
       m.querySelectorAll("[data-what]").forEach(function (el) {
         if (el.getAttribute("data-what") === k) el.textContent = vals[k];
       });
-      m.querySelectorAll("input").forEach(function (el) {
-        if (el.name === k) el.value = vals[k];
+      m.querySelectorAll("input, textarea, select").forEach(function (el) {
+        if (el.name !== k) return;
+        if (el.type === "radio" || el.type === "checkbox") el.checked = el.value === String(vals[k]);
+        else el.value = vals[k];
       });
     });
-    m.querySelectorAll("[data-for]").forEach(function (el) {
-      el.hidden = el.getAttribute("data-for") !== vals["for"];
-    });
+    if ("for" in vals) {
+      m.querySelectorAll("[data-for]").forEach(function (el) {
+        el.hidden = el.getAttribute("data-for") !== vals["for"];
+        el.querySelectorAll("input, textarea, select").forEach(function (x) {
+          x.disabled = el.hidden;
+        });
+      });
+    }
+    kindsShow(m);
     m.querySelectorAll("[data-result]").forEach(function (el) {
       el.replaceChildren();
     });
   }, true);
+  // A form's [data-kinds]: of its blocks [data-kind-of], the one its
+  // ticked kind names shows, the others' controls off (not sent).
+  function kindsShow(root) {
+    root.querySelectorAll("[data-kinds]").forEach(function (box) {
+      var on = box.querySelector("input[name=kind]:checked");
+      box.querySelectorAll("[data-kind-of]").forEach(function (el) {
+        el.hidden = !on || el.getAttribute("data-kind-of") !== on.value;
+        el.querySelectorAll("input, textarea, select").forEach(function (x) {
+          x.disabled = el.hidden;
+        });
+      });
+    });
+  }
+  document.addEventListener("change", function (ev) {
+    var box = ev.target.closest && ev.target.closest("[data-kinds]");
+    if (box && ev.target.name === "kind") kindsShow(box.parentElement);
+  });
+  // A modal's form marked data-done-close: done (no refusal in the
+  // answer), the modal closes, emptied, and its answer is said in a
+  // toast.
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var elt = ev.detail.elt;
+    var xhr = ev.detail.xhr;
+    if (!elt || !elt.hasAttribute || !elt.hasAttribute("data-done-close")) return;
+    var text = (xhr && xhr.responseText) || "";
+    if (!ev.detail.successful || /class="error"/.test(text)) return;
+    var p = new DOMParser().parseFromString(text, "text/html").querySelector("p");
+    closeLayer();
+    elt.reset();
+    var said = document.querySelector(elt.getAttribute("hx-target"));
+    if (said) said.replaceChildren();
+    if (p) toast(p.textContent);
+  });
 })();

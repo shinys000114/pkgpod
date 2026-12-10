@@ -776,7 +776,7 @@ pub(crate) fn picked_repos(form: &[(String, String)], every: bool) -> Result<Vec
 pub(crate) struct ServerPage {
     pub(crate) s: Shell,
     /// The section shown: status, serving, storage, keys, publishing,
-    /// audit.
+    /// hooks, audit.
     pub(crate) tab: &'static str,
     /// Health's part ([`StatusPart`]), drawn.
     pub(crate) status: String,
@@ -816,11 +816,14 @@ pub(crate) struct ServerPage {
     pub(crate) backup: Upkeep,
     /// Where backups go ("": not set).
     pub(crate) backup_dir: String,
+    /// Hooks' part ([`super::server_hooks::HooksPart`]), drawn.
+    pub(crate) server_hooks: String,
 }
 
 /// The Server pages' sections other than Health (jobs and logs have
 /// their own pages).
-pub(crate) const SERVER_TABS: [&str; 5] = ["serving", "storage", "keys", "publishing", "audit"];
+pub(crate) const SERVER_TABS: [&str; 6] =
+    ["serving", "storage", "keys", "publishing", "hooks", "audit"];
 
 /// A line of Storage's upkeep: how its last run went, in words, and
 /// the job that runs it now or ran it last.
@@ -1311,6 +1314,11 @@ pub(crate) async fn server_tab_page(
     } else {
         Default::default()
     };
+    let server_hooks = if tab == "hooks" {
+        api::blocking(&app, super::server_hooks::hooks_part).await?
+    } else {
+        String::new()
+    };
     let repo_names = repos.into_iter().map(|r| r.name).collect();
     Ok(render(&ServerPage {
         s: v.shell("server").await,
@@ -1371,6 +1379,7 @@ pub(crate) async fn server_tab_page(
         backup_dir: crate::ops::settings::BACKUP_DIR
             .text(&app.db)
             .unwrap_or_default(),
+        server_hooks,
     }))
 }
 

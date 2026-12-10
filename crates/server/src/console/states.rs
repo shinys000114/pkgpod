@@ -273,6 +273,29 @@ pub(crate) async fn redact_change(
     })
 }
 
+/// Claim a name… (a repository's settings, Names and replacing):
+/// package `name` claimed for hosted repository `repo`; said in a toast
+/// as the modal closes (its form's data-done-close, app.js lane c).
+pub(crate) async fn name_claim_c(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let name = form_get(&form, "name").trim().to_string();
+    let q = match serde_json::from_value(json!({ "name": name })) {
+        Ok(q) => q,
+        Err(e) => return err_part(Error::Invalid(e.to_string())),
+    };
+    match api::states::name_claim(State(app), v.who(), Path(repo.clone()), Json(q)).await {
+        Ok(Json(r)) if r["changed"] == json!(false) => {
+            msg(true, format!("{name} is claimed for {repo} already."))
+        }
+        Ok(_) => msg(true, format!("Claimed {name} for {repo}.")),
+        Err(e) => err_part(e),
+    }
+}
+
 /// Serve again…: a redacted file (`sha256`) is served again; `what`
 /// names it in the toast.
 pub(crate) async fn unredact_change(

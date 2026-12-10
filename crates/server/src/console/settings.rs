@@ -156,7 +156,11 @@ pub(crate) enum Sec {
     Copy,
     Schedule,
     Freshness,
+    Cooldown,
     Offline,
+    Before,
+    After,
+    Names,
     Members,
     Keep,
     Sign,
@@ -165,14 +169,19 @@ pub(crate) enum Sec {
 }
 
 impl Sec {
-    pub(crate) const ALL: [Sec; 12] = [
+    /// Every section, in the enum's order ([`place`] indexes it).
+    pub(crate) const ALL: [Sec; 16] = [
         Sec::Basics,
         Sec::Access,
         Sec::Upstream,
         Sec::Copy,
         Sec::Schedule,
         Sec::Freshness,
+        Sec::Cooldown,
         Sec::Offline,
+        Sec::Before,
+        Sec::After,
+        Sec::Names,
         Sec::Members,
         Sec::Keep,
         Sec::Sign,
@@ -189,7 +198,11 @@ impl Sec {
             Sec::Copy => "s-copy",
             Sec::Schedule => "s-sched",
             Sec::Freshness => "s-fresh",
+            Sec::Cooldown => "s-cool",
             Sec::Offline => "s-offline",
+            Sec::Before => "s-before",
+            Sec::After => "s-after",
+            Sec::Names => "s-names",
             Sec::Members => "s-members",
             Sec::Keep => "s-keep",
             Sec::Sign => "s-sign",
@@ -206,7 +219,11 @@ impl Sec {
             Sec::Copy => "What to copy",
             Sec::Schedule => "Schedule",
             Sec::Freshness => "Freshness",
+            Sec::Cooldown => "Cooldown",
             Sec::Offline => "Offline",
+            Sec::Before => "Checks before publishing",
+            Sec::After => "After publishing",
+            Sec::Names => "Names and replacing",
             Sec::Members => "Members",
             Sec::Keep => "Keeping versions",
             Sec::Sign => "Signing",
@@ -218,8 +235,10 @@ impl Sec {
 
 /// The section setting `name` of a repository of `kind` is in: where it
 /// fetches from, what a mirror copies and when, how a proxy keeps what
-/// it fetched, what a group reads, which versions are kept, how indexes
-/// are signed; anything else, the format's own, in Advanced.
+/// it fetched and holds back, how a hosted one checks uploads, tells
+/// hooks of versions and guards its names, what a group reads, which
+/// versions are kept, how indexes are signed; anything else, the
+/// format's own, in Advanced.
 pub(crate) fn place(kind: Kind, name: &str) -> Sec {
     match (kind, name) {
         (_, "description" | "visibility" | "urls") => Sec::Basics,
@@ -234,6 +253,15 @@ pub(crate) fn place(kind: Kind, name: &str) -> Sec {
         (Kind::Mirror, "schedule") => Sec::Schedule,
         (Kind::Proxy, "metadata_minutes" | "max_mib" | "include" | "exclude") => Sec::Freshness,
         (Kind::Proxy, "offline") => Sec::Offline,
+        (Kind::Proxy, "cooldown_days" | "cooldown_exempt") => Sec::Cooldown,
+        (
+            Kind::Hosted,
+            "scan_secrets" | "scan_verdict" | "hooks_before" | "hooks_on_failure" | "held_days",
+        ) => Sec::Before,
+        (Kind::Hosted, "hooks_after") => Sec::After,
+        (Kind::Hosted, "protect_names" | "publish_rules" | "replace" | "immutable_tags") => {
+            Sec::Names
+        }
         (Kind::Group, "members" | "deploy") => Sec::Members,
         (_, "keep_versions" | "keep_days" | "versions" | "versions_copy" | "file_history") => {
             Sec::Keep
@@ -255,8 +283,19 @@ fn drawn(s: Sec, name: &str) -> bool {
             | (Sec::Members, "members" | "deploy")
             | (Sec::Keep, "keep_versions" | "keep_days")
             | (Sec::Sign, "key")
+            | (Sec::Cooldown, "cooldown_days")
+            | (
+                Sec::Before,
+                "scan_secrets" | "scan_verdict" | "hooks_before" | "hooks_on_failure" | "held_days"
+            )
+            | (Sec::After, "hooks_after")
+            | (Sec::Names, "protect_names" | "publish_rules" | "replace")
     )
 }
+
+/// The sections of settings only a repository's admins are shown (the
+/// API shows the checks' and the hooks' to them alone).
+const ADMINS_ONLY: [Sec; 4] = [Sec::Cooldown, Sec::Before, Sec::After, Sec::Names];
 
 /// The cleanup rules: under More cleanup rules in Keeping versions.
 fn more_rule(name: &str) -> bool {
@@ -377,6 +416,22 @@ fn reword(kind: Kind, f: &mut FormField, host: &str) {
         (_, "pool_layout") => ("Pool layout".into(), ""),
         (_, "deps_from") => ("Dependencies come from".into(), ""),
         (_, "deps_check") => ("When a dependency is missing".into(), ""),
+        (_, "scan_secrets") => (
+            "Look for secrets in uploads".into(),
+            "Tokens, private keys, and .npmrc, .pypirc, .netrc or .env files with a secret, also inside the archives in a package.",
+        ),
+        (_, "protect_names") => (
+            "Keep proxies from fetching names published here".into(),
+            "Once a name is uploaded or claimed here, proxies of the same format stop asking their upstream for it, so a package of the same name published upstream is never installed in its place. A name a proxy already saw upstream has to be claimed before its first upload here.",
+        ),
+        (_, "immutable_tags") => (
+            "Tags that never move".into(),
+            "Once pushed, a matching tag is not moved or deleted. A * at the end matches the rest; image:tag names one image's tags.",
+        ),
+        (_, "cooldown_exempt") => (
+            "Except these names".into(),
+            "Your own packages published upstream. A * at the end matches the rest.",
+        ),
         _ => return,
     };
     f.label = label;
@@ -612,6 +667,14 @@ pub(crate) struct SettingsPart {
     /// go in words (the others).
     pub(crate) deploy: Vec<(String, String, bool)>,
     pub(crate) deploy_said: String,
+    /// The server's hooks a hosted repository may run before and after
+    /// publishing, those it runs ticked (its admins').
+    pub(crate) hooks_before: Vec<HookChoice>,
+    pub(crate) hooks_after: Vec<HookChoice>,
+    /// Uploads held for review in it now (its admins').
+    pub(crate) held_now: i64,
+    /// Its publish_rules' patterns, a comma between them.
+    pub(crate) rules_text: String,
 }
 
 /// A repository's settings screen ([`SettingsPart`]).
@@ -714,6 +777,50 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
     };
     let mut all = app.engine.fields(&r.format, r.kind).unwrap_or_default();
     all.retain(|f| !hidden.contains(&f.name));
+    // The checks, the hooks, the names and the cooldown: to its admins
+    // alone (the API shows the checks' and the hooks' settings to them
+    // alone too). A setting that does nothing in its format is not
+    // shown: protect_names and publish_rules where the format has no
+    // key of a name, a cooldown where its proxies read no versions.
+    let keyed = app
+        .engine
+        .format(&r.format)
+        .is_ok_and(|f| f.name_key("hello").is_some());
+    let cools = crate::serving::cooldown::COOLDOWN_FORMATS.contains(&r.format.as_str());
+    let gate =
+        |n: &str| crate::hooks::GATE_SETTINGS.contains(&n) || n == crate::hooks::after::SETTING;
+    all.retain(|f| {
+        let sec = place(r.kind, f.name);
+        (can_admin || !(ADMINS_ONLY.contains(&sec) || gate(f.name)))
+            && (keyed || !matches!(f.name, "protect_names" | "publish_rules"))
+            && (cools || sec != Sec::Cooldown)
+    });
+    let hook_defs = match can_admin && r.kind == Kind::Hosted {
+        true => crate::hooks::defs::list(app).unwrap_or_default(),
+        false => Vec::new(),
+    };
+    let hook_choices = |key: &str| -> Vec<HookChoice> {
+        let on = r.setting_list(key);
+        hook_defs
+            .iter()
+            .map(|h| HookChoice {
+                on: on.contains(&h.name),
+                said: hook_said(h),
+                name: h.name.clone(),
+            })
+            .collect()
+    };
+    let held_now: i64 = match can_admin && r.kind == Kind::Hosted {
+        true => app
+            .db
+            .read(|x| {
+                x.query_row("SELECT COUNT(*) FROM held WHERE repo = ?1", [r.id], |q| {
+                    q.get(0)
+                })
+            })
+            .unwrap_or(0),
+        false => 0,
+    };
     let mut fields = form_fields(&all, &settings, "settings", &settings_hints(app));
     let up_host = match (sees, r.kind) {
         (true, Kind::Proxy) => crate::serving::proxy::upstream_host(&r),
@@ -820,8 +927,59 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         members_text,
         deploy,
         deploy_said,
+        hooks_before: hook_choices("hooks_before"),
+        hooks_after: hook_choices("hooks_after"),
+        held_now,
+        rules_text: rules_text(&r.settings),
         repo: r.name.clone(),
     })
+}
+
+/// A server hook a repository may pick, as its settings offer it.
+pub struct HookChoice {
+    pub name: String,
+    /// Where it runs and how long it may take, in words.
+    pub said: String,
+    /// The repository runs it.
+    pub on: bool,
+}
+
+/// Where hook `h` runs and how long it may take: `Runs on this server;
+/// up to 60 s.`
+pub(crate) fn hook_said(h: &crate::hooks::defs::HookDef) -> String {
+    let t = h.timeout_secs.unwrap_or(crate::hooks::defs::TIMEOUT);
+    match h.url {
+        Some(_) => format!("Calls an address outside; up to {t} s."),
+        None => format!("Runs on this server; up to {t} s."),
+    }
+}
+
+/// A repository's `publish_rules` as its settings show them: the
+/// patterns, a comma between them.
+fn rules_text(settings: &Value) -> String {
+    settings["publish_rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["pattern"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `publish_rules` as the settings screen sends it (patterns, a comma or
+/// a line between them), as the API takes it: a rule giving each to the
+/// repository's admins. JSON as it is.
+fn rules_of(text: &str) -> String {
+    if text.trim_start().starts_with('[') {
+        return text.to_string();
+    }
+    let rules: Vec<Value> = text
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| json!({"pattern": p, "role": "admin"}))
+        .collect();
+    Value::Array(rules).to_string()
 }
 
 #[derive(Template)]
@@ -1257,6 +1415,17 @@ pub(crate) async fn settings_save(
     // group's order), send only what they change, marked `_sparse`: what
     // they do not send is kept, a switch not sent too.
     let sparse = form_get(&form, "_sparse") == "1";
+    // publish_rules is typed as patterns.
+    let form: Vec<(String, String)> = form
+        .into_iter()
+        .map(|(k, v)| match k.as_str() {
+            "publish_rules" => {
+                let v = rules_of(&v);
+                (k, v)
+            }
+            _ => (k, v),
+        })
+        .collect();
     let settings = match form_values(&fields, &form, sparse) {
         Ok(s) => s,
         Err(e) => return refused(e, &fields),

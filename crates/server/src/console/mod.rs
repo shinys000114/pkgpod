@@ -49,9 +49,11 @@ mod repo_mirror;
 mod repo_page;
 mod repo_proxy;
 mod repos;
+mod scan;
 mod schedules;
 mod search;
 mod server;
+mod server_hooks;
 mod server_jobs;
 mod server_logs;
 mod settings;
@@ -81,9 +83,11 @@ pub(crate) use repo_mirror::*;
 pub(crate) use repo_page::*;
 pub(crate) use repo_proxy::*;
 pub(crate) use repos::*;
+pub(crate) use scan::*;
 pub(crate) use schedules::*;
 pub(crate) use search::*;
 pub(crate) use server::*;
+pub(crate) use server_hooks::*;
 pub(crate) use server_jobs::*;
 pub(crate) use server_logs::*;
 pub(crate) use settings::*;
@@ -155,6 +159,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/r/{repo}/states", post(state_change))
         .route("/c/r/{repo}/redact", post(redact_change))
         .route("/c/r/{repo}/unredact", post(unredact_change))
+        .route("/c/r/{repo}/names/claim", post(name_claim_c))
+        .route("/c/r/{repo}/scan", post(scan_start))
         .route("/c/r/{repo}/use-token", post(use_token))
         .route("/r/{repo}/actions", get(actions_part))
         .route("/c/repos", post(repo_create))
@@ -220,6 +226,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/server/{tab}", get(server_tab))
         .route("/c/hosts/{host}", post(host_set))
         .route("/c/hosts/{host}/clear", post(host_clear))
+        .route("/c/hooks", post(server_hook_save))
+        .route("/c/hooks/remove", post(server_hook_remove))
+        .route("/c/hooks/{name}/test", post(server_hook_test))
         .route("/c/webhooks", post(hook_set))
         .route("/c/webhooks/{name}/delete", post(hook_delete))
         .route("/c/webhooks/{name}/ping", post(hook_ping))

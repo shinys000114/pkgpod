@@ -1,0 +1,4 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# What a server hook said of a sample upload (HookTested), under the
+   Hooks list. #}
+<div class="notice {{ class }}" role="status"><p><b>{{ head }}</b>{% if !message.is_empty() %} for a sample upload (one file, hello-1.0.0.txt): “{{ message }}”{% else if head.ends_with(".") %}{% else %} for a sample upload (one file, hello-1.0.0.txt).{% endif %}{% if !then.is_empty() %} {{ then }}{% endif %}</p></div>

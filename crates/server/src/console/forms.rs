@@ -248,6 +248,11 @@ pub(crate) fn form_values(
                     .map_err(|e| Error::Invalid(format!("{}: not JSON: {e}", f.name)))?,
                 _ => continue,
             },
+            // A list given as several values (boxes ticked): those
+            // given.
+            FieldKind::List if vals.len() > 1 => {
+                json!(vals.iter().filter(|v| !v.is_empty()).collect::<Vec<_>>())
+            }
             _ => match vals.first() {
                 Some(t) => json!(t),
                 None => continue,

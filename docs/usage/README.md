@@ -1810,8 +1810,9 @@ your name's menu (your account and tokens, My teams for those without
 People, the theme, Log out, the version and the source). On a phone
 the brand, the bell and your name are the first row, the search the
 second and the menu a third that scrolls sideways. What needs you is what
-you may read: a mirror whose last sync failed, your own tokens that
-end within a week. For server admins, what is the server's is in a
+you may read: a mirror whose last sync failed, uploads held for
+review in a repository you administer, your own tokens that end
+within a week. For server admins, what is the server's is in a
 band under the top bar on every page: a disk at its warning threshold,
 an offline storage, a failed garbage collection, scrub or audit check,
 a webhook whose last delivery failed, a signing key that ends within
@@ -1924,7 +1925,11 @@ console's address, serving listeners, each host's `mirrors.json`,
 host pages), Signing keys (with a running rotation, and Cancel
 rotation), Storage (storages, disk use by repository, upkeep, download
 statistics), Webhooks and publishing (trusted publishing, webhooks),
-Jobs, Logs (the server's recent events) and Audit log (who changed
+Hooks (the server's hooks, each with what it runs, its time limit and
+the repositories that run it: Add hook and Change… in a drawer, a
+command one argument a line or an HTTP address with a secret never
+shown again; Test runs one on a sample upload and says its answer;
+Remove… is off while a repository runs it, saying which), Jobs, Logs (the server's recent events) and Audit log (who changed
 what, the newest 200). Health, drawn again every 15 seconds, says how
 many checks need you and lists every check the server tells without
 asking anything outside (listeners, signing keys, each disk and
@@ -1968,9 +1973,19 @@ depends on it (with the relation as written, `Depends: hello (>= 1.0)`;
 a mirror's packages that depend on the name it has there too; of RPM,
 only the mirrors'), and for deb what it holds, as its upload listed it,
 the first 2000 shown, or why there is no list), Versions (each version here with its
-release, the version it came in, when and by whom, size and downloads)
+state, release, the version it came in, when and by whom, size and downloads)
 and Also in (the same package in the other repositories you read, and
-how it got there).
+how it got there). A version's state (Hidden, Quarantined) and a
+redacted file are shown to every reader with why; a quarantined or
+redacted file has no Download. The repository's admins also see who
+set it and when, uploads of it held for review (with Review), and a ⋮
+menu on each row: Hide…, Quarantine… and Make available… (each asking
+why), Redact… and Serve again… for its file, and Download for a look
+of a redacted one. A proxy's package (`/r/<proxy>/p/<name>`, from its
+name in Packages) lists each version its upstream lists, when the
+proxy first saw it, its state and, under a cooldown, when it opens,
+then the files kept; its admins change a version's state and redact a
+file kept there.
 
 A repository's head says in a sentence what it is (a hosted one's
 description, what a mirror copies and how often, what a proxy caches,
@@ -1978,7 +1993,11 @@ which repositories a group reads) and who may install from it; under
 it, how much it holds, its versions, its downloads in 30 days and the
 key that signs it. How to install opens the client commands in a
 drawer; Upload and More changes… (to who may write) open theirs; its
-address is under the head, with Copy. Its page has these tabs (which
+address is under the head, with Copy. Scan for secrets (a hosted
+repository's admins, under ⋮) reads every file of its current version
+as an upload's are read, changing nothing; its job's page lists each
+file a secret is in, what and where, with Redact… for each and Redact
+all…, and the files it did not read whole. Its page has these tabs (which
 ones depends on its kind and your role):
 
 | Tab | What it does |
@@ -1987,13 +2006,14 @@ ones depends on its kind and your role):
 | Browse | The repository's tree, by directory. |
 | Versions | Hosted repositories, and mirrors that keep their syncs as versions (`versions=true`: each sync that changed something, with the upstream's archive serial; labels, no rollback). Each label a chip on the version it names (those of `label_path` first, in its order), pinned or rolling: it says who set it and when (to writers), its address to copy and, for admins, Move it to another version; the versions kept, newest first, the current one marked and a hotfix's (detached) marked not current, with their lineage drawn beside them when they are more than one line; where a CI deploy came from, under who made it. One version in detail (the current one, or the one picked: `?tab=versions&v=<number>`): how it was made and where that came from, step by step across repositories you may read (a source you may not read is not named), its labels with their addresses (copy, protect or unprotect for repository admins, remove), its own address and its time's (none for a hotfix, never current), what it changed from the version it was made from (by package, every path under it), what the dependency check found when it was made (deb), and Compare with another version, Go back to this (repository admins: shown first, then applied), Export (the version as one tar, as `pkgpod export`, for every reader), Label (pinned, or for the current one rolling). Two versions ticked in the list compare too. |
 | How to install | The client commands for this repository with its address (for deb, per dist, in ways to pick: step by step, one deb822 file, pinned to a snapshot, and publishing to who may write; rpm, per group; apk, per branch/repository; ipk, per feed). Pin a snapshot pins a hosted deb repository's machines to the version current at a time (the current version's at first), with `apt --snapshot` and a deb822 `Snapshot:` where its Release names its snapshots, else at the time's address, or to a label's address: a time (`YYYYMMDDTHHMMSSZ`, UTC) or a label is chosen there. A deb mirror's dists and components are those it keeps an index of (of a dist it keeps none of, the components its Release names, else those it has directories of; while its listing is being prepared, those it is set to sync). A deb mirror that keeps its syncs as versions is pinned the same way, with apt's setting that asks the mirror for its snapshots ([deb](deb.md#clients-of-a-mirror)) where its Release has a `Label` or an `Origin`, else at the time's address; Make a token puts a token for this repository in them. The key that signs it (its name, the fingerprints signing now, `key.asc`) and, for a public repository, its page for people without an account. |
+| Held for review | Hosted repositories' admins, while an upload is held (`?tab=held`): each held upload with what it brings, who uploaded it, why it is held and when it goes. Its page (`/r/<repository>/held/<id>`) says what each check found and said, the files with Download, and Release… (publishes it as uploaded, then opens the version it made) and Reject… (with an optional reason), each asked first. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | A hosted repository's writers: Upload in a drawer (files dropped or chosen, all in one version, with the format's upload fields, each file said with the version it went into or why it was refused; not for OCI and npm, whose clients publish); More changes… under ⋮, the format's operations (each previewed as a plan before it is applied), Import (deb, files, oci) and Promote into another repository of the format (`?tab=actions` still opens them all). |
 | Syncs | Mirrors (opened first after a failed sync): each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it; the notice follows a running sync and the page shows its end. |
 | Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
-| Packages | Proxies: the packages kept, by name, with their versions, size and last use; pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
+| Packages | Proxies: the packages kept, by name (opening the package's page), with their versions, size and last use; pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
 | Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |
-| Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness and Offline (proxies); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Save changes sends only what changed, and once saved the page's head shows the new description and who can read it; a value refused is said under its field; leaving with changes asks first. |
+| Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness, Cooldown (a proxy of npm, PyPI, Cargo, Go or Maven) and Offline (proxies); Checks before publishing (hosted: the secret scan and what a secret found does, the server's hooks that check each upload and what a failing one does, how long a held upload waits, how many are held now, and Scan for secrets); After publishing (hosted: the hooks told of each new version); Names and replacing (hosted: keeping proxies from fetching names published here and Claim a name…, new names only admins may publish, who may replace a version's file, an OCI repository's tags that never move; names only where the format has them); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Cooldown, the checks, the hooks and the names are shown to the repository's admins alone. Save changes sends only what changed, and once saved the page's head shows the new description and who can read it; a value refused is said under its field; leaving with changes asks first. |
 
 ## The API
 

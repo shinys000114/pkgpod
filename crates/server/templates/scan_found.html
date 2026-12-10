@@ -1,0 +1,39 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# What a scan for secrets found (ScanView `sc`), on its job's page:
+   each file with Redact…, Redact all…, what it did not read. The
+   modals are the package page's (state_modals.html). #}
+<div class="card" id="scan">
+  <div class="card-head"><h2>Secrets in {{ repo }}</h2><span class="hint">{{ sc.read }}</span></div>
+  <div class="card-body">
+  {% if sc.files.is_empty() %}<div class="notice ok" role="status"><p><b>Found no secrets.</b></p></div>{% else %}
+  <div class="notice warn" role="status">
+    <p><b>{{ sc.found }}</b> {% if sc.open.is_empty() %}They are all redacted now.{% else %}They are still served. Redact a file to stop that: it answers 410 everywhere in {{ repo }}, and is kept for admins to look at.{% endif %}</p>
+    {% if sc.can_redact && sc.open.len() > 1 %}<button class="btn small" type="button" data-modal="m-redact-all">{{ sc.all_label }}</button>{% endif %}
+  </div>
+  <div class="table-wrap"><table class="table">
+    <thead><tr><th>File</th><th>What was found</th>{% if sc.can_redact %}<th></th>{% endif %}</tr></thead>
+    <tbody>{% for f in sc.files %}<tr><td><code class="wrap">{{ f.file }}</code>{% if f.redacted %}<span class="sub"><span class="state bad">Redacted</span></span>{% endif %}</td>
+      <td>{% for x in f.found %}{% if !loop.first %}<br>{% endif %}{{ x.what }} <code>{{ x.preview }}</code>{% if !x.inside.is_empty() %} in <code class="wrap">{{ x.inside }}</code>{% endif %}{% if !x.line.is_empty() %}, line {{ x.line }}{% endif %}{% endfor %}</td>
+      {% if sc.can_redact %}<td class="rowmenu">{% if !f.redacted %}<button class="btn small" type="button" data-modal="m-redact" data-fill="{{ f.fill }}">Redact…</button>{% endif %}</td>{% endif %}</tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  {% for p in sc.before %}<div class="greyline">Not read again: <code>{{ p }}</code>, redacted already.</div>{% endfor %}
+  {% for p in sc.incomplete %}<div class="greyline">Not read whole: {{ p }}</div>{% endfor %}
+  {% if !sc.commands.is_empty() %}<details class="more"><summary>Redact them from a terminal instead</summary>
+    <div class="cmd">{{ sc.commands }}</div>
+  </details>{% endif %}
+  </div>
+</div>
+{% if sc.can_redact && !sc.files.is_empty() %}
+{% include "state_modals.html" %}
+<div class="modal" id="m-redact-all" role="dialog" aria-modal="true" aria-labelledby="m-redact-all-h">
+  <form hx-post="/c/r/{{ repo }}/redact" hx-target="#m-redact-all-result">
+    {% for sha in sc.open %}<input type="hidden" name="sha256" value="{{ sha }}">{% endfor %}
+    <h2 id="m-redact-all-h">Redact {{ sc.open.len() }} files?</h2>
+    <p>Every address of {{ repo }} answers 410 for each, in every version that has it. They are kept: admins can download them for a look, and serve them again.</p>
+    <label class="field"><span>Why</span><input class="in" name="reason" value="secret found by repo scan" autocomplete="off"><small>Anyone who asks for one of the files is told this.</small></label>
+    <div id="m-redact-all-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Redact</button></div>
+  </form>
+</div>
+{% endif %}

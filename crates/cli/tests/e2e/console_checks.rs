@@ -430,3 +430,349 @@ fn console_proxy_package_page() {
     let r = lead.get("/r/np/p/nothing-here").send().unwrap();
     assert_eq!(r.status().as_u16(), 404);
 }
+
+/// A repository's settings group the checks before publishing, the
+/// hooks told after, its names and a proxy's cooldown, for its admins
+/// alone; a setting that does nothing in its format is not shown. Two
+/// hooks ticked are both saved; new names only admins may publish are
+/// typed as patterns; Claim a name… claims one.
+#[test]
+fn console_settings_group_checks_names_and_cooldown() {
+    let s = Server::start();
+    s.add_repo("acme npm");
+    s.add_repo("fl files");
+    s.add_repo("np npm proxy upstream=http://127.0.0.1:9/");
+    s.add_repo("fp files proxy upstream=http://127.0.0.1:9/");
+    s.cli(&["hooks", "add", "lc", "--command", "/bin/true"])
+        .unwrap();
+    s.cli(&[
+        "hooks",
+        "add",
+        "ms",
+        "--timeout",
+        "300",
+        "--http",
+        "http://127.0.0.1:9/check",
+    ])
+    .unwrap();
+    s.add_user("reader", &[("*", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let reader = Console::login(&s, "reader", "reader-password");
+
+    let p = boss.text("/r/acme/settings");
+    for want in [
+        "href=\"#s-before\">Checks before publishing</a>",
+        "href=\"#s-after\">After publishing</a>",
+        "href=\"#s-names\">Names and replacing</a>",
+        "<b>Look for secrets in uploads</b>",
+        "<option value=\"quarantine\" selected>hold the upload for review</option>",
+        "<b>lc</b><span>Runs on this server; up to 60 s.</span>",
+        "<b>ms</b><span>Calls an address outside; up to 300 s.</span>",
+        "<option value=\"reject\" selected>refuse the upload</option>",
+        "name=\"held_days\" form=\"set-form\" value=\"14\"",
+        "No uploads are held now.",
+        "hx-post=\"/c/r/acme/scan\"",
+        "<b>Keep proxies from fetching names published here</b>",
+        "data-modal=\"m-claim\">Claim a name…</button>",
+        "New names only admins may publish",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains("href=\"#s-cool\""), "{p}");
+    // Readers see none of it.
+    let r = reader.text("/r/acme/settings");
+    for gone in [
+        "Checks before publishing",
+        "After publishing",
+        "Names and replacing",
+        "scan_verdict",
+        "hooks_before",
+        "hooks_after",
+    ] {
+        assert!(!r.contains(gone), "{gone}: {r}");
+    }
+    // No name keys in files: no names to protect.
+    let f = boss.text("/r/fl/settings");
+    assert!(f.contains("Names and replacing"), "{f}");
+    assert!(
+        !f.contains("name=\"protect_names\"") && !f.contains("name=\"publish_rules\""),
+        "{f}"
+    );
+    assert!(f.contains("<b>Nobody</b><span>A published file never changes.</span>"));
+    // A cooldown where the format's proxies hold versions back.
+    let np = boss.text("/r/np/settings");
+    assert!(np.contains("href=\"#s-cool\">Cooldown</a>"), "{np}");
+    assert!(np.contains("Hold back new versions for"), "{np}");
+    assert!(!np.contains("Checks before publishing"), "{np}");
+    assert!(!boss.text("/r/fp/settings").contains("Cooldown"));
+    assert!(!reader.text("/r/np/settings").contains("Cooldown"));
+
+    // Both hooks ticked; new names as patterns; then none.
+    let show = || s.json(&["repo", "show", "acme"])["settings"].clone();
+    let said = boss.send(
+        "/c/r/acme/settings",
+        &[
+            ("_sparse", "1"),
+            ("hooks_before", ""),
+            ("hooks_before", "lc"),
+            ("hooks_before", "ms"),
+            ("publish_rules", "acme-*, @acme/*"),
+            ("scan_verdict", "reject"),
+        ],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    let now = show();
+    assert_eq!(
+        now["hooks_before"],
+        serde_json::json!(["lc", "ms"]),
+        "{now}"
+    );
+    assert_eq!(
+        now["publish_rules"],
+        serde_json::json!([
+            {"pattern": "acme-*", "role": "admin"},
+            {"pattern": "@acme/*", "role": "admin"}
+        ]),
+        "{now}"
+    );
+    assert_eq!(now["scan_verdict"], "reject");
+    let p = boss.text("/r/acme/settings");
+    assert!(p.contains("value=\"acme-*, @acme/*\""), "{p}");
+    assert!(p.contains("value=\"lc\" form=\"set-form\" checked"), "{p}");
+    let said = boss.send(
+        "/c/r/acme/settings",
+        &[
+            ("_sparse", "1"),
+            ("hooks_before", ""),
+            ("publish_rules", ""),
+        ],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    assert_eq!(show()["hooks_before"], serde_json::json!([]));
+    assert_eq!(show()["publish_rules"], serde_json::json!([]));
+
+    // Claim a name…
+    let said = boss.send("/c/r/acme/names/claim", &[("name", "hello")]);
+    assert!(said.contains("Claimed hello for acme."), "{said}");
+    let said = boss.send("/c/r/acme/names/claim", &[("name", "hello")]);
+    assert!(
+        said.contains("hello is claimed for acme already."),
+        "{said}"
+    );
+    let said = reader.send("/c/r/acme/names/claim", &[("name", "other")]);
+    assert!(said.contains("class=\"error\""), "{said}");
+}
+
+/// Server → Hooks: each hook, what it runs, its time and who runs it;
+/// Add hook and Change… (a command one argument a line, an address and
+/// a secret never shown), Test, and Remove… of one nobody runs. Server
+/// admins alone.
+#[test]
+fn console_server_hooks_page() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.add_user("lead", &[("acme", "admin")]);
+    let boss = Console::admin(&s, "boss");
+    let lead = Console::login(&s, "lead", "lead-password");
+    let pw = admin_password(&s);
+    let hooks = || {
+        call(
+            &s,
+            Method::GET,
+            "/api/v1/hooks",
+            As::User("admin", &pw),
+            Value::Null,
+        )
+        .1
+    };
+
+    let p = boss.text("/admin/server/hooks");
+    assert!(p.contains("aria-current=\"page\">Hooks</a>"), "{p}");
+    assert!(p.contains("No hooks yet."), "{p}");
+    let pass = "echo '{\"result\":\"pass\",\"message\":\"Looks fine.\"}'";
+    let argv = format!("/bin/sh\n-c\n{pass}\n");
+    let (again, said) = changed(
+        &boss,
+        "/c/hooks",
+        &[
+            ("mode", "add"),
+            ("name", "lc"),
+            ("kind", "command"),
+            ("argv", &argv),
+            ("timeout_secs", "60"),
+        ],
+    );
+    assert!(again && said.contains("Added hook lc."), "{said}");
+    let (again, said) = changed(
+        &boss,
+        "/c/hooks",
+        &[
+            ("mode", "add"),
+            ("name", "ms"),
+            ("kind", "http"),
+            ("url", "http://127.0.0.1:9/check"),
+            ("secret", "made-up-secret"),
+            ("timeout_secs", "120"),
+        ],
+    );
+    assert!(again && said.contains("Added hook ms."), "{said}");
+    let h = hooks();
+    let lc = h
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "lc")
+        .unwrap();
+    assert_eq!(
+        lc["argv"],
+        serde_json::json!(["/bin/sh", "-c", pass]),
+        "{h}"
+    );
+    let ms = h
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "ms")
+        .unwrap();
+    assert_eq!(ms["has_secret"], true, "{h}");
+    s.cli(&["repo", "set", "acme", "hooks_before=lc"]).unwrap();
+
+    let p = boss.text("/admin/server/hooks");
+    for want in [
+        "<td class=\"name nowrap\">lc</td><td>A command on this server",
+        "/bin/sh -c echo",
+        "<td class=\"hide-s nowrap\">60 s</td><td class=\"used\"><a href=\"/r/acme?tab=settings\">acme</a></td>",
+        "<button class=\"item\" type=\"button\" disabled>Remove…</button><div class=\"hint\">acme runs it: take it out of acme&#39;s settings first.</div>",
+        "<td class=\"name nowrap\">ms</td><td>An HTTP address, signed",
+        "<span class=\"kind\">Nobody</span>",
+        "data-modal=\"m-hook-rm\"",
+        "hx-post=\"/c/hooks/lc/test\"",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains("made-up-secret"), "{p}");
+
+    // Change…: what is sent changes; an empty secret keeps the one set.
+    let (again, said) = changed(
+        &boss,
+        "/c/hooks",
+        &[
+            ("mode", "change"),
+            ("name", "ms"),
+            ("url", "http://127.0.0.1:9/other"),
+            ("secret", ""),
+            ("timeout_secs", "30"),
+        ],
+    );
+    assert!(again && said.contains("Changed hook ms."), "{said}");
+    let h = hooks();
+    let ms = h
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "ms")
+        .unwrap();
+    assert_eq!(ms["url"], "http://127.0.0.1:9/other", "{h}");
+    assert_eq!(ms["timeout_secs"], 30, "{h}");
+    assert_eq!(ms["has_secret"], true, "{h}");
+
+    // Test.
+    let said = boss.send("/c/hooks/lc/test", &[]);
+    assert!(
+        said.contains(
+            "<b>lc said pass</b> for a sample upload (one file, hello-1.0.0.txt): “Looks fine.”"
+        ),
+        "{said}"
+    );
+
+    // Remove…: refused while a repository runs it.
+    let said = boss.send("/c/hooks/remove", &[("name", "lc")]);
+    assert!(
+        said.contains("class=\"error\"") && said.contains("acme"),
+        "{said}"
+    );
+    let (again, said) = changed(&boss, "/c/hooks/remove", &[("name", "ms")]);
+    assert!(again && said.contains("Removed hook ms."), "{said}");
+    assert_eq!(hooks().as_array().unwrap().len(), 1);
+
+    // A repository's admin is not a server admin.
+    let r = lead.get("/admin/server/hooks").send().unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let said = lead.send("/c/hooks/remove", &[("name", "lc")]);
+    assert!(said.contains("class=\"error\""), "{said}");
+}
+
+/// Scan for secrets: started from a repository's menu, its job's page
+/// says each file a secret is in, what and where, with Redact… and
+/// Redact all…; redacted, it says so.
+#[test]
+fn console_scan_finds_secrets_and_redacts() {
+    let s = Server::start();
+    s.add_repo("acme files scan_secrets=false visibility=public");
+    let token = format!("{}{}", ["gl", "pat", "-"].concat(), "x1-_".repeat(5));
+    let one = format!("settings\ntoken: {token}\n");
+    let two = format!("more\n\nkey: {token}\n");
+    s.upload_text("acme", "hello/1.0.0/hello.txt", &one);
+    s.upload_text("acme", "hello/2.0.0/hello.txt", &two);
+    s.upload_text("acme", "plain/1.0.0/plain.txt", "nothing here");
+    s.add_user("reader", &[("acme", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let reader = Console::login(&s, "reader", "reader-password");
+
+    let home = boss.text("/r/acme");
+    assert!(
+        home.contains("hx-post=\"/c/r/acme/scan\" hx-swap=\"none\">Scan for secrets</button>"),
+        "{home}"
+    );
+    assert!(!reader.text("/r/acme").contains("Scan for secrets"));
+    s.pkgpod("repo scan acme --wait");
+    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
+    let p = boss.text(&format!("/jobs/{job}"));
+    for want in [
+        "<h2>Secrets in acme</h2>",
+        "Read 4 versions, v1 to v4: 3 files, and 3 files inside them. The scan changes nothing.",
+        "<b>Found 2 secrets in 2 files.</b> They are still served.",
+        "data-modal=\"m-redact-all\">Redact both files…</button>",
+        "<code class=\"wrap\">hello/1.0.0/hello.txt</code>",
+        "GitLab token <code>glpa",
+        ", line 2",
+        ", line 3",
+        "data-modal=\"m-redact\"",
+        "secret found by repo scan: gitlab-token",
+        "Redact them from a terminal instead",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains(&token), "{p}");
+    let r = reader.get(&format!("/jobs/{job}")).send().unwrap();
+    let rp = r.text().unwrap();
+    assert!(!rp.contains("Secrets in acme"), "{rp}");
+
+    // Redact all…: both, then said so.
+    let (s1, s2) = (sha_of(&one), sha_of(&two));
+    let (again, said) = changed(
+        &boss,
+        "/c/r/acme/redact",
+        &[
+            ("sha256", &s1),
+            ("sha256", &s2),
+            ("reason", "secret found by repo scan"),
+        ],
+    );
+    assert!(again && said.contains("Redacted 2 files."), "{said}");
+    let p = boss.text(&format!("/jobs/{job}"));
+    assert!(p.contains("They are all redacted now."), "{p}");
+    assert!(!p.contains("Redact both files…"), "{p}");
+    assert_eq!(get(&s.url("/acme/hello/1.0.0/hello.txt"), None).0, 410);
+
+    // Started from the menu: its job's page next.
+    let r = boss.post("/c/r/acme/scan").send().unwrap();
+    let to = r.headers()["hx-redirect"].to_str().unwrap().to_string();
+    assert!(
+        to.starts_with("/jobs/") && to != format!("/jobs/{job}"),
+        "{to}"
+    );
+    let r = reader.post("/c/r/acme/scan").send().unwrap();
+    let t = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    assert!(t.contains("Not started"), "{t}");
+}

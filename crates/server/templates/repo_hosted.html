@@ -18,6 +18,7 @@
     {% if x.can_write || !h.public_url.is_empty() %}<button class="btn icon" type="button" data-pop="pop-r-more" aria-label="More actions" aria-haspopup="true" aria-expanded="false">⋮</button>
     <div class="pop" id="pop-r-more" hidden>
       {% if x.can_write %}<button class="item" type="button" data-drawer="d-more">More changes…</button>{% endif %}
+      {% if x.can_admin && x.version > 0 %}<button class="item" type="button" hx-post="/c/r/{{ h.name }}/scan" hx-swap="none">Scan for secrets</button>{% endif %}
       {% if !h.public_url.is_empty() %}<a href="{{ h.public_url }}">Public page</a>{% endif %}
     </div>{% endif %}
   </div>

@@ -1408,3 +1408,28 @@ ul.plain-list a { overflow-wrap: anywhere; }
 /* A path in a table that may be long (a held upload's, a finding's
    inside archives): broken anywhere rather than past the cell. */
 .table code.wrap { word-break: break-all; }
+/* Claim a name… under its switch, in line with the switch's words. */
+.set-claim { margin: 8px 0 0 46px; }
+/* Server → Hooks: its head beside the section's, what a test said
+   under the list. */
+.srv-main > .head { margin-bottom: 12px; }
+.srv-main #hook-test:not(:empty) { margin-top: 14px; }
+/* A switch among the settings is laid out as the kit's switch is (the
+   rule for a field's label had made it a block). */
+.set-page .set-f > label.switch { display: flex; }
+/* The hook drawer's fields, a gap between them. */
+#d-hook .field { margin-bottom: 14px; }
+#d-hook textarea.in { height: auto; padding: 8px 11px; }
+/* A row's menu (a package's versions, the server's hooks): its buttons
+   on one line, its pop under them on the right, as .head .acts places
+   one. Server → Hooks' Used by wraps between names, not inside one. */
+.rowmenu { position: relative; text-align: right; white-space: nowrap; }
+.rowmenu .pop { right: 0; top: 34px; text-align: left; white-space: normal; }
+.table:has(.rowmenu .pop:not([hidden])) { overflow: visible; }
+#hooks-t td.used { overflow-wrap: normal; }
+/* A modal's field spans the modal. */
+.modal .in { max-width: none; }
+/* A package's Versions: a size on one line. A scan's files under what
+   it found. */
+#pp-versions td.num { white-space: nowrap; }
+#scan .table-wrap { margin-top: 14px; }
