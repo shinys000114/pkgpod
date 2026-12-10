@@ -72,6 +72,11 @@ scripts see (each is described below):
   before apart as `files` (a mirror's: the pool files its last good
   sync counted). `GET /api/v1/schedules` gives each mirror's last good
   sync's end as `synced`.
+- `GET /api/v1/search` finds through groups as the console does: what
+  a member has that the caller may not read itself is the group's
+  (`repo` the group, the member not named), `kind=group` and
+  `repo=<group>` give each member's finds as the group's, and a member
+  pinned at a label is searched as of that label.
 - `/metrics`' `pkgpod_repository_packages` counts package names, as a
   status does, and none for a mirror or a group;
   `pkgpod_repository_files` counts the files. A sync job's tree figures
@@ -692,9 +697,10 @@ four ways to start instead.
 
 Each repository has one page by its kind. Its head says what it is (a
 hosted one's description, what a mirror copies and how often, what a
-proxy caches, which repositories a group reads) and who may install
-from it; How to install, Upload and More changes… (the format's
-operations, import, promote) open in drawers. How to install has the
+proxy caches, which repositories a group reads and which of those you
+see are failing) and who may install from it; How to install, Upload
+and More changes… (the format's operations, import, promote) open in
+drawers, each named by its heading. How to install has the
 commands first, then a token where uploads or a repository that is not
 public need one, never as the primary button. Its tabs: Packages
 (Files for a files repository), with a selection to copy to another
@@ -755,7 +761,9 @@ Search lists a package name once with where it is found, filtered by
 format, kind and repository (`GET /api/v1/search` takes `format=` and
 `kind=`), goes to the file a sha256 names, and finds the deb packages
 that hold a path; who reads a group finds what its members have, in the
-group, also of a member they may not read themselves (not named).
+group, also of a member they may not read themselves (not named), and a
+member pinned at a label as of that label; only what can be shown
+counts to its limit.
 Activity (`/activity`) has what runs now, what comes in the next 24
 hours and what happened, by repository, kind and who; others than server
 admins see only the repositories they read, and no sign-ins, people or
@@ -763,7 +771,9 @@ server settings; it reads what was done to the repositories they change
 at once, the newest 400 rows. People (`/people`) lists people, teams and
 tokens, each with what it can do in each repository and why, in one
 clause (a token for paths of a files repository uploads there: Upload to
-monthly/; one that may upload reads a proxy, which is read only); it
+monthly/; one that may upload reads a proxy or a mirror, and is told
+what more it may do there: pin, evict and fetch a proxy's files, sync a
+mirror now or stop a sync, label a versioned mirror's versions); it
 invites, makes a token (shown once), takes server admin away by a quiet
 Remove…, and lets team admins manage their teams; a token deleted is
 audited as its owner's, an admin's delete of another's too. Server is in
@@ -802,8 +812,8 @@ page can set in its place.
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
 --export-secret-keys --armor` writes them, with their passphrase; a
-key without one whose elliptic-curve secret gpg wrote zero-padded, as
-it does one key in 256 or so, is read too) and
+key whose elliptic-curve secret gpg wrote zero-padded, as it does one
+key in 256 or so, is read too, with its passphrase or without one) and
 kept in `<data_dir>/keys`; signing (InRelease, Release.gpg,
 repomd.xml.asc, pacman signatures) and checking upstream signatures run
 in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
