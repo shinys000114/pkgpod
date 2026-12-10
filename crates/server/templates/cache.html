@@ -13,7 +13,7 @@
     <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all"></th>{% endif %}<th>{% if files %}File{% else %}Package{% endif %}</th>{% if !files %}<th>Versions kept</th>{% endif %}<th class="num hide-s">Size</th><th class="nowrap">Last used</th></tr></thead>
     <tbody>{% for p in pkgs %}<tr>
       {% if can_write %}<td><input type="checkbox" name="path" value="{{ p.paths }}" aria-label="Choose {{ p.name }}"></td>{% endif %}
-      <td class="name">{% for x in crate::console::tree::name_parts(p.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
+      <td class="name">{% if !p.href.is_empty() %}<a class="name" href="{{ p.href }}">{% endif %}{% for x in crate::console::tree::name_parts(p.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}{% if !p.href.is_empty() %}</a>{% endif %}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
       {% if !files %}<td>{% for (shown, whole) in p.versions %}{% if whole.is_empty() %}{{ shown }}{% else %}<span class="mono" title="{{ whole }}">{{ shown }}</span>{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% if p.more > 0 %} and {{ p.more }} more{% endif %}</td>{% endif %}<td class="num hide-s">{{ p.size }}</td><td class="nowrap">{{ p.used }}</td>
     </tr>{% endfor %}</tbody>
   </table>

@@ -1475,4 +1475,39 @@
       .catch(function () {});
   }
   document.addEventListener("pkgpod-saved", gHeadAgain);
+
+  // == P9c lane c: supply chain ==
+
+  // A modal asked about one row (a version's state, a file to redact):
+  // the button that opens it names, in its data-fill (JSON), the
+  // values of the modal's inputs of those names and of its
+  // [data-what=KEY] words; of the modal's blocks [data-for], the one
+  // its "for" names shows. What the modal said last is cleared. Run
+  // before the kit opens the modal (a capturing listener).
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest("[data-modal][data-fill]");
+    if (!b) return;
+    var m = document.getElementById(b.getAttribute("data-modal"));
+    if (!m) return;
+    var vals = {};
+    try {
+      vals = JSON.parse(b.getAttribute("data-fill")) || {};
+    } catch (e) {
+      vals = {};
+    }
+    Object.keys(vals).forEach(function (k) {
+      m.querySelectorAll("[data-what]").forEach(function (el) {
+        if (el.getAttribute("data-what") === k) el.textContent = vals[k];
+      });
+      m.querySelectorAll("input").forEach(function (el) {
+        if (el.name === k) el.value = vals[k];
+      });
+    });
+    m.querySelectorAll("[data-for]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-for") !== vals["for"];
+    });
+    m.querySelectorAll("[data-result]").forEach(function (el) {
+      el.replaceChildren();
+    });
+  }, true);
 })();

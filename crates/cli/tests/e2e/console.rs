@@ -266,6 +266,14 @@ fn console_changes_need_their_rights() {
         .iter()
         .map(|h| h["id"].as_i64().unwrap())
         .collect();
+    // A version to hide and a file to redact.
+    s.add_repo("sr files");
+    s.upload_text("sr", "p/1.0/p.txt", "p one");
+    let p_sha: String = {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(b"p one");
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    };
     for (u, role) in [("reader", "read"), ("writer", "write"), ("lead", "admin")] {
         s.add_user(u, &[("*", role)]);
     }
@@ -451,6 +459,13 @@ fn console_changes_need_their_rights() {
             "Rejected",
         )
         .form("reason=not-ours"),
+        // Versions' states and redactions, by the repository's admins.
+        ch(RepoAdmin, "/c/r/:repo=sr/states", "Hid p.txt 1.0")
+            .form("name=p.txt version=1.0 state=hidden reason=old"),
+        ch(RepoAdmin, "/c/r/:repo=sr/redact", "Redacted p")
+            .form(&format!("sha256={p_sha} what=p reason=leaked")),
+        ch(RepoAdmin, "/c/r/:repo=sr/unredact", "Serving p again")
+            .form(&format!("sha256={p_sha} what=p")),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -574,7 +589,8 @@ fn console_links_lead_to_pages_there() {
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
     s.add_repo(&format!("px files proxy upstream={dead}"));
     s.add_repo("py pypi");
-    // P9c lane c: an upload held for review.
+    // P9c lane c: a version hidden, an upload held for review.
+    s.pkgpod("state fl tool.tar.gz@1.0 hidden --reason old");
     s.add_repo("hd files");
     crate::held::hold_uploads(&s, "hd");
     s.upload_text("hd", "h/1/h.txt", "h one");

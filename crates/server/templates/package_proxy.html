@@ -1,0 +1,52 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A proxy's package page (ProxyPackagePage): its versions, each one's
+   state and when it was first seen upstream (when its cooldown lets it
+   through), and the files kept; its admins' menus change them. #}
+{% extends "base.html" %}
+{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
+{% block main %}
+<div class="head">
+  <div>
+    <h1>{{ name }} <span class="fmt fmt-{{ format }}">{{ format_title }}</span></h1>
+    <p class="what">{{ repo }} fetches it from its upstream when someone asks.</p>
+    <p class="meta">{{ meta }}</p>
+  </div>
+  <div class="acts">
+    <button class="btn primary" type="button" data-drawer="d-install">Install</button>
+  </div>
+</div>
+{# Why is a version not served? Lane x's explain API
+   (GET /api/v1/repos/{repo}/explain) fills this spot after
+   integration: nothing is drawn here until then. #}
+<p class="empty-hint">First time on this machine? <a href="/r/{{ repo }}?tab=use" data-drawer="d-install">Set up {{ repo }} →</a></p>
+<nav class="tabs r-panels" role="tablist" aria-label="{{ name }}">
+  <button role="tab" type="button" aria-selected="true" aria-controls="pp-versions">Versions <small>{{ rows.len() }}</small></button>
+  <button role="tab" type="button" aria-selected="false" aria-controls="pp-kept">Files kept <small>{{ files.len() }}</small></button>
+</nav>
+<section id="pp-versions" role="tabpanel" data-panel>
+  {% if rows.is_empty() %}<p class="empty-hint">No version of {{ name }} is known here yet.</p>{% else %}
+  <table class="table">
+    <thead><tr><th>Version</th><th>State</th>{% if seen_upstream %}<th>First seen</th>{% endif %}{% if cooling %}<th>Opens</th>{% endif %}{% if can_admin %}<th></th>{% endif %}</tr></thead>
+    <tbody>{% for r in rows %}<tr><td><code>{{ r.version }}</code></td><td>{% if r.badges.is_empty() %}<span class="state ok">Available</span>{% endif %}{% for b in r.badges %}<span class="state {{ b.class }}">{{ b.word }}</span><span class="sub">{{ b.said }}{% if !b.reason.is_empty() %}<br>{{ b.reason }}{% endif %}{% if !b.who.is_empty() %} {{ b.who }}{% endif %}</span>{% endfor %}</td>{% if seen_upstream %}<td>{{ r.seen }}{% if !r.seen_at.is_empty() %}<span class="sub">{{ r.seen_at }}</span>{% endif %}</td>{% endif %}{% if cooling %}<td>{{ r.opens }}{% if !r.opens_at.is_empty() %}<span class="sub">{{ r.opens_at }}</span>{% endif %}</td>{% endif %}{% if can_admin %}<td class="rowmenu">{% if !r.menu.is_empty() %}<button class="btn small icon" type="button" data-pop="pm-{{ loop.index }}" aria-label="Change the state of {{ r.version }}" aria-haspopup="true" aria-expanded="false">⋮</button><div class="pop" id="pm-{{ loop.index }}" hidden>{% for m in r.menu %}<button class="item" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endfor %}</div>{% endif %}</td>{% endif %}</tr>{% endfor %}</tbody>
+  </table>
+  {% if seen_upstream %}<p class="empty-hint">First seen is when {{ repo }} first found the version upstream. A cooldown counts from the upstream's publish time where it gives one, else from then.</p>{% endif %}
+  {% endif %}
+</section>
+<section id="pp-kept" role="tabpanel" data-panel hidden>
+  {% if files.is_empty() %}<p class="empty-hint">No file of {{ name }} is kept: nobody has installed it through {{ repo }} yet.</p>{% else %}
+  <table class="table">
+    <thead><tr><th>File</th><th class="hide-s">Size</th><th>sha256</th>{% if can_admin %}<th></th>{% endif %}</tr></thead>
+    <tbody>{% for f in files %}<tr><td><code class="wrap">{{ f.path }}</code>{% for b in f.badges %}<span class="sub"><span class="state {{ b.class }}">{{ b.word }}</span> {{ b.said }}{% if !b.reason.is_empty() %} {{ b.reason }}{% endif %}{% if !b.who.is_empty() %}, by {{ b.who }}{% endif %}</span>{% endfor %}</td><td class="hide-s">{{ f.size }}</td><td>{% if !f.sha.is_empty() %}<code title="{{ f.sha }}">{{ f.sha_short }}</code>{% endif %}</td>{% if can_admin %}<td class="rowmenu">{% if !f.look.is_empty() %}<a class="btn small" href="{{ f.look }}" download>Download for a look</a> {% endif %}{% for m in f.menu %}<button class="btn small" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endfor %}</td>{% endif %}</tr>{% endfor %}</tbody>
+  </table>{% endif %}
+</section>
+
+<div id="tab" hidden></div>
+<aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="Install from {{ repo }}" data-src="/r/{{ repo }}/use">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <h2>Install from {{ repo }}</h2>
+  <p class="lead">Set the repository up once on each machine; then install {{ name }} as you would from its upstream.</p>
+  <div data-body><p class="empty">Loading…</p></div>
+</aside>
+{% if can_admin %}{% include "state_modals.html" %}{% endif %}
+{% endblock %}

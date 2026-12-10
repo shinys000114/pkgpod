@@ -1,0 +1,37 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# The modals a package page's menus open, to the repository's admins:
+   a version's state, a file's redaction. The button that opens one
+   fills it (its data-fill: app.js, lane c); of the blocks [data-for],
+   the one it names shows. #}
+<div class="modal" id="m-state" role="dialog" aria-modal="true" aria-labelledby="m-state-h">
+  <form hx-post="/c/r/{{ repo }}/states" hx-target="#m-state-result">
+    <input type="hidden" name="name"><input type="hidden" name="version"><input type="hidden" name="state">
+    <div id="m-state-h">
+      <div data-for="hidden"><h2>Hide <span data-what="what"></span>?</h2><p>It is left out of the index, so installs that do not name a version take another one. Its files are still served.</p></div>
+      <div data-for="quarantined" hidden><h2>Quarantine <span data-what="what"></span>?</h2><p>It is left out of the index, and its files are refused (403) with the reason below.</p></div>
+      <div data-for="available" hidden><h2>Make <span data-what="what"></span> available?</h2><p>It is in the index again, and its files are served.</p></div>
+    </div>
+    <label class="field"><span>Why</span><input class="in" name="reason" autocomplete="off"><small data-for="hidden">Admins see it here and in the activity log.</small><small data-for="quarantined" hidden>Anyone who asks for its files is told this.</small><small data-for="available" hidden>Kept in the activity log.</small></label>
+    <div id="m-state-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit"><span data-for="hidden">Hide</span><span data-for="quarantined" hidden>Quarantine</span><span data-for="available" hidden>Make available</span></button></div>
+  </form>
+</div>
+<div class="modal" id="m-redact" role="dialog" aria-modal="true" aria-labelledby="m-redact-h">
+  <form hx-post="/c/r/{{ repo }}/redact" hx-target="#m-redact-result">
+    <input type="hidden" name="sha256"><input type="hidden" name="what">
+    <h2 id="m-redact-h">Redact <span data-what="what"></span>?</h2>
+    <p>Every address of {{ repo }} answers 410 for it, in every version that has it. It is kept: admins can download it for a look, and serve it again.</p>
+    <label class="field"><span>Why</span><input class="in" name="reason" autocomplete="off"><small>Anyone who asks for the file is told this.</small></label>
+    <div id="m-redact-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Redact</button></div>
+  </form>
+</div>
+<div class="modal" id="m-unredact" role="dialog" aria-modal="true" aria-labelledby="m-unredact-h">
+  <form hx-post="/c/r/{{ repo }}/unredact" hx-target="#m-unredact-result">
+    <input type="hidden" name="sha256"><input type="hidden" name="what">
+    <h2 id="m-unredact-h">Serve <span data-what="what"></span> again?</h2>
+    <p>Every address of {{ repo }} serves it again, in every version that has it. This is kept in the activity log.</p>
+    <div id="m-unredact-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Serve again</button></div>
+  </form>
+</div>

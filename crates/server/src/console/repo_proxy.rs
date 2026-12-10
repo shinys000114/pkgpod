@@ -223,6 +223,8 @@ pub(crate) struct CachePart {
 /// A package it keeps files of.
 pub(crate) struct CachePkg {
     pub(crate) name: String,
+    /// Its package page (empty: its files name no package).
+    pub(crate) href: String,
     /// Its versions kept, tags before digests, as shown (a digest
     /// shortened, `sha256:1db32a7…`) and whole (empty: as shown); the
     /// first [`SHOWN_VERSIONS`] where more are kept.
@@ -257,9 +259,10 @@ const SHOWN_VERSIONS: usize = 5;
 
 /// The packages cache rows `rows` keep files of, by name (a file of
 /// none, by its path), the most recently used first, at `now`.
-fn packages_of(rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<CachePkg> {
+fn packages_of(repo: &str, rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<CachePkg> {
     struct P {
         name: String,
+        named: bool,
         versions: Vec<String>,
         size: u64,
         used: i64,
@@ -279,6 +282,7 @@ fn packages_of(rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<Cache
             Some(i) => i,
             None => {
                 out.push(P {
+                    named: !c.name.is_empty(),
                     name,
                     versions: vec![],
                     size: 0,
@@ -318,6 +322,10 @@ fn packages_of(rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) -> Vec<Cache
                 })
                 .collect();
             CachePkg {
+                href: match p.named {
+                    true => pkg_href(repo, &p.name),
+                    false => String::new(),
+                },
                 name: p.name,
                 versions,
                 more,
@@ -369,7 +377,7 @@ pub(crate) fn cache_view(
         },
         can_write: crate::serving::role(app, &v.caller, &r) >= Some(Role::Write),
         total: crate::serving::human(files),
-        pkgs: packages_of(rows, pkgpod_base::now()),
+        pkgs: packages_of(&repo, rows, pkgpod_base::now()),
         files: r.format == "files",
         repo,
         q,
@@ -578,7 +586,7 @@ mod tests {
             row("f/acme-1.0.tar.gz", CacheKind::File, "acme", "1.0", 20),
             row("loose.bin", CacheKind::File, "", "", 5),
         ];
-        let p = packages_of(rows, 100);
+        let p = packages_of("px", rows, 100);
         let names: Vec<&str> = p.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["hello", "acme", "loose.bin"]);
         let words = |p: &CachePkg| -> Vec<(String, String)> { p.versions.clone() };
@@ -597,7 +605,7 @@ mod tests {
             .iter()
             .map(|v| row("m", CacheKind::File, "library/alpine", v, 1))
             .collect();
-        let p = packages_of(rows.clone(), 100);
+        let p = packages_of("px", rows.clone(), 100);
         let shown: Vec<&str> = p[0].versions.iter().map(|v| v.0.as_str()).collect();
         assert_eq!(
             shown,
@@ -607,7 +615,7 @@ mod tests {
         for v in ["1", "2", "3"] {
             rows.push(row("m", CacheKind::File, "library/alpine", v, 1));
         }
-        let p = packages_of(rows, 100);
+        let p = packages_of("px", rows, 100);
         assert_eq!((p[0].versions.len(), p[0].more), (5, 2));
     }
 }

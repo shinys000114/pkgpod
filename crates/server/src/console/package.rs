@@ -47,6 +47,26 @@ pub struct PkgVersionRow {
     pub served: String,
     /// When it came, roughly (`2 days ago`).
     pub ago: String,
+    /// Its version's state and its file's (none: available), as anyone
+    /// who reads the repository sees them.
+    pub badges: Vec<states::Badge>,
+    /// Its version is quarantined: its file is refused (no download).
+    pub refused: bool,
+    /// Its file is redacted: where its admins download it for a look
+    /// (empty: not an admin, or not redacted).
+    pub redacted: bool,
+    pub look: String,
+    /// What its repository's admins may do to it (empty: not an admin).
+    pub menu: Vec<states::MenuItem>,
+}
+
+/// An upload of this package held for review, a row of its Versions
+/// tab (its repository's admins').
+pub struct HeldVersion {
+    pub version: String,
+    pub id: i64,
+    pub why: String,
+    pub by: String,
 }
 
 /// The same name in another repository the viewer reads.
@@ -158,6 +178,10 @@ pub(crate) struct PackagePage {
     pub(crate) current: i64,
     /// What its rows are called (one, more).
     pub(crate) noun: (&'static str, &'static str),
+    /// The viewer administers the repository: who set a state and when,
+    /// the menus that change them, its uploads held for review.
+    pub(crate) can_admin: bool,
+    pub(crate) held: Vec<HeldVersion>,
 }
 
 #[derive(Deserialize, Default)]
@@ -341,13 +365,22 @@ pub(crate) async fn package_page(
     let s = v.shell("repos").await;
     let host = host_of(&headers);
     let (app2, caller) = (app.clone(), v.caller.clone());
-    let res =
-        tokio::task::spawn_blocking(move || package_of(&app2, &caller, &repo, &name, &q.v, &host))
-            .await
-            .map_err(|_| Error::Invalid(panicked()))
-            .and_then(|x| x);
+    let res = tokio::task::spawn_blocking(move || {
+        let r = app2.repo_for(&caller, &repo, Role::Read)?;
+        if r.kind == Kind::Proxy {
+            return proxy_package_of(&app2, &caller, &r, &name).map(Err);
+        }
+        package_of(&app2, &caller, &repo, &name, &q.v, &host).map(Ok)
+    })
+    .await
+    .map_err(|_| Error::Invalid(panicked()))
+    .and_then(|x| x);
     match res {
-        Ok(mut p) => {
+        Ok(Ok(mut p)) => {
+            p.s = s;
+            render(&p)
+        }
+        Ok(Err(mut p)) => {
             p.s = s;
             render(&p)
         }
@@ -370,6 +403,16 @@ fn package_of(
     if r.kind != Kind::Hosted {
         return Err(nothing());
     }
+    let role = crate::serving::role(app, caller, &r);
+    let admin = role >= Some(Role::Admin);
+    let (states, state_rows) = states::states_of(app, &r, admin)?;
+    let redactions: HashMap<pkgpod_base::Digest, pkgpod_engine::Redaction> = app
+        .engine
+        .redactions(r.id)?
+        .into_iter()
+        .map(|x| (x.sha256, x))
+        .collect();
+    let state_of = |v: &str| states.get(&(name.to_string(), v.to_string()));
     let objects = app.engine.objects();
     let cur = app.engine.current(&r)?.ok_or_else(nothing)?;
     let files = named(app, name, &[r.id])?;
@@ -411,6 +454,9 @@ fn package_of(
                 .collect();
             if i == 0 && versions.len() > 1 {
                 at.push("newest".into());
+            }
+            if let Some((st, _)) = state_of(v) {
+                at.push(st.as_str().into());
             }
             let words = if at.is_empty() {
                 v.clone()
@@ -477,7 +523,41 @@ fn package_of(
             }
             _ => f.path.clone(),
         };
+        // Its state, its file's; what its admins may do to them.
+        let st = state_of(&f.version);
+        let mut badges = Vec::new();
+        if let Some(st) = st {
+            let row = state_rows
+                .iter()
+                .find(|x| x.name == name && x.version == f.version);
+            badges.push(states::state_badge(st, row, admin, now));
+        }
+        let red = blob.as_ref().and_then(|(sha, _)| redactions.get(sha));
+        if let Some(x) = red {
+            badges.push(states::redacted_badge(x, admin, now));
+        }
+        let mut menu = Vec::new();
+        let mut look = String::new();
+        if admin {
+            let what = format!("{name} {}", f.version);
+            menu = states::state_items(name, &f.version, &what, st.map(|x| x.0));
+            if let Some((sha, _)) = &blob {
+                let file = match files_repo {
+                    true => f.path.clone(),
+                    false => format!("the file of {what}"),
+                };
+                menu.push(states::file_item(&sha.hex(), &file, red.is_some()));
+                if red.is_some() {
+                    look = states::look_href(&r.name, &sha.hex());
+                }
+            }
+        }
         rows.push(PkgVersionRow {
+            badges,
+            refused: matches!(st, Some((pkgpod_engine::State::Quarantined, _))),
+            redacted: red.is_some(),
+            look,
+            menu,
             release,
             arch,
             sha: blob.as_ref().map(|(sha, _)| sha.hex()).unwrap_or_default(),
@@ -561,9 +641,25 @@ fn package_of(
         paths: Vec::new(),
         current: cur.seq,
         noun: removed_noun(&r.format),
+        can_admin: admin,
+        held: Vec::new(),
     };
+    // Its uploads held for review, to the repository's admins.
+    if admin {
+        for h in app.engine.held_changes(r.id)? {
+            for (n, v) in &h.items {
+                if n == name {
+                    page.held.push(HeldVersion {
+                        version: v.clone(),
+                        id: h.id,
+                        why: why_held(&h),
+                        by: format!("{}, {}", h.actor, since(h.created, now)),
+                    });
+                }
+            }
+        }
+    }
     // What the viewer may do with it: copy it, remove it.
-    let role = crate::serving::role(app, caller, &r);
     page.can_write = role >= Some(Role::Write);
     if page.can_write {
         page.others = app

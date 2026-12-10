@@ -22,6 +22,9 @@
     </div>{% endif %}
   </div>
 </div>
+{# Why is this version not served? Lane x's explain API
+   (GET /api/v1/repos/{repo}/explain) fills this spot after
+   integration: nothing is drawn here until then. #}
 {% if !install.is_empty() %}<div class="cmd r-install"><span class="copy-src">{{ install }}</span><button class="copy" type="button">Copy</button></div>{% endif %}
 <p class="empty-hint">First time on this machine? <a href="/r/{{ repo }}?tab=use" data-drawer="d-install">Set up {{ repo }} →</a></p>
 <nav class="tabs r-panels" role="tablist" aria-label="{{ name }}">
@@ -32,8 +35,9 @@
 <section id="pp-files" role="tabpanel" data-panel>
   <table class="table">
     <thead><tr><th>File</th><th class="hide-s">Size</th><th>sha256</th><th></th></tr></thead>
-    <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td><a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a></td></tr>{% endif %}{% endfor %}</tbody>
+    <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}{% for b in r.badges %}<span class="sub"><span class="state {{ b.class }}">{{ b.word }}</span> {{ b.said }}{% if !b.reason.is_empty() %} {{ b.reason }}{% endif %}{% if !b.who.is_empty() %}, by {{ b.who }}{% endif %}</span>{% endfor %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td class="rowmenu">{% if r.redacted %}{% if !r.look.is_empty() %}<a class="btn small" href="{{ r.look }}" download>Download for a look</a>{% endif %}{% else if !r.refused %}<a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a>{% endif %}{% for m in r.menu %}{% if m.file %} <button class="btn small" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endif %}{% endfor %}</td></tr>{% endif %}{% endfor %}</tbody>
   </table>
+  {% if can_admin %}<p class="empty-hint">A redacted file is kept: admins of {{ repo }} can download it for a look, and each download is in the activity log.</p>{% endif %}
   <dl class="dl">
     {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
     <dt>Downloads</dt><dd>{{ downloads }} in 30 days</dd>
@@ -72,9 +76,10 @@
 </section>
 <section id="pp-versions" role="tabpanel" data-panel hidden>
   <table class="table">
-    <thead><tr><th>Version</th><th>{% if format == "deb" || format == "rpm" %}Release{% else %}Where{% endif %}</th>{% if format == "deb" || format == "rpm" %}<th class="hide-s">Arch</th>{% endif %}<th>Added</th><th class="num hide-s">Size</th><th class="num">Downloads, 30 days</th></tr></thead>
-    <tbody>{% for r in rows %}<tr{% if r.shown %} class="on"{% endif %}><td><a href="{{ href }}?v={{ r.version|urlencode }}"><code>{{ r.version }}</code></a></td><td>{% if format == "deb" || format == "rpm" %}{{ r.release }}{% else %}<span class="kind">{{ r.place }}</span>{% endif %}</td>{% if format == "deb" || format == "rpm" %}<td class="hide-s">{{ r.arch }}</td>{% endif %}<td title="{{ r.added }}">{% if let Some(n) = r.seq %}<a href="/r/{{ repo }}?tab=versions&amp;v={{ n }}">v{{ n }}</a>, {% endif %}{{ r.ago }}{% if !r.actor.is_empty() %} by {{ r.actor }}{% endif %}</td><td class="num hide-s">{{ r.size }}</td><td class="num">{{ r.downloads }}</td></tr>{% endfor %}</tbody>
+    <thead><tr><th>Version</th><th>State</th><th class="hide-s">{% if format == "deb" || format == "rpm" %}Release{% else %}Where{% endif %}</th>{% if format == "deb" || format == "rpm" %}<th class="hide-s">Arch</th>{% endif %}<th>Added</th><th class="num hide-s">Size</th><th class="num">Downloads, 30 days</th>{% if can_admin %}<th></th>{% endif %}</tr></thead>
+    <tbody>{% for h in held %}<tr><td><code>{{ h.version }}</code></td><td><span class="state warn">Held for review</span><span class="sub">Not published. {{ h.why }}</span></td><td class="hide-s"></td>{% if format == "deb" || format == "rpm" %}<td class="hide-s"></td>{% endif %}<td>{{ h.by }}</td><td class="num hide-s"></td><td class="num"></td><td class="rowmenu"><a class="btn small" href="/r/{{ repo }}/held/{{ h.id }}">Review</a></td></tr>{% endfor %}{% for r in rows %}<tr{% if r.shown %} class="on"{% endif %}><td><a href="{{ href }}?v={{ r.version|urlencode }}"><code>{{ r.version }}</code></a></td><td>{% if r.badges.is_empty() %}<span class="state ok">Available</span>{% endif %}{% for b in r.badges %}<span class="state {{ b.class }}">{{ b.word }}</span><span class="sub">{{ b.said }}{% if !b.reason.is_empty() %}<br>{{ b.reason }}{% endif %}{% if !b.who.is_empty() %} {{ b.who }}{% endif %}</span>{% endfor %}</td><td class="hide-s">{% if format == "deb" || format == "rpm" %}{{ r.release }}{% else %}<span class="kind">{{ r.place }}</span>{% endif %}</td>{% if format == "deb" || format == "rpm" %}<td class="hide-s">{{ r.arch }}</td>{% endif %}<td title="{{ r.added }}">{% if let Some(n) = r.seq %}<a href="/r/{{ repo }}?tab=versions&amp;v={{ n }}">v{{ n }}</a>, {% endif %}{{ r.ago }}{% if !r.actor.is_empty() %} by {{ r.actor }}{% endif %}</td><td class="num hide-s">{{ r.size }}</td><td class="num">{{ r.downloads }}</td>{% if can_admin %}<td class="rowmenu">{% if !r.menu.is_empty() %}<button class="btn small icon" type="button" data-pop="pm-{{ loop.index }}" aria-label="Change the state of {{ r.version }}" aria-haspopup="true" aria-expanded="false">⋮</button><div class="pop" id="pm-{{ loop.index }}" hidden>{% for m in r.menu %}{% if m.file %}<hr>{% endif %}<button class="item" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endfor %}</div>{% endif %}</td>{% endif %}</tr>{% endfor %}</tbody>
   </table>
+  <p class="empty-hint">Added is when the version first came here; hiding or quarantining it later does not change it.</p>
 </section>
 <section id="pp-also" role="tabpanel" data-panel hidden>
   {% if also.is_empty() %}<p class="empty-hint">No other repository you may read has {{ name }}.</p>{% else %}
@@ -91,6 +96,7 @@
   <p class="lead">Set the repository up once on each machine; then the line above installs {{ name }}.</p>
   <div data-body><p class="empty">Loading…</p></div>
 </aside>
+{% if can_admin %}{% include "state_modals.html" %}{% endif %}
 {% if can_write && !paths.is_empty() %}
 <form id="r-pick" hidden>{% for p in paths %}<input type="hidden" name="path" value="{{ p }}">{% endfor %}</form>
 <div class="modal" id="m-remove" role="dialog" aria-modal="true" aria-labelledby="m-remove-h" data-one="{{ noun.0 }}" data-more="{{ noun.1 }}">

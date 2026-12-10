@@ -169,7 +169,7 @@ fn console_proxy_offline_and_forget_lists() {
     let packages = boss.text("/r/pp/cache");
     for want in [
         "Only packages someone has installed through here are listed",
-        "<td class=\"name\">hello</td>",
+        "<td class=\"name\"><a class=\"name\" href=\"/r/pp/p/hello\">hello</a></td>",
         "<td>1.0.0</td>",
     ] {
         assert!(packages.contains(want), "{want}: {packages}");

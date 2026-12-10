@@ -41,6 +41,7 @@ mod package;
 mod packages;
 mod people;
 mod plans;
+mod proxy_package;
 mod public;
 mod repo_group;
 mod repo_hosted;
@@ -54,6 +55,7 @@ mod server;
 mod server_jobs;
 mod server_logs;
 mod settings;
+mod states;
 mod syncs;
 mod tree;
 mod usage;
@@ -71,6 +73,7 @@ pub(crate) use package::*;
 pub(crate) use packages::*;
 pub(crate) use people::*;
 pub(crate) use plans::*;
+pub(crate) use proxy_package::*;
 pub(crate) use public::*;
 pub(crate) use repo_group::*;
 pub(crate) use repo_hosted::*;
@@ -84,6 +87,7 @@ pub(crate) use server::*;
 pub(crate) use server_jobs::*;
 pub(crate) use server_logs::*;
 pub(crate) use settings::*;
+pub(crate) use states::*;
 pub(crate) use syncs::*;
 pub(crate) use tree::*;
 pub(crate) use usage::*;
@@ -148,6 +152,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/r/{repo}/held/{id}", get(held_page))
         .route("/c/r/{repo}/held/{id}/release", post(held_release_c))
         .route("/c/r/{repo}/held/{id}/reject", post(held_reject_c))
+        .route("/c/r/{repo}/states", post(state_change))
+        .route("/c/r/{repo}/redact", post(redact_change))
+        .route("/c/r/{repo}/unredact", post(unredact_change))
         .route("/c/r/{repo}/use-token", post(use_token))
         .route("/r/{repo}/actions", get(actions_part))
         .route("/c/repos", post(repo_create))

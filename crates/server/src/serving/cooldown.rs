@@ -304,6 +304,32 @@ pub(crate) fn open_early(
     Ok(Some(at))
 }
 
+/// When each version of package `name` that proxy `r`'s cooldown holds
+/// back now opens, by version (`path`: a file of the package, beside
+/// which go's `.info` is read): none where it has no cooldown or exempts
+/// the name. What a console page says. Blocks.
+pub(crate) fn opening(
+    app: &App,
+    r: &RepoInfo,
+    name: &str,
+    path: &str,
+) -> std::collections::BTreeMap<String, i64> {
+    let key = key_of(app, r, name);
+    let Some(c) = Cooldown::of(app, r).filter(|c| c.holds(&key)) else {
+        return Default::default();
+    };
+    let now = pkgpod_base::now();
+    app.engine
+        .first_seen(r.id, &key)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(v, fs)| {
+            let at = opens(app, r, &c, path, &v, fs, now)?;
+            Some((v, at))
+        })
+        .collect()
+}
+
 /// Time `t` (seconds since the Unix epoch) as UTC, `2026-12-17T08:00:00Z`.
 pub(crate) fn utc(t: i64) -> String {
     jiff::Timestamp::from_second(t)
