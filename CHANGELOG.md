@@ -84,6 +84,20 @@ scripts see (each is described below):
   walked, after the job has ended. Each mirror's console listing is
   read once more after the update, in the background or at its next
   sync.
+- A hosted repository checks client uploads for secrets by default
+  (`scan_secrets`): an upload with a token or a private key in it is
+  held for review and answered 202 (docker and helm count a held
+  manifest push as failed: push again once it is released). Turn it
+  off per repository, or set `scan_verdict` to `warn` or `reject`.
+- Who may upload a package file again under the same name and version
+  is the setting `replace` (`never`, `admin`, `write`): admins alone in
+  Debian, RPM, Alpine, Arch, Helm and Maven repositories, every writer
+  in files repositories. It takes the place of files' `overwrite` and
+  Maven's `redeploy` (a dump's `true` is taken in as `write`).
+- A hosted repository's names are its own (`protect_names`, on): a
+  proxy of the same format no longer fetches a name published here by
+  upload, and a name a proxy fetched first is claimed (`pkgpod names
+  claim`) before its first upload.
 
 Formats:
 
@@ -843,6 +857,59 @@ The console's key forms have a "Replace the
 existing key" box and its keys table a "Delete although repositories
 sign with it" box, for what the CLI's `--replace` and `--force` do; a
 browser does not tick them again on reload.
+
+Supply chain:
+
+- Uploads are checked before they are published: the built-in secret
+  scanner (`scan_secrets`, `scan_verdict`) opens deb, RPM, Alpine,
+  tar, zip, wheel, gem, crate and conda packages (within 1 GiB
+  unpacked, 100 000 entries and 32 MiB a file; past that it warns) and
+  looks for pkgpod, GitHub, npm, GitLab, PyPI, Slack and AWS
+  credentials, private keys and tokens in `.npmrc`, `.pypirc` and
+  `.netrc`, checking their checksums where they have one; server hooks
+  (`hooks_before`) run a command or call an HTTP address with the
+  upload's files and say pass, warn, quarantine or reject, and
+  `hooks_on_failure` (`reject` by default) says what a hook that fails
+  counts as. A warning is kept with the version's checks; a reject
+  refuses the upload with the hook's message.
+- A quarantined upload is held for review: the client gets 202 with the
+  reason, the held change's id and `X-Pkgpod-Held`; repository admins
+  list, inspect, download, release or reject held changes
+  (`/api/v1/repos/{repo}/held`, `pkgpod held`). A release puts the
+  change on the repository as it is then (a tag moved meanwhile stays
+  where it is); held changes are rejected after `held_days` (14).
+- Server admins keep the hooks (`/api/v1/hooks`, `pkgpod hooks list`,
+  `add`, `remove`, `test`); an HTTP hook gets the files by a signed
+  address good for its timeout. `hooks_after` names hooks told of each
+  new version once it is published (a command gets the event as JSON,
+  an HTTP hook a signed POST), retried as webhooks are; what they note
+  is kept with the version's checks under `hooks`.
+- A package version can be hidden (left out of the indexes clients
+  pick from, still downloadable, as a yank), quarantined (left out and
+  its files refused, 403) or available again, and a file redacted (410
+  on every path, kept for its admins to look at and serve again):
+  `pkgpod state`, `redact`, `unredact`, `redactions`,
+  `/api/v1/repos/{repo}/states` and `/redactions`. Hosted Debian, RPM,
+  Alpine, Arch, Helm, Maven, PyPI, RubyGems, npm, Cargo, Go and NuGet
+  indexes leave hidden and quarantined versions out; other formats
+  refuse their files only.
+- Proxies hold back new upstream versions for `cooldown_days` (npm,
+  PyPI, Cargo, Go and Maven; from the upstream's publish time where it
+  gives one, else from when the proxy first saw the version; a name's
+  versions the proxy saw in its first answer count as old):
+  `cooldown_exempt` names exceptions, and a version's file asked for
+  early is refused (403) with when it opens.
+- `publish_rules` give new names matching a pattern to a repository's
+  admins; OCI `immutable_tags` keep matching tags from being moved or
+  deleted.
+- `pkgpod repo scan <repo>` (`POST /api/v1/repos/{repo}/scan`) scans a
+  hosted repository's current version for secrets, changes nothing,
+  and ends its log with the `pkgpod redact` commands to run.
+- Webhooks are also told `unlabel`, `delete` and `rejected` (a held
+  change expired), and `label` when a rolling label follows a new
+  version (`rolling: true`).
+- A dump carries package states, redactions, held changes, first
+  sightings and server hooks.
 
 Operations:
 
