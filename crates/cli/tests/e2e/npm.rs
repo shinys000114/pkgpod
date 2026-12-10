@@ -1373,3 +1373,66 @@ fn npm_publish_rejected_by_checks_is_a_conflict() {
     let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0");
     assert_eq!(st, 403, "{body}");
 }
+
+/// Two first publishes of a package checked at once: 2.0.0-beta.1
+/// tagged beta, whose check waits, and 1.0.0 published meanwhile. The
+/// beta's first version would be latest only where none is: latest
+/// stays 1.0.0.
+#[test]
+fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    let d = s.dir.path().join("hook");
+    std::fs::create_dir_all(&d).unwrap();
+    let (beta, one) = (d.join("beta"), d.join("one"));
+    // The beta's check waits for 1.0.0's to end, and a moment more.
+    let script = format!(
+        "input=$(cat); case \"$input\" in *beta*) : > {b}; n=0; \
+         while [ ! -e {o} ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; sleep 1;; \
+         *) : > {o};; esac; echo '{{\"result\":\"pass\"}}'",
+        b = beta.display(),
+        o = one.display()
+    );
+    s.cli(&["hooks", "add", "w", "--command", "/bin/sh", "-c", &script])
+        .unwrap();
+    s.cli(&["repo", "set", "js", "hooks_before=w"]).unwrap();
+    let put = |url: String, tok: String, version: &str, tag: &str| {
+        let tgz = format!("hello {version}").into_bytes();
+        let file = format!("hello-{version}.tgz");
+        let doc = json!({
+            "name": "hello",
+            "versions": {version: {"name": "hello", "version": version}},
+            "dist-tags": {tag: version},
+            "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let r = reqwest::blocking::Client::new()
+            .put(url)
+            .bearer_auth(tok)
+            .json(&doc)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (url, t) = (s.url("/js/hello"), tok.clone());
+    let first = std::thread::spawn(move || put(url, t, "2.0.0-beta.1", "beta"));
+    let at = Instant::now();
+    while !beta.exists() {
+        assert!(at.elapsed() < Duration::from_secs(30), "the beta's check");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (st, body) = put(s.url("/js/hello"), tok.clone(), "1.0.0", "latest");
+    assert_eq!(st, 201, "{body}");
+    let (st, body) = first.join().unwrap();
+    assert_eq!(st, 201, "{body}");
+    let r = reqwest::blocking::Client::new()
+        .get(s.url("/js/hello"))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap();
+    let doc: Value = r.json().unwrap();
+    assert_eq!(
+        doc["dist-tags"],
+        json!({"latest": "1.0.0", "beta": "2.0.0-beta.1"}),
+        "{doc}"
+    );
+}

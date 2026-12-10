@@ -295,6 +295,9 @@ pub(crate) struct Made {
     /// Made by an admin of the repository ([`Actor::admin`]): what its
     /// `replace` and `publish_rules` settings ask for.
     pub(crate) admin: bool,
+    /// The paths it put only because nothing was there
+    /// ([`Edit::put_if_none`]).
+    pub(crate) if_none: Vec<String>,
 }
 
 impl Made {
@@ -306,6 +309,7 @@ impl Made {
             detach: None,
             release_checked: Vec::new(),
             admin: false,
+            if_none: Vec::new(),
         }
     }
 }
@@ -1788,6 +1792,7 @@ impl Engine {
             &mut edit,
         )?;
         let versions = edit.take_versions();
+        let if_none = edit.take_if_none();
         let mut origin = edit.take_origin();
         if let (Some(d), Some(seq)) = (&detach, base) {
             let (repo, from) = match origin {
@@ -1869,6 +1874,7 @@ impl Engine {
                 detach,
                 release_checked: Vec::new(),
                 admin: actor.admin,
+                if_none,
             },
         })
     }
@@ -2263,7 +2269,10 @@ impl Engine {
     /// again. A pointer (a tag, a link) moved since is moved again by
     /// the upload, as one made now moves it: of two uploads checked at
     /// once, the later moves it last (a held change's release, later and
-    /// by another, leaves it).
+    /// by another, leaves it). A path the upload put only because
+    /// nothing was there ([`Edit::put_if_none`]: npm's first `latest`)
+    /// is left to what another change put there since, as an upload
+    /// made now would leave it.
     fn again(&self, r: &RepoInfo, p: Plan, actor: Actor<'_>, f: &dyn Format) -> Result<Plan> {
         let cur = self.current(r)?;
         if cur.as_ref().map(|v| v.seq) == p.base {
@@ -2271,6 +2280,7 @@ impl Engine {
         }
         let pointer = crate::held::pointers(f, &p.changes);
         let (origin, versions) = (p.made.origin.clone(), p.made.versions.clone());
+        let if_none = &p.made.if_none;
         let summary = p.summary.clone();
         let edit = |_: &Cx, e: &mut Edit| {
             e.set_origin(origin);
@@ -2279,6 +2289,11 @@ impl Engine {
             }
             let mut rest = Vec::with_capacity(p.changes.len());
             for c in &p.changes {
+                if if_none.contains(&c.path)
+                    && e.get(&c.path)?.is_some_and(|x| Some(&x) != c.new.as_ref())
+                {
+                    continue;
+                }
                 if pointer(&c.path) {
                     let now = e.get(&c.path)?;
                     if now != c.old && now != c.new {

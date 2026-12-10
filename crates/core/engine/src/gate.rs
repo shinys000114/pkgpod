@@ -696,6 +696,45 @@ mod tests {
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
+    /// A link an upload puts only where none is (npm's first `latest`),
+    /// which another change put while the upload was checked, is left
+    /// as that one put it; the rest of the upload goes in, a link it
+    /// asks for moved as ever. Where none was put meanwhile, it is put.
+    #[test]
+    fn gate_leaves_a_link_put_where_none_was_to_one_put_meanwhile() {
+        let s = Setup::new(json!({}));
+        let link = |t: &str| Entry::Ref { target: t.into() };
+        let (e, r, one) = (s.e.clone(), s.r.clone(), s.blob("one"));
+        *s.gate.during.lock().unwrap() = Some(Box::new(move || {
+            e.change(&r, "bob", |_, ed| {
+                ed.put("hello_1", one)?;
+                ed.put("latest", link("hello_1"))?;
+                Ok("one".into())
+            })
+            .unwrap();
+        }));
+        let publish = |file: &str, body: &str, tag: &str, latest: &str| {
+            let x = s.blob(body);
+            s.e.change(&s.r, "alice", |_, ed| {
+                ed.set_origin(Origin::Upload);
+                ed.put(file, x)?;
+                ed.put(tag, link(file))?;
+                assert!(ed.put_if_none(latest, link(file))?);
+                Ok("publish".into())
+            })
+            .unwrap()
+        };
+        let out = publish("hello_2", "two", "beta", "latest");
+        assert!(out.version.is_some() && out.warnings.is_empty(), "{out:?}");
+        assert_eq!(s.at("latest"), Some(link("hello_1")));
+        assert_eq!(s.at("beta"), Some(link("hello_2")));
+        assert!(s.at("hello_2").is_some());
+
+        publish("acme_1", "acme", "acme-beta", "acme-latest");
+        assert_eq!(s.at("acme-latest"), Some(link("acme_1")));
+        assert_eq!(s.asked(), 2);
+    }
+
     /// A hotfix of uploaded files is asked of too: a pass applies it; a
     /// quarantine refuses it, a hotfix being made with its label at
     /// once.

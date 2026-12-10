@@ -614,14 +614,20 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
                 }
                 e.put(&at, Entry::blob(sha, size, meta.to_json()))?;
                 let mut tags = p.tags.clone();
-                // The first version is latest whatever it was tagged.
-                if !tags.iter().any(|t| t == "latest")
-                    && e.get(&tag_path(&p.name, "latest"))?.is_none()
-                {
-                    tags.push("latest".into());
-                }
                 for t in &tags {
                     e.put(&tag_path(&p.name, t), Entry::Ref { target: at.clone() })?;
+                }
+                // The first version is latest whatever it was tagged: put
+                // where none is, so of two first publishes checked at
+                // once, a later one tagged beta leaves the latest the
+                // other set meanwhile.
+                if !tags.iter().any(|t| t == "latest")
+                    && e.put_if_none(
+                        &tag_path(&p.name, "latest"),
+                        Entry::Ref { target: at.clone() },
+                    )?
+                {
+                    tags.push("latest".into());
                 }
                 Ok(format!(
                     "publish {}@{} ({})",

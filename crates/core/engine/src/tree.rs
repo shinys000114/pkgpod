@@ -790,6 +790,8 @@ pub struct Edit<'a> {
     versions: Vec<(String, Entry)>,
     /// Where the version it makes comes from ([`Edit::set_origin`]).
     origin: crate::Origin,
+    /// Paths put only because nothing was there ([`Edit::put_if_none`]).
+    if_none: Vec<String>,
 }
 
 impl<'a> Edit<'a> {
@@ -800,6 +802,7 @@ impl<'a> Edit<'a> {
             changed: false,
             versions: Vec::new(),
             origin: crate::Origin::Change,
+            if_none: Vec::new(),
         }
     }
 
@@ -832,6 +835,27 @@ impl<'a> Edit<'a> {
     /// The versions [`Edit::add_version`] named, taken.
     pub(crate) fn take_versions(&mut self) -> Vec<(String, Entry)> {
         std::mem::take(&mut self.versions)
+    }
+
+    /// Puts `entry` at `path` where nothing is there (true), else leaves
+    /// what is (false): what a change puts only because nothing was, as
+    /// npm's first version of a package is its `latest` whatever it was
+    /// tagged. A change checked with no lock held, put again on a tree
+    /// where another change has put something there meanwhile, leaves
+    /// that as it is ([`crate::gate`]).
+    pub fn put_if_none(&mut self, path: &str, entry: Entry) -> Result<bool> {
+        if self.get(path)?.is_some() {
+            return Ok(false);
+        }
+        let at = split(path)?.join("/");
+        self.put(&at, entry)?;
+        self.if_none.push(at);
+        Ok(true)
+    }
+
+    /// The paths [`Edit::put_if_none`] put, taken.
+    pub(crate) fn take_if_none(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.if_none)
     }
 
     pub fn objects(&self) -> &'a Objects {
