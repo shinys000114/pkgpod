@@ -2886,7 +2886,7 @@ fn ops() -> Vec<Op> {
             .query("version", string(), "One version (default: every version the repository knows of).")
             .reply(200, "Why.", sref("Explanation")),
         // Lane x (P9c): share links.
-        op("post", "/api/v1/repos/{repo}/share", "share_create", "Make a share link to one file of the repository (a writer of it: a hosted repository, or a mirror that keeps versions): whoever has its address downloads that file at GET /share/<token> on this listener, without logging in, until it expires and at most max_uses times. Its path is a file of the current version, read when the link is used, or of version n (@<n>/<path>); the file is downloaded under the name the format's clients get it by (npm's <name>-<version>.tgz). The token is answered once; only its sha256 is kept. Audited (kind share).")
+        op("post", "/api/v1/repos/{repo}/share", "share_create", "Make a share link to one file of the repository (a writer of it: a hosted repository, or a mirror that keeps versions): whoever has its address downloads that file at GET /share/<token> on this listener (or, where the repository has an address of its own, at GET /.well-known/pkgpod/share/<token> on that address's host), without logging in, until it expires and at most max_uses times. Its path is a file of the current version, read when the link is used, or of version n (@<n>/<path>); the file is downloaded under the name the format's clients get it by (npm's <name>-<version>.tgz). The token is answered once; only its sha256 is kept. Audited (kind share).")
             .body("ShareCreate")
             .reply(201, "The link, its token and address once.", sref("ShareLink")),
         op("get", "/api/v1/repos/{repo}/share", "share_list", "The repository's share links, the oldest first (a writer of it); none's token.")
@@ -2991,7 +2991,7 @@ fn lane_x_share_link() -> Value {
             (
                 "url",
                 text(
-                    "Its address, the console's (console_url, else the address the request was sent to); answered once.",
+                    "Its address, answered once: on the host of the repository's first address where it has one (/.well-known/pkgpod/share/<token>), else the console's (console_url, else the address the request was sent to).",
                 ),
             ),
             ("path", text("The file, as the link keeps it.")),

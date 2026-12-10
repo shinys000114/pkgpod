@@ -205,6 +205,22 @@ impl Table {
             .collect()
     }
 
+    // Lane w (P9f): a share link's address.
+    /// Repository `repo`'s first address (its `urls` setting's first that
+    /// reads), if it has one.
+    pub fn first_of(&self, repo: &str) -> Option<&ServedAt> {
+        self.routes.iter().find(|r| r.repo == repo)
+    }
+
+    /// Whether repository `repo` has an address on `host` (a request's
+    /// Host header).
+    pub fn serves_on(&self, repo: &str, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.routes
+            .iter()
+            .any(|r| r.repo == repo && host_matches(&r.host, &host))
+    }
+
     /// Another repository already has this address (a host without a
     /// port is that host on every port).
     pub fn taken(&self, url: &str, by_other_than: &str) -> Option<String> {
@@ -352,6 +368,27 @@ mod tests {
             Hit::Repo { repo, rel, .. } => (repo, rel),
             h => panic!("{h:?}"),
         }
+    }
+
+    /// A repository's first address, and the hosts it has one on (a
+    /// host without a port is that host on every port).
+    #[test]
+    fn a_repositorys_first_address_and_hosts() {
+        let tab = t(
+            &[
+                ("https://files.acme.test/", "docs"),
+                ("http://mirror.acme.test:8080/docs/", "docs"),
+                ("https://files.acme.test/js/", "js"),
+            ],
+            &["plain"],
+        );
+        assert_eq!(tab.first_of("docs").unwrap().host, "files.acme.test");
+        assert!(tab.first_of("plain").is_none());
+        assert!(tab.serves_on("docs", "FILES.acme.test:8443"));
+        assert!(tab.serves_on("docs", "mirror.acme.test:8080"));
+        assert!(!tab.serves_on("docs", "mirror.acme.test:8081"));
+        assert!(!tab.serves_on("plain", "files.acme.test"));
+        assert!(!tab.serves_on("js", "mirror.acme.test:8080"));
     }
 
     #[test]

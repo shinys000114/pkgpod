@@ -19,6 +19,13 @@
 //! a redacted file, 403 for a quarantined version's). A use is counted
 //! only for a download answered (200): a link answers the whole file,
 //! never a part of it.
+//!
+//! A repository with an address of its own (its `urls`) gives links on
+//! that address's host: `/.well-known/pkgpod/share/<secret>` at its
+//! root, on the serving listeners ([`SERVED`]), answered there as on
+//! the management listener for a request to that host alone. The path
+//! is one no repository's file is at (a files repository served at the
+//! host's root keeps its `share/` directory), as badges' is.
 
 use std::sync::Arc;
 
@@ -132,6 +139,27 @@ fn file_at(app: &App, r: &RepoInfo, path: &str) -> Result<(String, String, Versi
     Ok((kept, rel, version, e))
 }
 
+/// Where a link is answered on the serving listeners, at a host's root:
+/// `/.well-known/pkgpod/share/<secret>`.
+pub(crate) const SERVED: [&str; 3] = [".well-known", "pkgpod", "share"];
+
+/// The address of the link of secret `secret` to a file of repository
+/// `r`: on the host of its first address, where it has one ([`SERVED`]);
+/// else beside the console ([`base`]), as `h` (the request that makes
+/// it) was sent there. Blocks.
+fn link_url(app: &App, r: &RepoInfo, h: &HeaderMap, secret: &str) -> Result<String> {
+    let routes = app.routes()?;
+    Ok(match routes.first_of(&r.name) {
+        Some(at) => format!(
+            "{}://{}/{}/{secret}",
+            at.scheme(),
+            at.host,
+            SERVED.join("/")
+        ),
+        None => format!("{}/share/{secret}", base(app, h)),
+    })
+}
+
 /// Where the console and the API are reached: the server's
 /// `console_url`, else the address the request was sent to.
 fn base(app: &App, h: &HeaderMap) -> String {
@@ -238,7 +266,7 @@ pub(crate) async fn share_create(
             audited(tx, c.name(), "share", &r, id, &detail)?;
             Ok::<_, rusqlite::Error>(id)
         })?;
-        let url = format!("{}/share/{secret}", base(app, &h));
+        let url = link_url(app, &r, &h, &secret)?;
         Ok(json!({
             "id": id,
             "token": secret,
@@ -415,9 +443,29 @@ pub(crate) async fn share_get(
     Path(secret): Path<String>,
     req: Request,
 ) -> Response {
+    answer(app, secret, None, req).await
+}
+
+/// `GET /.well-known/pkgpod/share/<secret>` on a serving listener, sent
+/// to `host`: the file a link names, where its repository has an address
+/// on that host; else 404, as a link that does not work.
+pub(crate) async fn share_served(
+    app: Arc<App>,
+    host: String,
+    secret: String,
+    req: Request,
+) -> Response {
+    answer(app, secret, Some(host), req).await
+}
+
+/// The file the link of secret `secret` names, asked for by `req`: on a
+/// serving listener's `host`, only where its repository has an address
+/// there.
+async fn answer(app: Arc<App>, secret: String, host: Option<String>, req: Request) -> Response {
     let get = req.method() == Method::GET;
     let app2 = app.clone();
-    let found = tokio::task::spawn_blocking(move || find(&app2, &secret, get)).await;
+    let found =
+        tokio::task::spawn_blocking(move || find(&app2, &secret, get, host.as_deref())).await;
     let (link, repo, rel, name, sha, mtime, taken) = match found {
         Ok(Ok(Found::File {
             link,
@@ -450,12 +498,18 @@ pub(crate) async fn share_get(
 
 /// [`share_get`]'s look-up, off the async threads: the link of
 /// `secret`, its file, the repository's refusal of it; a use taken for
-/// a `get` (none for a HEAD).
-fn find(app: &Arc<App>, secret: &str, get: bool) -> Result<Found> {
+/// a `get` (none for a HEAD). Sent to a serving listener's `host`: none
+/// whose repository has no address there.
+fn find(app: &Arc<App>, secret: &str, get: bool, host: Option<&str>) -> Result<Found> {
     let no = || Found::No(crate::serving::status(StatusCode::NOT_FOUND));
     let Some(link) = link_of(app, secret)? else {
         return Ok(no());
     };
+    if let Some(h) = host
+        && !app.routes()?.serves_on(&link.repo.name, h)
+    {
+        return Ok(no());
+    }
     if crate::api::storages::offline(app, &link.repo) {
         return Ok(Found::No(crate::api::storages::unavailable()));
     }

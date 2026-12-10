@@ -411,3 +411,74 @@ fn share_links_keep_redactions_and_states() {
     cli_ok(&s, "repo delete js -y");
     assert_eq!(fetch(&url).status, 404);
 }
+
+// Lane w (P9f): a link on the repository's own address.
+
+/// A GET of `path` at the serving listener, sent for `host`.
+fn on_host(s: &Server, host: &str, path: &str) -> Reply {
+    let r = reqwest::blocking::Client::new()
+        .get(s.url(path))
+        .header("host", host)
+        .send()
+        .unwrap();
+    let (status, headers) = (r.status().as_u16(), r.headers().clone());
+    let body = r.text().unwrap_or_default();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A link to a file of a repository with an address of its own is on
+/// that address's host, at /.well-known/pkgpod/share/<token> of the
+/// serving listener: answered there for that host alone, and by the
+/// management listener still. A files repository served at the host's
+/// root keeps its own share/ directory. One without an address is the
+/// console's, as before.
+#[test]
+fn share_link_on_the_repositorys_own_address() {
+    let s = Server::start();
+    cli_ok(
+        &s,
+        "repo create docs -f files -s urls=http://files.acme.test/ -s visibility=public",
+    );
+    s.cli_upload_text("a.txt", "hello\n", "docs -s path=conf/a.txt");
+    s.cli_upload_text("b.txt", "acme\n", "docs -s path=share/b.txt");
+    let url = s
+        .cli(&["share", "create", "docs", "conf/a.txt", "--uses", "2"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let token = url.rsplit('/').next().unwrap().to_string();
+    let at = format!("/.well-known/pkgpod/share/{token}");
+    assert_eq!(url, format!("http://files.acme.test{at}"));
+    let r = on_host(&s, "files.acme.test", &at);
+    assert_eq!((r.status, r.body.as_str()), (200, "hello\n"));
+    assert_eq!(r.h("cache-control").as_deref(), Some("private, no-store"));
+    assert_eq!(
+        r.h("content-disposition").as_deref(),
+        Some("attachment; filename=\"a.txt\"")
+    );
+    // Another host's, or a token of none: as if there were no link.
+    assert_eq!(on_host(&s, "other.acme.test", &at).status, 404);
+    let wrong = format!("/.well-known/pkgpod/share/{}", "x".repeat(token.len()));
+    assert_eq!(on_host(&s, "files.acme.test", &wrong).status, 404);
+    // The repository's own share/ directory, at the host's root.
+    let r = on_host(&s, "files.acme.test", "/share/b.txt");
+    assert_eq!((r.status, r.body.as_str()), (200, "acme\n"));
+    // The management listener answers it too: its second use.
+    let r = fetch(&format!("{}/share/{token}", s.api));
+    assert_eq!((r.status, r.body.as_str()), (200, "hello\n"));
+    assert_eq!(on_host(&s, "files.acme.test", &at).status, 404, "used up");
+    assert_eq!(s.json(&["share", "list", "docs"])[0]["uses"], 2);
+
+    // A repository without an address: the link is the console's.
+    cli_ok(&s, "repo create plain -f files");
+    s.cli_upload_text("a.txt", "hello\n", "plain -s path=a.txt");
+    let url = s.cli(&["share", "create", "plain", "a.txt"]).unwrap();
+    assert!(
+        url.trim().starts_with(&format!("{}/share/", s.api)),
+        "{url}"
+    );
+}

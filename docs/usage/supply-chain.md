@@ -360,7 +360,10 @@ path is taken too and kept as the file's: npm's
 the path `pkgpod ls --served` shows.
 
 The link (`https://pkg.example.org:8090/share/<token>`, on the
-management listener beside the console) answers the whole file as an
+management listener beside the console; for a repository with an
+address of its own, `https://<its host>/.well-known/pkgpod/share/<token>`,
+which the serving listener answers for that host, a path no file of a
+repository at the host's root is at) answers the whole file as an
 attachment kept by no cache, under the name the format's clients
 download it by (npm's `hello-1.0.0.tgz`, Cargo's
 `<name>-<version>.crate`, NuGet's `<id>.<version>.nupkg`, Swift's

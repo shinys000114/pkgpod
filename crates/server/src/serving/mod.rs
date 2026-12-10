@@ -620,6 +620,19 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .zip(crate::serving::badge::PREFIX)
             .all(|(a, b)| a == b)
         && matches!(method, Method::GET | Method::HEAD);
+    // Lane w (P9f): a share link, at every host's root, where no file of
+    // a repository is: the link is the credential, whoever sends it; it
+    // answers for the host of its repository's address alone.
+    if path.len() == 4
+        && path[..3]
+            .iter()
+            .zip(crate::api::share::SERVED)
+            .all(|(a, b)| a == b)
+        && matches!(method, Method::GET | Method::HEAD)
+    {
+        let secret = path[3].clone();
+        return crate::api::share::share_served(app.clone(), host, secret, req).await;
+    }
     // Where the path goes when nothing before answers it: a repository
     // is looked up with the caller, below.
     let hit = table.route(&host, &path);
