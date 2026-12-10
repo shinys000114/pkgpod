@@ -89,6 +89,12 @@ scripts see (each is described below):
   held for review and answered 202 (an OCI push by tag 201, so docker
   and helm end well; its tag moves once the change is released). Turn
   it off per repository, or set `scan_verdict` to `warn` or `reject`.
+  A zip it cannot read counts as a finding, and a scan that runs past
+  the upload's time counts as a failed check (`hooks_on_failure`,
+  reject by default).
+- A command hook that exits with 1 rejects the upload whatever JSON it
+  prints. An HTTP hook needs the server's `console_url`, to fetch the
+  files by; without it the hook cannot be added and its runs fail.
 - Who may upload a package file again under the same name and version
   is the setting `replace` (`never`, `admin`, `write`): admins alone in
   Debian, RPM, Alpine, Arch, Helm and Maven repositories, every writer
@@ -97,7 +103,9 @@ scripts see (each is described below):
 - A hosted repository's names are its own (`protect_names`, on): a
   proxy of the same format no longer fetches a name published here by
   upload, and a name a proxy fetched first is claimed (`pkgpod names
-  claim`) before its first upload.
+  claim`) before its first upload; OCI proxies count too. `pkgpod
+  names release` waits until no version the repository keeps has the
+  name.
 
 Formats:
 
@@ -964,6 +972,38 @@ Supply chain:
   task for a held upload that was rejected says failed (`error.code`
   rejected). docs/usage/supply-chain.md is a guide to all of this,
   with which format supports what.
+- A quarantined version's files are refused in every version the
+  repository keeps (labels, `@<n>/`, npm's `-/label/`, the console's
+  download, share links, exports), with the files served beside them
+  (a NuGet `.nuspec`, a deb source package's tarballs, a Maven
+  artifact's files, a Go `.mod`); a quarantined OCI tag withholds its
+  whole image by digest, in hosted repositories and proxies, but for
+  layers another tag uses. Promote, copy and hotfix refuse (409) what
+  their source withholds, and a hotfix pulls only available
+  dependencies. A files proxy no longer streams a redacted file again
+  after an eviction, and a Maven proxy refuses a quarantined
+  SNAPSHOT's files.
+- What a repository's rules refuse (publish_rules, replace, an
+  immutable tag, a name a proxy fetched first) is refused at upload,
+  never held, and a held upload is released as its uploader's. Release,
+  reject and expiry write their audit row in the same transaction. An
+  upload of a name that came in by import or promote publishes it here.
+  A dump import loads states and redactions before it publishes.
+- A client whose upload a hook refused is told which hook and the
+  first line of its reason; what the hook wrote is kept for admins.
+  The scanner reads a zip behind a launch script and shares one budget
+  and time across an upload; a command hook whose children keep its
+  output open no longer holds the server. Writers who are not admins
+  see that an upload was held or warned in Activity, not what the
+  checks said. A share link lasts no longer than the token that made
+  it, and a CI token from a trust rule makes none; Activity names
+  share links' repository. `pkgpod repo set` sends a JSON list or
+  object as JSON, so `publish_rules=[]` clears them.
+- Proxy cooldowns fail closed (503) when first sightings cannot be
+  read or written; a Go version is dated from the proxy's first sight
+  of it after the module's first document, a PyPI file by its own
+  upload time (a file added to an old release is held while new), and
+  Go versions with capitals match their states and cooldown.
 - The console: a repository's Held for review tab (shown while any
   upload is held) and a page for each held upload, with what the
   checks found, each check's answer and the files, and Release… and
@@ -978,10 +1018,10 @@ Supply chain:
   Cooldown, for its admins, without the settings its format ignores;
   Server → Hooks lists, adds, changes, tests and removes hooks; Scan
   for secrets, from a repository's ⋮ menu, ends on a job page with
-  Redact… for each file and Redact all…. Package pages say why a version is
-  not served (from explain; who and why, and Review it for a held
-  change, to admins), and Make available… on a proxy opens a version
-  its cooldown holds back early. Repository admins make (shown once),
+  Redact… for each file and Redact all…. Package pages say why a
+  version is not served (from explain; who and why, and Review it for
+  a held change, to admins), and Make available… on a proxy opens a
+  version its cooldown holds back early. Repository admins make (shown once),
   list and revoke repository tokens and share links under Settings,
   Who can use it, and People lists repository tokens for server
   admins; Share… on a file's row (Browse, package Files) makes a link.
