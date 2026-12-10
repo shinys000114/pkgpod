@@ -171,7 +171,8 @@ fn link_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
 const COLS: &str = "id, path, expires, max_uses, uses, actor, created, note";
 
 /// Makes a link to a file of the repository (a writer of it): its
-/// secret and address are answered once.
+/// secret and address are answered once. It works no longer than the
+/// token that makes it; a token a trust rule gave makes none.
 pub(crate) async fn share_create(
     State(app): St,
     Who(c): Who,
@@ -181,6 +182,11 @@ pub(crate) async fn share_create(
 ) -> Result<(StatusCode, Json<Value>)> {
     let out = blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Write)?;
+        if c.scope.as_ref().is_some_and(|s| s.exchanged) {
+            return Err(Error::Forbidden(
+                "a token a trust rule gave makes no share link: it would outlast the rule".into(),
+            ));
+        }
         let life = q.expires_in.unwrap_or(DEFAULT_LIFE);
         if !(SHORTEST..=LONGEST).contains(&life) {
             return Err(Error::field(
@@ -200,7 +206,11 @@ pub(crate) async fn share_create(
         }
         let (kept, _, _, _) = file_at(app, &r, &q.path)?;
         let secret = crate::auth::new_token();
-        let (created, expires) = (now(), now() + life);
+        let created = now();
+        let mut expires = created + life;
+        if let Some(until) = c.scope.as_ref().and_then(|s| s.expires) {
+            expires = expires.min(until);
+        }
         let uses = match q.max_uses {
             Some(m) => format!("{m} use(s)"),
             None => "uses not counted".into(),

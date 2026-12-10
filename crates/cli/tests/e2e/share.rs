@@ -234,6 +234,15 @@ fn share_a_file_until_its_uses_are_gone() {
         .collect();
     assert_eq!(shared.len(), 4, "{rows}");
     assert!(shared.iter().all(|a| a["repo"] == "docs"), "{rows}");
+    // The console's Activity names the repository, and says what was
+    // done in words.
+    let act = Console::admin(&s, "boss").text("/activity?repo=docs");
+    for want in [
+        "made a share link to a file of <a href=\"/r/docs\">docs</a>",
+        "revoked a share link of <a href=\"/r/docs\">docs</a>",
+    ] {
+        assert!(act.contains(want), "{want}: {act}");
+    }
 }
 
 /// `pkgpod share create|list|revoke`: repositories named list and
@@ -258,6 +267,52 @@ fn share_repositories_named_list_and_revoke() {
     }
     let e = cli_fails(&s, "share list");
     assert!(e.contains("REPO") || e.contains("<REPO>"), "{e}");
+}
+
+/// A link works no longer than the token that made it; a token a trust
+/// rule gave (a CI job's) makes none, as it makes no token.
+#[test]
+fn share_links_last_no_longer_than_their_token() {
+    let s = Server::start();
+    add_users(&s, &["dev", "ci"]);
+    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "grant set docs user:dev write");
+    cli_ok(&s, "grant set docs user:ci write");
+    s.cli_upload_text("a.txt", "hello\n", "docs -s path=a.txt");
+    let body = json!({"name": "brief", "repos": ["docs"], "role": "write", "expires_days": 1});
+    let dev = As::User("dev", "dev-password");
+    let (st, t, _) = call(&s, Method::POST, "/api/v1/tokens", dev, body);
+    assert_eq!(st, 201, "{t}");
+    let (until, tok) = (&t["info"]["expires"], t["token"].as_str().unwrap());
+    let (st, v) = create(&s, Who::Bearer(tok), "docs", json!({"path": "a.txt"}));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(&v["expires"], until, "{v}");
+    let (st, v) = create(&s, Who::User("dev"), "docs", json!({"path": "a.txt"}));
+    assert_eq!(st, 201, "{v}");
+    assert!(v["expires"].as_i64() > until.as_i64(), "{v}");
+
+    let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
+    cli_ok(
+        &s,
+        &format!(
+            "trust add ci --issuer {issuer} --claim repository=org/app --audience pkgpod \
+             --user ci --repos docs"
+        ),
+    );
+    let claims = json!({"aud": "pkgpod", "repository": "org/app", "jti": "one"});
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({ "token": iss.token(claims) }))
+        .send()
+        .unwrap();
+    let v: Value = r.json().unwrap();
+    let ci = v["token"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let (st, v) = create(&s, Who::Bearer(ci), "docs", json!({"path": "a.txt"}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("makes no share link"),
+        "{v}"
+    );
 }
 
 /// What the repository withholds a link withholds too, no use taken: a

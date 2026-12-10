@@ -131,7 +131,10 @@ pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static
         "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
         "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
         "repo create" | "repo settings" | "repo delete" | "grant" | "revoke" | "label"
-        | "unlabel" | "badge token" | "upstream secret" | "name claim" => Some(SETTINGS),
+        | "unlabel" | "badge token" | "upstream secret" | "name claim" | "name release"
+        | "repo token create" | "repo token revoke" => Some(SETTINGS),
+        // Who may download what: the repository's rights.
+        "share" | "share revoke" => Some(SETTINGS),
         _ if kind == "repo" => Some(UPLOADS),
         _ => Some(SETTINGS),
     }
@@ -213,6 +216,11 @@ fn verb(action: &str) -> (&str, bool) {
         "unredact" => "served a redacted file again in",
         "redacted file read" => "downloaded a redacted file of",
         "name claim" => "claimed a name for",
+        "name release" => "released a claimed name of",
+        "repo token create" => "made a token that reads",
+        "repo token revoke" => "revoked a token of",
+        "share" => "made a share link to a file of",
+        "share revoke" => "revoked a share link of",
         "hook" => "set the hook",
         "hook remove" => "removed the hook",
         a => a,
@@ -235,6 +243,7 @@ fn tag_of(action: &str, what: &str) -> String {
         (SYNCS, "scrub") => "check".into(),
         (SYNCS, "gc" | "jobs pruned" | "audit pruned") => "upkeep".into(),
         (SYNCS, _) => "sync".into(),
+        (_, "share" | "share revoke") => "share".into(),
         _ => "settings".into(),
     }
 }
@@ -273,8 +282,9 @@ pub(crate) fn events(seen: &Seen, clock: &dyn Fn(i64) -> (String, String)) -> Ve
         };
         let time = a["time"].as_i64().unwrap_or_default();
         let (before, target) = verb(&action);
+        // A share link's row names its repository too.
         let (repo, after) = match (kind.as_str(), a["repo"].as_str()) {
-            ("repo", Some(r)) => (r.to_string(), String::new()),
+            ("repo" | "share", Some(r)) => (r.to_string(), String::new()),
             _ if target && !s(&a["target"]).is_empty() => {
                 (String::new(), format!(" {}", s(&a["target"])))
             }
@@ -825,6 +835,24 @@ mod tests {
                 "review",
             ),
             ("name claim", "claimed a name for", SETTINGS, "settings"),
+            (
+                "name release",
+                "released a claimed name of",
+                SETTINGS,
+                "settings",
+            ),
+            (
+                "repo token create",
+                "made a token that reads",
+                SETTINGS,
+                "settings",
+            ),
+            (
+                "repo token revoke",
+                "revoked a token of",
+                SETTINGS,
+                "settings",
+            ),
         ] {
             let w = what_of(action, "repo", "").unwrap();
             assert_eq!((verb(action).0, w), (words, what), "{action}");
@@ -839,5 +867,88 @@ mod tests {
             assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
         }
         assert_eq!(job_words(jobs::scan::KIND), "Scan for secrets");
+        // A share link's rows: its repository named, its action in words.
+        for (action, words) in [
+            ("share", "made a share link to a file of"),
+            ("share revoke", "revoked a share link of"),
+        ] {
+            let w = what_of(action, "share", "").unwrap();
+            assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
+            assert_eq!(tag_of(action, w), "share", "{action}");
+        }
+    }
+
+    /// A share link's rows name its repository, whose page they link
+    /// to, as a repository's rows do; a writer who is not its admin is
+    /// told that the checks held or refused an upload, not what they
+    /// said, nor what its settings of them became.
+    #[test]
+    fn share_rows_name_their_repository_and_checks_are_for_admins() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let dev = caller(app.auth.create_user("dev", "dev-password", false).unwrap());
+        let lead = caller(
+            app.auth
+                .create_user("lead", "lead-password", false)
+                .unwrap(),
+        );
+        app.auth.grant("acme", "user:dev", Role::Write).unwrap();
+        app.auth.grant("acme", "user:lead", Role::Admin).unwrap();
+        app.db
+            .write(|tx| {
+                crate::auth::audit::append(
+                    tx,
+                    1,
+                    "dev",
+                    "share",
+                    "share",
+                    "acme/share/1",
+                    Some(acme.id),
+                    "a.txt until 2026-12-17 00:00 UTC, uses not counted",
+                )
+            })
+            .unwrap();
+        let held = "held change 1: lic refused it: Traceback /srv/lic.py";
+        app.auth
+            .audit_repo("dev", "upload held", acme.id, "acme", held);
+        app.auth.audit(
+            "lead",
+            "repo settings",
+            "acme",
+            r#"{"hooks_before":["lic"],"keep_versions":"5"}"#,
+        );
+        let clock = |t: i64| (String::new(), t.to_string());
+        let shown = |c: &Caller| -> Vec<(String, String)> {
+            events(&seen(&app, c).unwrap(), &clock)
+                .iter()
+                .map(|e| (line(e), e.more.clone()))
+                .collect()
+        };
+        let theirs = shown(&dev);
+        let want = [
+            (
+                "lead changed the settings of acme",
+                r#"{"keep_versions":"5"}; the checks before or after publishing not shown"#,
+            ),
+            (
+                "dev had an upload held for review in acme",
+                api::GATE_ROW_HIDDEN,
+            ),
+            (
+                "dev made a share link to a file of acme",
+                "a.txt until 2026-12-17 00:00 UTC, uses not counted",
+            ),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|(l, m)| (l.to_string(), m.to_string()))
+            .collect();
+        assert_eq!(theirs, want);
+        let admins = shown(&lead);
+        assert_eq!(
+            admins[0].1,
+            r#"{"hooks_before":["lic"],"keep_versions":"5"}"#
+        );
+        assert_eq!(admins[1].1, held);
     }
 }
