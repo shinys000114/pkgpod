@@ -116,6 +116,22 @@ impl Origin {
     fn read(s: &str) -> Origin {
         serde_json::from_str(s).unwrap_or(Origin::Change)
     }
+
+    /// Its kind, as it is stored (`upload`, `import`, ...).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Origin::Create => "create",
+            Origin::Upload => "upload",
+            Origin::Change => "change",
+            Origin::Cleanup => "cleanup",
+            Origin::Rollback { .. } => "rollback",
+            Origin::Promote { .. } => "promote",
+            Origin::Republish => "republish",
+            Origin::Import { .. } => "import",
+            Origin::Hotfix { .. } => "hotfix",
+            Origin::Sync { .. } => "sync",
+        }
+    }
 }
 
 impl Version {
@@ -137,6 +153,10 @@ pub struct Actor<'a> {
     pub name: &'a str,
     /// The repositories (by name) it may read; none: every one.
     pub reads: Option<&'a BTreeSet<String>>,
+    /// Whether it is an admin of the repository it changes (a server
+    /// admin, or one given admin on it), which rules on who may replace
+    /// or publish what read; not unless said.
+    pub admin: bool,
 }
 
 impl<'a> Actor<'a> {
@@ -145,13 +165,18 @@ impl<'a> Actor<'a> {
         Actor {
             name,
             reads: Some(reads),
+            admin: false,
         }
     }
 }
 
 impl<'a> From<&'a str> for Actor<'a> {
     fn from(name: &'a str) -> Actor<'a> {
-        Actor { name, reads: None }
+        Actor {
+            name,
+            reads: None,
+            admin: false,
+        }
     }
 }
 
@@ -429,7 +454,7 @@ impl Engine {
         Ok(f)
     }
 
-    fn lock(&self, repo: i64) -> Arc<Mutex<()>> {
+    pub(crate) fn lock(&self, repo: i64) -> Arc<Mutex<()>> {
         self.locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1192,9 +1217,11 @@ impl Engine {
     /// origin and checks are written with the version
     /// ([`Version::provenance`], [`Version::origin`],
     /// [`Version::checks`]), and the versions of files it makes
-    /// ([`crate::history`]), `made`'s versions those it names; and the
+    /// ([`crate::history`]), `made`'s versions those it names; the
     /// paths of its served tree that hold a blob they had not held
-    /// ([`crate::seen`]). It becomes the current version: the one before
+    /// ([`crate::seen`]); the names and the package versions it holds
+    /// first (the names with its origin's kind, [`Engine::first_seen`]).
+    /// It becomes the current version: the one before
     /// is replaced, and the rolling labels follow it; one `made` detaches
     /// is made on the version its label names instead, gets its own
     /// label, and changes none of that, nor the catalog. With `sync`
@@ -1203,7 +1230,7 @@ impl Engine {
     /// missing, only the paths `recorded` takes are recorded, and it is
     /// written lean.
     #[allow(clippy::too_many_arguments)]
-    fn commit_locked(
+    pub(crate) fn commit_locked(
         &self,
         r: &RepoInfo,
         base: Option<i64>,
@@ -1523,10 +1550,18 @@ impl Engine {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             // Every name it holds, from the first version that has it
-            // on: a package removed, rolled back or cleaned up away
-            // stays held (see the names table).
-            let mut held =
-                tx.prepare_cached("INSERT OR IGNORE INTO names (repo, name, first) VALUES (?1, ?2, ?3)")?;
+            // on, and how it came in: a package removed, rolled back or
+            // cleaned up away stays held (see the names table).
+            let mut held = tx.prepare_cached(
+                "INSERT OR IGNORE INTO names (repo, name, first, via) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            // Every package version it holds, from the first version
+            // that has it on (a yank or a removal keeps the time).
+            let mut first = tx.prepare_cached(
+                "INSERT OR IGNORE INTO first_seen (repo, name, version, at, since)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+            )?;
+            let via = made.origin.kind();
             for c in &changes {
                 if current {
                     del.execute(params![r.id, c.path])?;
@@ -1553,8 +1588,9 @@ impl Engine {
                         ])?;
                     }
                     if let Some(key) = f.name_key(&it.name).filter(|k| !k.is_empty()) {
-                        held.execute(params![r.id, key, created])?;
+                        held.execute(params![r.id, key, created, via])?;
                     }
+                    first.execute(params![r.id, it.name, it.version, created])?;
                 }
             }
             Ok::<_, Error>(id)
@@ -1575,7 +1611,7 @@ impl Engine {
     }
 
     /// [`Engine::preview`] of repository `r` as read.
-    fn preview_of(
+    pub(crate) fn preview_of(
         &self,
         r: &RepoInfo,
         actor: Actor<'_>,
@@ -1800,7 +1836,7 @@ impl Engine {
     /// that one is deleted, [`Error::Deleted`], though one was made
     /// again under the name: the caller's right was to the deleted one,
     /// and of the new one it learns nothing.
-    fn still(&self, r: &RepoInfo) -> Result<RepoInfo> {
+    pub(crate) fn still(&self, r: &RepoInfo) -> Result<RepoInfo> {
         match self.repo(&r.name) {
             Ok(now) if now.id == r.id => Ok(now),
             Ok(_) | Err(Error::NotFound(_)) => Err(deleted(&r.name)),

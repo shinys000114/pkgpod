@@ -4237,6 +4237,71 @@ fn sync_version(
     Ok(v.map(|v| v.seq))
 }
 
+/// An origin's kind is the one it is stored with.
+#[test]
+fn origin_kind_is_its_stored_kind() {
+    let all = [
+        Origin::Create,
+        Origin::Upload,
+        Origin::Change,
+        Origin::Cleanup,
+        Origin::Rollback { version: 1 },
+        Origin::Promote {
+            repo: None,
+            version: None,
+        },
+        Origin::Republish,
+        Origin::Import {
+            version: None,
+            was: None,
+        },
+        Origin::Hotfix {
+            label: "l".into(),
+            version: 1,
+            repo: None,
+            from: None,
+        },
+        Origin::Sync { serial: None },
+    ];
+    for o in all {
+        assert_eq!(serde_json::to_value(&o).unwrap()["kind"], o.kind(), "{o:?}");
+    }
+}
+
+/// A hosted repository's commits record when each package version and
+/// name first came in (the name with the kind of commit: an upload's),
+/// kept when the file changes or goes; a mirror's syncs record neither.
+#[test]
+fn first_seen_hosted_commits_record_it_mirror_syncs_do_not() {
+    let (_d, e) = engine();
+    hosted(&e, "h");
+    upload(&e, "h", "f/hello_1", "one");
+    let id = e.repo("h").unwrap().id;
+    let seen = e.first_seen(id, "hello").unwrap();
+    assert_eq!(seen.keys().collect::<Vec<_>>(), ["1"]);
+    assert_eq!(seen["1"].since, seen["1"].at);
+    e.db()
+        .write(|tx| tx.execute("UPDATE first_seen SET at = 1, since = 1", []))
+        .unwrap();
+    upload(&e, "h", "f/hello_1", "two");
+    let p = e.plan_remove("h", &["f/hello_1".into()], "t").unwrap();
+    e.apply(&p, "t").unwrap();
+    let kept = pkgpod_engine::FirstSeen { at: 1, since: 1 };
+    assert_eq!(e.first_seen(id, "hello").unwrap()["1"], kept);
+    let via: String = e
+        .db()
+        .read(|c| c.query_row("SELECT via FROM names WHERE repo = ?1", [id], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(via, "upload");
+
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let m = versioned_mirror(&e, "m", json!({}));
+    let root = synced(&e, &m, &[("f/hello_1", "one")]);
+    assert_eq!(sync_version(&e, "m", root, None, none).unwrap(), Some(1));
+    assert!(e.first_seen(m.id, "hello").unwrap().is_empty());
+    assert!(names(&e, "m").is_empty());
+}
+
 /// A mirror that keeps versions makes one of each sync that changed its
 /// tree: current as a hosted one's are, from a sync (its upstream's
 /// serial), labelled and resolved alike, with no catalog. One that does

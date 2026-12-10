@@ -3041,7 +3041,7 @@ mod tests {
         let l = lines(&dump.join("repos/g/names.jsonl"));
         assert_eq!(
             Value::Array(l.into_iter().map(Value::Object).collect()),
-            json!([{"name": "acme", "first": was[2][0].1, "origin": "py2", "via": ""}])
+            json!([{"name": "acme", "first": was[2][0].1, "origin": "py2", "via": "change"}])
         );
         assert_eq!(json_file(&dump.join("DUMP.json"))["counts"]["names"], 4);
 
@@ -3053,6 +3053,24 @@ mod tests {
         let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(repos.map(|r| rows(&new, r)), was);
+        // How each came in there, not by the import's commit.
+        let via = |app: &App, repo: &str| -> Vec<(String, String)> {
+            app.db
+                .read(|c| {
+                    let mut st = c.prepare(
+                        "SELECT n.name, n.via FROM names n
+                         JOIN repos r ON r.id = n.repo WHERE r.name = ?1 ORDER BY n.name",
+                    )?;
+                    st.query_map([repo], |x| Ok((x.get(0)?, x.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            via(&new, "py"),
+            [pair("gone", "change"), pair("hello-world", "change")]
+        );
+        assert_eq!(via(&new, "g"), [pair("acme", "change")]);
         let ids = |app: &App, r: &[&str]| -> Vec<i64> {
             r.iter().map(|r| app.engine.repo(r).unwrap().id).collect()
         };
@@ -3074,6 +3092,7 @@ mod tests {
         assert!(!held(&bare, &["g"], "acme"), "the group's");
         let now = rows(&bare, "py");
         assert_eq!(named(&now), [pair("hello-world", "")]);
+        assert_eq!(via(&bare, "py"), [pair("hello-world", "import")]);
         assert!(now[0].1 > was[0][1].1, "{now:?} {was:?}");
     }
 
@@ -3362,9 +3381,10 @@ mod tests {
             ..all()
         };
         let rep = export(&old, &one, opt, &mut |_| {}).unwrap();
+        // The tree's commit's, and the proxy's.
         assert_eq!(
             (rep.first_seen, rep.states, rep.redactions, rep.held),
-            (3, 2, 2, 2)
+            (4, 2, 2, 2)
         );
         let held_lines = lines(&one.join("repos/tree/held.jsonl"));
         assert_eq!(held_lines.len(), 2);
@@ -3403,7 +3423,7 @@ mod tests {
             rep.warnings
         );
         let t = rep.repos.iter().find(|r| r.name == "tree").unwrap();
-        assert_eq!((t.first_seen, t.states, t.redactions, t.held), (1, 1, 2, 1));
+        assert_eq!((t.first_seen, t.states, t.redactions, t.held), (2, 1, 2, 1));
         // The same rows, by repository name.
         let q = |a: &App, sql: &str| a.db.read(|c| super::super::rows(c, sql)).unwrap();
         for sql in [
@@ -3480,5 +3500,22 @@ mod tests {
         );
         assert_eq!(a["share_links"], b["share_links"]);
         assert_eq!(b["hooks"][1], a["hooks"][1]);
+
+        // Taken in, the held change is the engine's to release.
+        let h = new.engine.held_one(5).unwrap();
+        assert_eq!(h.items, [("acme".to_string(), "2.0.0".to_string())]);
+        let out = new.engine.release(5, "admin", |_| false).unwrap();
+        assert_eq!(out.version.unwrap().actor, "dev");
+        let tree = new.engine.repo("tree").unwrap();
+        let root = new.engine.current(&tree).unwrap().unwrap().root;
+        let paths: Vec<String> = new
+            .engine
+            .objects()
+            .walk(&root, "")
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(paths, ["acme-2.0.0.txt"]);
     }
 }

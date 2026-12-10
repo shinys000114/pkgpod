@@ -9,12 +9,15 @@
 
 pub mod cache;
 pub mod check;
+pub mod first_seen;
 pub mod format;
 pub mod group;
+pub mod held;
 pub mod history;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
+pub mod state;
 pub mod tree;
 pub mod version;
 
@@ -28,13 +31,16 @@ pub use engine::{
     Version,
 };
 pub use engine::{Label, LabelKind, LabelSet};
+pub use first_seen::FirstSeen;
 pub use format::{
     CheckCx, Checked, Cx, FormHints, Format, Indexed, Item, PublishCx, RepoInfo, Signer, Upload,
 };
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
+pub use held::{Held, Reapplied};
 pub use history::FileVersion;
 pub use seen::{HELD_WALK, Seen};
+pub use state::{Redaction, State, States};
 pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};
 pub use tree::{Change, Edit, Entry, Objects};
 

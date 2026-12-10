@@ -5,9 +5,11 @@
 //! What stays: every version retention keeps (a versioned mirror's
 //! too), the trees they reach (state and served), the blobs those name,
 //! and what formats say those blobs reference; the blobs of files'
-//! versions ([`crate::history`]). A mirror's received tree is no part
-//! of it: only the store is swept, and a blob linked from a tree loses
-//! only its store's name, and mirrors' rows of it in [`crate::seen`].
+//! versions ([`crate::history`]); the blobs held changes put (and what
+//! those reference, [`crate::held`]) and redacted blobs
+//! ([`crate::state`]). A mirror's received tree is no part of it: only
+//! the store is swept, and a blob linked from a tree loses only its
+//! store's name, and mirrors' rows of it in [`crate::seen`].
 //! Objects and blobs younger than the grace period stay too (a blob's
 //! time as [`Store::time`] tells, a linked one's too), since a computed
 //! plan may name them before it is applied.
@@ -138,6 +140,7 @@ impl Engine {
         self.mark_versions(&mut m, &pruned)?;
         self.mark_cache(&mut m)?;
         self.mark_history(&mut m)?;
+        self.mark_held(&mut m)?;
 
         let old: Vec<Digest> = self.db().read(|c| {
             let mut st = c.prepare("SELECT id FROM objects WHERE created <= ?1")?;
@@ -251,8 +254,10 @@ impl Engine {
         between(what);
         let g = (!dry_run).then(|| self.gc_lock.write().unwrap_or_else(|e| e.into_inner()));
         self.mark_versions(m, skip)?;
-        // Written with the versions that make them, under the lock.
+        // Written with the versions that make them, under the lock;
+        // held changes and redactions are written holding it shared.
         self.mark_history(m)?;
+        self.mark_held(m)?;
         Ok(g)
     }
 
@@ -328,10 +333,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Marks the blobs held changes put (and what those reference) and
+    /// redacted blobs: roots of their own.
+    fn mark_held(&self, m: &mut Marks) -> Result<()> {
+        for (storage, d) in self.held_blobs()?.into_iter().chain(self.redacted_blobs()?) {
+            m.blobs.entry(storage).or_default().insert(d);
+        }
+        Ok(())
+    }
+
     /// The blobs only versioned mirrors' versions name (and what formats
     /// say those reference): no other repository's version, proxy's
-    /// cache or file's version names them. What a backup without the
-    /// mirrors leaves out, with the mirrors' versions.
+    /// cache, file's version, held change or redaction names them. What
+    /// a backup without the mirrors leaves out, with the mirrors'
+    /// versions.
     pub fn mirrors_only(&self) -> Result<HashSet<Digest>> {
         // No mirror keeps a version: none to walk the others for.
         let any: bool = self.db().read(|c| {
@@ -378,6 +393,12 @@ impl Engine {
             others.extend(self.cache_blobs(r.id)?);
         }
         others.extend(self.history_blobs()?.into_iter().map(|(_, d, _)| d));
+        others.extend(
+            self.held_blobs()?
+                .into_iter()
+                .chain(self.redacted_blobs()?)
+                .map(|(_, d)| d),
+        );
         mirrors.retain(|d| !others.contains(d));
         Ok(mirrors)
     }

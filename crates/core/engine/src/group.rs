@@ -78,12 +78,13 @@ pub struct Left {
 }
 
 /// Copies the names repository `member` (by its name, its row still
-/// there) has held under group `group`'s id, `origin` its name; a name
-/// the group holds already keeps the row it has.
+/// there) has held under group `group`'s id, `origin` its name (and
+/// how each came in, its rows' `via`); a name the group holds already
+/// keeps the row it has.
 fn keep_names(tx: &Transaction, group: i64, member: &str) -> rusqlite::Result<usize> {
     tx.execute(
-        "INSERT OR IGNORE INTO names (repo, name, first, origin)
-         SELECT ?1, n.name, n.first, r.name FROM names n JOIN repos r ON r.id = n.repo
+        "INSERT OR IGNORE INTO names (repo, name, first, origin, via)
+         SELECT ?1, n.name, n.first, r.name, n.via FROM names n JOIN repos r ON r.id = n.repo
          WHERE r.name = ?2",
         params![group, member],
     )

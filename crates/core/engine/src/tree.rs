@@ -668,7 +668,7 @@ impl Objects {
 }
 
 /// One leaf that differs between two trees.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     pub path: String,
     pub old: Option<Entry>,
