@@ -382,3 +382,49 @@ fn a_release_keeps_what_changed_since() {
     let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{two}"), None);
     assert_eq!(st, 200);
 }
+
+/// twine's upload (as twine sends it) and a chart's upload to a chart
+/// repository, held: 202, why in plain text; released, served.
+#[test]
+fn twine_and_chart_uploads_are_held() {
+    if !pkgpod_deb::testutil::have("python3") {
+        return;
+    }
+    let s = Server::start();
+    let w = crate::formats::repo_token(&s, "py -f pypi");
+    repo(&s, "charts -f helm");
+    let c = crate::formats::token(&s, "charts-w", "charts", true);
+    hold_uploads(&s, "py");
+    cli_ok(&s, "repo set charts hooks_before=q");
+
+    let d = s.dir.path().join("dists");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = make_dist(&d, "hello", "1.0.0", "wheel", "", 0);
+    let (st, said) = twine_upload(&s.url("/py/"), Some(("__token__", &w)), &f);
+    assert_eq!(st, 202, "{said}");
+    assert!(
+        said.starts_with("held for review: q: q looked; id "),
+        "{said}"
+    );
+    let page = |s: &Server| get(&s.url("/py/simple/hello/"), Some(("__token__", &w)));
+    assert!(!page(&s).1.contains("hello-1.0.0"));
+    assert_eq!(release_all(&s, "py"), 1);
+    let (st, text) = page(&s);
+    assert!(st == 200 && text.contains("hello-1.0.0"), "{st} {text}");
+
+    let work = s.dir.path().join("chart");
+    std::fs::create_dir_all(&work).unwrap();
+    let tgz = crate::helm::chart(&work, "0.1.0", "x");
+    let (st, said) = crate::formats::put_as(&s, "/charts/upload", &c, tgz);
+    assert_eq!(st, 202, "{said}");
+    assert!(
+        said.starts_with("held for review: q: q looked; id "),
+        "{said}"
+    );
+    assert_eq!(release_all(&s, "charts"), 1);
+    let (st, index) = get(&s.url("/charts/index.yaml"), Some(("token", &c)));
+    assert!(
+        st == 200 && index.contains("version: 0.1.0"),
+        "{st} {index}"
+    );
+}
