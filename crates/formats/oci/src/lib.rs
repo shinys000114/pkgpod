@@ -539,6 +539,11 @@ impl Format for Oci {
         })
     }
 
+    /// A tag: a push of another manifest under it moves it.
+    fn pointer_path(&self, path: &str) -> bool {
+        split_path(path).is_some_and(|(_, kind, _)| kind == TAGS)
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let leaves = cx.objects.walk(&cx.root, "")?;
         if let Some(p) = Images::of(&leaves).problem() {
@@ -573,6 +578,19 @@ mod tests {
         ] {
             let e = check(json!([bad])).unwrap_err().to_string();
             assert!(e.contains("image name components"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn tags_are_pointers() {
+        let m = format!("team/app/_manifests/sha256:{}", "a".repeat(64));
+        for (path, pointer) in [
+            ("app/_tags/latest", true),
+            ("team/app/_tags/v1.0", true),
+            (m.as_str(), false),
+            ("app", false),
+        ] {
+            assert_eq!(Oci.pointer_path(path), pointer, "{path}");
         }
     }
 

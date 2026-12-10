@@ -687,6 +687,16 @@ pub trait Format: Send + Sync {
     fn package_of(&self, path: &str, entry: &Entry) -> Option<String> {
         self.catalog(path, entry).map(|it| it.name)
     }
+    /// Whether `path` of a state tree is a pointer: a leaf that names one
+    /// version of a package and that a later publish of another version
+    /// moves (npm's `<pkg>/_dist-tags/<tag>`, OCI's `<image>/_tags/<tag>`).
+    /// A held change re-applied on a newer tree where such a leaf has
+    /// moved since skips it rather than be refused as a conflict; any
+    /// other path that differs is a conflict.
+    fn pointer_path(&self, path: &str) -> bool {
+        let _ = path;
+        false
+    }
     /// Further blobs a blob entry references (an OCI manifest's layers),
     /// kept by garbage collection while the entry is.
     fn references(&self, entry: &Entry, store: &Store) -> Vec<Digest> {

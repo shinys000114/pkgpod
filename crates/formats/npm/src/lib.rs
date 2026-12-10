@@ -713,6 +713,11 @@ impl Format for Npm {
         })
     }
 
+    /// A dist-tag: every publish moves `latest` (or the tag it names).
+    fn pointer_path(&self, path: &str) -> bool {
+        split_path(path).is_some_and(|(_, kind, _)| kind == TAGS)
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let leaves = cx.objects.walk(&cx.root, "")?;
         let p = Packages::of(&leaves);
@@ -779,6 +784,19 @@ mod tests {
         assert_eq!(left["description"], "v1.1.0");
         let every = set(&["1.0.0", "1.1.0", "2.0.0"]);
         assert_eq!(packument("hello", &p, "http://h/n/", &every), None);
+    }
+
+    #[test]
+    fn dist_tags_are_pointers() {
+        for (path, pointer) in [
+            ("hello/_dist-tags/latest", true),
+            ("@team/lib/_dist-tags/beta", true),
+            ("hello/_versions/1.0.0", false),
+            ("@team/lib/_versions/1.0.0", false),
+            ("hello", false),
+        ] {
+            assert_eq!(Npm.pointer_path(path), pointer, "{path}");
+        }
     }
 
     #[test]
