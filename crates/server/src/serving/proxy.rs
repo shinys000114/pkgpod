@@ -950,7 +950,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         && let Some(at) = file_opens(&app, &r, &a).await
     {
         let why = crate::serving::cooldown::why(&a.name, &a.version, at);
-        return crate::serving::withheld::refuse(StatusCode::FORBIDDEN, &why);
+        return crate::serving::withheld::refuse_in(&r, StatusCode::FORBIDDEN, &why);
     }
     if let Some(own) = own {
         // A checksum of a document versions are left out of: of the

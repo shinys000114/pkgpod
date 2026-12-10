@@ -2,8 +2,9 @@
 
 //! What a repository does not serve, whichever of its addresses asks:
 //! the blobs redacted in it (410 Gone) and the files of its package
-//! versions quarantined (403 Forbidden), each answer saying why in a
-//! plain body and in `X-Pkgpod-Why`; and the package versions its
+//! versions quarantined (403 Forbidden), each answer saying why in its
+//! body (plain, or where the format's client reads it: [`refuse_in`])
+//! and in `X-Pkgpod-Why`; and the package versions its
 //! indexes leave out (hidden and quarantined ones), which the formats
 //! that make their indexes per request read
 //! ([`pkgpod_proto::host::Host::hidden`]). A hidden version's files are
@@ -142,6 +143,25 @@ pub(crate) fn refuse(status: StatusCode, why: &str) -> Response {
     r
 }
 
+/// [`refuse`], its body as repository `repo`'s clients read why from
+/// it: npm shows a refusal's reason only from a JSON body's `error`, so
+/// an npm repository's is `{"error": why}`; any other's is plain text.
+pub(crate) fn refuse_in(repo: &RepoInfo, status: StatusCode, why: &str) -> Response {
+    if repo.format != "npm" {
+        return refuse(status, why);
+    }
+    let body = serde_json::json!({ "error": why }).to_string();
+    let mut r = (status, body).into_response();
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(WHY, header_of(why));
+    r
+}
+
 /// Why a blob redacted for `reason` is not served.
 fn redacted_why(reason: &str) -> String {
     said("redacted", reason)
@@ -220,7 +240,8 @@ pub(crate) fn check(
         .map(|why| (StatusCode::FORBIDDEN, quarantined_why(&name, &version, why)))
 }
 
-/// [`check`]'s answer: the refusal, if the file is refused.
+/// [`check`]'s answer: the refusal, if the file is refused, in the body
+/// its clients read ([`refuse_in`]).
 pub(crate) fn refusal(
     app: &App,
     repo: &RepoInfo,
@@ -229,7 +250,7 @@ pub(crate) fn refusal(
     entry: Option<&Entry>,
     item: Option<(&str, &str)>,
 ) -> Option<Response> {
-    check(app, repo, path, sha, entry, item).map(|(st, why)| refuse(st, &why))
+    check(app, repo, path, sha, entry, item).map(|(st, why)| refuse_in(repo, st, &why))
 }
 
 /// [`refusal`] on an async request's thread, where its caller holds no
@@ -263,13 +284,14 @@ pub(crate) async fn refusal_of(
     if !applies(repo) {
         return None;
     }
-    let (app, repo, path) = (app.clone(), repo.clone(), path.to_string());
+    let (app, r, path) = (app.clone(), repo.clone(), path.to_string());
     tokio::task::spawn_blocking(move || {
-        refusal(&app, &repo, &path, sha.as_ref(), entry.as_ref(), None)
+        refusal(&app, &r, &path, sha.as_ref(), entry.as_ref(), None)
     })
     .await
     .unwrap_or_else(|_| {
-        Some(refuse(
+        Some(refuse_in(
+            repo,
             StatusCode::INTERNAL_SERVER_ERROR,
             "what is withheld could not be read",
         ))
@@ -299,5 +321,38 @@ mod tests {
         assert_eq!(r.headers()[WHY], "hello 1.0.0 is quarantined");
         let long = "x".repeat(500);
         assert_eq!(refuse(StatusCode::GONE, &long).headers()[WHY].len(), 200);
+    }
+
+    /// An npm repository's refusal says why in a JSON body's `error`,
+    /// which npm shows, with the same status and header; another
+    /// format's in plain text.
+    #[tokio::test]
+    async fn npm_reads_why_from_a_json_error() {
+        let repo = |format: &str| RepoInfo {
+            id: 1,
+            name: "acme".into(),
+            format: format.into(),
+            kind: Kind::Hosted,
+            storage: "main".into(),
+            storage_path: std::path::PathBuf::new(),
+            settings: serde_json::json!({}),
+            current: None,
+            created: 0,
+        };
+        let why = quarantined_why("hello", "1.0.0", "a bad build");
+        let r = refuse_in(&repo("npm"), StatusCode::FORBIDDEN, &why);
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let h = r.headers().clone();
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        assert_eq!(h[WHY], "hello 1.0.0 is quarantined: a bad build");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, serde_json::json!({"error": why}));
+        let r = refuse_in(&repo("pypi"), StatusCode::FORBIDDEN, &why);
+        assert_eq!(
+            r.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
     }
 }

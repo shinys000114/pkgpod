@@ -88,8 +88,9 @@ fn dir_of(s: &Server, name: &str) -> PathBuf {
 /// installs the older one, and so does a bare install (latest is moved
 /// off it, `npm dist-tag ls` says so too); its tarball is installed
 /// still by its address. A version quarantined fails `npm ci` of a
-/// lockfile that names it, 403 (npm shows no reason of a text body: the
-/// answer says it); available again, it installs.
+/// lockfile that names it, and `npm install` of its tarball's address,
+/// 403, npm saying why (the JSON body's error); available again, it
+/// installs.
 #[test]
 fn npm_passes_over_hidden_and_refuses_quarantined() {
     if !have("npm") {
@@ -142,10 +143,12 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
     let home = npm_home(dir, "h3", &reg, None);
     let (ok, out) = npm(&home, &app, &["ci", "--no-audit", "--no-fund"]);
     let tgz = s.url("/js/hello-pkg/-/hello-pkg-1.0.0.tgz");
-    let refused = format!("403 Forbidden - GET {tgz}");
+    let why = "hello-pkg 1.0.0 is quarantined: a bad build";
+    let refused = format!("403 Forbidden - GET {tgz} - {why}");
+    assert!(!ok && out.contains(&refused), "{out}");
+    let (ok, out, _) = npm_install(&home, &apps, "quarantined", &tgz);
     assert!(!ok && out.contains(&refused), "{out}");
     let r = send_as(reqwest::Method::GET, &tgz, Who::Anon, "");
-    let why = "hello-pkg 1.0.0 is quarantined: a bad build";
     assert_eq!((r.status, r.h("x-pkgpod-why")), (403, Some(why.into())));
     cli_ok(&s, "state js hello-pkg@1.0.0 available");
     let home = npm_home(dir, "h4", &reg, None);
@@ -258,7 +261,7 @@ fn npm_tarball(home: &Path, dir: &Path, name: &str, version: &str) -> Vec<u8> {
 /// An npm proxy whose cooldown holds back what its upstream published
 /// a day ago, with npm: a bare install and a range install the older
 /// version, `npm dist-tag ls` says so, the new one is not found, and its
-/// tarball asked for by its address is refused (403, saying when it
+/// tarball asked for by its address is refused (403, npm saying when it
 /// opens); a name `cooldown_exempt` matches installs the new one.
 #[test]
 fn npm_proxy_cooldown_with_npm() {
@@ -327,10 +330,11 @@ fn npm_proxy_cooldown_with_npm() {
     assert!(!ok && out.contains("ETARGET"), "{out}");
     let tgz = s.url("/np/hello-pkg/-/hello-pkg-2.0.0.tgz");
     let (ok, out, _) = npm_install(&home, &apps, "byurl", &tgz);
-    assert!(!ok && out.contains("403"), "{out}");
-    let r = send_as(reqwest::Method::GET, &tgz, Who::Anon, "");
     let opens = utc(fresh + 7 * 86_400, "%Y-%m-%dT%H:%M:%SZ");
     let why = format!("hello-pkg 2.0.0 opens at {opens} (cooldown)");
+    // npm says why: the JSON body's error.
+    assert!(!ok && out.contains("403") && out.contains(&why), "{out}");
+    let r = send_as(reqwest::Method::GET, &tgz, Who::Anon, "");
     assert_eq!((r.status, r.h("x-pkgpod-why")), (403, Some(why)));
     let fetched = asked.lock().unwrap().clone();
     assert!(

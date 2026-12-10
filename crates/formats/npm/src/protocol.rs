@@ -401,7 +401,9 @@ async fn read(
 }
 
 /// npm search: packages whose name, description or keywords hold every
-/// word asked, each with its latest version.
+/// word asked, each with its latest version, as its packument says it
+/// ([`latest_left`]): the versions hidden or quarantined left out, and
+/// a package with none left.
 async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
     let q = pkgpod_proto::query::params(query);
     let s = |k: &str| q.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -415,18 +417,16 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
     let Some(v) = a.current.clone() else {
         return reply(StatusCode::OK, json!({"objects": [], "total": 0}));
     };
-    let app2 = app.clone();
+    let (app2, r2) = (app.clone(), a.repo.clone());
     let found = tokio::task::spawn_blocking(move || {
         let leaves = app2.engine().objects().walk(&v.root, "").unwrap_or_default();
         let p = Packages::of(&leaves);
+        let hidden = app2.hidden(&r2);
         let mut out = Vec::new();
         for (name, versions) in &p.versions {
-            let latest = p
-                .tags
-                .get(name)
-                .and_then(|t| t.get("latest"))
-                .and_then(|l| versions.get(l))
-                .or_else(|| versions.values().next_back());
+            let tagged = p.tags.get(name).and_then(|t| t.get("latest"));
+            let left = versions.keys().filter(|v| !hidden.versions(name).contains(*v));
+            let latest = latest_left(tagged.map(String::as_str), left).and_then(|l| versions.get(l));
             let Some((m, _, _)) = latest else {
                 continue;
             };
@@ -465,6 +465,27 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
         StatusCode::OK,
         json!({"objects": objects, "total": total, "time": crate::iso_time(pkgpod_base::now())}),
     )
+}
+
+/// The latest of versions `left` (those not hidden or quarantined), as
+/// a packument's `latest` is ([`crate::rules::leave_out`]): the one the
+/// `latest` tag names (`tagged`) where it is left, else the highest
+/// release left, else the highest version left; none where none is.
+fn latest_left<'a>(
+    tagged: Option<&str>,
+    left: impl Iterator<Item = &'a String>,
+) -> Option<&'a str> {
+    let left: Vec<&str> = left.map(String::as_str).collect();
+    if let Some(t) = tagged.and_then(|t| left.iter().find(|v| **v == t)) {
+        return Some(t);
+    }
+    let highest = |release: bool| {
+        left.iter()
+            .filter(|x| !release || !pkgpod_engine::version::semver_pre(x))
+            .max_by(|a, b| crate::compare(a, b))
+            .copied()
+    };
+    highest(true).or_else(|| highest(false))
 }
 
 enum Change {
@@ -761,6 +782,22 @@ mod tests {
             current: None,
             created: 0,
         }
+    }
+
+    /// Search's latest is the packument's: the tagged one where it is
+    /// left, else the highest release left (by semver, not by text),
+    /// else the highest left; none where none is.
+    #[test]
+    fn search_latest_leaves_withheld_versions_out() {
+        let vs = |l: &[&str]| l.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let all = vs(&["1.0.0", "1.10.0", "1.9.0", "2.0.0-rc.1"]);
+        assert_eq!(latest_left(Some("1.9.0"), all.iter()), Some("1.9.0"));
+        let left = vs(&["1.0.0", "1.10.0", "2.0.0-rc.1"]);
+        assert_eq!(latest_left(Some("1.9.0"), left.iter()), Some("1.10.0"));
+        assert_eq!(latest_left(None, left.iter()), Some("1.10.0"));
+        let pre = vs(&["2.0.0-rc.1", "2.0.0-rc.2"]);
+        assert_eq!(latest_left(Some("1.0.0"), pre.iter()), Some("2.0.0-rc.2"));
+        assert_eq!(latest_left(Some("1.0.0"), [].iter()), None);
     }
 
     /// An answer's status, its headers (sorted, but the date) and its

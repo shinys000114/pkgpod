@@ -59,7 +59,8 @@ fn last_summary(s: &Server, repo: &str) -> String {
 
 /// A version hidden in a hosted npm repository leaves its packument and
 /// is downloaded still; quarantined, its tarball is refused (403, with
-/// why); available again, it is back. Each change is audited and listed
+/// why in a JSON body's error, as npm reads it); available again, it is
+/// back. Search's latest leaves them out too. Each change is audited and listed
 /// by `pkgpod state` (npm makes its packuments per request: no version
 /// is published for it).
 #[test]
@@ -93,7 +94,10 @@ fn npm_hidden_and_quarantined_versions() {
     assert_eq!(r.status, 403, "{}", r.body);
     let why = "hello 1.0.0 is quarantined: a bad build";
     assert_eq!(r.h("x-pkgpod-why").as_deref(), Some(why));
-    assert_eq!(r.body.trim(), why);
+    // In the JSON body's error, which npm shows.
+    let said: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(said, json!({ "error": why }));
+    assert_eq!(r.h("content-type").as_deref(), Some("application/json"));
     assert_eq!(r.h("cache-control").as_deref(), Some("no-store"));
     assert_eq!(npm_versions(&s, "js", "hello"), ["2.0.0"]);
     assert_eq!(anon(&s, "/js/hello/-/hello-2.0.0.tgz").status, 200);
@@ -124,6 +128,23 @@ fn npm_hidden_and_quarantined_versions() {
             "hello 1.0.0 hidden: yanked",
         ]
     );
+    // npm search's latest leaves them out as the packument does, and a
+    // package with none left.
+    let search = || {
+        let r = anon(&s, "/js/-/v1/search?text=hello");
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        let found = v["objects"].as_array().unwrap().iter();
+        found
+            .map(|o| o["package"]["version"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search(), ["2.0.0"]);
+    cli_ok(&s, "state js hello@2.0.0 hidden");
+    assert_eq!(search(), ["1.0.0"]);
+    cli_ok(&s, "state js hello@1.0.0 quarantined");
+    assert!(search().is_empty());
+    cli_ok(&s, "state js hello@1.0.0 available");
+    cli_ok(&s, "state js hello@2.0.0 available");
 
     // A version the repository never had, and a writer who is no admin.
     let e = cli_fails(&s, "state js hello@9.9.9 hidden");
@@ -685,7 +706,8 @@ fn npm_proxy_cooldown() {
     let opens = utc(fresh + 7 * 86_400, "%Y-%m-%dT%H:%M:%SZ");
     let why = format!("hello 2.0.0 opens at {opens} (cooldown)");
     assert_eq!(r.h("x-pkgpod-why"), Some(why.clone()));
-    assert_eq!(r.body.trim(), why);
+    let said: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(said, json!({ "error": why }));
     let tgz_asked = |p: &str| asked.lock().unwrap().iter().any(|x| x == p);
     assert!(!tgz_asked("/hello/-/hello-2.0.0.tgz"));
     assert_eq!(anon(&s, "/np/hello/-/hello-1.0.0.tgz").status, 200);
