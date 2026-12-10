@@ -35,7 +35,10 @@ pub fn module<S: AsRef<str>>(segs: &[S]) -> bool {
 }
 
 /// Go's module proxy protocol: `<module>/@v/list`, `<module>/@latest`
-/// (metadata), `<module>/@v/<version>.info|.mod|.zip` (files).
+/// (metadata), `<module>/@v/<version>.info|.mod|.zip` (files). A file's
+/// version is as its list and the states name it: its path's escaped
+/// capitals (`v1.0.0-!r!c1`) unescaped (`v1.0.0-RC1`); one not escaped
+/// as go escapes is as it is.
 fn classify(rel: &[String]) -> Option<Asked> {
     let at = rel.iter().position(|s| s == "@v" || s == "@latest")?;
     if !module(&rel[..at]) {
@@ -71,7 +74,7 @@ fn classify(rel: &[String]) -> Option<Asked> {
                 path,
                 kind: CacheKind::File,
                 name,
-                version: ver.to_string(),
+                version: crate::unescape(ver).unwrap_or_else(|| ver.to_string()),
                 count: ext == "zip",
                 url: None,
                 expect: None,
@@ -508,6 +511,28 @@ mod tests {
                     "example.com/hello/@v/v.zip",
                     "v",
                     true,
+                )),
+            ),
+            // A version's capitals, escaped in its path, as its list and
+            // its states name it; one not escaped as go escapes, as it is.
+            (
+                "example.com/hello/@v/v1.0.0-!r!c1.zip",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v1.0.0-%21r%21c1.zip",
+                    "v1.0.0-RC1",
+                    true,
+                )),
+            ),
+            (
+                "example.com/hello/@v/v1.0.0-!R.info",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v1.0.0-%21R.info",
+                    "v1.0.0-!R",
+                    false,
                 )),
             ),
         ];

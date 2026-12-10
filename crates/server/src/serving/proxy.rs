@@ -945,24 +945,31 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     if a.kind == CacheKind::File && !a.version.is_empty() {
         see_name(&app, &r, &up, &a).await;
     }
-    if a.kind == CacheKind::File
-        && !a.version.is_empty()
-        && let Some(at) = file_opens(&app, &r, &a).await
-    {
-        let why = crate::serving::cooldown::why(&a.name, &a.version, at);
-        return crate::serving::withheld::refuse_in(&r, StatusCode::FORBIDDEN, &why);
+    if a.kind == CacheKind::File && !a.version.is_empty() {
+        match file_opens(&app, &r, &a).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                return crate::serving::withheld::refuse_in(&r, StatusCode::FORBIDDEN, &why);
+            }
+            Err(no) => return no.answer(&r),
+        }
     }
     if let Some(own) = own {
         // A checksum of a document versions are left out of: of the
         // document as answered (its .asc, a signature of the upstream's
         // whole one, none then).
-        if let Some(doc) = signed_doc(own, &a)
-            && !left_out(&app, &r, &doc).await.is_empty()
-        {
-            return lost();
+        if let Some(doc) = signed_doc(own, &a) {
+            match left_out(&app, &r, &doc).await {
+                Ok(hidden) if hidden.is_empty() => {}
+                Ok(_) => return lost(),
+                Err(no) => return no.answer(&r),
+            }
         }
         if let Some(mut doc) = own.sum_of(&a) {
-            let hidden = left_out(&app, &r, &doc).await;
+            let hidden = match left_out(&app, &r, &doc).await {
+                Ok(hidden) => hidden,
+                Err(no) => return no.answer(&r),
+            };
             if !hidden.is_empty() {
                 let asked = (req.headers().clone(), method == Method::HEAD);
                 return summed(&app, &r, &up, own, &a, &mut doc, &hidden, asked).await;
@@ -986,7 +993,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     // is made where there are some.
     let hidden = match own {
         Some(own) if a.kind == CacheKind::Meta && own.leaves_out(&a) => {
-            left_out(&app, &r, &a).await
+            match left_out(&app, &r, &a).await {
+                Ok(hidden) => hidden,
+                Err(no) => return no.answer(&r),
+            }
         }
         _ => Default::default(),
     };
@@ -1091,11 +1101,11 @@ async fn left_out(
     app: &Arc<App>,
     r: &RepoInfo,
     a: &pkgpod_proto::rules::Asked,
-) -> std::collections::BTreeSet<String> {
-    let (app, r, name, path) = (app.clone(), r.clone(), a.name.clone(), a.path.clone());
-    tokio::task::spawn_blocking(move || crate::serving::cooldown::left_out(&app, &r, &name, &path))
+) -> Result<std::collections::BTreeSet<String>, crate::serving::cooldown::Closed> {
+    let (app, r2, name, path) = (app.clone(), r.clone(), a.name.clone(), a.path.clone());
+    tokio::task::spawn_blocking(move || crate::serving::cooldown::left_out(&app, &r2, &name, &path))
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "what it leaves out", e)))
 }
 
 /// Reads the document of the package of file `a` of proxy `r` first
@@ -1137,18 +1147,21 @@ async fn see_name(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &pkgpod_proto:
     }
 }
 
-/// When file `a` of proxy `r` opens, where its cooldown holds it back
-/// ([`crate::serving::cooldown::file_opens`]).
-async fn file_opens(app: &Arc<App>, r: &RepoInfo, a: &pkgpod_proto::rules::Asked) -> Option<i64> {
+/// Why file `a` of proxy `r` is refused, where its cooldown holds it
+/// back ([`crate::serving::cooldown::file_opens`]).
+async fn file_opens(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    a: &pkgpod_proto::rules::Asked,
+) -> Result<Option<String>, crate::serving::cooldown::Closed> {
     let days = r.settings.get("cooldown_days").and_then(Value::as_i64);
     if days.unwrap_or(0) <= 0 {
-        return None;
+        return Ok(None);
     }
-    let (app, r, a) = (app.clone(), r.clone(), a.clone());
-    tokio::task::spawn_blocking(move || crate::serving::cooldown::file_opens(&app, &r, &a))
+    let (app, r2, a) = (app.clone(), r.clone(), a.clone());
+    tokio::task::spawn_blocking(move || crate::serving::cooldown::file_opens(&app, &r2, &a))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "its cooldown", e)))
 }
 
 /// The document whose signature `a` is (a `.asc` beside a document

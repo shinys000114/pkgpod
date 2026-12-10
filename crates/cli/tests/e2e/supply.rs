@@ -860,6 +860,196 @@ fn npm_proxy_cooldown() {
     assert_eq!(anon(&s, "/np/hello/-/hello-2.0.0.tgz").status, 200);
 }
 
+/// A go proxy's cooldown dates a version by its first sight here once
+/// the module's first document is read: an `@latest` naming a new
+/// version its author dated years back does not open it (404, its
+/// files refused); the first document's versions are as old as their
+/// times say. A version with capitals is its list's and its states'
+/// (`v1.0.0-RC1`) at its escaped path.
+#[test]
+fn go_proxy_cooldown_and_versions_with_capitals() {
+    let m = "example.com/hello";
+    let old = "2020-01-01T00:00:00Z";
+    let info = |v: &str| format!(r#"{{"Version":"{v}","Time":"{old}"}}"#).into_bytes();
+    let mut files = vec![
+        (format!("/{m}/@v/list"), b"v1.0.0\nv1.0.0-RC1\n".to_vec()),
+        (format!("/{m}/@latest"), info("v1.1.0")),
+    ];
+    for (v, at) in [
+        ("v1.0.0", "v1.0.0"),
+        ("v1.0.0-RC1", "v1.0.0-%21r%21c1"),
+        ("v1.1.0", "v1.1.0"),
+    ] {
+        files.push((format!("/{m}/@v/{at}.info"), info(v)));
+        files.push((format!("/{m}/@v/{at}.zip"), format!("zip {v}").into_bytes()));
+    }
+    let (port, asked) = stub_upstream_log(files);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=7"
+        ),
+    );
+    let r = anon(&s, &format!("/gp/{m}/@v/list"));
+    assert_eq!((r.status, r.body.as_str()), (200, "v1.0.0\nv1.0.0-RC1\n"));
+    assert_eq!(anon(&s, &format!("/gp/{m}/@latest")).status, 404);
+    for f in ["info", "zip"] {
+        let r = anon(&s, &format!("/gp/{m}/@v/v1.1.0.{f}"));
+        assert_eq!(r.status, 403, "{f}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap();
+        assert!(
+            why.starts_with(&format!("{m} v1.1.0 opens at ")) && why.ends_with(" (cooldown)"),
+            "{why}"
+        );
+    }
+    assert!(!asked.lock().unwrap().iter().any(|p| p.contains("v1.1.0")));
+    assert_eq!(anon(&s, &format!("/gp/{m}/@v/v1.0.0.zip")).status, 200);
+
+    // Quarantined as its list names it: its file is refused, its
+    // upstream not asked; available again, it is as old as the list.
+    cli_ok(
+        &s,
+        &format!("state gp {m}@v1.0.0-RC1 quarantined --reason bad"),
+    );
+    let rc = format!("/gp/{m}/@v/v1.0.0-!r!c1.zip");
+    let r = anon(&s, &rc);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(
+        r.h("x-pkgpod-why").as_deref(),
+        Some(format!("{m} v1.0.0-RC1 is quarantined: bad").as_str())
+    );
+    assert!(
+        !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("%21r%21c1.zip"))
+    );
+    cli_ok(&s, &format!("state gp {m}@v1.0.0-RC1 available"));
+    let r = anon(&s, &rc);
+    assert_eq!((r.status, r.body.as_str()), (200, "zip v1.0.0-RC1"));
+}
+
+/// A PyPI proxy dates each file by its own upload time: a wheel added
+/// a day ago to a release made years ago is left out of the project's
+/// page and refused (403, saying when it opens), its upstream not
+/// asked, while the release's old file is served.
+#[test]
+fn pypi_proxy_cooldown_holds_a_file_added_to_an_old_release() {
+    let fresh = pkgpod_base_now() - 86_400;
+    let (sdist, wheel) = ("hello-1.0.tar.gz", "hello-1.0-py3-none-any.whl");
+    let page = json!({"meta": {"api-version": "1.1"}, "name": "hello", "files": [
+        {"filename": sdist, "url": format!("../../files/{sdist}"),
+         "hashes": {"sha256": sha_of(b"sdist")}, "upload-time": "2020-01-01T00:00:00.000000Z"},
+        {"filename": wheel, "url": format!("../../files/{wheel}"),
+         "hashes": {"sha256": sha_of(b"wheel")},
+         "upload-time": utc(fresh, "%Y-%m-%dT%H:%M:%S.000000Z")},
+    ]});
+    let (port, asked) = stub_upstream_log(vec![
+        ("/simple/hello/".into(), page.to_string().into_bytes()),
+        (format!("/files/{sdist}"), b"sdist".to_vec()),
+        (format!("/files/{wheel}"), b"wheel".to_vec()),
+    ]);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create pp -f pypi -k proxy -s upstream=http://127.0.0.1:{port}/simple/ \
+             -s visibility=public -s cooldown_days=7"
+        ),
+    );
+    let r = reqwest::blocking::Client::new()
+        .get(s.url("/pp/simple/hello/"))
+        .header("accept", "application/vnd.pypi.simple.v1+json")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().unwrap();
+    let listed: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [sdist]);
+    let r = anon(&s, &format!("/pp/files/hello/{wheel}"));
+    assert_eq!(r.status, 403, "{}", r.body);
+    let opens = utc(fresh + 7 * 86_400, "%Y-%m-%dT%H:%M:%SZ");
+    assert_eq!(
+        r.h("x-pkgpod-why"),
+        Some(format!("{wheel} of hello 1.0 opens at {opens} (cooldown)"))
+    );
+    assert!(!asked.lock().unwrap().iter().any(|p| p.contains(wheel)));
+    let r = anon(&s, &format!("/pp/files/hello/{sdist}"));
+    assert_eq!((r.status, r.body.as_str()), (200, "sdist"));
+}
+
+/// Where a proxy's first sights cannot be read, or not written as a
+/// name's document is kept, what its cooldown might hold back is
+/// answered 503, saying so, never served; read and written again, as
+/// before.
+#[test]
+fn proxy_cooldown_that_cannot_be_read_serves_nothing() {
+    let fresh = utc(pkgpod_base_now() - 3_600, "%Y-%m-%dT%H:%M:%S.000Z");
+    let (port, _) = stub_upstream_at(|port| {
+        let mut files = Vec::new();
+        for (name, at) in [("hello", "2020-01-01T00:00:00.000Z"), ("acme", &fresh)] {
+            let tgz = format!("http://127.0.0.1:{port}/{name}/-/{name}-1.0.0.tgz");
+            let doc = json!({"name": name,
+                "versions": {"1.0.0": {"name": name, "version": "1.0.0", "dist": {"tarball": tgz}}},
+                "time": {"1.0.0": at},
+                "dist-tags": {"latest": "1.0.0"}});
+            files.push((format!("/{name}"), doc.to_string().into_bytes()));
+            let tgz = format!("/{name}/-/{name}-1.0.0.tgz");
+            files.push((tgz, format!("{name} 1.0.0").into_bytes()));
+        }
+        files
+    });
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=7"
+        ),
+    );
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
+    let db = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    db.execute("ALTER TABLE first_seen RENAME TO first_seen_gone", [])
+        .unwrap();
+    for p in ["/np/hello", "/np/hello/-/hello-1.0.0.tgz"] {
+        let r = anon(&s, p);
+        assert_eq!(r.status, 503, "{p}: {}", r.body);
+        assert_eq!(
+            r.h("x-pkgpod-why").as_deref(),
+            Some("the proxy's cooldown could not be read; try again later"),
+            "{p}"
+        );
+    }
+    db.execute("ALTER TABLE first_seen_gone RENAME TO first_seen", [])
+        .unwrap();
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
+    assert_eq!(anon(&s, "/np/hello/-/hello-1.0.0.tgz").status, 200);
+
+    // Read, but not written as acme's document is kept: its version, an
+    // hour old, is not served as one seen long ago.
+    db.execute(
+        "CREATE TRIGGER no_sights BEFORE INSERT ON first_seen \
+         BEGIN SELECT RAISE(FAIL, 'read only'); END",
+        [],
+    )
+    .unwrap();
+    for p in ["/np/acme", "/np/acme/-/acme-1.0.0.tgz"] {
+        let r = anon(&s, p);
+        assert_eq!(r.status, 503, "{p}: {}", r.body);
+    }
+    db.execute("DROP TRIGGER no_sights", []).unwrap();
+    assert!(npm_versions(&s, "np", "acme").is_empty());
+    assert_eq!(anon(&s, "/np/acme/-/acme-1.0.0.tgz").status, 403);
+}
+
 /// A name a hosted npm registry publishes is not fetched by a proxy of
 /// npm (404, saying where it is published to a caller who may read that
 /// registry), unless the proxy's include names it exactly; a name a
@@ -959,6 +1149,40 @@ fn names_published_here_and_claimed() {
     // A repository that protects no names leaves them to its proxies.
     cli_ok(&s, "repo set js -s protect_names=false");
     assert_eq!(anon(&s, "/np/hello").status, 200);
+}
+
+/// A name an OCI proxy fetched first, as an npm proxy's: a hosted push
+/// of a tag of the image is refused until the name is claimed, and the
+/// proxy fetches it no more once it is published here.
+#[test]
+fn oci_names_a_proxy_saw_first() {
+    let up = Server::start();
+    up.mkrepo("hub -f oci -s visibility=public");
+    let uw = up.mktoken("w --repos hub --write");
+    Reg::of(&up, Some(&uw)).push_image("hub/library/hello", "1.0", b"hello upstream");
+    let s = Server::start();
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
+        up.serve_port
+    ));
+    s.mkrepo("mine -f oci");
+    let w = s.mktoken("w --repos mine --write");
+    let anon_reg = Reg::of(&s, None);
+    let tag = "/v2/op/library/hello/manifests/1.0";
+    assert_eq!(anon_reg.status(Method::GET, tag), 200);
+    let reg = Reg::of(&s, Some(&w));
+    let cfg = reg.blob("mine/library/hello", b"{}");
+    let l = reg.blob("mine/library/hello", b"hello here");
+    let m = image_manifest(&cfg, &[(&l, 10)], None);
+    let (st, body) = reg.manifest("mine/library/hello", "x", OCI_M, &m);
+    assert_eq!(st, 409, "{body}");
+    assert!(
+        body.contains("pkgpod names claim mine library/hello"),
+        "{body}"
+    );
+    cli_ok(&s, "names claim mine library/hello");
+    assert_eq!(reg.manifest("mine/library/hello", "x", OCI_M, &m).0, 201);
+    assert_eq!(anon_reg.status(Method::GET, tag), 404);
 }
 
 /// A files repository replaces a file with other content where the

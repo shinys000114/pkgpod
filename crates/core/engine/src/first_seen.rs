@@ -12,8 +12,12 @@
 //! publish time where the metadata gives one; else, for a version in
 //! the first document the repository got for the name, from 0 (it is
 //! old news to everyone, and a new proxy does not hold back all it
-//! finds); else from when the proxy saw it. A mirror writes none. Rows stay when a proxy's cache is emptied (its
-//! upstream changed, its rows evicted) and go with their repository.
+//! finds); else from when the proxy saw it. Where the upstream's times
+//! are its authors' (go's: a commit's), a version seen after the first
+//! document counts from when it was seen at the earliest: an author
+//! dates a new version as far back as they like. A mirror writes none.
+//! Rows stay when a proxy's cache is emptied (its upstream changed, its
+//! rows evicted) and go with their repository.
 //!
 //! A repository admin opens a version before its cooldown ends
 //! ([`Engine::open_early`]): its `since` becomes [`OPENED_EARLY`], a
@@ -52,13 +56,16 @@ impl FirstSeen {
 impl Engine {
     /// Records that repository `repo` (by id) has seen `versions` of
     /// package `name` in a metadata document, each with the upstream's
-    /// publish time where the document gives one: those it had not seen
-    /// are written (the first sight stays). How many were new.
+    /// publish time where the document gives one (`authored`: its
+    /// authors' time, not the upstream's own, which counts in the
+    /// name's first document alone): those it had not seen are written
+    /// (the first sight stays). How many were new.
     pub fn saw_versions(
         &self,
         repo: i64,
         name: &str,
         versions: &[(String, Option<i64>)],
+        authored: bool,
     ) -> Result<usize> {
         if versions.is_empty() {
             return Ok(0);
@@ -82,7 +89,12 @@ impl Engine {
             )?;
             let mut n = 0;
             for (v, upstream) in versions {
-                let since = upstream.unwrap_or(if first { 0 } else { at });
+                let since = match (*upstream, first) {
+                    (Some(t), false) if authored => t.max(at),
+                    (Some(t), _) => t,
+                    (None, true) => 0,
+                    (None, false) => at,
+                };
                 n += ins.execute(params![repo, name, v, at, since])?;
             }
             Ok(n)
@@ -141,9 +153,14 @@ mod tests {
         let e = engine(d.path());
         row(&e, 7, "proxy");
         let v = |s: &str, t: Option<i64>| (s.to_string(), t);
-        assert_eq!(e.saw_versions(7, "left-pad", &[]).unwrap(), 0);
+        assert_eq!(e.saw_versions(7, "left-pad", &[], false).unwrap(), 0);
         let n = e
-            .saw_versions(7, "left-pad", &[v("1.0.0", None), v("1.1.0", Some(500))])
+            .saw_versions(
+                7,
+                "left-pad",
+                &[v("1.0.0", None), v("1.1.0", Some(500))],
+                false,
+            )
             .unwrap();
         assert_eq!(n, 2);
         let got = e.first_seen(7, "left-pad").unwrap();
@@ -156,6 +173,7 @@ mod tests {
                 7,
                 "left-pad",
                 &[v("1.0.0", Some(9)), v("1.2.0", None), v("2.0.0", Some(900))],
+                false,
             )
             .unwrap();
         assert_eq!(n, 2);
@@ -165,11 +183,46 @@ mod tests {
         assert!(got["1.2.0"].since >= at, "when it was seen");
         assert_eq!(got["1.2.0"].since, got["1.2.0"].at);
         assert_eq!(got["2.0.0"].since, 900);
-        e.saw_versions(7, "acme", &[v("1.0.0", None)]).unwrap();
+        e.saw_versions(7, "acme", &[v("1.0.0", None)], false)
+            .unwrap();
         assert_eq!(e.first_seen(7, "acme").unwrap()["1.0.0"].since, 0);
         assert!(e.first_seen(7, "nope").unwrap().is_empty());
-        let err = e.saw_versions(8, "acme", &[v("1.0.0", None)]).unwrap_err();
+        let err = e
+            .saw_versions(8, "acme", &[v("1.0.0", None)], false)
+            .unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "{err}");
+    }
+
+    /// An authored time (go's) counts in the name's first document; a
+    /// version seen after it counts from when it was seen at the
+    /// earliest, however far back its author dates it, or from its time
+    /// where that is later.
+    #[test]
+    fn first_seen_authored_times_count_in_the_first_document_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        row(&e, 7, "proxy");
+        let v = |s: &str, t: Option<i64>| (s.to_string(), t);
+        let m = "example.com/hello";
+        e.saw_versions(7, m, &[v("v1.0.0", Some(500)), v("v1.1.0", None)], true)
+            .unwrap();
+        let got = e.first_seen(7, m).unwrap();
+        assert_eq!((got["v1.0.0"].since, got["v1.1.0"].since), (500, 0));
+        let later = now() + 86_400;
+        e.saw_versions(
+            7,
+            m,
+            &[v("v2.0.0", Some(500)), v("v3.0.0", Some(later))],
+            true,
+        )
+        .unwrap();
+        let got = e.first_seen(7, m).unwrap();
+        assert_eq!(
+            got["v2.0.0"].since, got["v2.0.0"].at,
+            "not before it was seen"
+        );
+        assert!(got["v2.0.0"].at >= got["v1.0.0"].at);
+        assert_eq!(got["v3.0.0"].since, later);
     }
 
     /// A version opened early keeps its first sight and reads as opened,
@@ -181,8 +234,10 @@ mod tests {
         let e = engine(d.path());
         row(&e, 7, "proxy");
         let v = |s: &str, t: Option<i64>| (s.to_string(), t);
-        e.saw_versions(7, "left-pad", &[v("1.0.0", None)]).unwrap();
-        e.saw_versions(7, "left-pad", &[v("2.0.0", None)]).unwrap();
+        e.saw_versions(7, "left-pad", &[v("1.0.0", None)], false)
+            .unwrap();
+        e.saw_versions(7, "left-pad", &[v("2.0.0", None)], false)
+            .unwrap();
         let before = e.first_seen(7, "left-pad").unwrap()["2.0.0"];
         assert!(!before.opened_early());
         assert!(e.open_early(7, "left-pad", "2.0.0").unwrap());
@@ -191,7 +246,7 @@ mod tests {
         assert!(got["2.0.0"].opened_early());
         assert_eq!(got["2.0.0"].at, before.at, "its first sight stays");
         assert!(!got["1.0.0"].opened_early());
-        e.saw_versions(7, "left-pad", &[v("2.0.0", Some(900))])
+        e.saw_versions(7, "left-pad", &[v("2.0.0", Some(900))], false)
             .unwrap();
         assert!(e.first_seen(7, "left-pad").unwrap()["2.0.0"].opened_early());
         assert!(!e.open_early(7, "left-pad", "3.0.0").unwrap());

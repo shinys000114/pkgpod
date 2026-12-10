@@ -76,7 +76,7 @@ fn classify(rel: &[String]) -> Option<Asked> {
 /// `<name>-<version>.tar.gz` or `.zip`, a wheel's
 /// `<name>-<version>-<tags>.whl`); "" where it gives none. What a file's
 /// request, a page's versions and the versions left out of a page read.
-fn file_version(file: &str) -> &str {
+pub fn file_version(file: &str) -> &str {
     file.strip_suffix(".tar.gz")
         .or_else(|| file.strip_suffix(".zip"))
         .and_then(|x| x.rsplit_once('-').map(|y| y.1))
@@ -104,15 +104,42 @@ fn page_versions(v: &Value) -> Vec<(String, Option<i64>)> {
     out.into_iter().map(|(v, t)| (v.to_string(), t)).collect()
 }
 
+/// The files of a project's page (PEP 691 JSON), by name, each with its
+/// own `upload-time` (PEP 700) where it gives one: what a proxy's
+/// cooldown dates each file by (one added to an old release is as new
+/// as it is). None where the page is not such JSON.
+pub fn file_times(page: &[u8]) -> BTreeMap<String, Option<i64>> {
+    let Ok(v) = serde_json::from_slice::<Value>(page) else {
+        return BTreeMap::new();
+    };
+    v["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let name = f["filename"].as_str()?;
+            Some((
+                name.to_string(),
+                f["upload-time"].as_str().and_then(rfc3339),
+            ))
+        })
+        .collect()
+}
+
 /// A project's page (PEP 691 JSON) with the versions `hidden` left out:
 /// their files, and their entries in the PEP 700 `versions` list where
-/// it has one. Nothing changes where `hidden` is empty.
+/// it has one; and the files `hidden` names (a file's name is no
+/// version: those a cooldown holds back by their own upload time, of a
+/// version that is not). Nothing changes where `hidden` is empty.
 fn leave_out(v: &mut Value, hidden: &BTreeSet<String>) {
     if hidden.is_empty() {
         return;
     }
     if let Some(files) = v.get_mut("files").and_then(Value::as_array_mut) {
-        files.retain(|f| !hidden.contains(f["filename"].as_str().map_or("", file_version)));
+        files.retain(|f| {
+            let name = f["filename"].as_str().unwrap_or("");
+            !hidden.contains(file_version(name)) && !hidden.contains(name)
+        });
     }
     if let Some(vs) = v.get_mut("versions").and_then(Value::as_array_mut) {
         vs.retain(|x| !x.as_str().is_some_and(|x| hidden.contains(x)));
@@ -959,6 +986,40 @@ mod tests {
             (got["versions"].clone(), got["files"].clone()),
             (json!([]), json!([]))
         );
+        // A file left out by its name (a cooldown's, by its own upload
+        // time): its version stays, with its other files.
+        let got: Value =
+            serde_json::from_str(&made(crate::JSON_TYPE, &["hello-1.1-py3-none-any.whl"]).await)
+                .unwrap();
+        assert_eq!(got["versions"], json!(["1.0", "1.1"]));
+        assert_eq!(got["files"].as_array().unwrap().len(), 1);
+        assert_eq!(got["files"][0]["filename"], "hello-1.0.tar.gz");
+    }
+
+    /// A page's files, each with its own upload time where it gives
+    /// one; a page that is not JSON has none.
+    #[test]
+    fn a_page_s_files_by_their_own_times() {
+        let page = json!({"files": [
+            {"filename": "hello-1.0.tar.gz", "upload-time": "2020-01-01T00:00:00Z"},
+            {"filename": "hello-1.0-py3-none-any.whl", "upload-time": "2026-01-01T00:00:00Z"},
+            {"filename": "hello-1.1.zip"},
+            {"upload-time": "2026-01-01T00:00:00Z"},
+        ]})
+        .to_string();
+        let got = file_times(page.as_bytes());
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "hello-1.0-py3-none-any.whl".to_string(),
+                    Some(1_767_225_600)
+                ),
+                ("hello-1.0.tar.gz".to_string(), Some(1_577_836_800)),
+                ("hello-1.1.zip".to_string(), None),
+            ]
+        );
+        assert!(file_times(b"<html>").is_empty());
     }
 
     /// The page a proxy makes of a kept project page for a request with

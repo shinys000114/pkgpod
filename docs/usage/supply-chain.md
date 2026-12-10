@@ -230,8 +230,15 @@ pkgpod repo set npm-proxy cooldown_days=7 cooldown_exempt=@acme/*
 It applies to npm, PyPI, Cargo, Go and Maven proxies. A version's time
 is the upstream's publish time where its metadata gives one, else
 when the proxy first saw the version; the versions of a name the proxy
-saw in its first answer for it count as old. A repository admin opens
-one early by making it available (audited):
+saw in its first answer for it count as old. Go's times are its
+authors', so they count in that first answer alone: a Go version seen
+later is held from when the proxy first saw it, whatever its `.info`
+says. A PyPI file is held by its own upload time too: one added to an
+old release is left out of the project's page and refused while it is
+new. Where the proxy cannot read or record what it saw (a database
+error), what the cooldown might hold back is answered 503, never
+served. A repository admin opens one early by making it available
+(audited):
 
 ```sh
 pkgpod state npm-proxy left-pad@1.3.0 available
@@ -431,7 +438,10 @@ tokens; the columns are what differs.
 | `swift` | files refused only | - | - | - |
 
 "Files refused only": the indexes list a hidden or quarantined version
-still, and a quarantined version's files are refused (403). A
-redaction applies to every hosted repository and proxy.
+still, and a quarantined version's files are refused (403). An OCI
+tag's quarantine refuses its whole image, by tag and by digest: its
+platform manifests, config and layers, in a hosted repository and in a
+proxy that keeps them, except a blob a tag not quarantined reaches too.
+A redaction applies to every hosted repository and proxy.
 Package names are what `protect_names`, `pkgpod names` and
 `publish_rules` work on.
