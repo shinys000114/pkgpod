@@ -1774,21 +1774,27 @@ pkgpod import files rsync://mirror.example.org/tools/ --path tools --wait
 pkgpod import images https://registry.example.org --image team/app:1.0 --platform linux/amd64 --wait
 ```
 
-A **scan** reads every file of a hosted repository's current version
-for secrets, as the server's scanner reads an upload (packages and
-archives opened), and changes nothing: for a repository that had files
-before its checks were on, or after the scanner learned a rule. Its
-log names each file with a secret, a line for each one found (where in
-the file, its line, the rule, the first 4 characters of the value),
-and ends with the `pkgpod redact` commands that would take those files
-out of serving, for a repository admin to run after a look. A file
-stored at more than one path is read once; one redacted already is
-not read. Its report (`pkgpod job <id> --json`, `GET
-/api/v1/jobs/<id>`) has the same as JSON: `findings` (`file`, `path`,
-`line`, `rule`, `preview`, `sha256`), `commands`, `redacted`, and what
-could not be read whole (`incomplete`). Repository admins start one
-(`POST /api/v1/repos/<repo>/scan`), and only they are shown its
-summary, report and log.
+A **scan** reads every file of every version a hosted repository
+keeps (older ones are still served under `@<n>/`) for secrets, as the
+server's scanner reads an upload (packages and archives opened), and
+changes nothing: for a repository that had files before its checks
+were on, or after the scanner learned a rule. A file is read once,
+whatever paths and versions it is at, under its path in the newest
+version that has it (`@<n>/<path>` where that is not the current one);
+one redacted already is not read. A progress line comes every 500
+files. Its log names each file with a secret, a line for each one
+found (where in the file, its line, the rule, the first 4 characters
+of the value), then every path and version each such file is at, and
+ends with the `pkgpod redact` commands that would take those files out
+of serving, one a file (by its path in the current version, else by
+its `sha256:`), for a repository admin to run after a look. Its report
+(`pkgpod job <id> --json`, `GET /api/v1/jobs/<id>`) has the same as
+JSON: `versions` read, `findings` (`file`, `path`, `line`, `rule`,
+`preview`, `sha256`, and `at`: each `path` with its `versions`),
+`commands`, `redacted`, and what could not be read whole
+(`incomplete`). Repository admins start one (`POST
+/api/v1/repos/<repo>/scan`), and only they are shown its summary,
+report and log.
 
 ```sh
 pkgpod repo scan ppa --wait
@@ -2093,7 +2099,7 @@ wrong with the server, each finding with the command that fixes it
 | `repo set <name> key=value ...` | Change settings (`--release`: a group keeps none of the names of the members taken out). |
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too; `--release`: the groups that list it keep none of the names it held). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
-| `repo scan <name>` | Scan the current version for secrets, changing nothing (repository admins; `--wait`: print the log, which ends with the `pkgpod redact` commands for what it found). |
+| `repo scan <name>` | Scan every version it keeps for secrets, changing nothing (repository admins; `--wait`: print the log, which ends with the `pkgpod redact` commands for what it found). |
 | `repo secret <name> set\|rm\|list` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
 | `upload <repo> <files>... -s key=value` | Upload; several files go in one version, each sent with its sha256, which the server checks ([Checksums](files.md#checksums)); files: `--if-absent`, `--if-match` ([Conditional uploads](files.md#conditional-uploads)). |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |

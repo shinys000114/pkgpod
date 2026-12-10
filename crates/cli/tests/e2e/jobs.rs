@@ -4851,3 +4851,48 @@ fn jobs_repo_scan_finds_a_secret_in_a_package_and_changes_nothing() {
     let e = s.try_pkgpod("repo scan m").unwrap_err();
     assert!(e.contains("only a hosted repository"), "{e}");
 }
+
+/// `pkgpod repo scan` reads every version a hosted repository keeps: a
+/// key pair two versions had and the next removed, still served under
+/// their `@<n>/` paths, is found there, and the command its log ends
+/// with (by the file's sha256: the current version has no path of it)
+/// takes it out of serving there (410).
+#[test]
+fn jobs_repo_scan_finds_a_secret_only_an_older_version_has() {
+    let s = Server::start();
+    s.add_repo("acme files visibility=public scan_secrets=false");
+    let id = ["AK", "IA", "QWERTY", "ASDFGH", "ZXCV"].concat();
+    let secret = ["wJalrXUtnFEMI", "K7MDENGbPxRfi", "CYzZ8a9b0c1d2e"].concat();
+    let body = format!("[default]\naws_access_key_id = {id}\naws_secret_access_key = {secret}\n");
+    upload_text(&s, "acme", "conf/token.ini", &body);
+    upload_text(&s, "acme", "hello.txt", "hello 1.0.0\n");
+    let v = s.json(&["versions", "acme"])[0]["seq"].as_i64().unwrap();
+    s.pkgpod("rm acme conf/token.ini -y");
+    let old = format!("/acme/@{v}/conf/token.ini");
+    assert_eq!(get(&s.url(&old), None).0, 200);
+    assert_eq!(get(&s.url("/acme/conf/token.ini"), None).0, 404);
+    let out = s.pkgpod("repo scan acme --wait");
+    assert!(
+        out.contains(&format!("@{v}/conf/token.ini: 1 secret(s)")),
+        "{out}"
+    );
+    assert!(!out.contains(&id) && !out.contains(&secret), "{out}");
+    let sha = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;
+    let why = "secret found by repo scan: aws-access-key";
+    let redact = format!("pkgpod redact acme sha256:{sha} --reason '{why}'");
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.ends_with(&redact));
+    assert!(at.is_some_and(|i| i + 2 == lines.len()), "{out}");
+    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
+    let j = s.json(&["job", &job.to_string()]);
+    let found = &j["report"]["findings"][0];
+    assert_eq!(found["file"], format!("sha256:{sha}"), "{j}");
+    assert_eq!(
+        found["at"],
+        json!([{"path": "conf/token.ini", "versions": [v, v - 1]}]),
+        "{j}"
+    );
+    let file = format!("sha256:{sha}");
+    s.cli(&["redact", "acme", &file, "--reason", why]).unwrap();
+    assert_eq!(get(&s.url(&old), None).0, 410);
+}

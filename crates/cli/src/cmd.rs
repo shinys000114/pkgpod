@@ -76,10 +76,11 @@ pub enum RepoCmd {
     },
     /// Publish the current state again.
     Republish { name: String },
-    /// Scan the current version of a hosted repository for secrets
+    /// Scan every version a hosted repository keeps for secrets
     /// (repository admins): a job that changes nothing; its log names
-    /// each file with a secret and ends with the pkgpod redact commands
-    /// for them, its report (--json on pkgpod job) lists the findings.
+    /// each file with a secret, every path and version it is at, and
+    /// ends with the pkgpod redact commands for them, its report (--json
+    /// on pkgpod job) lists the findings.
     Scan {
         name: String,
         /// Wait for it and print its log.
