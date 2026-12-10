@@ -912,8 +912,9 @@ Supply chain:
 - `publish_rules` give new names matching a pattern to a repository's
   admins (formats with package names: npm, PyPI, Cargo, Go, Maven and
   OCI); OCI `immutable_tags` keep matching tags from being moved or
-  deleted by uploads and promotes, and cleanup keeps them (rollback
-  and import may move them and say so). `pkgpod names release REPO
+  deleted by uploads and promotes, and cleanup keeps them (a rollback
+  by an admin of the repository and an import may move them and say
+  so). `pkgpod names release REPO
   NAME` (`DELETE /api/v1/repos/{repo}/names/{name}`) frees a hosted
   name no version of which is left, for proxies to fetch again.
 - `pkgpod explain REPO NAME[@VERSION]` (`GET
@@ -922,10 +923,15 @@ Supply chain:
   would add it, claimed and protected names, publish_rules and, through
   a group, which member answers, in the words clients are refused
   with (who and when to admins only).
-- `pkgpod share REPO PATH [--expires 7d] [--uses N]` makes a link
-  that downloads one file without a login until it expires (1 hour to
-  30 days) or its uses run out; only its hash is kept, writers list
-  and revoke links, and redacted and quarantined files stay refused.
+- `pkgpod share create REPO PATH [--expires 7d] [--uses N]` makes a
+  link that downloads one file without a login until it expires (1
+  hour to 30 days) or its uses run out, under the name the format's
+  clients get it by (npm's `<name>-<version>.tgz`, Cargo's `.crate`,
+  NuGet's `.nupkg`), and takes the path clients download it at as
+  well as the repository's; only its hash is kept, writers list and
+  revoke links (`share list`, `share revoke`), their audit rows are in
+  the repository's Activity, and redacted and quarantined files stay
+  refused.
 - `pkgpod repo token create REPO NAME` makes a repository token: no
   person's, reading that repository alone (not a group with it),
   revoked by its admins and with the repository, carried by `admin
@@ -940,6 +946,24 @@ Supply chain:
   error keeps the address without its query or credentials.
 - A dump carries package states, redactions, held changes, first
   sightings and server hooks.
+- Redacting a PyPI wheel redacts its `.metadata` (PEP 658) with it,
+  and unredacting brings both back. Blobs that only images held for
+  review use are refused, by digest, to those who may not write, a
+  mount copies neither them nor a redacted blob into another
+  repository, and referrers lists leave held-only manifests out; an
+  OCI proxy refuses, by digest, the platform manifests of a
+  quarantined tag's index. Pushing again what waits for review answers
+  with the held change already there.
+- npm repositories answer withheld and cooldown refusals as `{"error":
+  why}`, so npm prints the reason; npm search's latest leaves hidden
+  and quarantined versions out.
+- `pkgpod explain` also says when a proxy's `include` or `exclude`
+  leaves a name out. A repository of a format without package names
+  refuses publish_rules only when a change sets them (rules it kept,
+  from an import, are left, with a warning). ansible-galaxy's import
+  task for a held upload that was rejected says failed (`error.code`
+  rejected). docs/usage/supply-chain.md is a guide to all of this,
+  with which format supports what.
 - The console: a repository's Held for review tab (shown while any
   upload is held) and a page for each held upload, with what the
   checks found, each check's answer and the files, and Release… and

@@ -279,8 +279,9 @@ are in [Formats](#formats).
 An OCI repository's `immutable_tags` (`v*`, `1.*`, or `team/app:1.*`
 for one image's) are not moved or deleted once pushed, by an admin
 either: a push, a delete or a promote that would is refused (409). A
-cleanup keeps them and says so; a rollback or an import may move them,
-and its summary names the tags moved.
+cleanup keeps them and says so; a rollback by an admin of the
+repository or an import may move them, and its summary names the tags
+moved (a writer's rollback that would is refused).
 
 ## Why a version is not served
 
