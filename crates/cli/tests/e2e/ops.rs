@@ -1807,3 +1807,62 @@ fn hooks_after_publish_notes_show_with_the_version() {
         serde_json::json!(["notes"])
     );
 }
+
+/// A command hook told of a new version answers by exiting with 0, as
+/// one before publishing does: one that writes a hook's JSON, its notes
+/// with it, and exits with 1 has failed, whatever the JSON says. Its
+/// notes are not kept with the version (those of a hook that exited
+/// with 0 are), and it is told again later, why kept.
+#[test]
+fn hooks_after_publish_answer_by_exiting_with_0() {
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    for (name, exit) in [("good", 0), ("bad", 1)] {
+        let say = format!(
+            r#"cat >/dev/null; echo '{{"result": "pass", "notes": ["{name} looked"]}}'; exit {exit}"#
+        );
+        s.cli(&["hooks", "add", name, "--command", "/bin/sh", "-c", &say])
+            .unwrap();
+    }
+    s.mkrepo("pub -f files -s hooks_after=good,bad");
+    s.upload_text("pub", "hello.txt", "hello 1.0.0");
+    // The deliveries to hook `name`: their states, tries and errors.
+    let db = s.dir.path().join("data/pkgpod.db");
+    let deliveries = |name: &str| -> Vec<(String, i64, Option<String>)> {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT d.state, d.attempts, d.error FROM webhook_deliveries d
+                 JOIN hooks k ON k.id = d.server_hook WHERE k.name = ?1 ORDER BY d.id",
+            )
+            .unwrap();
+        st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let t = Instant::now();
+    loop {
+        let (good, bad) = (deliveries("good"), deliveries("bad"));
+        let done = good.len() == 2
+            && good.iter().all(|d| d.0 == "ok")
+            && bad.len() == 2
+            && bad.iter().all(|d| d.1 >= 1);
+        if done {
+            for d in &bad {
+                assert_eq!(d.0, "pending", "{bad:?}");
+                assert_eq!(d.2.as_deref(), Some("exited with 1"), "{bad:?}");
+            }
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{good:?} {bad:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let v = s.json(&["versions", "pub"]);
+    for x in v.as_array().unwrap() {
+        let hooks = &x["checks"]["hooks"];
+        assert_eq!(hooks["good"], serde_json::json!(["good looked"]), "{v}");
+        assert!(hooks.get("bad").is_none(), "{v}");
+    }
+}

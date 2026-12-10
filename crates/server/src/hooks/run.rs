@@ -632,20 +632,21 @@ pub type Told = Result<Vec<String>, String>;
 
 /// Tells the command `argv` of `event` (its JSON on standard input),
 /// run as a hook before publishing is ([`command`]), for at most
-/// `timeout`. It answered when it wrote a hook's JSON (with a `result`
-/// or `notes`), whatever its exit code, or exited with 0.
+/// `timeout`. It answered when it exited with 0: with the notes of its
+/// JSON (all its stdout, or its last line), if it wrote any. Any other
+/// end is a failure, whatever JSON it wrote, as before publishing,
+/// where JSON gives no lighter answer than the exit code.
 pub fn after_command(argv: &[String], timeout: Duration, event: &Value) -> Told {
     let mut body = event.to_string().into_bytes();
     body.push(b'\n');
     let ran = run_command(argv, timeout, body)?;
-    // Its result does nothing: its notes are kept however it exited.
-    let answered =
-        object(&ran.stdout, true).filter(|o| o.contains_key("result") || o.contains_key("notes"));
-    match answered {
-        Some(o) => Ok(notes(&o)),
-        None if ran.status.code() == Some(0) => Ok(Vec::new()),
-        None => Err(ran.failure()),
+    if ran.status.code() != Some(0) {
+        return Err(ran.failure());
     }
+    // Its result does nothing: the version is out.
+    Ok(object(&ran.stdout, true)
+        .map(|o| notes(&o))
+        .unwrap_or_default())
 }
 
 /// Tells the HTTP hook at `url` of `event` (named `name`, its JSON
@@ -1082,11 +1083,12 @@ mod tests {
         assert!(why.contains("an internal address"), "{why}");
     }
 
-    /// Told of something after it happened, a command answers by its
-    /// JSON (its result does nothing) or by exiting with 0; anything else
-    /// is no answer, told again later.
+    /// Told of something after it happened, a command answers by
+    /// exiting with 0, with the notes of its JSON if it wrote any (its
+    /// result does nothing); any other end is no answer, told again
+    /// later, whatever JSON it wrote.
     #[test]
-    fn commands_after_answer_with_notes_or_exit_0() {
+    fn commands_after_answer_by_exiting_with_0() {
         let ev = serde_json::json!({"event": "version", "repo": "acme", "version": 3});
         let after = |script: &str| {
             let argv = ["/bin/sh", "-c", script].map(String::from);
@@ -1095,8 +1097,10 @@ mod tests {
         let seen =
             r#"read -r l; case "$l" in *'"version":3'*) echo '{"notes": ["1 file"]}';; esac"#;
         assert_eq!(after(seen), Ok(vec!["1 file".to_string()]));
-        let r = after(r#"echo checking; echo '{"result": "reject", "notes": "one"}'; exit 1"#);
+        let r = after(r#"echo checking; echo '{"result": "reject", "notes": "one"}'; exit 0"#);
         assert_eq!(r, Ok(vec!["one".to_string()]));
+        let r = after(r#"echo '{"result": "pass", "notes": ["one"]}'; exit 1"#);
+        assert_eq!(r, Err("exited with 1".to_string()));
         assert_eq!(after("cat >/dev/null; echo fine"), Ok(Vec::new()));
         let r = after("echo 'no database' >&2; exit 1");
         assert_eq!(r, Err("exited with 1: no database".to_string()));

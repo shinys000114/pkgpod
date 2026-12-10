@@ -1649,12 +1649,13 @@ secret). A hook made after a version is not told of it.
 pkgpod repo set ppa hooks_after=cve-scan,sbom
 ```
 
-A hook answers as one before publishing does: JSON with a `result` or
-`notes` (all a command writes, or its last line that starts with `{`;
-an HTTP hook's body), or a command by exiting with 0. A command that
-exits otherwise without that JSON, runs past its time or cannot be
-run, and an HTTP answer that is not a 2xx, are no answer: tried again.
-Its `notes` (a list of strings, or one) are kept with the version, in
+A command answers by exiting with 0, an HTTP hook by a 2xx, with JSON
+that has `notes` or without (all a command writes, or its last line
+that starts with `{`; an HTTP hook's body). A command that exits
+otherwise (whatever JSON it wrote, as before publishing), runs past
+its time or cannot be run, and an HTTP answer that is not a 2xx, are
+no answer: tried again. Its `notes` (a list of strings, or one) are
+kept with the version, in
 its checks under `hooks` by the hook's name, and shown with them to
 the repository's admins by `GET /api/v1/repos/<repo>/versions`:
 `"checks": {"hooks": {"cve-scan": ["libfoo 1.2: no known CVE"]}}`
