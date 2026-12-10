@@ -727,15 +727,23 @@ page (`/r/<repo>/p/<name>`): its install line, its files, its versions
 here, for deb what it depends on and what depends on it, and the same
 package in the repositories you read, with how it got there (a
 version loaded from a dump says it was imported from one, and when).
-A mirror's Packages tab (deb, RPM, Arch, Alpine), and a deb mirror's
-How to install, search by name and a package's Depends and Used by,
+A mirror's Packages tab, search by name and a package's Depends and
+Used by (deb, RPM, Arch, Alpine), and a deb mirror's How to install,
 read a listing of its packages made once as each sync ends (or once in
 the background), never its indexes in the request; listings are kept
 in memory at about their files' size, up to 192 MiB in all. A deb
 mirror's dist shows with its other names (`trixie (stable)`), newest
 first, and at first the mirror's first dist, else stable, else the
-newest; How to install names only the components it keeps an index
-of. A package page says a mirror's dists short (`debian: trixie,
+newest; How to install names the components it keeps an index of,
+and for a dist it keeps none of, those its Release names (else those it
+has directories of), not `main`. A mirror's search hit opens its
+Packages at the first dist or index that lists it. An RPM, Arch or
+Alpine package's page says what it depends on (RPM requires, Arch and
+Alpine depends that name a package; a file, a library or a provided
+name is shown as not a package name) and what depends on it in the
+mirrors of its format and in hosted Arch and Alpine repositories (an
+RPM page's Used by looks through mirrors only, and says so). A package
+page says a mirror's dists short (`debian: trixie,
 bookworm, bullseye and 4 more`), and Used by's mirror rows give the
 relation as written (`Depends: hello (>= 1.0)`). A files
 repository's changes are listed by path (by folder when many), its
@@ -1100,15 +1108,23 @@ Operations:
   versioned mirror's files are not, for the store's name alone),
   walked at most once a day, after the sync's job has ended (so the job
   is not held running while it is walked), one walk at a time. An rsync
-  sync looks for `.rsync-partial` directories only after a run that may
-  have left them (one interrupted, or with a pass that did not exit 0).
+  sync looks for `.rsync-partial` directories, and the temp files
+  (`.name.XXXXXX`) an interrupted transfer left beside their files,
+  only after a run that may have left them (one interrupted, or with a
+  pass that did not exit 0). Its "rsync again" pass, on an upstream
+  without `project/trace/_hierarchy`, logs one line saying so instead
+  of rsync's two error lines. Making a mirror's console listing holds
+  far less memory (each index read as a stream and dropped before the
+  next, its strings kept once: 817 MB at most before, 255 MB after, on
+  an 800-index test tree), and an rsync RPM, Arch or Alpine tree is
+  walked once for its indexes at a sync's end.
   A mirror's last good sync is kept with its repository (`repos.synced`,
   and in its dump), not read from its jobs, which are pruned after
   `jobs_days`: `mirrors.json`, a repository's status, the mirror gauges
   of `/metrics` and `pkgpod schedule list` say it, and a mirror is
   said never synced only where its tree serves nothing. Its state
   directory goes with the repository (the lag watch no longer makes a
-  deleted mirror's again).
+  deleted mirror's again, and drops its entry at once).
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its
