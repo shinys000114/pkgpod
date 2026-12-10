@@ -262,6 +262,11 @@ pub struct App {
     /// What repositories withhold (states, redactions), as last read
     /// ([`serving::withheld`]).
     pub(crate) withheld: serving::withheld::Kept,
+    // Lane w (P9f): who publishes a name, kept.
+    /// Raised as a package name is claimed or released, or taken in by
+    /// an import ([`App::names_changed`]): what [`App::published_here`]
+    /// kept before is read again.
+    names_gen: std::sync::atomic::AtomicU64,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -280,9 +285,9 @@ pub struct App {
     /// held ones locked.
     #[cfg(test)]
     settings_waits: Mutex<Option<Checked>>,
-    /// Tests: called with a repository's name ("" for the routes) once
-    /// what the cache is to keep of it is read, before it is kept
-    /// ([`App::keep`]).
+    /// Tests: called with a repository's name ("" for the routes, a
+    /// package's key for who publishes it) once what the cache is to
+    /// keep of it is read, before it is kept ([`App::keep`]).
     #[cfg(test)]
     cache_read: Mutex<Option<Checked>>,
 }
@@ -322,7 +327,21 @@ struct Cache {
     routes: Option<Arc<routes::Table>>,
     repos: HashMap<String, Served>,
     labels: HashMap<(String, String), Version>,
+    /// Lane w (P9f): the repositories that publish a package, by its
+    /// format and key ([`App::published_here`]).
+    published: HashMap<(String, String), Publishers>,
 }
+
+/// The repositories that publish a package, with [`App::names_gen`] as
+/// they were read: good while it is the same.
+struct Publishers {
+    at: u64,
+    by: Arc<Vec<String>>,
+}
+
+/// How many packages' publishers the cache keeps at most: it forgets
+/// them all past that (a proxy asked for many names).
+const PUBLISHED_KEPT: usize = 4096;
 
 /// Formats compiled into this server: the registry's.
 pub fn formats() -> Vec<Arc<dyn pkgpod_engine::Format>> {
@@ -397,6 +416,7 @@ impl App {
             changing: (Mutex::new(HashSet::new()), Condvar::new()),
             cache: Mutex::new(Cache::default()),
             withheld: Default::default(),
+            names_gen: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]
@@ -505,6 +525,51 @@ impl App {
         let t = Arc::new(routes::Table::build(self.registry, &self.engine.repos()?));
         self.keep(g, "", |c| c.routes = Some(t.clone()));
         Ok(t)
+    }
+
+    // Lane w (P9f): who publishes a name, kept.
+    /// The hosted repositories of format `format` that publish package
+    /// `key` and protect their names, so its proxies fetch it not
+    /// ([`pkgpod_engine::Engine::published_here`]): read once, and again
+    /// after a repository, version or label changed, or a name was
+    /// claimed or released ([`App::names_changed`]). Blocks.
+    pub fn published_here(&self, format: &str, key: &str) -> Result<Arc<Vec<String>>> {
+        use std::sync::atomic::Ordering;
+        let k = (format.to_string(), key.to_string());
+        // The number first: rows read after it are as new as it says,
+        // or newer (then the next request reads them again).
+        let n = self.names_gen.load(Ordering::Acquire);
+        let g = {
+            let c = self.cache();
+            if let Some(p) = c.published.get(&k)
+                && p.at == n
+            {
+                return Ok(p.by.clone());
+            }
+            c.generation
+        };
+        let by = Arc::new(self.engine.published_here(format, key)?);
+        self.keep(g, key, |c| {
+            if c.published.len() >= PUBLISHED_KEPT {
+                c.published.clear();
+            }
+            c.published.insert(
+                k,
+                Publishers {
+                    at: n,
+                    by: by.clone(),
+                },
+            );
+        });
+        Ok(by)
+    }
+
+    /// A package name was claimed or released, or names taken in: who
+    /// publishes one is read again ([`App::published_here`]). After the
+    /// change is written.
+    pub fn names_changed(&self) {
+        self.names_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Makes a repository (the API's create). Nothing kept by its name
@@ -2204,5 +2269,39 @@ mod tests {
         for d in ["{\"members\": []}", "member hello", "hello deleted"] {
             assert_eq!(deleted_member(d), None, "{d}");
         }
+    }
+
+    // Lane w (P9f): who publishes a name, kept.
+    /// Who publishes a package is read once and kept; a name claimed or
+    /// released is seen by the next read, one claimed while a read reads
+    /// too (what that read found is not kept for after the claim).
+    #[test]
+    fn publishers_kept_until_a_name_changes() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let mut js = new("js", Kind::Hosted, json!({}));
+        js.format = "npm".into();
+        app.create_repo(js, "test").unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n, a, once) = (reads.clone(), app.clone(), Mutex::new(true));
+        *app.cache_read.lock().unwrap() = Some(Arc::new(move |w: &str| {
+            n.fetch_add(1, Ordering::Relaxed);
+            if w == "hello" && std::mem::take(&mut *once.lock().unwrap()) {
+                a.engine.claim_name("js", "hello", "test").unwrap();
+                a.names_changed();
+            }
+        }));
+        let by = |key: &str| app.published_here("npm", key).unwrap().to_vec();
+        assert!(by("acme").is_empty());
+        assert!(by("acme").is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "kept");
+        assert!(by("hello").is_empty(), "read before the claim");
+        assert_eq!(by("hello"), ["js"]);
+        app.engine.claim_name("js", "acme", "test").unwrap();
+        app.names_changed();
+        assert_eq!(by("acme"), ["js"]);
+        app.engine.release_name("js", "acme").unwrap();
+        app.names_changed();
+        assert!(by("acme").is_empty());
+        *app.cache_read.lock().unwrap() = None;
     }
 }

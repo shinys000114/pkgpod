@@ -1709,7 +1709,9 @@ fn held_names(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<()> {
             st.execute(rusqlite::params![r.id, name, first, origin, via])?;
         }
         Ok::<_, Error>(())
-    })
+    })?;
+    app.names_changed();
+    Ok(())
 }
 
 /// What the import says of group `g` taken in, where it is read other

@@ -587,6 +587,7 @@ pub(crate) async fn name_claim(
         }
         let (key, changed) = app.engine.claim_name(&r.name, name, c.name())?;
         if changed {
+            app.names_changed();
             app.auth
                 .audit_repo(c.name(), "name claim", r.id, &r.name, &key);
         }
@@ -636,6 +637,7 @@ async fn released(
         let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Admin)?;
         let key = app.engine.release_name(&r.name, &name)?;
+        app.names_changed();
         app.auth
             .audit_repo(c.name(), "name release", r.id, &r.name, &key);
         Ok(Json(json!({"name": key, "released": true})))

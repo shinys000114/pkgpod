@@ -1064,7 +1064,7 @@ pub(crate) async fn published_here(
         if named {
             return None;
         }
-        let by = match app.engine.published_here(&r.format, &key) {
+        let by = match app.published_here(&r.format, &key) {
             Ok(by) => by,
             Err(e) => {
                 tracing::error!("{}: who publishes {key} could not be read: {e}", r.name);

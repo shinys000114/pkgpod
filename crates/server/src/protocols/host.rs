@@ -180,11 +180,7 @@ impl Host for App {
             .setting_list("include")
             .iter()
             .any(|p| !p.ends_with('*') && p == key);
-        !named
-            && self
-                .engine
-                .published_here(&repo.format, key)
-                .is_ok_and(|by| !by.is_empty())
+        !named && App::published_here(self, &repo.format, key).is_ok_and(|by| !by.is_empty())
     }
 
     fn withheld(
