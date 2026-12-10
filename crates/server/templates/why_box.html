@@ -1,0 +1,9 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Why a package's version (a proxy's: the name, each version) is not
+   served, as the explain API says it to the viewer: each reason's
+   state, what a client is told, and to its admins why, who and when,
+   and where to act. Nothing where there is no reason. #}
+{% if !why.is_empty() %}<section class="why" aria-labelledby="why-h">
+  <h2 class="sec" id="why-h">{{ why_head }}</h2>
+  <ul class="checks">{% for w in why %}<li><span><span class="state{% if !w.class.is_empty() %} {{ w.class }}{% endif %}">{{ w.word }}</span></span><span class="d">{{ w.says }}{% if !w.more.is_empty() %} <span class="fix">{{ w.more }}</span>{% endif %}</span>{% if w.href.is_empty() %}<span></span>{% else %}<a href="{{ w.href }}">{{ w.link }}</a>{% endif %}</li>{% endfor %}</ul>
+</section>{% endif %}

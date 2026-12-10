@@ -257,6 +257,24 @@ fn console_package_page_says_states_and_redactions() {
     );
     assert!(!p.contains("/r/acme/file?path=hello%2F2.0.0"), "{p}");
     assert_eq!(get(&s.url("/acme/hello/2.0.0/hello.txt"), None).0, 403);
+    // Why, as the explain API says it: what a client is told to all,
+    // why and who to its admins.
+    let why = "<h2 class=\"sec\" id=\"why-h\">Why is 2.0.0 not served?</h2>";
+    for want in [why, "hello.txt 2.0.0 is quarantined: looking"] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains("lead, just now."), "{p}");
+    let p = lead.text(&format!("{page}?v=2.0.0"));
+    assert!(
+        p.contains(why) && p.contains("“looking” lead, just now."),
+        "{p}"
+    );
+    let p = lead.text(&format!("{page}?v=1.0.0"));
+    assert!(
+        p.contains("<span class=\"state warn\">Hidden</span>"),
+        "{p}"
+    );
+    assert!(p.contains("Why is 1.0.0 not served?"), "{p}");
     // Both are listed still.
     assert!(
         p.contains("<code>1.0.0</code>") && p.contains("<code>2.0.0</code>"),
@@ -291,6 +309,7 @@ fn console_package_page_says_states_and_redactions() {
     assert_eq!(r.text().unwrap(), "hello one");
     let p = reader.text(&format!("{page}?v=1.0.0"));
     assert!(p.contains("File redacted") && p.contains("“leaked”"), "{p}");
+    assert!(p.contains("hello/1.0.0/hello.txt: redacted: leaked"), "{p}");
     assert!(
         !p.contains(&look) && !p.contains("/r/acme/file?path=hello%2F1.0.0"),
         "{p}"
@@ -382,9 +401,17 @@ fn console_proxy_package_page() {
         "hello/-/hello-1.0.0.tgz",
         "Redact…",
         "id=\"m-state\"",
+        // Why, as explain says it; Make available… on the version the
+        // cooldown holds back opens it early, and only there.
+        "<h2 class=\"sec\" id=\"why-h\">Why is 2.0.0 not served?</h2>",
+        "hello 2.0.0 opens at",
+        "It opens in 6 days.",
+        "data-for=\"early\"",
     ] {
         assert!(p.contains(want), "{want}: {p}");
     }
+    assert_eq!(p.matches("&#34;for&#34;:&#34;early&#34;").count(), 1, "{p}");
+    assert_eq!(p.matches("Make available…").count(), 1, "{p}");
 
     let hide = [
         ("name", "hello"),
@@ -427,8 +454,37 @@ fn console_proxy_package_page() {
         p.contains("File redacted") && p.contains("Serve again…"),
         "{p}"
     );
+    let p = reader.text("/r/np/p/hello");
+    for want in [
+        "Why is hello not served in full?",
+        "hello 1.0.0 is hidden",
+        "hello/-/hello-1.0.0.tgz: redacted",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
     let r = lead.get("/r/np/p/nothing-here").send().unwrap();
     assert_eq!(r.status().as_u16(), 404);
+
+    // Made available before its cooldown ends: opened early, said so.
+    assert_eq!(get(&s.url("/np/hello/-/hello-2.0.0.tgz"), None).0, 403);
+    let early = [
+        ("name", "hello"),
+        ("version", "2.0.0"),
+        ("state", "available"),
+        ("reason", "needed now"),
+    ];
+    let (again, said) = changed(&lead, "/c/r/np/states", &early);
+    assert!(
+        again && said.contains("Opened hello 2.0.0 early."),
+        "{said}"
+    );
+    assert_eq!(get(&s.url("/np/hello/-/hello-2.0.0.tgz"), None).0, 200);
+    let p = lead.text("/r/np/p/hello");
+    assert!(
+        !p.contains("Cooldown") && !p.contains("Why is 2.0.0"),
+        "{p}"
+    );
+    assert!(!p.contains("&#34;for&#34;:&#34;early&#34;"), "{p}");
 }
 
 /// A repository's settings group the checks before publishing, the

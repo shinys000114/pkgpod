@@ -102,6 +102,141 @@ pub(crate) fn redacted_badge(x: &pkgpod_engine::Redaction, admin: bool, now: i64
     }
 }
 
+/// A line of a package page's "Why is … not served?" box: a reason the
+/// explain API gave ([`api::explain`]), as a row of `ul.checks`.
+pub struct WhyLine {
+    pub word: String,
+    pub class: &'static str,
+    /// What a client is told, as explain says it.
+    pub says: String,
+    /// What its admins are also told: why quoted, who and when; or when
+    /// a cooldown ends. Empty for none.
+    pub more: String,
+    /// Where its admins act on it (a held upload's page); empty: none.
+    pub href: String,
+    pub link: &'static str,
+}
+
+/// What explain's answer `x` for package `name` of repository `repo`
+/// gives to show: of version `version` alone (a hosted repository's
+/// page; what it says of the name is of uploads and of proxies, not of
+/// what this repository serves), else of the name and each version (a
+/// proxy's). The box's heading and its lines; no line: no reason.
+pub(crate) fn why_lines(
+    x: &Value,
+    repo: &str,
+    name: &str,
+    version: Option<&str>,
+    now: i64,
+) -> (String, Vec<WhyLine>) {
+    let admin = x["admin"] == true;
+    let empty = Vec::new();
+    let mut lines = Vec::new();
+    if version.is_none() {
+        for r in x["about"].as_array().unwrap_or(&empty) {
+            lines.push(why_line(r, repo, "", admin, now));
+        }
+    }
+    let about = lines.len();
+    let mut each = Vec::new();
+    for v in x["versions"].as_array().unwrap_or(&empty) {
+        let at = v["version"].as_str().unwrap_or_default();
+        if version.is_some_and(|want| want != at) {
+            continue;
+        }
+        let rs = v["reasons"].as_array().unwrap_or(&empty);
+        if !rs.is_empty() {
+            each.push(at.to_string());
+        }
+        lines.extend(rs.iter().map(|r| why_line(r, repo, at, admin, now)));
+    }
+    let head = match (about, &each[..]) {
+        (1.., []) => format!("Why does {repo} not fetch {name}?"),
+        (0, [v]) => format!("Why is {v} not served?"),
+        _ => format!("Why is {name} not served in full?"),
+    };
+    (head, lines)
+}
+
+/// Reason `r` of version `v` (empty: of the name), as a line.
+fn why_line(r: &Value, repo: &str, v: &str, admin: bool, now: i64) -> WhyLine {
+    let kind = r["kind"].as_str().unwrap_or_default();
+    let (word, class) = match kind {
+        "hidden" => ("Hidden".to_string(), "warn"),
+        "quarantined" => ("Quarantined".into(), "bad"),
+        "cooldown" => ("Cooldown".into(), "warn"),
+        "redacted" => ("File redacted".into(), "bad"),
+        "held" => ("Held for review".into(), "warn"),
+        "published_here" => ("Not fetched".into(), ""),
+        "not_here" => ("Not here".into(), ""),
+        // A kind added since: its own name.
+        k => {
+            let w = k.replace('_', " ");
+            let mut c = w.chars();
+            let first = c.next().map(|f| f.to_uppercase().collect::<String>());
+            (first.unwrap_or_default() + c.as_str(), "")
+        }
+    };
+    let says = r["says"].as_str().unwrap_or_default();
+    // The version named where what explain says does not name it.
+    let says = match v.is_empty() || says.contains(v) {
+        true => says.to_string(),
+        false => format!("{v}: {says}"),
+    };
+    let int = |k: &str| r[k].as_i64();
+    let mut more = Vec::new();
+    if let Some(at) = int("opens") {
+        more.push(format!("It opens {}.", until(at, now)));
+    }
+    if admin {
+        let why = quoted(r["reason"].as_str().unwrap_or_default());
+        if !why.is_empty() {
+            more.push(why);
+        }
+        let actor = r["actor"].as_str().unwrap_or_default();
+        if let Some(t) = int("at").or(int("created")).filter(|_| !actor.is_empty()) {
+            more.push(format!("{actor}, {}.", since(t, now)));
+        }
+    }
+    let (href, link) = match (kind, int("id")) {
+        ("held", Some(id)) if admin => (
+            format!("/r/{}/held/{id}", crate::serving::percent_encode(repo)),
+            "Review it",
+        ),
+        _ => (String::new(), ""),
+    };
+    WhyLine {
+        word,
+        class,
+        says,
+        more: more.join(" "),
+        href,
+        link,
+    }
+}
+
+/// Explain's answer for package `name` of `repo` (of version `version`
+/// alone, or all), as `v` may be told it ([`api::explain::explain`]):
+/// the box's heading and lines. None where it says no reason, or
+/// cannot be asked: the page is drawn without it.
+pub(crate) async fn why_box(
+    app: Arc<App>,
+    v: &Viewer,
+    repo: &str,
+    name: &str,
+    version: Option<&str>,
+) -> (String, Vec<WhyLine>) {
+    let q = json!({ "name": name, "version": version });
+    let Ok(q) = serde_json::from_value(q) else {
+        return (String::new(), Vec::new());
+    };
+    let asked = api::explain::explain(State(app), v.who(), Path(repo.to_string()), Query(q));
+    match asked.await {
+        Ok(Json(x)) => why_lines(&x, repo, name, version, pkgpod_base::now()),
+        Err(_) => (String::new(), Vec::new()),
+    }
+}
+
 /// The states of repository `r`'s versions and the rows they were set
 /// in (who, when: read for its admins alone).
 pub(crate) fn states_of(app: &App, r: &RepoInfo, admin: bool) -> Result<(States, Vec<StateRow>)> {
@@ -144,6 +279,26 @@ pub(crate) fn state_items(
             item("Make available…", "available"),
             item("Hide…", "hidden"),
         ],
+    }
+}
+
+/// The menu item that makes version `version` of `name` (`what` in
+/// words), which a proxy's cooldown holds back until `opens` (in
+/// words), available now: opened early.
+pub(crate) fn early_item(name: &str, version: &str, what: &str, opens: &str) -> MenuItem {
+    MenuItem {
+        label: "Make available…",
+        modal: "m-state",
+        fill: fill(&[
+            ("name", name),
+            ("version", version),
+            ("state", "available"),
+            ("for", "early"),
+            ("what", what),
+            ("opens", opens),
+            ("reason", ""),
+        ]),
+        file: false,
     }
 }
 
@@ -210,6 +365,10 @@ pub(crate) async fn state_change(
             false,
             format!("Nothing changed: {what} is {} already.", s(&out["state"])),
         ),
+        // A proxy's version its cooldown held back (lane x of P9c).
+        Ok(Json(out)) if out["opened_early"] == true => {
+            done_again(&format!("Opened {what} early."))
+        }
         Ok(Json(out)) => {
             let done = match state {
                 "hidden" => format!("Hid {what}"),
@@ -349,6 +508,83 @@ mod tests {
         assert_eq!(
             (b.word, b.reason.as_str(), b.who.as_str()),
             ("Hidden", "“old”", "")
+        );
+        let e = early_item("hello", "2.0.0", "hello 2.0.0", "2026-12-14 09:10");
+        let v: Value = serde_json::from_str(&e.fill).unwrap();
+        assert_eq!(
+            (e.label, &v["state"], &v["for"]),
+            ("Make available…", &json!("available"), &json!("early"))
+        );
+        assert_eq!(v["opens"], "2026-12-14 09:10");
+    }
+
+    /// The "Why …" box says explain's reasons: a hosted page's of its
+    /// version alone, a proxy's of the name and each version; who, when
+    /// and why, and the held upload's page, to admins alone; a kind not
+    /// known by its name.
+    #[test]
+    fn console_why_lines_say_what_explain_says() {
+        let now = 1_000_000;
+        let x = |admin: bool| {
+            json!({
+                "admin": admin,
+                "about": [{"kind": "published_here", "says": "published here by acme: np does not fetch hello (404)"}],
+                "versions": [
+                    {"version": "1.0.0", "reasons": [
+                        {"kind": "quarantined", "says": "hello 1.0.0 is quarantined: bad", "status": 403,
+                         "reason": "bad", "actor": "alice", "at": now - 120},
+                        {"kind": "redacted", "says": "hello/a.txt: redacted", "status": 410},
+                    ]},
+                    {"version": "1.1.0", "reasons": [
+                        {"kind": "held", "says": "held change 7 would add it", "id": 7,
+                         "actor": "bob", "created": now - 30},
+                        {"kind": "name_rules", "says": "something new"},
+                    ]},
+                    {"version": "1.2.0", "reasons": []},
+                ],
+            })
+        };
+        let (head, lines) = why_lines(&x(true), "acme", "hello", Some("1.0.0"), now);
+        assert_eq!(head, "Why is 1.0.0 not served?");
+        let words: Vec<_> = lines.iter().map(|l| (l.word.as_str(), l.class)).collect();
+        assert_eq!(words, [("Quarantined", "bad"), ("File redacted", "bad")]);
+        assert_eq!(lines[0].more, "“bad” alice, 2 min ago.");
+        assert_eq!(lines[1].says, "1.0.0: hello/a.txt: redacted");
+        let (_, lines) = why_lines(&x(false), "acme", "hello", Some("1.0.0"), now);
+        assert_eq!(lines[0].more, "");
+        assert!(
+            why_lines(&x(true), "acme", "hello", Some("1.2.0"), now)
+                .1
+                .is_empty()
+        );
+
+        let (head, lines) = why_lines(&x(true), "np", "hello", None, now);
+        assert_eq!(head, "Why is hello not served in full?");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].word, "Not fetched");
+        let held = &lines[3];
+        assert_eq!(
+            (held.href.as_str(), held.link),
+            ("/r/np/held/7", "Review it")
+        );
+        assert_eq!(held.says, "1.1.0: held change 7 would add it");
+        assert_eq!(lines[4].word, "Name rules");
+        let (_, lines) = why_lines(&x(false), "np", "hello", None, now);
+        assert!(lines[3].href.is_empty());
+
+        let cool = json!({"admin": false, "about": [], "versions": [
+            {"version": "2.0.0", "reasons": [{"kind": "cooldown", "says": "hello 2.0.0 opens at 1970-01-13T13:46:40Z (cooldown)", "opens": now + 2 * 86_400}]},
+        ]});
+        let (head, lines) = why_lines(&cool, "np", "hello", None, now);
+        assert_eq!(head, "Why is 2.0.0 not served?");
+        assert_eq!(
+            (lines[0].word.as_str(), lines[0].more.as_str()),
+            ("Cooldown", "It opens in 2 days.")
+        );
+        let named = json!({"admin": false, "about": [{"kind": "published_here", "says": "x"}], "versions": []});
+        assert_eq!(
+            why_lines(&named, "np", "hello", None, now).0,
+            "Why does np not fetch hello?"
         );
     }
 }

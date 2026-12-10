@@ -182,6 +182,10 @@ pub(crate) struct PackagePage {
     /// the menus that change them, its uploads held for review.
     pub(crate) can_admin: bool,
     pub(crate) held: Vec<HeldVersion>,
+    /// Why the version shown is not served, as explain says it (no
+    /// line: it is served).
+    pub(crate) why_head: String,
+    pub(crate) why: Vec<states::WhyLine>,
 }
 
 #[derive(Deserialize, Default)]
@@ -364,23 +368,28 @@ pub(crate) async fn package_page(
 ) -> Response {
     let s = v.shell("repos").await;
     let host = host_of(&headers);
-    let (app2, caller) = (app.clone(), v.caller.clone());
+    let (app2, caller, repo2) = (app.clone(), v.caller.clone(), repo.clone());
     let res = tokio::task::spawn_blocking(move || {
-        let r = app2.repo_for(&caller, &repo, Role::Read)?;
+        let r = app2.repo_for(&caller, &repo2, Role::Read)?;
         if r.kind == Kind::Proxy {
             return proxy_package_of(&app2, &caller, &r, &name).map(Err);
         }
-        package_of(&app2, &caller, &repo, &name, &q.v, &host).map(Ok)
+        package_of(&app2, &caller, &repo2, &name, &q.v, &host).map(Ok)
     })
     .await
     .map_err(|_| Error::Invalid(panicked()))
     .and_then(|x| x);
+    // Why the version shown (a proxy's: each) is not served: the
+    // explain API's answer.
     match res {
         Ok(Ok(mut p)) => {
+            let shown = Some(p.version.as_str());
+            (p.why_head, p.why) = states::why_box(app, &v, &repo, &p.name, shown).await;
             p.s = s;
             render(&p)
         }
         Ok(Err(mut p)) => {
+            (p.why_head, p.why) = states::why_box(app, &v, &repo, &p.name, None).await;
             p.s = s;
             render(&p)
         }
@@ -643,6 +652,8 @@ fn package_of(
         noun: removed_noun(&r.format),
         can_admin: admin,
         held: Vec::new(),
+        why_head: String::new(),
+        why: Vec::new(),
     };
     // Its uploads held for review, to the repository's admins.
     if admin {

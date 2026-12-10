@@ -53,6 +53,10 @@ pub(crate) struct ProxyPackagePage {
     /// Its format reads versions upstream (First seen means something).
     pub(crate) seen_upstream: bool,
     pub(crate) can_admin: bool,
+    /// Why it or some of its versions are not served, as explain says
+    /// it (no line: all are).
+    pub(crate) why_head: String,
+    pub(crate) why: Vec<states::WhyLine>,
 }
 
 /// At most this many files kept are listed.
@@ -153,10 +157,14 @@ pub(crate) fn proxy_package_of(
                 let what = format!("{name} {v}");
                 menu = states::state_items(name, v, &what, st.map(|x| x.0));
                 // Held back by the cooldown: Make available… opens it
-                // early (the API's `available`, lane x of P9c).
-                if st.is_none() && opens.is_some() {
-                    let early = states::state_items(name, v, &what, Some(PkgState::Hidden));
-                    menu.extend(early.into_iter().take(1));
+                // early (the API's `available`, lane x of P9c), said so;
+                // where it is not, there is none to open.
+                if let Some(t) = opens {
+                    let early = states::early_item(name, v, &what, &when(Some(t)));
+                    match menu.iter_mut().find(|m| m.label == early.label) {
+                        Some(m) => *m = early,
+                        None => menu.push(early),
+                    }
                 }
             }
             let fs = seen.get(v);
@@ -244,5 +252,7 @@ pub(crate) fn proxy_package_of(
         rows,
         files,
         can_admin: admin,
+        why_head: String::new(),
+        why: Vec::new(),
     })
 }

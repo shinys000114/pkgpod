@@ -22,9 +22,7 @@
     </div>{% endif %}
   </div>
 </div>
-{# Why is this version not served? Lane x's explain API
-   (GET /api/v1/repos/{repo}/explain) fills this spot after
-   integration: nothing is drawn here until then. #}
+{% include "why_box.html" %}
 {% if !install.is_empty() %}<div class="cmd r-install"><span class="copy-src">{{ install }}</span><button class="copy" type="button">Copy</button></div>{% endif %}
 <p class="empty-hint">First time on this machine? <a href="/r/{{ repo }}?tab=use" data-drawer="d-install">Set up {{ repo }} →</a></p>
 <nav class="tabs r-panels" role="tablist" aria-label="{{ name }}">

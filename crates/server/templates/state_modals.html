@@ -10,10 +10,11 @@
       <div data-for="hidden"><h2>Hide <span data-what="what"></span>?</h2><p>It is left out of the index, so installs that do not name a version take another one. Its files are still served.</p></div>
       <div data-for="quarantined" hidden><h2>Quarantine <span data-what="what"></span>?</h2><p>It is left out of the index, and its files are refused (403) with the reason below.</p></div>
       <div data-for="available" hidden><h2>Make <span data-what="what"></span> available?</h2><p>It is in the index again, and its files are served.</p></div>
+      <div data-for="early" hidden><h2>Make <span data-what="what"></span> available now?</h2><p>The cooldown holds it back until <span data-what="opens"></span>. Made available now, it is opened early: it is in the version list, and its file is served.</p></div>
     </div>
-    <label class="field"><span>Why</span><input class="in" name="reason" autocomplete="off"><small data-for="hidden">Admins see it here and in the activity log.</small><small data-for="quarantined" hidden>Anyone who asks for its files is told this.</small><small data-for="available" hidden>Kept in the activity log.</small></label>
+    <label class="field"><span>Why</span><input class="in" name="reason" autocomplete="off"><small data-for="hidden">Admins see it here and in the activity log.</small><small data-for="quarantined" hidden>Anyone who asks for its files is told this.</small><small data-for="available" hidden>Kept in the activity log.</small><small data-for="early" hidden>Kept in the activity log.</small></label>
     <div id="m-state-result" data-result></div>
-    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit"><span data-for="hidden">Hide</span><span data-for="quarantined" hidden>Quarantine</span><span data-for="available" hidden>Make available</span></button></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit"><span data-for="hidden">Hide</span><span data-for="quarantined" hidden>Quarantine</span><span data-for="available" hidden>Make available</span><span data-for="early" hidden>Make available</span></button></div>
   </form>
 </div>
 <div class="modal" id="m-redact" role="dialog" aria-modal="true" aria-labelledby="m-redact-h">
