@@ -93,8 +93,13 @@ scripts see (each is described below):
   the upload's time counts as a failed check (`hooks_on_failure`,
   reject by default).
 - A command hook that exits with 1 rejects the upload whatever JSON it
-  prints. An HTTP hook needs the server's `console_url`, to fetch the
-  files by; without it the hook cannot be added and its runs fail.
+  prints; after publishing, a hook's JSON counts only when it exits
+  with 0 (another exit fails and is tried again). npm is answered 403
+  when the checks reject a publish (npm takes a 409 for a race and
+  publishes again). Adding, changing or removing a server hook is
+  audited with kind `hook`, no longer `webhook`. An HTTP hook needs
+  the server's `console_url`, to fetch the files by; without it the
+  hook cannot be added and its runs fail.
 - Who may upload a package file again under the same name and version
   is the setting `replace` (`never`, `admin`, `write`): admins alone in
   Debian, RPM, Alpine, Arch, Helm and Maven repositories, every writer
@@ -231,8 +236,9 @@ Formats:
   Contents files are built again only where their packages changed.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
-  9999; another value is refused) or the upload's; links (`master/latest`) that
-  serve another path of the tree; a directory's `.HEADER.md` and
+  9999; another value is refused) or the upload's; links
+  (`master/latest`) that serve another path of the tree; a directory's
+  `.HEADER.md` and
   `.FOOTER.md` shown above and below its listing; cleanup of old build
   directories; mirrors and imports over rsync and HTTP listings
   (imports also from a directory on the server); proxies of a file
@@ -879,9 +885,10 @@ Supply chain:
   upload's files and say pass, warn, quarantine or reject, and
   `hooks_on_failure` (`reject` by default) says what a hook that fails
   counts as. A warning is kept with the version's checks; a reject
-  refuses the upload with the hook's message (409, "rejected by the
-  checks: …"). An OCI push by tag is checked as the image the tag
-  names (its manifests and configs); a push by digest alone is not.
+  refuses the upload with the hook's message (409, npm 403, "rejected
+  by the checks: …"). An OCI push by tag is checked as the image the
+  tag names (its manifests and configs); a push by digest alone is
+  not.
 - A quarantined upload is held for review: the client gets 202 (an
   OCI push by tag 201) with the reason, the held change's id and
   `X-Pkgpod-Held`; repository admins list, inspect, download, release
@@ -1004,6 +1011,44 @@ Supply chain:
   of it after the module's first document, a PyPI file by its own
   upload time (a file added to an old release is held while new), and
   Go versions with capitals match their states and cooldown.
+- A quarantined Terraform provider version's `SHA256SUMS` and
+  `SHA256SUMS.sig`, and a quarantined or redacted Maven file's
+  checksums and `.asc`, are refused with it; redacting a Maven file
+  redacts them too. NuGet search leaves hidden and quarantined
+  versions out, and a files proxy answers a HEAD of a redacted file it
+  no longer keeps with 410, as it answers a GET.
+- A share link to a file of a repository with an address of its own
+  is on that address, at `/.well-known/pkgpod/share/<token>`;
+  `/share/<token>` on the console's listener keeps working.
+- An OCI proxy refuses what it could not read whole of a quarantined
+  image, and follows the tags it keeps or evicts on the next request;
+  an error reading held changes refuses an OCI manifest or blob
+  instead of serving it.
+- A Go module that has only pseudo-versions is first seen by the first
+  version asked, so the cooldown holds its later pseudo-versions back
+  and hosted repositories must claim its name. The daily run forgets
+  hosted repositories' first sights that no kept version holds.
+  `pkgpod explain` says when a cooldown ends in words, and `pkgpod
+  repo scan` names a current npm scope's files by their path.
+- npm: of two first publishes checked at once, one tagged beta no
+  longer takes `latest` from a version published while it was
+  checked. `pkgpod state … available` on a proxy says when opening the
+  version's cooldown failed after its state was taken off
+  (`open_failed`); the state change is audited and told.
+- A galaxy task of a held import still says how its change ended
+  after a dump and import (its link ends with the change: at once on
+  release, after `audit_days` on a reject or expiry). The console's
+  webhook form keeps the events it has no box for. `pkgpod admin
+  import` of a dump made with `--blobs none` (the default) says it
+  needs `--blobs-from`, and refuses one that is not a directory.
+- A held OCI push that is rejected or expires leaves nothing it alone
+  brought (its manifests, the index children pushed by digest, their
+  configs and layers) pullable by digest: they answer 404 until pushed
+  again or a tag reaches them, and dumps carry that; layers that a
+  tagged image shares stay served. A Go proxy, with or without a
+  cooldown, sees a module upstream when it serves its pinned `.info`,
+  `.mod` or `.zip`, so a hosted repository claims the name before its
+  first upload; no version is dated by that.
 - The console: a repository's Held for review tab (shown while any
   upload is held) and a page for each held upload, with what the
   checks found, each check's answer and the files, and Release… and
@@ -1021,8 +1066,9 @@ Supply chain:
   Redact… for each file and Redact all…. Package pages say why a
   version is not served (from explain; who and why, and Review it for
   a held change, to admins), and Make available… on a proxy opens a
-  version its cooldown holds back early. Repository admins make (shown once),
-  list and revoke repository tokens and share links under Settings,
+  version its cooldown holds back early. Repository admins make
+  (shown once), list and revoke repository tokens and share links
+  under Settings,
   Who can use it, and People lists repository tokens for server
   admins; Share… on a file's row (Browse, package Files) makes a link.
   Browse shows Redacted or Quarantined instead of Download (Download
@@ -1159,8 +1205,9 @@ Operations:
   versions; a mirror taken in again with its tree and state in place
   hashes nothing again. Its versions record only their by-hash names
   (rpm: repodata) for the blob search and earlier snapshots' indexes,
-  forgotten as the collection removes the files. A re-signed one with an address names its
-  snapshots in the Release files it signs (`Snapshots: <first
+  forgotten as the collection removes the files. A re-signed one
+  with an address names its snapshots in the Release files it signs
+  (`Snapshots: <first
   address>@@SNAPSHOTID@/`, where the upstream's Release has an Origin
   or a Label; `repo show` and the doctor warn of a dist whose has
   neither), so `apt update --snapshot` reads its syncs with nothing
