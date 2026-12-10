@@ -932,6 +932,114 @@ fn go_proxy_cooldown_and_versions_with_capitals() {
     assert_eq!((r.status, r.body.as_str()), (200, "zip v1.0.0-RC1"));
 }
 
+/// A go module that has only pseudo-versions (its `@v/list` empty) is
+/// seen as any: the first pseudo-version asked for by its files, or the
+/// one its `@latest` names, is its first sight, as old as its commit
+/// (served); another after it counts from when it was seen, whatever
+/// its author dated it (refused, 403, saying when it opens). A hosted
+/// repository publishes the module only once it claims it, one a proxy
+/// with no cooldown saw by its `@latest` too.
+#[test]
+fn go_proxy_cooldown_sees_modules_of_pseudo_versions_only() {
+    let (tip, by_latest) = ("example.com/tip", "example.com/tipl");
+    let free = "example.com/tipn";
+    let (one, two) = (
+        "v0.0.0-20200101000000-abcdef123456",
+        "v0.0.0-20200102000000-abcdef654321",
+    );
+    let info = |v: &str, t: &str| format!(r#"{{"Version":"{v}","Time":"{t}"}}"#).into_bytes();
+    let mut files = Vec::new();
+    for m in [tip, by_latest, free] {
+        files.push((format!("/{m}/@v/list"), Vec::new()));
+        for (v, t) in [(one, "2020-01-01T00:00:00Z"), (two, "2020-01-02T00:00:00Z")] {
+            files.push((format!("/{m}/@v/{v}.info"), info(v, t)));
+            files.push((
+                format!("/{m}/@v/{v}.zip"),
+                format!("zip {m} {v}").into_bytes(),
+            ));
+        }
+    }
+    for m in [by_latest, free] {
+        files.push((format!("/{m}/@latest"), info(one, "2020-01-01T00:00:00Z")));
+    }
+    let (port, asked) = stub_upstream_log(files);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=7"
+        ),
+    );
+    let refused = |m: &str, v: &str| {
+        for f in ["info", "zip"] {
+            let r = anon(&s, &format!("/gp/{m}/@v/{v}.{f}"));
+            assert_eq!(r.status, 403, "{m} {v}.{f}: {}", r.body);
+            let why = r.h("x-pkgpod-why").unwrap();
+            assert!(
+                why.starts_with(&format!("{m} {v} opens at ")) && why.ends_with(" (cooldown)"),
+                "{why}"
+            );
+        }
+        let sent = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains(v) && p.contains(m));
+        assert!(!sent, "{m} {v} asked upstream");
+    };
+
+    // By its files.
+    for f in ["info", "zip"] {
+        let r = anon(&s, &format!("/gp/{tip}/@v/{one}.{f}"));
+        assert_eq!(r.status, 200, "{f}: {}", r.body);
+    }
+    refused(tip, two);
+    // By its @latest, its list read first.
+    let r = anon(&s, &format!("/gp/{by_latest}/@v/list"));
+    assert_eq!((r.status, r.body.as_str()), (200, ""));
+    let r = anon(&s, &format!("/gp/{by_latest}/@latest"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains(one), "{}", r.body);
+    refused(by_latest, two);
+    let r = anon(&s, &format!("/gp/{by_latest}/@v/{one}.zip"));
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Seen upstream first: claimed before it is published here.
+    let w = crate::formats::repo_token(&s, "own -f go");
+    let src = s.dir.path().join("src");
+    let zip = crate::go::go_module_zip(&src, tip, "v1.0.0", "ours");
+    let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip.clone());
+    assert_ne!(st, 201, "{body}");
+    assert!(
+        body.contains(&format!("pkgpod names claim own {tip}")),
+        "{body}"
+    );
+    cli_ok(&s, &format!("names claim own {tip}"));
+    let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip);
+    assert_eq!(st, 201, "{body}");
+
+    // A proxy with no cooldown sees one by its @latest (`go get` of the
+    // module): claimed the same.
+    cli_ok(
+        &s,
+        &format!(
+            "repo create gn -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public"
+        ),
+    );
+    let w = crate::formats::repo_token(&s, "mine -f go");
+    let zip = crate::go::go_module_zip(&src, free, "v1.0.0", "ours");
+    let r = anon(&s, &format!("/gn/{free}/@latest"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (st, body) = crate::formats::put_as(&s, "/mine/upload", &w, zip);
+    assert_ne!(st, 201, "{body}");
+    assert!(
+        body.contains(&format!("pkgpod names claim mine {free}")),
+        "{body}"
+    );
+}
+
 /// A PyPI proxy dates each file by its own upload time: a wheel added
 /// a day ago to a release made years ago is left out of the project's
 /// page and refused (403, saying when it opens), its upstream not

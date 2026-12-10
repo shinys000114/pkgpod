@@ -337,6 +337,27 @@ pub fn pseudo(v: &str) -> bool {
             && time.len() == 14 && time.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The time pseudo-version `v` names (its commit's, UTC), in seconds
+/// since the Unix epoch: none where `v` is no pseudo-version or the
+/// time is no date.
+pub fn pseudo_time(v: &str) -> Option<i64> {
+    if !pseudo(v) {
+        return None;
+    }
+    let core = v.split('+').next().unwrap_or(v);
+    let t = core.rsplit(['-', '.']).nth(1)?;
+    let at = |a: usize, b: usize| t.get(a..b).unwrap_or("");
+    pkgpod_proto::rules::rfc3339(&format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        at(0, 4),
+        at(4, 6),
+        at(6, 8),
+        at(8, 10),
+        at(10, 12),
+        at(12, 14)
+    ))
+}
+
 impl Format for Go {
     fn groups(&self) -> bool {
         true
@@ -516,6 +537,19 @@ mod tests {
         assert!(pseudo("v1.2.4-0.20240101000000-abcdef123456"));
         assert!(pseudo("v1.2.4-rc.1.0.20240101000000-abcdef123456"));
         assert!(!pseudo("v1.2.4-rc.1"));
+        for (v, t) in [
+            ("v0.0.0-20240101000000-abcdef123456", Some(1_704_067_200)),
+            ("v1.2.4-0.20240101000001-abcdef123456", Some(1_704_067_201)),
+            (
+                "v1.2.4-rc.1.0.20240101000000-abcdef123456",
+                Some(1_704_067_200),
+            ),
+            ("v0.0.0-20241399000000-abcdef123456", None),
+            ("v1.2.4-rc.1", None),
+            ("v1.0.0", None),
+        ] {
+            assert_eq!(pseudo_time(v), t, "{v}");
+        }
         assert!(
             Go.prerelease("v1.2.4-rc.1") && !Go.prerelease("v0.0.0-20240101000000-abcdef123456")
         );

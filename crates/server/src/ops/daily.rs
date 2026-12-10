@@ -4,7 +4,9 @@
 //! cleanup ([`cleanup::daily`]: ended jobs past `jobs_days`, the audit
 //! log checked and pruned, the repositories' cleanup rules), formats'
 //! state past its expiry (`kv::sweep`), a garbage collection with a
-//! grace of a day ([`runs::gc`]), then the scrub ([`scrub`]). The
+//! grace of a day ([`runs::gc`]), hosted repositories' first sights of
+//! the package versions no version they keep holds forgotten
+//! ([`forget_first_seen`]), then the scrub ([`scrub`]). The
 //! audit check's run, the collection's and the scrub's are kept, a
 //! failed one too ([`runs`]).
 //!
@@ -83,9 +85,37 @@ pub fn once(app: &App) {
     kv::sweep(app);
     // Logged and kept, however it went.
     let _ = runs::gc(app, ACTOR, pkgpod_engine::GRACE, false);
+    // Once retention has let versions go.
+    forget_first_seen(app);
     // Whatever the collection did: a version it could not read, the
     // scrub names too.
     scrub(app);
+}
+
+/// Forgets each hosted repository's first sights of the package
+/// versions no version it keeps holds, that have no state
+/// ([`pkgpod_engine::Engine::forget_first_seen`]); logged. Blocking.
+pub fn forget_first_seen(app: &App) {
+    let repos = match app.engine.repos() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("first sights: the repositories could not be read: {e}");
+            return;
+        }
+    };
+    for r in repos
+        .iter()
+        .filter(|r| r.kind == pkgpod_engine::Kind::Hosted)
+    {
+        match app.engine.forget_first_seen(r, pkgpod_base::now()) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                "{}: forgot the first sights of {n} package version(s) no version kept holds",
+                r.name
+            ),
+            Err(e) => tracing::error!("{}: first sights: {e}", r.name),
+        }
+    }
 }
 
 /// The scrub, now, of today's share ([`Hash::of_day`]): what it found

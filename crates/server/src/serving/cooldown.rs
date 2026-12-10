@@ -13,6 +13,8 @@
 //! are its authors' (a commit's): they count in a module's first
 //! document alone (and a version of it is as old as its `.info`, where
 //! that file is kept), any later version from when the proxy saw it. A
+//! module whose list is empty (it has pseudo-versions only) is first
+//! seen by the first version asked of it, as old as its commit. A
 //! PyPI file is dated by its own `upload-time` too: one added to an old
 //! release is left out of its page and refused while it is new. The
 //! versions a proxy's states hide or quarantine are left out of the same
@@ -137,39 +139,35 @@ pub(crate) fn saw(app: &App, r: &RepoInfo, row: &CacheRow) {
     let _ = record(app, r, row);
 }
 
+/// The versions document `row` of proxy `r` lists, as its format's
+/// rules read them, each with its upstream time where it says one: none
+/// where it is no document of a package's versions, or not read.
+fn listed(r: &RepoInfo, row: &CacheRow) -> Option<Vec<(String, Option<i64>)>> {
+    if row.kind != CacheKind::Meta || row.name.is_empty() {
+        return None;
+    }
+    let sha = row.sha256?;
+    if r.format == "oci" {
+        return (!row.version.is_empty()).then(|| vec![(row.version.clone(), None)]);
+    }
+    let rules = crate::registry::get().proxy_rules(&r.format)?;
+    let a = Asked {
+        path: row.path.clone(),
+        kind: row.kind,
+        name: row.name.clone(),
+        version: row.version.clone(),
+        count: false,
+        url: None,
+        expect: None,
+    };
+    let bytes = std::fs::read(r.store().path(&sha)).ok()?;
+    rules.versions(&a, &bytes)
+}
+
 /// [`saw`]: [`Closed`] where the sights cannot be written.
 fn record(app: &App, r: &RepoInfo, row: &CacheRow) -> Result<(), Closed> {
-    if row.kind != CacheKind::Meta || row.name.is_empty() {
+    let Some(vs) = listed(r, row) else {
         return Ok(());
-    }
-    let Some(sha) = row.sha256 else {
-        return Ok(());
-    };
-    let vs = if r.format == "oci" {
-        if row.version.is_empty() {
-            return Ok(());
-        }
-        vec![(row.version.clone(), None)]
-    } else {
-        let Some(rules) = crate::registry::get().proxy_rules(&r.format) else {
-            return Ok(());
-        };
-        let a = Asked {
-            path: row.path.clone(),
-            kind: row.kind,
-            name: row.name.clone(),
-            version: row.version.clone(),
-            count: false,
-            url: None,
-            expect: None,
-        };
-        let Ok(bytes) = std::fs::read(r.store().path(&sha)) else {
-            return Ok(());
-        };
-        let Some(vs) = rules.versions(&a, &bytes) else {
-            return Ok(());
-        };
-        vs
     };
     let key = key_of(app, r, &row.name);
     app.engine
@@ -200,10 +198,27 @@ fn sights(
     app.engine.first_seen(r.id, key).map_err(|e| unread(&e))
 }
 
+/// Whether proxy `r` keeps the document of a package at `doc`, read,
+/// and it lists no version: its upstream has the package, with nothing
+/// listed to see (a go module that has only pseudo-versions, its
+/// `@v/list` empty). [`Closed`] where its row cannot be read.
+fn lists_none(app: &App, r: &RepoInfo, doc: Option<&str>) -> Result<bool, Closed> {
+    let Some(doc) = doc else {
+        return Ok(false);
+    };
+    let row = app
+        .engine
+        .cache_row(r.id, doc)
+        .map_err(|e| closed(r, &format!("{doc} could not be read"), e))?;
+    Ok(row
+        .and_then(|row| listed(r, &row))
+        .is_some_and(|vs| vs.is_empty()))
+}
+
 /// The path of the document of the package of file `a` of proxy `r`, as
 /// the proxy reads it before the file (a maven file's is its artifact's
 /// metadata, beside the directory its version is in).
-fn doc_of(r: &RepoInfo, a: &Asked) -> Option<String> {
+pub(crate) fn doc_of(r: &RepoInfo, a: &Asked) -> Option<String> {
     let rules = crate::registry::get().proxy_rules(&r.format)?;
     let dir = match r.format.as_str() {
         "maven" => a.path.rsplitn(3, '/').nth(2)?.to_string(),
@@ -369,11 +384,15 @@ pub(crate) fn unseen(app: &App, r: &RepoInfo, name: &str) -> bool {
 /// Why file `a` of proxy `r` (a version's) is refused while its
 /// cooldown holds it back (the 403's words, saying when it opens), where
 /// it does now. A version not seen before, of a package seen, is first
-/// seen now; of a package not seen at all (its document could not be
-/// read: none is kept), nothing is written, and only a go version's `.info`, where it
-/// is kept, holds it back. A PyPI file is held back by its own upload
-/// time too, as its kept project page says it. [`Closed`] where what it
-/// reads or writes cannot be. Blocks.
+/// seen now; so is one of a package whose document, kept, lists none (a
+/// go module with only pseudo-versions): the package's first sight, as
+/// a first document's version, dated by the time its version names
+/// where it names one (a go pseudo-version's commit). Of a package not
+/// seen at all (its document could not be read: none is kept), nothing
+/// is written, and only a go version's `.info`, where it is kept, holds
+/// it back. A PyPI file is held back by its own upload time too, as its
+/// kept project page says it. [`Closed`] where what it reads or writes
+/// cannot be. Blocks.
 pub(crate) fn file_opens(app: &App, r: &RepoInfo, a: &Asked) -> Result<Option<String>, Closed> {
     if a.kind != CacheKind::File || a.version.is_empty() {
         return Ok(None);
@@ -389,12 +408,15 @@ pub(crate) fn file_opens(app: &App, r: &RepoInfo, a: &Asked) -> Result<Option<St
     let unread = |e: &dyn std::fmt::Display| closed(r, &format!("first sights of {key}"), e);
     let doc = doc_of(r, a);
     let mut seen = sights(app, r, &key, doc.as_deref())?;
-    let fs = if seen.is_empty() {
+    let fs = if seen.is_empty() && !lists_none(app, r, doc.as_deref())? {
         FirstSeen { at: now, since: 0 }
     } else {
         if !seen.contains_key(&a.version) {
+            let t = (r.format == "go")
+                .then(|| pkgpod_go::pseudo_time(&a.version))
+                .flatten();
             app.engine
-                .saw_versions(r.id, &key, &[(a.version.clone(), None)], authored(r))
+                .saw_versions(r.id, &key, &[(a.version.clone(), t)], authored(r))
                 .map_err(|e| unread(&e))?;
             seen = app.engine.first_seen(r.id, &key).map_err(|e| unread(&e))?;
         }

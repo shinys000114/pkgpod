@@ -1123,14 +1123,10 @@ async fn see_name(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &pkgpod_proto:
         tokio::task::spawn_blocking(move || crate::serving::cooldown::unseen(&app2, &r2, &name))
             .await
             .unwrap_or(false);
-    let Some(own) = rules(&r.format).filter(|_| unseen) else {
+    if !unseen {
         return;
-    };
-    let dir = match r.format.as_str() {
-        "maven" => a.path.rsplitn(3, '/').nth(2).map(str::to_string),
-        _ => Some(a.name.clone()),
-    };
-    let Some(path) = dir.and_then(|d| own.name_doc(&d)) else {
+    }
+    let Some(path) = crate::serving::cooldown::doc_of(r, a) else {
         return;
     };
     let mut d = pkgpod_proto::rules::Asked {

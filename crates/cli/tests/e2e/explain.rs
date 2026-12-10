@@ -269,8 +269,9 @@ fn explain_a_hosted_registry_and_a_group() {
     );
 }
 
-/// A proxy's cooldown, explained in the words its 403 says (its first
-/// sight and the upstream's time to its admin); a version opened early
+/// A proxy's cooldown, explained in words with the time it opens, which
+/// its 403 says too (its first sight and the upstream's time to its
+/// admin); a version opened early
 /// by its admin (`pkgpod state … available`) is listed and served, and
 /// the audit says so. A name a hosted registry publishes is refused by
 /// the proxy, as its 404 says.
@@ -323,13 +324,20 @@ fn npm_proxy_cooldown_opened_early() {
     assert_eq!(r.status, 403, "{}", r.body);
     let why = r.h("x-pkgpod-why").unwrap();
 
+    let opens = fresh + 30 * 86_400;
+    let at = utc(opens, "%Y-%m-%dT%H:%M:%SZ");
+    assert_eq!(why, format!("hello 2.0.0 opens at {at} (cooldown)"));
+    let said = format!(
+        "hello 2.0.0 is held back by the cooldown until {}",
+        utc(opens, "%Y-%m-%d %H:%M UTC")
+    );
     let pw = admin_password(&s);
     let v = explained(&s, Who::Pw("admin", &pw), "np", "name=hello");
     assert!(reasons(&v, "1.0.0").is_empty(), "{v}");
     let c = &reasons(&v, "2.0.0")[0];
     assert_eq!(
         (&c["kind"], c["says"].as_str()),
-        (&json!("cooldown"), Some(why.as_str()))
+        (&json!("cooldown"), Some(said.as_str()))
     );
     assert_eq!(c["opens"], fresh + 30 * 86_400);
     assert_eq!(c["upstream"], fresh);
@@ -337,7 +345,7 @@ fn npm_proxy_cooldown_opened_early() {
     // Anyone who reads it: what its client is told, no more.
     let v = explained(&s, Who::Anon, "np", "name=hello&version=2.0.0");
     let c = &reasons(&v, "2.0.0")[0];
-    assert_eq!(c["says"].as_str(), Some(why.as_str()));
+    assert_eq!(c["says"].as_str(), Some(said.as_str()));
     assert!(
         c.get("first_seen").is_none() && c.get("upstream").is_none(),
         "{c}"

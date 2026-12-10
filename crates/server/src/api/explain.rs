@@ -13,7 +13,9 @@
 //! ([`crate::serving::group::which`]), and that member's reasons.
 //!
 //! A sentence is what a client is told (a 403's or a 410's words, as
-//! the serving code says them). Who set a state and when, why a version
+//! the serving code says them), but a cooldown's, said in words with
+//! the time it opens (its 403 says that time as machines read it). Who
+//! set a state and when, why a version
 //! is hidden, a cooldown's times and the held changes are its
 //! repository's admins' alone (a member's, through a group). Nothing is
 //! written and no upstream is asked.
@@ -35,6 +37,15 @@ use crate::auth::{Caller, Role};
 use crate::serving::group::{Source, Which};
 use crate::serving::{cooldown, withheld};
 use crate::{App, Error, Result};
+
+/// What explain says of version `version` of package `name` that a
+/// cooldown holds back until `at`: in words, with the time in UTC.
+fn held_until(name: &str, version: &str, at: i64) -> String {
+    let when = jiff::Timestamp::from_second(at)
+        .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| at.to_string());
+    format!("{name} {version} is held back by the cooldown until {when}")
+}
 
 #[derive(Deserialize)]
 pub(crate) struct ExplainQ {
@@ -166,7 +177,7 @@ fn explained(
         if let Some((fs, at)) = back.get(v) {
             let mut x = json!({
                 "kind": "cooldown",
-                "says": cooldown::why(&name, v, *at),
+                "says": held_until(&name, v, *at),
                 "status": 403,
                 "opens": at,
             });

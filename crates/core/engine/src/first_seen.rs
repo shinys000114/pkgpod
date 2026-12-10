@@ -22,14 +22,22 @@
 //! A repository admin opens a version before its cooldown ends
 //! ([`Engine::open_early`]): its `since` becomes [`OPENED_EARLY`], a
 //! time before every other, which a cooldown reads as long past.
+//!
+//! A hosted repository's rows of package versions that no version it
+//! keeps holds any more (a files repository's builds, each a version of
+//! its file's name, come and go), that have no state and are not in its
+//! catalog, are forgotten once a day ([`Engine::forget_first_seen`]):
+//! a rollback brings back only what a version kept holds, and that row
+//! stays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use pkgpod_base::now;
+use pkgpod_base::{Digest, now};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::{Engine, Error, Result};
+use crate::tree::{Entry, Objects};
+use crate::{Engine, Error, Format, Kind, RepoInfo, Result};
 
 /// When a package version was first seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -138,6 +146,96 @@ impl Engine {
     }
 }
 
+/// Takes from `want` each package version (name, version) of `f`'s
+/// catalog under tree `id` (at `prefix`), walking each tree at a path
+/// once (`walked`: one versions share is walked once), until `want` is
+/// empty.
+fn held_under(
+    objs: &Objects,
+    f: &dyn Format,
+    id: &Digest,
+    prefix: &str,
+    walked: &mut HashSet<(Digest, String)>,
+    want: &mut HashSet<(String, String)>,
+) -> Result<()> {
+    if want.is_empty() || !walked.insert((*id, prefix.to_string())) {
+        return Ok(());
+    }
+    for (name, e) in objs.get(id)?.iter() {
+        let p = match prefix {
+            "" => name.clone(),
+            _ => format!("{prefix}/{name}"),
+        };
+        match e {
+            Entry::Dir { id } => held_under(objs, f, id, &p, walked, want)?,
+            e => {
+                if let Some(it) = f.catalog(&p, e) {
+                    want.remove(&(it.name, it.version));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Engine {
+    /// Forgets hosted repository `r`'s first sights, written before
+    /// `before` (when the caller began: a commit made meanwhile writes
+    /// its own), of the package versions nothing it keeps needs: in no
+    /// version it keeps (current, labelled, kept by retention: what a
+    /// rollback brings back), with no state, and not in its catalog as
+    /// they go. How many went; another kind of repository's, none.
+    pub fn forget_first_seen(&self, r: &RepoInfo, before: i64) -> Result<usize> {
+        if r.kind != Kind::Hosted {
+            return Ok(0);
+        }
+        let started = before;
+        // What no row of its own needs now: few, read before the
+        // versions are walked for them.
+        const UNNEEDED: &str = "f.repo = ?1 AND f.at < ?2
+            AND NOT EXISTS (SELECT 1 FROM catalog c
+                            WHERE c.repo = ?1 AND c.name = f.name AND c.version = f.version)
+            AND NOT EXISTS (SELECT 1 FROM pkg_state s
+                            WHERE s.repo = ?1 AND s.name = f.name AND s.version = f.version)";
+        let mut want: HashSet<(String, String)> = self.db().read(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT f.name, f.version FROM first_seen f WHERE {UNNEEDED}"
+            ))?;
+            st.query_map(params![r.id, started], |x| Ok((x.get(0)?, x.get(1)?)))?
+                .collect::<rusqlite::Result<HashSet<_>>>()
+        })?;
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let f = self.format(&r.format)?;
+        let mut walked = HashSet::new();
+        for v in self.versions(&r.name)? {
+            held_under(
+                self.objects(),
+                f.as_ref(),
+                &v.root,
+                "",
+                &mut walked,
+                &mut want,
+            )?;
+        }
+        if want.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.db().write(|tx| {
+            let mut st = tx.prepare(&format!(
+                "DELETE FROM first_seen AS f
+                 WHERE f.name = ?3 AND f.version = ?4 AND {UNNEEDED}"
+            ))?;
+            let mut n = 0;
+            for (name, version) in &want {
+                n += st.execute(params![r.id, started, name, version])?;
+            }
+            Ok::<_, rusqlite::Error>(n)
+        })?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +321,106 @@ mod tests {
         );
         assert!(got["v2.0.0"].at >= got["v1.0.0"].at);
         assert_eq!(got["v3.0.0"].since, later);
+    }
+
+    /// Leaves `<name>_<version>`.
+    struct Toy;
+
+    impl Format for Toy {
+        fn id(&self) -> &'static str {
+            "toy"
+        }
+        fn title(&self) -> &'static str {
+            "Toy"
+        }
+        fn kinds(&self) -> &'static [Kind] {
+            &[Kind::Hosted]
+        }
+        fn catalog(&self, path: &str, _: &Entry) -> Option<crate::Item> {
+            let (name, version) = path.rsplit('/').next()?.split_once('_')?;
+            Some(crate::Item {
+                name: name.into(),
+                version: version.into(),
+                extra: String::new(),
+            })
+        }
+        fn name_key(&self, name: &str) -> Option<String> {
+            Some(name.to_ascii_lowercase())
+        }
+    }
+
+    /// A hosted repository's first sights of the versions no version it
+    /// keeps holds go, written before the time given; those a version
+    /// kept (a labelled one) holds, those with a state, and the current
+    /// version's (as it spells them) stay, as a proxy's all do. The
+    /// names it published stay its own.
+    #[test]
+    fn forget_first_seen_no_version_kept_needs() {
+        use std::sync::Arc;
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(pkgpod_base::db::Db::open(&d.path().join("pkgpod.db")).unwrap());
+        let e = Engine::open(
+            db,
+            &d.path().join("main"),
+            vec![Arc::new(Toy)],
+            Arc::new(crate::format::NoSigner),
+        )
+        .unwrap();
+        let n = crate::NewRepo {
+            name: "acme".into(),
+            format: "toy".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: serde_json::json!({"keep_versions": 0, "keep_days": 0}),
+        };
+        let r = e.create_repo(n, "test").unwrap();
+        let put = |paths: &[&str], gone: &[&str]| {
+            e.change(&r, "dev", |cx, ed| {
+                ed.set_origin(crate::Origin::Upload);
+                for p in paths {
+                    let (sha, size) = cx.store.put_bytes(p.as_bytes())?;
+                    ed.put(p, Entry::blob(sha, size, serde_json::Value::Null))?;
+                }
+                for p in gone {
+                    ed.remove(p)?;
+                }
+                Ok("put".to_string())
+            })
+            .unwrap();
+        };
+        put(&["p/hello_1", "p/held_1", "p/lab_1", "p/Shout_1"], &[]);
+        let seq = e.current(&e.repo("acme").unwrap()).unwrap().unwrap().seq;
+        e.label("acme", "lts", Some(seq), "", false, "admin")
+            .unwrap();
+        put(&["p/hello_2"], &["p/hello_1", "p/held_1"]);
+        put(&[], &["p/lab_1"]);
+        e.set_state(r.id, "held", "1", Some(crate::State::Hidden), "", "admin")
+            .unwrap();
+        let versions =
+            |name: &str| -> Vec<String> { e.first_seen(r.id, name).unwrap().into_keys().collect() };
+        assert_eq!(versions("hello"), ["1", "2"]);
+        assert_eq!(e.forget_first_seen(&r, 0).unwrap(), 0, "none before 0");
+        // Its labelled version holds them still.
+        let later = now() + 1;
+        assert_eq!(e.forget_first_seen(&r, later).unwrap(), 0);
+        e.unlabel("acme", "lts").unwrap();
+        e.prune(&r).unwrap();
+        assert_eq!(e.forget_first_seen(&r, later).unwrap(), 2);
+        assert_eq!(versions("hello"), ["2"]);
+        assert!(versions("lab").is_empty());
+        assert_eq!(versions("held"), ["1"], "it has a state");
+        assert_eq!(versions("Shout"), ["1"]);
+        assert_eq!(e.forget_first_seen(&r, later).unwrap(), 0);
+        for key in ["lab", "hello", "shout"] {
+            assert_eq!(e.published_here("toy", key).unwrap().len(), 1, "{key}");
+        }
+        // A proxy's stay.
+        row(&e, 7, "proxy");
+        e.saw_versions(7, "left-pad", &[("1.0.0".into(), None)], false)
+            .unwrap();
+        let p = e.repo("r7").unwrap();
+        assert_eq!(e.forget_first_seen(&p, later).unwrap(), 0);
+        assert_eq!(e.first_seen(7, "left-pad").unwrap().len(), 1);
     }
 
     /// A version opened early keeps its first sight and reads as opened,
