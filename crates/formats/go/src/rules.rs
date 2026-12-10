@@ -6,11 +6,14 @@
 //! (files, the .zip a download); what a group asks its members for, and
 //! the lines of its note that set GOPROXY.
 
+use std::collections::BTreeSet;
+
 use http::StatusCode;
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
-use pkgpod_proto::rules::{Asked, GroupAsk, GroupRules, ProxyRules};
+use pkgpod_proto::rules::{Asked, Doc, GroupAsk, GroupRules, Made, ProxyRules, rfc3339};
+use serde_json::Value;
 
 /// go's rules, for its proxies and its groups.
 pub struct Rules;
@@ -78,9 +81,103 @@ fn classify(rel: &[String]) -> Option<Asked> {
     }
 }
 
+/// Whether `a` is a module's version list, `<module>/@v/list`.
+fn is_list(a: &Asked) -> bool {
+    a.kind == CacheKind::Meta && a.path.ends_with("/@v/list")
+}
+
+/// Whether `a` is a module's `<module>/@latest`.
+fn is_latest(a: &Asked) -> bool {
+    a.kind == CacheKind::Meta && a.path.ends_with("/@latest")
+}
+
+/// The version and time of an `@latest` or a `@v/<version>.info` body
+/// (`{"Version": …, "Time": …}`): the time in seconds since the Unix
+/// epoch, where it gives one. None: not such a body.
+pub fn read_info(body: &[u8]) -> Option<(String, Option<i64>)> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let version = v.get("Version")?.as_str()?.to_string();
+    Some((version, v["Time"].as_str().and_then(rfc3339)))
+}
+
+/// The time a `@v/<version>.info` body says the version was made at,
+/// in seconds since the Unix epoch: what a module's version list, which
+/// says no time, is read with.
+pub fn info_time(body: &[u8]) -> Option<i64> {
+    read_info(body)?.1
+}
+
+/// Version list `bytes` with the lines of the versions `hidden` left
+/// out, every other line as it is: `bytes` as they are where `hidden`
+/// is empty.
+pub fn leave_out(bytes: &[u8], hidden: &BTreeSet<String>) -> Vec<u8> {
+    if hidden.is_empty() {
+        return bytes.to_vec();
+    }
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|l| !std::str::from_utf8(l).is_ok_and(|l| hidden.contains(l.trim())))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 impl ProxyRules for Rules {
     fn classify(&self, rel: &[String]) -> Option<Asked> {
         classify(rel)
+    }
+
+    /// A version list's versions, a line each, with no time; `@latest`'s
+    /// one, with its time.
+    fn versions(&self, a: &Asked, bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        if is_list(a) {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| (l.to_string(), None))
+                    .collect(),
+            )
+        } else if is_latest(a) {
+            read_info(bytes).map(|i| vec![i])
+        } else {
+            None
+        }
+    }
+
+    /// A version list and `@latest`, served as kept unless versions are
+    /// left out of them.
+    fn leaves_out(&self, a: &Asked) -> bool {
+        is_list(a) || is_latest(a)
+    }
+
+    /// A version list without the lines of the versions left out; an
+    /// `@latest` that names one is none (404: go then reads the list).
+    /// As the hosted proxy answers its own.
+    fn make(&self, a: &Asked, doc: Doc<'_>) -> Made {
+        let body = if is_list(a) {
+            leave_out(doc.bytes, doc.hidden)
+        } else if is_latest(a) {
+            if !doc.hidden.is_empty()
+                && read_info(doc.bytes).is_some_and(|(v, _)| doc.hidden.contains(&v))
+            {
+                return Made::Lost;
+            }
+            doc.bytes.to_vec()
+        } else {
+            return Made::Lost;
+        };
+        let ct = match is_list(a) {
+            true => "text/plain; charset=utf-8",
+            false => "application/json",
+        };
+        Made::Reply(pkgpod_proto::reply::document(
+            doc.headers,
+            doc.head,
+            ct,
+            body,
+        ))
     }
 
     /// A module's version list: the upstream has a module if it lists
@@ -190,6 +287,81 @@ mod tests {
 
     fn rel(p: &str) -> Vec<String> {
         p.split('/').map(str::to_string).collect()
+    }
+
+    /// A version list's versions, a line each, and `@latest`'s with its
+    /// time, as a `.info`'s is read. Left out, a list's lines go, every
+    /// other byte kept, and an `@latest` that names one is none; none
+    /// left out, each as kept, byte for byte. A file is neither.
+    #[tokio::test]
+    async fn a_proxy_leaves_versions_out() {
+        use pkgpod_proto::body;
+        let list = Rules.classify(&rel("example.com/hello/@v/list")).unwrap();
+        let latest = Rules.classify(&rel("example.com/hello/@latest")).unwrap();
+        let zip = Rules
+            .classify(&rel("example.com/hello/@v/v1.0.0.zip"))
+            .unwrap();
+        let text = "v1.0.0\nv1.1.0\n\nv2.0.0";
+        let at = r#"{"Version":"v1.1.0","Time":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(
+            Rules.versions(&list, text.as_bytes()).unwrap(),
+            [
+                ("v1.0.0".to_string(), None),
+                ("v1.1.0".to_string(), None),
+                ("v2.0.0".to_string(), None)
+            ]
+        );
+        assert_eq!(
+            Rules.versions(&latest, at.as_bytes()).unwrap(),
+            [("v1.1.0".to_string(), Some(1_767_225_600))]
+        );
+        assert_eq!(info_time(at.as_bytes()), Some(1_767_225_600));
+        assert_eq!(info_time(br#"{"Version":"v1.1.0"}"#), None);
+        assert_eq!(info_time(b"v1.1.0"), None);
+        assert_eq!(Rules.versions(&zip, text.as_bytes()), None);
+        assert!(Rules.leaves_out(&list) && Rules.leaves_out(&latest) && !Rules.leaves_out(&zip));
+        assert!(!Rules.makes(&list) && !Rules.makes(&latest));
+        let h = http::HeaderMap::new();
+        let made = |a: &Asked, bytes: &'static str, hidden: &[&str]| {
+            let hidden: BTreeSet<String> = hidden.iter().map(|x| x.to_string()).collect();
+            let doc = Doc {
+                bytes: bytes.as_bytes(),
+                view: false,
+                base: "http://h/gp/",
+                headers: &h,
+                head: false,
+                hidden: &hidden,
+            };
+            let made = Rules.make(a, doc);
+            async move {
+                match made {
+                    Made::Reply(r) => {
+                        let ct = r.headers()[http::header::CONTENT_TYPE].clone();
+                        let b = body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+                        Some((ct, String::from_utf8(b.to_vec()).unwrap()))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let (ct, b) = made(&list, text, &[]).await.unwrap();
+        assert_eq!(
+            (ct.to_str().unwrap(), b.as_str()),
+            ("text/plain; charset=utf-8", text)
+        );
+        assert_eq!(
+            made(&list, text, &["v1.1.0"]).await.unwrap().1,
+            "v1.0.0\n\nv2.0.0"
+        );
+        assert_eq!(
+            made(&list, text, &["v2.0.0"]).await.unwrap().1,
+            "v1.0.0\nv1.1.0\n\n"
+        );
+        let (ct, b) = made(&latest, at, &[]).await.unwrap();
+        assert_eq!((ct.to_str().unwrap(), b.as_str()), ("application/json", at));
+        assert_eq!(made(&latest, at, &["v2.0.0"]).await.unwrap().1, at);
+        assert_eq!(made(&latest, at, &["v1.1.0"]).await, None);
+        assert_eq!(made(&zip, text, &[]).await, None);
     }
 
     /// What each request is, as a proxy asks its upstream for it: its

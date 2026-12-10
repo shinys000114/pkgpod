@@ -933,6 +933,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             base: &base,
             headers: req.headers(),
             head: method == Method::HEAD,
+            hidden: &pkgpod_proto::rules::NO_VERSIONS,
         };
         let made = match own.make(&a, doc) {
             Made::Unreadable(words) => return upstream_failed(&r.name, Failure::Unusable, words),
@@ -1498,6 +1499,7 @@ pub(crate) mod tests {
             base,
             headers: &h,
             head,
+            hidden: &pkgpod_proto::rules::NO_VERSIONS,
         };
         let Made::Reply(r) = rules.make(&a, doc) else {
             panic!("no page");

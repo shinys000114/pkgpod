@@ -7,12 +7,16 @@
 //! a group asks its members for, and which file says that a hosted
 //! member has an artifact.
 
+use std::collections::BTreeSet;
+use std::ops::Range;
+
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, FallbackCx, GroupAsk, GroupRules, MAX_FILE, MAX_PEEK, ProxyCx,
-    ProxyRules, limit_of,
+    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, MAX_FILE, MAX_PEEK, Made,
+    ProxyCx, ProxyRules, limit_of,
 };
+use sha1::Digest as _;
 
 /// Maven's rules, for its proxies and its groups.
 pub struct Rules;
@@ -110,6 +114,137 @@ fn is_metadata(path: &str) -> bool {
     bare == "maven-metadata.xml"
 }
 
+/// Whether `a` is an artifact's `maven-metadata.xml`, which lists its
+/// versions: not a checksum of it, nor a SNAPSHOT version's (which
+/// lists its builds).
+fn is_versions(a: &Asked) -> bool {
+    let mut segs = a.path.rsplit('/');
+    a.kind == CacheKind::Meta
+        && segs.next() == Some(crate::METADATA)
+        && !segs.next().is_some_and(|d| d.ends_with("-SNAPSHOT"))
+}
+
+/// XML text `s` as it reads: the five entities XML predefines.
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Where an element found in metadata is: its value (read as XML text,
+/// trimmed), the text between its tags, and what leaves it out: its
+/// line, where it has one to itself, else the element.
+struct Found {
+    value: String,
+    inner: Range<usize>,
+    whole: Range<usize>,
+}
+
+/// The first `<tag>` element of `text` at or after `from` that ends
+/// before `to`.
+fn element(text: &str, tag: &str, from: usize, to: usize) -> Option<Found> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let start = from + text.get(from..to)?.find(&open)?;
+    let inner = start + open.len()..;
+    let end = inner.start + text[inner.start..to].find(&close)?;
+    let past = end + close.len();
+    let line = text[..start].rfind('\n').map_or(0, |n| n + 1);
+    let eol = text[past..].find('\n').map(|n| past + n + 1);
+    let whole = match eol {
+        Some(eol) if text[line..start].trim().is_empty() && text[past..eol].trim().is_empty() => {
+            line..eol
+        }
+        _ => start..past,
+    };
+    Some(Found {
+        value: unescape(text[inner.start..end].trim()),
+        inner: inner.start..end,
+        whole,
+    })
+}
+
+/// The `<version>` elements of the `<versions>` of metadata `text`, in
+/// its order; none where it has no `<versions>`.
+fn version_elements(text: &str) -> Option<Vec<Found>> {
+    let from = text.find("<versions>")?;
+    let to = from + text[from..].find("</versions>")?;
+    let mut out = Vec::new();
+    let mut at = from;
+    while let Some(f) = element(text, "version", at, to) {
+        at = f.inner.end;
+        out.push(f);
+    }
+    Some(out)
+}
+
+/// An artifact's metadata `bytes` with the versions `hidden` left out of
+/// its `<versions>`. Its `<latest>` and `<release>`, where they name one
+/// left out, name instead the last version left in the list's order
+/// (`<release>` the last that is no SNAPSHOT), and go where none is
+/// left. Every other byte is as it was: `bytes` as they are where
+/// `hidden` is empty or they list no versions. None: not UTF-8, so not
+/// read.
+pub fn leave_out(bytes: &[u8], hidden: &BTreeSet<String>) -> Option<Vec<u8>> {
+    if hidden.is_empty() {
+        return Some(bytes.to_vec());
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let Some(versions) = version_elements(text) else {
+        return Some(bytes.to_vec());
+    };
+    let left: Vec<&str> = versions
+        .iter()
+        .map(|f| f.value.as_str())
+        .filter(|v| !hidden.contains(*v))
+        .collect();
+    let latest = left.last().copied();
+    let release = left
+        .iter()
+        .rev()
+        .find(|v| !v.ends_with("-SNAPSHOT"))
+        .copied();
+    let mut edits: Vec<(Range<usize>, String)> = versions
+        .iter()
+        .filter(|f| hidden.contains(&f.value))
+        .map(|f| (f.whole.clone(), String::new()))
+        .collect();
+    for (tag, now) in [("latest", latest), ("release", release)] {
+        if let Some(f) = element(text, tag, 0, text.len())
+            && hidden.contains(&f.value)
+        {
+            edits.push(match now {
+                Some(v) => (f.inner, crate::xml(v)),
+                None => (f.whole, String::new()),
+            });
+        }
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (r, with) in edits {
+        out.push_str(&text[at..r.start]);
+        out.push_str(&with);
+        at = r.end;
+    }
+    out.push_str(&text[at..]);
+    Some(out.into_bytes())
+}
+
+/// The hex of the digest that checksum file `ext` (`md5`, `sha1`,
+/// `sha256`, `sha512`) holds of `data`, as Maven writes it.
+fn digest_hex(ext: &str, data: &[u8]) -> Option<String> {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    Some(match ext {
+        "md5" => hex(&md5::Md5::digest(data)),
+        "sha1" => hex(&sha1::Sha1::digest(data)),
+        "sha256" => hex(&sha2::Sha256::digest(data)),
+        "sha512" => hex(&sha2::Sha512::digest(data)),
+        _ => return None,
+    })
+}
+
 /// The hex digest a `.sha1` file's text gives (its first word, of 40
 /// hex digits), in lower case.
 fn sha1_of(text: &str) -> Option<String> {
@@ -159,6 +294,63 @@ impl ProxyRules for Rules {
         } else {
             limit_of(a.kind)
         }
+    }
+
+    /// An artifact's metadata's versions, in its order; Maven's
+    /// metadata says no time.
+    fn versions(&self, a: &Asked, bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        if !is_versions(a) {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        Some(
+            version_elements(text)?
+                .into_iter()
+                .map(|f| (f.value, None))
+                .collect(),
+        )
+    }
+
+    /// An artifact's metadata, served as kept unless versions are left
+    /// out of it.
+    fn leaves_out(&self, a: &Asked) -> bool {
+        is_versions(a)
+    }
+
+    /// An artifact's metadata without the versions left out
+    /// ([`leave_out`]).
+    fn make(&self, a: &Asked, doc: Doc<'_>) -> Made {
+        if !is_versions(a) {
+            return Made::Lost;
+        }
+        match leave_out(doc.bytes, doc.hidden) {
+            Some(b) => Made::Reply(pkgpod_proto::reply::document(
+                doc.headers,
+                doc.head,
+                "text/xml",
+                b,
+            )),
+            None => Made::Unreadable("the upstream's maven-metadata.xml is not UTF-8"),
+        }
+    }
+
+    /// The md5, sha1, sha256 and sha512 beside an artifact's metadata
+    /// are of it (the `.asc` beside it is not: a signature of the
+    /// upstream's whole document, which no other can be made of here).
+    fn sum_of(&self, a: &Asked) -> Option<Asked> {
+        let bare = DIGESTS.iter().find_map(|c| a.path.strip_suffix(c))?;
+        let doc = Asked {
+            path: bare.to_string(),
+            ..a.clone()
+        };
+        is_versions(&doc).then_some(doc)
+    }
+
+    /// The hex digest Maven writes, of the metadata made without the
+    /// versions left out.
+    fn sum(&self, a: &Asked, doc: &[u8], hidden: &BTreeSet<String>) -> Option<String> {
+        let ext = a.path.rsplit_once('.')?.1;
+        digest_hex(ext, &leave_out(doc, hidden)?)
     }
 
     /// Groups name a Maven artifact by its directory: its metadata says
@@ -262,6 +454,166 @@ mod tests {
 
     fn rel(p: &str) -> Vec<String> {
         p.split('/').map(str::to_string).collect()
+    }
+
+    /// An artifact's metadata as Maven Central writes it.
+    const META: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<metadata>
+  <groupId>org.acme</groupId>
+  <artifactId>up</artifactId>
+  <versioning>
+    <latest>2.0.0-SNAPSHOT</latest>
+    <release>1.1.0</release>
+    <versions>
+      <version>1.0.0</version>
+      <version>1.1.0</version>
+      <version>2.0.0-SNAPSHOT</version>
+    </versions>
+    <lastUpdated>20260101000000</lastUpdated>
+  </versioning>
+</metadata>
+";
+
+    fn set(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// An artifact's metadata lists its versions in its order; a
+    /// SNAPSHOT version's, a checksum and a file list none.
+    #[test]
+    fn metadata_s_versions() {
+        let a = Rules
+            .classify(&rel("org/acme/up/maven-metadata.xml"))
+            .unwrap();
+        assert_eq!(
+            Rules.versions(&a, META.as_bytes()).unwrap(),
+            [
+                ("1.0.0".to_string(), None),
+                ("1.1.0".to_string(), None),
+                ("2.0.0-SNAPSHOT".to_string(), None)
+            ]
+        );
+        assert_eq!(Rules.versions(&a, b"<metadata/>"), None);
+        for p in [
+            "org/acme/up/maven-metadata.xml.sha1",
+            "org/acme/up/1.0-SNAPSHOT/maven-metadata.xml",
+            "org/acme/up/1.0.0/up-1.0.0.jar",
+        ] {
+            let other = Rules.classify(&rel(p)).unwrap();
+            assert_eq!(Rules.versions(&other, META.as_bytes()), None, "{p}");
+            assert!(!Rules.leaves_out(&other), "{p}");
+        }
+        assert!(Rules.leaves_out(&a) && !Rules.makes(&a));
+    }
+
+    /// Versions left out of an artifact's metadata go from its list, and
+    /// a `<latest>` or `<release>` that names one names the last left
+    /// instead (a release none that is a SNAPSHOT), or goes; every other
+    /// byte stays. None left out: the metadata as kept, byte for byte,
+    /// and its checksums the upstream's; else the checksums beside it
+    /// are of what is made.
+    #[test]
+    fn a_proxy_leaves_versions_out_of_metadata() {
+        use pkgpod_proto::body;
+        let a = Rules
+            .classify(&rel("org/acme/up/maven-metadata.xml"))
+            .unwrap();
+        let out = |bytes: &[u8], hidden: &[&str]| {
+            String::from_utf8(leave_out(bytes, &set(hidden)).unwrap()).unwrap()
+        };
+        assert_eq!(out(META.as_bytes(), &[]), META);
+        assert_eq!(out(META.as_bytes(), &["9.9.9"]), META);
+        assert_eq!(
+            out(META.as_bytes(), &["1.1.0"]),
+            META.replace("      <version>1.1.0</version>\n", "")
+                .replace("<release>1.1.0<", "<release>1.0.0<")
+        );
+        assert_eq!(
+            out(META.as_bytes(), &["2.0.0-SNAPSHOT"]),
+            META.replace("      <version>2.0.0-SNAPSHOT</version>\n", "")
+                .replace("<latest>2.0.0-SNAPSHOT<", "<latest>1.1.0<")
+        );
+        assert_eq!(
+            out(META.as_bytes(), &["1.0.0", "1.1.0", "2.0.0-SNAPSHOT"]),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<metadata>
+  <groupId>org.acme</groupId>
+  <artifactId>up</artifactId>
+  <versioning>
+    <versions>
+    </versions>
+    <lastUpdated>20260101000000</lastUpdated>
+  </versioning>
+</metadata>
+"
+        );
+        // On one line, and a value as XML writes it.
+        let one = "<metadata><versioning><latest>2&amp;x</latest><versions><version>1</version><version> 2&amp;x </version></versions></versioning></metadata>";
+        assert_eq!(
+            out(one.as_bytes(), &["2&x"]),
+            "<metadata><versioning><latest>1</latest><versions><version>1</version></versions></versioning></metadata>"
+        );
+        // What it cannot read: as kept where nothing is left out.
+        let bad = b"<metadata>\xff</metadata>";
+        assert_eq!(leave_out(bad, &set(&[])).unwrap(), bad);
+        assert_eq!(leave_out(bad, &set(&["1"])), None);
+        let h = Default::default();
+        let made = |bytes: &'static [u8], hidden: &[&str]| {
+            let hidden = set(hidden);
+            let doc = Doc {
+                bytes,
+                view: false,
+                base: "http://h/mp/",
+                headers: &h,
+                head: false,
+                hidden: &hidden,
+            };
+            match Rules.make(&a, doc) {
+                Made::Reply(r) => Ok(now(body::to_bytes(r.into_body(), 1 << 16))
+                    .unwrap()
+                    .to_vec()),
+                Made::Unreadable(w) => Err(w),
+                Made::Lost => Err("lost"),
+            }
+        };
+        assert_eq!(made(META.as_bytes(), &[]).unwrap(), META.as_bytes());
+        let body = made(META.as_bytes(), &["1.1.0"]).unwrap();
+        assert_eq!(body, out(META.as_bytes(), &["1.1.0"]).as_bytes());
+        assert_eq!(
+            made(bad, &["1"]).err(),
+            Some("the upstream's maven-metadata.xml is not UTF-8")
+        );
+        // The checksums beside it are of the metadata made.
+        let (md5, sha1, sha512) = crate::checksums(&body[..]).unwrap();
+        let sha256 = pkgpod_base::Digest::of(&body).hex();
+        for (ext, want) in [
+            ("md5", md5),
+            ("sha1", sha1),
+            ("sha256", sha256),
+            ("sha512", sha512),
+        ] {
+            let sum = Rules
+                .classify(&rel(&format!("org/acme/up/maven-metadata.xml.{ext}")))
+                .unwrap();
+            assert_eq!(Rules.sum_of(&sum), Some(a.clone()), "{ext}");
+            let got = Rules.sum(&sum, META.as_bytes(), &set(&["1.1.0"]));
+            assert_eq!(got, Some(want), "{ext}");
+        }
+        let (_, sha1, _) = crate::checksums(META.as_bytes()).unwrap();
+        let s = Rules
+            .classify(&rel("org/acme/up/maven-metadata.xml.sha1"))
+            .unwrap();
+        assert_eq!(Rules.sum(&s, META.as_bytes(), &set(&[])), Some(sha1));
+        assert_eq!(Rules.sum(&s, bad, &set(&["1"])), None);
+        for p in [
+            "org/acme/up/maven-metadata.xml.asc",
+            "org/acme/up/maven-metadata.xml",
+            "org/acme/up/1.0-SNAPSHOT/maven-metadata.xml.sha1",
+            "org/acme/up/1.0.0/up-1.0.0.jar.sha1",
+        ] {
+            let other = Rules.classify(&rel(p)).unwrap();
+            assert_eq!(Rules.sum_of(&other), None, "{p}");
+        }
     }
 
     /// The most a proxy fetches for a path: metadata as a document, a

@@ -7,12 +7,15 @@
 //! cksum); a proxy's and a group's own config.json; what a group asks
 //! its members for, and how it merges and pages their searches.
 
+use std::collections::BTreeSet;
+
 use http::HeaderMap;
 use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, FallbackCx, GroupAsk, GroupRules, Own, ProxyCx, ProxyRules, limit_of,
+    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, Made, Own, ProxyCx,
+    ProxyRules, limit_of,
 };
 use serde_json::{Value, json};
 
@@ -144,6 +147,34 @@ pub fn config(base: &str, auth: bool, h: &HeaderMap, head: bool) -> Response {
     pkgpod_proto::reply::document(h, head, "application/json", doc.to_string())
 }
 
+/// Whether `a` is a crate's index file (not the upstream's
+/// config.json, kept beside them).
+fn is_index(a: &Asked) -> bool {
+    a.kind == CacheKind::Meta && a.path.starts_with("index/")
+}
+
+/// The version an index file's line is of (its `vers`); none where the
+/// line is not one cargo reads.
+fn line_version(line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    v["vers"].as_str().map(String::from)
+}
+
+/// Index file `bytes` with the lines of the versions `hidden` left out,
+/// every other line as it is: `bytes` as they are where `hidden` is
+/// empty.
+pub fn leave_out(bytes: &[u8], hidden: &BTreeSet<String>) -> Vec<u8> {
+    if hidden.is_empty() {
+        return bytes.to_vec();
+    }
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|l| !line_version(l).is_some_and(|v| hidden.contains(&v)))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 /// Whether `rel` is cargo's index/config.json.
 fn is_config(rel: &[String]) -> bool {
     matches!(rel, [i, c] if i == "index" && c == "config.json")
@@ -231,6 +262,37 @@ impl ProxyRules for Rules {
             a.url = Some(url);
             Ok(true)
         })
+    }
+
+    /// An index file's versions, a line each; cargo's index says no
+    /// time.
+    fn versions(&self, a: &Asked, bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        is_index(a).then(|| {
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(line_version)
+                .map(|v| (v, None))
+                .collect()
+        })
+    }
+
+    /// An index file, served as kept unless versions are left out of it.
+    fn leaves_out(&self, a: &Asked) -> bool {
+        is_index(a)
+    }
+
+    /// An index file with the lines of the versions left out left out,
+    /// as the hosted registry answers its own.
+    fn make(&self, a: &Asked, doc: Doc<'_>) -> Made {
+        if !is_index(a) {
+            return Made::Lost;
+        }
+        Made::Reply(pkgpod_proto::reply::document(
+            doc.headers,
+            doc.head,
+            "text/plain; charset=utf-8",
+            leave_out(doc.bytes, doc.hidden),
+        ))
     }
 
     /// The upstream's config.json is at most [`MAX_CONFIG`]; an index
@@ -409,6 +471,72 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// An index file's versions, a line each (a line cargo does not
+    /// read is none); left out, their lines go and every other byte is
+    /// kept, the last line's lack of a newline too; none left out, the
+    /// file as kept, byte for byte. The config.json beside the index
+    /// files and a .crate are neither.
+    #[tokio::test]
+    async fn a_proxy_leaves_versions_out() {
+        let file = "{\"name\":\"hello\",\"vers\":\"1.0.0\",\"cksum\":\"aa\"}\n\
+                    not json\n\
+                    {\"name\":\"hello\",\"vers\":\"1.1.0\",\"cksum\":\"bb\"}\n\
+                    {\"name\":\"hello\",\"vers\":\"2.0.0\",\"cksum\":\"cc\"}";
+        let a = Rules.classify(&v(&["index", "he", "ll", "hello"])).unwrap();
+        assert_eq!(
+            Rules.versions(&a, file.as_bytes()).unwrap(),
+            [
+                ("1.0.0".to_string(), None),
+                ("1.1.0".to_string(), None),
+                ("2.0.0".to_string(), None)
+            ]
+        );
+        let h = http::HeaderMap::new();
+        let made = |hidden: &[&str]| {
+            let hidden: BTreeSet<String> = hidden.iter().map(|x| x.to_string()).collect();
+            let doc = Doc {
+                bytes: file.as_bytes(),
+                view: false,
+                base: "http://h/cp/",
+                headers: &h,
+                head: false,
+                hidden: &hidden,
+            };
+            let Made::Reply(r) = Rules.make(&a, doc) else {
+                panic!("an index file");
+            };
+            assert_eq!(
+                r.headers()[header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+            async move { body::to_bytes(r.into_body(), 1 << 16).await.unwrap() }
+        };
+        assert_eq!(made(&[]).await, file.as_bytes());
+        assert_eq!(made(&["9.9.9"]).await, file.as_bytes());
+        let lines = file.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(
+            made(&["1.1.0"]).await,
+            [lines[0], lines[1], lines[3]].concat().as_bytes()
+        );
+        assert_eq!(made(&["2.0.0"]).await, lines[..3].concat().as_bytes());
+        assert_eq!(
+            made(&["1.0.0", "1.1.0", "2.0.0"]).await,
+            lines[1].as_bytes()
+        );
+        let cfg = Asked {
+            path: UPSTREAM_CONFIG.into(),
+            ..a.clone()
+        };
+        let krate = Rules
+            .classify(&v(&["api", "v1", "crates", "hello", "1.0.0", "download"]))
+            .unwrap();
+        for not in [&cfg, &krate] {
+            assert!(!Rules.leaves_out(not), "{}", not.path);
+            assert_eq!(Rules.versions(not, file.as_bytes()), None, "{}", not.path);
+        }
+        assert!(Rules.leaves_out(&a) && !Rules.makes(&a));
     }
 
     /// The upstream's config.json is fetched up to [`MAX_CONFIG`], an

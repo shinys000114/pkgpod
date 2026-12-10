@@ -8,6 +8,8 @@
 //! renewing what is kept, rights, listings, the members' order); a
 //! format says only what is its own, and its own tests can ask it.
 
+use std::collections::BTreeSet;
+
 use http::{HeaderMap, StatusCode};
 use pkgpod_base::addr::Address;
 use pkgpod_engine::cache::CacheKind;
@@ -139,6 +141,76 @@ pub struct Doc<'a> {
     pub headers: &'a HeaderMap,
     /// Whether it is a HEAD.
     pub head: bool,
+    /// The versions of the document's package its answer leaves out
+    /// (hidden, quarantined, or newer than the proxy's cooldown lets
+    /// through), named as [`ProxyRules::versions`] names them. Empty
+    /// ([`NO_VERSIONS`]): the answer is the one made without it, byte
+    /// for byte.
+    pub hidden: &'a BTreeSet<String>,
+}
+
+/// No versions to leave out of a document ([`Doc::hidden`]).
+pub static NO_VERSIONS: BTreeSet<String> = BTreeSet::new();
+
+/// Seconds since the Unix epoch of an RFC 3339 time
+/// (`2026-12-10T08:00:00.123Z`, `2026-12-10T17:00:00+09:00`), as npm's
+/// `time`, PyPI's `upload-time` and go's `.info` write them; a fraction
+/// of a second is dropped. `None`: not such a time.
+pub fn rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |at: usize, n: usize| -> Option<i64> {
+        let d = b.get(at..at + n)?;
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| d.iter().fold(0, |x, c| x * 10 + i64::from(c - b'0')))
+    };
+    let at = |i: usize, c: &[u8]| b.get(i).is_some_and(|x| c.contains(x));
+    if !(at(4, b"-") && at(7, b"-") && at(10, b"Tt ") && at(13, b":") && at(16, b":")) {
+        return None;
+    }
+    let (y, m, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hh, mm, ss) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let mut i = 19;
+    if at(i, b".") {
+        i += 1;
+        let digits = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        i += digits;
+    }
+    let offset = match b.get(i) {
+        Some(b'Z' | b'z') if i + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if i + 6 == b.len() && at(i + 3, b":") => {
+            let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let o = oh * 3600 + om * 60;
+            if *sign == b'+' { o } else { -o }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 /// What a proxy's or a group's own document (cargo's config.json),
@@ -249,9 +321,42 @@ pub trait ProxyRules: Send + Sync {
     fn makes(&self, _a: &Asked) -> bool {
         false
     }
-    /// The answer to `a` made from the document kept for it.
+    /// The answer to `a` made from the document kept for it, the
+    /// versions [`Doc::hidden`] names left out.
     fn make(&self, _a: &Asked, _doc: Doc<'_>) -> Made {
         Made::Lost
+    }
+    /// Whether [`ProxyRules::make`] leaves versions out of the answer to
+    /// `a` ([`Doc::hidden`]). Where it does not make that answer
+    /// otherwise ([`ProxyRules::makes`]: cargo's index file, go's list,
+    /// maven's metadata, served as kept), the server makes it so only
+    /// where it has versions to leave out.
+    fn leaves_out(&self, _a: &Asked) -> bool {
+        false
+    }
+    /// The versions the document kept for `a` lists, each with the time
+    /// the upstream says it was published (seconds since the Unix
+    /// epoch) where the document gives one: what a first sight and a
+    /// cooldown read, and what [`Doc::hidden`] names. `None`: `a` is no
+    /// document that lists versions, or it cannot be read.
+    fn versions(&self, _a: &Asked, _bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        None
+    }
+    /// Where `a` is a checksum of a document that versions may be left
+    /// out of ([`ProxyRules::leaves_out`]: maven's
+    /// `maven-metadata.xml.sha1` and the other digests beside it): that
+    /// document's request. Where versions are left out of it, `a` is
+    /// answered with [`ProxyRules::sum`], not as kept (the checksum of
+    /// the upstream's whole document).
+    fn sum_of(&self, _a: &Asked) -> Option<Asked> {
+        None
+    }
+    /// The body that answers checksum `a` ([`ProxyRules::sum_of`]) where
+    /// the versions `hidden` are left out of its document, whose bytes as
+    /// kept are `doc`: the checksum of the body [`ProxyRules::make`]
+    /// answers for that document. `None`: `doc` cannot be read.
+    fn sum(&self, _a: &Asked, _doc: &[u8], _hidden: &BTreeSet<String>) -> Option<String> {
+        None
     }
     /// The path of the document that says whether the upstream has
     /// package `name`, as a group names it, if it can have one.
@@ -500,5 +605,37 @@ pub trait GroupRules: Send + Sync {
     /// caller's `query` asks for.
     fn search_answer(&self, _hits: Vec<Value>, _query: &str) -> Value {
         Value::Null
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 3339 times as registries write them: UTC with or without a
+    /// fraction, an offset either way, the epoch and a leap day; what
+    /// is not one is none.
+    #[test]
+    fn reads_rfc3339_times() {
+        for (s, want) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2026-12-10T08:00:00.123Z", Some(1_796_889_600)),
+            ("2026-12-10T08:00:00.123456Z", Some(1_796_889_600)),
+            ("2026-12-10T17:00:00+09:00", Some(1_796_889_600)),
+            ("2026-12-10T03:30:00-04:30", Some(1_796_889_600)),
+            ("2026-12-10t08:00:00z", Some(1_796_889_600)),
+            ("2024-02-29T00:00:00Z", Some(1_709_164_800)),
+            ("1969-12-31T23:59:59Z", Some(-1)),
+            ("2023-02-29T00:00:00Z", None),
+            ("2026-13-01T00:00:00Z", None),
+            ("2026-12-10T24:00:00Z", None),
+            ("2026-12-10T08:00:00", None),
+            ("2026-12-10T08:00:00.Z", None),
+            ("2026-12-10T08:00:00Zjunk", None),
+            ("2026-12-10", None),
+            ("", None),
+        ] {
+            assert_eq!(rfc3339(s), want, "{s}");
+        }
     }
 }

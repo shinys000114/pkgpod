@@ -8,13 +8,15 @@
 //! a PEP 658 `.metadata` too); what a group asks its members for, and
 //! its list of their projects.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use http::{HeaderMap, HeaderValue, header};
 use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
     Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, MAX_LOCATE, Made, ProxyCx,
-    ProxyRules,
+    ProxyRules, rfc3339,
 };
 use serde_json::{Value, json};
 
@@ -57,14 +59,7 @@ fn classify(rel: &[String]) -> Option<Asked> {
                 return None;
             }
             let meta = file.ends_with(".metadata");
-            let stem = file.trim_end_matches(".metadata");
-            let version = stem
-                .strip_suffix(".tar.gz")
-                .or_else(|| stem.strip_suffix(".zip"))
-                .and_then(|x| x.rsplit_once('-').map(|y| y.1))
-                .or_else(|| stem.strip_suffix(".whl").and_then(|x| x.split('-').nth(1)))
-                .unwrap_or("")
-                .to_string();
+            let version = file_version(file.trim_end_matches(".metadata")).to_string();
             Some(a(
                 format!("files/{}/{}", percent_encode(&n), percent_encode(file)),
                 CacheKind::File,
@@ -74,6 +69,53 @@ fn classify(rel: &[String]) -> Option<Asked> {
             ))
         }
         _ => None,
+    }
+}
+
+/// The version a distribution's file name gives (an sdist's
+/// `<name>-<version>.tar.gz` or `.zip`, a wheel's
+/// `<name>-<version>-<tags>.whl`); "" where it gives none. What a file's
+/// request, a page's versions and the versions left out of a page read.
+fn file_version(file: &str) -> &str {
+    file.strip_suffix(".tar.gz")
+        .or_else(|| file.strip_suffix(".zip"))
+        .and_then(|x| x.rsplit_once('-').map(|y| y.1))
+        .or_else(|| file.strip_suffix(".whl").and_then(|x| x.split('-').nth(1)))
+        .unwrap_or("")
+}
+
+/// The versions of a project's page (PEP 691 JSON), by its files' names,
+/// each with the earliest `upload-time` of its files (PEP 700), where
+/// they give one.
+fn page_versions(v: &Value) -> Vec<(String, Option<i64>)> {
+    let mut out: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+    for f in v["files"].as_array().into_iter().flatten() {
+        let ver = f["filename"].as_str().map_or("", file_version);
+        if ver.is_empty() {
+            continue;
+        }
+        let t = f["upload-time"].as_str().and_then(rfc3339);
+        let at = out.entry(ver).or_insert(t);
+        *at = match (*at, t) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+    }
+    out.into_iter().map(|(v, t)| (v.to_string(), t)).collect()
+}
+
+/// A project's page (PEP 691 JSON) with the versions `hidden` left out:
+/// their files, and their entries in the PEP 700 `versions` list where
+/// it has one. Nothing changes where `hidden` is empty.
+fn leave_out(v: &mut Value, hidden: &BTreeSet<String>) {
+    if hidden.is_empty() {
+        return;
+    }
+    if let Some(files) = v.get_mut("files").and_then(Value::as_array_mut) {
+        files.retain(|f| !hidden.contains(f["filename"].as_str().map_or("", file_version)));
+    }
+    if let Some(vs) = v.get_mut("versions").and_then(Value::as_array_mut) {
+        vs.retain(|x| !x.as_str().is_some_and(|x| hidden.contains(x)));
     }
 }
 
@@ -316,12 +358,28 @@ impl ProxyRules for Rules {
         a.kind == CacheKind::Meta
     }
 
+    fn leaves_out(&self, a: &Asked) -> bool {
+        a.kind == CacheKind::Meta
+    }
+
+    /// A project page's versions, by its files' names, each with the
+    /// earliest upload time of its files.
+    fn versions(&self, a: &Asked, bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        if a.kind != CacheKind::Meta {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(bytes).ok()?;
+        Some(page_versions(&v))
+    }
+
     /// A project's page, JSON or HTML as Accept weighs them, the HTML
-    /// named as asked: as at a hosted repository.
+    /// named as asked: as at a hosted repository. The files of the
+    /// versions left out are not on it.
     fn make(&self, a: &Asked, doc: Doc<'_>) -> Made {
-        let Ok(v) = serde_json::from_slice::<Value>(doc.bytes) else {
+        let Ok(mut v) = serde_json::from_slice::<Value>(doc.bytes) else {
             return Made::Unreadable("the upstream's project page is not PEP 691 JSON");
         };
+        leave_out(&mut v, doc.hidden);
         let form = form_of(doc.headers);
         Made::Reply(page(doc.headers, &v, doc.base, &a.name, form, doc.head))
     }
@@ -800,12 +858,107 @@ mod tests {
                 base: "http://h/pp/",
                 headers: &h,
                 head: false,
+                hidden: &pkgpod_proto::rules::NO_VERSIONS,
             };
             assert!(matches!(
                 Rules.make(&a, doc),
                 Made::Unreadable("the upstream's project page is not PEP 691 JSON")
             ));
         }
+    }
+
+    /// A project page's versions, by its files' names, each with the
+    /// earliest upload time of its files (none where none gives one); a
+    /// file whose name gives none, none. A file's request lists none.
+    #[test]
+    fn a_page_s_versions() {
+        let a = Rules.classify(&v(&["simple", "hello"])).unwrap();
+        let page = json!({"files": [
+            {"filename": "hello-1.0.tar.gz", "upload-time": "2026-01-02T00:00:00Z"},
+            {"filename": "hello-1.0-py3-none-any.whl", "upload-time": "2026-01-01T00:00:00.5Z"},
+            {"filename": "hello-1.1.zip"},
+            {"filename": "hello_x-2.0-py3-none-any.whl", "upload-time": "2026-02-01T00:00:00Z"},
+            {"filename": "hello-2.0.tar.gz", "upload-time": "soon"},
+            {"filename": "README"},
+        ]})
+        .to_string();
+        assert_eq!(
+            Rules.versions(&a, page.as_bytes()).unwrap(),
+            [
+                ("1.0".to_string(), Some(1_767_225_600)),
+                ("1.1".to_string(), None),
+                ("2.0".to_string(), Some(1_769_904_000)),
+            ]
+        );
+        assert_eq!(Rules.versions(&a, b"<html>"), None);
+        let f = Rules
+            .classify(&v(&["files", "hello", "hello-1.0.tar.gz"]))
+            .unwrap();
+        assert_eq!(f.version, "1.0");
+        assert_eq!(Rules.versions(&f, page.as_bytes()), None);
+        assert!(Rules.leaves_out(&a) && !Rules.leaves_out(&f));
+    }
+
+    /// The versions left out of a project's page go with their files,
+    /// HTML and JSON, and from its PEP 700 list; with none to leave out
+    /// the page is today's, byte for byte.
+    #[tokio::test]
+    async fn a_proxy_leaves_versions_out() {
+        let page = json!({"meta": {"api-version": "1.1"}, "name": "hello",
+        "versions": ["1.0", "1.1"],
+        "files": [
+            {"filename": "hello-1.0.tar.gz", "url": "a", "hashes": {"sha256": "ab"}},
+            {"filename": "hello-1.1-py3-none-any.whl", "url": "b", "hashes": {"sha256": "cd"}},
+        ]})
+        .to_string();
+        let a = Rules.classify(&v(&["simple", "hello"])).unwrap();
+        let made = |accept: &'static str, hidden: &[&str]| {
+            let hidden: BTreeSet<String> = hidden.iter().map(|x| x.to_string()).collect();
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT, HeaderValue::from_static(accept));
+            let doc = Doc {
+                bytes: page.as_bytes(),
+                view: false,
+                base: "http://h/pp/",
+                headers: &h,
+                head: false,
+                hidden: &hidden,
+            };
+            let Made::Reply(r) = Rules.make(&a, doc) else {
+                panic!("no page");
+            };
+            text(r)
+        };
+        let html = "text/html";
+        assert_eq!(
+            made(html, &[]).await,
+            "<!DOCTYPE html>\n<html>\n<head><meta name=\"pypi:repository-version\" content=\"1.0\"><title>Links for hello</title></head>\n<body>\n<h1>Links for hello</h1>\n\
+             <a href=\"http://h/pp/files/hello/hello-1.0.tar.gz#sha256=ab\">hello-1.0.tar.gz</a><br/>\n\
+             <a href=\"http://h/pp/files/hello/hello-1.1-py3-none-any.whl#sha256=cd\">hello-1.1-py3-none-any.whl</a><br/>\n\
+             </body>\n</html>\n"
+        );
+        assert_eq!(
+            made(crate::JSON_TYPE, &[]).await,
+            r#"{"meta":{"api-version":"1.1"},"name":"hello","versions":["1.0","1.1"],"files":[{"filename":"hello-1.0.tar.gz","url":"http://h/pp/files/hello/hello-1.0.tar.gz","hashes":{"sha256":"ab"}},{"filename":"hello-1.1-py3-none-any.whl","url":"http://h/pp/files/hello/hello-1.1-py3-none-any.whl","hashes":{"sha256":"cd"}}]}"#
+        );
+        let body = made(html, &["1.0"]).await;
+        assert!(!body.contains("hello-1.0.tar.gz"), "{body}");
+        assert!(body.contains("hello-1.1-py3-none-any.whl"), "{body}");
+        let got: Value = serde_json::from_str(&made(crate::JSON_TYPE, &["1.0"]).await).unwrap();
+        assert_eq!(got["versions"], json!(["1.1"]));
+        let files: Vec<&str> = got["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, ["hello-1.1-py3-none-any.whl"]);
+        let got: Value =
+            serde_json::from_str(&made(crate::JSON_TYPE, &["1.0", "1.1"]).await).unwrap();
+        assert_eq!(
+            (got["versions"].clone(), got["files"].clone()),
+            (json!([]), json!([]))
+        );
     }
 
     /// The page a proxy makes of a kept project page for a request with
@@ -826,6 +979,7 @@ mod tests {
             base: "http://h/pp/",
             headers: &h,
             head,
+            hidden: &pkgpod_proto::rules::NO_VERSIONS,
         };
         match Rules.make(&a, doc) {
             Made::Reply(r) => r,

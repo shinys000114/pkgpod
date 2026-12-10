@@ -7,12 +7,15 @@
 //! checked against its integrity); what a group asks its members for,
 //! and how it merges and pages their searches.
 
+use std::collections::BTreeSet;
+
 use http::{HeaderValue, header};
 use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::{self, Response};
 use pkgpod_proto::rules::{
     Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, Made, ProxyCx, ProxyRules,
+    rfc3339,
 };
 use serde_json::{Value, json};
 
@@ -141,9 +144,65 @@ fn tarball(a: &mut Asked, doc: &Value) -> bool {
     false
 }
 
+/// Packument `v` with the versions `hidden` left out: of its versions
+/// and its times, and of its dist-tags. `latest`, where it names one,
+/// names the highest release left instead (else the highest version
+/// left; else it goes); any other tag that names one goes. Nothing
+/// changes where `hidden` is empty.
+pub fn leave_out(v: &mut Value, hidden: &BTreeSet<String>) {
+    if hidden.is_empty() {
+        return;
+    }
+    for key in ["versions", "time"] {
+        if let Some(o) = v.get_mut(key).and_then(Value::as_object_mut) {
+            o.retain(|k, _| !hidden.contains(k));
+        }
+    }
+    let left: Vec<&String> = v["versions"]
+        .as_object()
+        .map(|o| o.keys().collect())
+        .unwrap_or_default();
+    let highest = |release: bool| {
+        left.iter()
+            .filter(|x| !release || !pkgpod_engine::version::semver_pre(x))
+            .max_by(|a, b| crate::compare(a, b))
+            .map(|x| (*x).clone())
+    };
+    let top = highest(true).or_else(|| highest(false));
+    let Some(tags) = v.get_mut("dist-tags").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let gone = |x: &Value| x.as_str().is_some_and(|x| hidden.contains(x));
+    tags.retain(|t, x| !gone(x) || (t == "latest" && top.is_some()));
+    if let (Some(l), Some(top)) = (tags.get_mut("latest"), top)
+        && gone(l)
+    {
+        *l = json!(top);
+    }
+}
+
 impl ProxyRules for Rules {
     fn classify(&self, rel: &[String]) -> Option<Asked> {
         classify(rel)
+    }
+
+    /// A packument's versions, each published when its `time` says.
+    fn versions(&self, a: &Asked, bytes: &[u8]) -> Option<Vec<(String, Option<i64>)>> {
+        if a.kind != CacheKind::Meta {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(bytes).ok()?;
+        let vs = v.get("versions")?.as_object()?;
+        Some(
+            vs.keys()
+                .map(|k| (k.clone(), v["time"][k].as_str().and_then(rfc3339)))
+                .collect(),
+        )
+    }
+
+    /// Of a packument and of the dist-tags read from it.
+    fn leaves_out(&self, a: &Asked) -> bool {
+        a.kind == CacheKind::Meta
     }
 
     /// A package's dist-tags are its packument's, read as that is
@@ -188,11 +247,13 @@ impl ProxyRules for Rules {
 
     /// A packument with its tarballs through the proxy, as the hosted
     /// registry answers its own: revalidated by an ETag of the body
-    /// sent; or its dist-tags.
+    /// sent; or its dist-tags. The versions left out are left out of
+    /// both ([`leave_out`]).
     fn make(&self, a: &Asked, doc: Doc<'_>) -> Made {
         let Ok(mut v) = serde_json::from_slice::<Value>(doc.bytes) else {
             return Made::Unreadable("the upstream's document is not JSON");
         };
+        leave_out(&mut v, doc.hidden);
         if doc.view {
             return match v.get("dist-tags").filter(|t| t.is_object()) {
                 Some(t) => Made::Reply(tags_reply(t)),
@@ -614,6 +675,7 @@ mod tests {
                     base: "http://h/np/",
                     headers: &h,
                     head,
+                    hidden: &pkgpod_proto::rules::NO_VERSIONS,
                 },
             )
         };
@@ -642,6 +704,107 @@ mod tests {
                 Made::Unreadable("the upstream's document is not JSON")
             ));
         }
+    }
+
+    /// A packument's versions, each published when its `time` says
+    /// (none where it says nothing, or not a time); a tarball and what
+    /// is not JSON list none.
+    #[test]
+    fn a_packument_s_versions() {
+        let a = Rules.classify(&v(&["hello"])).unwrap();
+        let doc = json!({
+            "versions": {"1.0.0": {}, "2.0.0": {}, "3.0.0": {}},
+            "time": {"created": "2026-01-01T00:00:00.000Z",
+                     "1.0.0": "2026-01-01T00:00:00.000Z", "2.0.0": "yesterday"},
+        })
+        .to_string();
+        assert_eq!(
+            Rules.versions(&a, doc.as_bytes()).unwrap(),
+            [
+                ("1.0.0".to_string(), Some(1_767_225_600)),
+                ("2.0.0".to_string(), None),
+                ("3.0.0".to_string(), None),
+            ]
+        );
+        assert_eq!(Rules.versions(&a, b"<html>"), None);
+        let tgz = Rules
+            .classify(&v(&["hello", "-", "hello-1.0.0.tgz"]))
+            .unwrap();
+        assert_eq!(Rules.versions(&tgz, doc.as_bytes()), None);
+        assert!(Rules.leaves_out(&a) && !Rules.leaves_out(&tgz));
+    }
+
+    /// Versions left out of a packument go from its versions, its times
+    /// and its tags: `latest` moves to the highest release left, else
+    /// the highest version left, else goes; another tag of one goes.
+    /// With none to leave out, the packument is today's, byte for byte.
+    #[tokio::test]
+    async fn a_proxy_leaves_versions_out() {
+        let doc = r#"{"name":"hello","dist-tags":{"latest":"2.0.0","next":"3.0.0-rc.1","old":"1.0.0"},"versions":{"1.0.0":{"dist":{"tarball":"https://up.example/hello/-/hello-1.0.0.tgz"}},"1.1.0":{"dist":{"tarball":"https://up.example/hello/-/hello-1.1.0.tgz"}},"2.0.0":{"dist":{"tarball":"https://up.example/hello/-/hello-2.0.0.tgz"}},"3.0.0-rc.1":{"dist":{"tarball":"https://up.example/hello/-/hello-3.0.0-rc.1.tgz"}}},"time":{"created":"2026-01-01T00:00:00.000Z","modified":"2026-03-01T00:00:00.000Z","1.0.0":"2026-01-01T00:00:00.000Z","1.1.0":"2026-01-15T00:00:00.000Z","2.0.0":"2026-02-01T00:00:00.000Z","3.0.0-rc.1":"2026-03-01T00:00:00.000Z"}}"#;
+        let a = Rules.classify(&v(&["hello"])).unwrap();
+        let h = HeaderMap::new();
+        let made = |hidden: &[&str], view: bool| {
+            let hidden: BTreeSet<String> = hidden.iter().map(|x| x.to_string()).collect();
+            let r = Rules.make(
+                &a,
+                Doc {
+                    bytes: doc.as_bytes(),
+                    view,
+                    base: "http://h/np/",
+                    headers: &h,
+                    head: false,
+                    hidden: &hidden,
+                },
+            );
+            let Made::Reply(r) = r else {
+                panic!("a packument");
+            };
+            r
+        };
+        // Today's: the tarballs through the proxy, nothing else touched.
+        assert_eq!(
+            text(made(&[], false)).await,
+            doc.replace("https://up.example/hello/", "http://h/np/hello/")
+        );
+        assert_eq!(
+            text(made(&[], true)).await,
+            r#"{"latest":"2.0.0","next":"3.0.0-rc.1","old":"1.0.0"}"#
+        );
+        let body = |r| async { serde_json::from_str::<Value>(&text(r).await).unwrap() };
+        let p = body(made(&["2.0.0", "1.0.0"], false)).await;
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&p["versions"]), ["1.1.0", "3.0.0-rc.1"]);
+        assert_eq!(
+            keys(&p["time"]),
+            ["created", "modified", "1.1.0", "3.0.0-rc.1"]
+        );
+        assert_eq!(
+            p["dist-tags"],
+            json!({"latest": "1.1.0", "next": "3.0.0-rc.1"})
+        );
+        // Its tags as read from it.
+        assert_eq!(
+            text(made(&["2.0.0", "1.0.0"], true)).await,
+            r#"{"latest":"1.1.0","next":"3.0.0-rc.1"}"#
+        );
+        // No release left: the highest pre-release.
+        let p = body(made(&["1.0.0", "1.1.0", "2.0.0"], false)).await;
+        assert_eq!(
+            p["dist-tags"],
+            json!({"latest": "3.0.0-rc.1", "next": "3.0.0-rc.1"})
+        );
+        // None left: no tags.
+        let p = body(made(&["1.0.0", "1.1.0", "2.0.0", "3.0.0-rc.1"], false)).await;
+        assert_eq!(
+            (p["dist-tags"].clone(), p["versions"].clone()),
+            (json!({}), json!({}))
+        );
+        // A version no tag names: the tags as they were.
+        let p = body(made(&["1.1.0"], false)).await;
+        assert_eq!(
+            p["dist-tags"],
+            json!({"latest": "2.0.0", "next": "3.0.0-rc.1", "old": "1.0.0"})
+        );
     }
 
     /// The proxy a test's rules prepare for: one packument, and what
