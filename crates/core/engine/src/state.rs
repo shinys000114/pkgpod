@@ -56,6 +56,18 @@ impl State {
 /// version): each one's state and why.
 pub type States = HashMap<(String, String), (State, String)>;
 
+/// A package version not available, as its row has it: its state, why,
+/// who said so and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StateRow {
+    pub name: String,
+    pub version: String,
+    pub state: State,
+    pub reason: String,
+    pub actor: String,
+    pub at: i64,
+}
+
 /// A redacted blob: why, who said so and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Redaction {
@@ -140,6 +152,46 @@ impl Engine {
                 Ok(((r.get(0)?, r.get(1)?), (state_of(r.get(2)?)?, r.get(3)?)))
             })?
             .collect::<rusqlite::Result<States>>()
+        })?)
+    }
+
+    /// [`Engine::states`] with who set each and when, by name and
+    /// version.
+    pub fn state_rows(&self, repo: i64) -> Result<Vec<StateRow>> {
+        Ok(self.db().read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT name, version, state, reason, actor, at FROM pkg_state
+                 WHERE repo = ?1 ORDER BY name, version",
+            )?;
+            st.query_map([repo], |r| {
+                Ok(StateRow {
+                    name: r.get(0)?,
+                    version: r.get(1)?,
+                    state: state_of(r.get(2)?)?,
+                    reason: r.get(3)?,
+                    actor: r.get(4)?,
+                    at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
+    }
+
+    /// The paths at which repository `repo` (by id) has held blob
+    /// `sha256`, the earliest first, `limit` at most: those of its
+    /// served trees ([`crate::seen`]) and of its cache (a proxy's).
+    /// None: the repository never named it.
+    pub fn blob_paths(&self, repo: i64, sha256: &Digest, limit: usize) -> Result<Vec<String>> {
+        Ok(self.db().read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT path FROM (
+                     SELECT path, added AS t FROM seen WHERE repo = ?1 AND sha256 = ?2
+                     UNION
+                     SELECT path, fetched AS t FROM cache WHERE repo = ?1 AND sha256 = ?2)
+                 GROUP BY path ORDER BY min(t), path LIMIT ?3",
+            )?;
+            st.query_map(params![repo, sha256, limit as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
         })?)
     }
 

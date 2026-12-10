@@ -332,7 +332,24 @@ fn plan(app: &Arc<App>, rt: &tokio::runtime::Handle, r: &RepoInfo, v: &Version) 
                         toc.file(path, body.len() as u64, &Digest::of(&body))?;
                         made.insert(path.to_string(), body);
                     }
-                    None => toc.file(path, *size, sha256)?,
+                    None => {
+                        // A file its addresses refuse (redacted, of a
+                        // version quarantined) is not exported either.
+                        if let Some((_, why)) = crate::serving::withheld::check(
+                            app,
+                            r,
+                            path,
+                            Some(sha256),
+                            Some(e),
+                            None,
+                        ) {
+                            return Err(Error::Conflict(format!(
+                                "version {} of {} holds {path}, which is not served ({why}); export another version",
+                                v.seq, r.name
+                            )));
+                        }
+                        toc.file(path, *size, sha256)?
+                    }
                 }
                 Ok(())
             }

@@ -34,6 +34,7 @@ pub mod state;
 pub mod stats;
 pub mod status;
 pub(crate) mod upload;
+pub mod withheld;
 
 #[cfg(test)]
 mod same_rules;
@@ -1598,6 +1599,19 @@ async fn get(
                 let accept = accept_of(req.headers());
                 let inm = inm_of(req.headers());
                 if let Some(r) = h.dir_page(&s.repo, &t, accept, inm, head).await {
+                    // A page of a file of the tree (pypi's index, its
+                    // ETag the file's sha256), redacted: refused.
+                    let sha = r
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim_matches('"').parse::<Digest>().ok());
+                    if let Some(d) = sha
+                        && let Some(no) =
+                            withheld::refusal_of(app, &s.repo, "", Some(d), None).await
+                    {
+                        return no;
+                    }
                     return r;
                 }
             }
@@ -1680,7 +1694,11 @@ async fn get(
             }
             r
         }
-        Entry::Blob { sha256, meta, .. } => {
+        Entry::Blob {
+            sha256,
+            size: blob_size,
+            meta,
+        } => {
             let mtime = meta.get("mtime").and_then(Value::as_i64);
             // The ETag a format's clients check a file against, if it
             // gives one (bundler before 2.5: a compact index file's MD5).
@@ -1692,6 +1710,24 @@ async fn get(
                 Some(t) => format!("\"{t}\""),
                 None => format!("\"{}\"", sha256.hex()),
             };
+            // Redacted, or of a version quarantined (an older version's
+            // file too: as the format reads its entry).
+            if !mirror
+                && let Some(no) = withheld::refusal_of(
+                    app,
+                    &s.repo,
+                    &rel_s,
+                    Some(sha256),
+                    Some(Entry::Blob {
+                        sha256,
+                        size: blob_size,
+                        meta: meta.clone(),
+                    }),
+                )
+                .await
+            {
+                return no;
+            }
             let counts = crate::serving::stats::counts(req.method(), req.headers());
             let file = s.repo.store().path(&sha256);
             let class = tree_class(&s.repo.format, &rel_s, true);
@@ -1896,6 +1932,10 @@ pub(crate) async fn serve_counted(
     mtime: Option<i64>,
     req: Request,
 ) -> Response {
+    // Redacted, or of a version quarantined: refused at every address.
+    if let Some(no) = withheld::refusal(app, repo, path, Some(sha), None, None) {
+        return drained(req, no).await;
+    }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let etag = format!("\"{}\"", sha.hex());
     let r = serve_tagged(file, &etag, rel, mtime, Class::Stored, req).await;

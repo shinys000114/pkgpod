@@ -29,6 +29,7 @@ pub mod openapi;
 pub(crate) mod places;
 pub(crate) mod rotation;
 pub mod secrets;
+pub(crate) mod states;
 pub(crate) mod storages;
 pub mod teams;
 pub(crate) mod trust;
@@ -941,6 +942,23 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/repos/{repo}/held/{id}/reject",
             post(held::held_reject),
+        )
+        // Lane s (P9b): states, redactions.
+        .route(
+            "/api/v1/repos/{repo}/states",
+            get(states::states).put(states::state_set),
+        )
+        .route(
+            "/api/v1/repos/{repo}/redactions",
+            get(states::redactions).post(states::redact),
+        )
+        .route(
+            "/api/v1/repos/{repo}/redactions/{sha256}",
+            delete(states::unredact),
+        )
+        .route(
+            "/api/v1/repos/{repo}/redactions/{sha256}/file",
+            get(states::redacted_file),
         )
 }
 

@@ -579,6 +579,49 @@ pub(crate) enum Cmd {
         #[arg(long)]
         arch: Option<String>,
     },
+    // Lane s (P9b): states, redactions, names.
+    /// A package version's state in a hosted repository or a proxy
+    /// (repository admins); without NAME@VERSION, those not available.
+    /// hidden: left out of the indexes, its files served still (as a
+    /// yank); quarantined: left out, and its files refused (403);
+    /// available: neither. A hosted repository is published again.
+    ///
+    /// pkgpod state ppa hello@1.0.0 quarantined --reason "a bad build"
+    State {
+        repo: String,
+        /// The package version, NAME@VERSION (the last @ splits them).
+        package: Option<String>,
+        /// hidden, quarantined or available.
+        #[arg(requires = "package", value_parser = ["hidden", "quarantined", "available"])]
+        state: Option<String>,
+        /// Why: said to a client refused a quarantined version's file.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Redact a file of a hosted repository or a proxy (repository
+    /// admins): every address of the repository answers it 410 Gone,
+    /// with why; its admins can still fetch it (pkgpod redactions).
+    ///
+    /// pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
+    Redact {
+        repo: String,
+        /// The file's path in the current version (or a proxy's cache),
+        /// or sha256:<hex>.
+        path: String,
+        /// Why: said to a client refused the file.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Serve a redacted file again (repository admins).
+    Unredact {
+        repo: String,
+        /// A path a redacted file was at (as pkgpod redactions lists
+        /// it), or sha256:<hex>.
+        path: String,
+    },
+    /// The redacted files of a hosted repository or a proxy
+    /// (repository admins).
+    Redactions { repo: String },
 }
 
 #[derive(Args)]

@@ -48,12 +48,21 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
         return oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", format!("{d:?}"));
     };
     let (app, r) = (cx.app.clone(), cx.r.clone());
-    if blocking(move || has_blob(&*app, &r, &dg)).await != Some(true) {
-        return oci_err(
-            StatusCode::NOT_FOUND,
-            "BLOB_UNKNOWN",
-            format!("{d} is not here"),
-        );
+    // There, and not redacted (refused at every address).
+    let found =
+        blocking(move || has_blob(&*app, &r, &dg).then(|| app.withheld(&r, Some(&dg), None)))
+            .await
+            .flatten();
+    match found {
+        None => {
+            return oci_err(
+                StatusCode::NOT_FOUND,
+                "BLOB_UNKNOWN",
+                format!("{d} is not here"),
+            );
+        }
+        Some(Some(no)) => return no,
+        Some(None) => {}
     }
     let resp = cx.app.serve_blob(cx.r.store().path(&dg), dg, req).await;
     blob_reply(resp, &dg)

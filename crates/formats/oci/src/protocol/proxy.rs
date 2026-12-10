@@ -5,6 +5,27 @@
 
 use super::*;
 
+/// The refusal of blob `sha` of proxy `r`, a file of version `item`
+/// (an image's tag, the image in its format's key), if it is not served
+/// ([`Host::withheld`]).
+async fn withheld(
+    app: &Arc<dyn Host>,
+    r: &RepoInfo,
+    sha: Option<Digest>,
+    item: Option<(String, String)>,
+) -> Option<Response> {
+    if sha.is_none() && item.is_none() {
+        return None;
+    }
+    let (app, r) = (app.clone(), r.clone());
+    blocking(move || {
+        let item = item.as_ref().map(|(n, v)| (n.as_str(), v.as_str()));
+        app.withheld(&r, sha.as_ref(), item)
+    })
+    .await
+    .flatten()
+}
+
 pub(super) fn used(app: &Arc<dyn Host>, r: &RepoInfo, path: &str) {
     let (app2, name, path) = (app.clone(), r.name.clone(), path.to_string());
     tokio::spawn(async move {
@@ -295,6 +316,17 @@ pub(super) async fn proxy(
             return (Said::Missing, e);
         }
     };
+    // Redacted (a blob, a manifest by its digest), or a tag quarantined
+    // (of the image's name in its format's key): refused, the upstream
+    // not asked.
+    let asked = match target {
+        Target::Manifest(re) if re.starts_with("sha256:") => (parse_digest(re).ok(), None),
+        Target::Manifest(re) => (None, Some((named.clone(), re.clone()))),
+        _ => (blob, None),
+    };
+    if let Some(no) = withheld(app, r, asked.0, asked.1).await {
+        return (Said::Answer, no);
+    }
     // Where its upstream could not be asked: logged (`why` names the
     // path), and its 502 (a blob's code says so).
     let code = match target {
@@ -394,6 +426,10 @@ pub(super) async fn proxy(
                     return failed(Failure::Unusable, &format!("{path}: moved to {to}"));
                 }
             };
+            // The manifest a tag names, redacted.
+            if by_tag && let Some(no) = withheld(app, r, Some(sha), None).await {
+                return (Said::Answer, no);
+            }
             // As a hosted repository's: its ETag the digest, a 304 to
             // an If-None-Match that names it (once the tag is settled
             // above, so a client asking again sees it move).

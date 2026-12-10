@@ -610,6 +610,29 @@ fn openapi_describes_what_the_api_sends() {
     assert!(a.get(bt)["token"].is_null());
     assert!(a.ok("post", bt, None, 200)["token"].is_string());
     a.ok("delete", bt, None, 204);
+    // A version's state, and a redacted file.
+    if have("dpkg-deb") {
+        let st = "/api/v1/repos/web/states";
+        let hide = json!({"name": "hello-api", "version": "1.0", "state": "hidden"});
+        assert_eq!(a.ok("put", st, Some(hide), 200)["changed"], true);
+        assert_eq!(len(&a.get(st)), 1);
+        let back = json!({"name": "hello-api", "version": "1.0", "state": "available"});
+        a.ok("put", st, Some(back), 200);
+        let deb = s.dir.path().join("debs/hello-api_1.0_all-xz.deb");
+        let sha = pkgpod_deb::hash::hash_bytes(&std::fs::read(deb).unwrap()).sha256;
+        let rd = "/api/v1/repos/web/redactions";
+        let v = a.ok(
+            "post",
+            rd,
+            Some(json!({"sha256": sha, "reason": "a test"})),
+            200,
+        );
+        assert_eq!(v["new"], true, "{v}");
+        assert_eq!(len(&a.get(rd)), 1);
+        let (st, _) = a.check(a.req("get", &format!("{rd}/{sha}/file")));
+        assert_eq!(st, 200);
+        a.ok("delete", &format!("{rd}/{sha}"), None, 204);
+    }
     let cl = a.ok("post", "/api/v1/repos/web/cleanup", None, 200);
     assert_eq!(cl["notes"][0], "no cleanup rules are set", "{cl}");
     // A plan kept, with its id: every field it has is described.

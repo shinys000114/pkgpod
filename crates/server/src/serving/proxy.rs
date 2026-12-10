@@ -252,6 +252,16 @@ impl Upstream {
         let key = self.format.as_ref().and_then(|f| f.name_key(name));
         !self.names.asks(key.as_deref().unwrap_or(name))
     }
+
+    /// Package `name` in its format's key (as it is where the format
+    /// keeps none): what the proxy's states and first sights name it by.
+    fn key(&self, name: &str) -> String {
+        self.format
+            .as_ref()
+            .and_then(|f| f.name_key(name))
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| name.to_string())
+    }
 }
 
 /// Checks a proxy of `format` whose settings are being set, `addrs` the
@@ -907,6 +917,14 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     if up.excluded(&a.name) {
         return lost();
     }
+    // A file of a version quarantined here: refused, its upstream not
+    // asked.
+    if a.kind == CacheKind::File
+        && !a.version.is_empty()
+        && let Some(no) = withheld_item(&app, &r, &up, &a).await
+    {
+        return no;
+    }
     match prepare(&app, &r, &up, &mut a).await {
         Ok(true) => {}
         Ok(false) => return lost(),
@@ -920,6 +938,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let Some(sha) = row.sha256 else {
         return lost();
     };
+    // Redacted here: refused.
+    if let Some(no) = crate::serving::withheld::refusal_of(&app, &r, "", Some(sha), None).await {
+        return no;
+    }
     if let Some(own) = own
         && own.makes(&a)
     {
@@ -957,6 +979,20 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     }
     used(&app, &r.name, &a.path);
     resp
+}
+
+/// The refusal of file `a` of proxy `r` (its version, of its package
+/// in its format's key: how a proxy's states name them) where that
+/// version is quarantined here.
+async fn withheld_item(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &Asked) -> Option<Response> {
+    let key = up.key(&a.name);
+    let (app, r, version) = (app.clone(), r.clone(), a.version.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::serving::withheld::refusal(&app, &r, "", None, None, Some((&key, &version)))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The type cache row `row` keeps for its file, on `resp`, an answer
@@ -1144,6 +1180,10 @@ async fn files_kept(
     let Some(sha) = row.sha256 else {
         return status(StatusCode::NOT_FOUND);
     };
+    // Redacted here: refused.
+    if let Some(no) = crate::serving::withheld::refusal_of(app, r, "", Some(sha), None).await {
+        return no;
+    }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let file = r.store().path(&sha);
     let name = a.path.rsplit('/').next().unwrap_or("").to_string();

@@ -2792,6 +2792,42 @@ fn ops() -> Vec<Op> {
             .reply(200, "What was done.", sref("Outcome")),
         op("post", "/api/v1/repos/{repo}/held/{id}/reject", "held_reject", "Reject a held change: it goes, never published (repository admin).")
             .reply(200, "The change rejected.", object("", vec![("rejected", integer()), ("summary", string())], &["rejected", "summary"])),
+        // Lane s (P9b): states, redactions.
+        op("get", "/api/v1/repos/{repo}/states", "states", "The package versions of a hosted repository or a proxy that are not available (repository admin): hidden (left out of the indexes, its files served still, as a yank) or quarantined (left out, its files refused, 403), with why, who said so and when. A hosted repository's name a package as its catalog does; a proxy's in its format's key of a name.")
+            .reply(200, "The states, by name and version.", array(lane_s_state())),
+        op("put", "/api/v1/repos/{repo}/states", "state_set", "Set a package version's state {name, version, state: hidden|quarantined|available, reason?} (repository admin; audited). A hosted repository is published again (\"hide NAME VERSION\"), its indexes made without the versions not available, where its format makes them as a version is committed; the formats that make theirs per request leave them out at once.")
+            .map(|mut o| {
+                o.v["requestBody"] = json!({"required": true, "content": {"application/json": {"schema": object("", vec![
+                    ("name", text("The package, as the catalog names it (or as the format's clients take it as the same).")),
+                    ("version", string()),
+                    ("state", json!({"type": "string", "enum": ["hidden", "quarantined", "available"]})),
+                    ("reason", text("Why; said to a client refused a quarantined version's file.")),
+                ], &["name", "version", "state"])}}});
+                o
+            })
+            .reply(200, "What it is now.", object("", vec![
+                ("name", string()),
+                ("version", string()),
+                ("state", json!({"type": "string", "enum": ["hidden", "quarantined", "available"]})),
+                ("changed", boolean()),
+                ("published", nullable("integer", "The version published again for it, if one was.")),
+            ], &["name", "version", "state", "changed", "published"])),
+        op("get", "/api/v1/repos/{repo}/redactions", "redactions", "The redacted blobs of a hosted repository or a proxy (repository admin), the latest first: each answers 410 at every address of the repository, with why (X-Pkgpod-Why); garbage collection keeps it.")
+            .reply(200, "The redactions.", array(lane_s_redaction())),
+        op("post", "/api/v1/repos/{repo}/redactions", "redact", "Redact a blob {path | sha256, reason?} (repository admin; audited): by a path of the current version (its state tree, else its served one) or of a proxy's cache, or by the sha256 of a file the repository holds or held.")
+            .map(|mut o| {
+                o.v["requestBody"] = json!({"required": true, "content": {"application/json": {"schema": object("", vec![
+                    ("path", text("A path of the repository.")),
+                    ("sha256", text("A blob's sha256 (64 hex digits).")),
+                    ("reason", text("Why; said to a client refused it.")),
+                ], &[])}}});
+                o
+            })
+            .reply(200, "The redaction; new: whether it was not redacted before.", lane_s_redaction()),
+        op("delete", "/api/v1/repos/{repo}/redactions/{sha256}", "unredact", "Serve a redacted blob again (repository admin; audited).")
+            .empty(204, "Served again."),
+        op("get", "/api/v1/repos/{repo}/redactions/{sha256}/file", "redacted_file", "A redacted blob, for the repository's admins to look at: as an attachment, kept by no cache; each download audited.")
+            .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string", "format": "binary"})),
     ]
 }
 
@@ -2799,6 +2835,47 @@ impl Op {
     fn map(self, f: impl FnOnce(Op) -> Op) -> Op {
         f(self)
     }
+}
+
+/// A package version not available (lane s).
+fn lane_s_state() -> Value {
+    object(
+        "",
+        vec![
+            ("name", string()),
+            ("version", string()),
+            (
+                "state",
+                json!({"type": "string", "enum": ["hidden", "quarantined"]}),
+            ),
+            ("reason", string()),
+            ("actor", text("Who set it.")),
+            ("at", integer()),
+        ],
+        &["name", "version", "state", "reason", "actor", "at"],
+    )
+}
+
+/// A redacted blob (lane s).
+fn lane_s_redaction() -> Value {
+    object(
+        "",
+        vec![
+            ("sha256", string()),
+            ("reason", string()),
+            ("actor", text("Who redacted it.")),
+            ("at", integer()),
+            (
+                "paths",
+                text_strings("Paths the repository held it at, the earliest first (20 at most)."),
+            ),
+            (
+                "new",
+                text_bool("Answering a redaction: it was not redacted before."),
+            ),
+        ],
+        &["sha256", "reason", "actor", "at", "paths"],
+    )
 }
 
 /// A path parameter: its schema and description.

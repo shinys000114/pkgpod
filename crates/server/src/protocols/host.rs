@@ -120,6 +120,29 @@ impl Host for App {
         Some(f)
     }
 
+    /// Its hidden and quarantined versions, as last read
+    /// ([`crate::serving::withheld`]); none where they cannot be read
+    /// (logged), as the indexes made before they were.
+    fn hidden(&self, repo: &pkgpod_engine::RepoInfo) -> Arc<pkgpod_engine::format::Hidden> {
+        match crate::serving::withheld::of(self, repo) {
+            Ok(w) => w.hidden.clone(),
+            Err(e) => {
+                tracing::error!("{}: its states could not be read: {e}", repo.name);
+                Arc::default()
+            }
+        }
+    }
+
+    fn withheld(
+        &self,
+        repo: &pkgpod_engine::RepoInfo,
+        sha: Option<&pkgpod_base::Digest>,
+        item: Option<(&str, &str)>,
+    ) -> Option<Response> {
+        crate::serving::withheld::refusal(self, repo, "", sha, None, item)
+            .map(|r| r.map(body::boxed))
+    }
+
     fn kv(&self, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_> {
         Box::new(super::kv::FormatState {
             app: self,

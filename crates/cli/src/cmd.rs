@@ -2973,7 +2973,143 @@ pub fn run(
             let v = c.get(&format!("/api/v1/contents?{q}"))?;
             x.print(&v, print_contents);
         }
+        // Lane s (P9b): states, redactions, names.
+        Cmd::State {
+            repo,
+            package,
+            state,
+            reason,
+        } => state_cmd(&x, &repo, package.as_deref(), state.as_deref(), &reason)?,
+        Cmd::Redact { repo, path, reason } => {
+            let body = match path.strip_prefix("sha256:") {
+                Some(h) => json!({"sha256": h, "reason": reason}),
+                None => json!({"path": path, "reason": reason}),
+            };
+            let v = c.post(&format!("/api/v1/repos/{}/redactions", enc(&repo)), &body)?;
+            x.print(&v, |v| {
+                let again = if v["new"] == json!(true) {
+                    ""
+                } else {
+                    " (again)"
+                };
+                println!("redacted sha256:{}{again}", s(&v["sha256"]));
+            });
+        }
+        Cmd::Unredact { repo, path } => {
+            let at = format!("/api/v1/repos/{}/redactions", enc(&repo));
+            let sha = match path.strip_prefix("sha256:") {
+                Some(h) => h.to_string(),
+                None => {
+                    let want = path.trim_matches('/');
+                    let all = c.get(&at)?;
+                    let found = all.as_array().into_iter().flatten().find(|x| {
+                        x["paths"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|p| p.as_str() == Some(want))
+                    });
+                    match found {
+                        Some(x) => s(&x["sha256"]),
+                        None => {
+                            return Err(CliError::other(format!(
+                                "no redacted file of {repo} was at {want} (pkgpod redactions {repo})"
+                            )));
+                        }
+                    }
+                }
+            };
+            c.send(Method::DELETE, &format!("{at}/{}", enc(&sha)), &Value::Null)?;
+            if !x.json {
+                println!("sha256:{sha} served again");
+            }
+        }
+        Cmd::Redactions { repo } => {
+            let v = c.get(&format!("/api/v1/repos/{}/redactions", enc(&repo)))?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "SHA256".into(),
+                    "WHEN".into(),
+                    "BY".into(),
+                    "REASON".into(),
+                    "PATHS".into(),
+                ]];
+                for e in v.as_array().into_iter().flatten() {
+                    let paths: Vec<String> =
+                        e["paths"].as_array().into_iter().flatten().map(s).collect();
+                    rows.push(vec![
+                        s(&e["sha256"]),
+                        when(e["at"].as_i64()),
+                        s(&e["actor"]),
+                        s(&e["reason"]),
+                        paths.join(" "),
+                    ]);
+                }
+                table(rows);
+            });
+        }
     }
+    Ok(())
+}
+
+/// `pkgpod state`: set a package version's state, or list those not
+/// available.
+fn state_cmd(
+    x: &Ctx,
+    repo: &str,
+    package: Option<&str>,
+    state: Option<&str>,
+    reason: &str,
+) -> Result<(), CliError> {
+    let at = format!("/api/v1/repos/{}/states", enc(repo));
+    let Some(package) = package else {
+        let v = x.c.get(&at)?;
+        x.print(&v, |v| {
+            let mut rows = vec![vec![
+                "NAME".into(),
+                "VERSION".into(),
+                "STATE".into(),
+                "WHEN".into(),
+                "BY".into(),
+                "REASON".into(),
+            ]];
+            for e in v.as_array().into_iter().flatten() {
+                rows.push(vec![
+                    s(&e["name"]),
+                    s(&e["version"]),
+                    s(&e["state"]),
+                    when(e["at"].as_i64()),
+                    s(&e["actor"]),
+                    s(&e["reason"]),
+                ]);
+            }
+            table(rows);
+        });
+        return Ok(());
+    };
+    let Some(state) = state else {
+        return Err(CliError::usage(
+            "say the state: hidden, quarantined or available",
+        ));
+    };
+    let (name, version) = match package.rsplit_once('@') {
+        Some((n, v)) if !n.is_empty() && !v.is_empty() => (n, v),
+        _ => {
+            return Err(CliError::usage(format!(
+                "{package}: NAME@VERSION (the last @ splits them)"
+            )));
+        }
+    };
+    let body = json!({"name": name, "version": version, "state": state, "reason": reason});
+    let v = x.c.send(Method::PUT, &at, &body)?;
+    x.print(&v, |v| {
+        let what = format!("{} {}: {}", s(&v["name"]), s(&v["version"]), s(&v["state"]));
+        match (v["changed"] == json!(true), v["published"].as_i64()) {
+            (false, _) => println!("{what} (already)"),
+            (true, Some(n)) => println!("{what} (version {n} published)"),
+            (true, None) => println!("{what}"),
+        }
+    });
     Ok(())
 }
 

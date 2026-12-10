@@ -259,6 +259,9 @@ pub struct App {
     /// changes waiting for one ([`App::hold_settings`]).
     changing: (Mutex<HashSet<String>>, Condvar),
     cache: Mutex<Cache>,
+    /// What repositories withhold (states, redactions), as last read
+    /// ([`serving::withheld`]).
+    pub(crate) withheld: serving::withheld::Kept,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -393,6 +396,7 @@ impl App {
             names: RwLock::new(()),
             changing: (Mutex::new(HashSet::new()), Condvar::new()),
             cache: Mutex::new(Cache::default()),
+            withheld: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]

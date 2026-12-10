@@ -248,6 +248,11 @@ pub(crate) async fn file_download(
     let Ok(Ok(Some((sha, file)))) = found else {
         return status_page(StatusCode::NOT_FOUND);
     };
+    // Redacted, or of a version quarantined: as its addresses refuse it.
+    if let Some(no) = crate::serving::withheld::refusal_of(&app, &r, &q.path, Some(sha), None).await
+    {
+        return no;
+    }
     let name = q.path.rsplit('/').next().unwrap_or("file").to_string();
     // Revalidated as the serving listeners revalidate a stored file (by
     // its whole path, so what is named by its content is still kept):

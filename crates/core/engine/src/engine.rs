@@ -1464,6 +1464,9 @@ impl Engine {
         } else {
             // The keys that sign read once: every file agrees on them.
             let pinned = signer.pinned();
+            // Its indexes leave out the package versions not available
+            // now (hidden, quarantined), as their states say.
+            let hidden: crate::format::Hidden = self.states(r.id)?.into_keys().collect();
             f.publish(&PublishCx {
                 repo: r,
                 store: &store,
@@ -1473,7 +1476,7 @@ impl Engine {
                 created,
                 signer: pinned.as_deref().unwrap_or(signer.as_ref()),
                 prev_view: prev.as_ref().and_then(|v| v.view),
-                hidden: crate::format::Hidden::none(),
+                hidden: &hidden,
             })?
         };
         // A republish that publishes the same as now is no version.
@@ -2345,6 +2348,19 @@ impl Engine {
     /// commit is no reason to fail: what is published again is read
     /// again, a few times.
     pub fn republish(&self, name: &str, actor: &str) -> Result<Option<Version>> {
+        self.republish_with(name, actor, "republished")
+    }
+
+    /// [`Engine::republish`], the version's summary `summary` (why it
+    /// was published again: "hide hello 1.0.0"). None where what is
+    /// published is the same as now (a format that builds its indexes
+    /// per request, whose versions hold its state tree alone).
+    pub fn republish_with(
+        &self,
+        name: &str,
+        actor: &str,
+        summary: &str,
+    ) -> Result<Option<Version>> {
         let mut r = self.repo(name)?;
         let mut tries = 0;
         loop {
@@ -2362,7 +2378,7 @@ impl Engine {
                     .flatten(),
                 ..Made::of(Origin::Republish)
             };
-            let res = self.commit(&r, base, root, "republished", actor, true, &made);
+            let res = self.commit(&r, base, root, summary, actor, true, &made);
             if !matches!(res, Err(Error::Conflict(_))) || tries == 3 {
                 return res;
             }

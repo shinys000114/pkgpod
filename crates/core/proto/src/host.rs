@@ -135,6 +135,23 @@ pub trait Host: Send + Sync {
             std::sync::LazyLock::new(Arc::default);
         NONE.clone()
     }
+    /// The answer that refuses a file of repository `repo` that a format
+    /// serves itself (not through [`Host::serve_counted`]: an OCI
+    /// manifest, a proxied one): blob `sha` (none: not a blob), a file
+    /// of package version `item` (its name and version as the format's
+    /// catalog names them, a proxy's in its key of the name) where the
+    /// format knows it. 410 where the blob is redacted there, 403 where
+    /// the version is quarantined, with why; none: it is served. None by
+    /// default. Blocks.
+    fn withheld(
+        &self,
+        repo: &pkgpod_engine::RepoInfo,
+        sha: Option<&Digest>,
+        item: Option<(&str, &str)>,
+    ) -> Option<Response> {
+        let _ = (repo, sha, item);
+        None
+    }
 }
 
 /// Why a request's body was not stored ([`Host::store_body`]): the

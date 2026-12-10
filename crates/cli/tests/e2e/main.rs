@@ -47,6 +47,7 @@ mod pypi;
 mod rights;
 mod server;
 mod serving;
+mod supply;
 mod swift;
 mod teams;
 mod terraform;
