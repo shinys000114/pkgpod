@@ -90,7 +90,9 @@ pkgpod upload archrepo hello-1.0-1-x86_64.pkg.tar.zst   # -s repository=<section
 
 For another pacman repository, `?repository=pk` (or `-s
 repository=pk`). The same package again changes nothing; other content
-under the same name, version and arch is refused unless replaced.
+under the same name, version and arch is refused unless replaced. Who may replace
+one is the repository's `replace` setting: its admins (`admin`, the
+default), whoever may upload (`write`) or none (`never`).
 
 ## Operations
 

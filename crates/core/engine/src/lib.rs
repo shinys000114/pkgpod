@@ -24,6 +24,7 @@ pub mod version;
 
 mod engine;
 mod gc;
+mod protect;
 mod seen;
 mod storage;
 

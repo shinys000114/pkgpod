@@ -626,7 +626,9 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=hidden*");
     let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
-    let w = repo_token(&s, "nh -f npm -s visibility=public");
+    // It leaves its names to proxies (protect_names off): the proxy's
+    // hello is the upstream's.
+    let w = repo_token(&s, "nh -f npm -s visibility=public -s protect_names=false");
     let spec = "ng -f npm -k group -s members=nh,np -s visibility=public";
     repo(&s, spec);
     // The hosted registry's hello, of tags of its own.

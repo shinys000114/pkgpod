@@ -414,7 +414,9 @@ fn console_new_search_rows_by_name_with_filters() {
         files
     });
     let up = format!("http://127.0.0.1:{port}");
-    s.add_repo("team-npm npm visibility=public");
+    // It leaves its names to proxies (protect_names off): npmjs fetches
+    // hello too.
+    s.add_repo("team-npm npm visibility=public protect_names=false");
     s.add_repo(&format!("npmjs npm proxy upstream={up}/ visibility=public"));
     s.add_repo("npm-all npm group members=team-npm,npmjs");
     s.add_repo("web files");

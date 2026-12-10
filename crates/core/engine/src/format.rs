@@ -697,6 +697,16 @@ pub trait Format: Send + Sync {
         let _ = path;
         false
     }
+    /// Whether the change of the leaf at `path` from blob `old` to blob
+    /// `new` (of other content) replaces a package version's file: by
+    /// default where both are the same catalog row's (name, version).
+    /// What a repository's `replace` setting rules on.
+    fn replaced(&self, path: &str, old: &Entry, new: &Entry) -> bool {
+        match (self.catalog(path, old), self.catalog(path, new)) {
+            (Some(a), Some(b)) => a.name == b.name && a.version == b.version,
+            _ => false,
+        }
+    }
     /// Further blobs a blob entry references (an OCI manifest's layers),
     /// kept by garbage collection while the entry is.
     fn references(&self, entry: &Entry, store: &Store) -> Vec<Digest> {

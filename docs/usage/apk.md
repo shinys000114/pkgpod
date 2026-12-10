@@ -84,7 +84,9 @@ pkgpod upload alp hello-1.0-r0.apk -s branch=v3.22 -s repository=main
 ```
 
 The same package again changes nothing; other content under the same
-name and version is refused unless replaced.
+name and version is refused unless replaced. Who may replace
+one is the repository's `replace` setting: its admins (`admin`, the
+default), whoever may upload (`write`) or none (`never`).
 
 ## Operations
 

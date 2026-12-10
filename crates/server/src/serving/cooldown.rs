@@ -17,8 +17,8 @@
 
 use std::collections::BTreeSet;
 
-use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
+use pkgpod_engine::{FirstSeen, RepoInfo};
 use pkgpod_proto::group::{canon_pattern, matches};
 use pkgpod_proto::rules::Asked;
 use serde_json::Value;
@@ -126,30 +126,29 @@ fn go_info_time(app: &App, r: &RepoInfo, path: &str, version: &str) -> Option<i6
     pkgpod_go::rules::info_time(&bytes)
 }
 
-/// When version `version` of package `key` of proxy `r`, first seen to
-/// be published at `since`, opens under `c`: none where it is open now.
-/// A go version's own time, where its `.info` is kept, is read beside
-/// `path`.
+/// When version `version` of a package of proxy `r`, first seen as
+/// `fs` says, opens under `c`: none where it is open now. A go version's
+/// time is its `.info`'s where that is kept beside `path` (read only
+/// where the proxy first saw it within the cooldown: one published
+/// before that opened before it).
 fn opens(
     app: &App,
     r: &RepoInfo,
     c: &Cooldown,
     path: &str,
     version: &str,
-    since: i64,
+    fs: FirstSeen,
     now: i64,
 ) -> Option<i64> {
-    let at = since.saturating_add(c.secs);
-    if at <= now {
-        return None;
-    }
     if r.format == "go"
+        && fs.at.saturating_add(c.secs) > now
         && let Some(t) = go_info_time(app, r, path, version)
     {
         let at = t.saturating_add(c.secs);
         return (at > now).then_some(at);
     }
-    Some(at)
+    let at = fs.since.saturating_add(c.secs);
+    (at > now).then_some(at)
 }
 
 /// The versions of package `name` (as request `path` of proxy `r` names
@@ -176,16 +175,34 @@ pub(crate) fn left_out(app: &App, r: &RepoInfo, name: &str, path: &str) -> BTree
     };
     let now = pkgpod_base::now();
     for (v, fs) in seen {
-        if opens(app, r, &c, path, &v, fs.since, now).is_some() {
+        if opens(app, r, &c, path, &v, fs, now).is_some() {
             out.insert(v);
         }
     }
     out
 }
 
+/// Whether proxy `r` holds back new versions of package `name`, and has
+/// seen none of it yet: its document is to be read first (a file asked
+/// before it, as go and maven clients ask), so its versions are seen as
+/// the first document's are.
+pub(crate) fn unseen(app: &App, r: &RepoInfo, name: &str) -> bool {
+    let Some(c) = Cooldown::of(app, r) else {
+        return false;
+    };
+    let key = key_of(app, r, name);
+    c.holds(&key)
+        && app
+            .engine
+            .first_seen(r.id, &key)
+            .is_ok_and(|s| s.is_empty())
+}
+
 /// When file `a` of proxy `r` (a version's) opens, where its cooldown
-/// holds that version back now. A version not seen before is first seen
-/// now. Blocks.
+/// holds that version back now. A version not seen before, of a package
+/// seen, is first seen now; of a package not seen at all (its document
+/// could not be read), nothing is written, and only a go version's
+/// `.info`, where it is kept, holds it back. Blocks.
 pub(crate) fn file_opens(app: &App, r: &RepoInfo, a: &Asked) -> Option<i64> {
     if a.kind != CacheKind::File || a.version.is_empty() {
         return None;
@@ -195,15 +212,20 @@ pub(crate) fn file_opens(app: &App, r: &RepoInfo, a: &Asked) -> Option<i64> {
     if !c.holds(&key) {
         return None;
     }
+    let now = pkgpod_base::now();
     let mut seen = app.engine.first_seen(r.id, &key).ok()?;
+    if seen.is_empty() {
+        let fs = FirstSeen { at: now, since: 0 };
+        return opens(app, r, &c, &a.path, &a.version, fs, now);
+    }
     if !seen.contains_key(&a.version) {
         let _ = app
             .engine
             .saw_versions(r.id, &key, &[(a.version.clone(), None)]);
         seen = app.engine.first_seen(r.id, &key).ok()?;
     }
-    let since = seen.get(&a.version)?.since;
-    opens(app, r, &c, &a.path, &a.version, since, pkgpod_base::now())
+    let fs = *seen.get(&a.version)?;
+    opens(app, r, &c, &a.path, &a.version, fs, now)
 }
 
 /// Time `t` (seconds since the Unix epoch) as UTC, `2026-12-17T08:00:00Z`.

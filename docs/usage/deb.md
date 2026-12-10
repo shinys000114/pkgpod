@@ -213,6 +213,10 @@ Upload parameters:
 | `replace` | false | Replace a package file of the same name with other content, everywhere. |
 | `path` | empty | Not a package: put the file at this path beside `dists/` and `pool/`. |
 
+Who may replace a package file is the repository's `replace` setting:
+its admins (`admin`, the default), whoever may upload (`write`) or
+none (`never`).
+
 A pool file's name stays when its content changes (`replace`, a
 removal and a new upload, a rollback), so caches in front are told to
 ask again each time (`Cache-Control: no-cache`; the answer is a short

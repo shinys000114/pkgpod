@@ -622,6 +622,21 @@ pub(crate) enum Cmd {
     /// The redacted files of a hosted repository or a proxy
     /// (repository admins).
     Redactions { repo: String },
+    /// Package names of a hosted repository.
+    #[command(subcommand)]
+    Names(NamesCmd),
+}
+
+/// `pkgpod names`.
+#[derive(Subcommand)]
+pub(crate) enum NamesCmd {
+    /// Claim a package name for a hosted repository (repository
+    /// admins): its first upload is let through though a proxy of its
+    /// format fetched the name upstream first (protect_names), and those
+    /// proxies fetch it no more.
+    ///
+    /// pkgpod names claim js acme-tool
+    Claim { repo: String, name: String },
 }
 
 #[derive(Args)]

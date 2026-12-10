@@ -3024,6 +3024,18 @@ pub fn run(
                 println!("sha256:{sha} served again");
             }
         }
+        Cmd::Names(crate::NamesCmd::Claim { repo, name }) => {
+            let at = format!("/api/v1/repos/{}/names/claim", enc(&repo));
+            let v = c.post(&at, &json!({ "name": name }))?;
+            x.print(&v, |v| {
+                let again = if v["changed"] == json!(true) {
+                    ""
+                } else {
+                    " (already)"
+                };
+                println!("{} claimed for {repo}{again}", s(&v["name"]));
+            });
+        }
         Cmd::Redactions { repo } => {
             let v = c.get(&format!("/api/v1/repos/{}/redactions", enc(&repo)))?;
             x.print(&v, |v| {

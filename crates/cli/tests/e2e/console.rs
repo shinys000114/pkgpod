@@ -2315,11 +2315,11 @@ fn console_use_pin_a_snapshot_by_time_or_label() {
 fn console_search_by_sha256() {
     use sha2::Digest as _;
     let s = Server::start();
-    s.add_repo("acme files overwrite=true");
+    s.add_repo("acme files");
     s.add_repo("hush files");
     s.upload_text("acme", "hello.txt", "hello");
     s.pkgpod("label acme rel");
-    s.upload_text("acme", "hello.txt", "hello 2");
+    s.upload_text_replacing("acme", "hello.txt", "hello 2");
     s.upload_text("hush", "secret.txt", "hello");
     s.upload_text("hush", "only.txt", "only here");
     s.add_user("rd", &[("acme", "read")]);
@@ -2554,7 +2554,7 @@ fn console_mirror_status_hides_the_upstream_path_from_anonymous_viewers() {
 #[test]
 fn console_versions_of_a_mirror_and_export_for_readers() {
     let s = Server::start();
-    s.add_repo("src files visibility=public overwrite=true");
+    s.add_repo("src files visibility=public");
     s.cli_upload_text("a.txt", "one", "src -s path=iso/");
     let up = s.url("/src/");
     s.add_repo(&format!("m files mirror source={up} versions=true"));

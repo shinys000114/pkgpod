@@ -2187,7 +2187,9 @@ fn oci_upstream_a_tag_not_there_is_kept_while_it_fails() {
 #[test]
 fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
+    // It leaves its image names to proxies (protect_names off): theirs
+    // are asked for app too.
+    s.mkrepo("img -f oci -s visibility=public -s protect_names=false");
     let tok = s.mktoken("ci --repos img --write");
     let (_, md, layer) = Reg::of(&s, Some(&tok)).push_image("img/app", "1", b"hello layer");
     let (none, _) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));

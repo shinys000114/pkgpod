@@ -302,6 +302,11 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
                 Err(pkgpod_engine::Error::Deleted(m)) => {
                     Err(oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m))
                 }
+                // A tag the repository keeps (immutable_tags), a name it
+                // gives its admins, a hook's reject: refused as it is.
+                Err(pkgpod_engine::Error::Conflict(m)) => {
+                    Err(oci_err(StatusCode::CONFLICT, "DENIED", m))
+                }
                 Err(e) => Err(match app.failed(&e) {
                     Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),
                     None => oci_err(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", e.to_string()),
@@ -405,6 +410,8 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         Some(Err(pkgpod_engine::Error::Invalid(m))) => {
             oci_err(StatusCode::CONFLICT, "MANIFEST_INVALID", m)
         }
+        // A tag the repository keeps (immutable_tags).
+        Some(Err(pkgpod_engine::Error::Conflict(m))) => oci_err(StatusCode::CONFLICT, "DENIED", m),
         // The server's own failure is told in words that name no path.
         Some(Err(e)) => match cx.app.failed(&e) {
             Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),

@@ -514,6 +514,7 @@ impl Format for Arch {
                 "architectures",
                 "Architectures that get a database in every repository (any packages are in each); empty: x86_64, aarch64.",
             ),
+            pkgpod_engine::settings::replace_field("admin"),
         ]
     }
 

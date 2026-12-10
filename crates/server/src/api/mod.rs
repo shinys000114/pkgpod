@@ -960,6 +960,7 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/repos/{repo}/redactions/{sha256}/file",
             get(states::redacted_file),
         )
+        .route("/api/v1/repos/{repo}/names/claim", post(states::name_claim))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

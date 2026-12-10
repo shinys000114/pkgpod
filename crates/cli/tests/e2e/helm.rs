@@ -81,7 +81,8 @@ fn helm_bug_force_forms_order_and_audit() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "hc -f helm");
+    // A writer replaces a version with ?force (replace=write).
+    let tok = repo_token(&s, "hc -f helm -s replace=write");
     let work = s.dir.path().join("helmbug");
     let chart = |version: &str, values: &str| {
         chart(&work.join(format!("{version}-{values}")), version, values)
@@ -148,7 +149,8 @@ fn helm_charts_with_helm() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "charts -f helm");
+    // A writer replaces a version with ?force (replace=write).
+    let tok = repo_token(&s, "charts -f helm -s replace=write");
     // Charts made and packaged by helm itself.
     let work = s.dir.path().join("helmwork");
     std::fs::create_dir_all(&work).unwrap();

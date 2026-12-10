@@ -1934,7 +1934,7 @@ pub(crate) async fn serve_counted(
     req: Request,
 ) -> Response {
     // Redacted, or of a version quarantined: refused at every address.
-    if let Some(no) = withheld::refusal(app, repo, path, Some(sha), None, None) {
+    if let Some(no) = withheld::refusal_in_place(app, repo, path, Some(sha)) {
         return drained(req, no).await;
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());

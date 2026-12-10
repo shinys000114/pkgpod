@@ -505,3 +505,196 @@ fn npm_proxy_cooldown() {
     assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0", "2.0.0"]);
     assert_eq!(anon(&s, "/np/hello/-/hello-2.0.0.tgz").status, 200);
 }
+
+/// A name a hosted npm registry publishes is not fetched by a proxy of
+/// npm (404, saying where it is published to a caller who may read that
+/// registry), unless the proxy's include names it exactly; a name a
+/// proxy fetched first is uploaded to a hosted registry once claimed.
+#[test]
+fn names_published_here_and_claimed() {
+    let (port, asked) = stub_upstream_at(|port| {
+        let mut files = Vec::new();
+        for name in ["hello", "acme"] {
+            let tgz = format!("http://127.0.0.1:{port}/{name}/-/{name}-9.0.0.tgz");
+            let doc = json!({"name": name, "versions": {"9.0.0": {"name": name,
+                "version": "9.0.0", "dist": {"tarball": tgz}}},
+                "dist-tags": {"latest": "9.0.0"}});
+            files.push((format!("/{name}"), doc.to_string().into_bytes()));
+        }
+        files
+    });
+    let s = Server::start();
+    cli_ok(&s, "repo create js -f npm");
+    let w = cli_token(&s, "w --repos js --write");
+    npm_publish(&s, &w, "js", "hello", "1.0.0");
+    let up = format!("upstream=http://127.0.0.1:{port}/");
+    cli_ok(
+        &s,
+        &format!("repo create np -f npm -k proxy -s {up} -s visibility=public"),
+    );
+    let r = anon(&s, "/np/hello");
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("published here"));
+    let admin = admin_password(&s);
+    let r = send_as(
+        Method::GET,
+        &s.url("/np/hello"),
+        Who::Pw("admin", &admin),
+        "",
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("published here by js"));
+    assert!(!asked.lock().unwrap().iter().any(|p| p == "/hello"));
+    // Its include names it: fetched.
+    cli_ok(&s, "repo set np -s include=hello,acme");
+    assert_eq!(anon(&s, "/np/hello").status, 200);
+    cli_ok(&s, "repo set np -s include=");
+
+    // A name the proxy fetched first: refused, then claimed.
+    assert_eq!(anon(&s, "/np/acme").status, 200);
+    let tgz = b"acme 1.0.0".to_vec();
+    let doc = json!({
+        "name": "acme",
+        "versions": {"1.0.0": {"name": "acme", "version": "1.0.0"}},
+        "dist-tags": {"latest": "1.0.0"},
+        "_attachments": {"acme-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let put = || {
+        let r = reqwest::blocking::Client::new()
+            .put(s.url("/js/acme"))
+            .bearer_auth(&w)
+            .json(&doc)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    // npm answers a publish it refuses 403.
+    let (st, body) = put();
+    assert_eq!(st, 403, "{body}");
+    assert!(body.contains("pkgpod names claim js acme"), "{body}");
+    let out = cli_ok(&s, "names claim js acme");
+    assert!(out.contains("acme claimed for js"), "{out}");
+    assert_eq!(audited_rows(&s, "js", "name claim"), ["acme"]);
+    assert_eq!(put().0, 201);
+    // Published here now: the proxy fetches it no more.
+    assert_eq!(anon(&s, "/np/acme").status, 404);
+    // A repository that protects no names leaves them to its proxies.
+    cli_ok(&s, "repo set js -s protect_names=false");
+    assert_eq!(anon(&s, "/np/hello").status, 200);
+}
+
+/// A files repository replaces a file with other content where the
+/// upload asks for it, for whoever may write (its default); one set to
+/// never replaces none, and one set to admin none for a writer.
+#[test]
+fn files_replace_by_default_for_writers() {
+    let s = Server::start();
+    cli_ok(&s, "repo create docs -f files -s visibility=public");
+    let w = cli_token(&s, "w --repos docs --write");
+    let put = |path: &str, body: &str| {
+        let r = reqwest::blocking::Client::new()
+            .put(s.url(&format!("/docs/{path}")))
+            .basic_auth("token", Some(&w))
+            .body(body.to_string())
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    assert_eq!(put("a.txt", "hello").0, 201);
+    let (st, body) = put("a.txt", "acme");
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains("upload with replace"), "{body}");
+    assert_eq!(put("a.txt?replace=1", "acme").0, 201);
+    assert_eq!(anon(&s, "/docs/a.txt").body, "acme");
+
+    cli_ok(&s, "repo set docs -s replace=never");
+    let (st, body) = put("a.txt?replace=1", "hello again");
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains("replace=never"), "{body}");
+    cli_ok(&s, "repo set docs -s replace=admin");
+    let (st, body) = put("a.txt?replace=1", "hello again");
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains("replace=admin"), "{body}");
+    // A new file is no replacement.
+    assert_eq!(put("b.txt", "new").0, 201);
+}
+
+/// Through a group: a hidden version leaves its packument, a
+/// quarantined one's tarball is refused, a redacted file is gone, and a
+/// proxy member's cooldown holds its new versions back, as at the
+/// members' own addresses.
+#[test]
+fn withheld_through_a_group() {
+    let fresh = pkgpod_base_now() - 3_600;
+    let (port, _) = stub_upstream_at(|port| {
+        let tgz = format!("http://127.0.0.1:{port}/remote/-/remote-2.0.0.tgz");
+        let doc = json!({"name": "remote",
+            "versions": {
+                "1.0.0": {"name": "remote", "version": "1.0.0"},
+                "2.0.0": {"name": "remote", "version": "2.0.0", "dist": {"tarball": tgz}}},
+            "time": {"1.0.0": "2020-01-01T00:00:00.000Z",
+                     "2.0.0": utc(fresh, "%Y-%m-%dT%H:%M:%S.000Z")},
+            "dist-tags": {"latest": "2.0.0"}});
+        vec![
+            ("/remote".into(), doc.to_string().into_bytes()),
+            (
+                "/remote/-/remote-2.0.0.tgz".into(),
+                b"remote 2.0.0".to_vec(),
+            ),
+        ]
+    });
+    let s = Server::start();
+    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    let w = cli_token(&s, "w --repos js --write");
+    npm_publish(&s, &w, "js", "hello", "1.0.0");
+    npm_publish(&s, &w, "js", "hello", "2.0.0");
+    cli_ok(
+        &s,
+        &format!(
+            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=2"
+        ),
+    );
+    cli_ok(
+        &s,
+        "repo create g -f npm -k group -s members=js,np -s visibility=public",
+    );
+    cli_ok(&s, "state js hello@1.0.0 hidden");
+    assert_eq!(npm_versions(&s, "g", "hello"), ["2.0.0"]);
+    cli_ok(&s, "state js hello@2.0.0 quarantined");
+    assert_eq!(anon(&s, "/g/hello/-/hello-2.0.0.tgz").status, 403);
+    assert_eq!(anon(&s, "/g/hello/-/hello-1.0.0.tgz").status, 200);
+    let sha = sha_of(b"hello 1.0.0");
+    cli_ok(&s, &format!("redact js sha256:{sha}"));
+    assert_eq!(anon(&s, "/g/hello/-/hello-1.0.0.tgz").status, 410);
+
+    assert_eq!(npm_versions(&s, "g", "remote"), ["1.0.0"]);
+    assert_eq!(anon(&s, "/g/remote/-/remote-2.0.0.tgz").status, 403);
+}
+
+/// A tag an `immutable_tags` pattern matches is not moved by a push of
+/// another manifest, nor deleted (409); another tag is moved.
+#[test]
+fn oci_immutable_tags() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s immutable_tags=v*");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let (m1, _, _) = reg.push_image("img/app", "v1", b"hello layer");
+    reg.push_image("img/app", "latest", b"hello layer");
+    let cfg = reg.blob("img/app", b"{}");
+    let l2 = reg.blob("img/app", b"acme layer");
+    let m2 = image_manifest(&cfg, &[(&l2, 10)], None);
+    let (st, body) = reg.manifest("img/app", "v1", OCI_M, &m2);
+    assert_eq!(st, 409, "{body}");
+    assert!(body.contains("immutable"), "{body}");
+    // The same manifest again moves nothing.
+    assert_eq!(reg.manifest("img/app", "v1", OCI_M, &m1).0, 201);
+    assert_eq!(reg.manifest("img/app", "latest", OCI_M, &m2).0, 201);
+    let st = reg.status(Method::DELETE, "/v2/img/app/manifests/v1");
+    assert_eq!(st, 409);
+    assert_eq!(
+        reg.status(Method::DELETE, "/v2/img/app/manifests/latest"),
+        202
+    );
+}

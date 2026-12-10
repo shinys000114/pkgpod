@@ -31,7 +31,7 @@ Hosted repositories:
 | `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
-| `redeploy` | `false` | A release version's files may be uploaded again with other content (SNAPSHOT builds always may). |
+| `replace` | `admin` | Who may deploy a release version's files again with other content (SNAPSHOT builds always may): `admin`, the repository's admins; `write`, whoever may deploy; `never`, none. |
 
 Proxies and groups: see [Proxy of Maven Central](#proxy-of-maven-central)
 and [Groups](#groups).
@@ -39,7 +39,7 @@ and [Groups](#groups).
 ## Creating a repository
 
 In the console: **New repository**, then **Maven**, a name, and under
-**More settings** the addresses, its visibility and `redeploy`.
+**More settings** the addresses, its visibility and `replace`.
 
 With the CLI:
 
@@ -85,7 +85,8 @@ mvn deploy
 ```
 
 A release is deployed once: its files again with other content are
-refused (409) unless `redeploy` is on. A SNAPSHOT may be deployed again;
+refused (409) but to those the `replace` setting names (the
+repository's admins, by default). A SNAPSHOT may be deployed again;
 its metadata names the latest build. Checksum files that are sent are
 checked against the file they belong to; `maven-metadata.xml` sent by
 the client is not taken (it is made here).

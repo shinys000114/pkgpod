@@ -268,8 +268,11 @@ fn go_proxy_cache() {
     let out = s.cli(&prefetch).unwrap();
     assert!(out.contains("cached"), "{out}");
     // In a group after a hosted repository: its own module wins; the
-    // others come through the proxy.
+    // others come through the proxy. The proxy fetched it first: it is
+    // claimed before its first upload (protect_names).
     let ot = repo_token(&s, "own -f go -s visibility=public");
+    s.cli(&["names", "claim", "own", "example.com/greet"])
+        .unwrap();
     upload(&s, "own", &ot, "example.com/greet", "v1.9.0", "ours");
     let spec = "all -f go -k group -s members=own,gp -s visibility=public";
     repo(&s, spec);

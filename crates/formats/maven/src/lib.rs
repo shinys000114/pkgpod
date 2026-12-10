@@ -20,8 +20,10 @@
 //!
 //! Clients upload maven-metadata.xml and checksums too: the metadata is
 //! dropped (it is made from what is here), checksums are checked against
-//! the file they are for. A release version's files are uploaded once,
-//! unless `redeploy` is on; SNAPSHOT builds carry their own time stamps.
+//! the file they are for. A release version's file uploaded again with
+//! other content replaces it as the repository's `replace` setting lets
+//! it (an admin, by default); SNAPSHOT builds carry their own time
+//! stamps.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -404,11 +406,7 @@ impl Format for Maven {
     }
 
     fn settings(&self, _kind: Kind) -> Vec<Field> {
-        vec![Field::bool(
-            "redeploy",
-            false,
-            "A release version's files may be uploaded again with other content (SNAPSHOT builds always may).",
-        )]
+        vec![pkgpod_engine::settings::replace_field("admin")]
     }
 
     fn ops(&self) -> Vec<OpSpec> {
@@ -462,15 +460,12 @@ impl Format for Maven {
             return Ok(format!("{path} matches"));
         }
         let c = coord(&path)?;
-        if let Some(Entry::Blob { sha256, .. }) = e.get(&path)? {
-            if sha256 == up.sha256 {
-                return Ok(format!("{path} is already there"));
-            }
-            if !c.snapshot() && !cx.repo.setting_bool("redeploy") {
-                return Err(Error::Conflict(format!(
-                    "{path} is already there with other content: release versions are deployed once (or turn redeploy on)"
-                )));
-            }
+        // A release's file deployed again with other content: as the
+        // repository's replace setting says (SNAPSHOT builds always may).
+        if let Some(Entry::Blob { sha256, .. }) = e.get(&path)?
+            && sha256 == up.sha256
+        {
+            return Ok(format!("{path} is already there"));
         }
         let (md5, sha1, sha512) = checksums(std::fs::File::open(cx.store.path(&up.sha256))?)?;
         let mut meta = json!({
@@ -492,6 +487,12 @@ impl Format for Maven {
     /// A file of an artifact is of that artifact, its pom or not: a
     /// jar deployed through a group before its pom is guarded as the
     /// pom is.
+    /// A release's file of other content (its catalog row is its .pom's
+    /// alone): a SNAPSHOT's are built again.
+    fn replaced(&self, path: &str, _old: &Entry, _new: &Entry) -> bool {
+        coord(path).is_ok_and(|c| !c.snapshot())
+    }
+
     fn package_of(&self, path: &str, _: &Entry) -> Option<String> {
         let c = coord(path).ok()?;
         Some(format!("{}:{}", c.group, c.artifact))

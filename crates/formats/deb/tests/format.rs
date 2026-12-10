@@ -66,6 +66,11 @@ impl Fx {
     }
 
     fn upload(&self, deb: &Path, p: Value) -> pkgpod_engine::Result<Option<i64>> {
+        self.upload_by(deb, p, false)
+    }
+
+    /// [`Fx::upload`] by an admin of the repository, or not.
+    fn upload_by(&self, deb: &Path, p: Value, admin: bool) -> pkgpod_engine::Result<Option<i64>> {
         let r = self.e.repo("ppa").unwrap();
         let (sha256, size) = r.store().put_file(deb).unwrap();
         let up = Upload {
@@ -73,7 +78,12 @@ impl Fx {
             size,
             filename: None,
         };
-        Ok(self.e.upload(&r, &up, &p, "t")?.version.map(|v| v.seq))
+        let by = pkgpod_engine::Actor {
+            name: "t",
+            reads: None,
+            admin,
+        };
+        Ok(self.e.upload(&r, &up, &p, by)?.version.map(|v| v.seq))
     }
 
     fn upload_bytes(
@@ -217,8 +227,13 @@ fn conflicts_operations_and_rollback() {
     let two = build_deb(&other_dir, "tool", "1.0", "all", "xz", "Depends: libc6\n");
     let err = f.upload(&two, json!({"dists": ["b"]})).unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "{err}");
-    // With replace it replaces everywhere.
-    f.upload(&two, json!({"dists": ["b"], "replace": true}))
+    // With replace it replaces everywhere: by an admin of the
+    // repository (replace=admin, its default).
+    let err = f
+        .upload(&two, json!({"dists": ["b"], "replace": true}))
+        .unwrap_err();
+    assert!(err.to_string().contains("replace=admin"), "{err}");
+    f.upload_by(&two, json!({"dists": ["b"], "replace": true}), true)
         .unwrap();
     let pa = String::from_utf8(f.served("dists/a/main/binary-all/Packages").unwrap()).unwrap();
     assert!(pa.contains("Depends: libc6"), "{pa}");

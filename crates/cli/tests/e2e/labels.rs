@@ -351,11 +351,11 @@ fn labels_path_refuses_a_skip_and_a_note_is_required() {
 #[test]
 fn labels_origin_is_recorded_for_upload_promote_and_rollback() {
     let s = Server::start();
-    s.add_repo("acme files overwrite=true");
+    s.add_repo("acme files");
     s.add_repo("stable files visibility=public");
     s.upload_text("acme", "hello.txt", "hello");
     s.pkgpod("promote acme stable hello.txt -y");
-    s.upload_text("acme", "hello.txt", "hello 2");
+    s.upload_text_replacing("acme", "hello.txt", "hello 2");
     s.pkgpod("rollback acme 2 -y");
     let origins = |repo: &str| -> Vec<Value> {
         s.json(&["versions", repo])
@@ -406,7 +406,7 @@ fn labels_origin_is_recorded_for_upload_promote_and_rollback() {
 fn labels_blob_api_says_where_and_when_a_file_appeared() {
     use sha2::Digest as _;
     let s = Server::start();
-    s.add_repo("acme files overwrite=true");
+    s.add_repo("acme files");
     s.add_repo("pub files visibility=public");
     let sha: String = sha2::Sha256::digest(b"hello")
         .iter()
@@ -414,7 +414,7 @@ fn labels_blob_api_says_where_and_when_a_file_appeared() {
         .collect();
     s.upload_text("acme", "hello.txt", "hello");
     s.pkgpod("label acme rel");
-    s.upload_text("acme", "hello.txt", "hello 2");
+    s.upload_text_replacing("acme", "hello.txt", "hello 2");
     s.upload_text("pub", "dir/hello.txt", "hello");
     let v = s.json(&["blob", &sha]);
     assert_eq!(v["sha256"], sha.as_str());

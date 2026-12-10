@@ -97,7 +97,9 @@ pkgpod upload rpms hello-1.0-1.x86_64.rpm -s group=el9
 ```
 
 The same package again changes nothing; other content under the same
-name, version, release and arch is refused unless replaced.
+name, version, release and arch is refused unless replaced. Who may replace
+one is the repository's `replace` setting: its admins (`admin`, the
+default), whoever may upload (`write`) or none (`never`).
 
 ## Operations
 

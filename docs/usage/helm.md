@@ -42,7 +42,9 @@ A chart is uploaded as `helm package` makes it. Upload parameter:
 
 A version is uploaded once: the same chart again changes nothing,
 other content under the same name and version is refused unless
-replaced. A chart is read to its end (a chart cut short is refused),
+replaced, by those the repository's `replace` setting names: its
+admins (`admin`, the default), whoever may upload (`write`) or none
+(`never`). A chart is read to its end (a chart cut short is refused),
 its Chart.yaml at most 1 MiB.
 
 As How to install gives it, for `charts` at

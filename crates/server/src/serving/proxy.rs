@@ -761,7 +761,7 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
     let Some(name) = own.and_then(|x| x.proxy_name(name)) else {
         return Has::No;
     };
-    if up.excluded(&name) {
+    if up.excluded(&name) || published_here(app, &m.repo, None, &name).await.is_some() {
         return Has::No;
     }
     let mut a = Asked {
@@ -917,6 +917,15 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     if up.excluded(&a.name) {
         return lost();
     }
+    // A name a hosted repository of its format publishes: not fetched.
+    if let Some(by) = published_here(&app, &r, Some(&at.caller), &a.name).await {
+        let mut no = lost();
+        no.headers_mut().insert(
+            crate::serving::withheld::WHY,
+            crate::serving::withheld::header_of(&by),
+        );
+        return no;
+    }
     // A file of a version quarantined here: refused, its upstream not
     // asked.
     if a.kind == CacheKind::File
@@ -933,6 +942,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     // A file of a version its cooldown holds back (its document read,
     // where it has one, so it is known when it was published): refused
     // until it opens.
+    if a.kind == CacheKind::File && !a.version.is_empty() {
+        see_name(&app, &r, &up, &a).await;
+    }
     if a.kind == CacheKind::File
         && !a.version.is_empty()
         && let Some(at) = file_opens(&app, &r, &a).await
@@ -1022,6 +1034,59 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     resp
 }
 
+/// Why proxy `r` does not fetch package `name`, where a hosted
+/// repository of its format publishes it and protects its names
+/// ([`pkgpod_engine::Engine::published_here`]), unless `r`'s `include`
+/// names it exactly: "published here by <repo>", the first such
+/// repository `caller` may read; else "published here".
+pub(crate) async fn published_here(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    caller: Option<&crate::auth::Caller>,
+    name: &str,
+) -> Option<String> {
+    let (app, r, name, caller) = (app.clone(), r.clone(), name.to_string(), caller.cloned());
+    tokio::task::spawn_blocking(move || {
+        let key = crate::serving::cooldown::key_of(&app, &r, &name);
+        let f = app.engine.format(&r.format).ok();
+        let canon = |n: &str| f.as_ref().and_then(|f| f.name_key(n));
+        let named = r
+            .setting_list("include")
+            .iter()
+            .filter(|p| !p.ends_with('*'))
+            .any(|p| pkgpod_proto::group::canon_pattern(p, &canon) == key);
+        if named {
+            return None;
+        }
+        let by = match app.engine.published_here(&r.format, &key) {
+            Ok(by) => by,
+            Err(e) => {
+                tracing::error!("{}: who publishes {key} could not be read: {e}", r.name);
+                return None;
+            }
+        };
+        if by.is_empty() {
+            return None;
+        }
+        let seen = caller.as_ref().and_then(|c| {
+            by.iter().find(|h| {
+                app.engine.repo(h).is_ok_and(|hr| {
+                    app.auth
+                        .role(c, h, pkgpod_proto::Visibility::of(&hr))
+                        .is_some()
+                })
+            })
+        });
+        Some(match seen {
+            Some(h) => format!("published here by {h}"),
+            None => "published here".to_string(),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The versions of the package of document `a` of proxy `r` that its
 /// answer leaves out ([`crate::serving::cooldown::left_out`]).
 async fn left_out(
@@ -1033,6 +1098,45 @@ async fn left_out(
     tokio::task::spawn_blocking(move || crate::serving::cooldown::left_out(&app, &r, &name, &path))
         .await
         .unwrap_or_default()
+}
+
+/// Reads the document of the package of file `a` of proxy `r` first
+/// where its cooldown holds the package back and it has seen none of it
+/// ([`crate::serving::cooldown::unseen`]): its versions are seen then as
+/// a first document's are. A maven file's is its artifact's metadata,
+/// beside the directory its version is in.
+async fn see_name(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &pkgpod_proto::rules::Asked) {
+    let days = r.settings.get("cooldown_days").and_then(Value::as_i64);
+    if days.unwrap_or(0) <= 0 {
+        return;
+    }
+    let (app2, r2, name) = (app.clone(), r.clone(), a.name.clone());
+    let unseen =
+        tokio::task::spawn_blocking(move || crate::serving::cooldown::unseen(&app2, &r2, &name))
+            .await
+            .unwrap_or(false);
+    let Some(own) = rules(&r.format).filter(|_| unseen) else {
+        return;
+    };
+    let dir = match r.format.as_str() {
+        "maven" => a.path.rsplitn(3, '/').nth(2).map(str::to_string),
+        _ => Some(a.name.clone()),
+    };
+    let Some(path) = dir.and_then(|d| own.name_doc(&d)) else {
+        return;
+    };
+    let mut d = pkgpod_proto::rules::Asked {
+        path,
+        kind: CacheKind::Meta,
+        name: a.name.clone(),
+        version: String::new(),
+        count: false,
+        url: None,
+        expect: None,
+    };
+    if matches!(prepare(app, r, up, &mut d).await, Ok(true)) {
+        let _ = get(app, r, up, &d).await;
+    }
 }
 
 /// When file `a` of proxy `r` opens, where its cooldown holds it back
@@ -1172,6 +1276,10 @@ pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<
         };
         if up.excluded(&a.name) {
             out.push(json!({"path": p, "state": "excluded"}));
+            continue;
+        }
+        if published_here(app, r, None, &a.name).await.is_some() {
+            out.push(json!({"path": p, "state": "published here"}));
             continue;
         }
         match prepare(app, r, &up, &mut a).await {

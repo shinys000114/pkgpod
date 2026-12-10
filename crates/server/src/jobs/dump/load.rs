@@ -984,6 +984,23 @@ fn repo_settings(name: &str, r: &Value, warnings: &mut Vec<String>) -> Value {
             "{name}: setting public {public} taken as visibility {vis}"
         ));
     }
+    // Files' overwrite and maven's redeploy: replace says who replaces
+    // a package version's file now (on, anyone who writes).
+    for old in ["overwrite", "redeploy"] {
+        if let Value::Object(m) = &mut s
+            && let Some(on) = m.get(old).and_then(Value::as_bool)
+        {
+            m.remove(old);
+            if on && !m.contains_key("replace") {
+                m.insert("replace".into(), Value::from("write"));
+                warnings.push(format!("{name}: setting {old} true taken as replace write"));
+            } else {
+                warnings.push(format!(
+                    "{name}: setting {old} {on} left out: replace says who replaces a file"
+                ));
+            }
+        }
+    }
     s
 }
 
@@ -2392,6 +2409,12 @@ mod tests {
             said.push(format!(
                 "{r}: setting public true taken as visibility public"
             ));
+            if r == "files" {
+                said.push(
+                    "files: setting overwrite false left out: replace says who replaces a file"
+                        .into(),
+                );
+            }
         }
         assert_eq!(rep.warnings, said);
         let names: Vec<&str> = rep.repos.iter().map(|r| r.name.as_str()).collect();

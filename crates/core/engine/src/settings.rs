@@ -438,6 +438,19 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "Names no cooldown holds back (a * at the end matches the rest): your own packages, published upstream.",
         ));
     }
+    if kind == crate::Kind::Hosted {
+        // Lane s (P9b): who may publish what.
+        v.push(Field::bool(
+            "protect_names",
+            true,
+            "Names published here are not fetched by proxies of the same format (unless a proxy's include names one exactly), and a first upload of a name a proxy of the same format already saw upstream is refused until it is claimed (pkgpod names claim).",
+        ));
+        v.push(Field::json(
+            "publish_rules",
+            serde_json::json!([]),
+            "Names whose first publish needs an admin of the repository: a list of {\"pattern\": \"acme-*\", \"role\": \"admin\"} (a * at the end matches the rest).",
+        ));
+    }
     if matches!(kind, crate::Kind::Proxy | crate::Kind::Mirror) {
         v.push(Field::bool(
             "show_upstream",
@@ -469,6 +482,19 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         ));
     }
     v
+}
+
+/// A hosted repository's `replace` setting (lane s, P9b), for the
+/// formats whose uploads may replace a package version's file: who may
+/// (never, admin, write), `default` unless set. A replacement is still
+/// asked for where the format has a parameter for it.
+pub fn replace_field(default: &str) -> Field {
+    Field::choice(
+        "replace",
+        vec!["never", "admin", "write"],
+        default,
+        "Who may replace a package version's file with other content: never; an admin of the repository; or whoever may write to it. Where uploads ask for it (replace), they still do.",
+    )
 }
 
 /// Cleanup rules, for formats that have them (hosted repositories).

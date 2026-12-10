@@ -1758,8 +1758,8 @@ fn choose_a_held_name_comes_from_no_proxy_until_released() {
     cli_each(
         &s,
         &format!(
-            "repo create js -f npm -s visibility=public
-             repo create js2 -f npm -s visibility=public
+            "repo create js -f npm -s visibility=public -s protect_names=false
+             repo create js2 -f npm -s visibility=public -s protect_names=false
              repo create up -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
              repo create g -f npm -k group -s members=js,js2,up -s visibility=public"
         ),
@@ -2346,6 +2346,14 @@ fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
     assert_eq!(deploy_publish(&s, "npm", "ng", "nothere", &w).0, 201);
     assert_eq!(log.lock().unwrap().len(), asked);
     cli_ok(&s, "repo set ng reserve=lodash*");
+    // The proxy fetched it first: nd takes it once it is claimed
+    // (protect_names).
+    let (st, body) = deploy_publish(&s, "npm", "ng", "lodash", &w);
+    assert!(
+        st == 403 && body.contains("pkgpod names claim nd lodash"),
+        "{st} {body}"
+    );
+    cli_ok(&s, "names claim nd lodash");
     assert_eq!(deploy_publish(&s, "npm", "ng", "lodash", &w).0, 201);
 }
 
@@ -2476,13 +2484,13 @@ fn group_pinned_member_serves_its_label_s_version() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create h -f files -s visibility=public -s overwrite=true
+        "repo create h -f files -s visibility=public
          repo create h2 -f files -s visibility=public",
     );
     upload_text(&s, "h", "a.txt", "one");
     upload_text(&s, "h", "gone.txt", "lost");
     cli_ok(&s, "label h stable");
-    upload_text(&s, "h", "a.txt", "two");
+    s.upload_text_replacing("h", "a.txt", "two");
     upload_text(&s, "h", "new.txt", "new");
     cli_ok(&s, "rm h gone.txt -y");
     upload_text(&s, "h2", "new.txt", "from h2");

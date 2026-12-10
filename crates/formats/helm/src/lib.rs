@@ -311,6 +311,10 @@ impl Format for Helm {
         "Helm"
     }
 
+    fn settings(&self, _kind: Kind) -> Vec<Field> {
+        vec![pkgpod_engine::settings::replace_field("admin")]
+    }
+
     fn kinds(&self) -> &'static [Kind] {
         &[Kind::Hosted]
     }

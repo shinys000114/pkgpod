@@ -133,6 +133,18 @@ impl Host for App {
         }
     }
 
+    fn published_here(&self, repo: &pkgpod_engine::RepoInfo, key: &str) -> bool {
+        let named = repo
+            .setting_list("include")
+            .iter()
+            .any(|p| !p.ends_with('*') && p == key);
+        !named
+            && self
+                .engine
+                .published_here(&repo.format, key)
+                .is_ok_and(|by| !by.is_empty())
+    }
+
     fn withheld(
         &self,
         repo: &pkgpod_engine::RepoInfo,

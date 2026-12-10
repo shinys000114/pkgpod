@@ -380,3 +380,41 @@ pub(crate) async fn redacted_file(
     }
     Ok(resp.into_response())
 }
+
+#[derive(Deserialize)]
+pub(crate) struct Claim {
+    name: String,
+}
+
+/// Claims a package name for a hosted repository (repository admin;
+/// audited): its first upload is let through though a proxy of its
+/// format saw the name upstream first, and, where the repository
+/// protects its names, those proxies fetch it no more.
+pub(crate) async fn name_claim(
+    State(app): St,
+    Who(c): Who,
+    Path(repo): Path<String>,
+    Json(q): Json<Claim>,
+) -> Result<Json<Value>> {
+    blocking(&app, move |app| {
+        let _held = app.hold_names();
+        let r = app.repo_for(&c, &repo, Role::Admin)?;
+        if r.kind != Kind::Hosted {
+            return Err(Error::Invalid(format!(
+                "{repo} is a {}: names are claimed for hosted repositories",
+                r.kind.as_str()
+            )));
+        }
+        let name = q.name.trim();
+        if name.is_empty() {
+            return Err(Error::field("name", "the package name to claim"));
+        }
+        let (key, changed) = app.engine.claim_name(&r.name, name, c.name())?;
+        if changed {
+            app.auth
+                .audit_repo(c.name(), "name claim", r.id, &r.name, &key);
+        }
+        Ok(Json(json!({"name": key, "changed": changed})))
+    })
+    .await
+}

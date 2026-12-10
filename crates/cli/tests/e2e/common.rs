@@ -1930,6 +1930,20 @@ impl Server {
     }
 
     /// `body` uploaded with the CLI as the file `path` of `repo`.
+    /// [`Server::upload_text`] of a file that replaces the one at
+    /// `path` (`replace=true`).
+    pub(crate) fn upload_text_replacing(&self, repo: &str, path: &str, body: &str) {
+        let f = self
+            .dir
+            .path()
+            .join(format!("replacing-{}", path.replace('/', "_")));
+        std::fs::write(&f, body).unwrap();
+        let (to, f) = (format!("path={path}"), f.to_str().unwrap().to_string());
+        if let Err(e) = self.cli(&["upload", repo, &f, "-s", &to, "-s", "replace=true"]) {
+            panic!("upload {repo} {path} replacing: {e}");
+        }
+    }
+
     pub(crate) fn upload_text(&self, repo: &str, path: &str, body: &str) {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -665,6 +665,7 @@ impl Format for Rpm {
                 true,
                 "Sign each group's repomd.xml (repomd.xml.asc) with the repository's key, for dnf's repo_gpgcheck.",
             ),
+            pkgpod_engine::settings::replace_field("admin"),
         ]
     }
 

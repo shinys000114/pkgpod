@@ -293,6 +293,15 @@ pub(super) async fn proxy(
     if excluded {
         return (Said::Missing, unknown("excluded"));
     }
+    // An image a hosted registry here publishes: not fetched.
+    let (app2, r2, named2) = (app.clone(), r.clone(), named.clone());
+    if blocking(move || app2.published_here(&r2, &named2)).await == Some(true) {
+        let mut no = unknown("published here");
+        if let Ok(v) = http::HeaderValue::from_str("published here") {
+            no.headers_mut().insert("x-pkgpod-why", v);
+        }
+        return (Said::Missing, no);
+    }
     let (path, by_tag, blob) = match target {
         Target::Manifest(re) => (
             format!("{image}/manifests/{re}"),

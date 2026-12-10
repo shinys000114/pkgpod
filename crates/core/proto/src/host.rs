@@ -152,6 +152,13 @@ pub trait Host: Send + Sync {
         let _ = (repo, sha, item);
         None
     }
+    /// Whether proxy `repo` leaves package `key` (in its format's key)
+    /// to a hosted repository of its format that publishes it and
+    /// protects its names: not fetched then. None by default. Blocks.
+    fn published_here(&self, repo: &pkgpod_engine::RepoInfo, key: &str) -> bool {
+        let _ = (repo, key);
+        false
+    }
 }
 
 /// Why a request's body was not stored ([`Host::store_body`]): the

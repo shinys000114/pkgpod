@@ -113,7 +113,7 @@ pub(crate) fn applies(repo: &RepoInfo) -> bool {
 
 /// A header value of `why`: its control and non-ASCII characters as `?`,
 /// at most 200 characters.
-fn header_of(why: &str) -> HeaderValue {
+pub(crate) fn header_of(why: &str) -> HeaderValue {
     let s: String = why
         .chars()
         .take(200)
@@ -230,6 +230,26 @@ pub(crate) fn refusal(
     item: Option<(&str, &str)>,
 ) -> Option<Response> {
     check(app, repo, path, sha, entry, item).map(|(st, why)| refuse(st, &why))
+}
+
+/// [`refusal`] on an async request's thread, where its caller holds no
+/// `Arc` of the server to send off it: the runtime told first, so its
+/// other tasks move to another thread meanwhile (a runtime of one
+/// thread, a test's, reads it in place).
+pub(crate) fn refusal_in_place(
+    app: &App,
+    repo: &RepoInfo,
+    path: &str,
+    sha: Option<&Digest>,
+) -> Option<Response> {
+    if !applies(repo) {
+        return None;
+    }
+    let read = || refusal(app, repo, path, sha, None, None);
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
+        _ => read(),
+    }
 }
 
 /// [`refusal`] as an async request asks it: off its thread.

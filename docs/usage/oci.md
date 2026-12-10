@@ -59,8 +59,11 @@ Over plain http, docker needs the host in `insecure-registries`.
 
 ## Settings
 
-Hosted repositories have only the [common
-settings](README.md#common-settings). Groups have `members`, `reserve`,
+Hosted repositories have the [common
+settings](README.md#common-settings) and `immutable_tags`: tags that
+are not moved or deleted once pushed, by an admin either (409; `v*`
+matches every tag starting with `v`, `team/app:1.*` one image's).
+Groups have `members`, `reserve`,
 `block` and `release` (no `deploy`: see [Groups](#groups)); proxies
 `upstream` (default `docker.io`), `fallbacks`, `metadata_minutes`,
 `max_mib`, `include` and `exclude`, whose names are image names

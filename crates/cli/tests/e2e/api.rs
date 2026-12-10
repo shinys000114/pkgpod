@@ -633,6 +633,12 @@ fn openapi_describes_what_the_api_sends() {
         assert_eq!(st, 200);
         a.ok("delete", &format!("{rd}/{sha}"), None, 204);
     }
+    // A package name claimed for a hosted registry.
+    let js = json!({"name": "js", "format": "npm"});
+    a.ok("post", repos, Some(js), 201);
+    let claim = "/api/v1/repos/js/names/claim";
+    let v = a.ok("post", claim, Some(json!({"name": "hello-api"})), 200);
+    assert_eq!(v, json!({"name": "hello-api", "changed": true}));
     let cl = a.ok("post", "/api/v1/repos/web/cleanup", None, 200);
     assert_eq!(cl["notes"][0], "no cleanup rules are set", "{cl}");
     // A plan kept, with its id: every field it has is described.

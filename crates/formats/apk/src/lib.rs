@@ -414,10 +414,13 @@ impl Format for Apk {
             );
             return v;
         }
-        vec![Field::list(
-            "architectures",
-            "Architectures that get an index in every branch and repository (noarch packages are in each); empty: x86_64, aarch64.",
-        )]
+        vec![
+            Field::list(
+                "architectures",
+                "Architectures that get an index in every branch and repository (noarch packages are in each); empty: x86_64, aarch64.",
+            ),
+            pkgpod_engine::settings::replace_field("admin"),
+        ]
     }
 
     fn ops(&self) -> Vec<OpSpec> {

@@ -292,6 +292,9 @@ pub(crate) struct Made {
     /// A re-signed mirror's sync: its Release files that checked against
     /// the keyring ([`Engine::commit_sync`]).
     pub(crate) release_checked: Vec<Digest>,
+    /// Made by an admin of the repository ([`Actor::admin`]): what its
+    /// `replace` and `publish_rules` settings ask for.
+    pub(crate) admin: bool,
 }
 
 impl Made {
@@ -302,6 +305,7 @@ impl Made {
             checks: None,
             detach: None,
             release_checked: Vec::new(),
+            admin: false,
         }
     }
 }
@@ -726,6 +730,7 @@ impl Engine {
         if !matches!(n.kind, Kind::Group | Kind::Proxy) {
             f.check_settings(n.kind, &settings, &addrs)?;
         }
+        crate::protect::check_settings(&settings)?;
         let storage = n.storage.unwrap_or_else(|| "main".into());
         let exists = self.db.read(|c| {
             c.query_row("SELECT 1 FROM storages WHERE name = ?1", [&storage], |_| {
@@ -876,6 +881,7 @@ impl Engine {
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {
             self.format(&r.format)?.check_settings(r.kind, &s, &addrs)?;
         }
+        crate::protect::check_settings(&s)?;
         self.db.write(|tx| {
             let (was, trusted): (String, bool) = tx.query_row(
                 "SELECT settings, addr_trusted FROM repos WHERE id = ?1",
@@ -1630,18 +1636,24 @@ impl Engine {
                  VALUES (?1, ?2, ?3, ?4, ?4)",
             )?;
             let via = made.origin.kind();
+            // Written through a group: guarded by the package of any
+            // file of it, before any package's row is written.
+            if let Some(g) = &guard {
+                for c in &changes {
+                    if let Some(e) = &c.new
+                        && let Some(name) = f.package_of(&c.path, e)
+                        && let Some(key) = f.name_key(&name).filter(|k| !k.is_empty())
+                    {
+                        g.check(tx, r.id, &name, &key, f.as_ref())?;
+                    }
+                }
+            }
+            // Who may replace, publish a new name, move a tag (its
+            // settings), before anything of it is written.
+            crate::protect::check_commit(tx, r, f.as_ref(), made, &changes)?;
             for c in &changes {
                 if current {
                     del.execute(params![r.id, c.path])?;
-                }
-                // Written through a group: guarded by the package of
-                // any file of it, before the package's row is written.
-                if let Some(g) = &guard
-                    && let Some(e) = &c.new
-                    && let Some(name) = f.package_of(&c.path, e)
-                    && let Some(key) = f.name_key(&name).filter(|k| !k.is_empty())
-                {
-                    g.check(tx, r.id, &name, &key, f.as_ref())?;
                 }
                 if let Some(e) = &c.new
                     && let Some(it) = f.catalog(&c.path, e)
@@ -1763,6 +1775,7 @@ impl Engine {
                 checks,
                 detach,
                 release_checked: Vec::new(),
+                admin: actor.admin,
             },
         })
     }

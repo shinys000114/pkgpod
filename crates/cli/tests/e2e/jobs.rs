@@ -2467,7 +2467,7 @@ fn sync_order_syncs_waiting_on_a_storage_run_in_the_order_asked() {
 #[test]
 fn files_mirror_and_import_over_http_listings() {
     let s = Server::start();
-    s.add_repo("src files visibility=public overwrite=true");
+    s.add_repo("src files visibility=public");
     let tok = s.add_token("ci --repos src --write");
     let put = |path: &str, body: &[u8]| {
         let auth = Some(("token", tok.as_str()));
@@ -2495,7 +2495,7 @@ fn files_mirror_and_import_over_http_listings() {
     assert!(out.contains("0 file(s) transferred"), "{out}");
     assert!(out.contains("4 unchanged"), "{out}");
     // Changes upstream are followed, deletions too.
-    put("iso/b.iso", b"bbb, newer");
+    put("iso/b.iso?replace=1", b"bbb, newer");
     s.pkgpod("rm src docs -y");
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("1 file(s) transferred"), "{out}");
@@ -3995,7 +3995,7 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
     use std::os::unix::fs::MetadataExt;
     let s = Server::start();
     // Its versions keep no blob the mirror's do not.
-    s.add_repo("src files visibility=public overwrite=true keep_versions=0 keep_days=0");
+    s.add_repo("src files visibility=public keep_versions=0 keep_days=0");
     let tok = s.add_token("ci --repos src --write");
     let put = |path: &str, body: &[u8]| {
         let auth = Some(("token", tok.as_str()));
@@ -4015,7 +4015,7 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
     let out = sync("m");
     assert!(out.contains("; version 1"), "{out}");
     s.pkgpod("label m first");
-    put("iso/b.iso", b"three");
+    put("iso/b.iso?replace=1", b"three");
     let out = sync("m");
     assert!(out.contains("; version 2"), "{out}");
     let out = sync("m");
@@ -4041,7 +4041,7 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
     assert_eq!(modified("/m/@1/iso/a.iso"), a);
 
     // A third change: version 2, neither labelled nor young, goes.
-    put("iso/b.iso", b"four");
+    put("iso/b.iso?replace=1", b"four");
     let out = sync("m");
     assert!(out.contains("; version 3"), "{out}");
     let seqs: Vec<i64> = s
@@ -4102,7 +4102,7 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
 fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     use sha2::Digest as _;
     let s = Server::start();
-    s.add_repo("src files visibility=public overwrite=true keep_versions=0 keep_days=0");
+    s.add_repo("src files visibility=public keep_versions=0 keep_days=0");
     let tok = s.add_token("ci --repos src --write");
     let put = |path: &str, body: &[u8]| {
         let auth = Some(("token", tok.as_str()));
@@ -4120,7 +4120,7 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     s.pkgpod("label m first");
     s.pkgpod("label m first --protect");
     s.add_repo("g files group members=m@first,src visibility=public");
-    put("b.txt", b"three");
+    put("b.txt?replace=1", b"three");
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("; version 2"), "{out}");
     let blob = |root: &Path, body: &[u8]| {

@@ -429,7 +429,10 @@ impl Format for Oci {
     }
 
     fn settings(&self, _kind: Kind) -> Vec<Field> {
-        vec![]
+        vec![Field::list(
+            "immutable_tags",
+            "Tags that are not moved or deleted once pushed (a * at the end matches the rest; image:tag names one image's): v*, 1.*.",
+        )]
     }
 
     fn check_settings(&self, _kind: Kind, _settings: &Value, addrs: &Addresses) -> Result<()> {

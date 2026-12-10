@@ -708,6 +708,8 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `label_path` | Label path | none | hosted | Labels a version goes through, in order (`dev,staging,prod`): each after the first names only the version of the one before it, and only the first may be rolling (see [Versions](#versions-labels-and-snapshots)). |
 | `label_note_required` | Label note required | false | hosted | A label is set only with a note (`--note`). |
+| `protect_names` | Protect names | true | hosted | Names uploaded here or claimed (`pkgpod names claim REPO NAME`) are not fetched by proxies of the format (404, `X-Pkgpod-Why: published here`), unless a proxy's `include` names one exactly; and a first upload of a name such a proxy already fetched upstream is refused until it is claimed. |
+| `publish_rules` | Publish rules | none | hosted | `[{"pattern": "acme-*", "role": "admin"}]`: a new name matching a pattern is published first by an admin of the repository (a `*` at the end matches the rest). |
 | `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies; `<name>@<label>` pins a hosted one, or a mirror that keeps its syncs, at its label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
 | `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
 | `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
@@ -720,6 +722,8 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `include` | Only asked upstream | none (every name) | proxy | Where it lists some, the only names asked for upstream (a `*` at the end matches the rest). |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
 | `offline` | Offline: never ask the upstream | false | proxy | Its upstream is not asked at all; only what is kept is served (see above). |
+| `cooldown_days` | Cooldown days | 0 (none) | proxy | A version is served only this many days after it was published upstream (or, where the upstream does not say, after the proxy first saw it): indexes leave it out and its files are refused (403, saying when it opens). |
+| `cooldown_exempt` | Cooldown exempt | none | proxy | Names the cooldown does not hold back (a `*` at the end matches the rest). |
 | `show_upstream` | Show the upstream to readers | false | proxy, mirror | Those who may only read it, logged in, are shown its upstream or source too, and a proxy's Requests tab. |
 
 An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's

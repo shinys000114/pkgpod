@@ -2826,6 +2826,17 @@ fn ops() -> Vec<Op> {
             .reply(200, "The redaction; new: whether it was not redacted before.", lane_s_redaction()),
         op("delete", "/api/v1/repos/{repo}/redactions/{sha256}", "unredact", "Serve a redacted blob again (repository admin; audited).")
             .empty(204, "Served again."),
+        op("post", "/api/v1/repos/{repo}/names/claim", "name_claim", "Claim a package name {name} for a hosted repository (repository admin; audited): its first upload is let through though a proxy of its format saw the name upstream first (protect_names), and those proxies fetch it no more.")
+            .map(|mut o| {
+                o.v["requestBody"] = json!({"required": true, "content": {"application/json": {"schema": object("", vec![
+                    ("name", text("The package name.")),
+                ], &["name"])}}});
+                o
+            })
+            .reply(200, "The name, in its format's key; changed: whether it was not held so already.", object("", vec![
+                ("name", string()),
+                ("changed", boolean()),
+            ], &["name", "changed"])),
         op("get", "/api/v1/repos/{repo}/redactions/{sha256}/file", "redacted_file", "A redacted blob, for the repository's admins to look at: as an attachment, kept by no cache; each download audited.")
             .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string", "format": "binary"})),
     ]

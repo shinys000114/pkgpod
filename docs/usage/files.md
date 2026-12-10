@@ -22,7 +22,7 @@ Hosted, besides the [common ones](README.md#common-settings):
 
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |
-| `overwrite` | Overwrite | false | An upload may replace a file at the same path with other content (otherwise only with `replace`). |
+| `replace` | Replace | write | Who may replace a file at the same path with other content (an upload that asks with `replace`): `write`, whoever may upload; `admin`, the repository's admins; `never`, none. |
 | `file_history` | File history | none | Paths that keep their files' versions: `<prefix>=<keep>` rules (`monthly/=12, status/=1`); see [File versions](#file-versions). |
 
 Mirror, besides `description`, `urls` and `visibility`:
@@ -60,7 +60,7 @@ or group). With the CLI:
 
 ```sh
 pkgpod repo create tools -f files -s urls=https://pkg.example.org/tools/
-pkgpod repo create tools -f files -s visibility=public -s overwrite=true    # or: public, uploads may replace
+pkgpod repo create tools -f files -s visibility=public -s replace=admin    # or: public, admins alone replace files
 ```
 
 ## Uploading
@@ -95,8 +95,8 @@ curl -u token:<token> -T tool-1.0.tar.gz 'https://pkg.example.org/tools/tool/1.0
 
 The same content again changes nothing (and makes no version), its
 metadata neither; other
-content at a path that has a file is refused (409) unless `replace`,
-the `overwrite` setting, a `file_history` rule or a matching `If-Match`
+content at a path that has a file is refused (409) unless `replace`
+(as the `replace` setting lets it), a `file_history` rule or a matching `If-Match`
 ([Conditional uploads](#conditional-uploads)) allows it. A file is never put over a
 directory, nor under a file; a `?path=` that differs from the URL is
 refused.

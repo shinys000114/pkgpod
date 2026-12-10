@@ -238,11 +238,7 @@ impl Format for Files {
             return mirror_settings();
         }
         vec![
-            Field::bool(
-                "overwrite",
-                false,
-                "An upload may replace a file at the same path with other content (otherwise only with replace).",
-            ),
+            pkgpod_engine::settings::replace_field("write"),
             Field::list(
                 history::SETTING,
                 "Paths that keep their files' versions: <prefix>=<keep> (monthly/=12, status/=1; the longest prefix matching a path wins; keep counts the current file, 0: all). An upload there replaces the file without replace, the one it replaces kept as a version.",
@@ -449,10 +445,9 @@ impl Format for Files {
                 return Ok(format!("{t}: the same content, now named {to}"));
             }
             Some(Entry::Blob { .. }) => {
-                if !(kept || matched || cx.repo.setting_bool("overwrite") || bool_of(p, "replace"))
-                {
+                if !(kept || matched || bool_of(p, "replace")) {
                     return Err(Error::Conflict(format!(
-                        "{t} is already there with other content; upload with replace, or allow overwrite"
+                        "{t} is already there with other content; upload with replace"
                     )));
                 }
             }
