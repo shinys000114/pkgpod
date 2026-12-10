@@ -1934,8 +1934,9 @@ impl Auth {
     }
 
     /// What was done to the repository of id `repo`, newest first: its
-    /// rows alone, by its id, which no other repository has, and of
-    /// nothing else of its name (a user, a webhook).
+    /// rows alone, by its id, which no other repository has, its share
+    /// links' with them, and of nothing else of its name (a user, a
+    /// webhook).
     pub fn audit_for(&self, repo: i64, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.audit_for_each(&[repo], limit)
     }
@@ -1947,7 +1948,7 @@ impl Auth {
         self.audit_rows(
             &format!(
                 "{AUDIT_ROWS} WHERE a.repo IN (SELECT value FROM json_each(?2))
-                 AND a.kind = 'repo' ORDER BY a.id DESC LIMIT ?1"
+                 AND a.kind IN ('repo', 'share') ORDER BY a.id DESC LIMIT ?1"
             ),
             rusqlite::params![limit as i64, ids],
         )
@@ -1975,10 +1976,11 @@ impl Auth {
 }
 
 /// Audit rows as the API gives them ([`Auth::audit_log`]): what kind of
-/// thing each is done to, and the repository it is done to by its name
-/// now (none for a row of something else, or of one deleted since).
+/// thing each is done to, and the repository it is done to (or whose
+/// share link) by its name now (none for a row of something else, or of
+/// one deleted since).
 const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.name, a.detail
-     FROM audit a LEFT JOIN repos r ON r.id = a.repo AND a.kind = 'repo'";
+     FROM audit a LEFT JOIN repos r ON r.id = a.repo AND a.kind IN ('repo', 'share')";
 
 /// The kinds of thing an audit row is done to (`audit_kind`), as the
 /// schema has them.

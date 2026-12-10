@@ -177,6 +177,16 @@ impl Format for Pub {
         &[Kind::Hosted]
     }
 
+    /// `packages/<package>/versions/<version>.tar.gz`, where an
+    /// archive URL points: the archive it serves.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let ["packages", name, "versions", file] = path.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        (!name.is_empty() && file.len() > ".tar.gz".len() && file.ends_with(".tar.gz"))
+            .then(|| format!("{name}/{file}"))
+    }
+
     fn ops(&self) -> Vec<OpSpec> {
         let params = || {
             vec![
@@ -294,6 +304,22 @@ impl Format for Pub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archive is found by the path its URL names.
+    #[test]
+    fn archives_found_as_downloaded() {
+        for (p, tree) in [
+            (
+                "packages/hello/versions/1.0.0.tar.gz",
+                Some("hello/1.0.0.tar.gz"),
+            ),
+            ("packages/hello/versions/.tar.gz", None),
+            ("api/packages/hello", None),
+            ("hello/1.0.0.tar.gz", None),
+        ] {
+            assert_eq!(Pub.tree_path(p).as_deref(), tree, "{p}");
+        }
+    }
 
     fn archive(pubspec: &str) -> Vec<u8> {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(

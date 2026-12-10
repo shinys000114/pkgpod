@@ -735,6 +735,25 @@ pub trait Format: Send + Sync {
         let _ = (path, entry);
         None
     }
+    // Lane u (P9d): the names a share link gives and takes.
+    /// The name clients download the file at `path` of a version's
+    /// served tree under, where that is not the path's last segment
+    /// (npm's `<name>-<version>.tgz` of `<name>/_versions/<version>`, a
+    /// file's download name): what a share link names its download.
+    fn download_name(&self, path: &str, entry: &Entry) -> Option<String> {
+        let _ = (path, entry);
+        None
+    }
+    /// The path in a version's served tree of the file clients download
+    /// at `path` (below the repository's address, decoded), where the
+    /// format's protocol answers it from another (npm's
+    /// `<name>/-/<name>-<version>.tgz` from `<name>/_versions/<version>`);
+    /// `None` where `path` is no such download. A share link may be
+    /// given it in place of the tree's path.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let _ = path;
+        None
+    }
     /// Checks the tree a change of a repository would make (a plan, an
     /// upload, any change that is previewed): what it finds is kept
     /// with the version, the problems the change adds are told with it,

@@ -53,6 +53,7 @@ fn share_a_file_until_its_uses_are_gone() {
     let out = s
         .cli(&[
             "share",
+            "create",
             "docs",
             "conf/a.txt",
             "--uses",
@@ -160,13 +161,13 @@ fn share_a_file_until_its_uses_are_gone() {
         let (got, v) = create(&s, Who::Bearer(&w), "docs", body.clone());
         assert_eq!(got, st, "{body}: {v}");
     }
-    let e = cli_fails(&s, "share docs conf/a.txt --expires 31d");
+    let e = cli_fails(&s, "share create docs conf/a.txt --expires 31d");
     assert!(e.contains("from an hour (3600) to 30 days"), "{e}");
     cli_ok(
         &s,
         "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/",
     );
-    let e = cli_fails(&s, "share np hello/-/hello-1.0.0.tgz");
+    let e = cli_fails(&s, "share create np hello/-/hello-1.0.0.tgz");
     assert!(
         e.contains("a link shares a file of a hosted repository"),
         "{e}"
@@ -216,6 +217,47 @@ fn share_a_file_until_its_uses_are_gone() {
         made[0].starts_with("conf/a.txt until ") && made[0].ends_with(", 2 use(s)"),
         "{made:?}"
     );
+    // The server's log names their repository.
+    let tok = cli_token(&s, "audit --admin");
+    let rows: Value = reqwest::blocking::Client::new()
+        .get(format!("{}/api/v1/audit", s.api))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let shared: Vec<&Value> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "share")
+        .collect();
+    assert_eq!(shared.len(), 4, "{rows}");
+    assert!(shared.iter().all(|a| a["repo"] == "docs"), "{rows}");
+}
+
+/// `pkgpod share create|list|revoke`: repositories named list and
+/// revoke are shared, listed and revoked as any other.
+#[test]
+fn share_repositories_named_list_and_revoke() {
+    let s = Server::start();
+    for name in ["list", "revoke"] {
+        cli_ok(&s, &format!("repo create {name} -f files"));
+        s.cli_upload_text("a.txt", "hello\n", &format!("{name} -s path=a.txt"));
+        let url = s
+            .cli(&["share", "create", name, "a.txt"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(fetch(&url).body, "hello\n");
+        let listed = s.json(&["share", "list", name]);
+        assert_eq!(listed[0]["path"], "a.txt", "{listed}");
+        let id = listed[0]["id"].to_string();
+        cli_ok(&s, &format!("share revoke {name} {id}"));
+        assert_eq!(fetch(&url).status, 404);
+    }
+    let e = cli_fails(&s, "share list");
+    assert!(e.contains("REPO") || e.contains("<REPO>"), "{e}");
 }
 
 /// What the repository withholds a link withholds too, no use taken: a
@@ -226,7 +268,7 @@ fn share_links_keep_redactions_and_states() {
     cli_ok(&s, "repo create docs -f files");
     s.cli_upload_text("a.txt", "hello key\n", "docs -s path=conf/a.txt");
     let url = s
-        .cli(&["share", "docs", "conf/a.txt", "--uses", "1"])
+        .cli(&["share", "create", "docs", "conf/a.txt", "--uses", "1"])
         .unwrap()
         .trim()
         .to_string();
@@ -284,7 +326,32 @@ fn share_links_keep_redactions_and_states() {
     cli_ok(&s, "state js hello@1.0.0 available");
     let r = fetch(&url);
     assert_eq!((r.status, r.body.as_str()), (200, "hello 1.0.0"));
+    // Named as npm names the tarball, not "1.0.0".
+    let named = Some("attachment; filename=\"hello-1.0.0.tgz\"");
+    assert_eq!(r.h("content-disposition").as_deref(), named);
     assert_eq!(s.json(&["share", "list", "js"])[0]["uses"], 1);
+    // By the path npm downloads it at, kept as the tree's.
+    let (st, v) = create(
+        &s,
+        Who::Bearer(&w),
+        "js",
+        json!({"path": "hello/-/hello-1.0.0.tgz"}),
+    );
+    assert_eq!(
+        (st, &v["path"]),
+        (201, &json!("hello/_versions/1.0.0")),
+        "{v}"
+    );
+    let r = fetch(v["url"].as_str().unwrap());
+    assert_eq!((r.status, r.body.as_str()), (200, "hello 1.0.0"));
+    assert_eq!(r.h("content-disposition").as_deref(), named);
+    let (st, v) = create(
+        &s,
+        Who::Bearer(&w),
+        "js",
+        json!({"path": "hello/-/hello-9.9.9.tgz"}),
+    );
+    assert_eq!(st, 404, "{v}");
     // Gone with its repository.
     cli_ok(&s, "repo delete js -y");
     assert_eq!(fetch(&url).status, 404);

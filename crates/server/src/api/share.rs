@@ -8,9 +8,12 @@
 //! as a token's is.
 //!
 //! A link names a path of the repository's current version, read when
-//! it is used (the file there then), or of version n (`@<n>/<path>`).
+//! it is used (the file there then), or of version n (`@<n>/<path>`);
+//! it may be made by the path clients download the file at, where the
+//! format serves it from another (npm's tarball).
 //! `GET /share/<secret>`, on the management listener beside the
-//! console, answers the file as an attachment kept by no cache, or 404
+//! console, answers the file as an attachment kept by no cache, named
+//! as the format's clients download it, or 404
 //! once the link expired, was used up or revoked, or the path holds no
 //! file. What the repository withholds is withheld there too (410 for
 //! a redacted file, 403 for a quarantined version's). A use is counted
@@ -58,9 +61,12 @@ pub(crate) struct ShareReq {
 
 /// The file at a link's `path` in repository `r` (a hosted repository,
 /// or a mirror that keeps versions): of its current version, or of
-/// version n where the path begins `@<n>/`. The path as a link keeps
-/// it, the file's path in that version, the version and the file's
-/// entry. Blocks.
+/// version n where the path begins `@<n>/`; a path the version's tree
+/// has no file at may be one clients download a file of it at
+/// ([`pkgpod_engine::Format::tree_path`]: npm's
+/// `<name>/-/<name>-<version>.tgz`), taken as that file's path. The
+/// path as a link keeps it, the file's path in that version, the
+/// version and the file's entry. Blocks.
 fn file_at(app: &App, r: &RepoInfo, path: &str) -> Result<(String, String, Version, Entry)> {
     if !matches!(r.kind, Kind::Hosted | Kind::Mirror) {
         return Err(Error::Invalid(format!(
@@ -100,20 +106,30 @@ fn file_at(app: &App, r: &RepoInfo, path: &str) -> Result<(String, String, Versi
             .ok_or_else(|| Error::NotFound(format!("{} has no version yet", r.name)))?,
     };
     let links = app.registry.tree(&r.format).plain || r.kind == Kind::Mirror;
-    let found = match links {
-        true => crate::serving::resolve_links(app.engine.objects(), &version.served(), rel)?,
-        false => app.engine.objects().resolve(&version.served(), rel)?,
+    let look = |rel: &str| -> Result<Option<Entry>> {
+        let found = match links {
+            true => crate::serving::resolve_links(app.engine.objects(), &version.served(), rel)?,
+            false => app.engine.objects().resolve(&version.served(), rel)?,
+        };
+        Ok(found.filter(|e| matches!(e, Entry::Blob { .. })))
     };
-    match found {
-        Some(e @ Entry::Blob { .. }) => {
-            let kept = match n {
-                Some(n) => format!("@{n}/{rel}"),
-                None => rel.to_string(),
-            };
-            Ok((kept, rel.to_string(), version, e))
+    let mut found = look(rel)?.map(|e| (rel.to_string(), e));
+    if found.is_none() {
+        let asked = crate::serving::segments(&format!("/{rel}"))
+            .unwrap_or_default()
+            .join("/");
+        if let Some(t) = app.engine.format(&r.format)?.tree_path(&asked) {
+            found = look(&t)?.map(|e| (t, e));
         }
-        _ => Err(Error::NotFound(format!("{} has no file at {p}", r.name))),
     }
+    let Some((rel, e)) = found else {
+        return Err(Error::NotFound(format!("{} has no file at {p}", r.name)));
+    };
+    let kept = match n {
+        Some(n) => format!("@{n}/{rel}"),
+        None => rel.clone(),
+    };
+    Ok((kept, rel, version, e))
 }
 
 /// Where the console and the API are reached: the server's
@@ -375,6 +391,8 @@ enum Found {
         link: i64,
         repo: RepoInfo,
         rel: String,
+        /// The name it is downloaded under.
+        name: String,
         sha: Digest,
         mtime: Option<i64>,
         taken: bool,
@@ -390,15 +408,16 @@ pub(crate) async fn share_get(
     let get = req.method() == Method::GET;
     let app2 = app.clone();
     let found = tokio::task::spawn_blocking(move || find(&app2, &secret, get)).await;
-    let (link, repo, rel, sha, mtime, taken) = match found {
+    let (link, repo, rel, name, sha, mtime, taken) = match found {
         Ok(Ok(Found::File {
             link,
             repo,
             rel,
+            name,
             sha,
             mtime,
             taken,
-        })) => (link, repo, rel, sha, mtime, taken),
+        })) => (link, repo, rel, name, sha, mtime, taken),
         Ok(Ok(Found::No(r))) => return r,
         Ok(Err(e)) => return e.into_response(),
         Err(_) => return crate::serving::status(StatusCode::INTERNAL_SERVER_ERROR),
@@ -415,7 +434,7 @@ pub(crate) async fn share_get(
         let app2 = app.clone();
         let _ = tokio::task::spawn_blocking(move || give_back(&app2, link)).await;
     }
-    attachment(&mut r, &rel);
+    attachment(&mut r, &name);
     r
 }
 
@@ -450,20 +469,28 @@ fn find(app: &Arc<App>, secret: &str, get: bool) -> Result<Found> {
     if get && !take_use(app, link.id)? {
         return Ok(no());
     }
+    // As the format's clients download it (npm's <name>-<version>.tgz),
+    // else as its path ends.
+    let name = app
+        .engine
+        .format(&link.repo.format)?
+        .download_name(&rel, &entry)
+        .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or("file").to_string());
     Ok(Found::File {
         link: link.id,
         repo: link.repo,
         rel,
+        name,
         sha: sha256,
         mtime,
         taken: get,
     })
 }
 
-/// A link's answer `r` of the file at `rel`: a download of bytes, never
-/// shown in the console's origin, kept by no cache (the link stops
-/// working, and its address is its secret).
-fn attachment(r: &mut Response, rel: &str) {
+/// A link's answer `r` of a file, downloaded as `name`: a download of
+/// bytes, never shown in the console's origin, kept by no cache (the
+/// link stops working, and its address is its secret).
+fn attachment(r: &mut Response, name: &str) {
     let h = r.headers_mut();
     h.insert(
         header::CACHE_CONTROL,
@@ -477,10 +504,7 @@ fn attachment(r: &mut Response, rel: &str) {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    let name: String = rel
-        .rsplit('/')
-        .next()
-        .unwrap_or("file")
+    let name: String = name
         .chars()
         .map(|c| match c {
             '"' | '\\' => '_',
@@ -490,5 +514,78 @@ fn attachment(r: &mut Response, rel: &str) {
         .collect();
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::held::tests::admin;
+    use crate::serving::proxy::tests::app;
+
+    /// A link made and revoked is its repository's to see: in what was
+    /// done to it (its Activity), and named by it in the server's log.
+    /// One made by the path clients download a file at keeps the file's
+    /// path in the tree.
+    #[tokio::test]
+    async fn links_are_their_repositorys_and_keep_tree_paths() {
+        let (_d, app) = app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        let (sha256, size) = r.store().put_bytes(b"hello\n").unwrap();
+        let up = pkgpod_engine::Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        let p = json!({"path": "conf/a.txt", "name": "hello-1.0.0.txt"});
+        app.engine.upload(&r, &up, &p, "dev").unwrap();
+        let q = json!({"path": "/conf/a.txt", "max_uses": 2});
+        let made = share_create(
+            State(app.clone()),
+            Who(admin()),
+            Path("acme".into()),
+            HeaderMap::new(),
+            Json(serde_json::from_value(q).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.1.0["path"], "conf/a.txt");
+        let id = made.1.0["id"].as_i64().unwrap();
+        share_revoke(State(app.clone()), Who(admin()), Path(("acme".into(), id)))
+            .await
+            .unwrap();
+        let target = format!("acme/share/{id}");
+        let mine: Vec<Value> = app
+            .auth
+            .audit_for(r.id, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a["kind"] == "share")
+            .collect();
+        let actions: Vec<&Value> = mine.iter().map(|a| &a["action"]).collect();
+        assert_eq!(actions, ["share revoke", "share"], "{mine:?}");
+        assert!(mine.iter().all(|a| a["target"] == target.as_str()));
+        let all = app.auth.audit_log(50).unwrap();
+        let logged: Vec<&Value> = all
+            .iter()
+            .filter(|a| a["kind"] == "share")
+            .map(|a| &a["repo"])
+            .collect();
+        assert_eq!(logged, ["acme", "acme"], "{all:?}");
+        // Its download name, as the file's upload gave it.
+        let f = app.engine.format("files").unwrap();
+        let r = app.engine.repo("acme").unwrap();
+        let (_, rel, _, e) = file_at(&app, &r, "conf/a.txt").unwrap();
+        assert_eq!(
+            f.download_name(&rel, &e).as_deref(),
+            Some("hello-1.0.0.txt")
+        );
     }
 }

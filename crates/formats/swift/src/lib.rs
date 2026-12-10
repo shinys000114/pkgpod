@@ -205,6 +205,23 @@ impl Format for Swift {
         Ok(format!("added {id} {version}"))
     }
 
+    /// A release's source archive as the registry names its download:
+    /// `<name>-<version>.zip`, the name as published.
+    fn download_name(&self, path: &str, entry: &Entry) -> Option<String> {
+        let Entry::Blob { meta, .. } = entry else {
+            return None;
+        };
+        let [_, name, file] = path.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let v = file.strip_suffix(".zip")?;
+        let s = |k: &str, or: &str| {
+            let v = meta.get(k).and_then(Value::as_str).unwrap_or(or);
+            v.to_string()
+        };
+        Some(format!("{}-{}.zip", s("name", name), s("version", v)))
+    }
+
     fn catalog(&self, _path: &str, entry: &Entry) -> Option<Item> {
         let Entry::Blob { meta, .. } = entry else {
             return None;
@@ -244,6 +261,29 @@ impl Format for Swift {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release's archive is named as its download is, the name as
+    /// published.
+    #[test]
+    fn archives_named_as_downloaded() {
+        let blob = |meta: Value| Entry::Blob {
+            sha256: Digest::of(b"x"),
+            size: 1,
+            meta,
+        };
+        let named = blob(json!({"scope": "Acme", "name": "Hello", "version": "1.0.0"}));
+        let name = |p: &str, e: &Entry| Swift.download_name(p, e);
+        assert_eq!(
+            name("acme/hello/1.0.0.zip", &named).as_deref(),
+            Some("Hello-1.0.0.zip")
+        );
+        let bare = blob(json!({}));
+        assert_eq!(
+            name("acme/hello/1.0.0.zip", &bare).as_deref(),
+            Some("hello-1.0.0.zip")
+        );
+        assert_eq!(name("acme/hello/Package.swift", &bare), None);
+    }
 
     #[test]
     fn names_and_manifests() {

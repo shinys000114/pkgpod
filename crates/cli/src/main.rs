@@ -642,40 +642,38 @@ pub(crate) enum Cmd {
     // Lane x (P9c): share links.
     /// Share one file of a repository (its writers): a link whoever has
     /// it downloads the file by, without logging in, until it expires
-    /// and at most --uses times. Its address is printed once. A path of
-    /// the current version, read when the link is used, or @N/PATH of
-    /// version N. With list or revoke: the repository's links.
+    /// and at most --uses times; list and revoke the repository's links.
     ///
-    /// pkgpod share docs manual/install.pdf --expires 2d --uses 5
-    Share(ShareArgs),
-}
-
-/// `pkgpod share`: a link, or the links' list or revoke.
-#[derive(Args)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-pub(crate) struct ShareArgs {
+    /// pkgpod share create docs manual/install.pdf --expires 2d --uses 5
     #[command(subcommand)]
-    pub(crate) cmd: Option<ShareCmd>,
-    #[arg(required = true)]
-    pub(crate) repo: Option<String>,
-    /// The file: a path of the current version, or @N/PATH.
-    #[arg(required = true)]
-    pub(crate) path: Option<String>,
-    /// How long it works: an hour to 30 days, as 90m, 12h, 7d (or
-    /// seconds).
-    #[arg(long, default_value = "7d", value_parser = crate::cmd::share_life)]
-    pub(crate) expires: i64,
-    /// Downloads it answers at most (default: not counted).
-    #[arg(long)]
-    pub(crate) uses: Option<i64>,
-    /// What it is for, kept with it.
-    #[arg(long, default_value = "")]
-    pub(crate) note: String,
+    Share(ShareCmd),
 }
 
-/// `pkgpod share list|revoke`.
+/// `pkgpod share create|list|revoke`.
 #[derive(Subcommand)]
 pub(crate) enum ShareCmd {
+    /// Make a link to a file: its address is printed once. The file is
+    /// a path of the current version as `pkgpod ls --served` shows it,
+    /// read when the link is used, or @N/PATH of version N; or the path
+    /// clients download it at where that differs (npm's
+    /// NAME/-/NAME-VERSION.tgz).
+    ///
+    /// pkgpod share create docs manual/install.pdf --expires 2d --uses 5
+    Create {
+        repo: String,
+        /// The file: a path of the current version, or @N/PATH.
+        path: String,
+        /// How long it works: an hour to 30 days, as 90m, 12h, 7d (or
+        /// seconds).
+        #[arg(long, default_value = "7d", value_parser = crate::cmd::share_life)]
+        expires: i64,
+        /// Downloads it answers at most (default: not counted).
+        #[arg(long)]
+        uses: Option<i64>,
+        /// What it is for, kept with it.
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     /// A repository's share links (its writers), none's address.
     List { repo: String },
     /// Revoke a share link, by its id (pkgpod share list).

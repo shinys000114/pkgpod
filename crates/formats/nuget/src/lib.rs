@@ -542,6 +542,27 @@ impl Format for Nuget {
         }
     }
 
+    /// A package as the flat container names it, `<id>.<version>.nupkg`
+    /// (its symbols `<id>.<version>.snupkg`), lower case.
+    fn download_name(&self, path: &str, _: &Entry) -> Option<String> {
+        let (id, file) = path.split_once('/')?;
+        ["nupkg", "snupkg"].iter().find_map(|ext| {
+            let v = file.strip_suffix(&format!(".{ext}"))?;
+            (!id.is_empty() && !v.is_empty() && !v.contains('/')).then(|| format!("{id}.{v}.{ext}"))
+        })
+    }
+
+    /// `v3-flatcontainer/<id>/<version>/<id>.<version>.nupkg`, where
+    /// the flat container serves a package: the package it serves.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let p = path.to_ascii_lowercase();
+        let ["v3-flatcontainer", id, v, file] = p.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        (!id.is_empty() && !v.is_empty() && file == format!("{id}.{v}.nupkg"))
+            .then(|| self::path(id, v))
+    }
+
     fn catalog(&self, _path: &str, entry: &Entry) -> Option<Item> {
         let Entry::Blob { meta, .. } = entry else {
             return None;
@@ -591,6 +612,36 @@ impl Format for Nuget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package and its symbols are named as the flat container names
+    /// them, and found by the path it serves the package at.
+    #[test]
+    fn packages_named_and_found_as_downloaded() {
+        let blob = Entry::Blob {
+            sha256: Digest::of(b"x"),
+            size: 1,
+            meta: json!({}),
+        };
+        for (p, name) in [
+            ("hello/1.0.0.nupkg", Some("hello.1.0.0.nupkg")),
+            ("hello/1.0.0-rc.1.snupkg", Some("hello.1.0.0-rc.1.snupkg")),
+            ("hello/1.0.0.nuspec", None),
+            ("hello.nupkg", None),
+        ] {
+            assert_eq!(Nuget.download_name(p, &blob).as_deref(), name, "{p}");
+        }
+        for (p, tree) in [
+            (
+                "v3-flatcontainer/Hello/1.0.0/hello.1.0.0.nupkg",
+                Some("hello/1.0.0.nupkg"),
+            ),
+            ("v3-flatcontainer/hello/1.0.0/hello.1.0.0.nuspec", None),
+            ("v3-flatcontainer/hello/1.0.0/other.1.0.0.nupkg", None),
+            ("hello/1.0.0.nupkg", None),
+        ] {
+            assert_eq!(Nuget.tree_path(p).as_deref(), tree, "{p}");
+        }
+    }
 
     const NUSPEC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">

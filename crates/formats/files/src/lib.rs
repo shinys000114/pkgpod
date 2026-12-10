@@ -233,6 +233,15 @@ impl Format for Files {
         &[Kind::Hosted, Kind::Mirror]
     }
 
+    /// A file's download name, where an upload gave it one (`name`).
+    fn download_name(&self, path: &str, entry: &Entry) -> Option<String> {
+        let Entry::Blob { meta, .. } = entry else {
+            return None;
+        };
+        let n = meta.get("name").and_then(Value::as_str)?;
+        (!n.is_empty() && Some(n) != path.rsplit('/').next()).then(|| n.to_string())
+    }
+
     fn settings(&self, kind: Kind) -> Vec<Field> {
         if kind == Kind::Mirror {
             return mirror_settings();
@@ -993,6 +1002,25 @@ fn link(e: &mut Edit, path: &str, to: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file is downloaded under the name an upload gave it, where it
+    /// is not its path's own.
+    #[test]
+    fn files_named_as_their_uploads_said() {
+        let blob = |meta: Value| Entry::Blob {
+            sha256: Digest::of(b"x"),
+            size: 1,
+            meta,
+        };
+        let name = |p: &str, m: Value| Files.download_name(p, &blob(m));
+        let given = json!({"name": "hello-20261201.img"});
+        assert_eq!(
+            name("img/latest.img", given.clone()).as_deref(),
+            Some("hello-20261201.img")
+        );
+        assert_eq!(name("img/hello-20261201.img", given), None);
+        assert_eq!(name("img/latest.img", json!({"mtime": 1})), None);
+    }
 
     /// Its mirrors offer no lag_alert_hours, which nothing would read
     /// (the lag watch asks deb mirrors' upstreams alone): set, it is

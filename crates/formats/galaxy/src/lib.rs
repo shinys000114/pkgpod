@@ -118,6 +118,16 @@ impl Format for Galaxy {
         &[Kind::Hosted]
     }
 
+    /// `download/<namespace>-<name>-<version>.tar.gz`, where a
+    /// version's download URL points: the artifact it serves.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let file = path.strip_prefix("download/")?;
+        let mut parts = file.splitn(3, '-');
+        let (ns, name, rest) = (parts.next()?, parts.next()?, parts.next()?);
+        let ok = !ns.is_empty() && !name.is_empty() && !rest.is_empty() && !file.contains('/');
+        ok.then(|| format!("{ns}/{name}/{file}"))
+    }
+
     fn ops(&self) -> Vec<OpSpec> {
         Vec::new()
     }
@@ -226,6 +236,22 @@ pub fn make_artifact(ns: &str, name: &str, version: &str, files: &[(&str, &[u8])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An artifact is found by the path its download URL names.
+    #[test]
+    fn artifacts_found_as_downloaded() {
+        for (p, tree) in [
+            (
+                "download/acme-hello-1.0.0.tar.gz",
+                Some("acme/hello/acme-hello-1.0.0.tar.gz"),
+            ),
+            ("download/acme-hello", None),
+            ("download/a/b-c-d", None),
+            ("acme/hello/acme-hello-1.0.0.tar.gz", None),
+        ] {
+            assert_eq!(Galaxy.tree_path(p).as_deref(), tree, "{p}");
+        }
+    }
 
     #[test]
     fn artifacts_and_names() {

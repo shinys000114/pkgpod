@@ -555,6 +555,28 @@ impl Format for Cargo {
         pkgpod_engine::version::semver_pre(v)
     }
 
+    /// A version's `.crate`, as `cargo download` names it:
+    /// `<name>-<version>.crate`, the name as published.
+    fn download_name(&self, path: &str, entry: &Entry) -> Option<String> {
+        let Entry::Blob { meta, .. } = entry else {
+            return None;
+        };
+        let m = VersionMeta::from_json(meta)?;
+        (version_path(m.name(), m.vers()) == path)
+            .then(|| format!("{}-{}.crate", m.name(), m.vers()))
+    }
+
+    /// `api/v1/crates/<name>/<version>/download`, where the index's
+    /// `dl` points: the version it downloads.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["api", "v1", "crates", name, vers, "download"] if !name.is_empty() => {
+                Some(version_path(name, vers))
+            }
+            _ => None,
+        }
+    }
+
     fn catalog(&self, path: &str, entry: &Entry) -> Option<Item> {
         let (_, v) = path.split_once('/')?;
         let Entry::Blob { meta, .. } = entry else {
@@ -615,6 +637,34 @@ mod tests {
         assert_eq!(index_lines(&vs, &some), left);
         let lower: Hidden = [("hello", "1.1.0")].into_iter().collect();
         assert_eq!(index_lines(&vs, &lower), all);
+    }
+
+    /// A version's `.crate` is named as cargo downloads it, the name
+    /// as published, and found by the path the index's `dl` makes.
+    #[test]
+    fn crates_named_and_found_as_downloaded() {
+        let blob = |name: &str| Entry::Blob {
+            sha256: Digest::of(b"x"),
+            size: 1,
+            meta: json!({"entry": {"name": name, "vers": "1.0.0"}}),
+        };
+        let name = |p: &str, e: &Entry| Cargo.download_name(p, e);
+        assert_eq!(
+            name("hello_x/1.0.0", &blob("Hello_x")).as_deref(),
+            Some("Hello_x-1.0.0.crate")
+        );
+        assert_eq!(name("other/1.0.0", &blob("Hello_x")), None);
+        for (path, tree) in [
+            (
+                "api/v1/crates/Hello_x/1.0.0/download",
+                Some("hello_x/1.0.0"),
+            ),
+            ("api/v1/crates/hello/1.0.0", None),
+            ("api/v1/crates//1.0.0/download", None),
+            ("hello/1.0.0", None),
+        ] {
+            assert_eq!(Cargo.tree_path(path).as_deref(), tree, "{path}");
+        }
     }
 
     fn crate_bytes(top: &str, extra: Option<&str>) -> Vec<u8> {

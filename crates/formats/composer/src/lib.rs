@@ -240,6 +240,16 @@ impl Format for Composer {
         &[Kind::Hosted]
     }
 
+    /// `files/<vendor>/<package>/<version>.zip`, where a dist URL
+    /// points: the dist it serves.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let ["files", vendor, pkg, file] = path.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let parts = [vendor, pkg, file];
+        (!parts.iter().any(|p| p.is_empty())).then(|| parts.join("/"))
+    }
+
     fn ops(&self) -> Vec<OpSpec> {
         Vec::new()
     }
@@ -341,6 +351,19 @@ impl Format for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dist is found by the path its URL names.
+    #[test]
+    fn dists_found_as_downloaded() {
+        for (p, tree) in [
+            ("files/acme/hello/1.0.0.zip", Some("acme/hello/1.0.0.zip")),
+            ("files/acme/hello", None),
+            ("files/acme//1.0.0.zip", None),
+            ("acme/hello/1.0.0.zip", None),
+        ] {
+            assert_eq!(Composer.tree_path(p).as_deref(), tree, "{p}");
+        }
+    }
 
     #[test]
     fn names_versions_zips() {

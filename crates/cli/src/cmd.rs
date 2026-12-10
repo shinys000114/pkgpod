@@ -3159,14 +3159,14 @@ pub(crate) fn share_life(s: &str) -> Result<i64, String> {
 }
 
 /// `pkgpod share`.
-fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareArgs) -> Result<(), CliError> {
+fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
     let at = |repo: &str| format!("/api/v1/repos/{}/share", enc(repo));
     let uses = |v: &Value| match v["max_uses"].as_i64() {
         Some(m) => format!("{}/{m}", v["uses"]),
         None => format!("{}", v["uses"]),
     };
-    match a.cmd {
-        Some(crate::ShareCmd::List { repo }) => {
+    match a {
+        crate::ShareCmd::List { repo } => {
             let v = c.get(&at(&repo))?;
             x.print(&v, |v| {
                 let mut rows = vec![vec![
@@ -3194,16 +3194,21 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareArgs) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        Some(crate::ShareCmd::Revoke { repo, id }) => {
+        crate::ShareCmd::Revoke { repo, id } => {
             c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
             if !x.json {
                 println!("share link {id} of {repo} revoked");
             }
         }
-        None => {
-            let (repo, path) = (a.repo.unwrap_or_default(), a.path.unwrap_or_default());
-            let mut body = json!({"path": path, "expires_in": a.expires, "note": a.note});
-            if let Some(n) = a.uses {
+        crate::ShareCmd::Create {
+            repo,
+            path,
+            expires,
+            uses,
+            note,
+        } => {
+            let mut body = json!({"path": path, "expires_in": expires, "note": note});
+            if let Some(n) = uses {
                 body["max_uses"] = json!(n);
             }
             let v = c.post(&at(&repo), &body)?;

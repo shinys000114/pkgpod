@@ -718,6 +718,23 @@ impl Format for Npm {
         split_path(path).is_some_and(|(_, kind, _)| kind == TAGS)
     }
 
+    /// A version's tarball: `<name without scope>-<version>.tgz`.
+    fn download_name(&self, path: &str, _: &Entry) -> Option<String> {
+        let (pkg, kind, v) = split_path(path)?;
+        (kind == VERSIONS).then(|| tarball_name(pkg, v))
+    }
+
+    /// `<name>/-/<file>.tgz`, where a packument's tarball URL points:
+    /// the version it is the tarball of.
+    fn tree_path(&self, path: &str) -> Option<String> {
+        let (pkg, file) = path.rsplit_once("/-/")?;
+        let short = pkg.rsplit('/').next()?;
+        let v = file
+            .strip_prefix(&format!("{short}-"))?
+            .strip_suffix(".tgz")?;
+        (!v.is_empty() && !v.contains('/')).then(|| version_path(pkg, v))
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let leaves = cx.objects.walk(&cx.root, "")?;
         let p = Packages::of(&leaves);
@@ -814,6 +831,38 @@ mod tests {
         check_tag("beta").unwrap();
         assert!(check_tag("1.0.0").is_err() && check_tag("").is_err());
         assert_eq!(tarball_name("@team/lib", "1.0.0"), "lib-1.0.0.tgz");
+    }
+
+    /// A version's tarball is named as npm downloads it, and found by
+    /// the path a packument points at; nothing else is.
+    #[test]
+    fn tarballs_named_and_found_as_downloaded() {
+        let blob = Entry::Blob {
+            sha256: Digest::of(b"x"),
+            size: 1,
+            meta: json!({}),
+        };
+        for (path, name) in [
+            ("hello/_versions/1.0.0", Some("hello-1.0.0.tgz")),
+            ("@team/lib/_versions/2.0.0-rc.1", Some("lib-2.0.0-rc.1.tgz")),
+            ("hello/_dist-tags/latest", None),
+            ("hello/README", None),
+        ] {
+            assert_eq!(Npm.download_name(path, &blob).as_deref(), name, "{path}");
+        }
+        for (path, tree) in [
+            ("hello/-/hello-1.0.0.tgz", Some("hello/_versions/1.0.0")),
+            (
+                "@team/lib/-/lib-2.0.0.tgz",
+                Some("@team/lib/_versions/2.0.0"),
+            ),
+            ("hello/-/other-1.0.0.tgz", None),
+            ("hello/-/hello-.tgz", None),
+            ("hello/-/hello-1.0.0.zip", None),
+            ("hello/_versions/1.0.0", None),
+        ] {
+            assert_eq!(Npm.tree_path(path).as_deref(), tree, "{path}");
+        }
     }
 
     #[test]
