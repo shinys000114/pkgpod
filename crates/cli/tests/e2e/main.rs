@@ -40,6 +40,7 @@ mod jobs;
 mod labels;
 mod logins;
 mod maven;
+mod names;
 mod npm;
 mod nuget;
 mod oci;

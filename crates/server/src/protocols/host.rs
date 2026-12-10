@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use pkgpod_proto::body::{self, Body, Request, Response};
 use pkgpod_proto::host::{Caller, Host, Kv, Who};
+use rusqlite::OptionalExtension;
 
 use crate::App;
 
@@ -131,6 +132,47 @@ impl Host for App {
                 Arc::default()
             }
         }
+    }
+
+    /// As its audit row says: `held reject` (by whom, and the reason
+    /// given, to its admins and its uploader) or `held expire`.
+    fn held_end(&self, repo: &pkgpod_engine::RepoInfo, id: i64, who: &dyn Who) -> Option<String> {
+        let head = format!("held change {id} ");
+        let row: Option<(String, String, String)> = self
+            .db
+            .read(|c| {
+                c.prepare_cached(
+                    "SELECT action, actor, detail FROM audit
+                     WHERE repo = ?1 AND kind = 'repo'
+                       AND action IN ('held reject', 'held expire')
+                       AND substr(detail, 1, length(?2)) = ?2
+                     ORDER BY id DESC LIMIT 1",
+                )?
+                .query_row(rusqlite::params![repo.id, head], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()
+            })
+            .map_err(|e| tracing::error!("{}: held change {id}: {e}", repo.name))
+            .ok()?;
+        let (action, by, detail) = row?;
+        let rest = detail.strip_prefix(&head)?;
+        if action == "held expire" {
+            return Some(format!("held change {id} was rejected: {rest}"));
+        }
+        // "of <uploader>: <summary>[ (because: <reason>)]"
+        let uploader = rest.strip_prefix("of ")?.split_once(": ")?.0;
+        let told = who.admin(repo) || (!who.anonymous() && who.name() == uploader);
+        if !told {
+            return Some(format!("held change {id} was rejected"));
+        }
+        let why = rest
+            .rfind(" (because: ")
+            .and_then(|i| rest[i + " (because: ".len()..].strip_suffix(')'));
+        Some(match why {
+            Some(w) => format!("held change {id} was rejected by {by}: {w}"),
+            None => format!("held change {id} was rejected by {by}"),
+        })
     }
 
     fn published_here(&self, repo: &pkgpod_engine::RepoInfo, key: &str) -> bool {

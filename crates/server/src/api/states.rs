@@ -20,6 +20,8 @@
 //! it as the same, is the catalog's); a proxy's, the package in its
 //! format's key of a name ([`pkgpod_engine::Format::name_key`]).
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -584,6 +586,26 @@ pub(crate) async fn name_release(
     State(app): St,
     Who(c): Who,
     Path((repo, name)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    released(app, c, repo, name).await
+}
+
+/// [`name_release`] of the package named "claim", whose path is that
+/// of a claim ([`name_claim`]).
+pub(crate) async fn claim_release(
+    State(app): St,
+    Who(c): Who,
+    Path(repo): Path<String>,
+) -> Result<Json<Value>> {
+    released(app, c, repo, "claim".into()).await
+}
+
+/// [`name_release`] of package `name` of `repo`, by `c`.
+async fn released(
+    app: Arc<App>,
+    c: crate::auth::Caller,
+    repo: String,
+    name: String,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let _held = app.hold_names();

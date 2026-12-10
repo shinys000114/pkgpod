@@ -125,6 +125,86 @@ mod tests {
         id
     }
 
+    /// Someone, by name, an admin of every repository or of none.
+    struct Asker(&'static str, bool);
+
+    impl pkgpod_proto::host::Who for Asker {
+        fn anonymous(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn role(&self, _: &str, _: pkgpod_proto::Visibility) -> Option<pkgpod_proto::Role> {
+            self.1.then_some(pkgpod_proto::Role::Admin)
+        }
+    }
+
+    /// How a held change ended, as a format's protocol is told it
+    /// ([`pkgpod_proto::host::Host::held_end`]): rejected, by whom and
+    /// why to the repository's admins and its uploader, that alone to
+    /// others; past its time; of one held still or released, nothing.
+    #[tokio::test]
+    async fn how_held_changes_ended_as_protocols_are_told() {
+        use axum::body::Bytes;
+        use axum::extract::{Path, State};
+        use pkgpod_proto::host::Host;
+
+        use crate::api::Who;
+        use crate::api::held::tests::admin;
+        use crate::api::held::{held_reject, held_release};
+
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app
+            .engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let [why, bare, late, out, kept] = [0, 0, 1, 0, 0].map(|d| held(&app, "acme", d, None));
+        let st = || State(app.clone());
+        let at = |id: i64| Path(("acme".to_string(), id));
+        let reason = Bytes::from_static(br#"{"reason": "holds a key"}"#);
+        let said = held_reject(st(), Who(admin()), at(why), reason).await;
+        assert_eq!(said.unwrap().0["reason"], "holds a key");
+        let said = held_reject(st(), Who(admin()), at(bare), Bytes::new()).await;
+        assert_eq!(said.unwrap().0["reason"], "");
+        let out_v = held_release(st(), Who(admin()), at(out)).await.unwrap();
+        assert!(out_v.0["version"].is_i64(), "{}", out_v.0);
+        app.db
+            .write(|tx| tx.execute("UPDATE held SET expires = 1 WHERE id = ?1", [late]))
+            .unwrap();
+        expire(&app, pkgpod_base::now()).unwrap();
+        let end = |id: i64, who: Asker| Host::held_end(&*app, &r, id, &who);
+        let rejected = format!("held change {why} was rejected");
+        assert_eq!(
+            end(why, Asker("dev", false)),
+            Some(format!("{rejected} by admin: holds a key"))
+        );
+        assert_eq!(
+            end(why, Asker("ann", true)),
+            Some(format!("{rejected} by admin: holds a key"))
+        );
+        assert_eq!(end(why, Asker("guest", false)), Some(rejected));
+        assert_eq!(
+            end(bare, Asker("dev", false)),
+            Some(format!("held change {bare} was rejected by admin"))
+        );
+        assert_eq!(
+            end(late, Asker("guest", false)),
+            Some(format!(
+                "held change {late} was rejected: expired after 1 day"
+            ))
+        );
+        assert_eq!(end(out, Asker("dev", false)), None);
+        assert_eq!(end(kept, Asker("dev", false)), None);
+    }
+
     /// A round rejects the held changes whose time has come, and no
     /// other: each in the audit log of its repository by pkgpod, with
     /// how many days it was held, and told to webhooks as `rejected`.

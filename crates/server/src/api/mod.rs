@@ -514,7 +514,7 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         v["hidden"]["deps_from"] = json!(h.deps_from);
     }
     // What clients will not do as its settings would have them.
-    let warnings: Vec<String> = match r.format.as_str() {
+    let mut warnings: Vec<String> = match r.format.as_str() {
         "deb" => {
             // A hosted one's dists, as its current version has them.
             let dists = match (&cur, r.kind) {
@@ -531,6 +531,12 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         }
         _ => Vec::new(),
     };
+    // publish_rules kept where its format has no names to match.
+    if let Ok(f) = app.engine.format(&r.format)
+        && let Some(w) = pkgpod_engine::unused_publish_rules(f.as_ref(), &r.settings)
+    {
+        warnings.push(w);
+    }
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
     }
@@ -994,6 +1000,11 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/repos/{repo}/names/{name}",
             delete(states::name_release),
+        )
+        // Lane u (P9d): the package named "claim" let go.
+        .route(
+            "/api/v1/repos/{repo}/names/claim",
+            delete(states::claim_release),
         )
         // Lane x (P9c): explain.
         .route("/api/v1/repos/{repo}/explain", get(explain::explain))

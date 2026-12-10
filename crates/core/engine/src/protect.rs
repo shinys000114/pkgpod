@@ -112,16 +112,36 @@ pub fn has_names(f: &dyn Format) -> bool {
     f.name_key("hello").is_some_and(|k| !k.is_empty())
 }
 
-/// Checks the settings of a repository of format `f` made or changed:
-/// its rules read, and none is set where the format has no names.
-pub(crate) fn check_settings(f: &dyn Format, settings: &Value) -> Result<()> {
-    if !publish_rules(settings)?.is_empty() && !has_names(f) {
-        return Err(Error::Invalid(format!(
-            "publish_rules: {} repositories have no package names for a rule to match; leave it empty",
-            f.id()
-        )));
+/// Checks the settings of a repository of format `f` made (`was`
+/// none) or changed from `was`: its rules read, and none set where the
+/// format has no names. Rules it had before and keeps are let be: a
+/// change of another setting saves, and the repository's warnings say
+/// they do nothing ([`unused_publish_rules`]).
+pub(crate) fn check_settings(f: &dyn Format, settings: &Value, was: Option<&Value>) -> Result<()> {
+    let rules = publish_rules(settings)?;
+    if rules.is_empty() || has_names(f) {
+        return Ok(());
     }
-    Ok(())
+    if was.is_some_and(|w| publish_rules(w).is_ok_and(|kept| kept == rules)) {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "publish_rules: {} repositories have no package names for a rule to match; leave it empty",
+        f.id()
+    )))
+}
+
+/// What a repository of format `f` with `settings` is told of its
+/// `publish_rules` where its format has no names for them to match: a
+/// value kept from before, which does nothing.
+pub fn unused_publish_rules(f: &dyn Format, settings: &Value) -> Option<String> {
+    let set = publish_rules(settings).is_ok_and(|r| !r.is_empty());
+    (set && !has_names(f)).then(|| {
+        format!(
+            "publish_rules: {} repositories have no package names for a rule to match, so they do nothing; clear them (publish_rules=[])",
+            f.id()
+        )
+    })
 }
 
 /// What a rollback's or an import's summary says, after it, of the
@@ -697,8 +717,42 @@ mod tests {
             "{err}"
         );
         plain("docs", json!({"publish_rules": []})).unwrap();
-        hosted(&e, "acme", rules).unwrap();
+        hosted(&e, "acme", rules.clone()).unwrap();
         assert!(has_names(&Toy) && !has_names(&Plain));
+        assert_eq!(unused_publish_rules(&Toy, &rules), None);
+
+        // Rules kept from before (an import) are let be, with a
+        // warning: another setting saves; a change that sets them is
+        // refused; clearing them saves.
+        let kept = json!([{"pattern": "acme-*", "role": "admin"}]);
+        e.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = json_set(settings, '$.publish_rules', json(?1))
+                     WHERE name = 'docs'",
+                    [kept.to_string()],
+                )
+            })
+            .unwrap();
+        let docs = e.repo("docs").unwrap();
+        let said = unused_publish_rules(&Plain, &docs.settings).unwrap();
+        assert!(
+            said.contains("plain repositories have no package names"),
+            "{said}"
+        );
+        let r = e
+            .update_settings("docs", &json!({"visibility": "public"}))
+            .unwrap();
+        assert_eq!(r.settings["publish_rules"], kept);
+        e.update_settings("docs", &json!({"publish_rules": kept.clone()}))
+            .unwrap();
+        let other = json!({"publish_rules": [{"pattern": "other", "role": "admin"}]});
+        let err = e.update_settings("docs", &other).unwrap_err();
+        assert!(err.to_string().contains("no package names"), "{err}");
+        let r = e
+            .update_settings("docs", &json!({"publish_rules": []}))
+            .unwrap();
+        assert_eq!(unused_publish_rules(&Plain, &r.settings), None);
     }
 
     /// A cleanup keeps a tag immutable_tags name, and says so in its

@@ -401,3 +401,44 @@ fn npm_proxy_cooldown_opened_early() {
         "published here by js (once js has no version of it: pkgpod names release js left-pad): np does not fetch left-pad (404)"
     );
 }
+
+/// A proxy's name filters, explained as its 404 is answered: a name its
+/// exclude names is never asked upstream, nor one its include leaves
+/// out; one it includes has no such reason. Nothing is asked upstream.
+#[test]
+fn explain_a_proxys_name_filters() {
+    let s = Server::start();
+    cli_ok(
+        &s,
+        "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/ \
+         -s include=@acme/*,acme-secret -s exclude=acme-secret",
+    );
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "grant set np user:dev read");
+    let about = |name: &str| {
+        let v = explained(&s, Who::User("dev"), "np", &format!("name={name}"));
+        v["about"].as_array().unwrap().clone()
+    };
+    let a = about("acme-secret");
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(
+        (&a[0]["kind"], &a[0]["status"]),
+        (&json!("excluded"), &json!(404))
+    );
+    assert_eq!(
+        a[0]["says"],
+        "np never asks its upstream for acme-secret: its exclude names it (404)"
+    );
+    let a = about("left-pad");
+    assert_eq!(a[0]["kind"], "not_included", "{a:?}");
+    assert!(
+        a[0]["says"]
+            .as_str()
+            .unwrap()
+            .contains("not left-pad (404)"),
+        "{a:?}"
+    );
+    assert_eq!(about("@acme/tool"), Vec::<Value>::new());
+    let r = send_as(Method::GET, &s.url("/np/left-pad"), Who::User("dev"), "");
+    assert_eq!(r.status, 404, "{}", r.body);
+}

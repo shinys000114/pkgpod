@@ -2866,6 +2866,12 @@ fn ops() -> Vec<Op> {
                 ("name", string()),
                 ("released", boolean()),
             ], &["name", "released"])),
+        // Lane u (P9d): the package named "claim" let go.
+        op("delete", "/api/v1/repos/{repo}/names/claim", "claim_release", "Release the package name claim, as DELETE /api/v1/repos/{repo}/names/{name} releases another (the path is that of a claim's POST).")
+            .reply(200, "The name released, in its format's key.", object("", vec![
+                ("name", string()),
+                ("released", boolean()),
+            ], &["name", "released"])),
         op("get", "/api/v1/repos/{repo}/redactions/{sha256}/file", "redacted_file", "A redacted blob, for the repository's admins to look at: as an attachment, kept by no cache; each download audited.")
             .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string", "format": "binary"})),
         // Lane x (P9c): explain.

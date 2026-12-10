@@ -6,11 +6,11 @@
 //! the repository: for each version (or the one asked) its reasons,
 //! each a kind and a sentence: its state (hidden, quarantined), a
 //! proxy's cooldown, its files redacted, the held changes that would
-//! add it; and of the name, a proxy's refusal of a name published here,
-//! a hosted repository's claim, `publish_rules` and a name fetched
-//! upstream first. Through a group: which member answers for the name,
-//! as the group would ([`crate::serving::group::which`]), and that
-//! member's reasons.
+//! add it; and of the name, a proxy's refusal of a name published here
+//! or its `include` and `exclude` leave out, a hosted repository's
+//! claim, `publish_rules` and a name fetched upstream first. Through a
+//! group: which member answers for the name, as the group would
+//! ([`crate::serving::group::which`]), and that member's reasons.
 //!
 //! A sentence is what a client is told (a 403's or a 410's words, as
 //! the serving code says them). Who set a state and when, why a version
@@ -123,6 +123,7 @@ fn explained(
     let mut known = BTreeSet::new();
     match r.kind {
         Kind::Proxy => {
+            about.extend(filtered(r, asked, key.as_deref(), &**f));
             if let Some(by) = published {
                 about.push(json!({
                     "kind": "published_here",
@@ -214,6 +215,35 @@ fn explained(
         "versions": versions,
         "members": [],
     }))
+}
+
+/// Why proxy `r` does not ask its upstream for package `asked` (`key`
+/// in its format's key), as its serving does
+/// ([`crate::serving::proxy`]'s name filter): its `exclude` names it, or
+/// its `include` names others only. A client is answered 404.
+fn filtered(r: &RepoInfo, asked: &str, key: Option<&str>, f: &dyn Format) -> Option<Value> {
+    let names = pkgpod_proto::group::Names::of(r, &|n| f.name_key(n));
+    let k = key.unwrap_or(asked);
+    if names.asks(k) {
+        return None;
+    }
+    let (kind, says) = match pkgpod_proto::group::matches(&names.exclude, k) {
+        true => (
+            "excluded",
+            format!(
+                "{} never asks its upstream for {asked}: its exclude names it (404)",
+                r.name
+            ),
+        ),
+        false => (
+            "not_included",
+            format!(
+                "{} asks its upstream only for the names its include names, not {asked} (404)",
+                r.name
+            ),
+        ),
+    };
+    Some(json!({"kind": kind, "says": says, "status": 404}))
 }
 
 /// Package `asked` as hosted repository (or mirror) `r` spells it: as

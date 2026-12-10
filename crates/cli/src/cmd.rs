@@ -3796,10 +3796,13 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 &format!("/api/v1/repos/{}", enc(&name)),
                 &body,
             )?;
-            x.print(&v, |_| match (settings.is_empty(), trust_address) {
-                (true, _) => println!("the address of {name} is trusted"),
-                (false, true) => println!("settings of {name} changed; its address is trusted"),
-                (false, false) => println!("settings of {name} changed"),
+            x.print(&v, |v| {
+                match (settings.is_empty(), trust_address) {
+                    (true, _) => println!("the address of {name} is trusted"),
+                    (false, true) => println!("settings of {name} changed; its address is trusted"),
+                    (false, false) => println!("settings of {name} changed"),
+                }
+                show_warnings(v);
             });
         }
         RepoCmd::Delete {

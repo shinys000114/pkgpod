@@ -210,3 +210,67 @@ fn galaxy_import_of_a_held_upload_says_held() {
     assert_eq!(crate::held::release_all(&s, "ans"), 1);
     assert_eq!(read()["state"], "completed");
 }
+
+/// An upload held for review and then rejected ends its import task
+/// failed, as ansible-galaxy reads a failure (`error.code`,
+/// `error.description`): who rejected it and why to its uploader, that
+/// it was rejected alone to another reader.
+#[test]
+fn galaxy_import_of_a_rejected_upload_fails() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "ans -f galaxy");
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "grant set ans user:dev read");
+    crate::held::hold_uploads(&s, "ans");
+    let upload = |ver: &str| {
+        let d = s.dir.path().join(format!("galaxy-{ver}"));
+        let manifest = format!(
+            r#"{{"collection_info": {{"namespace": "acme", "name": "hello", "version": "{ver}"}}}}"#
+        );
+        write_files(&d, &[("MANIFEST.json", &manifest)]);
+        let data = tar_gz(&d, &["MANIFEST.json"]);
+        use reqwest::blocking::multipart::{Form, Part};
+        let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
+        let r = reqwest::blocking::Client::new()
+            .post(s.url("/ans/api/v3/artifacts/collections/"))
+            .basic_auth("token", Some(&tok))
+            .multipart(form)
+            .send()
+            .unwrap();
+        let (st, body) = (r.status().as_u16(), r.text().unwrap());
+        assert_eq!(st, 202, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["task"].as_str().unwrap().to_string()
+    };
+    let read = |task: &str, who: Who| {
+        let r = send_as(reqwest::Method::GET, task, who, "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    let task = upload("1.0.0");
+    let id = crate::held::held_id(&s, "ans");
+    assert!(task.ends_with(&format!("-{id}/")), "{task}");
+    assert_eq!(read(&task, Who::Bearer(&tok))["state"], "held");
+    s.cli(&["held", "reject", "ans", &id, "--reason", "holds a key"])
+        .unwrap();
+    let t = read(&task, Who::Bearer(&tok));
+    assert_eq!(
+        (&t["state"], &t["error"]["code"]),
+        (&"failed".into(), &"rejected".into()),
+        "{t}"
+    );
+    assert!(t["finished_at"].is_string(), "{t}");
+    assert_eq!(
+        t["error"]["description"],
+        format!("held change {id} was rejected by admin: holds a key")
+    );
+    let t = read(&task, Who::User("dev"));
+    assert_eq!(
+        t["error"]["description"],
+        format!("held change {id} was rejected"),
+        "{t}"
+    );
+}

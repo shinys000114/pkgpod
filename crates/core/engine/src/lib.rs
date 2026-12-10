@@ -42,6 +42,7 @@ pub use group::{Leave, Left, Listed, Via, read_members};
 pub use held::{Held, Reapplied};
 pub use history::FileVersion;
 pub use protect::moves_immutable;
+pub use protect::unused_publish_rules;
 pub use seen::{HELD_WALK, Seen};
 pub use state::{Redaction, State, StateRow, States};
 pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};

@@ -260,22 +260,35 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         {
             // Imported when uploaded: done (failures were the upload's),
             // or held for review, which ends the import as ansible-galaxy
-            // waits for it, with a warning saying so.
+            // waits for it, with a warning saying so; once its held
+            // change is rejected (`<sha>-<held id>`), failed, saying so.
             let now = crate::time(pkgpod_base::now());
-            match held_import(&app, &a, id).await {
-                Some((t, said)) => reply(
+            let (sha, held) = match id.split_once('-') {
+                Some((sha, n)) => (sha, n.parse::<i64>().ok()),
+                None => (*id, None),
+            };
+            if let Some((t, said)) = held_import(&app, &a, sha).await {
+                return reply(
                     StatusCode::OK,
                     json!({"id": id, "state": "held", "created_at": t, "started_at": t,
                            "finished_at": t, "error": null,
                            "messages": [{"level": "WARNING", "message": said, "time": t}]}),
-                ),
-                None => reply(
-                    StatusCode::OK,
-                    json!({"id": id, "state": "completed", "created_at": now,
-                           "started_at": now, "finished_at": now, "messages": [],
-                           "error": null}),
-                ),
+                );
             }
+            if let Some(why) = held_end(&app, &a, held).await {
+                return reply(
+                    StatusCode::OK,
+                    json!({"id": id, "state": "failed", "created_at": now,
+                           "started_at": now, "finished_at": now, "messages": [],
+                           "error": {"code": "rejected", "description": why}}),
+                );
+            }
+            reply(
+                StatusCode::OK,
+                json!({"id": id, "state": "completed", "created_at": now,
+                       "started_at": now, "finished_at": now, "messages": [],
+                       "error": null}),
+            )
         }
         _ => error(StatusCode::NOT_FOUND, "not found"),
     }
@@ -313,6 +326,18 @@ async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, 
     .await
     .ok()
     .flatten()
+}
+
+/// How held change `held` of `a`'s repository ended, where it was
+/// rejected (or held past its time): in words for `a`'s caller
+/// ([`Host::held_end`]).
+async fn held_end(app: &Arc<dyn Host>, a: &Ask, held: Option<i64>) -> Option<String> {
+    let held = held?;
+    let (app, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
+    tokio::task::spawn_blocking(move || app.held_end(&r, held, &*who))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Base64 that comes in pieces, decoded four characters at a time:
@@ -480,8 +505,15 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         &sha256.hex()[..16]
     );
     match res {
-        // Held for review: the import's answer, with why.
+        // Held for review: the import's answer, with why; its task
+        // names the held change, to say once it is rejected.
         Ok(Ok(o)) if o.held.is_some() => {
+            let task = format!(
+                "{}api/v3/imports/collections/{}-{}/",
+                a.base,
+                &sha256.hex()[..16],
+                o.held.unwrap_or_default()
+            );
             let said = pkgpod_proto::reply::held_text(&a.repo.name, &o).unwrap_or_default();
             let mut r = reply(
                 StatusCode::ACCEPTED,

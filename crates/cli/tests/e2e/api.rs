@@ -642,6 +642,10 @@ fn openapi_describes_what_the_api_sends() {
     // Released: it has no version of it.
     let v = a.ok("delete", "/api/v1/repos/js/names/hello-api", None, 200);
     assert_eq!(v, json!({"name": "hello-api", "released": true}));
+    // Lane u (P9d): a package named "claim", at the path of a claim.
+    a.ok("post", claim, Some(json!({"name": "claim"})), 200);
+    let v = a.ok("delete", claim, None, 200);
+    assert_eq!(v, json!({"name": "claim", "released": true}));
     let cl = a.ok("post", "/api/v1/repos/web/cleanup", None, 200);
     assert_eq!(cl["notes"][0], "no cleanup rules are set", "{cl}");
     // A plan kept, with its id: every field it has is described.

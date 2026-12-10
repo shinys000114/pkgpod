@@ -743,7 +743,7 @@ impl Engine {
         if !matches!(n.kind, Kind::Group | Kind::Proxy) {
             f.check_settings(n.kind, &settings, &addrs)?;
         }
-        crate::protect::check_settings(f.as_ref(), &settings)?;
+        crate::protect::check_settings(f.as_ref(), &settings, None)?;
         let storage = n.storage.unwrap_or_else(|| "main".into());
         let exists = self.db.read(|c| {
             c.query_row("SELECT 1 FROM storages WHERE name = ?1", [&storage], |_| {
@@ -895,7 +895,7 @@ impl Engine {
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {
             f.check_settings(r.kind, &s, &addrs)?;
         }
-        crate::protect::check_settings(f.as_ref(), &s)?;
+        crate::protect::check_settings(f.as_ref(), &s, Some(&r.settings))?;
         self.db.write(|tx| {
             let (was, trusted): (String, bool) = tx.query_row(
                 "SELECT settings, addr_trusted FROM repos WHERE id = ?1",

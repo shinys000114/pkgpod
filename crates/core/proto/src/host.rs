@@ -159,6 +159,16 @@ pub trait Host: Send + Sync {
         let _ = (repo, key);
         false
     }
+    // Lane u (P9d): how a held change ended.
+    /// How held change `id` of repository `repo` ended without a
+    /// version, in words for `who`: rejected (by whom and why to the
+    /// repository's admins and to who uploaded it) or past its time;
+    /// none where nothing says it was (it is held still, or was
+    /// released). None by default. Blocks.
+    fn held_end(&self, repo: &pkgpod_engine::RepoInfo, id: i64, who: &dyn Who) -> Option<String> {
+        let _ = (repo, id, who);
+        None
+    }
 }
 
 /// Why a request's body was not stored ([`Host::store_body`]): the
