@@ -280,6 +280,8 @@ impl Format for Terraform {
         Ok(format!("added {what}"))
     }
 
+    /// A provider's package or a module's archive, by its metadata: none
+    /// of a leaf without it (a served tree's, whose files carry none).
     fn catalog(&self, _path: &str, entry: &Entry) -> Option<Item> {
         let Entry::Blob { meta, .. } = entry else {
             return None;
@@ -290,18 +292,31 @@ impl Format for Terraform {
                 .unwrap_or("")
                 .to_string()
         };
-        Some(if s("kind") == "provider" {
-            Item {
+        match s("kind").as_str() {
+            "provider" => Some(Item {
                 name: format!("{}/{}", s("namespace"), s("type")),
                 version: s("version"),
                 extra: format!("provider {}_{}", s("os"), s("arch")),
-            }
-        } else {
-            Item {
+            }),
+            "module" => Some(Item {
                 name: format!("{}/{}/{}", s("namespace"), s("name"), s("system")),
                 version: s("version"),
                 extra: "module".into(),
-            }
+            }),
+            _ => None,
+        }
+    }
+
+    // Lane w (P9f): what a quarantine of a package version withholds.
+    /// A provider version's sums and their signature, made beside its
+    /// packages in the served tree ([`sums_of`]): of that version, as
+    /// its packages' rows name it.
+    fn file_of(&self, path: &str, _: &Entry, _: &dyn Fn(&str) -> Option<Entry>) -> Option<Item> {
+        let (name, version) = sums_of(path)?;
+        Some(Item {
+            name,
+            version,
+            extra: "provider sums".into(),
         })
     }
 
@@ -367,6 +382,25 @@ impl Format for Terraform {
             view.put(&format!("{dir}/{KEYS}"), Entry::Value { value })?;
         }
         Ok(Some(view.finish()?))
+    }
+}
+
+/// The provider version (its name, `<namespace>/<type>`, and version, as
+/// its packages' catalog rows give them) whose sums `path` of the served
+/// tree is: `providers/<namespace>/<type>/<version>/SHA256SUMS`, or its
+/// signature, `SHA256SUMS.sig`. None for any other path.
+pub fn sums_of(path: &str) -> Option<(String, String)> {
+    match path.split('/').collect::<Vec<_>>()[..] {
+        [
+            "providers",
+            ns,
+            typ,
+            version,
+            "SHA256SUMS" | "SHA256SUMS.sig",
+        ] if !ns.is_empty() && !typ.is_empty() && !version.is_empty() => {
+            Some((format!("{ns}/{typ}"), version.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -560,5 +594,46 @@ mod tests {
             let v = provider_versions(&order);
             assert_eq!(v["versions"][0]["protocols"], json!(["5.0", "6.0"]));
         }
+    }
+
+    /// A provider version's sums and their signature are of the version
+    /// its packages' rows name; a leaf of the served tree, which carries
+    /// no metadata, has no row of its own.
+    #[test]
+    fn sums_are_of_their_provider_version() {
+        let meta = json!({"kind": "provider", "namespace": "team", "type": "hello",
+                          "version": "1.0.0", "os": "linux", "arch": "amd64"});
+        let dir = "providers/team/hello/1.0.0";
+        let zip = Entry::blob(Digest::of(b"zip"), 3, meta);
+        let row = Terraform
+            .catalog(
+                &format!(
+                    "{dir}/{}",
+                    provider_file("hello", "1.0.0", "linux", "amd64")
+                ),
+                &zip,
+            )
+            .unwrap();
+        let none = |_: &str| None;
+        let bare = Entry::blob(Digest::of(b"sums"), 4, Value::Null);
+        for f in ["SHA256SUMS", "SHA256SUMS.sig"] {
+            let it = Terraform
+                .file_of(&format!("{dir}/{f}"), &bare, &none)
+                .unwrap();
+            assert_eq!((&it.name, &it.version), (&row.name, &row.version), "{f}");
+        }
+        for p in [
+            format!("{dir}/_keys"),
+            format!("{dir}/SHA256SUMS.asc"),
+            "providers/team/hello/SHA256SUMS".to_string(),
+            "modules/team/hello/null/1.0.0.tar.gz".to_string(),
+        ] {
+            assert!(Terraform.file_of(&p, &bare, &none).is_none(), "{p}");
+        }
+        assert!(
+            Terraform
+                .catalog(&format!("{dir}/SHA256SUMS"), &bare)
+                .is_none()
+        );
     }
 }

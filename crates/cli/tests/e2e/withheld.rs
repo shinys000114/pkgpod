@@ -442,3 +442,236 @@ fn quarantined_npm_version_refused_at_its_label() {
     assert_eq!(said, json!({"error": "hello 1.0.0 is quarantined: bad"}));
     assert_eq!(anon(&s, "/js/hello/-/hello-2.0.0.tgz").status, 200);
 }
+
+// Lane w (P9f): the files made beside a withheld file go with it; a
+// files proxy's HEAD; NuGet's search; what is withheld, read again.
+
+/// A Maven pom with coordinates org.acme:hello `version`.
+fn hello_pom(version: &str) -> String {
+    format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+         <artifactId>hello</artifactId><version>{version}</version></project>"
+    )
+}
+
+/// A Maven file's checksums (made here) and its signature (uploaded
+/// beside it) go with the file: refused with a quarantined version's
+/// files (403, the signature's checksums too), and with a redacted file
+/// (410), each saying why; served again with it.
+#[test]
+fn maven_checksums_and_signature_go_with_their_file() {
+    let s = Server::start();
+    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    let pw = admin_password(&s);
+    let dir = "org/acme/hello/1.0.0";
+    let pom = hello_pom("1.0.0");
+    for (file, body) in [
+        ("hello-1.0.0.pom", pom.as_str()),
+        ("hello-1.0.0.jar", "hello jar"),
+        ("hello-1.0.0.jar.asc", "hello signature"),
+    ] {
+        let url = s.url(&format!("/mh/{dir}/{file}"));
+        let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+        assert_eq!(r.status, 201, "{file}: {}", r.body);
+    }
+    let at = |f: &str| format!("/mh/{dir}/{f}");
+    let sums = ["md5", "sha1", "sha256", "sha512"];
+    let of = |file: &str| -> Vec<String> { sums.iter().map(|x| format!("{file}.{x}")).collect() };
+    // The jar, its checksums and its signature; the signature's
+    // checksums; the pom's.
+    let mut jar = vec!["hello-1.0.0.jar".to_string(), "hello-1.0.0.jar.asc".into()];
+    jar.extend(of("hello-1.0.0.jar"));
+    let (asc, pom) = (of("hello-1.0.0.jar.asc"), of("hello-1.0.0.pom"));
+    for f in jar.iter().chain(&asc).chain(&pom) {
+        assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
+    }
+    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    for f in jar.iter().chain(&asc).chain(&pom) {
+        let r = anon(&s, &at(f));
+        assert_eq!(r.status, 403, "{f}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "org.acme:hello 1.0.0 is quarantined: bad", "{f}");
+    }
+    cli_ok(&s, "state mh org.acme:hello@1.0.0 available");
+    cli_ok(
+        &s,
+        &format!("redact mh {dir}/hello-1.0.0.jar --reason leaked"),
+    );
+    for f in &jar {
+        let r = anon(&s, &at(f));
+        assert_eq!(r.status, 410, "{f}: {}", r.body);
+        let why = r.h("x-pkgpod-why");
+        assert_eq!(why.as_deref(), Some("redacted: leaked"), "{f}");
+    }
+    for f in &pom {
+        assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
+    }
+    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    for f in jar.iter().chain(&asc) {
+        assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
+    }
+}
+
+/// A quarantined Terraform provider version's sums and their signature,
+/// made here beside its packages, are refused with them (403), and
+/// served again once it is available.
+#[test]
+fn quarantined_terraform_provider_takes_its_sums() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "tf -f terraform -s visibility=public");
+    let dir = s.dir.path().join("provider");
+    write_files(&dir, &[("terraform-provider-hello", "#!/bin/sh\n")]);
+    let zip = zip_of(&dir, &["terraform-provider-hello"]);
+    let pw = admin_password(&s);
+    let file = "terraform-provider-hello_1.0.0_linux_amd64.zip";
+    let up = s.url(&format!("/tf/upload/{file}?namespace=team"));
+    let r = send_as(Method::PUT, &up, Who::Pw("admin", &pw), zip);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let at = |f: &str| format!("/tf/providers/team/hello/1.0.0/{f}");
+    let files = [file, "SHA256SUMS", "SHA256SUMS.sig"];
+    for f in files {
+        assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
+    }
+    cli_ok(&s, "state tf team/hello@1.0.0 quarantined --reason bad");
+    for f in files {
+        let r = anon(&s, &at(f));
+        assert_eq!(r.status, 403, "{f}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "team/hello 1.0.0 is quarantined: bad", "{f}");
+    }
+    cli_ok(&s, "state tf team/hello@1.0.0 available");
+    for f in files {
+        assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
+    }
+}
+
+/// A files proxy's HEAD of a file it does not keep, where the proxy
+/// redacts a file, answers what its GET would: a redacted file evicted
+/// is refused (410, saying why), never 200; one not redacted is 200,
+/// with its length.
+#[test]
+fn files_proxy_head_of_a_redacted_file_not_kept() {
+    let (port, _) = stub_upstream_log(vec![
+        ("/a.txt".into(), b"hello upstream\n".to_vec()),
+        ("/b.txt".into(), b"acme upstream\n".to_vec()),
+    ]);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+        ),
+    );
+    assert_eq!(anon(&s, "/fp/a.txt").status, 200);
+    cli_ok(&s, "redact fp a.txt --reason leaked");
+    cli_ok(&s, "cache fp evict a.txt");
+    let head = |p: &str| send_as(Method::HEAD, &s.url(p), Who::Anon, "");
+    let r = head("/fp/a.txt");
+    assert_eq!(r.status, 410, "{:?}", r.headers);
+    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("redacted: leaked"));
+    let r = head("/fp/b.txt");
+    assert_eq!(r.status, 200, "{:?}", r.headers);
+    assert_eq!(r.h("content-length").as_deref(), Some("14"));
+    assert_eq!(anon(&s, "/fp/a.txt").status, 410);
+}
+
+/// NuGet's search lists no version hidden or quarantined: a package's
+/// newest version left is the one it shows, and a package with none
+/// left is not listed.
+#[test]
+fn nuget_search_leaves_out_hidden_versions() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ng -f nuget -s visibility=public");
+    for v in ["1.0.0", "1.1.0"] {
+        let dir = s.dir.path().join(format!("pk-{v}"));
+        let nuspec = format!(
+            "<?xml version=\"1.0\"?><package><metadata><id>Hello.Pk</id>\
+             <version>{v}</version><authors>t</authors><description>hello</description>\
+             </metadata></package>"
+        );
+        write_files(&dir, &[("Hello.Pk.nuspec", &nuspec)]);
+        let pkg = s.dir.path().join(format!("hello.pk.{v}.nupkg"));
+        std::fs::write(&pkg, zip_of(&dir, &["."])).unwrap();
+        s.cli(&["upload", "ng", pkg.to_str().unwrap()]).unwrap();
+    }
+    let search = || -> Value { serde_json::from_str(&anon(&s, "/ng/query?q=hello").body).unwrap() };
+    let listed = |v: &Value| -> (String, Vec<String>) {
+        let d = &v["data"][0];
+        let vs = d["versions"].as_array().unwrap();
+        let vs = vs
+            .iter()
+            .map(|x| x["version"].as_str().unwrap().to_string());
+        (d["version"].as_str().unwrap().to_string(), vs.collect())
+    };
+    let all = search();
+    assert_eq!(
+        listed(&all),
+        ("1.1.0".into(), vec!["1.0.0".into(), "1.1.0".into()])
+    );
+    cli_ok(&s, "state ng Hello.Pk@1.1.0 hidden --reason old");
+    assert_eq!(listed(&search()), ("1.0.0".into(), vec!["1.0.0".into()]));
+    cli_ok(&s, "state ng Hello.Pk@1.0.0 quarantined --reason bad");
+    let none = search();
+    assert_eq!((&none["totalHits"], &none["data"]), (&json!(0), &json!([])));
+}
+
+/// What a hosted repository withholds is read again as it changes: a
+/// state set is seen by the next request, and so is a version that
+/// retention lets go. An orig tarball two revisions of a source package
+/// share is served while the one not quarantined has it in any version
+/// kept, and refused once none does.
+#[test]
+fn withheld_follows_states_and_versions_kept() {
+    if !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "src -s visibility=public");
+    let dist = [
+        "op",
+        "src",
+        "dist-set",
+        "name=noble",
+        "components=main",
+        "-y",
+    ];
+    s.cli(&dist).unwrap();
+    let root = s.dir.path().join("work");
+    let orig: &[u8] = b"upstream source, version 1.0\n";
+    for rev in ["1", "2"] {
+        let debian = format!("hello_1.0-{rev}.debian.tar.xz");
+        let packaging = format!("packaging, revision {rev}\n");
+        let parts = [
+            ("hello_1.0.orig.tar.gz", orig),
+            (debian.as_str(), packaging.as_bytes()),
+        ];
+        let dsc = write_source(&root.join(rev), &format!("1.0-{rev}"), &parts);
+        s.cli(&["upload", "src", dsc.to_str().unwrap()]).unwrap();
+    }
+    let pool = |f: &str| anon(&s, &format!("/src/pool/main/h/hello/{f}"));
+    let (dsc, tar) = ("hello_1.0-1.dsc", "hello_1.0.orig.tar.gz");
+    assert_eq!(pool(dsc).status, 200);
+    cli_ok(&s, "state src hello@1.0-1 quarantined --reason bad");
+    assert_eq!(pool(dsc).status, 403);
+    assert_eq!(pool(tar).status, 200, "1.0-2 has it too");
+    cli_ok(&s, "rm src dists/noble/main/hello_1.0-2_source -y");
+    assert_eq!(pool(tar).status, 200, "a version kept has 1.0-2 still");
+    cli_ok(&s, "repo set src -s keep_versions=0 -s keep_days=0");
+    cli_ok(&s, "gc");
+    let r = pool(tar);
+    assert_eq!(r.status, 403, "{}", r.body);
+    let why = r.h("x-pkgpod-why").unwrap_or_default();
+    assert_eq!(why, "hello 1.0-1 is quarantined: bad");
+    cli_ok(&s, "state src hello@1.0-1 available");
+    for f in [dsc, tar] {
+        assert_eq!(pool(f).status, 200, "{f}");
+    }
+}

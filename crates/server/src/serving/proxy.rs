@@ -1344,7 +1344,9 @@ pub fn row_json(r: &CacheRow) -> Value {
 /// while it is kept, by the one fetch that every client asking for it
 /// meanwhile follows and that one leaving does not end, so a large
 /// image does not keep the client waiting until it is all here. A HEAD
-/// of a file not kept asks the upstream's HEAD alone.
+/// of a file not kept asks the upstream's HEAD alone, unless the proxy
+/// redacts a file: then it is answered as its GET is (the file fetched,
+/// kept and checked), so one redacted is refused, never told of.
 async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
     let up = match Upstream::of(&app, &r).await {
@@ -1367,10 +1369,12 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         Err(e) => return e.answer(&r.name),
     };
     // A HEAD of a file not kept: what the upstream's HEAD says of it,
-    // nothing fetched, nothing kept. A kept file's is answered as its
-    // GET is, from what is kept.
+    // nothing fetched, nothing kept; but where the proxy redacts a file,
+    // what its GET would say (a redacted file evicted is refused, 410).
+    // A kept file's is answered as its GET is, from what is kept.
     let kept = have.as_ref().is_some_and(|h| h.kind == CacheKind::File);
-    let key = match head && !kept {
+    let head_only = head && !kept && !crate::serving::withheld::redacts_any(&app, &r).await;
+    let key = match head_only {
         true => Key::head(r.id, up.generation, a.path.clone()),
         false => Key::get(r.id, up.generation, a.path.clone()),
     };
@@ -1388,9 +1392,9 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     .await
     {
         Answer::Fresh(row) | Answer::Stale(row) => files_kept(&app, &r, &a, row, req).await,
-        Answer::Stream(f) if head && !kept => files_head(&f),
-        // A kept file's HEAD, changed upstream: answered once it is kept
-        // again.
+        Answer::Stream(f) if head_only => files_head(&f),
+        // A kept file's HEAD, changed upstream, or one not kept where the
+        // proxy redacts a file: answered once it is kept (and checked).
         Answer::Stream(f) if head => match whole(&a, f).await {
             Ok(row) => files_kept(&app, &r, &a, row, req).await,
             Err(e) => e.answer(&r.name),

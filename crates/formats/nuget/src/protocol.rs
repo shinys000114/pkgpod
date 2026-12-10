@@ -335,6 +335,9 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
     let Some(v) = a.version.clone() else {
         return reply(StatusCode::OK, json!({"totalHits": 0, "data": []}));
     };
+    // Lane w (P9f): the versions hidden or quarantined are not listed,
+    // as the indexes leave them out.
+    let hidden = hidden(app, a).await;
     let app2 = app.clone();
     let mut by: BTreeMap<String, Vec<(String, Entry)>> = BTreeMap::new();
     let leaves = tokio::task::spawn_blocking(move || {
@@ -361,6 +364,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
         let vs: Vec<Kept> = versions(&leaves)
             .into_iter()
             .filter(|k| k.listed() && (pre || !k.version.contains('-')))
+            .filter(|k| !hidden.hides(&k.id, &k.version))
             .collect();
         let Some(top) = vs.last() else {
             continue;

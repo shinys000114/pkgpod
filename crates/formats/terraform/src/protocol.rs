@@ -303,6 +303,20 @@ pub async fn read(
             };
             match found {
                 Some(Entry::Blob { sha256, .. }) if !rel.iter().any(|x| x.starts_with('_')) => {
+                    // A provider version's sums, made beside its
+                    // packages: refused with them, as files of that
+                    // version (the packages are, by their blobs).
+                    if let Some((n, ver)) = crate::sums_of(&rel.join("/")) {
+                        let (app2, r2) = (app.clone(), repo.clone());
+                        let no = tokio::task::spawn_blocking(move || {
+                            app2.withheld(&r2, Some(&sha256), Some((&n, &ver)))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Some(failed(Failed::default())));
+                        if let Some(no) = no {
+                            return no;
+                        }
+                    }
                     let name = rel.last().cloned().unwrap_or_default();
                     app.serve_counted(repo, "", repo.store().path(&sha256), sha256, &name, req)
                         .await

@@ -176,7 +176,7 @@ A package version's **state** is one of:
 | --- | --- |
 | `available` | Everything (the default). |
 | `hidden` | Left out of the indexes clients pick versions from; its files are downloaded still by their addresses, as a yanked version's are. |
-| `quarantined` | Left out of the indexes, and its files refused (403, with the reason in the body and in `X-Pkgpod-Why`) in every version kept (`@<n>/`, labels, share links, exports), with the files served beside them (a wheel's `.metadata`, a NuGet `.nuspec`, a source package's tarballs, a Maven artifact's jar). |
+| `quarantined` | Left out of the indexes, and its files refused (403, with the reason in the body and in `X-Pkgpod-Why`) in every version kept (`@<n>/`, labels, share links, exports), with the files served beside them (a wheel's `.metadata`, a NuGet `.nuspec`, a source package's tarballs, a Maven artifact's jar, its checksums and its `.asc` signature, a Terraform provider version's `SHA256SUMS` and its signature). |
 
 ```sh
 pkgpod state js hello@1.0.0 quarantined --reason "a bad build"
@@ -195,9 +195,11 @@ its normalized name).
 
 A **redacted** file (a package that holds a secret, say) answers 410
 Gone, with why, at every address of the repository: the current
-version, older ones (`@<n>/`), labels and groups that read it. Its
-admins still download it to look at it, and serve it again when it is
-fixed or was a false alarm:
+version, older ones (`@<n>/`), labels and groups that read it, and so
+do the files served beside it that hold what it holds or are made from
+it (a wheel's `.metadata`; a Maven file's checksums and its `.asc`
+signature). Its admins still download it to look at it, and serve it
+again when it is fixed or was a false alarm:
 
 ```sh
 pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"

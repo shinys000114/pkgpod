@@ -498,6 +498,8 @@ impl Format for Maven {
         Some(format!("{}:{}", c.group, c.artifact))
     }
 
+    /// A pom, by its metadata: none of a leaf without it (a served
+    /// tree's, whose files carry none).
     fn catalog(&self, path: &str, entry: &Entry) -> Option<Item> {
         if !path.ends_with(".pom") {
             return None;
@@ -511,6 +513,9 @@ impl Format for Maven {
                 .unwrap_or("")
                 .to_string()
         };
+        if s("group").is_empty() || s("artifact").is_empty() {
+            return None;
+        }
         let c = coord(path).ok()?;
         let version = snapshot_file(&c).map_or(s("version"), |x| x.0);
         Some(Item {
@@ -520,10 +525,29 @@ impl Format for Maven {
         })
     }
 
+    // Lane w (P9f): a file's checksums and signature go with it.
+    /// A file's checksums, made here ([`SUMS`]), and its signature (a
+    /// `.asc` uploaded beside it): they are served beside it and made
+    /// from it, so a redaction of the file covers them. A signature's
+    /// are its checksums alone; none are beside a checksum.
+    fn beside(&self, path: &str) -> Vec<String> {
+        let file = path.rsplit('/').next().unwrap_or("");
+        let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
+        if file.is_empty() || SUMS.contains(&ext) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = SUMS.iter().map(|x| format!("{path}.{x}")).collect();
+        if ext != "asc" {
+            out.push(format!("{path}.asc"));
+        }
+        out
+    }
+
     // Lane w (P9e): what a quarantine of a package version withholds.
     /// An artifact's file that is not its pom (its jar, sources, a
-    /// signature), of the version its pom's row names: its coordinates,
-    /// as its path says them (as its metadata does).
+    /// signature, and the checksums made beside each in the served
+    /// tree), of the version its pom's row names: its coordinates, as
+    /// its path says them (as its metadata does).
     fn file_of(&self, path: &str, _: &Entry, _: &dyn Fn(&str) -> Option<Entry>) -> Option<Item> {
         let c = coord(path).ok()?;
         let version = snapshot_file(&c).map_or_else(|| c.version.clone(), |x| x.0);
@@ -830,5 +854,34 @@ mod tests {
             .unwrap();
         assert_eq!(of(jar), Some((row.name, row.version)));
         assert_eq!(of("org/acme/hello/maven-metadata.xml"), None);
+        // The checksums made beside them, and a signature's.
+        for f in [
+            "hello-1.0.0.jar.sha1",
+            "hello-1.0.0.pom.md5",
+            "hello-1.0.0.jar.asc.sha512",
+        ] {
+            assert_eq!(of(&format!("org/acme/hello/1.0.0/{f}")), release, "{f}");
+        }
+        assert_eq!(of("org/acme/hello/maven-metadata.xml.sha1"), None);
+        // A pom of the served tree has no metadata: no row of its own.
+        let bare = Entry::blob(Digest::of(b"pom"), 3, Value::Null);
+        assert!(Maven.catalog(pom, &bare).is_none());
+    }
+
+    /// A file's checksums and signature are beside it (a redaction of it
+    /// covers them); none are beside a checksum, and a signature has its
+    /// own checksums alone.
+    #[test]
+    fn checksums_and_signature_are_beside_their_file() {
+        let jar = "org/acme/hello/1.0.0/hello-1.0.0.jar";
+        let beside = Maven.beside(jar);
+        for x in ["md5", "sha1", "sha256", "sha512", "asc"] {
+            assert!(beside.contains(&format!("{jar}.{x}")), "{x}: {beside:?}");
+        }
+        assert_eq!(beside.len(), 5);
+        let asc = Maven.beside(&format!("{jar}.asc"));
+        assert_eq!(asc.len(), 4);
+        assert!(asc.iter().all(|p| p.starts_with(&format!("{jar}.asc."))));
+        assert!(Maven.beside(&format!("{jar}.sha1")).is_empty());
     }
 }
