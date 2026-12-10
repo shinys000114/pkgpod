@@ -260,7 +260,9 @@ format:
   repository's admins: `[{"pattern": "acme-*", "role": "admin"}]` (a
   `*` at the end matches the rest). Once a name has a version, whoever
   may write publishes the next ones. The setting is a JSON list, set in
-  the console's settings or through the API:
+  the console's settings, with `pkgpod repo set` (a value that is a
+  JSON list or object is sent as one: `publish_rules=[]` clears it) or
+  through the API:
 
 ```sh
 curl -u alice -X PATCH https://pkg.example.org:8090/api/v1/repos/js \
@@ -272,8 +274,9 @@ A repository of a format without package names refuses `publish_rules`
 set to anything but an empty list; rules it has from before (an
 import) are left as they are, a change of its other settings saved,
 and `pkgpod repo show` and `repo set` warn that they do nothing until
-they are cleared, in the console or with `{"settings":
-{"publish_rules": []}}` through the API. A group keeps the names its
+they are cleared, in the console, with `pkgpod repo set <repo>
+publish_rules=[]` or with `{"settings": {"publish_rules": []}}`
+through the API. A group keeps the names its
 hosted members hold from its proxies too ([Names a group
 keeps](README.md#names-a-group-keeps)).
 

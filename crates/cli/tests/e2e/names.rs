@@ -82,4 +82,16 @@ fn publish_rules_kept_where_a_format_has_no_names() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert!(v.get("warnings").is_none(), "{v}");
     assert!(s.json(&["repo", "show", "docs"]).get("warnings").is_none());
+    // As the warning says, with the CLI: its [] is a list, not text.
+    sql(
+        &s,
+        r#"UPDATE repos SET settings = json_set(settings, '$.publish_rules',
+             json('[{"pattern": "acme-*", "role": "admin"}]')) WHERE name = 'docs'"#,
+    );
+    assert!(cli_ok(&s, "repo set docs visibility=private").contains("publish_rules=[]"));
+    let out = cli_ok(&s, "repo set docs publish_rules=[]");
+    assert!(!out.contains("warning"), "{out}");
+    let v = s.json(&["repo", "show", "docs"]);
+    assert_eq!(v["settings"]["publish_rules"], json!([]), "{v}");
+    assert!(v.get("warnings").is_none(), "{v}");
 }

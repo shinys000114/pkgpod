@@ -125,7 +125,8 @@ pub enum RepoTokenCmd {
         /// Its name, the repository's once.
         name: String,
         /// How long it works, as 90m, 12h, 30d (or seconds); default:
-        /// until it is revoked.
+        /// until it is revoked. It stops when the token that makes it
+        /// does, at the latest (a login's, pkgpod login).
         #[arg(long, value_parser = share_life)]
         expires: Option<i64>,
     },
@@ -658,6 +659,21 @@ fn kv(pairs: &[String]) -> Result<Value, CliError> {
         m.insert(k.to_string(), Value::String(v.to_string()));
     }
     Ok(Value::Object(m))
+}
+
+/// Settings as [`kv`] gives them, a value that is a JSON list or object
+/// (`publish_rules=[]`, `cooldown_exempt=["acme-*"]`) sent as JSON.
+fn settings_kv(pairs: &[String]) -> Result<Value, CliError> {
+    let mut m = kv(pairs)?;
+    for v in m.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+        let t = v.as_str().unwrap_or_default().trim();
+        if t.starts_with(['[', '{'])
+            && let Ok(j @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str(t)
+        {
+            *v = j;
+        }
+    }
+    Ok(m)
 }
 
 fn query(pairs: &[String]) -> Result<String, CliError> {
@@ -3764,7 +3780,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
         } => {
             let v = c.post(
                 "/api/v1/repos",
-                &json!({"name": name, "format": format, "kind": kind, "storage": storage, "settings": kv(&settings)?}),
+                &json!({"name": name, "format": format, "kind": kind, "storage": storage, "settings": settings_kv(&settings)?}),
             )?;
             x.print(&v, |v| {
                 println!(
@@ -3788,7 +3804,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                     "nothing to change: give settings as KEY=VALUE (see pkgpod repo show {name})"
                 )));
             }
-            let mut body = json!({"settings": kv(&settings)?});
+            let mut body = json!({"settings": settings_kv(&settings)?});
             if trust_address {
                 body["trust_address"] = json!(true);
             }
