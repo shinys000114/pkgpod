@@ -119,7 +119,9 @@ pub(crate) struct StateSet {
 /// Sets a package version's state (`available`: none); a hosted
 /// repository whose state changed is published again. A proxy's
 /// version its cooldown holds back, made available, is opened early
-/// ([`crate::serving::cooldown::open_early`]).
+/// ([`crate::serving::cooldown::open_early`]). A step after the state
+/// is set that fails (the publish, the opening) leaves it set, audited
+/// and told, and the answer says what failed and how to finish it.
 pub(crate) async fn state_set(
     State(app): St,
     Who(c): Who,
@@ -143,8 +145,27 @@ pub(crate) async fn state_set(
             .set_state(r.id, &name, &version, state, reason, c.name())?;
         // Lane x (P9c): opened before its cooldown ends, said in the
         // audit row's reason.
+        let mut open_failed = None;
         let opened = match (state, r.kind) {
-            (None, Kind::Proxy) => crate::serving::cooldown::open_early(app, &r, &name, &version)?,
+            (None, Kind::Proxy) => {
+                match crate::serving::cooldown::open_early(app, &r, &name, &version) {
+                    Ok(at) => at,
+                    // Its state is gone already: said, as a publish
+                    // that fails is.
+                    Err(e) if changed => {
+                        tracing::error!(
+                            "{}: {name} {version} available, then opening its cooldown failed: {e}",
+                            r.name
+                        );
+                        open_failed = Some(format!(
+                            "{name} {version} is available, but its cooldown was not opened ({}): make it available again",
+                            e.told()
+                        ));
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             _ => None,
         };
         let changed = changed || opened.is_some();
@@ -208,6 +229,9 @@ pub(crate) async fn state_set(
         });
         if let Some(f) = failed {
             out["republish_failed"] = json!(f);
+        }
+        if let Some(f) = open_failed {
+            out["open_failed"] = json!(f);
         }
         Ok(Json(out))
     })

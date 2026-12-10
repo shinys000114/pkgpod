@@ -3381,6 +3381,10 @@ fn state_cmd(
         if let Some(f) = v["republish_failed"].as_str() {
             eprintln!("warning: {f}");
         }
+        // Lane g (P9f).
+        if let Some(f) = v["open_failed"].as_str() {
+            eprintln!("warning: {f}");
+        }
     });
     Ok(())
 }

@@ -2838,6 +2838,8 @@ fn ops() -> Vec<Op> {
                 ("published", nullable("integer", "The version published again for it, if one was.")),
                 ("republish_failed", text("Where publishing it again failed: what happened (the state is set; a republish of the repository finishes it).")),
                 ("opened_early", text_bool("A proxy's version its cooldown held back, made available: opened now.")),
+                // Lane g (P9f).
+                ("open_failed", text("Where opening a proxy's version early failed after its state was taken off: what happened (it is available; its cooldown holds it until it is made available again).")),
             ], &["name", "version", "state", "changed", "published"])),
         op("get", "/api/v1/repos/{repo}/redactions", "redactions", "The redacted blobs of a hosted repository or a proxy (repository admin), the latest first: each answers 410 at every address of the repository, with why (X-Pkgpod-Why); garbage collection keeps it.")
             .reply(200, "The redactions.", array(lane_s_redaction())),

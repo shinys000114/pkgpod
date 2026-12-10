@@ -1375,6 +1375,78 @@ fn state_set_stays_when_its_republish_fails() {
     );
 }
 
+/// A proxy's version hidden and held back by its cooldown, made
+/// available where opening its cooldown fails: its state is gone as
+/// the answer says, with what failed in words that name nothing of the
+/// server and how to finish it, and the audit has it; made available
+/// again, it is opened early.
+#[test]
+fn state_available_says_when_opening_its_cooldown_fails() {
+    let fresh = pkgpod_base_now() - 86_400;
+    let (port, _) = stub_upstream_at(|port| {
+        let mut versions = serde_json::Map::new();
+        let mut files = Vec::new();
+        for v in ["1.0.0", "2.0.0"] {
+            let tgz = format!("http://127.0.0.1:{port}/hello/-/hello-{v}.tgz");
+            versions.insert(
+                v.into(),
+                json!({"name": "hello", "version": v, "dist": {"tarball": tgz}}),
+            );
+            let body = format!("hello {v}").into_bytes();
+            files.push((format!("/hello/-/hello-{v}.tgz"), body));
+        }
+        let doc = json!({
+            "name": "hello",
+            "versions": versions,
+            "time": {
+                "1.0.0": "2020-01-01T00:00:00.000Z",
+                "2.0.0": utc(fresh, "%Y-%m-%dT%H:%M:%S.000Z"),
+            },
+            "dist-tags": {"latest": "2.0.0"},
+        });
+        files.push(("/hello".into(), doc.to_string().into_bytes()));
+        files
+    });
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=30"
+        ),
+    );
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
+    cli_ok(&s, "state np hello@2.0.0 hidden");
+    sql(
+        &s,
+        "CREATE TRIGGER no_open BEFORE UPDATE ON first_seen
+         BEGIN SELECT RAISE(ABORT, 'the disk at /srv/data is on fire'); END",
+    );
+    let v = s.json(&["state", "np", "hello@2.0.0", "available"]);
+    let said = (&v["state"], &v["changed"], &v["opened_early"]);
+    assert_eq!(
+        said,
+        (&json!("available"), &json!(true), &json!(false)),
+        "{v}"
+    );
+    let failed = v["open_failed"].as_str().unwrap_or("");
+    let first = "hello 2.0.0 is available, but its cooldown was not opened (";
+    assert!(failed.starts_with(first), "{v}");
+    assert!(failed.ends_with("): make it available again"), "{v}");
+    assert!(!failed.contains("/srv/data"), "{v}");
+    assert_eq!(s.json(&["state", "np"]), json!([]));
+    let rows = audited_rows(&s, "np", "state");
+    assert!(
+        rows.iter().any(|r| r == "hello 2.0.0 available"),
+        "{rows:?}"
+    );
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
+    sql(&s, "DROP TRIGGER no_open");
+    let out = cli_ok(&s, "state np hello@2.0.0 available");
+    assert!(out.contains("(opened before its cooldown ended)"), "{out}");
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0", "2.0.0"]);
+}
+
 /// A promotion takes nothing its source does not serve: a .deb
 /// redacted there and one of a version quarantined there are refused
 /// (409), each named, and nothing is promoted. A hotfix that pulls
