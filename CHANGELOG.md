@@ -978,7 +978,17 @@ Supply chain:
   Cooldown, for its admins, without the settings its format ignores;
   Server → Hooks lists, adds, changes, tests and removes hooks; Scan
   for secrets, from a repository's ⋮ menu, ends on a job page with
-  Redact… for each file and Redact all….
+  Redact… for each file and Redact all…. Package pages say why a version is
+  not served (from explain; who and why, and Review it for a held
+  change, to admins), and Make available… on a proxy opens a version
+  its cooldown holds back early. Repository admins make (shown once),
+  list and revoke repository tokens and share links under Settings,
+  Who can use it, and People lists repository tokens for server
+  admins; Share… on a file's row (Browse, package Files) makes a link.
+  Browse shows Redacted or Quarantined instead of Download (Download
+  for a look, to admins), the Versions tab shows its admins what the
+  checks warned of and what hooks noted, and the Upload drawer says
+  when an upload is held for review, linking to its page.
 
 Operations:
 
