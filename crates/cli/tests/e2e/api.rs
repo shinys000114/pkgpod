@@ -1146,6 +1146,23 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.get("/api/v1/repos/js/explain?name=hello-api&version=1.0.0");
     assert_eq!(v["about"][0]["kind"], "claimed", "{v}");
     assert_eq!(v["versions"][0]["reasons"][0]["kind"], "not_here", "{v}");
+    // Lane x (P9c): a share link to a file.
+    a.ok(
+        "post",
+        repos,
+        Some(json!({"name": "sh", "format": "files"})),
+        201,
+    );
+    let r = a.c.put(s.url("/sh/a.txt"));
+    let r = r.basic_auth("admin", Some(&a.admin)).body("hello\n");
+    assert_eq!(r.send().unwrap().status().as_u16(), 201);
+    let link = json!({"path": "a.txt", "max_uses": 1, "note": "hello"});
+    let v = a.ok("post", "/api/v1/repos/sh/share", Some(link), 201);
+    assert!(v["token"].is_string(), "{v}");
+    let listed = a.get("/api/v1/repos/sh/share");
+    assert_eq!(listed[0]["path"], "a.txt", "{listed}");
+    let gone = format!("/api/v1/repos/sh/share/{}", v["id"]);
+    a.ok("delete", &gone, None, 204);
 
     // Every route was called.
     if tools {

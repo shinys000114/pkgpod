@@ -3097,6 +3097,95 @@ pub fn run(
             let v = c.get(&at)?;
             x.print(&v, |v| print_explained(v, 0));
         }
+        Cmd::Share(a) => share_cmd(c, &x, a)?,
+    }
+    Ok(())
+}
+
+/// `pkgpod share`'s life of a link (`--expires`): seconds, or a number
+/// of minutes, hours or days (90m, 12h, 7d).
+pub(crate) fn share_life(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    let (n, unit) = match t.char_indices().last() {
+        Some((i, c @ ('s' | 'm' | 'h' | 'd'))) => (&t[..i], c),
+        _ => (t, 's'),
+    };
+    let n: i64 = n
+        .parse()
+        .map_err(|_| format!("{s}: a number of seconds, or as 90m, 12h, 7d"))?;
+    let k = match unit {
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        _ => 1,
+    };
+    n.checked_mul(k).ok_or_else(|| format!("{s}: too long"))
+}
+
+/// `pkgpod share`.
+fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareArgs) -> Result<(), CliError> {
+    let at = |repo: &str| format!("/api/v1/repos/{}/share", enc(repo));
+    let uses = |v: &Value| match v["max_uses"].as_i64() {
+        Some(m) => format!("{}/{m}", v["uses"]),
+        None => format!("{}", v["uses"]),
+    };
+    match a.cmd {
+        Some(crate::ShareCmd::List { repo }) => {
+            let v = c.get(&at(&repo))?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "ID".into(),
+                    "PATH".into(),
+                    "EXPIRES".into(),
+                    "USES".into(),
+                    "BY".into(),
+                    "NOTE".into(),
+                ]];
+                for l in v.as_array().into_iter().flatten() {
+                    let ends = match l["works"].as_bool() {
+                        Some(true) => when(l["expires"].as_i64()),
+                        _ => format!("{} (no more)", when(l["expires"].as_i64())),
+                    };
+                    rows.push(vec![
+                        l["id"].to_string(),
+                        s(&l["path"]),
+                        ends,
+                        uses(l),
+                        s(&l["actor"]),
+                        s(&l["note"]),
+                    ]);
+                }
+                table(rows);
+            });
+        }
+        Some(crate::ShareCmd::Revoke { repo, id }) => {
+            c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
+            if !x.json {
+                println!("share link {id} of {repo} revoked");
+            }
+        }
+        None => {
+            let (repo, path) = (a.repo.unwrap_or_default(), a.path.unwrap_or_default());
+            let mut body = json!({"path": path, "expires_in": a.expires, "note": a.note});
+            if let Some(n) = a.uses {
+                body["max_uses"] = json!(n);
+            }
+            let v = c.post(&at(&repo), &body)?;
+            x.print(&v, |v| {
+                println!("{}", s(&v["url"]));
+                let most = match v["max_uses"].as_i64() {
+                    Some(m) => format!(", {m} download(s) at most"),
+                    None => String::new(),
+                };
+                eprintln!(
+                    "share link {} to {}/{}: until {}{most}; its address is shown once",
+                    v["id"],
+                    repo,
+                    s(&v["path"]),
+                    when(v["expires"].as_i64())
+                );
+            });
+        }
     }
     Ok(())
 }

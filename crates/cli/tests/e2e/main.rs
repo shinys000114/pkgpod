@@ -48,6 +48,7 @@ mod pypi;
 mod rights;
 mod server;
 mod serving;
+mod share;
 mod supply;
 mod supply_clients;
 mod swift;

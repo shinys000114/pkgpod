@@ -30,6 +30,7 @@ pub mod openapi;
 pub(crate) mod places;
 pub(crate) mod rotation;
 pub mod secrets;
+pub(crate) mod share;
 pub(crate) mod states;
 pub(crate) mod storages;
 pub mod teams;
@@ -991,6 +992,15 @@ pub fn router() -> Router<Arc<App>> {
         )
         // Lane x (P9c): explain.
         .route("/api/v1/repos/{repo}/explain", get(explain::explain))
+        // Lane x (P9c): share links.
+        .route(
+            "/api/v1/repos/{repo}/share",
+            get(share::share_list).post(share::share_create),
+        )
+        .route(
+            "/api/v1/repos/{repo}/share/{id}",
+            delete(share::share_revoke),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

@@ -28,6 +28,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/cli/install.sh",
             axum::routing::get(crate::ops::cli_dl::install_script),
         )
+        // A file a share link names, to whoever has the link (no login).
+        .route(
+            "/share/{token}",
+            axum::routing::get(crate::api::share::share_get),
+        )
         .merge(crate::console::router())
         .fallback(crate::console::not_found)
         // An API path's refusals not made by the API's handlers (an

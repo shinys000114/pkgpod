@@ -2281,6 +2281,8 @@ fn schemas() -> Value {
         ),
         // Lane x (P9c).
         ("Explanation", lane_x_explanation()),
+        ("ShareCreate", lane_x_share_create()),
+        ("ShareLink", lane_x_share_link()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2869,7 +2871,80 @@ fn ops() -> Vec<Op> {
             .query_required("name", "The package's name, as its clients name it.")
             .query("version", string(), "One version (default: every version the repository knows of).")
             .reply(200, "Why.", sref("Explanation")),
+        // Lane x (P9c): share links.
+        op("post", "/api/v1/repos/{repo}/share", "share_create", "Make a share link to one file of the repository (a writer of it: a hosted repository, or a mirror that keeps versions): whoever has its address downloads that file at GET /share/<token> on this listener, without logging in, until it expires and at most max_uses times. Its path is a file of the current version, read when the link is used, or of version n (@<n>/<path>). The token is answered once; only its sha256 is kept. Audited (kind share).")
+            .body("ShareCreate")
+            .reply(201, "The link, its token and address once.", sref("ShareLink")),
+        op("get", "/api/v1/repos/{repo}/share", "share_list", "The repository's share links, the oldest first (a writer of it); none's token.")
+            .reply(200, "The links.", array(sref("ShareLink"))),
+        op("delete", "/api/v1/repos/{repo}/share/{id}", "share_revoke", "Revoke a share link (a writer of the repository): its address answers 404 from now on. Audited (kind share).")
+            .empty(204, "Revoked."),
     ]
+}
+
+/// A share link asked for (lane x).
+fn lane_x_share_create() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "path",
+                text("A file's path in the current version, or @<n>/<path> in version n."),
+            ),
+            (
+                "expires_in",
+                json!({"type": "integer", "minimum": 3600, "maximum": 2592000, "default": 604800,
+                       "description": "Seconds the link works for: an hour to 30 days."}),
+            ),
+            (
+                "max_uses",
+                json!({"type": ["integer", "null"], "minimum": 1,
+                       "description": "Downloads it answers at most; null: not counted."}),
+            ),
+            ("note", text("What it is for (500 characters at most).")),
+        ],
+        &["path"],
+    )
+}
+
+/// A share link (lane x): its token and address only when made.
+fn lane_x_share_link() -> Value {
+    object(
+        "",
+        vec![
+            ("id", integer()),
+            (
+                "token",
+                text("The link's secret: answered once, when it is made."),
+            ),
+            (
+                "url",
+                text(
+                    "Its address, the console's (console_url, else the address the request was sent to); answered once.",
+                ),
+            ),
+            ("path", text("The file, as the link keeps it.")),
+            ("expires", text_int("When it stops working (unix seconds).")),
+            (
+                "max_uses",
+                nullable(
+                    "integer",
+                    "Downloads it answers at most; null: not counted.",
+                ),
+            ),
+            ("uses", text_int("Downloads answered (200) so far.")),
+            ("actor", text("Who made it.")),
+            ("created", integer()),
+            ("note", string()),
+            (
+                "works",
+                text_bool("Whether it works now: not expired, a use left."),
+            ),
+        ],
+        &[
+            "id", "path", "expires", "max_uses", "uses", "actor", "created", "note", "works",
+        ],
+    )
 }
 
 /// Why a repository does not serve a package's versions (lane x).
@@ -3051,6 +3126,7 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
         "id" if path.starts_with("/api/v1/tokens/") => (integer(), "Token id."),
         "id" if path.starts_with("/api/v1/webhooks/") => (integer(), "Delivery id."),
         "id" if path.contains("/held/") => (integer(), "Held change id."),
+        "id" if path.contains("/share/") => (integer(), "Share link id."),
         "path" if path.contains("/held/") => (
             string(),
             "The file's path in the change, its slashes as %2F.",
