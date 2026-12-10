@@ -29,6 +29,8 @@
 //! An OCI proxy has no cooldown, but its first sights of an image's
 //! tags are recorded as it keeps their manifests: a name a proxy saw
 //! upstream first is not published here unclaimed (as any format's).
+//! So a go module's, cooldown or none, once a proxy served a file of one
+//! of its versions, its list read or not ([`saw_pinned`]).
 //!
 //! A repository admin opens a version before its cooldown ends by making
 //! it available (`pkgpod state REPO NAME@VERSION available`,
@@ -137,6 +139,57 @@ impl Cooldown {
 /// Blocks.
 pub(crate) fn saw(app: &App, r: &RepoInfo, row: &CacheRow) {
     let _ = record(app, r, row);
+}
+
+/// The packages proxies saw by a file of a version alone, each written
+/// as seen once ([`saw_pinned`]): by the repository's id and the
+/// package's key.
+#[derive(Default)]
+pub(crate) struct Pinned(std::sync::Mutex<std::collections::HashSet<(i64, String)>>);
+
+/// Packages [`Pinned`] keeps at most: past that, it forgets them all.
+const PINNED_KEPT: usize = 4096;
+
+impl Pinned {
+    fn has(&self, at: &(i64, String)) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(at)
+    }
+
+    fn keep(&self, at: (i64, String)) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= PINNED_KEPT {
+            m.clear();
+        }
+        m.insert(at);
+    }
+}
+
+/// Records that go proxy `r` saw module `name` upstream, as it serves
+/// a file of one of its versions (`.info`, `.mod`, `.zip`: what go asks
+/// for of a version go.mod pins, its list not read): the name alone
+/// where none of its sights is written
+/// ([`pkgpod_engine::Engine::saw_name`]), which dates no version (a
+/// cooldown reads the module's list itself). So a hosted repository
+/// publishes a module fetched upstream first only once it claims it.
+/// Asks its upstream nothing; written once a name, what is written
+/// kept ([`Pinned`]). Logged where it fails. Blocks on a name not kept.
+pub(crate) async fn saw_pinned(app: &std::sync::Arc<App>, r: &RepoInfo, name: &str) {
+    if r.format != "go" {
+        return;
+    }
+    let at = (r.id, key_of(app, r, name));
+    if app.pinned.has(&at) {
+        return;
+    }
+    let (app, repo) = (app.clone(), r.name.clone());
+    let _ = tokio::task::spawn_blocking(move || match app.engine.saw_name(at.0, &at.1) {
+        Ok(_) => app.pinned.keep(at),
+        Err(e) => tracing::warn!("{repo}: the first sight of {}: {e}", at.1),
+    })
+    .await;
 }
 
 /// The versions document `row` of proxy `r` lists, as its format's

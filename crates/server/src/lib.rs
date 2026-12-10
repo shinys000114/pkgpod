@@ -267,6 +267,9 @@ pub struct App {
     /// an import ([`App::names_changed`]): what [`App::published_here`]
     /// kept before is read again.
     names_gen: std::sync::atomic::AtomicU64,
+    /// The go modules proxies saw by their pinned files, written
+    /// ([`serving::cooldown::saw_pinned`]).
+    pub(crate) pinned: serving::cooldown::Pinned,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -417,6 +420,7 @@ impl App {
             cache: Mutex::new(Cache::default()),
             withheld: Default::default(),
             names_gen: Default::default(),
+            pinned: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]

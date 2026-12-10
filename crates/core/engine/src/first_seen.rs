@@ -23,6 +23,13 @@
 //! ([`Engine::open_early`]): its `since` becomes [`OPENED_EARLY`], a
 //! time before every other, which a cooldown reads as long past.
 //!
+//! A proxy that fetched a package's file by its version without
+//! reading its document (a go module's pinned files) records the name
+//! alone ([`Engine::saw_name`]): a row of no version ([`NAME_ONLY`]),
+//! which dates none and which [`Engine::first_seen`] leaves out, so a
+//! document of the name read after it is its first still. A name a
+//! proxy saw so is fetched upstream first as any is.
+//!
 //! A hosted repository's rows of package versions that no version it
 //! keeps holds any more (a files repository's builds, each a version of
 //! its file's name, come and go), that have no state and are not in its
@@ -53,6 +60,10 @@ pub struct FirstSeen {
 /// any cooldown, and told apart from a first document's 0 (a go proxy
 /// reads the time a version's `.info` says for those).
 pub const OPENED_EARLY: i64 = -1;
+
+/// The version of a row that says a package's name alone was seen
+/// ([`Engine::saw_name`]).
+pub const NAME_ONLY: &str = "";
 
 impl FirstSeen {
     /// Whether a repository admin opened it before its cooldown ended.
@@ -87,10 +98,13 @@ impl Engine {
                 return Err(Error::NotFound(format!("no repository of id {repo}")));
             }
             // In the transaction that writes them: of two documents
-            // read at once, one is the first.
+            // read at once, one is the first. A sight of the name alone
+            // dates none.
             let first = !tx
-                .prepare_cached("SELECT 1 FROM first_seen WHERE repo = ?1 AND name = ?2")?
-                .exists(params![repo, name])?;
+                .prepare_cached(
+                    "SELECT 1 FROM first_seen WHERE repo = ?1 AND name = ?2 AND version != ?3",
+                )?
+                .exists(params![repo, name, NAME_ONLY])?;
             let mut ins = tx.prepare_cached(
                 "INSERT OR IGNORE INTO first_seen (repo, name, version, at, since)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -125,14 +139,48 @@ impl Engine {
         Ok(n > 0)
     }
 
+    /// Records that repository `repo` (by id) saw package `name`, where
+    /// it has no sight of it yet: a row of the name alone
+    /// ([`NAME_ONLY`]), which dates no version. Read first, so a name
+    /// seen is written no more. Whether it was written.
+    pub fn saw_name(&self, repo: i64, name: &str) -> Result<bool> {
+        const SEEN: &str = "SELECT 1 FROM first_seen WHERE repo = ?1 AND name = ?2";
+        if self
+            .db()
+            .read(|c| c.prepare_cached(SEEN)?.exists(params![repo, name]))?
+        {
+            return Ok(false);
+        }
+        let n = self.db().write(|tx| {
+            if tx
+                .query_row("SELECT 1 FROM repos WHERE id = ?1", [repo], |_| Ok(()))
+                .optional()?
+                .is_none()
+            {
+                return Err(Error::NotFound(format!("no repository of id {repo}")));
+            }
+            // Written meanwhile: not again.
+            if tx.prepare_cached(SEEN)?.exists(params![repo, name])? {
+                return Ok(0);
+            }
+            Ok(tx.execute(
+                "INSERT INTO first_seen (repo, name, version, at, since)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![repo, name, NAME_ONLY, now()],
+            )?)
+        })?;
+        Ok(n > 0)
+    }
+
     /// When repository `repo` (by id) first saw each version of package
-    /// `name`, by version.
+    /// `name`, by version (a sight of the name alone is none).
     pub fn first_seen(&self, repo: i64, name: &str) -> Result<BTreeMap<String, FirstSeen>> {
         Ok(self.db().read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT version, at, since FROM first_seen WHERE repo = ?1 AND name = ?2",
+                "SELECT version, at, since FROM first_seen
+                 WHERE repo = ?1 AND name = ?2 AND version != ?3",
             )?;
-            st.query_map(params![repo, name], |r| {
+            st.query_map(params![repo, name, NAME_ONLY], |r| {
                 Ok((
                     r.get(0)?,
                     FirstSeen {
@@ -288,6 +336,32 @@ mod tests {
         let err = e
             .saw_versions(8, "acme", &[v("1.0.0", None)], false)
             .unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
+    }
+
+    /// A sight of a name alone is written once, where the name has none,
+    /// and dates no version: it is no version's sight, and the name's
+    /// first document read after it is its baseline still.
+    #[test]
+    fn first_seen_of_a_name_alone_dates_no_version() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        row(&e, 7, "proxy");
+        assert!(e.saw_name(7, "example.com/pinned").unwrap());
+        assert!(!e.saw_name(7, "example.com/pinned").unwrap());
+        assert!(e.first_seen(7, "example.com/pinned").unwrap().is_empty());
+        let one = [("v1.0.0".to_string(), None)];
+        assert_eq!(
+            e.saw_versions(7, "example.com/pinned", &one, true).unwrap(),
+            1
+        );
+        let got = e.first_seen(7, "example.com/pinned").unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["v1.0.0"]);
+        assert_eq!(got["v1.0.0"].since, 0, "a baseline");
+        // A name with sights gets none of its own.
+        e.saw_versions(7, "acme", &one, false).unwrap();
+        assert!(!e.saw_name(7, "acme").unwrap());
+        let err = e.saw_name(8, "acme").unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "{err}");
     }
 

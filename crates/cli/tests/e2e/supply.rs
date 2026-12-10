@@ -1181,6 +1181,57 @@ fn go_proxy_cooldown_sees_modules_of_pseudo_versions_only() {
     );
 }
 
+/// A go proxy with no cooldown that serves a module's pinned files
+/// alone (`go mod download` of a version go.mod names asks for its
+/// `.mod` and `.zip`, not the module's list) sees the module, asking its
+/// upstream for nothing more: a hosted repository publishes the module
+/// only once it claims it.
+#[test]
+fn go_proxy_sees_a_module_by_its_pinned_files() {
+    let m = "example.com/pinned";
+    let files = vec![
+        (
+            format!("/{m}/@v/v1.0.0.mod"),
+            format!("module {m}\n").into_bytes(),
+        ),
+        (format!("/{m}/@v/v1.0.0.zip"), b"zip".to_vec()),
+    ];
+    let (port, asked) = stub_upstream_log(files);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create gn -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public"
+        ),
+    );
+    for f in ["mod", "zip"] {
+        for _ in 0..2 {
+            let r = anon(&s, &format!("/gn/{m}/@v/v1.0.0.{f}"));
+            assert_eq!(r.status, 200, "{f}: {}", r.body);
+        }
+    }
+    let sent = asked.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .all(|p| p.ends_with(".mod") || p.ends_with(".zip")),
+        "{sent:?}"
+    );
+
+    let w = crate::formats::repo_token(&s, "own -f go");
+    let src = s.dir.path().join("src");
+    let zip = crate::go::go_module_zip(&src, m, "v1.0.0", "ours");
+    let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip.clone());
+    assert_ne!(st, 201, "{body}");
+    assert!(
+        body.contains(&format!("pkgpod names claim own {m}")),
+        "{body}"
+    );
+    cli_ok(&s, &format!("names claim own {m}"));
+    let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip);
+    assert_eq!(st, 201, "{body}");
+}
+
 /// A PyPI proxy dates each file by its own upload time: a wheel added
 /// a day ago to a release made years ago is left out of the project's
 /// page and refused (403, saying when it opens), its upstream not

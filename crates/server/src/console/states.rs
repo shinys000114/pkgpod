@@ -179,8 +179,8 @@ fn why_line(r: &Value, repo: &str, v: &str, admin: bool, now: i64) -> WhyLine {
     };
     let says = r["says"].as_str().unwrap_or_default();
     // The version named where what explain says does not name it. A
-    // cooldown's says what a client is told (its time in UTC, for
-    // machines): in words here, when below.
+    // cooldown's says until when, in UTC: here what it does to the
+    // version, and when it opens below, as the page says times.
     let says = match kind {
         "cooldown" if !v.is_empty() => format!(
             "{v} is left out of the version list, and its file is refused \
