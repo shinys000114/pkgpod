@@ -1020,6 +1020,72 @@ fn openapi_describes_what_the_api_sends() {
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
     assert!(!mtree.exists());
 
+    // Lane g: hooks, and the uploads they hold for review (put by a
+    // tree PUT, which the document does not describe).
+    let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let (url, got) = receiver(code);
+    let say = "echo '{\"result\":\"quarantine\"}'";
+    let q = json!({"name": "q", "argv": ["/bin/sh", "-c", say]});
+    a.ok("post", "/api/v1/hooks", Some(q), 201);
+    let hook = json!({"name": "web", "url": url, "secret": "hello"});
+    let v = a.ok("post", "/api/v1/hooks", Some(hook), 201);
+    assert_eq!(
+        (&v["kind"], &v["has_secret"]),
+        (&json!("http"), &json!(true))
+    );
+    assert!(v.get("secret").is_none(), "{v}");
+    assert_eq!(len(&a.get("/api/v1/hooks")), 2);
+    let v = a.ok(
+        "patch",
+        "/api/v1/hooks/web",
+        Some(json!({"timeout_secs": 5})),
+        200,
+    );
+    assert_eq!(v["timeout_secs"], 5, "{v}");
+    let v = a.ok("post", "/api/v1/hooks/q/test", None, 200);
+    assert_eq!(v["verdict"], "quarantine", "{v}");
+    let gh = json!({"name": "gh", "format": "files",
+                    "settings": {"hooks_before": ["q", "web"], "hooks_on_failure": "pass"}});
+    a.ok("post", repos, Some(gh), 201);
+    let put = |path: &str| -> i64 {
+        let r = a.c.put(s.url(&format!("/gh/{path}")));
+        let r = r.basic_auth("admin", Some(&a.admin)).body("hello\n");
+        let r = r.send().unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+        r.headers()["x-pkgpod-held"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (one, two) = (put("a.txt"), put("b.txt"));
+    assert_eq!(len(&a.get("/api/v1/repos/gh/held")), 2);
+    let v = a.get(&format!("/api/v1/repos/gh/held/{one}"));
+    assert_eq!(v["files"][0]["path"], "a.txt", "{v}");
+    let file = format!("/api/v1/repos/gh/held/{one}/files/a.txt");
+    assert_eq!(a.check(a.req("get", &file)), (200, json!("hello\n")));
+    let input: Value = serde_json::from_str(&got.lock().unwrap()[0].2).unwrap();
+    let at = input["files"][0]["url"].as_str().unwrap().to_string();
+    assert_eq!(a.check(a.c.get(&at)), (200, json!("hello\n")));
+    let v = a.ok(
+        "post",
+        &format!("/api/v1/repos/gh/held/{one}/release"),
+        None,
+        200,
+    );
+    assert!(v["version"].is_i64(), "{v}");
+    let v = a.ok(
+        "post",
+        &format!("/api/v1/repos/gh/held/{two}/reject"),
+        None,
+        200,
+    );
+    assert_eq!(v["rejected"], two, "{v}");
+    a.ok("delete", "/api/v1/hooks/q", None, 409);
+    let off = json!({"settings": {"hooks_before": []}});
+    a.ok("patch", "/api/v1/repos/gh", Some(off), 200);
+    a.ok("delete", "/api/v1/hooks/q", None, 204);
+
     // Every route was called.
     if tools {
         let mut all = std::collections::BTreeSet::new();

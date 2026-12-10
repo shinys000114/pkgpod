@@ -18,7 +18,9 @@ pub(crate) mod blobs;
 pub(crate) mod contents;
 pub mod doctor;
 pub mod export;
+pub(crate) mod held;
 pub(crate) mod history;
+pub(crate) mod hooks;
 pub(crate) mod hotfix;
 pub(crate) mod labels;
 pub(crate) mod lineage;
@@ -443,6 +445,12 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
             .flat_map(crate::serving::fetched_settings)
         {
             h.address |= s.remove(*key).is_some();
+        }
+    }
+    // The checks before publishing, its admins' alone.
+    if crate::serving::role(app, c, r) != Some(Role::Admin) {
+        for key in crate::hooks::GATE_SETTINGS {
+            s.remove(key);
         }
     }
     h
@@ -909,6 +917,31 @@ pub fn router() -> Router<Arc<App>> {
             get(crate::serving::state::repo_state),
         )
         .route("/api/v1/contents", get(contents::contents))
+        // Lane g: hooks, held changes.
+        .route(
+            "/api/v1/hooks",
+            get(hooks::hook_list).post(hooks::hook_create),
+        )
+        .route(
+            "/api/v1/hooks/{name}",
+            delete(hooks::hook_delete).patch(hooks::hook_patch),
+        )
+        .route("/api/v1/hooks/{name}/test", post(hooks::hook_test))
+        .route("/api/v1/hook-files/{sha256}", get(hooks::hook_file))
+        .route("/api/v1/repos/{repo}/held", get(held::held_list))
+        .route("/api/v1/repos/{repo}/held/{id}", get(held::held_get))
+        .route(
+            "/api/v1/repos/{repo}/held/{id}/files/{path}",
+            get(held::held_file),
+        )
+        .route(
+            "/api/v1/repos/{repo}/held/{id}/release",
+            post(held::held_release),
+        )
+        .route(
+            "/api/v1/repos/{repo}/held/{id}/reject",
+            post(held::held_reject),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -990,6 +1023,7 @@ pub(crate) async fn repo_create(
         // trusted.
         let r = app.create_repo_checked(c.name(), Trust::Admin, |app| {
             app.check_urls(&req.name, &req.settings)?;
+            crate::hooks::defs::check_picked(app, &req.settings)?;
             if req.kind == "group" {
                 // Every member is added at create.
                 crate::serving::group::check_members(
@@ -1471,6 +1505,25 @@ pub(crate) fn reads_repo(app: &App, c: &Caller, name: &str) -> bool {
             .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
 }
 
+/// [`Actor::reading`] of caller `c` reading `reads`, an admin where it
+/// is one of repository `repo` (a server admin, or one given admin on
+/// it): a request's actor.
+pub(crate) fn actor_of<'a>(
+    app: &App,
+    c: &'a Caller,
+    repo: &str,
+    reads: &'a BTreeSet<String>,
+) -> Actor<'a> {
+    let admin = app
+        .engine
+        .repo(repo)
+        .is_ok_and(|r| crate::serving::role(app, c, &r) == Some(Role::Admin));
+    Actor {
+        admin,
+        ..Actor::reading(c.name(), reads)
+    }
+}
+
 /// Of the repositories repository `repo`'s `deps_from` names (a deb
 /// hosted one's), those caller `c` may read: what the checks of a
 /// change it makes tell it of ([`Actor::reading`]). Any other, one
@@ -1640,6 +1693,7 @@ pub(crate) fn patch_held(
         ));
     }
     app.check_urls(repo, &req.settings)?;
+    crate::hooks::defs::check_picked(app, &req.settings)?;
     // The settings as they would be, their addresses parsed as they
     // would be kept: what is checked is what is used.
     // deps_from entries `c` may not read are not shown to it (the
@@ -2337,7 +2391,7 @@ pub(crate) async fn op(
         let _held = app.hold_names();
         let (_, fence) = app.repo_to_write(&c, &repo)?;
         let reads = deps_reads(app, &c, &repo);
-        let by = Actor::reading(c.name(), &reads);
+        let by = actor_of(app, &c, &repo, &reads);
         let (plan, _) = app.engine.op(&repo, &op, &params, by, false)?;
         fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
@@ -2372,7 +2426,7 @@ pub(crate) async fn remove(
         let _held = app.hold_names();
         let (_, fence) = app.repo_to_write(&c, &repo)?;
         let reads = deps_reads(app, &c, &repo);
-        let by = Actor::reading(c.name(), &reads);
+        let by = actor_of(app, &c, &repo, &reads);
         let plan = app.engine.plan_remove(&repo, &req.paths, by)?;
         fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
@@ -2393,7 +2447,7 @@ pub(crate) async fn cleanup(
         let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Write)?;
         let reads = deps_reads(app, &c, &repo);
-        let p = crate::jobs::cleanup::propose(app, &r, Actor::reading(c.name(), &reads))?;
+        let p = crate::jobs::cleanup::propose(app, &r, actor_of(app, &c, &repo, &reads))?;
         let extra = p.json();
         let mut v = app.plan_reply(&c, p.plan, q.yes())?;
         v["removals"] = extra["removals"].clone();
@@ -2434,7 +2488,7 @@ pub(crate) async fn rollback(
         app.repo_for(&c, &repo, Role::Write)?;
         let v = app.engine.resolve(&repo, &req.version)?;
         let reads = deps_reads(app, &c, &repo);
-        let by = Actor::reading(c.name(), &reads);
+        let by = actor_of(app, &c, &repo, &reads);
         let plan = app.engine.plan_rollback(&repo, v.seq, by)?;
         // Applied, it is refused if the current version moves on.
         if let Some(want) = req.if_current
@@ -2475,7 +2529,7 @@ pub(crate) async fn promote(
         app.repo_for(&c, &repo, Role::Write)?;
         let src = app.repo_for(&c, &req.from, Role::Read)?;
         let reads = deps_reads(app, &c, &repo);
-        let by = Actor::reading(c.name(), &reads);
+        let by = actor_of(app, &c, &repo, &reads);
         if src.kind == Kind::Mirror {
             let pick = req.pick.ok_or_else(|| {
                 Error::Invalid("from a mirror: name its dist and the packages".into())
@@ -2554,9 +2608,21 @@ pub(crate) async fn upload(
     Who(c): Who,
     Path(repo): Path<String>,
     req: Request,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let r = upload_to(&app, &c, &repo).await?;
-    upload_into(app, c, r, req).await
+    let Json(v) = upload_into(app, c, r, req).await?;
+    // Held for review: 202, its id in X-Pkgpod-Held too.
+    Ok(match v[0]["held"].as_i64() {
+        Some(id) => {
+            let mut r = (StatusCode::ACCEPTED, Json(v)).into_response();
+            r.headers_mut().insert(
+                pkgpod_proto::reply::HELD_HEADER,
+                axum::http::HeaderValue::from(id),
+            );
+            r
+        }
+        None => Json(v).into_response(),
+    })
 }
 
 /// The repository an upload to `repo` by `c` goes to, before its body
@@ -2624,11 +2690,16 @@ pub(crate) async fn upload_into(
             "upload",
             Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e)),
         )?;
-        Ok(Json(json!([{
+        let mut one = json!({
             "summary": out.summary,
-            "version": out.version.map(|v| v.seq),
+            "version": out.version.as_ref().map(|v| v.seq),
             "warnings": out.warnings,
-        }])))
+        });
+        if let Some(said) = pkgpod_proto::reply::held_text(&r.name, &out) {
+            one["held"] = json!(out.held);
+            one["message"] = json!(said);
+        }
+        Ok(Json(json!([one])))
     })
     .await
 }

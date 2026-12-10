@@ -888,6 +888,156 @@ fn schemas() -> Value {
                 &["paths"],
             ),
         ),
+        (
+            "Hook",
+            object(
+                "A check of uploads before publishing, which repositories pick by name (hooks_before): a command run on the server with no shell (argv), or an HTTP endpoint posted to (url, its requests signed with the secret as a json webhook's are). Either is given the upload as JSON ({event, repo, format, actor, files: [{path, name, version, sha256, size, read_path, url}]}, url a signed address of the file for an HTTP hook) and answers {result: pass, warn, quarantine or reject, message, findings, notes}; a command may answer by its exit code instead (0 pass, 1 reject).",
+                vec![
+                    ("name", text("Letters, digits, -, _ and ., at most 64.")),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["command", "http"], "description": "Left out: the one argv or url says."}),
+                    ),
+                    (
+                        "argv",
+                        text_strings("A command's program and its arguments."),
+                    ),
+                    (
+                        "url",
+                        text("An HTTP hook's http(s) address, checked as a webhook's."),
+                    ),
+                    (
+                        "secret",
+                        text(
+                            "Written only: an HTTP hook's signing key. Left out on a change: kept; empty: removed.",
+                        ),
+                    ),
+                    ("has_secret", boolean()),
+                    (
+                        "timeout_secs",
+                        text_int("How long it may take: 1 to 600 seconds, 60 unless given."),
+                    ),
+                    ("created", integer()),
+                    (
+                        "used_by",
+                        text_strings(
+                            "The repositories that run it: it is not removed while there are any.",
+                        ),
+                    ),
+                ],
+                &["name"],
+            ),
+        ),
+        (
+            "HookChange",
+            object(
+                "A change of a hook: what is left out stays. A command's argv, an HTTP hook's url and secret (empty: removed), either's timeout_secs.",
+                vec![
+                    ("argv", strings()),
+                    ("url", string()),
+                    ("secret", string()),
+                    ("timeout_secs", integer()),
+                ],
+                &[],
+            ),
+        ),
+        (
+            "HookResult",
+            object(
+                "What a hook said of an upload, or why it said nothing (failed: it timed out, crashed or answered with something else; a repository's hooks_on_failure says what that counts as).",
+                vec![
+                    ("hook", string()),
+                    (
+                        "verdict",
+                        json!({"type": "string", "enum": ["pass", "warn", "quarantine", "reject"]}),
+                    ),
+                    ("message", string()),
+                    ("findings", array(sref("Finding"))),
+                    ("notes", strings()),
+                    ("failed", nullable("string", "Why it gave no verdict.")),
+                ],
+                &["hook", "verdict", "message", "findings", "notes", "failed"],
+            ),
+        ),
+        (
+            "Finding",
+            object(
+                "What a check found in a file: where, by which rule, the first characters of the value.",
+                vec![
+                    (
+                        "path",
+                        text("The file, each archive it was in before it, joined by !."),
+                    ),
+                    ("line", integer()),
+                    ("rule", string()),
+                    ("preview", string()),
+                    ("hook", text("Of a held change: the hook that found it.")),
+                ],
+                &[],
+            ),
+        ),
+        (
+            "HeldChange",
+            object(
+                "An upload held for review: what it brings, who uploaded it, what its checks said and found, the files it puts. It goes when it expires unless released.",
+                vec![
+                    ("id", integer()),
+                    ("summary", string()),
+                    (
+                        "items",
+                        array(object(
+                            "",
+                            vec![("name", string()), ("version", string())],
+                            &["name", "version"],
+                        )),
+                    ),
+                    (
+                        "actor",
+                        text("Who uploaded it: the version it makes is theirs."),
+                    ),
+                    (
+                        "origin",
+                        any(
+                            "Where it came from, as the version it makes will say ({kind: upload}).",
+                        ),
+                    ),
+                    (
+                        "base",
+                        nullable("integer", "The version it was checked against."),
+                    ),
+                    (
+                        "verdict",
+                        json!({"type": "string", "enum": ["pass", "warn", "quarantine", "reject"]}),
+                    ),
+                    ("message", text("Why it was held.")),
+                    ("verdicts", array(sref("HookResult"))),
+                    ("findings", array(sref("Finding"))),
+                    (
+                        "files",
+                        array(object(
+                            "A path it changes: a file it puts (sha256, size), a link (link), or removed.",
+                            vec![
+                                ("path", string()),
+                                ("sha256", string()),
+                                ("size", integer()),
+                                ("link", string()),
+                                ("removed", boolean()),
+                            ],
+                            &["path"],
+                        )),
+                    ),
+                    ("created", integer()),
+                    (
+                        "expires",
+                        nullable("integer", "When it goes unless released."),
+                    ),
+                ],
+                &[
+                    "id", "summary", "items", "actor", "verdict", "message", "verdicts",
+                    "findings", "files", "created", "expires",
+                ],
+            ),
+        ),
         ("Settings", settings_schema()),
         (
             "Uploaded",
@@ -902,6 +1052,18 @@ fn schemas() -> Value {
                     (
                         "warnings",
                         json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing; a deb package's dependencies it leaves unmet (deps_check)."}),
+                    ),
+                    (
+                        "held",
+                        text_int(
+                            "Held for review (the answer is then 202): the held change's id (GET /api/v1/repos/{repo}/held/{id}).",
+                        ),
+                    ),
+                    (
+                        "message",
+                        text(
+                            "Held for review: \"held for review: <why>; id <n>; <console path>\".",
+                        ),
                     ),
                 ],
                 &["summary", "version", "warnings"],
@@ -2303,7 +2465,7 @@ fn ops() -> Vec<Op> {
                 "The params; no body: none.",
             )
             .reply(200, "The plan or what was done.", plan()),
-        op("post", "/api/v1/repos/{repo}/upload", "upload", "Upload a file (raw body or multipart); query: the format's upload params.")
+        op("post", "/api/v1/repos/{repo}/upload", "upload", "Upload a file (raw body or multipart); query: the format's upload params. Held for review by the repository's checks (scan_secrets, hooks_before): 202 with the same body, held and message set, and X-Pkgpod-Held: <id>; a reject is 409.")
             .query("filename", string(), "Raw body: the file's name.")
             .query("dists", string(), "deb: dists to add the packages to, comma-separated; none: all.")
             .query("component", string(), "deb: component; empty: main, or the dist's first.")
@@ -2602,6 +2764,34 @@ fn ops() -> Vec<Op> {
                 ],
                 &["path", "results", "more", "unsearched"],
             )),
+        // Lane g: hooks, held changes.
+        op("get", "/api/v1/hooks", "hook_list", "The hooks repositories may pick to check uploads before publishing (hooks_before), each with the repositories that run it (server admin).")
+            .reply(200, "The hooks.", array(sref("Hook"))),
+        op("post", "/api/v1/hooks", "hook_create", "Add a hook {name, argv | url, secret?, timeout_secs?} (server admin); a name taken is 409.")
+            .body("Hook")
+            .reply(201, "The hook.", sref("Hook")),
+        op("patch", "/api/v1/hooks/{name}", "hook_patch", "Change a hook: what is left out stays (server admin).")
+            .body("HookChange")
+            .reply(200, "The hook.", sref("Hook")),
+        op("delete", "/api/v1/hooks/{name}", "hook_delete", "Remove a hook (server admin); one a repository runs is 409, naming them.")
+            .empty(204, "Removed."),
+        op("post", "/api/v1/hooks/{name}/test", "hook_test", "Run a hook on a sample upload: one made-up file (hello-1.0.0.txt) of a made-up repository hello, event test (server admin).")
+            .reply(200, "What it said.", sref("HookResult")),
+        op("get", "/api/v1/hook-files/{sha256}", "hook_file", "A file an HTTP hook is asked about, by the signed address it was given (no login): one of an upload being checked now or held, of that repository, while the address is good (the hook's time and a minute more); 404 otherwise.")
+            .query_required("repo", "The repository's id, as the address gives it.")
+            .query_required("exp", "When the address stops being good (unix seconds).")
+            .query_required("sig", "Its signature.")
+            .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string"})),
+        op("get", "/api/v1/repos/{repo}/held", "held_list", "The repository's uploads held for review, oldest first (repository admin). A client's upload to a hosted repository whose checks (scan_secrets, hooks_before) say quarantine is held: answered 202 with X-Pkgpod-Held: <id>, not published until released.")
+            .reply(200, "The held changes.", array(sref("HeldChange"))),
+        op("get", "/api/v1/repos/{repo}/held/{id}", "held_get", "A held change (repository admin).")
+            .reply(200, "The held change.", sref("HeldChange")),
+        op("get", "/api/v1/repos/{repo}/held/{id}/files/{path}", "held_file", "A file a held change puts, as a download (repository admin).")
+            .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string"})),
+        op("post", "/api/v1/repos/{repo}/held/{id}/release", "held_release", "Publish a held change as it was uploaded, its checks not run again; a tag or link moved since is left as it is now (a warning says so). 409, naming the paths, where a file it puts changed since (repository admin).")
+            .reply(200, "What was done.", sref("Outcome")),
+        op("post", "/api/v1/repos/{repo}/held/{id}/reject", "held_reject", "Reject a held change: it goes, never published (repository admin).")
+            .reply(200, "The change rejected.", object("", vec![("rejected", integer()), ("summary", string())], &["rejected", "summary"])),
     ]
 }
 
@@ -2636,6 +2826,12 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
         "id" if path.starts_with("/api/v1/plans/") => (string(), "Plan id."),
         "id" if path.starts_with("/api/v1/tokens/") => (integer(), "Token id."),
         "id" if path.starts_with("/api/v1/webhooks/") => (integer(), "Delivery id."),
+        "id" if path.contains("/held/") => (integer(), "Held change id."),
+        "path" if path.contains("/held/") => (
+            string(),
+            "The file's path in the change, its slashes as %2F.",
+        ),
+        "name" if path.starts_with("/api/v1/hooks/") => (string(), "Hook name."),
         "id" => (integer(), "Job id."),
         "user" => (string(), "User name."),
         "host" => (
@@ -2905,6 +3101,9 @@ mod tests {
                                 | "backup_start"
                                 | "webhook_ping"
                                 | "webhook_retry"
+                                | "hook_test"
+                                | "held_release"
+                                | "held_reject"
                                 | "storage_adopt"
                         )
                     );

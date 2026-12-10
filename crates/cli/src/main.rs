@@ -294,6 +294,16 @@ pub(crate) enum Cmd {
     /// failing upstreams sent to other services (server admins).
     #[command(subcommand)]
     Webhook(cmd::WebhookCmd),
+    /// Hooks: checks a repository runs on uploads before publishing
+    /// (its setting hooks_before; server admins).
+    #[command(subcommand)]
+    Hooks(cmd::HooksCmd),
+    /// Uploads held for review by a repository's checks: list them,
+    /// show one, release or reject it (repository admins).
+    ///
+    /// `pkgpod held REPO [ID]`, `pkgpod held release REPO ID`,
+    /// `pkgpod held reject REPO ID`
+    Held(cmd::HeldArgs),
     /// Serving listeners.
     #[command(subcommand)]
     Listener(cmd::ListenerCmd),

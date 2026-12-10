@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The server's publish gate ([`pkgpod_engine::gate`]): a client's
+//! upload to a hosted repository goes through the hooks it picks
+//! (`hooks_before`) and, with `scan_secrets` on, the built-in secret
+//! scanner (its findings counting as `scan_verdict`), all at once, each
+//! within its time. The heaviest verdict holds; a hook that failed
+//! counts as the repository's `hooks_on_failure` (reject unless it says
+//! pass). An upload held, rejected or warned of is in the repository's
+//! audit log.
+//!
+//! A hook reads each file at its path in the store. An HTTP hook, which
+//! may run elsewhere, is given a signed address for each too
+//! (`GET /api/v1/hook-files/{sha256}?repo=&exp=&sig=`, [`file_url`]),
+//! good for the hook's time and a minute more, which answers only a
+//! file of a change being checked now ([`Checking`]) or of a held one.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use pkgpod_base::Digest;
+use pkgpod_engine::gate::{Gate, Judged, Verdict as Said};
+use pkgpod_engine::tree::{Change, Entry};
+use pkgpod_engine::{Actor, RepoInfo};
+
+use super::run;
+use super::{Hook, HookFile, HookInput, HookKind, HookResult, Verdict, defs, verdict_of};
+use crate::App;
+use crate::checks::Limits;
+
+/// The scanner's name among a check's results.
+pub const SCANNER: &str = "secrets";
+
+/// How long a signed address of a file stays good past its hook's time.
+const GRACE: i64 = 60;
+
+/// The files of the changes being checked now, which a hook may
+/// download by a signed address: by repository and sha256, the file in
+/// its store and how many checks name it.
+#[derive(Default)]
+pub struct Checking(Mutex<HashMap<(i64, Digest), (PathBuf, usize)>>);
+
+/// Files named by a check while it runs ([`Checking::add`]).
+struct Named<'a> {
+    checking: &'a Checking,
+    keys: Vec<(i64, Digest)>,
+}
+
+impl Drop for Named<'_> {
+    fn drop(&mut self) {
+        let mut m = self.checking.0.lock().unwrap_or_else(|e| e.into_inner());
+        for k in &self.keys {
+            if let Some(x) = m.get_mut(k) {
+                x.1 -= 1;
+                if x.1 == 0 {
+                    m.remove(k);
+                }
+            }
+        }
+    }
+}
+
+impl Checking {
+    /// Names `files` (sha256, path in the store) of repository `repo`
+    /// while what is returned lives.
+    fn add(&self, repo: i64, files: &[(Digest, PathBuf)]) -> Named<'_> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys = Vec::new();
+        for (d, p) in files {
+            let e = m.entry((repo, *d)).or_insert_with(|| (p.clone(), 0));
+            e.1 += 1;
+            keys.push((repo, *d));
+        }
+        Named {
+            checking: self,
+            keys,
+        }
+    }
+
+    /// The file `sha256` of repository `repo` a check names now.
+    pub fn path(&self, repo: i64, sha256: &Digest) -> Option<PathBuf> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&(repo, *sha256)).map(|x| x.0.clone())
+    }
+}
+
+/// The gate the engine asks ([`pkgpod_engine::Engine::set_gate`]).
+pub struct HookGate {
+    pub app: Weak<App>,
+}
+
+impl Gate for HookGate {
+    fn check(
+        &self,
+        repo: &RepoInfo,
+        _items: &[(String, String)],
+        changes: &[Change],
+        actor: Actor<'_>,
+    ) -> pkgpod_engine::Result<Judged> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(pkgpod_engine::Error::Invalid(
+                "the server is stopping".into(),
+            ));
+        };
+        let j = judge(&app, repo, changes, actor.name)?;
+        let action = match j.verdict {
+            Said::Reject => Some("upload rejected"),
+            Said::Warn => Some("upload warned"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let detail = match j.verdict {
+                Said::Warn => j.warnings.join("; "),
+                _ => j.message.clone(),
+            };
+            app.auth
+                .audit_repo(actor.name, action, repo.id, &repo.name, &detail);
+        }
+        Ok(j)
+    }
+
+    fn held(&self, repo: &RepoInfo, id: i64, actor: &str, judged: &Judged) {
+        if let Some(app) = self.app.upgrade() {
+            let detail = format!("held change {id}: {}", judged.message);
+            app.auth
+                .audit_repo(actor, "upload held", repo.id, &repo.name, &detail);
+        }
+    }
+}
+
+/// The scanner's verdict on what it finds, as repository `r` says.
+fn scan_verdict(r: &RepoInfo) -> Verdict {
+    match r.setting_str("scan_verdict") {
+        "warn" => Verdict::Warn,
+        "reject" => Verdict::Reject,
+        _ => Verdict::Quarantine,
+    }
+}
+
+/// What a failed hook counts as in repository `r`.
+fn on_failure(r: &RepoInfo) -> Verdict {
+    match r.setting_str("hooks_on_failure") {
+        "pass" => Verdict::Pass,
+        _ => Verdict::Reject,
+    }
+}
+
+/// The hooks repository `r` runs on an upload, and the results of
+/// those it names that are not there (failures).
+fn hooks_of(app: &App, r: &RepoInfo) -> crate::Result<(Vec<Hook>, Vec<HookResult>)> {
+    let (mut hooks, mut missing) = (Vec::new(), Vec::new());
+    for name in r.setting_list("hooks_before") {
+        match defs::load(app, &name)? {
+            Some(h) => hooks.push(h),
+            None => missing.push(HookResult::failure(&name, "there is no such hook")),
+        }
+    }
+    let scan = r
+        .settings
+        .get("scan_secrets")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if scan {
+        hooks.push(Hook {
+            name: SCANNER.into(),
+            kind: HookKind::Scanner {
+                verdict: scan_verdict(r),
+                limits: Limits::default(),
+            },
+            timeout: Duration::from_secs(defs::MAX_TIMEOUT as u64),
+        });
+    }
+    Ok((hooks, missing))
+}
+
+/// What the checks of repository `r` say of `changes` by `actor`: its
+/// hooks and scanner run on the files they put.
+pub fn judge(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    changes: &[Change],
+    actor: &str,
+) -> pkgpod_engine::Result<Judged> {
+    let f = app.engine.format(&r.format)?.clone();
+    let store = r.store();
+    let mut files = Vec::new();
+    let mut named = Vec::new();
+    for c in changes {
+        let Some(e @ Entry::Blob { sha256, size, .. }) = &c.new else {
+            continue;
+        };
+        let (name, version) = f
+            .catalog(&c.path, e)
+            .map(|it| (it.name, it.version))
+            .or_else(|| f.package_of(&c.path, e).map(|n| (n, String::new())))
+            .unwrap_or_default();
+        let read = store.path(sha256);
+        named.push((*sha256, read.clone()));
+        files.push(HookFile {
+            path: c.path.clone(),
+            name,
+            version,
+            sha256: sha256.hex(),
+            size: *size,
+            read_path: read,
+            url: None,
+        });
+    }
+    if files.is_empty() {
+        return Ok(Judged::pass());
+    }
+    let (hooks, mut results) =
+        hooks_of(app, r).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+    let input = HookInput {
+        event: "upload".into(),
+        repo: r.name.clone(),
+        format: r.format.clone(),
+        actor: actor.to_string(),
+        files,
+    };
+    let _named = app.hook_files.add(r.id, &named);
+    results.extend(run_all(app, r.id, &hooks, &input));
+    Ok(combine(results, on_failure(r)))
+}
+
+/// Runs `hooks` on `input`, all at once, each within its time: an HTTP
+/// one through the server's runtime (failed where there is none), the
+/// others on threads of their own.
+fn run_all(app: &Arc<App>, repo: i64, hooks: &[Hook], input: &HookInput) -> Vec<HookResult> {
+    let rt = tokio::runtime::Handle::try_current().ok();
+    let egress = app.egress();
+    std::thread::scope(|s| {
+        let running: Vec<_> = hooks
+            .iter()
+            .map(|h| {
+                let (rt, egress) = (rt.clone(), egress.clone());
+                let input = match h.kind {
+                    HookKind::Http { .. } => with_urls(app, repo, input, h.timeout),
+                    _ => input.clone(),
+                };
+                s.spawn(move || match &h.kind {
+                    HookKind::Http { url, secret } => match rt {
+                        Some(rt) => {
+                            rt.block_on(run::http(&h.name, url, secret, h.timeout, &input, &egress))
+                        }
+                        None => HookResult::failure(&h.name, "HTTP hooks run in the server alone"),
+                    },
+                    HookKind::Command { argv } => run::command(&h.name, argv, h.timeout, &input),
+                    HookKind::Scanner { verdict, limits } => {
+                        run::scanner(&h.name, &input, *verdict, limits)
+                    }
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .zip(hooks)
+            .map(|(j, h)| {
+                j.join()
+                    .unwrap_or_else(|_| HookResult::failure(&h.name, "it stopped"))
+            })
+            .collect()
+    })
+}
+
+/// `input` with a signed address of each file, good for `timeout` and
+/// [`GRACE`] more.
+fn with_urls(app: &App, repo: i64, input: &HookInput, timeout: Duration) -> HookInput {
+    let mut i = input.clone();
+    let exp = pkgpod_base::now() + timeout.as_secs() as i64 + GRACE;
+    for f in &mut i.files {
+        if let Ok(d) = f.sha256.parse::<Digest>() {
+            f.url = file_url(app, repo, &d, exp);
+        }
+    }
+    i
+}
+
+/// A result as one line: the hook and what it said.
+fn said(r: &HookResult) -> String {
+    match &r.failed {
+        Some(why) => format!("{} failed: {why}", r.hook),
+        None if r.message.is_empty() => format!("{} says {}", r.hook, r.verdict),
+        None => format!("{}: {}", r.hook, r.message),
+    }
+}
+
+/// The verdict of `results`, a failed one counted as `on_failure`: the
+/// heaviest; its message the first of those that gave it, each warning
+/// a line.
+pub fn combine(results: Vec<HookResult>, on_failure: Verdict) -> Judged {
+    let v = verdict_of(&results, on_failure);
+    let message = results
+        .iter()
+        .find(|r| v != Verdict::Pass && r.verdict_or(on_failure) == v)
+        .map(said)
+        .unwrap_or_default();
+    let warnings = results
+        .iter()
+        .filter(|r| r.verdict_or(on_failure) == Verdict::Warn)
+        .map(said)
+        .collect();
+    Judged {
+        verdict: match v {
+            Verdict::Pass => Said::Pass,
+            Verdict::Warn => Said::Warn,
+            Verdict::Quarantine => Said::Quarantine,
+            Verdict::Reject => Said::Reject,
+        },
+        message,
+        results: serde_json::to_value(&results).unwrap_or_default(),
+        warnings,
+    }
+}
+
+/// The signature of a file's address: `sha256` of repository `repo`
+/// until `exp`.
+fn mac(app: &App, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
+    let secret = app.keys.url_secret().ok()?;
+    let msg = format!("hook-file\n{repo}\n{}\n{exp}", sha256.hex());
+    let m = crate::ops::webhooks::hmac_sha256(&secret, msg.as_bytes());
+    Some(m.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where the API answers: the console's address where it is set, else
+/// the management listener's.
+fn api_base(app: &App) -> String {
+    match crate::ops::cli_dl::console_url(app) {
+        Some(u) => u.trim_end_matches('/').to_string(),
+        None => {
+            let scheme = if app.cfg.tls_cert.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            format!("{scheme}://{}", app.cfg.listen)
+        }
+    }
+}
+
+/// A signed address of file `sha256` of repository `repo`, good until
+/// `exp`.
+pub fn file_url(app: &App, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
+    let sig = mac(app, repo, sha256, exp)?;
+    Some(format!(
+        "{}/api/v1/hook-files/{}?repo={repo}&exp={exp}&sig={sig}",
+        api_base(app),
+        sha256.hex()
+    ))
+}
+
+/// Whether `sig` signs file `sha256` of repository `repo` until `exp`,
+/// and that is not past.
+pub fn file_signed(app: &App, repo: i64, sha256: &Digest, exp: i64, sig: &str) -> bool {
+    exp >= pkgpod_base::now()
+        && mac(app, repo, sha256, exp).is_some_and(|want| {
+            want.len() == sig.len()
+                && want
+                    .bytes()
+                    .zip(sig.bytes())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0
+        })
+}
+
+/// The file `sha256` of repository `repo` a hook may read: one a check
+/// names now, or one a held change of the repository puts.
+pub fn hook_file(app: &App, repo: i64, sha256: &Digest) -> crate::Result<Option<PathBuf>> {
+    if let Some(p) = app.hook_files.path(repo, sha256) {
+        return Ok(Some(p));
+    }
+    let puts = app.engine.held_changes(repo)?.iter().any(|h| {
+        h.changes
+            .iter()
+            .any(|c| matches!(&c.new, Some(Entry::Blob { sha256: d, .. }) if d == sha256))
+    });
+    if !puts {
+        return Ok(None);
+    }
+    Ok(app
+        .engine
+        .repos()?
+        .into_iter()
+        .find(|r| r.id == repo)
+        .map(|r| r.store().path(sha256)))
+}

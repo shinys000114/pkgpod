@@ -269,9 +269,15 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
+    let who = caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .upload(&r, &up, &json!({"replace": force}), &actor)
+            .upload(&r, &up, &json!({"replace": force}), by)
             // The same chart again changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {
@@ -281,6 +287,7 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     })
     .await;
     match res {
+        Ok(Ok(o)) if o.held.is_some() => pkgpod_proto::reply::held(&repo.name, &o).expect("held"),
         Ok(Ok(_)) => reply(StatusCode::CREATED, json!({"saved": true})),
         Ok(Err(pkgpod_engine::Error::Conflict(_))) => {
             error(StatusCode::CONFLICT, "file already exists")

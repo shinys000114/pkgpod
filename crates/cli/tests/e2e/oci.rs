@@ -2936,3 +2936,46 @@ fn choose_an_oci_group_asks_no_upstream_for_kept_or_blocked_images() {
         ["/v2/x/hello/manifests/1", "/v2/v/vendor/kit/manifests/1"]
     );
 }
+
+/// Lane g: a push the repository's checks hold for review: each
+/// manifest PUT that brings a new manifest is answered 202
+/// (Docker-Content-Digest, X-Pkgpod-Held, why in its body), and docker
+/// takes a 202 to a manifest PUT as a failure: the push fails, the
+/// manifests it sent by digest held. Released, a push again sends what
+/// is still missing (the index, then the tag), each held in turn, until
+/// it goes through; then the image is pulled.
+#[test]
+fn oci_push_held_for_review_with_docker() {
+    if !docker_runs() {
+        return;
+    }
+    let s = Server::start();
+    s.mkrepo("mine -f oci -s visibility=public");
+    let tok = s.mktoken("w --repos mine --write");
+    crate::held::hold_uploads(&s, "mine");
+    let host = format!("127.0.0.1:{}", s.serve_port);
+    let tag = format!("{host}/mine/held:1");
+    let d = Docker::new(s.dir.path().join("docker"), std::slice::from_ref(&tag));
+    d.login(&host, &tok);
+    d.build(&tag, &format!("pkgpod held {}", s.serve_port));
+    let mut rounds = Vec::new();
+    loop {
+        let (ok, out) = d.run(&["push", &tag]);
+        if ok {
+            break;
+        }
+        assert!(out.contains("202 Accepted"), "{out}");
+        let n = crate::held::release_all(&s, "mine");
+        assert!(n > 0, "refused, nothing held: {out}");
+        rounds.push(n);
+        assert!(rounds.len() < 5, "{rounds:?}: {out}");
+    }
+    eprintln!(
+        "docker push, held: failed {} times, releasing {rounds:?}",
+        rounds.len()
+    );
+    assert!(!rounds.is_empty());
+    d.run(&["rmi", "-f", &tag]);
+    d.ok(&["pull", &tag]);
+    assert!(d.content(&tag).contains("pkgpod held"));
+}

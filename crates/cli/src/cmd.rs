@@ -375,6 +375,80 @@ pub enum WebhookCmd {
     Retry { name: String, id: i64 },
 }
 
+#[derive(Subcommand)]
+pub enum HooksCmd {
+    /// Hooks, with the repositories that run each.
+    List,
+    /// Add a hook: a command run on the server with no shell, or an
+    /// HTTP endpoint posted to (--http: --url names the server).
+    /// --command takes the rest of the line.
+    ///
+    /// `pkgpod hooks add lint --timeout 30 --command /usr/local/bin/lint --strict`
+    ///
+    /// `pkgpod hooks add scan --http https://scan.example.org/hook --secret-file scan.key`
+    Add {
+        name: String,
+        /// The program and its arguments: the rest of the line.
+        #[arg(
+            long,
+            value_name = "ARG",
+            num_args = 1..,
+            allow_hyphen_values = true,
+            conflicts_with = "http",
+            required_unless_present = "http"
+        )]
+        command: Vec<String>,
+        /// An http(s) address the upload is posted to.
+        #[arg(long, value_name = "URL")]
+        http: Option<String>,
+        /// A file whose first line signs the HTTP hook's requests.
+        #[arg(long, value_name = "FILE", requires = "http")]
+        secret_file: Option<std::path::PathBuf>,
+        /// How long it may take, in seconds (1 to 600; default 60).
+        #[arg(long, value_name = "S")]
+        timeout: Option<i64>,
+    },
+    /// Remove a hook no repository runs.
+    Remove { name: String },
+    /// Run a hook on a sample upload (one made-up file) and say what it
+    /// said.
+    Test { name: String },
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct HeldArgs {
+    #[command(subcommand)]
+    pub cmd: Option<HeldCmd>,
+    /// The repository: its held changes.
+    pub repo: Option<String>,
+    /// One held change: what it brings, its checks' findings, its files.
+    pub id: Option<i64>,
+}
+
+#[derive(Subcommand)]
+pub enum HeldCmd {
+    /// Publish a held change as it was uploaded (its checks are not run
+    /// again).
+    Release { repo: String, id: i64 },
+    /// Reject a held change: it goes, never published.
+    Reject { repo: String, id: i64 },
+}
+
+/// A held change in a line: id, what, who, why, until when.
+fn held_line(h: &Value) -> Vec<String> {
+    vec![
+        s(&h["id"]),
+        s(&h["summary"]),
+        s(&h["actor"]),
+        s(&h["message"]),
+        when(h["created"].as_i64()),
+        h["expires"]
+            .as_i64()
+            .map_or_else(|| "never".into(), |t| when(Some(t))),
+    ]
+}
+
 // Parsed once per run: the size of its largest variant does not matter.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
@@ -769,6 +843,8 @@ fn show_plan(v: &Value) {
 fn show_outcome(v: &Value) {
     match v["version"].as_i64() {
         Some(n) => println!("{}: version {n}", s(&v["summary"])),
+        // Held for review: why, its id, where to see it.
+        None if v["held"].is_i64() => println!("{}: {}", s(&v["summary"]), s(&v["message"])),
         None => println!("{}: nothing changed", s(&v["summary"])),
     }
     show_warnings(v);
@@ -1709,6 +1785,176 @@ pub fn run(
                     &format!("/api/v1/hosts/{}", enc(&host)),
                     &Value::Null,
                 )?;
+            }
+        },
+        Cmd::Hooks(h) => match h {
+            HooksCmd::List => {
+                let v = c.get("/api/v1/hooks")?;
+                x.print(&v, |v| {
+                    let mut rows = vec![vec![
+                        "NAME".into(),
+                        "KIND".into(),
+                        "RUNS".into(),
+                        "TIMEOUT".into(),
+                        "USED BY".into(),
+                    ]];
+                    for h in v.as_array().into_iter().flatten() {
+                        let runs = match h["argv"].as_array() {
+                            Some(a) => a.iter().map(s).collect::<Vec<_>>().join(" "),
+                            None => format!(
+                                "{}{}",
+                                s(&h["url"]),
+                                if h["has_secret"] == json!(true) {
+                                    " (with a secret)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        };
+                        let used: Vec<String> = h["used_by"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(s)
+                            .collect();
+                        rows.push(vec![
+                            s(&h["name"]),
+                            s(&h["kind"]),
+                            runs,
+                            format!("{}s", s(&h["timeout_secs"])),
+                            if used.is_empty() {
+                                "-".into()
+                            } else {
+                                used.join(",")
+                            },
+                        ]);
+                    }
+                    table(rows);
+                });
+            }
+            HooksCmd::Add {
+                name,
+                command,
+                http,
+                secret_file,
+                timeout,
+            } => {
+                let mut body = json!({"name": name});
+                if command.is_empty() {
+                    body["url"] = json!(http);
+                } else {
+                    body["argv"] = json!(command);
+                }
+                if let Some(p) = secret_file {
+                    let t = std::fs::read_to_string(&p)
+                        .map_err(|e| CliError::usage(format!("{}: {e}", p.display())))?;
+                    body["secret"] = json!(t.lines().next().unwrap_or("").trim());
+                }
+                if let Some(t) = timeout {
+                    body["timeout_secs"] = json!(t);
+                }
+                let v = c.post("/api/v1/hooks", &body)?;
+                x.print(&v, |v| {
+                    println!(
+                        "hook {}: {}, {}s",
+                        s(&v["name"]),
+                        s(&v["kind"]),
+                        s(&v["timeout_secs"])
+                    )
+                });
+            }
+            HooksCmd::Remove { name } => {
+                c.send(
+                    Method::DELETE,
+                    &format!("/api/v1/hooks/{}", enc(&name)),
+                    &Value::Null,
+                )?;
+            }
+            HooksCmd::Test { name } => {
+                let v = c.post(&format!("/api/v1/hooks/{}/test", enc(&name)), &Value::Null)?;
+                x.print(&v, |v| {
+                    match v["failed"].as_str() {
+                        Some(why) => println!("{}: failed: {why}", s(&v["hook"])),
+                        None => println!("{}: {}", s(&v["hook"]), s(&v["verdict"])),
+                    }
+                    if !s(&v["message"]).is_empty() {
+                        println!("  {}", s(&v["message"]));
+                    }
+                    for f in v["findings"].as_array().into_iter().flatten() {
+                        println!("  found {} in {}", s(&f["rule"]), s(&f["path"]));
+                    }
+                });
+            }
+        },
+        Cmd::Held(h) => match (h.cmd, h.repo, h.id) {
+            (Some(HeldCmd::Release { repo, id }), ..) => {
+                let v = c.post(
+                    &format!("/api/v1/repos/{}/held/{id}/release", enc(&repo)),
+                    &Value::Null,
+                )?;
+                x.print(&v, show_outcome);
+            }
+            (Some(HeldCmd::Reject { repo, id }), ..) => {
+                let v = c.post(
+                    &format!("/api/v1/repos/{}/held/{id}/reject", enc(&repo)),
+                    &Value::Null,
+                )?;
+                x.print(&v, |v| {
+                    println!("held change {id} rejected: {}", s(&v["summary"]))
+                });
+            }
+            (None, Some(repo), None) => {
+                let v = c.get(&format!("/api/v1/repos/{}/held", enc(&repo)))?;
+                x.print(&v, |v| {
+                    let mut rows = vec![vec![
+                        "ID".into(),
+                        "WHAT".into(),
+                        "BY".into(),
+                        "WHY".into(),
+                        "WHEN".into(),
+                        "EXPIRES".into(),
+                    ]];
+                    rows.extend(v.as_array().into_iter().flatten().map(held_line));
+                    table(rows);
+                });
+            }
+            (None, Some(repo), Some(id)) => {
+                let v = c.get(&format!("/api/v1/repos/{}/held/{id}", enc(&repo)))?;
+                x.print(&v, |v| {
+                    println!("held change {}: {}", s(&v["id"]), s(&v["summary"]));
+                    println!("by {}, {}", s(&v["actor"]), when(v["created"].as_i64()));
+                    println!("{}: {}", s(&v["verdict"]), s(&v["message"]));
+                    if let Some(t) = v["expires"].as_i64() {
+                        println!("expires {}", when(Some(t)));
+                    }
+                    for r in v["verdicts"].as_array().into_iter().flatten() {
+                        match r["failed"].as_str() {
+                            Some(why) => println!("  {}: failed: {why}", s(&r["hook"])),
+                            None => println!(
+                                "  {}: {} {}",
+                                s(&r["hook"]),
+                                s(&r["verdict"]),
+                                s(&r["message"])
+                            ),
+                        }
+                    }
+                    for f in v["findings"].as_array().into_iter().flatten() {
+                        println!(
+                            "  found {} in {} ({})",
+                            s(&f["rule"]),
+                            s(&f["path"]),
+                            s(&f["preview"])
+                        );
+                    }
+                    for f in v["files"].as_array().into_iter().flatten() {
+                        println!("  file {} {}", s(&f["path"]), s(&f["sha256"]));
+                    }
+                });
+            }
+            (None, None, _) => {
+                return Err(CliError::usage(
+                    "pkgpod held REPO [ID], pkgpod held release REPO ID, pkgpod held reject REPO ID",
+                ));
             }
         },
         Cmd::Webhook(w) => match w {

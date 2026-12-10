@@ -30,6 +30,38 @@ pub fn text(st: StatusCode, msg: impl Into<String>) -> Response {
     r
 }
 
+/// The header that names the held change an upload became: its id.
+pub const HELD_HEADER: &str = "x-pkgpod-held";
+
+/// What a client is told of its upload to repository `repo` that `out`
+/// says is held for review ([`pkgpod_engine::Outcome::held`]): `held
+/// for review: <why>; id <n>; <where an admin reviews it>`. None where
+/// it was not held.
+pub fn held_text(repo: &str, out: &pkgpod_engine::Outcome) -> Option<String> {
+    let id = out.held?;
+    let why = out.held_why().unwrap_or("its checks");
+    Some(format!(
+        "held for review: {why}; id {id}; /r/{repo}/held/{id}"
+    ))
+}
+
+/// The answer to an upload to repository `repo` held for review:
+/// 202 Accepted, [`held_text`] as plain text, the held change's id in
+/// [`HELD_HEADER`]. None where `out` was not held.
+pub fn held(repo: &str, out: &pkgpod_engine::Outcome) -> Option<Response> {
+    let mut r = text(StatusCode::ACCEPTED, held_text(repo, out)?);
+    set_held(&mut r, out);
+    Some(r)
+}
+
+/// Names the held change `out` became in `r`'s [`HELD_HEADER`], where
+/// it was held (an answer of a protocol's own shape).
+pub fn set_held(r: &mut Response, out: &pkgpod_engine::Outcome) {
+    if let Some(id) = out.held {
+        r.headers_mut().insert(HELD_HEADER, HeaderValue::from(id));
+    }
+}
+
 /// A JSON value, compact, as `application/json` (axum's `Json`).
 pub fn json(st: StatusCode, v: &Value) -> Response {
     let mut r = Response::new(body::full(serde_json::to_vec(v).expect("a JSON value")));

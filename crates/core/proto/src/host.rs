@@ -28,6 +28,12 @@ pub trait Who: Send + Sync {
     /// is read by anyone, an internal one by any caller with a user).
     /// Blocks.
     fn role(&self, repo: &str, vis: Visibility) -> Option<Role>;
+    /// Whether they are an admin of hosted repository `repo`, which
+    /// rules on what they may replace or publish
+    /// ([`pkgpod_engine::Actor::admin`]). Blocks.
+    fn admin(&self, repo: &RepoInfo) -> bool {
+        self.role(&repo.name, Visibility::of(repo)) == Some(Role::Admin)
+    }
 }
 
 /// The caller of a request.

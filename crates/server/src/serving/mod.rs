@@ -2767,6 +2767,11 @@ async fn put(
     })
     .await;
     match res {
+        // Held for review: 202, why in plain text.
+        Ok(Ok(out)) if out.held.is_some() => {
+            let r = pkgpod_proto::reply::held(&repo.name, &out).expect("held");
+            r.map(axum::body::Body::new)
+        }
         Ok(Ok(out)) => {
             let mut r = (
                 StatusCode::CREATED,

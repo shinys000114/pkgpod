@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Checks before publishing (lane g): the secret scanner and server
+//! hooks a hosted repository runs on a client's upload, the uploads
+//! they hold for review (202), released or rejected by the
+//! repository's admins.
+
+use reqwest::Method as M;
+use serde_json::{Value, json};
+
+use crate::common::*;
+use crate::formats::{repo, user};
+
+/// A hook "q" that holds every upload for review, run by `repo`.
+pub(crate) fn hold_uploads(s: &Server, repo: &str) {
+    let say = "echo '{\"result\":\"quarantine\",\"message\":\"q looked\"}'";
+    s.cli(&["hooks", "add", "q", "--command", "/bin/sh", "-c", say])
+        .unwrap();
+    s.cli(&["repo", "set", repo, "hooks_before=q"]).unwrap();
+}
+
+/// The id of the only change held in `repo`.
+pub(crate) fn held_id(s: &Server, repo: &str) -> String {
+    let v = s.json(&["held", repo]);
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    v[0]["id"].to_string()
+}
+
+/// Releases every change held in `repo`: how many there were.
+pub(crate) fn release_all(s: &Server, repo: &str) -> usize {
+    let v = s.json(&["held", repo]);
+    let all = v.as_array().unwrap();
+    for h in all {
+        s.cli(&["held", "release", repo, &h["id"].to_string()])
+            .unwrap();
+    }
+    all.len()
+}
+
+/// A GitLab token's shape, made of parts here (the scanner finds it).
+fn secret_text() -> String {
+    format!(
+        "settings\ntoken: {}{}\n",
+        ["gl", "pat", "-"].concat(),
+        "x1-_".repeat(5)
+    )
+}
+
+/// `POST /api/v1/repos/{repo}/upload?path=…` of `body` as admin.
+fn api_upload(s: &Server, repo: &str, path: &str, body: &str) -> Reply {
+    let pw = admin_password(s);
+    send_as(
+        M::POST,
+        &format!(
+            "{}/api/v1/repos/{repo}/upload?path={path}&filename=f",
+            s.api
+        ),
+        Who::Pw("admin", &pw),
+        body,
+    )
+}
+
+/// `m path` of the API as admin, with a JSON body if given.
+fn api(s: &Server, m: M, path: &str, body: Option<Value>) -> (u16, Value) {
+    let pw = admin_password(s);
+    let mut r = reqwest::blocking::Client::new()
+        .request(m, format!("{}{path}", s.api))
+        .basic_auth("admin", Some(pw));
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let r = r.send().unwrap();
+    let st = r.status().as_u16();
+    let t = r.text().unwrap();
+    (st, serde_json::from_str(&t).unwrap_or(Value::String(t)))
+}
+
+/// What the serving listener answers at `path`, anonymous.
+fn served(s: &Server, path: &str) -> (u16, String) {
+    get(&s.url(path), None)
+}
+
+/// A secret in an upload holds it back: 202, why and its id, nothing
+/// published; the repository's admin sees what was found, downloads
+/// the file, releases it (published as uploaded) or rejects it (gone).
+/// The API, the CLI and a tree PUT alike; each step is in the audit
+/// log.
+#[test]
+fn a_secret_holds_an_upload_for_review() {
+    let s = Server::start();
+    repo(&s, "acme -f files -s visibility=public");
+
+    // The API: 202, the id in the header and the body.
+    let r = api_upload(&s, "acme", "conf/hello.txt", &secret_text());
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id: i64 = r.h("x-pkgpod-held").expect("held header").parse().unwrap();
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v[0]["held"], id, "{v}");
+    assert_eq!(v[0]["version"], Value::Null, "{v}");
+    let msg = v[0]["message"].as_str().unwrap();
+    assert!(msg.starts_with("held for review: secrets"), "{msg}");
+    assert!(
+        msg.ends_with(&format!("; id {id}; /r/acme/held/{id}")),
+        "{msg}"
+    );
+    assert_eq!(served(&s, "/acme/conf/hello.txt").0, 404);
+
+    // What was found, by whom, the file.
+    let (st, h) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id}"), None);
+    assert_eq!(st, 200, "{h}");
+    assert_eq!(h["actor"], "admin", "{h}");
+    assert_eq!(h["verdict"], "quarantine", "{h}");
+    assert_eq!(h["findings"][0]["rule"], "gitlab-token", "{h}");
+    assert_eq!(h["findings"][0]["hook"], "secrets", "{h}");
+    assert_eq!(h["files"][0]["path"], "conf/hello.txt", "{h}");
+    assert!(h["expires"].as_i64().unwrap() > pkgpod_base_now() + 13 * 86400);
+    let (st, f) = api(
+        &s,
+        M::GET,
+        &format!("/api/v1/repos/acme/held/{id}/files/conf%2Fhello.txt"),
+        None,
+    );
+    assert_eq!((st, f), (200, Value::String(secret_text())));
+    let out = cli_ok(&s, "held acme");
+    assert!(
+        out.contains("conf/hello.txt") && out.contains("secrets"),
+        "{out}"
+    );
+    let out = cli_ok(&s, &format!("held acme {id}"));
+    assert!(
+        out.contains("found gitlab-token in conf/hello.txt"),
+        "{out}"
+    );
+    // Another repository's id is not found there.
+    repo(&s, "other -f files");
+    let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/other/held/{id}"), None);
+    assert_eq!(st, 404);
+
+    // Released: published as uploaded, the checks not run again.
+    let out = cli_ok(&s, &format!("held release acme {id}"));
+    assert!(out.contains("version"), "{out}");
+    assert_eq!(served(&s, "/acme/conf/hello.txt"), (200, secret_text()));
+    let (_, l) = api(&s, M::GET, "/api/v1/repos/acme/held", None);
+    assert_eq!(l, json!([]));
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(v[0]["actor"], "admin", "{v}");
+
+    // The CLI's upload: it succeeds, saying why it was held.
+    let f = s.dir.path().join("two.txt");
+    std::fs::write(&f, secret_text()).unwrap();
+    let out = s
+        .cli(&[
+            "upload",
+            "acme",
+            f.to_str().unwrap(),
+            "-s",
+            "path=conf/two.txt",
+        ])
+        .unwrap();
+    assert!(out.contains("held for review: secrets"), "{out}");
+    let id2: i64 = out
+        .split("; id ")
+        .nth(1)
+        .and_then(|t| t.split(';').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Rejected: gone, never published.
+    let out = cli_ok(&s, &format!("held reject acme {id2}"));
+    assert!(out.contains("rejected"), "{out}");
+    assert_eq!(served(&s, "/acme/conf/two.txt").0, 404);
+    let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id2}"), None);
+    assert_eq!(st, 404);
+
+    // A tree PUT: 202, the reason in plain text.
+    let pw = admin_password(&s);
+    let r = send_as(
+        M::PUT,
+        &s.url("/acme/conf/three.txt"),
+        Who::Pw("admin", &pw),
+        secret_text(),
+    );
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert!(r.body.starts_with("held for review: secrets"), "{}", r.body);
+    assert!(r.h("x-pkgpod-held").is_some());
+
+    // A file with no secret is published at once.
+    let r = api_upload(&s, "acme", "conf/plain.txt", "hello\n");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(served(&s, "/acme/conf/plain.txt").1, "hello\n");
+
+    // Off: published at once, secret or not.
+    cli_ok(&s, "repo set acme scan_secrets=false");
+    let r = api_upload(&s, "acme", "conf/four.txt", &secret_text());
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    for (action, n) in [("upload held", 3), ("held release", 1), ("held reject", 1)] {
+        assert_eq!(audited_rows(&s, "acme", action).len(), n, "{action}");
+    }
+}
+
+/// Server hooks: added by server admins, picked by name; an unknown
+/// name is refused, one in use is not removed. A repository's readers
+/// do not see its checks' settings. A reject refuses the upload with
+/// the hook's words, a warning publishes it and is kept in its checks,
+/// a hook that fails counts as hooks_on_failure says. An HTTP hook is
+/// given a signed address of each file, good only for it.
+#[test]
+fn hooks_decide_what_is_published() {
+    let s = Server::start();
+    repo(&s, "acme -f files -s visibility=public");
+    let say = |name: &str, result: &str| {
+        let json = format!("echo '{{\"result\":\"{result}\",\"message\":\"{name} said so\"}}'");
+        let out = s
+            .cli(&[
+                "hooks",
+                "add",
+                name,
+                "--timeout",
+                "20",
+                "--command",
+                "/bin/sh",
+                "-c",
+                &json,
+            ])
+            .unwrap();
+        assert!(out.contains(&format!("hook {name}: command, 20s")), "{out}");
+    };
+    say("q", "quarantine");
+    say("r", "reject");
+    say("w", "warn");
+    s.cli(&[
+        "hooks",
+        "add",
+        "boom",
+        "--command",
+        "/bin/sh",
+        "-c",
+        "exit 3",
+    ])
+    .unwrap();
+    let (st, _) = api(
+        &s,
+        M::POST,
+        "/api/v1/hooks",
+        Some(json!({"name": "q", "argv": ["/bin/true"]})),
+    );
+    assert_eq!(st, 409);
+    let out = s.cli(&["hooks", "test", "q"]).unwrap();
+    assert!(
+        out.contains("q: quarantine") && out.contains("q said so"),
+        "{out}"
+    );
+
+    // Unknown names are refused; readers do not see these settings.
+    let e = cli_fails(&s, "repo set acme hooks_before=nope");
+    assert!(e.contains("no hook \"nope\""), "{e}");
+    cli_ok(&s, "repo set acme hooks_before=r");
+    user(&s, "reader");
+    cli_ok(&s, "grant set acme user:reader read");
+    let r = send_as(
+        M::GET,
+        &format!("{}/api/v1/repos/acme", s.api),
+        Who::User("reader"),
+        "",
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["settings"]["visibility"], "public", "{v}");
+    for k in [
+        "scan_secrets",
+        "scan_verdict",
+        "hooks_before",
+        "hooks_on_failure",
+        "held_days",
+    ] {
+        assert!(v["settings"].get(k).is_none(), "{k}: {v}");
+    }
+    let e = cli_fails(&s, "hooks remove r");
+    assert!(e.contains("acme"), "{e}");
+
+    // A reject: refused, the hook's words.
+    let r = api_upload(&s, "acme", "a.txt", "hello\n");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("r said so"), "{}", r.body);
+    assert_eq!(served(&s, "/acme/a.txt").0, 404);
+
+    // A warning: published, kept in the version's checks.
+    cli_ok(&s, "repo set acme hooks_before=w");
+    let r = api_upload(&s, "acme", "a.txt", "hello\n");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(v[0]["checks"]["gate"]["verdict"], "warn", "{v}");
+    let warned = v[0]["checks"]["gate"]["warnings"][0].as_str().unwrap();
+    assert!(warned.contains("w said so"), "{v}");
+
+    // A hook that fails: rejected, or passed, as the repository says.
+    cli_ok(&s, "repo set acme hooks_before=boom");
+    let r = api_upload(&s, "acme", "b.txt", "hello\n");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("boom failed"), "{}", r.body);
+    cli_ok(&s, "repo set acme hooks_on_failure=pass");
+    let r = api_upload(&s, "acme", "b.txt", "hello\n");
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // An HTTP hook: posted the upload with a signed address of each
+    // file, which answers while the change is held, and nothing else.
+    let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let (url, got) = receiver(code);
+    s.cli(&["hooks", "add", "web", "--http", &url]).unwrap();
+    cli_ok(&s, "repo set acme hooks_before=q,web");
+    let r = api_upload(&s, "acme", "c.txt", "hello held\n");
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id: i64 = r.h("x-pkgpod-held").unwrap().parse().unwrap();
+    let posted = got.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1);
+    let input: Value = serde_json::from_str(&posted[0].2).unwrap();
+    assert_eq!(input["repo"], "acme", "{input}");
+    let at = input["files"][0]["url"].as_str().unwrap().to_string();
+    assert!(at.contains("/api/v1/hook-files/"), "{at}");
+    assert_eq!(get(&at, None), (200, "hello held\n".to_string()));
+    let forged = format!("{}0", &at[..at.len() - 1]);
+    let forged = if forged == at {
+        format!("{}1", &at[..at.len() - 1])
+    } else {
+        forged
+    };
+    assert_eq!(get(&forged, None).0, 404);
+    let (st, h) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id}"), None);
+    assert_eq!(st, 200);
+    let hooks: Vec<&str> = h["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["hook"].as_str().unwrap())
+        .collect();
+    assert!(hooks.contains(&"q") && hooks.contains(&"web"), "{h}");
+    cli_ok(&s, &format!("held reject acme {id}"));
+    assert_eq!(get(&at, None).0, 404);
+
+    let out = cli_ok(&s, "hooks list");
+    assert!(out.contains("web") && out.contains("acme"), "{out}");
+    cli_ok(&s, "repo set acme hooks_before=");
+    cli_ok(&s, "hooks remove r");
+    assert_eq!(audited_rows(&s, "acme", "upload rejected").len(), 2);
+    assert_eq!(audited_rows(&s, "acme", "upload warned").len(), 1);
+    assert_eq!(audited_rows(&s, "q", "hook").len(), 1);
+}
+
+/// An upload held while another changes the repository is published
+/// on release with that other change kept; one whose file changed
+/// since is refused (409), naming the path, and stays held.
+#[test]
+fn a_release_keeps_what_changed_since() {
+    let s = Server::start();
+    repo(&s, "acme -f files -s visibility=public");
+    let r = api_upload(&s, "acme", "x/one.txt", &secret_text());
+    assert_eq!(r.status, 202);
+    let one: i64 = r.h("x-pkgpod-held").unwrap().parse().unwrap();
+    let r = api_upload(&s, "acme", "x/two.txt", &secret_text());
+    let two: i64 = r.h("x-pkgpod-held").unwrap().parse().unwrap();
+    // Meanwhile: another file, and two.txt put another way.
+    assert_eq!(api_upload(&s, "acme", "x/other.txt", "hello\n").status, 200);
+    cli_ok(&s, "repo set acme scan_secrets=false");
+    assert_eq!(api_upload(&s, "acme", "x/two.txt", "plain\n").status, 200);
+    let (st, v) = api(
+        &s,
+        M::POST,
+        &format!("/api/v1/repos/acme/held/{one}/release"),
+        None,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(served(&s, "/acme/x/other.txt").1, "hello\n");
+    assert_eq!(served(&s, "/acme/x/one.txt").1, secret_text());
+    let (st, v) = api(
+        &s,
+        M::POST,
+        &format!("/api/v1/repos/acme/held/{two}/release"),
+        None,
+    );
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("x/two.txt"), "{v}");
+    let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{two}"), None);
+    assert_eq!(st, 200);
+}

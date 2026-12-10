@@ -229,6 +229,9 @@ pub struct App {
     pub oidc: oidc::Verifier,
     /// How full the disks it writes to are ([`ops::disk`]).
     pub disk: ops::disk::Disks,
+    /// The files of uploads being checked by hooks now
+    /// ([`hooks::gate`]).
+    pub hook_files: hooks::gate::Checking,
     /// The requests the listeners take at once ([`ops::limit`]).
     pub limits: ops::limit::Limits,
     /// The storages' read caches on a faster disk ([`ops::cache`]).
@@ -360,7 +363,7 @@ impl App {
         let egress = crate::ops::egress::load(&db)?;
         let last_seq = engine.cache_last_seq()?;
         let limits = ops::limit::Limits::new(&db);
-        Ok(Arc::new_cyclic(|me| App {
+        let app = Arc::new_cyclic(|me: &std::sync::Weak<App>| App {
             cfg,
             db,
             engine,
@@ -379,6 +382,7 @@ impl App {
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
             disk: ops::disk::Disks::default(),
+            hook_files: Default::default(),
             limits,
             read_cache: Default::default(),
             ready: Default::default(),
@@ -399,7 +403,13 @@ impl App {
             settings_waits: Mutex::new(None),
             #[cfg(test)]
             cache_read: Mutex::new(None),
-        }))
+        });
+        // A client's upload to a repository with checks before
+        // publishing goes through its hooks.
+        app.engine.set_gate(Arc::new(hooks::gate::HookGate {
+            app: Arc::downgrade(&app),
+        }));
+        Ok(app)
     }
 
     /// What fetches from elsewhere go out by: the one Egress, made from

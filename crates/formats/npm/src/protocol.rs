@@ -565,62 +565,76 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
 
 async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -> Response {
     let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
-    let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
-        let p = crate::parse_publish(&name2, &body)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        drop(body);
-        let (sha, size) = w.repo().store().put_bytes(&p.tarball).map_err(|e| {
-            let e = app2.store_failed(&e);
-            (e.status(), e.to_string())
-        })?;
-        let meta = VersionMeta {
-            manifest: p.manifest.clone(),
-            shasum: p.shasum.clone(),
-            integrity: p.integrity.clone(),
-            time: pkgpod_base::now(),
-        };
-        // Into the repository the request found, not one made again
-        // under its name since.
-        let edit = |_: &pkgpod_engine::Cx, e: &mut pkgpod_engine::Edit| {
-            let at = version_path(&p.name, &p.version);
-            if e.get(&at)?.is_some() {
-                return Err(pkgpod_engine::Error::Conflict(format!(
-                    "cannot publish over the previously published version {}@{}",
-                    p.name, p.version
-                )));
+    let repo = a.writer.repo().name.clone();
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<pkgpod_engine::Outcome, (StatusCode, String)> {
+            let p = crate::parse_publish(&name2, &body)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            drop(body);
+            let (sha, size) = w.repo().store().put_bytes(&p.tarball).map_err(|e| {
+                let e = app2.store_failed(&e);
+                (e.status(), e.to_string())
+            })?;
+            let meta = VersionMeta {
+                manifest: p.manifest.clone(),
+                shasum: p.shasum.clone(),
+                integrity: p.integrity.clone(),
+                time: pkgpod_base::now(),
+            };
+            // Into the repository the request found, not one made again
+            // under its name since.
+            let edit = |_: &pkgpod_engine::Cx, e: &mut pkgpod_engine::Edit| {
+                let at = version_path(&p.name, &p.version);
+                if e.get(&at)?.is_some() {
+                    return Err(pkgpod_engine::Error::Conflict(format!(
+                        "cannot publish over the previously published version {}@{}",
+                        p.name, p.version
+                    )));
+                }
+                e.put(&at, Entry::blob(sha, size, meta.to_json()))?;
+                let mut tags = p.tags.clone();
+                // The first version is latest whatever it was tagged.
+                if !tags.iter().any(|t| t == "latest")
+                    && e.get(&tag_path(&p.name, "latest"))?.is_none()
+                {
+                    tags.push("latest".into());
+                }
+                for t in &tags {
+                    e.put(&tag_path(&p.name, t), Entry::Ref { target: at.clone() })?;
+                }
+                Ok(format!(
+                    "publish {}@{} ({})",
+                    p.name,
+                    p.version,
+                    tags.join(", ")
+                ))
+            };
+            match w.change("publish", Box::new(edit)) {
+                Ok(o) => Ok(o),
+                Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
+                Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
+                Err(e) => Err(match app2.failed(&e) {
+                    Some(f) => (f.status(), f.to_string()),
+                    None => (StatusCode::BAD_REQUEST, e.to_string()),
+                }),
             }
-            e.put(&at, Entry::blob(sha, size, meta.to_json()))?;
-            let mut tags = p.tags.clone();
-            // The first version is latest whatever it was tagged.
-            if !tags.iter().any(|t| t == "latest") && e.get(&tag_path(&p.name, "latest"))?.is_none()
-            {
-                tags.push("latest".into());
-            }
-            for t in &tags {
-                e.put(&tag_path(&p.name, t), Entry::Ref { target: at.clone() })?;
-            }
-            Ok(format!(
-                "publish {}@{} ({})",
-                p.name,
-                p.version,
-                tags.join(", ")
-            ))
-        };
-        match w.change("publish", Box::new(edit)) {
-            Ok(o) => Ok(o.summary),
-            Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
-            Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
-            Err(e) => Err(match app2.failed(&e) {
-                Some(f) => (f.status(), f.to_string()),
-                None => (StatusCode::BAD_REQUEST, e.to_string()),
-            }),
-        }
-    })
+        },
+    )
     .await;
     match res {
-        Ok(Ok(s)) => reply(
+        // Held for review: accepted, npm's shape, with why.
+        Ok(Ok(o)) if o.held.is_some() => {
+            let said = pkgpod_proto::reply::held_text(&repo, &o).unwrap_or_default();
+            let mut r = reply(
+                StatusCode::ACCEPTED,
+                json!({"ok": true, "id": name, "summary": o.summary, "held": o.held, "message": said}),
+            );
+            pkgpod_proto::reply::set_held(&mut r, &o);
+            r
+        }
+        Ok(Ok(o)) => reply(
             StatusCode::CREATED,
-            json!({"ok": true, "id": name, "summary": s}),
+            json!({"ok": true, "id": name, "summary": o.summary}),
         ),
         Ok(Err((st, m))) => err(st, m),
         Err(_) => internal(),

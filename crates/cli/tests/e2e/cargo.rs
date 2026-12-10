@@ -555,3 +555,44 @@ fn cargo_publish_build_yank() {
     let (ok, out) = cargo(&home, &a, &["run", "-q"], &tok);
     assert!(ok && out.contains("hello_pod 0.3.0"), "{out}");
 }
+
+/// Lane g: a publish the repository's checks hold for review is
+/// answered 202 with why among the warnings cargo prints; cargo then
+/// waits for the crate in the index, which it finds once a repository
+/// admin releases it, and builds with it.
+#[test]
+fn cargo_publish_held_for_review() {
+    if !have("cargo") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "crates -f cargo");
+    crate::held::hold_uploads(&s, "crates");
+    let reg = s.url("/crates/");
+    let home = cargo_home(s.dir.path(), "cargohome", &format!("{reg}index/"), true);
+    let src = s.dir.path().join("cargosrc");
+    let krate = lib(&src, "hello_pod", "0.1.0");
+    let (h2, t2) = (home.clone(), tok.clone());
+    let t0 = std::time::Instant::now();
+    let publish = std::thread::spawn(move || cargo(&h2, &krate, &PUBLISH, &t2));
+    // Released while cargo waits for it.
+    let id = loop {
+        let v = s.json(&["held", "crates"]);
+        if let Some(id) = v[0]["id"].as_i64() {
+            break id.to_string();
+        }
+        assert!(t0.elapsed().as_secs() < 60, "never held");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    s.cli(&["held", "release", "crates", &id]).unwrap();
+    let (ok, out) = publish.join().unwrap();
+    eprintln!(
+        "cargo publish, held then released: ok {ok} in {:?}: {out}",
+        t0.elapsed()
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("held for review: q: q looked"), "{out}");
+    let a = app(&src, "app", &dep("hello_pod", "0.1"), PRINT_HELLO);
+    let (ok, out) = cargo(&home, &a, &["run", "-q"], &tok);
+    assert!(ok && out.contains("hello_pod 0.1.0"), "{out}");
+}

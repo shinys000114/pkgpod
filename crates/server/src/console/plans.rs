@@ -128,6 +128,9 @@ pub(crate) async fn upload(
                 .flatten()
                 .map(|r| match r["version"].as_i64() {
                     Some(n) => format!("{}: version {n}", s(&r["summary"])),
+                    None if r["held"].is_i64() => {
+                        format!("{}: {}", s(&r["summary"]), s(&r["message"]))
+                    }
                     None => format!("{}: nothing changed", s(&r["summary"])),
                 })
                 .collect(),

@@ -18,6 +18,8 @@
 //! of its own: the repository says what a failure counts as
 //! ([`HookResult::verdict_or`]).
 
+pub mod defs;
+pub mod gate;
 pub mod run;
 
 use std::fmt;
@@ -27,6 +29,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::checks::{Finding, Limits};
+
+/// A repository's settings of its checks before publishing: shown to
+/// its admins alone.
+pub const GATE_SETTINGS: [&str; 5] = [
+    "scan_secrets",
+    "scan_verdict",
+    "hooks_before",
+    "hooks_on_failure",
+    "held_days",
+];
 
 /// What a hook says of an upload, from the lightest. Of several, the
 /// heaviest holds ([`Verdict::heaviest`]).

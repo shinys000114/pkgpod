@@ -300,3 +300,47 @@ fn helm_push_to_an_oci_repository() {
         assert!(rendered, "{image}: helm template: {out}");
     }
 }
+
+/// Lane g: helm's push to an OCI repository whose checks hold it for
+/// review: the manifest PUT (by digest) is answered 202, which helm
+/// (oras) takes as a failure. Released, a push again tags it (the
+/// manifest is there: nothing new to check), and helm pulls the chart.
+#[test]
+fn helm_push_held_for_review() {
+    let images = images_here(&HELM_IMAGES);
+    if images.is_empty() {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "charts-oci -f oci");
+    crate::held::hold_uploads(&s, "charts-oci");
+    let host = format!("127.0.0.1:{}", s.serve_port);
+    let login = format!("helm registry login {host} --insecure --plain-http -u token -p {tok}");
+    let work = s.dir.path().join("helmwork");
+    std::fs::create_dir_all(&work).unwrap();
+    let make = "set -e; helm create web >/dev/null; \
+                sed -i 's/^version: .*/version: 0.1.0/' web/Chart.yaml; helm package web >/dev/null";
+    succeeded(docker_sh_in(images[0], Some(&work), make));
+    let push = |script: &str| docker_sh_in(images[0], Some(&work), script);
+    let (ok, out) = push(&push_line(&login, &host));
+    eprintln!("helm push, held: ok {ok}: {out}");
+    assert!(!ok && out.contains("202"), "{out}");
+    assert_eq!(crate::held::release_all(&s, "charts-oci"), 1);
+    succeeded(push(&push_line(&login, &host)));
+    let (ok, out) = docker_sh(
+        images[0],
+        &format!(
+            "set -e; export HOME=/tmp; cd /tmp; {login}; \
+             helm pull oci://{host}/charts-oci/web --version 0.1.0 --plain-http; ls web-0.1.0.tgz"
+        ),
+    );
+    assert!(ok, "{out}");
+}
+
+/// helm's push of web-0.1.0.tgz to `host`'s charts-oci, logged in by
+/// `login`.
+fn push_line(login: &str, host: &str) -> String {
+    format!(
+        "set -e; export HOME=/tmp; {login}; helm push web-0.1.0.tgz oci://{host}/charts-oci --plain-http"
+    )
+}

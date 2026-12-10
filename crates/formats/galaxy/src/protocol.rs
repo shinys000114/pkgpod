@@ -412,9 +412,15 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .upload(&r, &up, &json!({}), &actor)
+            .upload(&r, &up, &json!({}), by)
             // The same artifact again changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {
@@ -423,11 +429,23 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             })
     })
     .await;
+    let task = format!(
+        "{}api/v3/imports/collections/{}/",
+        a.base,
+        &sha256.hex()[..16]
+    );
     match res {
-        Ok(Ok(_)) => reply(
-            StatusCode::ACCEPTED,
-            json!({"task": format!("{}api/v3/imports/collections/{}/", a.base, &sha256.hex()[..16])}),
-        ),
+        // Held for review: the import's answer, with why.
+        Ok(Ok(o)) if o.held.is_some() => {
+            let said = pkgpod_proto::reply::held_text(&a.repo.name, &o).unwrap_or_default();
+            let mut r = reply(
+                StatusCode::ACCEPTED,
+                json!({"task": task, "held": o.held, "message": said}),
+            );
+            pkgpod_proto::reply::set_held(&mut r, &o);
+            r
+        }
+        Ok(Ok(_)) => reply(StatusCode::ACCEPTED, json!({ "task": task })),
         Ok(Err(pkgpod_engine::Error::Conflict(m) | pkgpod_engine::Error::Invalid(m))) => {
             error(StatusCode::BAD_REQUEST, m)
         }

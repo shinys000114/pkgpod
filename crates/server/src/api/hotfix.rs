@@ -101,7 +101,7 @@ pub(crate) async fn hotfix(
         let _held = app.hold_names();
         let (r, fence) = app.repo_to_write(&c, &repo)?;
         let reads = super::deps_reads(app, &c, &repo);
-        let by = pkgpod_engine::Actor::reading(c.name(), &reads);
+        let by = super::actor_of(app, &c, &repo, &reads);
         let with_deps = yes(&q.with_deps);
         if with_deps && r.format != "deb" {
             return Err(Error::Invalid(format!(

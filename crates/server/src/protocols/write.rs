@@ -45,7 +45,11 @@ impl Writes for RequestWrites {
         let actor = self.caller.name();
         // What its checks read, as its caller may read it.
         let reads = crate::api::deps_reads(&self.app, &self.caller, &self.repo.name);
-        let by = pkgpod_engine::Actor::reading(actor, &reads);
+        let by = pkgpod_engine::Actor {
+            admin: crate::serving::role(&self.app, &self.caller, &self.repo)
+                == Some(crate::auth::Role::Admin),
+            ..pkgpod_engine::Actor::reading(actor, &reads)
+        };
         // A package published, a file put: its version is an upload's.
         let f: Edits<'_> = if matches!(action, "upload" | "publish") {
             Box::new(move |cx, e| {

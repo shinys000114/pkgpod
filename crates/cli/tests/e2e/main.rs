@@ -32,6 +32,7 @@ mod galaxy;
 mod gems;
 mod go;
 mod groups;
+mod held;
 mod helm;
 mod jobs;
 mod labels;

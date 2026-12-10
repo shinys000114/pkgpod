@@ -197,84 +197,103 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
         cx.caller.name().to_string(),
     );
     let name = cx.name.clone();
-    let res = blocking(move || -> Result<(), Response> {
-        // What it names must be here: blobs uploaded or referenced, an
-        // index's children in the image.
-        for b in &parsed.blobs {
-            // keep(): the blob stays young until this manifest names it.
-            if !has_blob(&*app, &r, b) || !r.store().keep(b) {
-                return Err(oci_err(
-                    StatusCode::BAD_REQUEST,
-                    "MANIFEST_BLOB_UNKNOWN",
-                    format!("blob sha256:{} is not uploaded", b.hex()),
-                ));
-            }
-        }
-        let store = r.store();
-        let (d, size) = store.put_bytes(&body).map_err(|e| {
-            let e = app.store_failed(&e);
-            oci_err(e.status(), "UNKNOWN", e.to_string())
-        })?;
-        let meta = parsed.meta();
-        let short = &d.hex()[..12];
-        let summary = match &tag {
-            Some(t) => format!("push {image}:{t} (sha256:{short})"),
-            None => format!("push {image}@sha256:{short}"),
-        };
-        // Into the repository the request found, not one made again
-        // under its name since.
-        let out = app.engine().change(&r, &actor, |_, e| {
-            e.set_origin(pkgpod_engine::Origin::Upload);
-            for c in &parsed.children {
-                if e.get(&manifest_path(&image, c))?.is_none() {
-                    return Err(pkgpod_engine::Error::NotFound(format!(
-                        "MANIFEST_UNKNOWN: the index lists sha256:{}, which is not pushed",
-                        c.hex()
-                    )));
+    let who = cx.caller.clone();
+    let res = blocking(
+        move || -> Result<Option<pkgpod_engine::Outcome>, Response> {
+            // What it names must be here: blobs uploaded or referenced, an
+            // index's children in the image.
+            for b in &parsed.blobs {
+                // keep(): the blob stays young until this manifest names it.
+                if !has_blob(&*app, &r, b) || !r.store().keep(b) {
+                    return Err(oci_err(
+                        StatusCode::BAD_REQUEST,
+                        "MANIFEST_BLOB_UNKNOWN",
+                        format!("blob sha256:{} is not uploaded", b.hex()),
+                    ));
                 }
             }
-            e.put(
-                &manifest_path(&image, &d),
-                Entry::blob(d, size, meta.clone()),
-            )?;
-            if let Some(t) = &tag {
+            let store = r.store();
+            let (d, size) = store.put_bytes(&body).map_err(|e| {
+                let e = app.store_failed(&e);
+                oci_err(e.status(), "UNKNOWN", e.to_string())
+            })?;
+            let meta = parsed.meta();
+            let short = &d.hex()[..12];
+            let summary = match &tag {
+                Some(t) => format!("push {image}:{t} (sha256:{short})"),
+                None => format!("push {image}@sha256:{short}"),
+            };
+            // Into the repository the request found, not one made again
+            // under its name since.
+            let by = pkgpod_engine::Actor {
+                name: &actor,
+                reads: None,
+                admin: who.admin(&r),
+            };
+            let out = app.engine().change(&r, by, |_, e| {
+                e.set_origin(pkgpod_engine::Origin::Upload);
+                for c in &parsed.children {
+                    if e.get(&manifest_path(&image, c))?.is_none() {
+                        return Err(pkgpod_engine::Error::NotFound(format!(
+                            "MANIFEST_UNKNOWN: the index lists sha256:{}, which is not pushed",
+                            c.hex()
+                        )));
+                    }
+                }
                 e.put(
-                    &tag_path(&image, t),
-                    Entry::Ref {
-                        target: manifest_path(&image, &d),
-                    },
+                    &manifest_path(&image, &d),
+                    Entry::blob(d, size, meta.clone()),
                 )?;
-            }
-            Ok(summary.clone())
-        });
-        match out {
-            Ok(o) => {
-                // The same manifest at the same tag again changes
-                // nothing: no row.
-                if o.version.is_some() {
-                    app.audit_in(&actor, "push", &r, &o.summary);
+                if let Some(t) = &tag {
+                    e.put(
+                        &tag_path(&image, t),
+                        Entry::Ref {
+                            target: manifest_path(&image, &d),
+                        },
+                    )?;
                 }
-                Ok(())
+                Ok(summary.clone())
+            });
+            match out {
+                Ok(o) => {
+                    // The same manifest at the same tag again changes
+                    // nothing: no row.
+                    if o.version.is_some() {
+                        app.audit_in(&actor, "push", &r, &o.summary);
+                    }
+                    Ok(o.held.is_some().then_some(o))
+                }
+                Err(pkgpod_engine::Error::NotFound(m)) if m.starts_with("MANIFEST_UNKNOWN") => {
+                    Err(oci_err(
+                        StatusCode::BAD_REQUEST,
+                        "MANIFEST_UNKNOWN",
+                        m.trim_start_matches("MANIFEST_UNKNOWN: "),
+                    ))
+                }
+                Err(pkgpod_engine::Error::Deleted(m)) => {
+                    Err(oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m))
+                }
+                Err(e) => Err(match app.failed(&e) {
+                    Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),
+                    None => oci_err(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", e.to_string()),
+                }),
             }
-            Err(pkgpod_engine::Error::NotFound(m)) if m.starts_with("MANIFEST_UNKNOWN") => {
-                Err(oci_err(
-                    StatusCode::BAD_REQUEST,
-                    "MANIFEST_UNKNOWN",
-                    m.trim_start_matches("MANIFEST_UNKNOWN: "),
-                ))
-            }
-            Err(pkgpod_engine::Error::Deleted(m)) => {
-                Err(oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m))
-            }
-            Err(e) => Err(match app.failed(&e) {
-                Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),
-                None => oci_err(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", e.to_string()),
-            }),
-        }
-    })
+        },
+    )
     .await;
     match res {
-        Some(Ok(())) => {
+        // Held for review: accepted, why in the body, not served until
+        // it is released.
+        Some(Ok(Some(o))) => {
+            let mut resp = pkgpod_proto::reply::held(&cx.r.name, &o).expect("held");
+            set(
+                &mut resp,
+                "Docker-Content-Digest",
+                &format!("sha256:{}", digest.hex()),
+            );
+            resp
+        }
+        Some(Ok(None)) => {
             let digest = format!("sha256:{}", digest.hex());
             let mut resp = reply(StatusCode::CREATED);
             set(

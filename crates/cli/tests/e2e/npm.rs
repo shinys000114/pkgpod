@@ -1289,3 +1289,59 @@ fn npm_dist_tag_audit_rows_name_the_change() {
     ];
     assert_eq!(rows, want, "{log}");
 }
+
+/// Lane g: a publish the repository's checks hold for review is
+/// answered 202 in npm's shape with why; npm takes it as published
+/// (exit 0) though nothing is installable until a repository admin
+/// releases it. A rejected one never is.
+#[test]
+fn npm_publish_held_for_review() {
+    if !have("npm") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    crate::held::hold_uploads(&s, "js");
+    let reg = s.url("/js/");
+    let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
+    let src = s.dir.path().join("npmsrc");
+    let (ok, out) = npm(
+        &home,
+        &npm_package(&src, "hello-pkg", "1.0.0"),
+        &["publish"],
+    );
+    eprintln!("npm publish, held: ok {ok}: {out}");
+    assert!(ok, "{out}");
+    let install = ["install", "--no-audit", "--no-fund", "hello-pkg@1.0.0"];
+    let app = fresh(&s, "app1");
+    let (ok, out) = npm(&home, &app, &install);
+    assert!(!ok, "installed before its release: {out}");
+    let id = crate::held::held_id(&s, "js");
+    s.cli(&["held", "release", "js", &id]).unwrap();
+    let app = fresh(&s, "app2");
+    succeeded(npm(&home, &app, &install));
+    assert!(installed(&app, "hello-pkg").contains("1.0.0"));
+    // Rejected: never there.
+    succeeded(npm(
+        &home,
+        &npm_package(&src, "hello-pkg", "1.1.0"),
+        &["publish"],
+    ));
+    let id = crate::held::held_id(&s, "js");
+    s.cli(&["held", "reject", "js", &id]).unwrap();
+    let app = fresh(&s, "app3");
+    let install = ["install", "--no-audit", "--no-fund", "hello-pkg@1.1.0"];
+    assert!(!npm(&home, &app, &install).0);
+    // The answer npm read.
+    let (st, body) = put_packument(&s, "/js/hello-raw", As::Token(&tok), "hello-raw", "1.0.0");
+    assert_eq!(st, 202, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("held for review: q: q looked"),
+        "{v}"
+    );
+}

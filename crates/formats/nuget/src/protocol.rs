@@ -428,9 +428,15 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .upload(&r, &up, &json!({"symbols": symbols}), &actor)
+            .upload(&r, &up, &json!({"symbols": symbols}), by)
             // The same package again changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {
@@ -440,6 +446,7 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
     })
     .await;
     match res {
+        Ok(Ok(o)) if o.held.is_some() => pkgpod_proto::reply::held(&a.repo.name, &o).expect("held"),
         Ok(Ok(o)) if o.version.is_some() => text(StatusCode::CREATED, o.summary),
         Ok(Ok(o)) => text(StatusCode::ACCEPTED, o.summary),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),

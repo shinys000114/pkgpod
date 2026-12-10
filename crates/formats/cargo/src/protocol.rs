@@ -258,35 +258,49 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         }
     };
     let (app2, w) = (app.clone(), a.writer.clone());
-    let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
-        let p = crate::parse_publish(&body, pkgpod_base::now())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let (sha, size) = w
-            .repo()
-            .store()
-            .put_bytes(&body[p.krate.clone()])
-            .map_err(|e| {
-                let e = app2.store_failed(&e);
-                (e.status(), e.to_string())
-            })?;
-        drop(body);
-        // Into the repository the request found, not one made again
-        // under its name since.
-        match w.change(
-            "publish",
-            Box::new(|_, e| crate::Cargo::add(e, &p, sha, size)),
-        ) {
-            Ok(o) => Ok(o.summary),
-            Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),
-            Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
-            Err(e) => Err(match app2.failed(&e) {
-                Some(f) => (f.status(), f.to_string()),
-                None => (StatusCode::BAD_REQUEST, e.to_string()),
-            }),
-        }
-    })
+    let repo = a.writer.repo().name.clone();
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<pkgpod_engine::Outcome, (StatusCode, String)> {
+            let p = crate::parse_publish(&body, pkgpod_base::now())
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let (sha, size) = w
+                .repo()
+                .store()
+                .put_bytes(&body[p.krate.clone()])
+                .map_err(|e| {
+                    let e = app2.store_failed(&e);
+                    (e.status(), e.to_string())
+                })?;
+            drop(body);
+            // Into the repository the request found, not one made again
+            // under its name since.
+            match w.change(
+                "publish",
+                Box::new(|_, e| crate::Cargo::add(e, &p, sha, size)),
+            ) {
+                Ok(o) => Ok(o),
+                Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),
+                Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
+                Err(e) => Err(match app2.failed(&e) {
+                    Some(f) => (f.status(), f.to_string()),
+                    None => (StatusCode::BAD_REQUEST, e.to_string()),
+                }),
+            }
+        },
+    )
     .await;
     match res {
+        // Held for review: accepted, with why among the warnings cargo
+        // prints.
+        Ok(Ok(o)) if o.held.is_some() => {
+            let said = pkgpod_proto::reply::held_text(&repo, &o).unwrap_or_default();
+            let mut r = reply(
+                StatusCode::ACCEPTED,
+                json!({"warnings": {"invalid_categories": [], "invalid_badges": [], "other": [said]}}),
+            );
+            pkgpod_proto::reply::set_held(&mut r, &o);
+            r
+        }
         Ok(Ok(_)) => reply(
             StatusCode::OK,
             json!({"warnings": {"invalid_categories": [], "invalid_badges": [], "other": []}}),

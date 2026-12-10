@@ -82,10 +82,15 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         };
         // Into the repository the request found, not one made again
         // under its name since.
-        let (app2, r) = (app.clone(), a.repo.clone());
+        let (app2, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
         let res = tokio::task::spawn_blocking(move || {
+            let by = pkgpod_engine::Actor {
+                name: &actor,
+                reads: None,
+                admin: who.admin(&r),
+            };
             app2.engine()
-                .upload(&r, &up, &serde_json::json!({}), &actor)
+                .upload(&r, &up, &serde_json::json!({}), by)
                 // The same gem again changes nothing: no row.
                 .inspect(|o| {
                     if o.version.is_some() {
@@ -95,6 +100,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         })
         .await;
         return match res {
+            Ok(Ok(o)) if o.held.is_some() => {
+                pkgpod_proto::reply::held(&a.repo.name, &o).expect("held")
+            }
             Ok(Ok(o)) => text(StatusCode::OK, o.summary),
             Ok(Err(e)) => failed(&*app, e),
             Err(_) => internal(),

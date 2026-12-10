@@ -398,9 +398,15 @@ async fn publish(
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .upload(&r, &up, &params, &actor)
+            .upload(&r, &up, &params, by)
             // The same archive again changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {
@@ -410,6 +416,9 @@ async fn publish(
     })
     .await;
     match res {
+        Ok(Ok(o)) if o.held.is_some() => {
+            versioned(pkgpod_proto::reply::held(&a.repo.name, &o).expect("held"))
+        }
         Ok(Ok(_)) => {
             let mut r = versioned(pkgpod_proto::reply::status(StatusCode::CREATED));
             // The release as kept: its version trimmed, as ingest takes it.

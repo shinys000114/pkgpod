@@ -222,9 +222,15 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .upload(&r, &up, &json!({}), &actor)
+            .upload(&r, &up, &json!({}), by)
             // The same archive again changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {
@@ -233,9 +239,19 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             })
     })
     .await;
+    // Held for review: the upload goes on as the protocol has it (204
+    // to the finalizing URL), which tells why; its id in the header.
+    let held = match &res {
+        Ok(Ok(o)) => o.held.map(|_| o.clone()),
+        _ => None,
+    };
     // Errors too are told at the finalizing URL, where dart pub reads
     // them (as the repository spec has it).
     let (key, text) = match res {
+        Ok(Ok(o)) if o.held.is_some() => (
+            "message",
+            pkgpod_proto::reply::held_text(&a.repo.name, &o).unwrap_or_default(),
+        ),
         // dart pub says what pub.dev says.
         Ok(Ok(o)) => (
             "message",
@@ -279,6 +295,9 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         a.base
     )) {
         r.headers_mut().insert(header::LOCATION, v);
+    }
+    if let Some(o) = &held {
+        pkgpod_proto::reply::set_held(&mut r, o);
     }
     r
 }

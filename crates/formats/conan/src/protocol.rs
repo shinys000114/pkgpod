@@ -611,9 +611,17 @@ async fn file_op(
         dir.to_string(),
     );
     let recipe = recipe.map(|(d, r)| (d.to_string(), r.to_string()));
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .change(&r, &actor, |cx, e| {
+            .change(&r, by, |cx, e| {
+                // A client's publish: its version is an upload's.
+                e.set_origin(pkgpod_engine::Origin::Upload);
                 // A package goes in only with its recipe revision.
                 if let Some((rdir, rref)) = &recipe
                     && !matches!(
@@ -672,6 +680,7 @@ async fn file_op(
     })
     .await;
     match res {
+        Ok(Ok(o)) if o.held.is_some() => pkgpod_proto::reply::held(&a.repo.name, &o).expect("held"),
         Ok(Ok(_)) => text(StatusCode::CREATED, ""),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
         Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {

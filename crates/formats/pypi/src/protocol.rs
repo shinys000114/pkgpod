@@ -412,8 +412,10 @@ pub async fn upload(app: Arc<dyn Host>, w: Writer, req: Request) -> Response {
     }
     // Into the repository the request found, not one made again under
     // its name since. The same file again changes nothing: no row.
+    let repo = w.repo().name.clone();
     let res = tokio::task::spawn_blocking(move || w.upload("upload", &up, &json!({}))).await;
     match res {
+        Ok(Ok(out)) if out.held.is_some() => pkgpod_proto::reply::held(&repo, &out).expect("held"),
         Ok(Ok(out)) => text(StatusCode::OK, out.summary),
         // twine --skip-existing looks for "already exists".
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::BAD_REQUEST, m),
