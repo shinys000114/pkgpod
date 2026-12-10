@@ -23,6 +23,7 @@
 //! given back first.
 
 pub mod badge;
+pub(crate) mod cooldown;
 pub(crate) mod fallback;
 pub mod group;
 pub(crate) mod health;

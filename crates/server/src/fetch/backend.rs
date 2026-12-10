@@ -260,6 +260,16 @@ impl Backend for Wired {
                 let named = format!("{}: {}: could not be kept", self.name(repo), row.path);
                 failed_at(&named, e)
             })?;
+        // The versions a document kept lists are seen (a cooldown
+        // counts from then where the document gives no time).
+        if c == Commit::Kept
+            && rows.iter().any(|r| r.kind == CacheKind::Meta)
+            && let Ok(r) = self.repo(&app, repo)
+        {
+            for row in rows {
+                crate::serving::cooldown::saw(&app, &r, row);
+            }
+        }
         // A document kept with a file (an OCI tag with its manifest)
         // grows the proxy too.
         if c == Commit::Kept && rows.iter().any(|r| r.kind == CacheKind::File) {

@@ -427,3 +427,81 @@ fn oci_redacted_and_quarantined() {
     cli_ok(&p, "state op app@1.0.0 quarantined");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 403);
 }
+
+/// Time `t` as `fmt` writes it, in UTC.
+fn utc(t: i64, fmt: &str) -> String {
+    jiff::Timestamp::from_second(t)
+        .unwrap()
+        .strftime(fmt)
+        .to_string()
+}
+
+/// A proxy's cooldown leaves the versions published upstream fewer than
+/// its days ago out of the packument and refuses their tarballs (403,
+/// saying when they open), without asking the upstream for them; a
+/// name it exempts is not held back, and a version hidden on the proxy
+/// leaves the packument, its tarball served still. Without a cooldown
+/// every version is there.
+#[test]
+fn npm_proxy_cooldown() {
+    let fresh = pkgpod_base_now() - 86_400;
+    let (port, asked) = stub_upstream_at(|port| {
+        let mut files = Vec::new();
+        for name in ["hello", "acme"] {
+            let mut versions = serde_json::Map::new();
+            for v in ["1.0.0", "2.0.0"] {
+                let tgz = format!("http://127.0.0.1:{port}/{name}/-/{name}-{v}.tgz");
+                versions.insert(
+                    v.into(),
+                    json!({"name": name, "version": v, "dist": {"tarball": tgz}}),
+                );
+                files.push((
+                    format!("/{name}/-/{name}-{v}.tgz"),
+                    format!("{name} {v}").into_bytes(),
+                ));
+            }
+            let doc = json!({
+                "name": name,
+                "versions": versions,
+                "time": {
+                    "1.0.0": "2020-01-01T00:00:00.000Z",
+                    "2.0.0": utc(fresh, "%Y-%m-%dT%H:%M:%S.000Z"),
+                },
+                "dist-tags": {"latest": "2.0.0"},
+            });
+            files.push((format!("/{name}"), doc.to_string().into_bytes()));
+        }
+        files
+    });
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public -s cooldown_days=7 -s cooldown_exempt=acm*"
+        ),
+    );
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
+    let r = anon(&s, "/np/hello/-/hello-2.0.0.tgz");
+    assert_eq!(r.status, 403, "{}", r.body);
+    let opens = utc(fresh + 7 * 86_400, "%Y-%m-%dT%H:%M:%SZ");
+    let why = format!("hello 2.0.0 opens at {opens} (cooldown)");
+    assert_eq!(r.h("x-pkgpod-why"), Some(why.clone()));
+    assert_eq!(r.body.trim(), why);
+    let tgz_asked = |p: &str| asked.lock().unwrap().iter().any(|x| x == p);
+    assert!(!tgz_asked("/hello/-/hello-2.0.0.tgz"));
+    assert_eq!(anon(&s, "/np/hello/-/hello-1.0.0.tgz").status, 200);
+
+    // Exempt.
+    assert_eq!(npm_versions(&s, "np", "acme"), ["1.0.0", "2.0.0"]);
+    assert_eq!(anon(&s, "/np/acme/-/acme-2.0.0.tgz").status, 200);
+    // Hidden on the proxy.
+    cli_ok(&s, "state np acme@1.0.0 hidden");
+    assert_eq!(npm_versions(&s, "np", "acme"), ["2.0.0"]);
+    assert_eq!(anon(&s, "/np/acme/-/acme-1.0.0.tgz").status, 200);
+
+    // No cooldown.
+    cli_ok(&s, "repo set np -s cooldown_days=0");
+    assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0", "2.0.0"]);
+    assert_eq!(anon(&s, "/np/hello/-/hello-2.0.0.tgz").status, 200);
+}

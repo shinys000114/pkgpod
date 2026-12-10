@@ -930,6 +930,38 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ok(false) => return lost(),
         Err(e) => return e.answer(&r.name),
     }
+    // A file of a version its cooldown holds back (its document read,
+    // where it has one, so it is known when it was published): refused
+    // until it opens.
+    if a.kind == CacheKind::File
+        && !a.version.is_empty()
+        && let Some(at) = file_opens(&app, &r, &a).await
+    {
+        let why = format!(
+            "{} {} opens at {} (cooldown)",
+            a.name,
+            a.version,
+            crate::serving::cooldown::utc(at)
+        );
+        return crate::serving::withheld::refuse(StatusCode::FORBIDDEN, &why);
+    }
+    if let Some(own) = own {
+        // A checksum of a document versions are left out of: of the
+        // document as answered (its .asc, a signature of the upstream's
+        // whole one, none then).
+        if let Some(doc) = signed_doc(own, &a)
+            && !left_out(&app, &r, &doc).await.is_empty()
+        {
+            return lost();
+        }
+        if let Some(mut doc) = own.sum_of(&a) {
+            let hidden = left_out(&app, &r, &doc).await;
+            if !hidden.is_empty() {
+                let asked = (req.headers().clone(), method == Method::HEAD);
+                return summed(&app, &r, &up, own, &a, &mut doc, &hidden, asked).await;
+            }
+        }
+    }
     let row = match get(&app, &r, &up, &a).await {
         Ok(Got::Row(row)) => row,
         Ok(Got::Missing | Got::Moved(_)) => return lost(),
@@ -942,8 +974,17 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     if let Some(no) = crate::serving::withheld::refusal_of(&app, &r, "", Some(sha), None).await {
         return no;
     }
+    // The versions its answer leaves out: hidden or quarantined here,
+    // or held back by its cooldown. A document the format serves as kept
+    // is made where there are some.
+    let hidden = match own {
+        Some(own) if a.kind == CacheKind::Meta && own.leaves_out(&a) => {
+            left_out(&app, &r, &a).await
+        }
+        _ => Default::default(),
+    };
     if let Some(own) = own
-        && own.makes(&a)
+        && (own.makes(&a) || (!hidden.is_empty() && own.leaves_out(&a)))
     {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
         let bytes = tokio::fs::read(r.store().path(&sha))
@@ -955,7 +996,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             base: &base,
             headers: req.headers(),
             head: method == Method::HEAD,
-            hidden: &pkgpod_proto::rules::NO_VERSIONS,
+            hidden: &hidden,
         };
         let made = match own.make(&a, doc) {
             Made::Unreadable(words) => return upstream_failed(&r.name, Failure::Unusable, words),
@@ -979,6 +1020,91 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     }
     used(&app, &r.name, &a.path);
     resp
+}
+
+/// The versions of the package of document `a` of proxy `r` that its
+/// answer leaves out ([`crate::serving::cooldown::left_out`]).
+async fn left_out(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    a: &pkgpod_proto::rules::Asked,
+) -> std::collections::BTreeSet<String> {
+    let (app, r, name, path) = (app.clone(), r.clone(), a.name.clone(), a.path.clone());
+    tokio::task::spawn_blocking(move || crate::serving::cooldown::left_out(&app, &r, &name, &path))
+        .await
+        .unwrap_or_default()
+}
+
+/// When file `a` of proxy `r` opens, where its cooldown holds it back
+/// ([`crate::serving::cooldown::file_opens`]).
+async fn file_opens(app: &Arc<App>, r: &RepoInfo, a: &pkgpod_proto::rules::Asked) -> Option<i64> {
+    let days = r.settings.get("cooldown_days").and_then(Value::as_i64);
+    if days.unwrap_or(0) <= 0 {
+        return None;
+    }
+    let (app, r, a) = (app.clone(), r.clone(), a.clone());
+    tokio::task::spawn_blocking(move || crate::serving::cooldown::file_opens(&app, &r, &a))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The document whose signature `a` is (a `.asc` beside a document
+/// whose checksums are of it as answered, [`ProxyRules::sum_of`]): no
+/// signature of it as answered with versions left out can be made.
+fn signed_doc(
+    own: &dyn ProxyRules,
+    a: &pkgpod_proto::rules::Asked,
+) -> Option<pkgpod_proto::rules::Asked> {
+    let bare = a.path.strip_suffix(".asc")?;
+    let sha1 = pkgpod_proto::rules::Asked {
+        path: format!("{bare}.sha1"),
+        ..a.clone()
+    };
+    own.sum_of(&sha1)
+}
+
+/// Checksum `a` of document `doc` of proxy `r`, the versions `hidden`
+/// left out of it: of the document as answered ([`ProxyRules::sum`]).
+#[allow(clippy::too_many_arguments)]
+async fn summed(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    up: &Upstream,
+    own: &dyn ProxyRules,
+    a: &pkgpod_proto::rules::Asked,
+    doc: &mut pkgpod_proto::rules::Asked,
+    hidden: &std::collections::BTreeSet<String>,
+    (headers, head): (HeaderMap, bool),
+) -> Response {
+    let lost = || crate::serving::not_found_in(app, r);
+    match prepare(app, r, up, doc).await {
+        Ok(true) => {}
+        Ok(false) => return lost(),
+        Err(e) => return e.answer(&r.name),
+    }
+    let row = match get(app, r, up, doc).await {
+        Ok(Got::Row(row)) => row,
+        Ok(Got::Missing | Got::Moved(_)) => return lost(),
+        Err(e) => return e.answer(&r.name),
+    };
+    let Some(sha) = row.sha256 else {
+        return lost();
+    };
+    let bytes = tokio::fs::read(r.store().path(&sha))
+        .await
+        .unwrap_or_default();
+    match own.sum(a, &bytes, hidden) {
+        Some(text) => {
+            pkgpod_proto::reply::document(&headers, head, "text/plain", text.into_bytes())
+                .map(Body::new)
+        }
+        None => upstream_failed(
+            &r.name,
+            Failure::Unusable,
+            "the upstream's document a checksum is of cannot be read",
+        ),
+    }
 }
 
 /// The refusal of file `a` of proxy `r` (its version, of its package

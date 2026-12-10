@@ -424,6 +424,19 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             false,
             "Do not ask the upstream at all; serve only what is kept.",
         ));
+        // Lane s (P9b): a cooldown of new versions.
+        v.push(
+            Field::int(
+                "cooldown_days",
+                0,
+                "Versions published upstream fewer than this many days ago are left out of what clients read and their files refused, until then (0: none): time to catch a malicious release before it is installed. Counted from the upstream's publish time where its metadata gives one, else from when the proxy first saw the version.",
+            )
+            .at_most(365),
+        );
+        v.push(Field::patterns(
+            "cooldown_exempt",
+            "Names no cooldown holds back (a * at the end matches the rest): your own packages, published upstream.",
+        ));
     }
     if matches!(kind, crate::Kind::Proxy | crate::Kind::Mirror) {
         v.push(Field::bool(
