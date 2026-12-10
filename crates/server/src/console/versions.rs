@@ -476,8 +476,6 @@ async fn versions_tab_moving(
     })
 }
 
-/// What retention keeps, in words: the newest `versions` (0: none by
-/// count) and those of the last `days` (0: none by age).
 /// Who made version `x`: no one for a dump's import (its rows say
 /// "import"), which its origin says once ("imported from a dump"), as
 /// a package's page does.
@@ -499,6 +497,8 @@ fn summary_for(guest: bool, x: &Value) -> String {
     }
 }
 
+/// What retention keeps, in words: the newest `versions` (0: none by
+/// count) and those of the last `days` (0: none by age).
 fn keep_words(versions: i64, days: i64) -> String {
     let kept = match (versions, days) {
         (0, 0) => "no other".to_string(),

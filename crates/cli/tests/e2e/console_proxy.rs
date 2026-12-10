@@ -405,6 +405,32 @@ fn console_group_says_a_member_fails() {
     assert!(page.contains(said) && !page.contains(&host), "{page}");
     let all = row(&rd.text("/"), "all");
     assert!(all.contains("1 member failing"), "{all}");
+    // A failing member they may not see is neither counted nor told of,
+    // as on the home page; its admins are told of both.
+    s.add_repo(&format!(
+        "quietpx pypi proxy upstream=http://{host}/simple/"
+    ));
+    s.add_repo("inner pypi group members=team,px,quietpx");
+    s.pkgpod("grant set inner user:rd read");
+    let pw = admin_password(&s);
+    let (st, _) = get(&s.url("/quietpx/simple/hello/"), Some(("admin", &pw)));
+    assert_eq!(st, 502);
+    let page = rd.text("/r/inner");
+    assert!(
+        page.contains(said) && !page.contains("quietpx") && !page.contains("may not see"),
+        "{page}"
+    );
+    let inner = row(&rd.text("/"), "inner");
+    assert!(inner.contains("1 member failing"), "{inner}");
+    let page = boss.text("/r/inner");
+    assert!(page.contains("<b>2 members are failing</b>"), "{page}");
+    // Where Settings gives it an address of its own: to who has
+    // Settings alone.
+    let hint = "give it its own address in Settings";
+    assert!(
+        page.contains(hint) && !rd.text("/r/all").contains(hint),
+        "{page}"
+    );
 
     // A mirror's source, to its readers where its admins show it.
     let src = format!("http://{host}/files/");

@@ -92,3 +92,72 @@ impl TestKey {
         self.key.clone()
     }
 }
+
+/// A throwaway signing key (Ed25519, made in process) whose secret
+/// begins with a zero octet, as one key in 256 does, and it binary,
+/// unprotected ([`as_gpg_protects`] writes it as gpg exports it).
+pub fn zero_led_key() -> (crate::sign::PgpKey, Vec<u8>) {
+    (0..20_000)
+        .find_map(|_| {
+            let k = crate::sign::PgpKey::generate("Test Key <test@example.invalid>").ok()?;
+            let text = k.armored_secret().ok()?;
+            let mut bin = Vec::new();
+            let mut armor = pgp::armor::Dearmor::new(text.as_bytes());
+            std::io::Read::read_to_end(&mut armor, &mut bin).ok()?;
+            as_gpg_protects(&bin, "")?;
+            Some((k, bin))
+        })
+        .expect("a secret beginning with a zero")
+}
+
+/// Key `bin` (binary, unprotected) with its primary's Ed25519 secret
+/// written as gpg exports it under passphrase `pass`: 32 octets with
+/// the leading zeros it has, then their SHA-1, in AES-128 (CFB) under
+/// an iterated and salted SHA-1 of `pass` (S2K usage 254); None where
+/// it has no leading zero.
+pub fn as_gpg_protects(bin: &[u8], pass: &str) -> Option<Vec<u8>> {
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    use pgp::types::StringToKey;
+    use sha1::Digest;
+    let mut out = Vec::new();
+    for (tag, whole, b) in crate::sign::packets(bin)? {
+        if tag != 5 {
+            out.extend_from_slice(whole);
+            continue;
+        }
+        // Its time, algorithm, curve and point; then S2K usage 0, the
+        // secret and its sum.
+        let mut i = 7 + *b.get(6)? as usize;
+        i += 2 + ((*b.get(i)? as usize) << 8 | *b.get(i + 1)? as usize).div_ceil(8);
+        let len = ((*b.get(i + 1)? as usize) << 8 | *b.get(i + 2)? as usize).div_ceil(8);
+        if len >= 32 {
+            return None;
+        }
+        let mut s = vec![1u8, 0];
+        s.resize(2 + 32 - len, 0);
+        s.extend_from_slice(b.get(i + 3..i + 3 + len)?);
+        let sha = sha1::Sha1::digest(&s);
+        s.extend_from_slice(&sha);
+        let (salt, count, iv) = ([7u8; 8], 0u8, [9u8; 16]);
+        let s2k = StringToKey::IteratedAndSalted {
+            hash_alg: HashAlgorithm::Sha1,
+            salt,
+            count,
+        };
+        let key = s2k.derive_key(pass.as_bytes(), 16).ok()?;
+        SymmetricKeyAlgorithm::AES128
+            .encrypt_with_iv_regular(key.as_ref(), &iv, &mut s)
+            .ok()?;
+        let mut body = b[..i].to_vec();
+        body.extend_from_slice(&[254, 7, 3, 2]);
+        body.extend_from_slice(&salt);
+        body.push(count);
+        body.extend_from_slice(&iv);
+        body.extend_from_slice(&s);
+        out.extend_from_slice(&[0xc5, 0xff]);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+    }
+    Some(out)
+}

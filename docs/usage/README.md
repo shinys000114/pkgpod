@@ -1681,9 +1681,11 @@ the mirror does later.
 
 A sync's log names the mirror's source as it fetches, and a failed
 sync's summary holds the error, with the address it could not reach:
-they are shown only to those who may write the mirror (and its
-admins), who see its source. Anyone else who may read it, a reader of
-a public one too, is shown a sync's state and times; its summary says
+they are shown only to those who see its source, who may write the
+mirror (and its admins), and its readers who have logged in where its
+admins set `show_upstream`. Anyone else who may read it, a reader of
+a public one and whoever has not logged in too, is shown a sync's
+state and times; its summary says
 `its summary and log are shown to those who may sync the mirror`, its
 report is null, `pkgpod job` and `GET /api/v1/jobs/<id>` give none of
 its log and `GET /api/v1/jobs/<id>/log` answers 403 (401 to an

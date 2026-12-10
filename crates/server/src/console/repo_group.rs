@@ -87,16 +87,21 @@ pub(crate) fn failing_members(app: &App, g: &RepoInfo) -> Vec<RepoInfo> {
         .collect()
 }
 
-/// What group `g`'s failing members mean to `c`.
+/// What group `g`'s failing members mean to `c`: of those it sees
+/// ([`crate::serving::group::sees_member`]), as the home page's row
+/// counts them; none where it sees none failing.
 fn group_failing(app: &App, c: &Caller, g: &RepoInfo) -> Option<GroupFailing> {
-    let failing = failing_members(app, g);
-    let first = failing.first()?;
+    let seen = |m: &str| crate::serving::group::sees_member(app, c, g, m);
+    let failing: Vec<RepoInfo> = failing_members(app, g)
+        .into_iter()
+        .filter(|p| seen(&p.name))
+        .collect();
     let n = failing.len();
     let head = match n {
+        0 => return None,
         1 => "1 member is failing".to_string(),
         n => format!("{n} members are failing"),
     };
-    let seen = |m: &str| crate::serving::group::sees_member(app, c, g, m);
     let reach = |p: &RepoInfo| {
         let host = crate::serving::proxy::upstream_host(p);
         match sees_upstream(app, c, p) && !host.is_empty() {
@@ -106,10 +111,7 @@ fn group_failing(app: &App, c: &Caller, g: &RepoInfo) -> Option<GroupFailing> {
     };
     let said: Vec<String> = failing
         .iter()
-        .map(|p| match seen(&p.name) {
-            true => format!("{} cannot reach {}", p.name, reach(p)),
-            false => "a member you may not see cannot reach its upstream".into(),
-        })
+        .map(|p| format!("{} cannot reach {}", p.name, reach(p)))
         .collect();
     // What still installs: what its own members have, and what the
     // failing ones keep.
@@ -124,32 +126,26 @@ fn group_failing(app: &App, c: &Caller, g: &RepoInfo) -> Option<GroupFailing> {
                 .is_ok_and(|r| matches!(r.kind, Kind::Hosted | Kind::Mirror))
         })
         .collect();
-    let kept: Vec<String> = failing
-        .iter()
-        .filter(|p| seen(&p.name))
-        .map(|p| p.name.clone())
-        .collect();
-    let still = match (own.is_empty(), kept.is_empty()) {
-        (false, false) => format!(
+    let kept: Vec<String> = failing.iter().map(|p| p.name.clone()).collect();
+    let still = match own.is_empty() {
+        false => format!(
             "Names found in {} or kept in {} still install.",
             own.join(" or "),
             kept.join(" or ")
         ),
-        (false, true) => format!("Names found in {} still install.", own.join(" or ")),
-        (true, false) => format!("Names kept in {} still install.", kept.join(" or ")),
-        (true, true) => "Names its members have, or keep, still install.".into(),
+        true => format!("Names kept in {} still install.", kept.join(" or ")),
     };
     let mut first_said = said.join("; ");
     first_said.push_str(". ");
-    let readable = crate::serving::role(app, c, first).is_some() && seen(&first.name);
+    // Opened: the first it may read itself.
+    let open = failing
+        .iter()
+        .find(|p| crate::serving::role(app, c, p).is_some());
     Some(GroupFailing {
         head,
         text: format!("{first_said}{still}"),
-        href: match readable {
-            true => format!("/r/{}", first.name),
-            false => String::new(),
-        },
-        open: format!("Open {}", first.name),
+        href: open.map(|p| format!("/r/{}", p.name)).unwrap_or_default(),
+        open: open.map(|p| format!("Open {}", p.name)).unwrap_or_default(),
     })
 }
 

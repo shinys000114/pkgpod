@@ -166,7 +166,7 @@ fn people_rights_a_token_once_and_a_team_admin() {
     }
     let dev = boss.text("/people/rights?subject=user:dev");
     for want in [
-        "<h2>What dev can do</h2>",
+        "<h2 id=\"who-h\">What dev can do</h2>",
         "<td><a href=\"/r/hello\">hello</a></td><td>Upload</td><td class=\"kind\">given here</td>",
         "<td><a href=\"/r/acme\">acme</a></td><td>Read</td><td class=\"kind\">given to team web here</td>",
         "Reset password…",
@@ -341,14 +341,17 @@ fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
     assert!(!page.contains("Upload to hello"), "{page}");
     // Their own, and to a server admin anyone's.
     let me = ann.text("/people/rights?subject=user:ann");
-    assert!(me.contains("<h2>What ann can do</h2>"), "{me}");
+    assert!(me.contains("<h2 id=\"who-h\">What ann can do</h2>"), "{me}");
     let mine = token_of(&ann, "mine", "hello");
     let drawer = ann.text(&format!("/people/rights?subject=token:{mine}"));
-    assert!(drawer.contains("<h2>What mine can do</h2>"), "{drawer}");
+    assert!(
+        drawer.contains("<h2 id=\"who-h\">What mine can do</h2>"),
+        "{drawer}"
+    );
     let boss = Console::admin(&s, "boss");
     let drawer = boss.text(&format!("/people/rights?subject=token:{theirs}"));
     assert!(
-        drawer.contains("<h2>What quietbox upload can do</h2>"),
+        drawer.contains("<h2 id=\"who-h\">What quietbox upload can do</h2>"),
         "{drawer}"
     );
 }

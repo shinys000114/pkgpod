@@ -270,7 +270,7 @@ type Packet<'a> = (u8, &'a [u8], &'a [u8]);
 
 /// OpenPGP packets `data` holds; None where one is not whole or has a
 /// partial length (no key packet has).
-fn packets(data: &[u8]) -> Option<Vec<Packet<'_>>> {
+pub(crate) fn packets(data: &[u8]) -> Option<Vec<Packet<'_>>> {
     let mut out = Vec::new();
     let mut i = 0;
     let n = |at: std::ops::Range<usize>| -> Option<usize> {
@@ -585,6 +585,90 @@ mod tests {
         let bad = armored(&[Raw(&bad)], BlockType::PrivateKey).unwrap();
         let e = PgpKey::from_bytes(&bad, None).unwrap_err().to_string();
         assert!(e.contains("checksum") && !e.contains("header"), "{e}");
+    }
+
+    /// The secret octets of key `bin`'s primary (binary, protected as
+    /// gpg exports it: S2K usage 254, an iterated and salted S2K), as
+    /// passphrase `pass` opens them: its MPI, then their SHA-1.
+    fn opened(bin: &[u8], pass: &str) -> Option<Vec<u8>> {
+        use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        use pgp::types::StringToKey;
+        let (_, _, b) = packets(bin)?.into_iter().find(|p| p.0 == 5)?;
+        let mut i = 7 + *b.get(6)? as usize;
+        i += 2 + ((*b.get(i)? as usize) << 8 | *b.get(i + 1)? as usize).div_ceil(8);
+        if b.get(i..i + 3)? != [254, b[i + 1], 3] {
+            return None;
+        }
+        let sym = SymmetricKeyAlgorithm::from(b[i + 1]);
+        let s2k = StringToKey::IteratedAndSalted {
+            hash_alg: HashAlgorithm::from(*b.get(i + 3)?),
+            salt: b.get(i + 4..i + 12)?.try_into().ok()?,
+            count: *b.get(i + 12)?,
+        };
+        let iv = b.get(i + 13..i + 13 + sym.block_size())?;
+        let mut data = b.get(i + 13 + sym.block_size()..)?.to_vec();
+        let key = s2k.derive_key(pass.as_bytes(), sym.key_size()).ok()?;
+        sym.decrypt_with_iv_regular(key.as_ref(), iv, &mut data)
+            .ok()?;
+        Some(data)
+    }
+
+    /// A secret beginning with a zero, under a passphrase as gpg exports
+    /// it (S2K usage 254: 32 octets with the zero, then their SHA-1,
+    /// encrypted), reads: rpgp checks the SHA-1 over the octets as
+    /// written, where it sums an unprotected one as it would write it.
+    /// Armored or binary, it signs and reads again as kept; a wrong
+    /// passphrase is refused as one.
+    #[test]
+    fn a_protected_secret_beginning_with_a_zero_reads() {
+        let (k, bin) = crate::testutil::zero_led_key();
+        let bin = crate::testutil::as_gpg_protects(&bin, "hello").unwrap();
+        assert_eq!(opened(&bin, "hello").unwrap()[..3], [1, 0, 0]);
+        let text = armored(&[Raw(&bin)], BlockType::PrivateKey).unwrap();
+        for data in [&bin, &text] {
+            let read = PgpKey::from_bytes(data, Some("hello")).unwrap();
+            assert_eq!(read.fingerprint(), k.fingerprint());
+            let kept = read.armored_secret().unwrap();
+            let again = PgpKey::from_bytes(kept.as_bytes(), Some("hello")).unwrap();
+            assert_eq!(again.armored_public().unwrap(), k.armored_public().unwrap());
+            let e = PgpKey::from_bytes(data, Some("other")).unwrap_err();
+            assert!(e.to_string().contains("wrong passphrase"), "{e}");
+        }
+    }
+
+    /// gpg itself, given such a key under its passphrase, exports it
+    /// again so (its secret still 32 octets, the zero first), and that
+    /// reads.
+    #[test]
+    fn a_protected_secret_gpg_exports_beginning_with_a_zero_reads() {
+        if !crate::testutil::have("gpg") {
+            return;
+        }
+        let (k, bin) = crate::testutil::zero_led_key();
+        let bin = crate::testutil::as_gpg_protects(&bin, "hello").unwrap();
+        let (home, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = files.path().join("key.gpg");
+        std::fs::write(&file, &bin).unwrap();
+        let gpg = |args: &[&str]| {
+            std::process::Command::new("gpg")
+                .env("GNUPGHOME", home.path())
+                .args(["--batch", "--pinentry-mode", "loopback"])
+                .args(["--passphrase", "hello"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let imported = gpg(&["--import", file.to_str().unwrap()]);
+        assert!(imported.status.success(), "{imported:?}");
+        let out = gpg(&["--export-secret-keys", &k.fingerprint()]);
+        let _ = std::process::Command::new("gpgconf")
+            .env("GNUPGHOME", home.path())
+            .args(["--kill", "gpg-agent"])
+            .output();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(opened(&out.stdout, "hello").unwrap()[..3], [1, 0, 0]);
+        let read = PgpKey::from_bytes(&out.stdout, Some("hello")).unwrap();
+        assert_eq!(read.fingerprint(), k.fingerprint());
     }
 
     /// A key gpg made to expire in a day: its expiry, read from its

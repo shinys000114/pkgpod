@@ -1,7 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# A job in a mirror page's drawer (SyncLog): how it ended in words, its
    facts, the files it found gone upstream, and its whole log. #}
-<h2>{{ head }}</h2>
+<h2 id="d-log-h">{{ head }}</h2>
 <div class="notice {{ level }} r-log-said"><p><b>{{ lead }}</b>{% if !text.is_empty() %} {{ text }}{% endif %}</p></div>
 <dl class="dl">{% for (k, v) in facts %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
 {% if !missing.is_empty() %}<h3>{{ missing.len() }} file{% if missing.len() != 1 %}s{% endif %} gone upstream</h3>

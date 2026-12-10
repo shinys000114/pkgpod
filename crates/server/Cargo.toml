@@ -81,6 +81,8 @@ reqwest.workspace = true
 [dev-dependencies]
 # Paused time, for what waits a minute.
 tokio = { workspace = true, features = ["test-util"] }
+# Keys made as gpg writes them, for the tests of reading them.
+pkgpod-deb = { workspace = true, features = ["testutil"] }
 
 [features]
 # A fake OIDC issuer for tests of trusted publishing.

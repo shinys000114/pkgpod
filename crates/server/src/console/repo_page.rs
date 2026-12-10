@@ -247,9 +247,9 @@ async fn repo_page_of(
         stats.push(stat("Your role", role.clone()));
     }
     let urls = strs(&info["settings"]["urls"]);
-    // Where Settings gives it an address of its own: not to who has
-    // not logged in, who has no Settings.
-    let routed_hint = urls.is_empty() && !v.guest();
+    // Where Settings gives it an address of its own: to its admins
+    // alone, who have Settings.
+    let routed_hint = urls.is_empty() && role_admin;
     let base = base_url(&app, &r, &urls, &host_of(&headers));
     let shown = vec![base.clone()];
     let shown = if urls.is_empty() { shown } else { urls };

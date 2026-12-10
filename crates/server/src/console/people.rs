@@ -262,10 +262,17 @@ pub(crate) fn rights_of(
             }
             (_, None) => (None, String::new(), String::new()),
         };
-        // No one uploads to a proxy: what more than reading gives there
-        // is its cache's pins and fetches, not "Upload".
+        // No one uploads to a proxy or a mirror: what more than reading
+        // gives there is said, not "Upload".
         let (can, because) = match (r.kind, role) {
             (pkgpod_engine::Kind::Proxy, Some(Role::Write)) => ("Read", PROXY_WRITE.to_string()),
+            (pkgpod_engine::Kind::Mirror, Some(Role::Write)) => {
+                let what = match r.versioned_mirror() {
+                    true => MIRROR_WRITE_VERSIONS,
+                    false => MIRROR_WRITE,
+                };
+                ("Read", what.to_string())
+            }
             _ => (can_words(role), because),
         };
         out.push(RightRow {
@@ -278,8 +285,20 @@ pub(crate) fn rights_of(
     Ok(out)
 }
 
-/// Why who may upload elsewhere reads a proxy ([`rights_of`]).
-pub(crate) const PROXY_WRITE: &str = "a proxy is read only";
+/// What who may upload elsewhere does to a proxy ([`rights_of`]): its
+/// cache's pins, evictions and fetches ahead (the API's cache actions).
+pub(crate) const PROXY_WRITE: &str =
+    "a proxy takes no uploads; its cached files may be pinned, evicted and fetched ahead";
+
+/// What who may upload elsewhere does to a mirror ([`rights_of`]): sync
+/// it now and stop a sync; one that keeps its syncs as versions, label
+/// them too.
+pub(crate) const MIRROR_WRITE: &str =
+    "a mirror takes no uploads; it may be synced now and a sync stopped";
+
+/// [`MIRROR_WRITE`] of a mirror that keeps its syncs as versions.
+pub(crate) const MIRROR_WRITE_VERSIONS: &str =
+    "a mirror takes no uploads; it may be synced now, a sync stopped and its versions labelled";
 
 /// Why a grant counts, to whom (`to`; empty: the subject itself), and
 /// where: "given here", "given to team web on every repository".
@@ -1164,16 +1183,30 @@ mod tests {
         assert_eq!((secret.can, secret.because.as_str()), ("Nothing", only));
     }
 
-    /// No one uploads to a proxy: a token (or a person) that may write
-    /// it reads it, and why says so; one that manages it manages it.
+    /// No one uploads to a proxy or a mirror: a token (or a person) that
+    /// may write one reads it, and why says what more it may do there
+    /// (a proxy's cache, a mirror's syncs and the labels of the versions
+    /// it keeps); one that manages it manages it.
     #[test]
-    fn a_proxy_is_read_by_who_may_write_it() {
+    fn a_proxy_or_a_mirror_is_read_by_who_may_write_it() {
         let (_d, app) = app();
         let up = json!({"upstream": "http://127.0.0.1:9/"});
         repo(&app, "npmjs", Kind::Proxy, up.clone());
         repo(&app, "cache", Kind::Proxy, up);
+        for (name, versions) in [("fm", false), ("fv", true)] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Mirror,
+                storage: None,
+                settings: json!({"source": "https://files.example.org/pub/", "versions": versions}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
         let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
-        app.auth.grant("npmjs", "user:dev", Role::Write).unwrap();
+        for r in ["npmjs", "fm", "fv"] {
+            app.auth.grant(r, "user:dev", Role::Write).unwrap();
+        }
         app.auth.grant("cache", "user:dev", Role::Admin).unwrap();
         let t = TokenInfo {
             id: 1,
@@ -1199,7 +1232,13 @@ mod tests {
                 Subject::Token(..) => ("Read", PROXY_WRITE),
                 _ => ("Manage", "given here"),
             };
-            assert_eq!(got, [cache, ("Read", PROXY_WRITE)], "{who:?}");
+            let want = [
+                cache,
+                ("Read", MIRROR_WRITE),
+                ("Read", MIRROR_WRITE_VERSIONS),
+                ("Read", PROXY_WRITE),
+            ];
+            assert_eq!(got, want, "{who:?}");
         }
     }
 

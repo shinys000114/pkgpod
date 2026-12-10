@@ -36,17 +36,17 @@
   <div data-body><p class="empty">Loading…</p></div>
 </aside>
 {% if x.can_write %}
-<aside class="drawer" id="d-upload" role="dialog" aria-modal="true" aria-label="Upload"{% if x.browser_upload %} data-src="/r/{{ h.name }}/actions?part=upload"{% endif %}>
+<aside class="drawer" id="d-upload" role="dialog" aria-modal="true" aria-labelledby="d-upload-h"{% if x.browser_upload %} data-src="/r/{{ h.name }}/actions?part=upload"{% endif %}>
   <button class="btn small x" type="button" data-close>Close</button>
-  <h2>Upload to {{ h.name }}</h2>
+  <h2 id="d-upload-h">Upload to {{ h.name }}</h2>
   {% if x.browser_upload %}<p class="lead">Each upload makes a new version; you can go back to the one before.</p>
   <div data-body><p class="empty">Loading…</p></div>
   {% else %}<p class="lead">{% if h.format == "oci" %}Images are pushed with docker or podman, not through the browser.{% else %}Packages are published with npm, not through the browser.{% endif %}</p>
   <p><button class="btn" type="button" data-drawer="d-install">How to install has the lines</button></p>{% endif %}
 </aside>
-<aside class="drawer" id="d-more" role="dialog" aria-modal="true" aria-label="More changes" data-src="/r/{{ h.name }}/actions?part=more">
+<aside class="drawer" id="d-more" role="dialog" aria-modal="true" aria-labelledby="d-more-h" data-src="/r/{{ h.name }}/actions?part=more">
   <button class="btn small x" type="button" data-close>Close</button>
-  <h2>More changes to {{ h.name }}</h2>
+  <h2 id="d-more-h">More changes to {{ h.name }}</h2>
   <p class="lead">Each change is shown first; nothing happens until you apply it.</p>
   <div data-body><p class="empty">Loading…</p></div>
 </aside>

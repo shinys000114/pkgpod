@@ -1010,6 +1010,25 @@ mod tests {
         assert_eq!(k.pinned().unwrap().fingerprints(None), [fpr("b")]);
     }
 
+    /// A key under a passphrase whose secret begins with a zero, as gpg
+    /// exports one in 256: imported, then read again from its file, it
+    /// signs; with a wrong passphrase it is refused, saying so.
+    #[test]
+    fn a_protected_key_beginning_with_a_zero_signs_again() {
+        use pkgpod_engine::Signer as _;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let k = &app.keys;
+        let (key, bin) = pkgpod_deb::testutil::zero_led_key();
+        let data = pkgpod_deb::testutil::as_gpg_protects(&bin, "hello").unwrap();
+        let e = k.import("main", &data, Some("other"), false).unwrap_err();
+        assert!(e.to_string().contains("wrong passphrase"), "{e}");
+        k.import("main", &data, Some("hello"), false).unwrap();
+        k.forget("main");
+        let ring = pkgpod_deb::verify::Keyring::from_bytes(&key.armored_public().unwrap()).unwrap();
+        let signed = k.clearsign(Some("main"), b"Origin: acme\n").unwrap();
+        assert!(pkgpod_deb::verify::verify_inrelease(&ring, &signed).is_ok());
+    }
+
     /// The rotations kept as a setting: items read into their normal
     /// form, each key in one at most.
     #[test]
