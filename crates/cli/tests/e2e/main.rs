@@ -48,6 +48,7 @@ mod rights;
 mod server;
 mod serving;
 mod supply;
+mod supply_clients;
 mod swift;
 mod teams;
 mod terraform;

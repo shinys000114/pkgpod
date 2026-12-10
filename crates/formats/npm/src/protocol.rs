@@ -671,12 +671,22 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             let Some(v) = a.current.clone() else {
                 return not_found();
             };
-            let (app2, n2) = (app.clone(), name.clone());
-            let p = tokio::task::spawn_blocking(move || packages(&*app2, &v, &n2))
-                .await
-                .unwrap_or_default();
-            match p.tags.get(&name) {
-                Some(t) => reply(StatusCode::OK, json!(t)),
+            // The packument's: the tags of versions hidden or quarantined
+            // left out, latest moved to the highest one left.
+            let (app2, n2, r2) = (app.clone(), name.clone(), a.repo.clone());
+            let tags = tokio::task::spawn_blocking(move || {
+                let p = packages(&*app2, &v, &n2);
+                if !p.tags.contains_key(&n2) {
+                    return None;
+                }
+                let hidden = app2.hidden(&r2);
+                crate::packument(&n2, &p, "", hidden.versions(&n2)).map(|d| d["dist-tags"].clone())
+            })
+            .await
+            .ok()
+            .flatten();
+            match tags {
+                Some(t) => reply(StatusCode::OK, t),
                 None => not_found(),
             }
         }
