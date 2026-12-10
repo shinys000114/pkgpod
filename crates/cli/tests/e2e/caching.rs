@@ -848,10 +848,9 @@ fn shared_caches_keep_only_what_anyone_may_read() {
         return;
     }
     let s = Server::start();
-    // A writer replaces a package file below (replace=write).
     for (name, public) in [("pd", false), ("pubd", true)] {
         s.mkrepo(&format!(
-            "{name} -s sign=false -s replace=write -s {}",
+            "{name} -s sign=false -s {}",
             visibility_of(public)
         ));
         s.cli(&["op", name, "dist-set", "name=noble", "-y"])
