@@ -210,6 +210,10 @@ const ARCH_INDEX_EXCLUDES: [&str; 7] = [
     "*.files.tar.*",
     "*.links.tar.*",
 ];
+/// rsync's own files, kept out of every pass, first of its rules (none
+/// of the upstream's is taken for one): `--delay-updates`' directory,
+/// and the file a receiver writes before it is whole (`.<name>.XXXXXX`,
+/// [`rsync_temp`]).
 const TEMP_EXCLUDES: [&str; 2] = [".~tmp~", ".*.??????"];
 
 fn exit_meaning(code: i32) -> &'static str {
@@ -374,7 +378,7 @@ fn pass(
         Some(s) => format!("rsync {stage}: {s}"),
         None => format!("rsync {stage}: {} -> {}", m.source(), ctx.dest.display()),
     });
-    let pass = run_pass(m, ctx, stage, extra, delete, ctx.dest, None)?;
+    let pass = run_pass(m, ctx, stage, extra, delete, ctx.dest, None, None)?;
     let code = pass.exit_code;
     report.passes.push(pass);
     // Pool files on disk before the indices that name them arrive.
@@ -1049,6 +1053,7 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
     // The files links name, not the links: Debian's dists keep their
     // Release files in zzz-dists/ and link them from dists/<dist>/, whose
     // targets are not among those asked for.
+    let held = Mutex::new(Vec::new());
     let pass = run_pass(
         m,
         ctx,
@@ -1057,9 +1062,32 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
         false,
         &scratch,
         Some(list),
+        Some(&held),
     );
     let read = |p: &str| std::fs::read(scratch.join(p)).ok();
     let absent = asked.iter().filter(|p| !scratch.join(p).is_file()).count();
+    // rsync's error lines, as a pass logs them; however it ended. An
+    // upstream that publishes no hierarchy (Ubuntu) is said so in a
+    // line of its own, where that is all they say and every Release
+    // file came.
+    let held = held.into_inner().unwrap_or_else(|e| e.into_inner());
+    let came = files.iter().all(|f| scratch.join(f).is_file());
+    match &pass {
+        Ok(p)
+            if m.trace.is_some()
+                && p.exit_code == 23
+                && came
+                && !scratch.join(&hierarchy).is_file()
+                && lacks_only_hierarchy(&held) =>
+        {
+            (ctx.log)(&format!("the upstream publishes no {hierarchy}"));
+        }
+        _ => {
+            for l in &held {
+                (ctx.log)(&format!("rsync: {l}"));
+            }
+        }
+    }
     let out = pass.map(|pass| match pass.exit_code {
         // 23: one asked for is not there (a hierarchy, often), as rsync
         // said of each; else one could not be read.
@@ -1114,31 +1142,82 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
     out
 }
 
-/// Removes rsync's partial-dirs under `dest` after a run that completed.
-/// What an interrupted transfer left there is of a file that is now
-/// whole, or that upstream dropped since; rsync never deletes a
-/// partial-dir, and the second kind would stay for good. A walk of the
-/// whole tree: [`sync`] runs it only where one may be there.
+/// Whether rsync's error lines `held` (of a pass that asked for the
+/// upstream's hierarchy) say only that the source has none: its
+/// `link_stat` of that path (as the daemon names it: from its module's
+/// root, or below a path of it), and the exit 23 that follows.
+fn lacks_only_hierarchy(held: &[String]) -> bool {
+    let [stat, end] = held else {
+        return false;
+    };
+    let hierarchy = format!("{}/{}", trace::DIR, trace::HIERARCHY);
+    let quoted = stat
+        .split_once("link_stat \"")
+        .and_then(|(_, rest)| rest.split_once('"'));
+    let named = |path: &str| {
+        path.strip_suffix(&hierarchy)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    matches!(quoted, Some((path, rest))
+        if named(path) && rest.contains("failed: No such file or directory (2)"))
+        && end.starts_with("rsync error: ")
+        && end.contains("(code 23)")
+}
+
+/// Whether a file's `name` is one rsync's receiver writes a file into
+/// before it is whole and renames once it is: `.<name>.XXXXXX`, the
+/// name its file's (cut short where it is long), the X six letters or
+/// digits (mkstemp's). A receiver killed (SIGKILL) leaves it beside
+/// the file. No pass brings a file of such a name: [`TEMP_EXCLUDES`]
+/// keeps a wider pattern out of each, before any other rule.
+fn rsync_temp(name: &[u8]) -> bool {
+    let n = name.len();
+    n >= 9
+        && name[0] == b'.'
+        && name[n - 7] == b'.'
+        && name[n - 6..].iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// Removes what interrupted transfers left under `dest` after a run that
+/// completed: rsync's partial-dirs, and its files written before they
+/// were whole ([`rsync_temp`]). What a partial-dir holds is of a file
+/// that is now whole, or that upstream dropped since; rsync never
+/// deletes a partial-dir, nor a file of its own a killed receiver left,
+/// and those would stay for good. A walk of the whole tree: [`sync`]
+/// runs it only where one may be there.
 fn remove_partials(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
+    use std::os::unix::ffi::OsStrExt;
+    let said = |p: &Path| {
+        let shown = p.strip_prefix(dest).unwrap_or(p);
+        log(&format!(
+            "removed what an interrupted transfer left: {}",
+            shown.display()
+        ));
+    };
     let mut dirs = vec![dest.to_path_buf()];
     while let Some(d) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
         };
         for e in rd.flatten() {
-            // Not through links: only the tree's own directories.
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            // Not through links: only the tree's own directories and
+            // files.
+            let Ok(t) = e.file_type() else {
+                continue;
+            };
+            if t.is_file() {
+                if rsync_temp(e.file_name().as_bytes()) && std::fs::remove_file(e.path()).is_ok() {
+                    said(&e.path());
+                }
+                continue;
+            }
+            if !t.is_dir() {
                 continue;
             }
             if e.file_name() != ".rsync-partial" {
                 dirs.push(e.path());
             } else if std::fs::remove_dir_all(e.path()).is_ok() {
-                let shown = e.path();
-                let shown = shown.strip_prefix(dest).unwrap_or(&shown);
-                log(&format!(
-                    "removed what an interrupted transfer left: {}",
-                    shown.display()
-                ));
+                said(&e.path());
             }
         }
     }
@@ -1160,7 +1239,10 @@ fn remove_update_markers(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
 }
 
 /// Runs rsync from the source into `to` (the tree, or a scratch
-/// directory), with `input` on its standard input (`--files-from=-`).
+/// directory), with `input` on its standard input (`--files-from=-`);
+/// what it says on its standard error put in `held` instead of the log,
+/// if given (the caller says it).
+#[allow(clippy::too_many_arguments)]
 fn run_pass(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -1169,6 +1251,7 @@ fn run_pass(
     delete: bool,
     to: &Path,
     input: Option<String>,
+    held: Option<&Mutex<Vec<String>>>,
 ) -> Result<Pass, Error> {
     // The environment is PATH alone: no RSYNC_PROXY, RSYNC_CONNECT_PROG
     // or RSYNC_RSH takes it elsewhere than its source, no RSYNC_PASSWORD
@@ -1281,7 +1364,10 @@ fn run_pass(
                             e.push(line.clone());
                         }
                     }
-                    (ctx.log)(&if err { format!("rsync: {line}") } else { line });
+                    match held {
+                        Some(h) if err => h.lock().unwrap().push(line),
+                        _ => (ctx.log)(&if err { format!("rsync: {line}") } else { line }),
+                    }
                 }
             });
         };
@@ -1466,6 +1552,115 @@ mod tests {
             ("Number of regular files transferred: 2", None),
         ] {
             assert_eq!(brought(line), path, "{line}");
+        }
+    }
+
+    /// What an interrupted transfer left is removed: rsync's partial-dirs
+    /// and the files its receiver writes before they are whole
+    /// (`.<name>.XXXXXX`, as one killed leaves them); not a file of
+    /// another name, nor through a link.
+    #[test]
+    fn mirror_partials_and_rsync_temp_files_go() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("tree");
+        let put = |rel: &str| {
+            let p = t.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        let gone = [
+            "pool/main/h/hello/.hello_1.0-1_amd64.deb.2R15P9",
+            "dists/stable/.InRelease.a0B1c2",
+            ".a.zzzzzz",
+        ];
+        let kept = [
+            "pool/main/h/hello/hello_1.0-1_amd64.deb",
+            // Not rsync's: five or seven, a character of another kind,
+            // no name, no dot before it.
+            "dists/stable/.Release.AbC12",
+            "dists/stable/.Release.AbC1234",
+            "dists/stable/.Release.AbC-12",
+            "..AbC123",
+            "hello.AbC123",
+            "project/trace/.mirror.example.pkgpod-tmp-42",
+        ];
+        for f in gone.iter().chain(&kept) {
+            put(f);
+        }
+        put("pool/main/h/hello/.rsync-partial/hello_1.0-1_amd64.deb");
+        // A directory of such a name is looked through, not removed; a
+        // link to a file of such a name stays, and so does the file.
+        let outside = d.path().join(".b.AbC123");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::create_dir_all(t.join(".c.AbC123")).unwrap();
+        put(".c.AbC123/.d.XyZ789");
+        std::os::unix::fs::symlink(&outside, t.join(".e.AbC123")).unwrap();
+        let lines = Mutex::new(Vec::new());
+        remove_partials(&t, &|l| lines.lock().unwrap().push(l.to_string()));
+        for f in gone {
+            assert!(!t.join(f).exists(), "{f}");
+        }
+        for f in kept {
+            assert!(t.join(f).is_file(), "{f}");
+        }
+        assert!(!t.join("pool/main/h/hello/.rsync-partial").exists());
+        assert!(!t.join(".c.AbC123/.d.XyZ789").exists() && t.join(".c.AbC123").is_dir());
+        assert!(t.join(".e.AbC123").is_symlink() && outside.is_file());
+        let lines = lines.into_inner().unwrap();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(lines.contains(
+            &"removed what an interrupted transfer left: pool/main/h/hello/.hello_1.0-1_amd64.deb.2R15P9".to_string()
+        ));
+    }
+
+    /// The again pass says rsync's lines as they are unless all they say
+    /// is that the source has no hierarchy (where the module's path, if
+    /// any, goes before it).
+    #[test]
+    fn mirror_again_pass_tells_a_missing_hierarchy_apart() {
+        let stat = |p: &str| {
+            format!(
+                "rsync: [sender] link_stat \"{p}\" (in ubuntu-ports) failed: No such file or directory (2)"
+            )
+        };
+        let end = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1865) [generator=3.2.7]".to_string();
+        let old = "rsync: link_stat \"/project/trace/_hierarchy\" (in up) failed: No such file or directory (2)".to_string();
+        for (held, only) in [
+            (vec![stat("/project/trace/_hierarchy"), end.clone()], true),
+            (
+                vec![stat("/sub/project/trace/_hierarchy"), end.clone()],
+                true,
+            ),
+            (vec![stat("project/trace/_hierarchy"), end.clone()], true),
+            (
+                vec![stat("/subproject/trace/_hierarchy"), end.clone()],
+                false,
+            ),
+            (vec![old, end.clone()], true),
+            (vec![stat("/dists/stable/InRelease"), end.clone()], false),
+            (
+                vec![stat("/project/trace/_hierarchy.old"), end.clone()],
+                false,
+            ),
+            (
+                vec![
+                    stat("/dists/stable/InRelease"),
+                    stat("/project/trace/_hierarchy"),
+                    end.clone(),
+                ],
+                false,
+            ),
+            (vec![stat("/project/trace/_hierarchy")], false),
+            (
+                vec![
+                    stat("/project/trace/_hierarchy"),
+                    end.replace("(code 23)", "(code 12)"),
+                ],
+                false,
+            ),
+            (vec![], false),
+        ] {
+            assert_eq!(lacks_only_hierarchy(&held), only, "{held:?}");
         }
     }
 

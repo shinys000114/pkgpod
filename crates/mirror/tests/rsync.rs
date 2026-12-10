@@ -698,6 +698,53 @@ fn apt_mirror_reruns_the_index_pass_when_inrelease_changes() {
     assert!(dest.join("project/trace/mirror.example").is_file());
 }
 
+/// What the again pass says of an upstream without a hierarchy.
+const NO_HIERARCHY: &str = "the upstream publishes no project/trace/_hierarchy";
+
+/// A Release file gone upstream as its Release files are read again,
+/// beside the hierarchy it never had: rsync's lines are said as rsync
+/// wrote them (the plain line only once the Release file is gone here
+/// too), and the index pass runs again.
+#[test]
+fn apt_mirror_says_rsync_s_lines_where_a_release_file_is_gone_too() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    let gone = AtomicBool::new(false);
+    let gpg = up.root.join("dists/stable/Release.gpg");
+    let hook = move |l: &str| {
+        if l.starts_with("rsync again") && !gone.swap(true, Ordering::Relaxed) {
+            std::fs::remove_file(&gpg).unwrap();
+        }
+    };
+    let (r, lines) = run_hooked(&m, &dest, &AtomicBool::new(false), &hook);
+    let r = r.unwrap();
+    assert!(r.ok && r.reruns == 1, "{r:#?}");
+    let rsync_said = |what: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains("link_stat") && l.contains(what))
+    };
+    let first = rsync_said("dists/stable/Release.gpg").expect("rsync's line");
+    // In that round, the hierarchy's line as rsync wrote it too.
+    let hierarchy = rsync_said("project/trace/_hierarchy");
+    assert!(hierarchy.is_some_and(|i| i > first), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("(code 23)")), "{lines:#?}");
+    let plain: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i] == NO_HIERARCHY)
+        .collect();
+    assert!(plain.len() == 1 && plain[0] > first, "{lines:#?}");
+    assert!(!dest.join("dists/stable/Release.gpg").exists());
+}
+
 /// An upstream that publishes again after every index pass: after the
 /// last rerun the tree is checked as received and the sync ends well,
 /// with its trace and a warning that names the Release files changed
@@ -815,8 +862,13 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
     m.keyring = Some(Keyring::from_bytes(&other.public).unwrap());
     failed(&m, "dists/stable: ");
     m.keyring = Some(keyring(&up));
-    ok(&m, &dest);
+    let (_, lines) = ok(&m, &dest);
     assert!(dest.join("project/trace/mirror.example").is_file());
+    // The upstream publishes no hierarchy: said in a line, not in
+    // rsync's two.
+    assert!(lines.iter().any(|l| l == NO_HIERARCHY), "{lines:#?}");
+    let rsyncs = |l: &String| l.contains("link_stat") || l.contains("(code 23)");
+    assert!(!lines.iter().any(rsyncs), "{lines:#?}");
     // A pool file received that is not what its index lists.
     for f in ["mirror.example", "_hierarchy"] {
         std::fs::remove_file(dest.join("project/trace").join(f)).unwrap();
