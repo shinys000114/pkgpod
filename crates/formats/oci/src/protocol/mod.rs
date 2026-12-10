@@ -239,6 +239,8 @@ struct Refs {
     /// image), and their configs and layers: what no held change is
     /// needed to reach.
     tagged: HashSet<Digest>,
+    /// The manifests each image's tags reach, by image.
+    reached: HashMap<String, HashSet<Digest>>,
 }
 
 /// What a repository's manifests reference, by the version's root.
@@ -279,12 +281,15 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<Refs> {
     }
     let im = Images::of(&leaves);
     for (image, ms) in &im.manifests {
-        for d in im.reachable(image) {
-            refs.tagged.insert(d);
-            if let Some(p) = ms.get(&d) {
+        let reached = im.reachable(image);
+        for d in &reached {
+            refs.tagged.insert(*d);
+            if let Some(p) = ms.get(d) {
                 refs.tagged.extend(p.blobs.iter().copied());
             }
         }
+        refs.reached
+            .insert(image.clone(), reached.into_iter().collect());
     }
     let refs = Arc::new(refs);
     c.lock()

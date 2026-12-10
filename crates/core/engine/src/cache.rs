@@ -284,6 +284,40 @@ impl Engine {
         })?)
     }
 
+    /// What repository `repo` (by id) keeps from its upstream now under
+    /// `prefix` (a path ending in '/'), each row's path, kind and blob,
+    /// by path: what a row holds, not when it was used or fetched. A row
+    /// of an older upstream generation is none.
+    pub fn cache_held_under(
+        &self,
+        repo: i64,
+        prefix: &str,
+    ) -> Result<Vec<(String, CacheKind, Option<Digest>)>> {
+        // Every path that starts with `prefix` sorts from it to the
+        // prefix with its last '/' one character on (a range the
+        // primary key reads in order).
+        let end = match prefix.strip_suffix('/') {
+            Some(p) => format!("{p}0"),
+            None => return Err(Error::Invalid(format!("{prefix:?} ends in no '/'"))),
+        };
+        Ok(self.db().read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT path, kind, sha256 FROM cache
+                 WHERE repo = ?1 AND path >= ?2 AND path < ?3
+                   AND gen = (SELECT upstream_gen FROM repos WHERE id = ?1)
+                 ORDER BY path",
+            )?;
+            st.query_map(params![repo, prefix, end], |r| {
+                Ok((
+                    r.get(0)?,
+                    CacheKind::parse(&r.get::<_, String>(1)?),
+                    r.get(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
+    }
+
     /// The latest place in order of any row kept: fetches sent after are
     /// placed after it.
     pub fn cache_last_seq(&self) -> Result<i64> {

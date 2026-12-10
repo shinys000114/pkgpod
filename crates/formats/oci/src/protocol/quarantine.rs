@@ -13,8 +13,11 @@
 //! the manifests it keeps for its tags (an image's alone, as its blobs
 //! are asked at the image's path upstream): what it never kept, it
 //! cannot tell is the image's. Each is read once a state generation
-//! (and, hosted, once a version), as [`State`] keeps it; the other
-//! tags a proxy keeps only where a digest is the quarantined ones'.
+//! (and, hosted, once a version; a proxy's image, once what it keeps
+//! of the image's manifests), as [`State`] keeps it. A proxy reads at
+//! most [`READ_MOST`] manifests to follow its tags: where a quarantined
+//! tag's are more (or one kept cannot be read), what of its image no
+//! other tag is shown to reach is refused, never served unread.
 
 use pkgpod_engine::cache::CacheKind;
 
@@ -36,22 +39,33 @@ pub(super) struct Hosted {
     only: HashMap<Digest, By>,
 }
 
-/// What a proxy's quarantined tags of one image reach in what it keeps.
+/// What the tags of one image of a proxy, some quarantined, reach in
+/// what it keeps.
 #[derive(Default)]
 pub(super) struct Kept {
-    /// The manifests they name, each with one that does.
+    /// The manifests quarantined tags name, each with one that does.
     named: HashMap<Digest, String>,
     /// Every manifest and blob they reach, each with one that does.
     reached: HashMap<Digest, String>,
+    /// A quarantined tag whose reach could not be read whole: what no
+    /// other tag is shown to reach is refused as its.
+    cut: Option<String>,
+    /// What the tags that are not quarantined reach, never into a
+    /// manifest of `named`: served (what could not be read is not).
+    served: HashSet<Digest>,
 }
+
+/// A row a proxy keeps: its path, kind and blob.
+type Row = (String, CacheKind, Option<Digest>);
 
 /// What a hosted repository's quarantined tags withhold, as of its
 /// version's root and its state generation.
 type HostedAt = (Digest, i64, Arc<Hosted>);
 
-/// What a proxy's quarantined tags of an image reach, as of its state
-/// generation.
-type KeptAt = (i64, Arc<Kept>);
+/// What a proxy's tags of an image reach, as of its state generation
+/// and the rows it keeps of the image's manifests (its tags' and those
+/// kept by their digest).
+type KeptAt = (i64, Vec<Row>, Arc<Kept>);
 
 /// What the registry has read of each repository's quarantined tags.
 #[derive(Default)]
@@ -68,8 +82,9 @@ pub(super) struct Cache {
 /// leaves its entry, dropped once there are this many.
 const KEPT_MOST: usize = 4096;
 
-/// Manifests read at most to follow one tag in a proxy's store.
-const READ_MOST: usize = 256;
+/// Manifests read at most to follow a quarantined tag, or the tags
+/// that are not, in a proxy's store.
+const READ_MOST: usize = 1024;
 
 /// Inserts `v` at `k` of `m`, dropping every entry first once it holds
 /// [`KEPT_MOST`].
@@ -259,116 +274,131 @@ pub(super) fn hosted_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Option<Re
 
 /// The manifests and blobs that manifests `starts` reach in proxy
 /// `r`'s store (an index's children, a manifest's config and layers),
-/// never into a manifest of `stop`: what it keeps alone is read, at
-/// most [`READ_MOST`] manifests.
+/// never into a manifest of `stop`, reading at most `most` manifests;
+/// and whether that is all they reach there: none left unread past
+/// `most`, none kept that could not be read (one not kept is itself
+/// alone).
 fn kept_reach(
     r: &RepoInfo,
     starts: impl IntoIterator<Item = Digest>,
     stop: &HashSet<Digest>,
-) -> HashSet<Digest> {
+    most: usize,
+) -> (HashSet<Digest>, bool) {
     let store = r.store();
-    let (mut out, mut read) = (HashSet::new(), HashSet::new());
+    let (mut out, mut read, mut whole) = (HashSet::new(), HashSet::new(), true);
     let mut todo: Vec<Digest> = starts.into_iter().collect();
     while let Some(m) = todo.pop() {
         if stop.contains(&m) || !read.insert(m) {
             continue;
         }
         out.insert(m);
-        if read.len() > READ_MOST {
+        if read.len() > most {
+            whole = false;
             continue;
         }
-        let Ok(body) = std::fs::read(store.path(&m)) else {
-            continue;
+        let body = match std::fs::read(store.path(&m)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                whole = false;
+                continue;
+            }
         };
         let Ok(p) = crate::parse_manifest(&body, None) else {
+            whole = false;
             continue;
         };
         out.extend(p.blobs);
         todo.extend(p.children);
     }
-    out
+    (out, whole)
 }
 
-/// What proxy `r`'s quarantined tags of `image` (`named` in its
-/// format's key) reach in what it keeps now, and those tags. Blocks.
-fn proxied(
-    app: &dyn Host,
+/// What the tags of proxy `r`'s image whose rows under its manifests
+/// (`prefix`) are `rows` reach in what it keeps, those of `quarantined`
+/// and the others, reading at most `most` manifests to follow each
+/// quarantined tag and the others.
+fn kept_of(
     r: &RepoInfo,
-    image: &str,
-    named: &str,
-) -> Result<(Arc<Kept>, BTreeSet<String>), Response> {
-    let (generation, q) = quarantined(app, r)?;
-    let Some(tags) = q.get(named) else {
-        return Ok(Default::default());
-    };
-    // Its tags' manifests are not fetched again while they are
-    // quarantined (refused before the upstream is asked): what it keeps
-    // of them stays.
-    let c = &app.state().quarantine.proxied;
-    let at = (r.id, image.to_string());
-    if let Some((g, k)) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&at)
-        && *g == generation
-    {
-        return Ok((k.clone(), tags.clone()));
-    }
+    prefix: &str,
+    rows: &[Row],
+    quarantined: &BTreeSet<String>,
+    most: usize,
+) -> Kept {
+    // A tag's row (an image's below it has another '/').
+    let tags = rows.iter().filter_map(|(path, kind, sha)| {
+        let tag = path.strip_prefix(prefix)?;
+        (*kind == CacheKind::Meta && !tag.contains('/')).then_some((tag, (*sha)?))
+    });
     let mut k = Kept::default();
-    for tag in tags {
-        let row = app
-            .cached(r.id, &format!("{image}/manifests/{tag}"))
-            .map_err(|f| oci_err(f.status(), "UNKNOWN", "what is withheld could not be read"))?;
-        let Some(top) = row.and_then(|x| x.sha256) else {
+    let mut others = Vec::new();
+    for (tag, top) in tags {
+        if !quarantined.contains(tag) {
+            others.push(top);
             continue;
-        };
-        k.named.entry(top).or_insert_with(|| tag.clone());
-        for d in kept_reach(r, [top], &HashSet::new()) {
-            k.reached.entry(d).or_insert_with(|| tag.clone());
+        }
+        k.named.entry(top).or_insert_with(|| tag.to_string());
+        let (reached, whole) = kept_reach(r, [top], &HashSet::new(), most);
+        for d in reached {
+            k.reached.entry(d).or_insert_with(|| tag.to_string());
+        }
+        if !whole && k.cut.is_none() {
+            k.cut = Some(tag.to_string());
         }
     }
-    let k = Arc::new(k);
-    keep(c, at, (generation, k.clone()));
-    Ok((k, tags.clone()))
+    let stop: HashSet<Digest> = k.named.keys().copied().collect();
+    k.served = kept_reach(r, others, &stop, most).0;
+    k
 }
 
-/// Whether a tag of `image` that proxy `r` keeps, none of `quarantined`
-/// and naming none of the manifests `k` names, reaches `d` there.
-/// Blocks.
-fn kept_by_another(
-    app: &dyn Host,
-    r: &RepoInfo,
-    image: &str,
-    k: &Kept,
-    quarantined: &BTreeSet<String>,
-    d: &Digest,
-) -> Result<bool, Response> {
+/// What proxy `r`'s tags of `image` (`named` in its format's key) reach
+/// in what it keeps now, where one is quarantined. Blocks.
+fn proxied(app: &dyn Host, r: &RepoInfo, image: &str, named: &str) -> Result<Arc<Kept>, Response> {
+    let (generation, q) = quarantined(app, r)?;
+    let Some(tags) = q.get(named) else {
+        return Ok(Arc::default());
+    };
+    // Read once the generation is: what it keeps of the image's
+    // manifests is what a tag reaches, kept when it moves, is fetched
+    // or goes (its quarantined tags' are not fetched again while they
+    // are, refused before the upstream is asked).
     let prefix = format!("{image}/manifests/");
     let rows = app
         .engine()
-        .cache_list(&r.name, &prefix, 100_000)
+        .cache_held_under(r.id, &prefix)
         .map_err(|e| unread(app, &e))?;
-    let stop: HashSet<Digest> = k.named.keys().copied().collect();
-    for row in rows {
-        // A tag's row (an image's below it has another '/').
-        let Some(tag) = row.path.strip_prefix(&prefix) else {
-            continue;
-        };
-        if row.kind != CacheKind::Meta || tag.contains('/') || quarantined.contains(tag) {
-            continue;
-        }
-        if let Some(top) = row.sha256
-            && kept_reach(r, [top], &stop).contains(d)
-        {
-            return Ok(true);
-        }
+    let c = &app.state().quarantine.proxied;
+    let at = (r.id, image.to_string());
+    if let Some((g, kept, k)) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&at)
+        && *g == generation
+        && *kept == rows
+    {
+        return Ok(k.clone());
     }
-    Ok(false)
+    let k = Arc::new(kept_of(r, &prefix, &rows, tags, READ_MOST));
+    keep(c, at, (generation, rows, k.clone()));
+    Ok(k)
+}
+
+/// The quarantined tag that refuses `d` as `k` says: a manifest one
+/// names, by any tag (`by_tag`: `d` is what a tag that is not
+/// quarantined names) or by its digest; by its digest, what one
+/// reaches, or (one's reach not read whole) anything, where no tag that
+/// is not quarantined is shown to reach it.
+fn refused_by<'a>(k: &'a Kept, d: &Digest, by_tag: bool) -> Option<&'a str> {
+    if let Some(tag) = k.named.get(d) {
+        return Some(tag);
+    }
+    if by_tag || k.served.contains(d) {
+        return None;
+    }
+    k.reached.get(d).or(k.cut.as_ref()).map(String::as_str)
 }
 
 /// The refusal of `d` of `image` (`named` in its format's key) in proxy
-/// `r`: a manifest a quarantined tag names, kept there, by any tag
-/// (`by_tag`: `d` is what a tag that is not quarantined names) or by
-/// its digest; by its digest, a manifest or a blob such a tag reaches
-/// in what the proxy keeps, where no other tag kept does
-/// ([`Host::withheld`] of the quarantined tag). Blocks.
+/// `r`, of a quarantined tag's image as what it keeps says
+/// ([`refused_by`]; `by_tag`: `d` is what a tag that is not quarantined
+/// names): [`Host::withheld`] of the quarantined tag. Blocks.
 pub(super) fn proxied_refusal(
     app: &dyn Host,
     r: &RepoInfo,
@@ -377,22 +407,11 @@ pub(super) fn proxied_refusal(
     d: &Digest,
     by_tag: bool,
 ) -> Option<Response> {
-    let (k, tags) = match proxied(app, r, image, named) {
-        Ok(x) => x,
+    let k = match proxied(app, r, image, named) {
+        Ok(k) => k,
         Err(no) => return Some(no),
     };
-    let tag = match (k.named.get(d), by_tag) {
-        (Some(tag), _) => tag,
-        (None, true) => return None,
-        (None, false) => {
-            let tag = k.reached.get(d)?;
-            match kept_by_another(app, r, image, &k, &tags, d) {
-                Ok(true) => return None,
-                Ok(false) => tag,
-                Err(no) => return Some(no),
-            }
-        }
-    };
+    let tag = refused_by(&k, d, by_tag)?;
     app.withheld(r, None, Some((named, tag)))
 }
 
@@ -509,13 +528,10 @@ mod tests {
         assert_eq!(only, ['2', 'b', 'i']);
     }
 
-    /// A proxy follows what it keeps: an index to its children, a
-    /// manifest to its config and layers, never into a manifest it is
-    /// told to stop at; one not kept is itself alone.
-    #[test]
-    fn a_proxy_reaches_what_it_keeps() {
+    /// A proxy's repository, its store in a directory of its own.
+    fn proxy_repo(what: &str) -> (RepoInfo, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "pkgpod-oci-kept-reach-{}-{}",
+            "pkgpod-oci-{what}-{}-{}",
             std::process::id(),
             pkgpod_base::random_hex(8)
         ));
@@ -530,24 +546,109 @@ mod tests {
             current: None,
             created: 0,
         };
-        let put = |v: Value| r.store().put_bytes(v.to_string().as_bytes()).unwrap().0;
-        let hex = |c: char| format!("sha256:{}", dg(c).hex());
-        let m = |cfg: char, layer: char| {
-            json!({"schemaVersion": 2, "mediaType": crate::OCI_MANIFEST,
-                   "config": {"digest": hex(cfg)}, "layers": [{"digest": hex(layer)}]})
-        };
-        let a = put(m('c', '1'));
-        let b = put(m('c', '2'));
-        let i = put(json!({"schemaVersion": 2, "mediaType": crate::OCI_INDEX,
-            "manifests": [{"digest": format!("sha256:{}", a.hex())},
-                          {"digest": format!("sha256:{}", b.hex())},
-                          {"digest": hex('9')}]}));
-        let got = kept_reach(&r, [i], &HashSet::new());
+        (r, dir)
+    }
+
+    /// Puts manifest `v` in `r`'s store: its digest.
+    fn put(r: &RepoInfo, v: Value) -> Digest {
+        r.store().put_bytes(v.to_string().as_bytes()).unwrap().0
+    }
+
+    fn hex(d: &Digest) -> String {
+        format!("sha256:{}", d.hex())
+    }
+
+    /// A manifest of config `cfg` and layers `layers`.
+    fn image(cfg: char, layers: &[char]) -> Value {
+        let layers: Vec<Value> = layers
+            .iter()
+            .map(|l| json!({"digest": hex(&dg(*l))}))
+            .collect();
+        json!({"schemaVersion": 2, "mediaType": crate::OCI_MANIFEST,
+               "config": {"digest": hex(&dg(cfg))}, "layers": layers})
+    }
+
+    /// An index of `children`.
+    fn listing(children: &[Digest]) -> Value {
+        let ms: Vec<Value> = children.iter().map(|d| json!({"digest": hex(d)})).collect();
+        json!({"schemaVersion": 2, "mediaType": crate::OCI_INDEX, "manifests": ms})
+    }
+
+    /// A proxy follows what it keeps: an index to its children, a
+    /// manifest to its config and layers, never into a manifest it is
+    /// told to stop at; one not kept is itself alone. Past the manifests
+    /// it may read, or at one kept that it cannot read, it says it did
+    /// not read all.
+    #[test]
+    fn a_proxy_reaches_what_it_keeps() {
+        let (r, dir) = proxy_repo("kept-reach");
+        let a = put(&r, image('c', &['1']));
+        let b = put(&r, image('c', &['2']));
+        let i = put(&r, listing(&[a, b, dg('9')]));
+        let got = kept_reach(&r, [i], &HashSet::new(), READ_MOST);
         let want: HashSet<Digest> = [i, a, b, dg('c'), dg('1'), dg('2'), dg('9')].into();
-        assert_eq!(got, want);
-        let got = kept_reach(&r, [i], &[b].into());
+        assert_eq!(got, (want, true));
+        let got = kept_reach(&r, [i], &[b].into(), READ_MOST);
         let want: HashSet<Digest> = [i, a, dg('c'), dg('1'), dg('9')].into();
-        assert_eq!(got, want);
+        assert_eq!(got, (want, true));
+        let (got, whole) = kept_reach(&r, [i], &HashSet::new(), 1);
+        assert!(!whole);
+        assert!(got.contains(&i) && !got.contains(&dg('1')) && !got.contains(&dg('2')));
+        // Kept, but not a manifest it can read.
+        let junk = r.store().put_bytes(b"not a manifest").unwrap().0;
+        let (got, whole) = kept_reach(&r, [junk], &HashSet::new(), READ_MOST);
+        assert_eq!((got, whole), ([junk].into(), false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proxy refuses what a quarantined tag names, by any tag that is
+    /// not quarantined too, and by its digest what it reaches where no
+    /// other tag kept is shown to: a config another tag's image shares
+    /// is served, as is a blob nothing kept names. Where it may read
+    /// fewer manifests than the quarantined tag reaches, the platform
+    /// manifests' layers it could not read are refused all the same,
+    /// with anything else no other tag reaches; what the others reach
+    /// stays served.
+    #[test]
+    fn rights_a_proxy_refuses_what_it_could_not_read_of_a_quarantined_image() {
+        let (r, dir) = proxy_repo("kept-of");
+        // multi -> index i of a (config c, layer 1) and b (config c,
+        // layer 2); 1.1 -> f (config c, layer 3).
+        let a = put(&r, image('c', &['1']));
+        let b = put(&r, image('c', &['2']));
+        let i = put(&r, listing(&[a, b]));
+        let f = put(&r, image('c', &['3']));
+        let p = "app/manifests/";
+        let rows: Vec<Row> = vec![
+            (format!("{p}1.1"), CacheKind::Meta, Some(f)),
+            (format!("{p}multi"), CacheKind::Meta, Some(i)),
+            (format!("{p}{}", hex(&a)), CacheKind::File, Some(a)),
+            (format!("{p}{}", hex(&i)), CacheKind::File, Some(i)),
+            (format!("{p}gone"), CacheKind::Miss, None),
+        ];
+        let q: BTreeSet<String> = ["multi".to_string()].into();
+        let k = kept_of(&r, p, &rows, &q, READ_MOST);
+        for d in [i, a, b, dg('1'), dg('2')] {
+            assert_eq!(refused_by(&k, &d, false), Some("multi"), "{d}");
+        }
+        assert_eq!(refused_by(&k, &i, true), Some("multi"), "by another tag");
+        assert_eq!(refused_by(&k, &a, true), None, "a tag of its own");
+        for d in [dg('c'), dg('3'), f, dg('9')] {
+            assert_eq!(refused_by(&k, &d, false), None, "{d}");
+        }
+        // One manifest read a tag: the index alone.
+        let k = kept_of(&r, p, &rows, &q, 1);
+        assert_eq!(k.cut.as_deref(), Some("multi"));
+        for d in [i, a, b, dg('1'), dg('2'), dg('9')] {
+            assert_eq!(refused_by(&k, &d, false), Some("multi"), "{d}");
+        }
+        for d in [dg('c'), dg('3'), f] {
+            assert_eq!(refused_by(&k, &d, false), None, "{d}");
+        }
+        // Nothing quarantined there: nothing refused.
+        let k = kept_of(&r, p, &rows, &BTreeSet::new(), 1);
+        assert!(k.named.is_empty() && k.cut.is_none());
+        assert_eq!(refused_by(&k, &dg('2'), false), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

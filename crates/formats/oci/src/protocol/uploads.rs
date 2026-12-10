@@ -72,6 +72,10 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
     let Some((held, withheld, quarantined)) = found else {
         return not_here();
     };
+    let held = match held {
+        Ok(held) => held,
+        Err(no) => return no,
+    };
     // Of an upload held for review, as its manifests are: refused to
     // who may not write (403 and the held change's id; a HEAD is told
     // it is not here), a writer answered as if it were not held.
@@ -249,7 +253,7 @@ pub(super) async fn mount(cx: &Ctx, d: &Digest, from: &str) -> Option<Response> 
         has_blob(&*app, &src_r2, &d2)
             && app.withheld(&src_r2, Some(&d2), None).is_none()
             && hosted_blob(&*app, &src_r2, &d2).is_none()
-            && (role >= Role::Write || blob_held_for(&*app, &src_r2, &d2).is_none())
+            && (role >= Role::Write || matches!(blob_held_for(&*app, &src_r2, &d2), Ok(None)))
     };
     if blocking(served).await != Some(true) {
         return None;

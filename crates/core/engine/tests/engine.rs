@@ -2044,6 +2044,51 @@ fn schema_rows_of_the_upstream_now() {
     assert!(e.cache_get("px", "one").unwrap().is_some());
 }
 
+/// What a proxy keeps under a prefix is its rows there alone, by path
+/// (not a path beside it that shares the prefix's start), of its
+/// upstream now; a prefix that is no directory is refused.
+#[test]
+fn rows_held_under_a_prefix() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    for (path, kind) in [
+        ("app/manifests/latest", CacheKind::Meta),
+        ("app/manifests/1.0", CacheKind::Meta),
+        ("app/manifests/gone", CacheKind::Miss),
+        ("app/manifests0", CacheKind::Meta),
+        ("app/manifests", CacheKind::Meta),
+        ("app/manifestsx/1.0", CacheKind::Meta),
+        ("app/blobs/x", CacheKind::File),
+    ] {
+        let s = e.next_seq();
+        let row = answer(path, kind, path, 100);
+        assert_eq!(e.cache_commit(r.id, 0, s, &row, &[]).unwrap(), Commit::Kept);
+    }
+    let got = e.cache_held_under(r.id, "app/manifests/").unwrap();
+    let want = vec![
+        (
+            "app/manifests/1.0".to_string(),
+            CacheKind::Meta,
+            sha("app/manifests/1.0"),
+        ),
+        ("app/manifests/gone".to_string(), CacheKind::Miss, None),
+        (
+            "app/manifests/latest".to_string(),
+            CacheKind::Meta,
+            sha("app/manifests/latest"),
+        ),
+    ];
+    assert_eq!(got, want);
+    assert!(e.cache_held_under(r.id, "app/manifests").is_err());
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    assert!(
+        e.cache_held_under(r.id, "app/manifests/")
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// C5: C4 with both answers fetched in one wall-clock second: the
 /// order is the fetches', not their times.
 #[test]

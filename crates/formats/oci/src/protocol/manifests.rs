@@ -105,7 +105,13 @@ pub(super) async fn get_manifest(
     // failed push).
     if let Some(Ok(d)) = re.starts_with("sha256:").then(|| parse_digest(re)) {
         let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
-        if let Some(Some(id)) = blocking(move || held_for(&*app, &r, &image, &d)).await {
+        let held = blocking(move || held_for(&*app, &r, &image, &d)).await;
+        let held = match held {
+            Some(Ok(held)) => held,
+            Some(Err(no)) => return no,
+            None => return oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
+        };
+        if let Some(id) = held {
             let vis = visibility(&*cx.app, &cx.r);
             if role_of(&cx.caller, &cx.r.name, vis).await < Some(Role::Write) {
                 return match head {
@@ -167,31 +173,49 @@ pub(super) async fn get_manifest(
     resp
 }
 
+/// The answer where the held changes could not be read: the server's
+/// failure (`e`, logged), refused.
+fn held_unread(app: &dyn Host, e: &pkgpod_engine::Error) -> Response {
+    let st = app
+        .failed(e)
+        .map_or(StatusCode::INTERNAL_SERVER_ERROR, |f| f.status());
+    oci_err(st, "UNKNOWN", "what is held for review could not be read")
+}
+
 /// The held change that alone names manifest `d` of `image` in hosted
 /// repository `r`: one that puts it, or keeps it for the tag it moves
 /// ([`crate::Oci`]'s gate input), where no tag of the current version
 /// reaches it. Such a manifest is not pulled by its digest until the
 /// change is released (once rejected, one a digest push put is served
-/// again, as any is). Blocks.
-pub(super) fn held_for(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) -> Option<i64> {
+/// again, as any is). What a tag reaches is known without a query (as
+/// the version's root is); the rest reads the held changes, and where
+/// they cannot be read, is refused (the answer). Blocks.
+pub(super) fn held_for(
+    app: &dyn Host,
+    r: &RepoInfo,
+    image: &str,
+    d: &Digest,
+) -> Result<Option<i64>, Response> {
+    if referenced(app, r)
+        .reached
+        .get(image)
+        .is_some_and(|m| m.contains(d))
+    {
+        return Ok(None);
+    }
     let want = manifest_path(image, d);
-    let held = app.engine().held_changes(r.id).ok()?;
-    let id = held
+    let held = app
+        .engine()
+        .held_changes(r.id)
+        .map_err(|e| held_unread(app, &e))?;
+    Ok(held
         .iter()
         .find(|h| {
             h.changes
                 .iter()
                 .any(|c| c.path == want && matches!(c.new, Some(Entry::Blob { .. })))
-        })?
-        .id;
-    let Ok(Some(v)) = app.engine().current(r) else {
-        return Some(id);
-    };
-    let objs = app.engine().objects();
-    match Images::served(objs, &v.root, image, &BTreeSet::new()) {
-        Ok(served) if served.contains(d) => None,
-        _ => Some(id),
-    }
+        })
+        .map(|h| h.id))
 }
 
 /// The manifests of `image` that held changes alone name in a version
@@ -224,13 +248,22 @@ pub(super) fn held_only(
 /// manifest of which names it, where no manifest a tag of the current
 /// version reaches does ([`Refs::tagged`]: a layer a served image
 /// shares is served). What a tag reaches is known without a query; the
-/// rest reads the held changes once. Blocks.
-pub(super) fn blob_held_for(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Option<i64> {
+/// rest reads the held changes once, and where they cannot be read, is
+/// refused (the answer). Blocks.
+pub(super) fn blob_held_for(
+    app: &dyn Host,
+    r: &RepoInfo,
+    d: &Digest,
+) -> Result<Option<i64>, Response> {
     if referenced(app, r).tagged.contains(d) {
-        return None;
+        return Ok(None);
     }
-    let held = app.engine().held_changes(r.id).ok()?;
-    held.iter()
+    let held = app
+        .engine()
+        .held_changes(r.id)
+        .map_err(|e| held_unread(app, &e))?;
+    Ok(held
+        .iter()
         .find(|h| {
             h.changes
                 .iter()
@@ -241,7 +274,7 @@ pub(super) fn blob_held_for(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Option<
                     _ => false,
                 })
         })
-        .map(|h| h.id)
+        .map(|h| h.id))
 }
 
 /// The refusal of manifest `d` of `image` in hosted repository `r`, if

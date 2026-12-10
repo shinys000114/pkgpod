@@ -2969,3 +2969,108 @@ fn oci_push_held_for_review_with_docker() {
     d.ok(&["pull", &tag]);
     assert!(d.content(&tag).contains("pkgpod held"));
 }
+
+/// A proxy's quarantined tag refuses the layers only it reaches, as of
+/// what the proxy keeps of the image's tags now, the answer read once
+/// and kept: quarantined, its layer is refused at once, and again;
+/// available, served; quarantined again, refused. A layer a tag that is
+/// not quarantined reaches stays served throughout, until that tag's
+/// row goes (refused then, with the config, as no kept tag reaches them
+/// but the quarantined one) or that tag is quarantined too; fetched
+/// again, or available, it is served.
+#[test]
+fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let cfg = reg.blob("img/app", b"{}");
+    let shared = b"hello shared layer";
+    let ls = reg.blob("img/app", shared);
+    let mut platforms = Vec::new();
+    let mut own = Vec::new();
+    for layer in [&b"hello amd64"[..], b"hello arm64"] {
+        let l = reg.blob("img/app", layer);
+        let m = image_manifest(&cfg, &[(&l, layer.len()), (&ls, shared.len())], None);
+        let d = digest_of(m.as_bytes());
+        assert_eq!(reg.manifest("img/app", &d, OCI_M, &m).0, 201);
+        platforms.push(format!(
+            r#"{{"mediaType":"{OCI_M}","digest":"{d}","size":{}}}"#,
+            m.len()
+        ));
+        own.push((d, l));
+    }
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{}]}}"#,
+        platforms.join(",")
+    );
+    assert_eq!(reg.manifest("img/app", "multi", OCI_INDEX, &index).0, 201);
+    let fixed = image_manifest(&cfg, &[(&ls, shared.len())], None);
+    assert_eq!(reg.manifest("img/app", "1.1", OCI_M, &fixed).0, 201);
+
+    let p = Server::start();
+    let upstream = format!("upstream=http://127.0.0.1:{}/img", s.serve_port);
+    p.mkrepo(&format!(
+        "op -f oci -k proxy -s {upstream} -s visibility=public"
+    ));
+    let preg = Reg::of(&p, None);
+    let get = |path: &str| seen(preg.req(Method::GET, path).send().unwrap());
+    let (amd, layer) = (&own[0].0, &own[0].1);
+    let kept: Vec<String> = [
+        "app/manifests/multi".to_string(),
+        format!("app/manifests/{amd}"),
+        "app/manifests/1.1".to_string(),
+    ]
+    .into();
+    for path in &kept {
+        assert_eq!(get(&format!("/v2/op/{path}")).status, 200, "{path}");
+    }
+    cached_all(&p, "op", &kept.iter().collect::<Vec<_>>());
+    let (own_layer, shared_layer) = (
+        format!("/v2/op/app/blobs/{layer}"),
+        format!("/v2/op/app/blobs/{ls}"),
+    );
+    let refused = |path: &str, tag: &str| {
+        let r = get(path);
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert!(
+            r.body.contains(&format!("app {tag} is quarantined")),
+            "{path}: {}",
+            r.body
+        );
+    };
+    let served = |path: &str| {
+        let r = get(path);
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+    };
+
+    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    for _ in 0..2 {
+        refused(&own_layer, "multi");
+        served(&shared_layer);
+    }
+    cli_ok(&p, "state op app@multi available");
+    served(&own_layer);
+    served(&shared_layer);
+    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    refused(&own_layer, "multi");
+    served(&shared_layer);
+
+    // The other tag's row goes: no kept tag but the quarantined one
+    // reaches the shared layer.
+    p.cli(&["cache", "op", "evict", "app/manifests/1.1"])
+        .unwrap();
+    refused(&shared_layer, "multi");
+    refused(&format!("/v2/op/app/blobs/{cfg}"), "multi");
+    served("/v2/op/app/manifests/1.1");
+    cached_all(&p, "op", &[&"app/manifests/1.1".to_string()]);
+    served(&shared_layer);
+
+    // The other tag quarantined too, then available.
+    cli_ok(&p, "state op app@1.1 quarantined --reason old");
+    let r = get(&shared_layer);
+    assert_eq!(r.status, 403, "{}", r.body);
+    cli_ok(&p, "state op app@1.1 available");
+    served(&shared_layer);
+    refused(&own_layer, "multi");
+}
