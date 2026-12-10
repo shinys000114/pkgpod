@@ -273,6 +273,20 @@ pub(crate) fn refusal_in_place(
     }
 }
 
+/// Whether repository `repo` redacts any blob, as an async request asks
+/// it (off its thread); where that cannot be read, as if it did: a files
+/// proxy then takes a file whole and checks it before it answers, never
+/// streaming one redacted.
+pub(crate) async fn redacts_any(app: &Arc<App>, repo: &RepoInfo) -> bool {
+    if !applies(repo) {
+        return false;
+    }
+    let (app, r) = (app.clone(), repo.clone());
+    tokio::task::spawn_blocking(move || !of(&app, &r).is_ok_and(|w| w.redacted.is_empty()))
+        .await
+        .unwrap_or(true)
+}
+
 /// [`refusal`] as an async request asks it: off its thread.
 pub(crate) async fn refusal_of(
     app: &Arc<App>,

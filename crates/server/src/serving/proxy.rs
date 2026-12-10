@@ -927,9 +927,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         return no;
     }
     // A file of a version quarantined here: refused, its upstream not
-    // asked.
-    if a.kind == CacheKind::File
-        && !a.version.is_empty()
+    // asked; so too one kept as metadata where it is of a version (a
+    // Maven SNAPSHOT's, which later builds replace).
+    if !a.version.is_empty()
         && let Some(no) = withheld_item(&app, &r, &up, &a).await
     {
         return no;
@@ -1382,7 +1382,16 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
             Ok(row) => files_kept(&app, &r, &a, row, req).await,
             Err(e) => e.answer(&r.name),
         },
-        Answer::Stream(f) => files_streamed(&app, &r, &up.base, &a, f, req).await,
+        // Where the repository redacts any file, taken whole and checked
+        // before it is answered: one redacted, evicted or changed since
+        // and fetched again, is never streamed.
+        Answer::Stream(f) => match crate::serving::withheld::redacts_any(&app, &r).await {
+            true => match whole(&a, f).await {
+                Ok(row) => files_kept(&app, &r, &a, row, req).await,
+                Err(e) => e.answer(&r.name),
+            },
+            false => files_streamed(&app, &r, &up.base, &a, f, req).await,
+        },
         Answer::Missing | Answer::Moved(_) => status(StatusCode::NOT_FOUND),
         Answer::Failed(f) => Failed::from(f).answer(&r.name),
     }
