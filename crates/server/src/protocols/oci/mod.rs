@@ -1037,4 +1037,248 @@ mod tests {
                 .all(|f| matches!(f.from, pkgpod_proto::fetch::From::Via(_)))
         );
     }
+
+    /// `m` of `/v2/imgs/<rest>` as `who` (anonymous where none), with
+    /// `body` of type `ct`: the status, the headers, and the body's
+    /// error code and words.
+    async fn imgs(
+        app: &Arc<crate::App>,
+        who: Option<&crate::auth::Caller>,
+        m: http::Method,
+        rest: &str,
+        (body, ct): (&[u8], &str),
+    ) -> (u16, http::HeaderMap, String, String) {
+        let path = format!("/v2/imgs/{rest}");
+        let at = path.split('?').next().unwrap();
+        let segs: Vec<String> = at[4..].split('/').map(String::from).collect();
+        let mut req = http::Request::builder().method(m).uri(&path);
+        if !ct.is_empty() {
+            req = req.header("content-type", ct);
+        }
+        let req = req.body(pkgpod_proto::body::full(body.to_vec())).unwrap();
+        let anon = crate::auth::Caller::anonymous();
+        let caller = crate::protocols::who(app, who.unwrap_or(&anon));
+        let names = app.routes().unwrap();
+        let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
+            .await
+            .unwrap();
+        let (st, h) = (resp.status().as_u16(), resp.headers().clone());
+        let b = pkgpod_proto::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        let e = |k: &str| v["errors"][0][k].as_str().unwrap_or("").to_string();
+        (st, h, e("code"), e("message"))
+    }
+
+    /// A push by tag that the repository's checks hold for review (here
+    /// the scanner, which reads the image's config) is answered 201 as a
+    /// push is, with the held change's id, and audited; its tag is not
+    /// moved until it is released. A push by digest alone is not
+    /// checked. A manifest held changes alone name is refused by its
+    /// digest to who may only read, 403 with the id (a HEAD 404),
+    /// whether only the held change has it or a digest push put it in
+    /// the tree (an index's child, which the held change keeps); a
+    /// writer is answered as if it were not held; one a served tag
+    /// reaches is served. Released,
+    /// the tag names the image; rejected, the children a digest push put
+    /// are served again by their digest, as any such is.
+    #[tokio::test]
+    async fn oci_held_push_by_tag_is_201_and_waits_for_its_release() {
+        use crate::serving::proxy::tests::app;
+        let (_d, app) = app();
+        let n = pkgpod_engine::NewRepo {
+            name: "imgs".into(),
+            format: "oci".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: serde_json::json!({"visibility": "public"}),
+        };
+        let r = app
+            .engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let admin = crate::auth::Caller {
+            user: Some(crate::auth::User {
+                id: 1,
+                name: "admin".into(),
+                admin: true,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        };
+        let who = Some(&admin);
+        // A GitLab token's shape, made of parts.
+        let token = format!("{}{}", ["gl", "pat", "-"].concat(), "x1-_".repeat(5));
+        let config = |env: &str| {
+            format!(r#"{{"architecture":"amd64","os":"linux","config":{{"Env":["{env}"]}}}}"#)
+        };
+        let image = |cfg: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"{}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{cfg}","size":2}},"layers":[]}}"#,
+                pkgpod_oci::OCI_MANIFEST
+            )
+        };
+        let mt = (pkgpod_oci::OCI_MANIFEST, pkgpod_oci::OCI_INDEX);
+        let mut cfgs = Vec::new();
+        for env in [format!("TOKEN={token}"), "HELLO=1".to_string()] {
+            let c = config(&env);
+            let at = format!("app/blobs/uploads?digest={}", digest(c.as_bytes()));
+            let up = imgs(&app, who, http::Method::POST, &at, (c.as_bytes(), "")).await;
+            assert_eq!(up.0, 201, "{up:?}");
+            cfgs.push(digest(c.as_bytes()));
+        }
+        let (secret, clean) = (image(&cfgs[0]), image(&cfgs[1]));
+        let (ds, dc) = (digest(secret.as_bytes()), digest(clean.as_bytes()));
+        let get = |rest: String| {
+            let app = app.clone();
+            async move {
+                let (st, _, code, msg) =
+                    imgs(&app, None, http::Method::GET, &rest, (b"", "")).await;
+                (st, code, msg)
+            }
+        };
+        let held_at = |id: i64| format!("is held for review; id {id}");
+
+        // By tag: 201 as a push, the held change's id; the tag not moved,
+        // the manifest refused by its digest.
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            "app/manifests/1.0",
+            (secret.as_bytes(), mt.0),
+        )
+        .await;
+        assert_eq!(put.0, 201, "{put:?}");
+        let id: i64 = put.1["x-pkgpod-held"].to_str().unwrap().parse().unwrap();
+        assert_eq!(
+            put.1["location"],
+            format!("/v2/imgs/app/manifests/{ds}").as_str()
+        );
+        assert_eq!(put.1["docker-content-digest"], ds.as_str());
+        assert_eq!(get("app/manifests/1.0".into()).await.0, 404);
+        let (st, code, msg) = get(format!("app/manifests/{ds}")).await;
+        assert_eq!((st, code.as_str()), (403, "DENIED"), "{msg}");
+        assert!(msg.ends_with(&held_at(id)), "{msg}");
+        let audit = app.auth.audit_for(r.id, 10).unwrap();
+        assert!(
+            audit.iter().any(|a| a["action"] == "upload held"
+                && a["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("held change {id}: "))),
+            "{audit:?}"
+        );
+
+        // By digest alone: not checked, served at once, its config's
+        // token not read.
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            &format!("app/manifests/{dc}"),
+            (clean.as_bytes(), mt.0),
+        )
+        .await;
+        assert_eq!(put.0, 201, "{put:?}");
+        assert!(put.1.get("x-pkgpod-held").is_none());
+        let child = digest(
+            image(&cfgs[0])
+                .replace("\"size\":2", "\"size\":3")
+                .as_bytes(),
+        );
+        let body = image(&cfgs[0]).replace("\"size\":2", "\"size\":3");
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            &format!("app/manifests/{child}"),
+            (body.as_bytes(), mt.0),
+        )
+        .await;
+        assert_eq!(put.0, 201, "{put:?}");
+        assert!(put.1.get("x-pkgpod-held").is_none());
+        assert_eq!(get(format!("app/manifests/{child}")).await.0, 200);
+
+        // An index by tag: its child's config read, held; the child, in
+        // the tree, refused by its digest until then.
+        let index = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{}","manifests":[{{"mediaType":"{}","digest":"{child}","size":1}},{{"mediaType":"{}","digest":"{dc}","size":1}}]}}"#,
+            mt.1, mt.0, mt.0
+        );
+        let di = digest(index.as_bytes());
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            "app/manifests/multi",
+            (index.as_bytes(), mt.1),
+        )
+        .await;
+        assert_eq!(put.0, 201, "{put:?}");
+        let id2: i64 = put.1["x-pkgpod-held"].to_str().unwrap().parse().unwrap();
+        let h = app.engine.held_one(id2).unwrap();
+        let mut paths: Vec<&str> = h.changes.iter().map(|c| c.path.as_str()).collect();
+        paths.sort();
+        let m = |d: &str| format!("app/_manifests/{d}");
+        let (mi, mc, mdc) = (m(&di), m(&child), m(&dc));
+        let mut want = vec![mi.as_str(), mc.as_str(), mdc.as_str(), "app/_tags/multi"];
+        want.sort();
+        assert_eq!(paths, want);
+        assert_eq!(h.items, [("app".to_string(), "multi".to_string())]);
+        for d in [&di, &child, &dc] {
+            let (st, _, msg) = get(format!("app/manifests/{d}")).await;
+            assert_eq!(st, 403, "{d}: {msg}");
+            assert!(msg.ends_with(&held_at(id2)), "{msg}");
+            let rest = format!("app/manifests/{d}");
+            // A HEAD, which docker asks before it pushes (with no
+            // credentials, of a public repository), is told it is not
+            // here: a push again sends it again.
+            let head = imgs(&app, None, http::Method::HEAD, &rest, (b"", "")).await;
+            assert_eq!(head.0, 404, "{d}");
+        }
+        assert_eq!(get("app/manifests/multi".into()).await.0, 404);
+        // Who may write is answered as if it were not held (a push reads
+        // back what it sent): what a digest push put is there, the index
+        // only the held change has is not.
+        for (d, st) in [(&child, 200), (&dc, 200), (&di, 404)] {
+            let rest = format!("app/manifests/{d}");
+            for m in [http::Method::GET, http::Method::HEAD] {
+                let got = imgs(&app, who, m.clone(), &rest, (b"", "")).await;
+                assert_eq!(got.0, st, "{m} {d}");
+            }
+        }
+
+        // Released: the tag names the image.
+        let f = app.engine.format("oci").unwrap().clone();
+        let changes = app.engine.held_one(id).unwrap().changes;
+        let p = pkgpod_engine::held::pointers(&*f, &changes);
+        let out = app.engine.release(id, "admin", p, None).unwrap();
+        assert!(out.version.is_some());
+        assert_eq!(get("app/manifests/1.0".into()).await.0, 200);
+        assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
+
+        // Held again under another tag: what a served tag reaches is
+        // served all along.
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            "app/manifests/latest",
+            (secret.as_bytes(), mt.0),
+        )
+        .await;
+        assert!(put.1.get("x-pkgpod-held").is_some(), "{put:?}");
+        assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
+        assert_eq!(get("app/manifests/latest".into()).await.0, 404);
+
+        // Rejected: the index goes; the children a digest push put are
+        // served again by their digest.
+        app.engine.reject(id2, "admin").unwrap();
+        assert_eq!(get(format!("app/manifests/{di}")).await.0, 404);
+        assert_eq!(get(format!("app/manifests/{child}")).await.0, 200);
+        assert_eq!(get(format!("app/manifests/{dc}")).await.0, 200);
+    }
 }

@@ -16,6 +16,11 @@
 //! reference ([`Format::references`] keeps them through GC). A version
 //! is valid only if every tag names a manifest of its image and every
 //! index's children are there; that is checked when it is published.
+//!
+//! Where a repository checks uploads ([`pkgpod_engine::gate`]), a push
+//! by tag is checked as the image the tag names, and one by digest alone
+//! is not ([`Format::gate_input`]): a client pushes an index's children
+//! by digest before the index by its tag.
 
 pub mod protocol;
 
@@ -23,9 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pkgpod_base::Digest;
 use pkgpod_base::addr::Address;
+use pkgpod_base::store::Store;
 use pkgpod_engine::format::{OpSpec, PublishCx};
+use pkgpod_engine::gate::GateInput;
 use pkgpod_engine::settings::{Addresses, Field};
-use pkgpod_engine::tree::{Edit, Entry};
+use pkgpod_engine::tree::{Change, Edit, Entry, Objects};
 use pkgpod_engine::{Cx, Error, Format, Item, Kind, Result, Upload};
 use serde_json::{Value, json};
 
@@ -33,6 +40,9 @@ pub struct Oci;
 
 pub const MANIFESTS: &str = "_manifests";
 pub const TAGS: &str = "_tags";
+/// Where the gate is told an image's config is
+/// (`<image>/_blobs/sha256:<hex>`): no path of the tree.
+pub const BLOBS: &str = "_blobs";
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -390,6 +400,21 @@ impl Images {
             }
         }
     }
+
+    /// Manifests of `image` in tree `root` that its tags reach
+    /// ([`Images::reachable`]), the tags at the paths `except` left out:
+    /// what is served of it. Reads its tags and manifests alone.
+    pub fn served(
+        objects: &Objects,
+        root: &Digest,
+        image: &str,
+        except: &BTreeSet<&str>,
+    ) -> Result<BTreeSet<Digest>> {
+        let mut leaves = objects.walk(root, &format!("{image}/{TAGS}"))?;
+        leaves.retain(|(p, _)| !except.contains(p.as_str()));
+        leaves.extend(objects.walk(root, &format!("{image}/{MANIFESTS}"))?);
+        Ok(Images::of(&leaves).reachable(image))
+    }
 }
 
 impl Format for Oci {
@@ -553,6 +578,75 @@ impl Format for Oci {
             return Err(Error::Invalid(p));
         }
         Ok(None)
+    }
+
+    /// A push by digest alone is not checked: it names nothing a client
+    /// pulls by a tag (an index's children go first, so). A push by tag
+    /// is, as the image the tag names in `root`: its manifest, an index's
+    /// children, and their configs (each at `<image>/_blobs/sha256:<hex>`,
+    /// read alone; layers are not read). Held, it keeps the manifests of
+    /// that image no other tag reaches, which a digest push put before
+    /// it and `prune` may take before it is released.
+    fn gate_input(
+        &self,
+        store: &Store,
+        objects: &Objects,
+        root: &Digest,
+        changes: &[Change],
+    ) -> Result<Option<GateInput>> {
+        let own: BTreeSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        let mut input = GateInput::default();
+        let mut seen = BTreeSet::new();
+        let mut served: BTreeMap<&str, BTreeSet<Digest>> = BTreeMap::new();
+        for c in changes {
+            let (Some(Entry::Ref { target }), Some((image, TAGS, _))) =
+                (&c.new, split_path(&c.path))
+            else {
+                continue;
+            };
+            if !served.contains_key(image) {
+                let s = Images::served(objects, root, image, &own)?;
+                served.insert(image, s);
+            }
+            let mut todo = vec![target.clone()];
+            while let Some(path) = todo.pop() {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let Some(e) = objects.resolve(root, &path)? else {
+                    continue;
+                };
+                let Entry::Blob { meta, .. } = &e else {
+                    continue;
+                };
+                let p = Parsed::from_meta(meta);
+                todo.extend(p.children.iter().rev().map(|d| manifest_path(image, d)));
+                let d = split_path(&path).and_then(|(_, _, n)| parse_digest(n).ok());
+                let put = Change {
+                    path,
+                    old: None,
+                    new: Some(e.clone()),
+                };
+                if !own.contains(put.path.as_str())
+                    && d.is_some_and(|d| !served.get(image).is_some_and(|s| s.contains(&d)))
+                {
+                    input.keep.push(put.clone());
+                }
+                input.files.push(put);
+                if let Some(cfg) = p.blobs.first().filter(|_| !p.is_index()) {
+                    let at = format!("{image}/{BLOBS}/sha256:{}", cfg.hex());
+                    if seen.insert(at.clone()) {
+                        let size = std::fs::metadata(store.path(cfg)).map_or(0, |m| m.len());
+                        input.files.push(Change {
+                            path: at,
+                            old: None,
+                            new: Some(Entry::blob(*cfg, size, Value::Null)),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Some(input))
     }
 }
 

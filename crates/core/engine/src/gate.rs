@@ -7,7 +7,10 @@
 //! It is asked only of a change whose origin is an upload (or a hotfix
 //! of uploaded files) that puts at least one file, in a repository with
 //! checks before publishing ([`checks_before`]): one or more of its
-//! `hooks_before`, or `scan_secrets` on. A change of any other
+//! `hooks_before`, or `scan_secrets` on. Its format may say it reads
+//! other files of the change, or none ([`Format::gate_input`]: an OCI
+//! push by tag is the image the tag names; one by digest alone is not
+//! checked). A change of any other
 //! repository runs as it always did, holding the repository's lock
 //! once. A gated one is previewed under the locks, checked with no lock
 //! held (a hook may take minutes: the repository's other writes and
@@ -163,6 +166,37 @@ pub fn puts_files(changes: &[Change]) -> bool {
     changes
         .iter()
         .any(|c| matches!(c.new, Some(Entry::Blob { .. })))
+}
+
+/// What the gate reads of an upload, and what is held of it besides
+/// its own changes where it is quarantined, where its format says other
+/// than its changes ([`Format::gate_input`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GateInput {
+    /// The files the gate reads, as changes that put them: some read
+    /// alone, at no path of the tree (an OCI image's configs).
+    pub files: Vec<Change>,
+    /// Held with the upload's own changes: what of the tree it needs
+    /// that may go before it is released (put again then, where it
+    /// went), as changes that put it.
+    pub keep: Vec<Change>,
+}
+
+impl GateInput {
+    /// The files the gate reads of an upload that makes `changes`, as
+    /// its format's `input` says: `changes` themselves where it says
+    /// nothing.
+    pub fn files<'a>(input: Option<&'a GateInput>, changes: &'a [Change]) -> &'a [Change] {
+        input.map_or(changes, |i| &i.files)
+    }
+
+    /// What is held of an upload that makes `changes`, as its format's
+    /// `input` says: `changes`, and what it keeps besides.
+    pub fn held(input: Option<&GateInput>, changes: &[Change]) -> Vec<Change> {
+        let mut out = changes.to_vec();
+        out.extend(input.into_iter().flat_map(|i| i.keep.iter().cloned()));
+        out
+    }
 }
 
 /// The package versions `changes` bring, as format `f`'s catalog names

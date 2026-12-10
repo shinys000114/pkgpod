@@ -773,6 +773,21 @@ pub trait Format: Send + Sync {
         let _ = (objects, store, roots, changed);
         Ok(None)
     }
+    /// What the publish gate ([`crate::gate`]) reads of an upload that
+    /// makes `changes`, the tree then `root` (its blobs in `store`), and
+    /// what is held of it besides its changes where it is quarantined.
+    /// `None` (the default): the files `changes` put, held as they are.
+    /// An input of no files: the upload is not checked.
+    fn gate_input(
+        &self,
+        store: &Store,
+        objects: &Objects,
+        root: &Digest,
+        changes: &[Change],
+    ) -> Result<Option<crate::gate::GateInput>> {
+        let _ = (store, objects, root, changes);
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

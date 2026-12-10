@@ -94,8 +94,36 @@ pub(super) async fn get_manifest(
         cx.image.clone(),
         re.to_string(),
     );
-    let Some(Some((d, size, mt))) = blocking(move || find_manifest(&*app, &r, &image, &re2)).await
-    else {
+    let found = blocking(move || find_manifest(&*app, &r, &image, &re2)).await;
+    // Of an upload held for review, by its digest: not pulled until it
+    // is released (403, and the held change's id). A push again while
+    // it is held ends well, as the first did: who may write is answered
+    // as if it were not held (helm reads back by its digest what it
+    // pushed, to tag it), and a HEAD is told it is not here (docker
+    // asks whether each manifest is there before it sends it, on a
+    // public repository with no credentials, and takes a 403 there as a
+    // failed push).
+    if let Some(Ok(d)) = re.starts_with("sha256:").then(|| parse_digest(re)) {
+        let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
+        if let Some(Some(id)) = blocking(move || held_for(&*app, &r, &image, &d)).await {
+            let vis = visibility(&*cx.app, &cx.r);
+            if role_of(&cx.caller, &cx.r.name, vis).await < Some(Role::Write) {
+                return match head {
+                    true => oci_err(
+                        StatusCode::NOT_FOUND,
+                        "MANIFEST_UNKNOWN",
+                        format!("{}@{re} is not here", cx.name),
+                    ),
+                    false => oci_err(
+                        StatusCode::FORBIDDEN,
+                        "DENIED",
+                        format!("{}@{re} is held for review; id {id}", cx.name),
+                    ),
+                };
+            }
+        }
+    }
+    let Some(Some((d, size, mt))) = found else {
         return oci_err(
             StatusCode::NOT_FOUND,
             "MANIFEST_UNKNOWN",
@@ -139,7 +167,33 @@ pub(super) async fn get_manifest(
     resp
 }
 
-/// The first tag of `image` that names the manifest `d`.
+/// The held change that alone names manifest `d` of `image` in hosted
+/// repository `r`: one that puts it, or keeps it for the tag it moves
+/// ([`crate::Oci`]'s gate input), where no tag of the current version
+/// reaches it. Such a manifest is not pulled by its digest until the
+/// change is released (once rejected, one a digest push put is served
+/// again, as any is). Blocks.
+pub(super) fn held_for(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) -> Option<i64> {
+    let want = manifest_path(image, d);
+    let held = app.engine().held_changes(r.id).ok()?;
+    let id = held
+        .iter()
+        .find(|h| {
+            h.changes
+                .iter()
+                .any(|c| c.path == want && matches!(c.new, Some(Entry::Blob { .. })))
+        })?
+        .id;
+    let Ok(Some(v)) = app.engine().current(r) else {
+        return Some(id);
+    };
+    let objs = app.engine().objects();
+    match Images::served(objs, &v.root, image, &BTreeSet::new()) {
+        Ok(served) if served.contains(d) => None,
+        _ => Some(id),
+    }
+}
+
 /// The refusal of manifest `d` of `image` in hosted repository `r`, if
 /// it is not served: redacted, or named by a tag that is quarantined
 /// (the version its tag names). Blocks.
@@ -163,6 +217,7 @@ fn withheld_manifest(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) -> O
         .find_map(|(tag, _)| app.withheld(r, None, Some((image, tag))))
 }
 
+/// The first tag of `image` that names the manifest `d`.
 pub(super) fn tag_of(app: &dyn Host, r: &RepoInfo, image: &str, d: &Digest) -> Option<String> {
     let v = app.engine().current(r).ok()??;
     let objs = app.engine().objects();
@@ -316,18 +371,10 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
     )
     .await;
     match res {
-        // Held for review: accepted, why in the body, not served until
-        // it is released.
-        Some(Ok(Some(o))) => {
-            let mut resp = pkgpod_proto::reply::held(&cx.r.name, &o).expect("held");
-            set(
-                &mut resp,
-                "Docker-Content-Digest",
-                &format!("sha256:{}", digest.hex()),
-            );
-            resp
-        }
-        Some(Ok(None)) => {
+        // Held for review (a push by tag): answered as a push is, as
+        // docker and helm take no other answer for one, with the held
+        // change's id. The tag is not moved until it is released.
+        Some(Ok(held)) => {
             let digest = format!("sha256:{}", digest.hex());
             let mut resp = reply(StatusCode::CREATED);
             set(
@@ -338,6 +385,9 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
             set(&mut resp, "Docker-Content-Digest", &digest);
             if let Some(s) = parsed_subject(&cx.r, &digest) {
                 set(&mut resp, "OCI-Subject", &s);
+            }
+            if let Some(o) = &held {
+                pkgpod_proto::reply::set_held(&mut resp, o);
             }
             resp
         }

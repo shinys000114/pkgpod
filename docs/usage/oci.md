@@ -105,6 +105,21 @@ helm push web-0.1.0.tgz oci://pkg.example.org/img
 helm pull oci://pkg.example.org/img/web --version 0.1.0
 ```
 
+Where the repository checks uploads (`hooks_before`, `scan_secrets`),
+a push by tag is checked as the image the tag names: its manifest, an
+index's children and their configs (not the layers). A manifest pushed
+by its digest alone, as docker pushes an index's children before the
+index, is not checked. A push the checks hold for review is answered
+as a push is (201, the held change's id in `X-Pkgpod-Held`), so docker
+and helm end well, and again if pushed again meanwhile. Its tag does
+not move until a repository admin releases it: a pull by the tag gets
+what the tag named before (or 404 for a new tag), and one by the digest
+of a manifest only held changes name is refused (403, `held for
+review` and the id; a HEAD answers 404) to whoever may not write the
+repository. Rejected, the held manifests are left to `prune` and
+garbage collection; a child pushed by its digest is served by its
+digest again, as any manifest pushed so is.
+
 ## Operations
 
 | Operation | Parameters | What |

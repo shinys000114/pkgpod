@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
-use crate::gate::Verdict;
+use crate::gate::{GateInput, Verdict};
 use crate::group::{self, Leave, Left, Listed};
 use crate::settings::{self, Addresses, Field};
 use crate::tree::{self, Change, Edit, Entry, Objects};
@@ -469,20 +469,29 @@ impl Engine {
     }
 
     /// The gate a change of repository `r` from `origin` that makes
-    /// `changes` is checked by, where it is ([`crate::gate`]).
+    /// `changes` (its tree `root`) is checked by, where it is
+    /// ([`crate::gate`]), with what its format says the gate reads and
+    /// holds of it ([`Format::gate_input`]).
+    #[allow(clippy::type_complexity)]
     fn gate_of(
         &self,
         r: &RepoInfo,
         origin: &Origin,
         changes: &[Change],
-    ) -> Option<Arc<dyn crate::gate::Gate>> {
-        if !crate::gate::gated_origin(origin)
-            || !crate::gate::checks_before(r)
-            || !crate::gate::puts_files(changes)
-        {
-            return None;
+        root: &Digest,
+    ) -> Result<Option<(Arc<dyn crate::gate::Gate>, Option<GateInput>)>> {
+        if !crate::gate::gated_origin(origin) || !crate::gate::checks_before(r) {
+            return Ok(None);
         }
-        self.gate.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let Some(gate) = self.gate.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(None);
+        };
+        let f = self.format(&r.format)?;
+        let input = f.gate_input(&r.store(), &self.objects, root, changes)?;
+        if !crate::gate::puts_files(GateInput::files(input.as_ref(), changes)) {
+            return Ok(None);
+        }
+        Ok(Some((gate, input)))
     }
 
     pub fn formats(&self) -> impl Iterator<Item = &Arc<dyn Format>> {
@@ -2007,14 +2016,17 @@ impl Engine {
         let mut _named = None;
         // A client's upload (a hotfix of uploaded files), checked with
         // no lock held as a change of one is.
-        if let Some(gate) = self.gate_of(&r, &plan.made.origin, &plan.changes) {
+        if let Some((gate, input)) =
+            self.gate_of(&r, &plan.made.origin, &plan.changes, &plan.root)?
+        {
             let f = self.format(&r.format)?.clone();
             _named = {
                 let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
                 Some(self.name_checked(&r, f.as_ref(), &plan.changes, plan.root))
             };
             let items = crate::gate::items_of(f.as_ref(), &plan.changes);
-            let judged = gate.check(&r, &items, &plan.changes, Actor::from(actor))?;
+            let files = GateInput::files(input.as_ref(), &plan.changes);
+            let judged = gate.check(&r, &items, files, Actor::from(actor))?;
             match judged.verdict {
                 Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
                 // Its label is made with it: it cannot wait for a review.
@@ -2025,9 +2037,10 @@ impl Engine {
                     )));
                 }
                 Verdict::Quarantine => {
+                    let held = GateInput::held(input.as_ref(), &plan.changes);
                     return self.held_back(
                         &r,
-                        (plan.base, &plan.changes, &items),
+                        (plan.base, &held, &items),
                         (actor, &plan.made.origin, None, None),
                         &plan.summary,
                         &plan.warnings,
@@ -2113,14 +2126,15 @@ impl Engine {
         let p = self.preview_of(r, actor, f)?;
         // A client's upload where the repository checks one: checked
         // with no lock held, then committed as the gate says.
-        if let Some(gate) = self.gate_of(r, &p.made.origin, &p.changes) {
+        if let Some((gate, input)) = self.gate_of(r, &p.made.origin, &p.changes, &p.root)? {
             // Its blobs, uploaded a moment ago, are kept while it is
             // checked: named before the collection's lock is let go.
             let f = self.format(&r.format)?.clone();
             let named = self.name_checked(r, f.as_ref(), &p.changes, p.root);
             drop(g);
             drop(gc);
-            return self.gated(r, p, gate.as_ref(), actor, via, provenance, named);
+            let gate = (gate.as_ref(), input.as_ref());
+            return self.gated(r, p, gate, actor, via, provenance, named);
         }
         let v = self.commit_locked(
             r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
@@ -2141,16 +2155,17 @@ impl Engine {
     }
 
     /// The rest of change `p` of repository `r` that `gate` checks
-    /// ([`crate::gate`]), previewed under the locks, which are not held
-    /// now: checked, then refused, held back, or committed on the tree
-    /// as it is then, as the gate says. A write through a group is
-    /// guarded before it is held, and again as it is released.
+    /// ([`crate::gate`]), with what its format says it reads and holds
+    /// (`input`), previewed under the locks, which are not held now:
+    /// checked, then refused, held back, or committed on the tree as it
+    /// is then, as the gate says. A write through a group is guarded
+    /// before it is held, and again as it is released.
     #[allow(clippy::too_many_arguments)]
     fn gated(
         &self,
         r: &RepoInfo,
         p: Plan,
-        gate: &dyn crate::gate::Gate,
+        (gate, input): (&dyn crate::gate::Gate, Option<&GateInput>),
         actor: Actor<'_>,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
@@ -2158,16 +2173,18 @@ impl Engine {
     ) -> Result<Outcome> {
         let f = self.format(&r.format)?.clone();
         let items = crate::gate::items_of(f.as_ref(), &p.changes);
-        let judged = gate.check(r, &items, &p.changes, actor)?;
+        let files = GateInput::files(input, &p.changes);
+        let judged = gate.check(r, &items, files, actor)?;
         match judged.verdict {
             Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
             Verdict::Quarantine => {
                 if let Some(v) = via {
                     self.guarded(r, v, &p.changes, f.as_ref())?;
                 }
+                let held = GateInput::held(input, &p.changes);
                 return self.held_back(
                     r,
-                    (p.base, &p.changes, &items),
+                    (p.base, &held, &items),
                     (
                         actor.name,
                         &p.made.origin,
