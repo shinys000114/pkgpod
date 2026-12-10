@@ -56,12 +56,15 @@ pub struct HostedView {
     pub names: i64,
     pub files: i64,
     pub versions: i64,
+    /// Uploads held for review in it (read for its admins alone).
+    pub held: i64,
     /// What its rows are called (one, more).
     pub noun: (&'static str, &'static str),
 }
 
 /// A hosted repository's tabs: its packages (a files repository's
-/// folders first), its versions, and Settings to its admins. Those not
+/// folders first), its versions, the uploads held for review and
+/// Settings to its admins. Those not
 /// in the bar are still reached by `?tab=` (an empty label): the list
 /// or the folders beside the other, How to install, Upload & change,
 /// Activity to its writers, Access and Badges to its admins, and
@@ -81,6 +84,10 @@ pub(crate) fn hosted_tabs(r: &RepoInfo, can_write: bool, can_admin: bool) -> Vec
         vec![tab("packages", label, list), tab("browse", "", tree)]
     };
     v.push(tab("versions", "Versions", format!("/r/{n}/versions")));
+    // In the bar only while something is held ([`hosted_page`]).
+    if can_admin {
+        v.push(tab("held", "Held for review", format!("/r/{n}/held")));
+    }
     let settings = if can_admin { "Settings" } else { "" };
     v.push(tab("settings", settings, format!("/r/{n}/settings")));
     v.push(tab("use", "", format!("/r/{n}/use")));
@@ -196,6 +203,7 @@ pub(crate) async fn hosted_page(
             "access" | "badges" | "settings" => "settings",
             "browse" | "packages" => "list",
             "versions" => "versions",
+            "held" => "held",
             _ => "",
         }
     };
@@ -204,6 +212,8 @@ pub(crate) async fn hosted_page(
         .tabs
         .iter()
         .filter(|t| !t.label.is_empty())
+        // Held for review: while something is held, or it is open.
+        .filter(|t| t.id != "held" || x.held > 0 || open == "held")
         .map(|t| BarTab {
             id: t.id,
             label: t.label.clone(),
@@ -212,6 +222,7 @@ pub(crate) async fn hosted_page(
                 "versions" => thousands(x.versions),
                 "list" if r.format == "files" => thousands(x.files),
                 "list" => thousands(x.names),
+                "held" if x.held > 0 => thousands(x.held),
                 _ => String::new(),
             },
             on: !open.is_empty() && group(t.id) == open,
@@ -258,10 +269,23 @@ fn hosted_view(app: &App, c: &Caller, r: &RepoInfo) -> HostedView {
         }
         _ => Vec::new(),
     };
+    let can_admin = role >= Some(Role::Admin);
+    let held = match can_admin {
+        true => app
+            .db
+            .read(|x| {
+                x.query_row("SELECT COUNT(*) FROM held WHERE repo = ?1", [r.id], |q| {
+                    q.get(0)
+                })
+            })
+            .unwrap_or(0),
+        false => 0,
+    };
     HostedView {
         version: cur.map_or(0, |v| v.seq),
         can_write,
-        can_admin: role >= Some(Role::Admin),
+        can_admin,
+        held,
         browser_upload: !matches!(r.format.as_str(), "oci" | "npm"),
         others,
         dists,

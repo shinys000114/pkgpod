@@ -61,7 +61,8 @@ pub(crate) fn since(t: i64, now: i64) -> String {
 const KEY_SOON: i64 = 30 * 86400;
 
 /// What needs caller `c`, worst first: the mirrors it reads whose last
-/// sync failed (the cause as the job is shown to it), its own tokens
+/// sync failed (the cause as the job is shown to it), the uploads held
+/// for review in the repositories it administers, its own tokens
 /// that end within a week; for a server admin, too, doctor's quick
 /// checks that fail (a disk at its warning threshold as well), webhooks
 /// whose last delivery failed and signing keys that end within 30 days
@@ -75,7 +76,16 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
     ATTENTION_READS.with(|n| n.set(n.get() + 1));
     let now = pkgpod_base::now();
     let mut out = Vec::new();
+    // Uploads held for review: one read, grouped, of every repository's;
+    // a line to each one's admins.
+    let held = super::held::held_counts(app);
     for r in app.engine.repos().unwrap_or_default() {
+        if let Some((n, oldest)) = held.get(&r.id)
+            && r.kind == Kind::Hosted
+            && crate::serving::role(app, c, &r) == Some(Role::Admin)
+        {
+            out.push(super::held::held_notice(&r, *n, *oldest, now));
+        }
         if r.kind != Kind::Mirror || crate::serving::role(app, c, &r).is_none() {
             continue;
         }

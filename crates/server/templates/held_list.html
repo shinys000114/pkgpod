@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A hosted repository's Held for review tab (HeldListPart): its
+   uploads held for review, the oldest first, each linked to its page. #}
+{% if rows.is_empty() %}<p class="empty-hint">No upload is held for review in {{ repo }}.</p>{% else %}
+<div class="greyline">These uploads are not published. Release or reject each one; one nobody reviews goes after {{ days }} day{% if days != 1 %}s{% endif %}.</div>
+<table class="table">
+  <thead><tr><th>Upload</th><th>Uploaded</th><th>Why it is held</th><th class="hide-s">Goes</th></tr></thead>
+  <tbody>{% for r in rows %}<tr><td><a class="name" href="/r/{{ repo }}/held/{{ r.id }}">{{ r.what }}</a>{% if !r.files.is_empty() %}<span class="sub">{{ r.files }}</span>{% endif %}</td><td>{{ r.actor }}<span class="sub">{{ r.at }}</span></td><td>{{ r.why }}</td><td class="hide-s">{% if r.goes.is_empty() %}<span class="kind">never</span>{% else %}{{ r.goes }}<span class="sub">{{ r.goes_at }}</span>{% endif %}</td></tr>{% endfor %}</tbody>
+</table>
+{% endif %}
+<p class="empty-hint">Uploads are held as {{ repo }}'s <a href="/r/{{ repo }}?tab=settings#s-before">checks before publishing</a> say.</p>

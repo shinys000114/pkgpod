@@ -1403,3 +1403,8 @@ button.link.quiet:hover { color: var(--bad); background: var(--bad-soft); }
 ul.plain-list { list-style: none; margin: 0; }
 ul.plain-list > li + li { margin-top: .35rem; }
 ul.plain-list a { overflow-wrap: anywhere; }
+
+/* == P9c lane c: supply chain == */
+/* A path in a table that may be long (a held upload's, a finding's
+   inside archives): broken anywhere rather than past the cell. */
+.table code.wrap { word-break: break-all; }

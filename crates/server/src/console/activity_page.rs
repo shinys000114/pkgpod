@@ -131,7 +131,7 @@ pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static
         "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
         "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
         "repo create" | "repo settings" | "repo delete" | "grant" | "revoke" | "label"
-        | "unlabel" | "badge token" | "upstream secret" => Some(SETTINGS),
+        | "unlabel" | "badge token" | "upstream secret" | "name claim" => Some(SETTINGS),
         _ if kind == "repo" => Some(UPLOADS),
         _ => Some(SETTINGS),
     }
@@ -202,6 +202,19 @@ fn verb(action: &str) -> (&str, bool) {
         "trust pin" => "pinned the trust rule",
         "host page" => "set the page of",
         "host page remove" => "removed the page of",
+        "upload held" => "had an upload held for review in",
+        "upload rejected" => "had an upload refused by the checks of",
+        "upload warned" => "uploaded, with a warning, to",
+        "held release" => "released a held upload in",
+        "held reject" => "rejected a held upload in",
+        "held expire" => "let a held upload go in",
+        "state" => "changed a version's state in",
+        "redact" => "redacted a file in",
+        "unredact" => "served a redacted file again in",
+        "redacted file read" => "downloaded a redacted file of",
+        "name claim" => "claimed a name for",
+        "hook" => "set the hook",
+        "hook remove" => "removed the hook",
         a => a,
     };
     (v, true)
@@ -212,6 +225,11 @@ fn tag_of(action: &str, what: &str) -> String {
     match (what, action) {
         (UPLOADS, "delete" | "remove" | "removed" | "yank" | "unlist" | "file version delete")
         | (UPLOADS, "cleanup" | "cleanup failed" | "cleanup held") => "removal".into(),
+        (
+            UPLOADS,
+            "upload held" | "upload rejected" | "upload warned" | "held release" | "held reject"
+            | "held expire" | "state" | "redact" | "unredact" | "redacted file read",
+        ) => "review".into(),
         (UPLOADS, _) => "upload".into(),
         (SIGNINS, _) => "sign-in".into(),
         (SYNCS, "scrub") => "check".into(),
@@ -226,6 +244,7 @@ fn job_words(kind: &str) -> &str {
     match kind {
         jobs::CHECK => "Full check",
         jobs::BACKUP => "Backup",
+        jobs::scan::KIND => "Scan for secrets",
         k => k,
     }
 }
@@ -778,10 +797,47 @@ mod tests {
                 UPLOADS,
                 "removal",
             ),
+            (
+                "upload held",
+                "had an upload held for review in",
+                UPLOADS,
+                "review",
+            ),
+            (
+                "held release",
+                "released a held upload in",
+                UPLOADS,
+                "review",
+            ),
+            (
+                "held reject",
+                "rejected a held upload in",
+                UPLOADS,
+                "review",
+            ),
+            ("held expire", "let a held upload go in", UPLOADS, "review"),
+            ("state", "changed a version's state in", UPLOADS, "review"),
+            ("redact", "redacted a file in", UPLOADS, "review"),
+            (
+                "unredact",
+                "served a redacted file again in",
+                UPLOADS,
+                "review",
+            ),
+            ("name claim", "claimed a name for", SETTINGS, "settings"),
         ] {
             let w = what_of(action, "repo", "").unwrap();
             assert_eq!((verb(action).0, w), (words, what), "{action}");
             assert_eq!(tag_of(action, w), tag, "{action}");
         }
+        // A server hook's rows are a webhook's kind: the server's settings.
+        for (action, words) in [
+            ("hook", "set the hook"),
+            ("hook remove", "removed the hook"),
+        ] {
+            let w = what_of(action, "webhook", "").unwrap();
+            assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
+        }
+        assert_eq!(job_words(jobs::scan::KIND), "Scan for secrets");
     }
 }

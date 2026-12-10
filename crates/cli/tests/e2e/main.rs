@@ -15,6 +15,7 @@ mod conda;
 mod console;
 mod console_admin;
 mod console_anon;
+mod console_checks;
 mod console_home;
 mod console_new;
 mod console_proxy;

@@ -81,6 +81,9 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/activity", Login),
     ("/people", Login),
     ("/people/rights", Login),
+    // P9c lane c: uploads held for review, their repository admins'.
+    ("/r/{repo}/held", Login),
+    ("/r/{repo}/held/{id}", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

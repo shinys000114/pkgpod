@@ -33,6 +33,7 @@ mod account;
 mod activity_page;
 mod attention;
 mod forms;
+mod held;
 mod home;
 pub(crate) mod login;
 mod mirrors;
@@ -62,6 +63,7 @@ pub(crate) use account::*;
 pub(crate) use activity_page::*;
 pub(crate) use attention::*;
 pub(crate) use forms::*;
+pub(crate) use held::*;
 pub(crate) use home::*;
 pub(crate) use login::*;
 pub(crate) use mirrors::*;
@@ -142,6 +144,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/r/{repo}/activity", get(activity_part))
         .route("/r/{repo}/file", get(file_download))
         .route("/r/{repo}/p/{*name}", get(package_page))
+        .route("/r/{repo}/held", get(held_part))
+        .route("/r/{repo}/held/{id}", get(held_page))
+        .route("/c/r/{repo}/held/{id}/release", post(held_release_c))
+        .route("/c/r/{repo}/held/{id}/reject", post(held_reject_c))
         .route("/c/r/{repo}/use-token", post(use_token))
         .route("/r/{repo}/actions", get(actions_part))
         .route("/c/repos", post(repo_create))

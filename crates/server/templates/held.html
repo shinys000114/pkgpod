@@ -1,0 +1,56 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# One upload held for review (HeldPage), to its repository's admins:
+   why it is held, what was found, each check, its files; Release… and
+   Reject…, each asked first. #}
+{% extends "base.html" %}
+{% block title %}Held upload: {{ what }} · {{ repo }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}?tab=held">Held for review</a><span class="sep" aria-hidden="true">/</span><b>{{ what }}</b>{% endblock %}
+{% block main %}
+<div class="head">
+  <div>
+    <h1>Held upload: {{ what }}</h1>
+    <p class="what">{{ lead }}</p>
+    <p class="meta">{{ meta }}</p>
+  </div>
+  <div class="acts">
+    <button class="btn danger" type="button" data-modal="m-reject">Reject…</button>
+    <button class="btn" type="button" data-modal="m-release">Release…</button>
+  </div>
+</div>
+{% if !notice.is_empty() %}<div class="notice{% if notice_bad %} bad{% else %} warn{% endif %}" role="status"><p>{{ notice }}</p></div>{% endif %}
+{% if !found.is_empty() %}
+<h2 class="sec">What was found</h2>
+<table class="table">
+  <thead><tr><th>Where</th><th class="num">Line</th><th>What</th><th>Starts with</th><th class="hide-s">Found by</th></tr></thead>
+  <tbody>{% for f in found %}<tr><td><code class="wrap">{{ f.path }}</code></td><td class="num">{{ f.line }}</td><td>{{ f.what }}{% if f.what != f.rule %} <span class="kind">{{ f.rule }}</span>{% endif %}</td><td><code>{{ f.preview }}</code></td><td class="hide-s">{{ f.by }}</td></tr>{% endfor %}</tbody>
+</table>
+<p class="empty-hint">Only the first 4 characters of each value are kept. Download the file to see the rest.</p>
+{% endif %}
+{% if !checks.is_empty() %}
+<h2 class="sec">Each check</h2>
+<ul class="checks">{% for c in checks %}<li><span>{{ c.name }}</span><span class="d">{{ c.said }}</span><span class="state {{ c.class }}">{{ c.state }}</span></li>{% endfor %}</ul>
+{% endif %}
+<h2 class="sec">Files</h2>
+<table class="table">
+  <thead><tr><th>Path</th><th class="hide-s">Size</th><th>sha256</th><th></th></tr></thead>
+  <tbody>{% for f in files %}<tr><td><code class="wrap">{{ f.path }}</code>{% if !f.what.is_empty() %}<span class="sub">{{ f.what }}</span>{% endif %}</td><td class="hide-s">{{ f.size }}</td><td>{% if !f.sha.is_empty() %}<code title="{{ f.sha }}">{{ f.sha_short }}</code>{% endif %}</td><td>{% if !f.href.is_empty() %}<a class="btn small" href="{{ f.href }}" download>Download</a>{% endif %}</td></tr>{% endfor %}</tbody>
+</table>
+<dl class="dl"><dt>Uploaded by</dt><dd>{{ by }}</dd><dt>Made on top of</dt><dd>{{ base }}</dd>{% if !goes.is_empty() %}<dt>Goes</dt><dd>{{ goes }}</dd>{% endif %}</dl>
+
+<div class="modal" id="m-release" role="dialog" aria-modal="true" aria-labelledby="m-release-h">
+  <h2 id="m-release-h">Release {{ what }}?</h2>
+  <p>{{ release_said }}</p>
+  {% if moves_tags %}<p class="empty-hint">If a tag it moves has moved since the upload, it stays where it is.</p>{% endif %}
+  <div id="m-release-result"></div>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="button" hx-post="/c/r/{{ repo }}/held/{{ id }}/release" hx-target="#m-release-result">Release</button></div>
+</div>
+<div class="modal" id="m-reject" role="dialog" aria-modal="true" aria-labelledby="m-reject-h">
+  <h2 id="m-reject-h">Reject {{ what }}?</h2>
+  <form hx-post="/c/r/{{ repo }}/held/{{ id }}/reject" hx-target="#m-reject-result">
+    <p>Its files go, and it is never published. This cannot be undone; {{ actor }} can upload a fixed one.</p>
+    <label class="field"><span>Why <small>(optional; kept in the activity log)</small></span><input class="in" name="reason" autocomplete="off"></label>
+    <div id="m-reject-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Reject</button></div>
+  </form>
+</div>
+{% endblock %}

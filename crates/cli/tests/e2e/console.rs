@@ -253,6 +253,19 @@ fn console_changes_need_their_rights() {
         &format!("UPDATE jobs SET report = {gone} WHERE id = {job}"),
     );
     s.add_repo(&format!("px files proxy upstream={dead}"));
+    // P9c lane c: two uploads held for review (one to release, one to
+    // reject), in a repository of their own.
+    s.add_repo("hd files");
+    crate::held::hold_uploads(&s, "hd");
+    s.upload_text("hd", "h/1/h.txt", "h one");
+    s.upload_text("hd", "h/2/h.txt", "h two");
+    let (_, v, _) = call(&s, Method::GET, "/api/v1/repos/hd/held", admin, Value::Null);
+    let held: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
     for (u, role) in [("reader", "read"), ("writer", "write"), ("lead", "admin")] {
         s.add_user(u, &[("*", role)]);
     }
@@ -425,6 +438,19 @@ fn console_changes_need_their_rights() {
         )
         .form("kind=basic user=hello secret=made-up-password"),
         ch(RepoAdmin, "/c/r/:repo=px/secret/delete", "Set…"),
+        // P9c lane c: uploads held for review, released or rejected by
+        // their repository's admins.
+        ch(
+            RepoAdmin,
+            &format!("/c/r/:repo=hd/held/:id={}/release", held[0]),
+            "Released",
+        ),
+        ch(
+            RepoAdmin,
+            &format!("/c/r/:repo=hd/held/:id={}/reject", held[1]),
+            "Rejected",
+        )
+        .form("reason=not-ours"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),
@@ -548,6 +574,10 @@ fn console_links_lead_to_pages_there() {
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
     s.add_repo(&format!("px files proxy upstream={dead}"));
     s.add_repo("py pypi");
+    // P9c lane c: an upload held for review.
+    s.add_repo("hd files");
+    crate::held::hold_uploads(&s, "hd");
+    s.upload_text("hd", "h/1/h.txt", "h one");
     s.add_user("reader", &[("*", "read")]);
     let boss = Console::admin(&s, "boss");
     let reader = Console::login(&s, "reader", "reader-password");
