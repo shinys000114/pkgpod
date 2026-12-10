@@ -288,7 +288,29 @@ pub(crate) async fn host_clear(State(app): St, v: Viewer, Path(host): Path<Strin
     }
 }
 
-/// A webhook from the Server page's form.
+/// The events the webhook form has a box for, each with its words
+/// (`server` on the Server page only): a webhook's others, set through
+/// the API or the CLI, are kept as the form saves it ([`hook_set`]).
+pub(crate) const FORM_EVENTS: &[(&str, &str)] = &[
+    (
+        "version",
+        "version: a new version (upload, change, promotion, rollback)",
+    ),
+    ("label", "label"),
+    ("job", "job: a sync or import that ended"),
+    ("job-failed", "job-failed: only those that did not end well"),
+    (
+        "upstream",
+        "upstream: a proxy's upstream or fallback failing, or answering again",
+    ),
+    (
+        "server",
+        "server: a disk filling, a failed garbage collection, a scrub's problems (every repository only)",
+    ),
+];
+
+/// A webhook from the Server page's form. The events of the one of
+/// its name that the form has no box for ([`FORM_EVENTS`]) are kept.
 pub(crate) async fn hook_set(
     State(app): St,
     v: Viewer,
@@ -307,7 +329,7 @@ pub(crate) async fn hook_set(
     };
     // A template left in the form is not another kind's.
     let template = kind == "template";
-    let h = crate::ops::webhooks::Hook {
+    let mut h = crate::ops::webhooks::Hook {
         name: f("name"),
         url: f("url"),
         // Empty in the form: keep the one set, unless none is asked for.
@@ -338,18 +360,23 @@ pub(crate) async fn hook_set(
     if let Err(e) = app.require_admin(&v.caller) {
         return err_part(e);
     }
+    let was = match crate::ops::webhooks::hooks(&app) {
+        Ok(all) => all.into_iter().find(|x| x.name == h.name),
+        Err(e) => return err_part(e),
+    };
     // From a repository's page: a new one only (changing one there
     // would make it that repository's alone).
-    if form_get(&form, "new") == "1"
-        && crate::ops::webhooks::hooks(&app)
-            .unwrap_or_default()
-            .iter()
-            .any(|x| x.name == h.name)
-    {
+    if form_get(&form, "new") == "1" && was.is_some() {
         return err_part(Error::Conflict(format!(
             "there is a webhook {:?}: change it on the Server page, or pick another name",
             h.name
         )));
+    }
+    // What the form cannot show, it does not take away.
+    for e in was.map(|w| w.events).unwrap_or_default() {
+        if !FORM_EVENTS.iter().any(|(x, _)| *x == e) && !h.events.contains(&e) {
+            h.events.push(e);
+        }
     }
     match api::webhook_put(State(app), v.who(), Json(h)).await {
         Ok(_) => refresh(),

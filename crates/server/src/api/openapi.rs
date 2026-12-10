@@ -1742,7 +1742,7 @@ fn schemas() -> Value {
                     (
                         "kind",
                         json!({"type": "string", "enum": crate::auth::AUDIT_KINDS,
-                               "description": "What target names: a repository, a user, a team, a host's page, a webhook, a trust rule, a listener, a key, a storage, or the server (target empty)."}),
+                               "description": "What target names: a repository, a user, a team, a host's page, a webhook, a server hook, a share link, a trust rule, a listener, a key, a storage, or the server (target empty)."}),
                     ),
                     ("target", text("What it was done to, by its name then.")),
                     (

@@ -498,3 +498,44 @@ fn server_sections_disk_use_and_upkeep() {
         assert!(act.contains(want), "{want}: {act}");
     }
 }
+
+/// The webhook form on the Server page changes a webhook without
+/// taking away the events it has no box for, set with the CLI or the
+/// API (mirror-lag, held, state): they stay, and the form says so; an
+/// event it has a box for and leaves unticked goes.
+#[test]
+fn webhook_form_keeps_the_events_it_does_not_show() {
+    let s = Server::start();
+    let to = "http://127.0.0.1:9/hook";
+    let events = "version,label,mirror-lag,held,state";
+    s.cli(&["webhook", "add", "h", to, "--events", events])
+        .unwrap();
+    let console = Browser::admin(&s, "ops", "ops-password");
+    let page = console.page("/admin/server/publishing");
+    assert!(
+        page.contains("mirror-lag, held, state and more), are kept"),
+        "{page}"
+    );
+    let form = [
+        ("name", "h"),
+        ("url", to),
+        ("events", "version"),
+        ("events", "job"),
+        ("repos", "*"),
+    ];
+    let (ok, t) = console.post("/c/webhooks", &form);
+    assert!(ok, "{t}");
+    let hooks = s.json(&["webhook", "list"]);
+    let mut got: Vec<&str> = hooks[0]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        ["held", "job", "mirror-lag", "state", "version"],
+        "{hooks}"
+    );
+}

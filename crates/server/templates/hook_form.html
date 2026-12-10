@@ -13,12 +13,8 @@
     {% raw %}<label class="field wide"><span>Template</span><textarea name="template" rows="4" spellcheck="false" placeholder='{"content": "{{repo}}: {{summary}}"}'></textarea><small>Kind template: the body sent, with {{event}}, {{repo}}, {{version}}, {{summary}}, {{actor}}, {{time}}, {{url}} filled in (JSON-escaped where the content type is JSON).</small></label>{% endraw %}
     <label class="field"><span>Content type</span><input name="content_type" placeholder="application/json" autocomplete="off" spellcheck="false"><small>Kind template: what the body is sent as.</small></label>
     <fieldset class="field"><span>Events</span>
-      <label class="check-line"><input type="checkbox" name="events" value="version" checked> <span>version: a new version (upload, change, promotion, rollback)</span></label>
-      <label class="check-line"><input type="checkbox" name="events" value="label"> <span>label</span></label>
-      <label class="check-line"><input type="checkbox" name="events" value="job"> <span>job: a sync or import that ended</span></label>
-      <label class="check-line"><input type="checkbox" name="events" value="job-failed"> <span>job-failed: only those that did not end well</span></label>
-      <label class="check-line"><input type="checkbox" name="events" value="upstream"> <span>upstream: a proxy's upstream or fallback failing, or answering again</span></label>
-      {% if fixed_repo.is_empty() %}<label class="check-line"><input type="checkbox" name="events" value="server"> <span>server: a disk filling, a failed garbage collection, a scrub's problems (every repository only)</span></label>{% endif %}
+      {% for (ev, words) in crate::console::schedules::FORM_EVENTS %}{% if *ev != "server" || fixed_repo.is_empty() %}<label class="check-line"><input type="checkbox" name="events" value="{{ ev }}"{% if *ev == "version" %} checked{% endif %}> <span>{{ words }}</span></label>
+      {% endif %}{% endfor %}{% if fixed_repo.is_empty() %}<small>Its other events, set with the API or pkgpod webhook add (mirror-lag, held, state and more), are kept.</small>{% endif %}
     </fieldset>
     <label class="check field"><span class="check-line"><input type="checkbox" name="disabled"> <span>Disabled</span></span><small>Kept, but nothing sent.</small></label>
     {% if fixed_repo.is_empty() %}

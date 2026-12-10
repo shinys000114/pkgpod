@@ -1985,13 +1985,14 @@ const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.
 /// The kinds of thing an audit row is done to (`audit_kind`), as the
 /// schema has them.
 pub const AUDIT_KINDS: &[&str] = &[
-    "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage", "share",
-    "server",
+    "repo", "user", "team", "host", "webhook", "hook", "trust", "listener", "key", "storage",
+    "share", "server",
 ];
 
 /// What an audit row of `action` is done to (its `kind`): a user (its
 /// target is the user's name), a team, a host's page, a webhook, a
-/// trust rule (a token given by one names the rule), a listener, a key,
+/// hook (of the checks before or after publishing), a trust rule (a
+/// token given by one names the rule), a listener, a key,
 /// a storage, or the server (target ""). Every other action, a
 /// format's included, is done to the repository its target names.
 pub(crate) fn audit_kind(action: &str) -> &'static str {
@@ -2001,8 +2002,8 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "team create" | "team delete" | "team member" => "team",
         "host page" | "host page remove" => "host",
         "webhook" | "webhook remove" => "webhook",
-        // A server hook, of the checks before publishing.
-        "hook" | "hook remove" => "webhook",
+        // A server hook, of the checks before or after publishing.
+        "hook" | "hook remove" => "hook",
         "trust rule" | "trust rule remove" | "trust token" | "trust pin" => "trust",
         "listener" | "listener delete" => "listener",
         "key import" | "key generate" | "key default" | "key delete" | "key rotate"
@@ -2363,6 +2364,7 @@ mod tests {
             ("team member", "hello"),
             ("host page", "hello.example.invalid"),
             ("webhook", "hello"),
+            ("hook remove", "hello"),
             ("trust token", "hello"),
             ("listener", "hello"),
             ("key generate", "hello"),
@@ -2394,6 +2396,7 @@ mod tests {
                 k("team member", "team", None),
                 k("host page", "host", None),
                 k("webhook", "webhook", None),
+                k("hook remove", "hook", None),
                 k("trust token", "trust", None),
                 k("listener", "listener", None),
                 k("key generate", "key", None),

@@ -858,12 +858,13 @@ mod tests {
             assert_eq!((verb(action).0, w), (words, what), "{action}");
             assert_eq!(tag_of(action, w), tag, "{action}");
         }
-        // A server hook's rows are a webhook's kind: the server's settings.
+        // A server hook's rows are of their own kind: the server's
+        // settings.
         for (action, words) in [
             ("hook", "set the hook"),
             ("hook remove", "removed the hook"),
         ] {
-            let w = what_of(action, "webhook", "").unwrap();
+            let w = what_of(action, "hook", "").unwrap();
             assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
         }
         assert_eq!(job_words(jobs::scan::KIND), "Scan for secrets");
