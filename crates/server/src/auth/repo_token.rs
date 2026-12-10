@@ -170,6 +170,33 @@ impl Auth {
         })?)
     }
 
+    /// Every repository's tokens (a server admin's list, People), by
+    /// repository, the oldest first; none's secret.
+    pub fn all_repo_tokens(&self) -> Result<Vec<RepoToken>> {
+        Ok(self.db.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, name, repos, expires, created, used FROM tokens
+                 WHERE kind = 'repo' AND user IS NULL ORDER BY repos, id",
+            )?;
+            st.query_map([], |r| {
+                let repos: String = r.get(2)?;
+                let repo = serde_json::from_str::<Vec<String>>(&repos)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .unwrap_or_default();
+                Ok(RepoToken {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    repo,
+                    expires: r.get(3)?,
+                    created: r.get(4)?,
+                    used: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
+    }
+
     /// Revokes token `id` of repository `repo`: its name, None where the
     /// repository has no such token.
     pub fn revoke_repo_token(&self, repo: &str, id: i64) -> Result<Option<String>> {

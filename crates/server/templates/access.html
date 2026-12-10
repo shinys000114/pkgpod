@@ -23,6 +23,35 @@
   </table></div>
   {% endif %}
   </details>
+{% if tokens_here %}
+<div class="set-sub" id="repo-tokens">
+  <div class="card-head"><h3>Repository tokens</h3><span class="hint">tokens of no person that read {{ repo }} and nothing else: for a machine that only downloads from it</span></div>
+  {% if let Some(m) = token_made %}<div class="notice ok"><p><b>Token {{ m.name }} made.</b> Copy it now: it is not shown again.</p></div>
+  <div class="cmd"><span class="copy-src">{{ m.token }}</span><button type="button" class="copy">Copy</button></div>{% endif %}
+  {% if repo_tokens.is_empty() %}<p class="empty">None reads {{ repo }}.</p>{% else %}
+  <table class="table"><thead><tr><th>Name</th><th>Made</th><th class="hide-s">Expires</th><th class="hide-s">Last used</th><th></th></tr></thead><tbody>
+  {% for t in repo_tokens %}<tr><td class="name">{{ t.name }}</td><td>{{ t.made }}</td><td class="hide-s">{{ t.expires }}</td><td class="hide-s">{{ t.used }}</td><td class="rowmenu"><button class="btn small" type="button" hx-post="/c/r/{{ repo }}/tokens/{{ t.id }}/revoke" hx-target="#repo-tokens-said" hx-confirm="Revoke the token {{ t.name }}? Machines that use it are refused from now on.">Revoke…</button></td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+  <div id="repo-tokens-said"></div>
+  <details class="card-body more"><summary>Make one for {{ repo }}</summary>
+  <form class="tok-form" hx-post="/c/r/{{ repo }}/tokens" hx-target="#repo-tokens-said">
+    <label class="field"><span>Name</span><input class="in" name="name" required maxlength="64" placeholder="build-farm" autocomplete="off" autocapitalize="off" spellcheck="false"><small>Says which machine uses it.</small></label>
+    <label class="field"><span>Works for</span><select class="in" name="expires_days"><option value="">Until it is revoked</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">A year</option></select></label>
+    <p><button class="btn primary" type="submit">Make the token</button></p>
+  </form>
+  </details>
+</div>
+{% endif %}
+{% if shares_here %}
+<div class="set-sub" id="repo-links">
+  <div class="card-head"><h3>Share links</h3><span class="hint">links to one file each, which work without logging in; writers make them with Share… on a file's row</span></div>
+  {% if links.is_empty() %}<p class="empty">No link shares a file of {{ repo }}.</p>{% else %}
+  <table class="table"><thead><tr><th>File</th><th>Made</th><th>Works</th><th></th></tr></thead><tbody>
+  {% for l in links %}<tr><td><code class="wrap">{{ l.path }}</code>{% if !l.note.is_empty() %}<span class="sub">{{ l.note }}</span>{% endif %}</td><td>{{ l.by }}</td><td>{% if l.works %}<span class="state ok">Works</span>{% else %}<span class="state">Stopped</span>{% endif %}<span class="sub">{{ l.until }}; {{ l.uses }}</span></td><td class="rowmenu"><button class="btn small" type="button" hx-post="/c/r/{{ repo }}/share/{{ l.id }}/revoke" hx-vals='{{ l.what() }}' hx-target="#repo-links-said" hx-confirm="Revoke the link to {{ l.path }}? It works no more.">Revoke…</button></td></tr>{% endfor %}
+  </tbody></table>{% endif %}
+  <div id="repo-links-said"></div>
+</div>
+{% endif %}
 {% if publishes %}
 <div class="set-sub" id="repo-trust">
   <div class="card-head"><h3>Trusted publishing</h3><span class="hint">CI jobs that publish here with their OIDC token, no secret kept in the CI{% if server_admin %}; a rule for several repositories, or one that acts as a user, is made and changed on <a href="/admin/server/publishing">Server, Webhooks and publishing</a>{% endif %}</span></div>

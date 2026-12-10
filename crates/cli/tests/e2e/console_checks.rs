@@ -832,3 +832,166 @@ fn console_scan_finds_secrets_and_redacts() {
     let t = r.headers()["hx-trigger"].to_str().unwrap().to_string();
     assert!(t.contains("Not started"), "{t}");
 }
+
+/// The text of the first `.copy-src` in `html`: what a part shows once
+/// to copy.
+fn copied(html: &str) -> String {
+    let at = html.split("<span class=\"copy-src\">").nth(1).unwrap_or("");
+    at.split('<').next().unwrap_or("").to_string()
+}
+
+/// A repository's admins make, list and revoke its tokens under Who
+/// can use it, each shown once; server admins see them in People,
+/// marked. Its writers share a file from Browse or a package's Files
+/// (the link shown once), and its admins list and revoke the links.
+/// Readers get neither.
+#[test]
+fn console_repository_tokens_and_share_links() {
+    let s = Server::start();
+    s.add_repo_with("acme files", &["visibility=private"]);
+    s.upload_text("acme", "hello/1.0.0/hello.txt", "hello one");
+    s.add_user("reader", &[("acme", "read")]);
+    s.add_user("writer", &[("acme", "write")]);
+    s.add_user("lead", &[("acme", "admin")]);
+    let lead = Console::login(&s, "lead", "lead-password");
+    let writer = Console::login(&s, "writer", "writer-password");
+    let reader = Console::login(&s, "reader", "reader-password");
+    let file = s.url("/acme/hello/1.0.0/hello.txt");
+
+    // A token, made once and shown once; it reads acme.
+    let p = lead.text("/r/acme/access");
+    assert!(
+        p.contains("Repository tokens") && p.contains("None reads acme."),
+        "{p}"
+    );
+    let made = lead.send(
+        "/c/r/acme/tokens",
+        &[("name", "build-farm"), ("expires_days", "30")],
+    );
+    assert!(made.contains("Token build-farm made."), "{made}");
+    let token = copied(&made);
+    assert!(token.len() > 20, "{made}");
+    let r = send_as(Method::GET, &file, Who::Bearer(&token), "");
+    assert_eq!((r.status, r.body.as_str()), (200, "hello one"));
+    let p = lead.text("/r/acme/access");
+    assert!(
+        p.contains("build-farm") && p.contains("expires in 30 days"),
+        "{p}"
+    );
+    assert!(!p.contains(&token), "shown once: {p}");
+    let refused = writer.send("/c/r/acme/tokens", &[("name", "mine")]);
+    assert!(refused.contains("class=\"error\""), "{refused}");
+    let people = Console::admin(&s, "boss").text("/people");
+    for want in ["build-farm", "of acme", "Repository token", "Read acme"] {
+        assert!(people.contains(want), "{want}: {people}");
+    }
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/acme/tokens",
+        As::User("lead", "lead-password"),
+        Value::Null,
+    );
+    let id = v[0]["id"].as_i64().unwrap();
+    let r = lead
+        .post(&format!("/c/r/acme/tokens/{id}/revoke"))
+        .send()
+        .unwrap();
+    let toast = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    assert!(toast.contains("Revoked the token build-farm."), "{toast}");
+    assert!(r.text().unwrap().contains("None reads acme."));
+    assert_eq!(
+        send_as(Method::GET, &file, Who::Bearer(&token), "").status,
+        401
+    );
+
+    // Share…: on its writers' Browse rows and package Files, not a
+    // reader's.
+    let tree = writer.text("/r/acme/tree?path=hello/1.0.0");
+    let fill = "&#34;path&#34;:&#34;hello/1.0.0/hello.txt&#34;";
+    assert!(tree.contains("Share…") && tree.contains(fill), "{tree}");
+    assert!(tree.contains("id=\"m-share\""), "{tree}");
+    // Of a version by its number (the upload made v2): its own path;
+    // of a label's, none.
+    let tree = writer.text("/r/acme/tree?path=hello/1.0.0&version=2");
+    assert!(
+        tree.contains("&#34;path&#34;:&#34;@2/hello/1.0.0/hello.txt&#34;"),
+        "{tree}"
+    );
+    let tree = writer.text("/r/acme/tree?path=hello/1.0.0&version=latest");
+    assert!(!tree.contains("Share…"), "{tree}");
+    let pkg = writer.text("/r/acme/p/hello.txt");
+    assert!(pkg.contains("Share…") && pkg.contains(fill), "{pkg}");
+    for p in [
+        reader.text("/r/acme/tree?path=hello/1.0.0"),
+        reader.text("/r/acme/p/hello.txt"),
+    ] {
+        assert!(!p.contains("Share…") && !p.contains("m-share"), "{p}");
+    }
+    let refused = reader.send("/c/r/acme/share", &[("path", "hello/1.0.0/hello.txt")]);
+    assert!(refused.contains("class=\"error\""), "{refused}");
+
+    // The link, shown once: it downloads the file without logging in,
+    // as many times as it says.
+    let made = writer.send(
+        "/c/r/acme/share",
+        &[
+            ("path", "hello/1.0.0/hello.txt"),
+            ("what", "hello.txt"),
+            ("expires_in", "86400"),
+            ("max_uses", "1"),
+            ("note", "for the auditors"),
+        ],
+    );
+    assert!(
+        made.contains("Shared hello.txt.") && made.contains("for 1 download"),
+        "{made}"
+    );
+    let url = copied(&made);
+    assert!(url.contains("/share/"), "{made}");
+    let r = send_as(Method::GET, &url, Who::Anon, "");
+    assert_eq!((r.status, r.body.as_str()), (200, "hello one"));
+    assert_eq!(send_as(Method::GET, &url, Who::Anon, "").status, 404);
+    let bad = writer.send("/c/r/acme/share", &[("path", "hello/9.9.9/none.txt")]);
+    assert!(bad.contains("class=\"error\""), "{bad}");
+
+    // Its admins list the links, and revoke one.
+    writer.send("/c/r/acme/share", &[("path", "hello/1.0.0/hello.txt")]);
+    let p = lead.text("/r/acme/access");
+    for want in [
+        "Share links",
+        "for the auditors",
+        "used up",
+        "1 of 1 downloads",
+        "writer, just now",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains(&url), "{p}");
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/acme/share",
+        As::User("lead", "lead-password"),
+        Value::Null,
+    );
+    let id = v[1]["id"].as_i64().unwrap();
+    let r = lead
+        .post(&format!("/c/r/acme/share/{id}/revoke"))
+        .form(&[("what", "hello/1.0.0/hello.txt")])
+        .send()
+        .unwrap();
+    let toast = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    assert!(
+        toast.contains("Revoked the link to hello/1.0.0/hello.txt."),
+        "{toast}"
+    );
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/acme/share",
+        As::User("lead", "lead-password"),
+        Value::Null,
+    );
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+}

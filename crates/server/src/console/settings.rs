@@ -1010,11 +1010,19 @@ pub(crate) struct AccessPart {
     pub(crate) ci_example: String,
     pub(crate) trust_prefill: String,
     pub(crate) hook_prefill: String,
+    /// Its tokens, which read it alone (none of a group's); one just
+    /// made, shown once.
+    pub(crate) tokens_here: bool,
+    pub(crate) repo_tokens: Vec<RepoTokenRow>,
+    pub(crate) token_made: Option<Made>,
+    /// Its share links (a hosted repository's, a mirror's).
+    pub(crate) shares_here: bool,
+    pub(crate) links: Vec<ShareRow>,
 }
 
 /// Who can use repository `r` (its Access part), as its admin `c` is
 /// shown it, the console at `console`. Blocking.
-fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) -> AccessPart {
+pub(crate) fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) -> AccessPart {
     let repo = r.name.clone();
     let grants = app
         .auth
@@ -1101,6 +1109,17 @@ fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) -> AccessPart
         ci_example: ci_example(app, console, Some(r)),
         trust_prefill: String::new(),
         hook_prefill: String::new(),
+        tokens_here: r.kind != Kind::Group,
+        repo_tokens: match r.kind {
+            Kind::Group => Vec::new(),
+            _ => repo_token_rows(app, &repo),
+        },
+        token_made: None,
+        shares_here: matches!(r.kind, Kind::Hosted | Kind::Mirror),
+        links: match r.kind {
+            Kind::Hosted | Kind::Mirror => share_rows(app, r),
+            _ => Vec::new(),
+        },
         repo,
     }
 }

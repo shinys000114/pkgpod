@@ -33,7 +33,7 @@
 <section id="pp-files" role="tabpanel" data-panel>
   <table class="table">
     <thead><tr><th>File</th><th class="hide-s">Size</th><th>sha256</th><th></th></tr></thead>
-    <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}{% for b in r.badges %}<span class="sub"><span class="state {{ b.class }}">{{ b.word }}</span> {{ b.said }}{% if !b.reason.is_empty() %} {{ b.reason }}{% endif %}{% if !b.who.is_empty() %}, by {{ b.who }}{% endif %}</span>{% endfor %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td class="rowmenu">{% if r.redacted %}{% if !r.look.is_empty() %}<a class="btn small" href="{{ r.look }}" download>Download for a look</a>{% endif %}{% else if !r.refused %}<a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a>{% endif %}{% for m in r.menu %}{% if m.file %} <button class="btn small" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endif %}{% endfor %}</td></tr>{% endif %}{% endfor %}</tbody>
+    <tbody>{% for r in rows %}{% if r.shown %}<tr><td><code>{{ r.served }}</code>{% if !r.release.is_empty() %}<span class="sub">{{ r.place }}</span>{% endif %}{% for b in r.badges %}<span class="sub"><span class="state {{ b.class }}">{{ b.word }}</span> {{ b.said }}{% if !b.reason.is_empty() %} {{ b.reason }}{% endif %}{% if !b.who.is_empty() %}, by {{ b.who }}{% endif %}</span>{% endfor %}</td><td class="hide-s">{{ r.size }}</td><td>{% if !r.sha.is_empty() %}<code title="{{ r.sha }}">{{ r.sha_short }}</code><button class="copyx" type="button" data-copy="{{ r.sha }}">Copy</button>{% endif %}</td><td class="rowmenu">{% if r.redacted %}{% if !r.look.is_empty() %}<a class="btn small" href="{{ r.look }}" download>Download for a look</a>{% endif %}{% else if !r.refused %}<a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>Download</a>{% endif %}{% if !r.share.is_empty() %} <button class="btn small" type="button" data-modal="m-share" data-fill="{{ r.share }}">Share…</button>{% endif %}{% for m in r.menu %}{% if m.file %} <button class="btn small" type="button" data-modal="{{ m.modal }}" data-fill="{{ m.fill }}">{{ m.label }}</button>{% endif %}{% endfor %}</td></tr>{% endif %}{% endfor %}</tbody>
   </table>
   {% if can_admin %}<p class="empty-hint">A redacted file is kept: admins of {{ repo }} can download it for a look, and each download is in the activity log.</p>{% endif %}
   <dl class="dl">
@@ -95,6 +95,7 @@
   <div data-body><p class="empty">Loading…</p></div>
 </aside>
 {% if can_admin %}{% include "state_modals.html" %}{% endif %}
+{% if can_write %}{% include "share_modal.html" %}{% endif %}
 {% if can_write && !paths.is_empty() %}
 <form id="r-pick" hidden>{% for p in paths %}<input type="hidden" name="path" value="{{ p }}">{% endfor %}</form>
 <div class="modal" id="m-remove" role="dialog" aria-modal="true" aria-labelledby="m-remove-h" data-one="{{ noun.0 }}" data-more="{{ noun.1 }}">

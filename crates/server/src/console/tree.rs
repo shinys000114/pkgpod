@@ -19,6 +19,8 @@ pub struct TreeRow {
     pub link: &'static str,
     /// Where a link leads (links followed).
     pub to: String,
+    /// What its Share… fills its modal with (empty: none).
+    pub share: String,
 }
 
 #[derive(Template)]
@@ -42,6 +44,8 @@ pub(crate) struct TreePart {
     /// On a repository page whose packages are listed too: the toggle
     /// between the list and the folders, in its words.
     pub(crate) toggle: Option<(&'static str, &'static str)>,
+    /// Its files may be shared by the viewer (Share…'s modal is here).
+    pub(crate) can_share: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -98,7 +102,7 @@ pub(crate) async fn tree_part(
         acc.push_str(seg);
         crumbs.push((seg.to_string(), acc.clone()));
     }
-    let rows = t["entries"]
+    let mut rows: Vec<TreeRow> = t["entries"]
         .as_array()
         .into_iter()
         .flatten()
@@ -146,6 +150,7 @@ pub(crate) async fn tree_part(
                     .map(crate::serving::percent_encode)
                     .collect::<Vec<_>>()
                     .join("/"),
+                share: String::new(),
                 name,
                 path: p,
             }
@@ -174,9 +179,34 @@ pub(crate) async fn tree_part(
         }
         _ => String::new(),
     };
+    // Share…: its writers', of a hosted repository or a mirror, where
+    // what is shown is the tree a link reads (as served) of the current
+    // version or of one by its number.
+    let both = format != "files" && !mirror;
+    let at = match q.version.trim() {
+        "" => Some(String::new()),
+        n => n
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| format!("@{n}/")),
+    };
+    let can_share = info.as_ref().is_some_and(|r| {
+        matches!(r.kind, Kind::Hosted | Kind::Mirror)
+            && crate::serving::role(&app, &v.caller, r) >= Some(Role::Write)
+    }) && (served || !both)
+        && note.is_empty();
+    if let Some(at) = at.filter(|_| can_share) {
+        for r in rows.iter_mut() {
+            if !r.dir && !r.value && r.link != "dir" && r.link != "broken" {
+                r.share = share_fill(&format!("{at}{}", r.path), &r.name);
+            }
+        }
+    }
+    let can_share = rows.iter().any(|r| !r.share.is_empty());
     render(&TreePart {
         // A mirror's served tree is the one it received.
-        both: format != "files" && !mirror,
+        both,
         mirror,
         base,
         repo,
@@ -193,6 +223,7 @@ pub(crate) async fn tree_part(
                     && matches!(r.format.as_str(), "deb" | "rpm" | "arch" | "apk");
             listed.then(|| toggle_words(&r.format))
         }),
+        can_share,
     })
 }
 

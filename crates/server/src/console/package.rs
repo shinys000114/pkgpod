@@ -58,6 +58,9 @@ pub struct PkgVersionRow {
     pub look: String,
     /// What its repository's admins may do to it (empty: not an admin).
     pub menu: Vec<states::MenuItem>,
+    /// What its Share… fills its modal with (empty: none; the viewer
+    /// may not write, or the file is withheld or not served).
+    pub share: String,
 }
 
 /// An upload of this package held for review, a row of its Versions
@@ -561,9 +564,25 @@ fn package_of(
                 }
             }
         }
+        // Share…: of the version shown, a file served as it is, at the
+        // path clients fetch it (a share link names the served tree's).
+        let refused = matches!(st, Some((pkgpod_engine::State::Quarantined, _)));
+        let shared = role >= Some(Role::Write)
+            && f.version == version
+            && !refused
+            && red.is_none()
+            && matches!(
+                objects.resolve(&cur.served(), &served),
+                Ok(Some(Entry::Blob { .. }))
+            );
+        let share = match shared {
+            true => share_fill(&served, &format!("{name} {}", f.version)),
+            false => String::new(),
+        };
         rows.push(PkgVersionRow {
             badges,
-            refused: matches!(st, Some((pkgpod_engine::State::Quarantined, _))),
+            share,
+            refused,
             redacted: red.is_some(),
             look,
             menu,

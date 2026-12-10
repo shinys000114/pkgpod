@@ -518,6 +518,29 @@ fn token_row(
     })
 }
 
+/// A repository token's row (a server admin's): what it reads, said
+/// so; its rights are not opened (it is no one's, and reads that
+/// repository alone).
+fn repo_token_row(t: crate::auth::repo_token::RepoToken, now: i64) -> PersonRow {
+    PersonRow {
+        kind: "token",
+        name: t.name,
+        sub: format!("of {}", t.repo),
+        kind_words: "Repository token".into(),
+        can: format!("Read {}", t.repo),
+        seen: t
+            .used
+            .map(|u| super::since(u, now))
+            .unwrap_or_else(|| "never used".into()),
+        note: match t.expires {
+            Some(e) if e <= now => "expired".into(),
+            Some(e) => format!("expires in {} days", (e - now + 86399) / 86400),
+            None => String::new(),
+        },
+        subject: String::new(),
+    }
+}
+
 async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response> {
     let c = v.caller.clone();
     let me = s.user.clone();
@@ -597,6 +620,10 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
         if admin {
             for t in app.auth.tokens(None)? {
                 rows.push(token_row(app, t, &repos, now)?);
+            }
+            // A repository's tokens, of no user: they read it alone.
+            for t in app.auth.all_repo_tokens()? {
+                rows.push(repo_token_row(t, now));
             }
             global = app
                 .auth

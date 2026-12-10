@@ -43,6 +43,7 @@ mod people;
 mod plans;
 mod proxy_package;
 mod public;
+mod repo_access;
 mod repo_group;
 mod repo_hosted;
 mod repo_mirror;
@@ -77,6 +78,7 @@ pub(crate) use people::*;
 pub(crate) use plans::*;
 pub(crate) use proxy_package::*;
 pub(crate) use public::*;
+pub(crate) use repo_access::*;
 pub(crate) use repo_group::*;
 pub(crate) use repo_hosted::*;
 pub(crate) use repo_mirror::*;
@@ -162,6 +164,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/r/{repo}/names/claim", post(name_claim_c))
         .route("/c/r/{repo}/scan", post(scan_start))
         .route("/c/r/{repo}/use-token", post(use_token))
+        .route("/c/r/{repo}/tokens", post(repo_token_new))
+        .route("/c/r/{repo}/tokens/{id}/revoke", post(repo_token_drop))
+        .route("/c/r/{repo}/share", post(share_new))
+        .route("/c/r/{repo}/share/{id}/revoke", post(share_drop))
         .route("/r/{repo}/actions", get(actions_part))
         .route("/c/repos", post(repo_create))
         .route("/c/repos/syncs", get(repo_syncs))

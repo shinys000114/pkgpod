@@ -276,6 +276,13 @@ fn console_changes_need_their_rights() {
     };
     // A name to claim (npm's names are keys), a hook nobody runs.
     s.add_repo("np npm");
+    // P9d lane c: a repository token and a share link to revoke.
+    let path = "/api/v1/repos/web/tokens";
+    let (_, v, _) = call(&s, Method::POST, path, admin, json!({"name": "rt-old"}));
+    let rt = v["info"]["id"].as_i64().unwrap();
+    let path = "/api/v1/repos/fl/share";
+    let (_, v, _) = call(&s, Method::POST, path, admin, json!({"path": "a/a.txt"}));
+    let link = v["id"].as_i64().unwrap();
     s.cli(&["hooks", "add", "t-rm", "--command", "/bin/true"])
         .unwrap();
     for (u, role) in [("reader", "read"), ("writer", "write"), ("lead", "admin")] {
@@ -487,6 +494,16 @@ fn console_changes_need_their_rights() {
             "/c/hooks/:name=q/test",
             "q said hold for review",
         ),
+        // P9d lane c: a repository's tokens, by its admins; share
+        // links, made and revoked by its writers (as the API lets).
+        ch(RepoAdmin, "/c/r/:repo=web/tokens", "Token t-new made").form("name=t-new"),
+        ch(
+            RepoAdmin,
+            &format!("/c/r/:repo=web/tokens/:id={rt}/revoke"),
+            "",
+        ),
+        ch(Write, "/c/r/:repo=fl/share", "/share/").form("path=a/a.txt"),
+        ch(Write, &format!("/c/r/:repo=fl/share/:id={link}/revoke"), ""),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),

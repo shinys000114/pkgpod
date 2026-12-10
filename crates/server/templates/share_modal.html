@@ -1,0 +1,17 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Share… (a repository's writers): a link to one of its files that
+   whoever has it downloads without logging in, until it expires or its
+   downloads are used up. The button of a file's row fills it (its
+   data-fill: path, what); the link is shown once, here. #}
+<div class="modal" id="m-share" role="dialog" aria-modal="true" aria-labelledby="m-share-h">
+  <form hx-post="/c/r/{{ repo }}/share" hx-target="#m-share-result">
+    <input type="hidden" name="path"><input type="hidden" name="what">
+    <h2 id="m-share-h">Share <span data-what="what"></span></h2>
+    <p>Whoever has the link downloads this file without logging in, until the link expires or its downloads are used up. What {{ repo }} withholds, the link withholds too. Admins of {{ repo }} list and revoke links in its settings, under Who can use it.</p>
+    <label class="field"><span>Works for</span><select class="in" name="expires_in"><option value="3600">An hour</option><option value="86400">A day</option><option value="604800" selected>7 days</option><option value="2592000">30 days</option></select></label>
+    <label class="field"><span>Downloads <span class="kind">(optional)</span></span><input class="in num" name="max_uses" type="number" min="1" inputmode="numeric" autocomplete="off"><small>Empty: as many as asked for until it expires.</small></label>
+    <label class="field"><span>Note <span class="kind">(optional)</span></span><input class="in" name="note" maxlength="500" autocomplete="off"><small>Who it is for. Admins see it in the list.</small></label>
+    <div id="m-share-result" data-result></div>
+    <div class="row"><button class="btn" type="button" data-close>Close</button><button class="btn primary" type="submit">Make the link</button></div>
+  </form>
+</div>
