@@ -17,6 +17,7 @@
 pub(crate) mod blobs;
 pub(crate) mod contents;
 pub mod doctor;
+pub(crate) mod explain;
 pub mod export;
 pub(crate) mod held;
 pub(crate) mod history;
@@ -988,6 +989,8 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/repos/{repo}/names/{name}",
             delete(states::name_release),
         )
+        // Lane x (P9c): explain.
+        .route("/api/v1/repos/{repo}/explain", get(explain::explain))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

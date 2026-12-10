@@ -1140,6 +1140,13 @@ fn openapi_describes_what_the_api_sends() {
     a.ok("patch", "/api/v1/repos/gh", Some(off), 200);
     a.ok("delete", "/api/v1/hooks/q", None, 204);
 
+    // Lane x (P9c): why a version is not served (claimed again: lane
+    // b's names release above let it go).
+    a.ok("post", claim, Some(json!({"name": "hello-api"})), 200);
+    let v = a.get("/api/v1/repos/js/explain?name=hello-api&version=1.0.0");
+    assert_eq!(v["about"][0]["kind"], "claimed", "{v}");
+    assert_eq!(v["versions"][0]["reasons"][0]["kind"], "not_here", "{v}");
+
     // Every route was called.
     if tools {
         let mut all = std::collections::BTreeSet::new();

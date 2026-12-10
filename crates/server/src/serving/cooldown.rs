@@ -14,8 +14,14 @@
 //! proxy's states hide or quarantine are left out of the same documents
 //! ([`crate::serving::withheld`]). Names are in the format's key
 //! ([`pkgpod_engine::Format::name_key`]), as a proxy's states name them.
+//!
+//! A repository admin opens a version before its cooldown ends by making
+//! it available (`pkgpod state REPO NAME@VERSION available`,
+//! [`open_early`]): its first sight is marked opened
+//! ([`pkgpod_engine::first_seen::OPENED_EARLY`]), which no cooldown
+//! holds back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_engine::{FirstSeen, RepoInfo};
@@ -140,6 +146,9 @@ fn opens(
     fs: FirstSeen,
     now: i64,
 ) -> Option<i64> {
+    if fs.opened_early() {
+        return None;
+    }
     if r.format == "go"
         && fs.at.saturating_add(c.secs) > now
         && let Some(t) = go_info_time(app, r, path, version)
@@ -228,6 +237,73 @@ pub(crate) fn file_opens(app: &App, r: &RepoInfo, a: &Asked) -> Option<i64> {
     opens(app, r, &c, &a.path, &a.version, fs, now)
 }
 
+/// Why a file of version `version` of package `name` is refused while
+/// its cooldown holds it back, until `at` (the 403's words).
+pub(crate) fn why(name: &str, version: &str, at: i64) -> String {
+    format!("{name} {version} opens at {} (cooldown)", utc(at))
+}
+
+/// A path of package `key` (in its format's key) of a proxy of
+/// `format` that [`opens`] reads a go version's `.info` beside: its
+/// list. Another format's is not read.
+fn list_path(format: &str, key: &str) -> String {
+    match format {
+        "go" => format!("{key}/@v/list"),
+        _ => key.to_string(),
+    }
+}
+
+/// The versions of package `key` (in its format's key) of proxy `r`
+/// that its cooldown holds back now, each with its first sight and
+/// when it opens: none where the proxy has no cooldown or exempts the
+/// name. Reads only (a version not seen is not seen now). Blocks.
+pub(crate) fn held_back(app: &App, r: &RepoInfo, key: &str) -> BTreeMap<String, (FirstSeen, i64)> {
+    let Some(c) = Cooldown::of(app, r).filter(|c| c.holds(key)) else {
+        return BTreeMap::new();
+    };
+    let seen = match app.engine.first_seen(r.id, key) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("{}: first sights of {key}: {e}", r.name);
+            return BTreeMap::new();
+        }
+    };
+    let now = pkgpod_base::now();
+    let path = list_path(&r.format, key);
+    seen.into_iter()
+        .filter_map(|(v, fs)| {
+            let at = opens(app, r, &c, &path, &v, fs, now)?;
+            Some((v, (fs, at)))
+        })
+        .collect()
+}
+
+/// When a go version of package `key` of proxy `r` was made, as its
+/// `.info` kept beside its list says: the upstream's time of it.
+pub(crate) fn go_time(app: &App, r: &RepoInfo, key: &str, version: &str) -> Option<i64> {
+    (r.format == "go")
+        .then(|| go_info_time(app, r, &list_path(&r.format, key), version))
+        .flatten()
+}
+
+/// Opens version `version` of package `key` (in its format's key) of
+/// proxy `r` before its cooldown ends, where the cooldown holds it back
+/// now: when it would have opened. None: it was not held back (no
+/// cooldown, the name exempt, the version not seen, or open already).
+/// Blocks.
+pub(crate) fn open_early(
+    app: &App,
+    r: &RepoInfo,
+    key: &str,
+    version: &str,
+) -> crate::Result<Option<i64>> {
+    let Some((_, at)) = held_back(app, r, key).remove(version) else {
+        return Ok(None);
+    };
+    app.engine.open_early(r.id, key, version)?;
+    Ok(Some(at))
+}
+
 /// Time `t` (seconds since the Unix epoch) as UTC, `2026-12-17T08:00:00Z`.
 pub(crate) fn utc(t: i64) -> String {
     jiff::Timestamp::from_second(t)
@@ -243,5 +319,81 @@ mod tests {
     fn utc_of_seconds() {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(1_796_112_000), "2026-12-01T08:00:00Z");
+    }
+
+    /// A version its cooldown holds back opens when its admin opens it:
+    /// a go module's too, whose first document (its list) says no times
+    /// and whose `.info`, kept, says it was made a day ago. One not held
+    /// back (exempt, not seen) is not opened.
+    #[test]
+    fn open_early_opens_what_the_cooldown_holds_back() {
+        use pkgpod_engine::cache::{CacheKind, CacheRow};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "gp".into(),
+            format: "go".into(),
+            kind: pkgpod_engine::Kind::Proxy,
+            storage: None,
+            settings: serde_json::json!({
+                "upstream": "http://127.0.0.1:9/",
+                "cooldown_days": 7,
+                "cooldown_exempt": ["example.com/free"],
+            }),
+        };
+        let r = app
+            .engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let m = "example.com/hello";
+        let made = pkgpod_base::now() - 86_400;
+        let v = |s: &str| (s.to_string(), None);
+        app.engine
+            .saw_versions(r.id, m, &[v("v1.0.0"), v("v2.0.0")])
+            .unwrap();
+        assert_eq!(app.engine.first_seen(r.id, m).unwrap()["v1.0.0"].since, 0);
+        for ver in ["v1.0.0", "v2.0.0"] {
+            let t = utc(if ver == "v1.0.0" { made } else { 1_600_000_000 });
+            let info = format!("{{\"Version\":\"{ver}\",\"Time\":\"{t}\"}}");
+            let (sha, size) = r.store().put_bytes(info.as_bytes()).unwrap();
+            let row = CacheRow {
+                path: format!("{m}/@v/{ver}.info"),
+                kind: CacheKind::Meta,
+                sha256: Some(sha),
+                size,
+                content_type: "application/json".into(),
+                etag: String::new(),
+                last_modified: String::new(),
+                fetched: made,
+                used: made,
+                pinned: false,
+                name: m.into(),
+                version: ver.into(),
+            };
+            app.engine.cache_put(&r.name, &row).unwrap();
+        }
+        let back = held_back(&app, &r, m);
+        assert_eq!(back.keys().collect::<Vec<_>>(), ["v1.0.0"], "{back:?}");
+        assert_eq!(back["v1.0.0"].1, made + 7 * DAY);
+        assert_eq!(go_time(&app, &r, m, "v1.0.0"), Some(made));
+
+        assert_eq!(
+            open_early(&app, &r, m, "v1.0.0").unwrap(),
+            Some(made + 7 * DAY)
+        );
+        assert!(held_back(&app, &r, m).is_empty());
+        assert!(app.engine.first_seen(r.id, m).unwrap()["v1.0.0"].opened_early());
+        assert!(left_out(&app, &r, m, &format!("{m}/@v/list")).is_empty());
+        // Open already, old, not seen, exempt: nothing to open.
+        assert_eq!(open_early(&app, &r, m, "v1.0.0").unwrap(), None);
+        assert_eq!(open_early(&app, &r, m, "v2.0.0").unwrap(), None);
+        assert_eq!(open_early(&app, &r, m, "v3.0.0").unwrap(), None);
+        app.engine
+            .saw_versions(r.id, "example.com/free", &[v("v1.0.0")])
+            .unwrap();
+        assert_eq!(
+            open_early(&app, &r, "example.com/free", "v1.0.0").unwrap(),
+            None
+        );
+        assert!(!app.engine.first_seen(r.id, "example.com/free").unwrap()["v1.0.0"].opened_early());
     }
 }

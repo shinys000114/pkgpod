@@ -14,6 +14,10 @@
 //! old news to everyone, and a new proxy does not hold back all it
 //! finds); else from when the proxy saw it. A mirror writes none. Rows stay when a proxy's cache is emptied (its
 //! upstream changed, its rows evicted) and go with their repository.
+//!
+//! A repository admin opens a version before its cooldown ends
+//! ([`Engine::open_early`]): its `since` becomes [`OPENED_EARLY`], a
+//! time before every other, which a cooldown reads as long past.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +34,19 @@ pub struct FirstSeen {
     pub at: i64,
     /// When a cooldown counts from.
     pub since: i64,
+}
+
+/// The `since` of a version a repository admin opened before its
+/// cooldown ended ([`Engine::open_early`]): before every time, so old to
+/// any cooldown, and told apart from a first document's 0 (a go proxy
+/// reads the time a version's `.info` says for those).
+pub const OPENED_EARLY: i64 = -1;
+
+impl FirstSeen {
+    /// Whether a repository admin opened it before its cooldown ended.
+    pub fn opened_early(&self) -> bool {
+        self.since == OPENED_EARLY
+    }
 }
 
 impl Engine {
@@ -70,6 +87,22 @@ impl Engine {
             }
             Ok(n)
         })
+    }
+
+    /// Opens version `version` of package `name` of repository `repo`
+    /// (by id) before its cooldown ends: its `since` becomes
+    /// [`OPENED_EARLY`]. Whether it had a row not opened so already. A
+    /// version not seen gets none: a row of a name not seen would make
+    /// the next document of it no baseline.
+    pub fn open_early(&self, repo: i64, name: &str, version: &str) -> Result<bool> {
+        let n = self.db().write(|tx| {
+            tx.execute(
+                "UPDATE first_seen SET since = ?4
+                 WHERE repo = ?1 AND name = ?2 AND version = ?3 AND since != ?4",
+                params![repo, name, version, OPENED_EARLY],
+            )
+        })?;
+        Ok(n > 0)
     }
 
     /// When repository `repo` (by id) first saw each version of package
@@ -137,5 +170,33 @@ mod tests {
         assert!(e.first_seen(7, "nope").unwrap().is_empty());
         let err = e.saw_versions(8, "acme", &[v("1.0.0", None)]).unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "{err}");
+    }
+
+    /// A version opened early keeps its first sight and reads as opened,
+    /// once; seen again, it stays opened. A version not seen, of a name
+    /// seen or not, gets no row.
+    #[test]
+    fn open_early_marks_a_seen_version_only() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        row(&e, 7, "proxy");
+        let v = |s: &str, t: Option<i64>| (s.to_string(), t);
+        e.saw_versions(7, "left-pad", &[v("1.0.0", None)]).unwrap();
+        e.saw_versions(7, "left-pad", &[v("2.0.0", None)]).unwrap();
+        let before = e.first_seen(7, "left-pad").unwrap()["2.0.0"];
+        assert!(!before.opened_early());
+        assert!(e.open_early(7, "left-pad", "2.0.0").unwrap());
+        assert!(!e.open_early(7, "left-pad", "2.0.0").unwrap(), "once");
+        let got = e.first_seen(7, "left-pad").unwrap();
+        assert!(got["2.0.0"].opened_early());
+        assert_eq!(got["2.0.0"].at, before.at, "its first sight stays");
+        assert!(!got["1.0.0"].opened_early());
+        e.saw_versions(7, "left-pad", &[v("2.0.0", Some(900))])
+            .unwrap();
+        assert!(e.first_seen(7, "left-pad").unwrap()["2.0.0"].opened_early());
+        assert!(!e.open_early(7, "left-pad", "3.0.0").unwrap());
+        assert!(!e.open_early(7, "acme", "1.0.0").unwrap());
+        assert_eq!(e.first_seen(7, "left-pad").unwrap().len(), 2);
+        assert!(e.first_seen(7, "acme").unwrap().is_empty());
     }
 }

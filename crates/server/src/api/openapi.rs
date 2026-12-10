@@ -2279,6 +2279,8 @@ fn schemas() -> Value {
                 &["to"],
             ),
         ),
+        // Lane x (P9c).
+        ("Explanation", lane_x_explanation()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2827,6 +2829,7 @@ fn ops() -> Vec<Op> {
                 ("changed", boolean()),
                 ("published", nullable("integer", "The version published again for it, if one was.")),
                 ("republish_failed", text("Where publishing it again failed: what happened (the state is set; a republish of the repository finishes it).")),
+                ("opened_early", text_bool("A proxy's version its cooldown held back, made available: opened now.")),
             ], &["name", "version", "state", "changed", "published"])),
         op("get", "/api/v1/repos/{repo}/redactions", "redactions", "The redacted blobs of a hosted repository or a proxy (repository admin), the latest first: each answers 410 at every address of the repository, with why (X-Pkgpod-Why); garbage collection keeps it.")
             .reply(200, "The redactions.", array(lane_s_redaction())),
@@ -2861,7 +2864,118 @@ fn ops() -> Vec<Op> {
             ], &["name", "released"])),
         op("get", "/api/v1/repos/{repo}/redactions/{sha256}/file", "redacted_file", "A redacted blob, for the repository's admins to look at: as an attachment, kept by no cache; each download audited.")
             .reply_as(200, "The file.", "application/octet-stream", json!({"type": "string", "format": "binary"})),
+        // Lane x (P9c): explain.
+        op("get", "/api/v1/repos/{repo}/explain", "explain", "Why the repository does not serve a package's versions, or serves them in part (a reader of it): for each version (or the one asked) its reasons, each a kind and a sentence (what a client is told: a 403's or a 410's words); and of the name, a proxy refusing a name a hosted repository publishes, a claim, publish_rules, a name fetched upstream first. Through a group, which member answers for the name and that member's reasons. Who set a state and when, why a version is hidden, a cooldown's times and held changes only to the repository's admins.")
+            .query_required("name", "The package's name, as its clients name it.")
+            .query("version", string(), "One version (default: every version the repository knows of).")
+            .reply(200, "Why.", sref("Explanation")),
     ]
+}
+
+/// Why a repository does not serve a package's versions (lane x).
+fn lane_x_explanation() -> Value {
+    let reason = object(
+        "A reason a version is not served, or served in part.",
+        vec![
+            (
+                "kind",
+                json!({"type": "string", "enum": ["hidden", "quarantined", "cooldown", "redacted", "held", "not_here"]}),
+            ),
+            ("says", text("What a client is told, or what is so.")),
+            (
+                "status",
+                text_int(
+                    "What a client is answered for a file of it (403, 410), where it is refused.",
+                ),
+            ),
+            ("reason", text("Why it was hidden or quarantined (admins).")),
+            (
+                "actor",
+                text("Who set its state, or made the held change (admins)."),
+            ),
+            ("at", text_int("When its state was set (admins).")),
+            ("opens", text_int("When a cooldown lets it through.")),
+            (
+                "first_seen",
+                text_int("When the proxy first saw it (admins)."),
+            ),
+            (
+                "upstream",
+                nullable(
+                    "integer",
+                    "When the upstream says it was published, where it says (admins).",
+                ),
+            ),
+            ("path", text("A redacted file's path.")),
+            ("sha256", text("A redacted file's sha256 (admins).")),
+            ("id", text_int("The held change's id.")),
+            ("created", text_int("When the held change was made.")),
+            (
+                "expires",
+                nullable("integer", "When the held change goes unless released."),
+            ),
+        ],
+        &["kind", "says"],
+    );
+    let about = object(
+        "What is so of the name.",
+        vec![
+            (
+                "kind",
+                json!({"type": "string", "enum": ["published_here", "claimed", "publish_rules", "upstream_first", "group"]}),
+            ),
+            ("says", string()),
+            (
+                "status",
+                text_int("What a client is answered for it (404), where it is refused."),
+            ),
+            (
+                "member",
+                nullable(
+                    "string",
+                    "Of a group: the member that answers for the name, where the caller may see it.",
+                ),
+            ),
+        ],
+        &["kind", "says"],
+    );
+    object(
+        "",
+        vec![
+            ("repo", string()),
+            (
+                "kind",
+                json!({"type": "string", "enum": ["hosted", "mirror", "proxy", "group"]}),
+            ),
+            ("format", string()),
+            (
+                "name",
+                text("The package, as the repository names it (a proxy: in its format's key)."),
+            ),
+            (
+                "admin",
+                text_bool(
+                    "Whether the caller administers the repository (and is told who and when).",
+                ),
+            ),
+            ("about", array(about)),
+            (
+                "versions",
+                array(object(
+                    "",
+                    vec![("version", string()), ("reasons", array(reason))],
+                    &["version", "reasons"],
+                )),
+            ),
+            (
+                "members",
+                json!({"type": "array", "description": "Of a group: the member that answers for the name, explained.", "items": sref("Explanation")}),
+            ),
+        ],
+        &[
+            "repo", "kind", "format", "name", "admin", "about", "versions", "members",
+        ],
+    )
 }
 
 impl Op {

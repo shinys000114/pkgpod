@@ -115,7 +115,9 @@ pub(crate) struct StateSet {
 }
 
 /// Sets a package version's state (`available`: none); a hosted
-/// repository whose state changed is published again.
+/// repository whose state changed is published again. A proxy's
+/// version its cooldown holds back, made available, is opened early
+/// ([`crate::serving::cooldown::open_early`]).
 pub(crate) async fn state_set(
     State(app): St,
     Who(c): Who,
@@ -137,6 +139,24 @@ pub(crate) async fn state_set(
         let changed = app
             .engine
             .set_state(r.id, &name, &version, state, reason, c.name())?;
+        // Lane x (P9c): opened before its cooldown ends, said in the
+        // audit row's reason.
+        let opened = match (state, r.kind) {
+            (None, Kind::Proxy) => crate::serving::cooldown::open_early(app, &r, &name, &version)?,
+            _ => None,
+        };
+        let changed = changed || opened.is_some();
+        let early = opened.map(|at| {
+            let was = format!(
+                "opened early (its cooldown held it until {})",
+                crate::serving::cooldown::utc(at)
+            );
+            match reason {
+                "" => was,
+                why => format!("{was}: {why}"),
+            }
+        });
+        let reason = early.as_deref().unwrap_or(reason);
         let what = state.map_or("available", PkgState::as_str);
         let mut published = None;
         let mut failed = None;
@@ -182,6 +202,7 @@ pub(crate) async fn state_set(
             "state": what,
             "changed": changed,
             "published": published,
+            "opened_early": opened.is_some(),
         });
         if let Some(f) = failed {
             out["republish_failed"] = json!(f);

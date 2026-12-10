@@ -3084,8 +3084,87 @@ pub fn run(
                 table(rows);
             });
         }
+        // Lane x (P9c): explain.
+        Cmd::Explain { repo, package } => {
+            let (name, version) = match package.rsplit_once('@') {
+                Some((n, v)) if !n.is_empty() && !v.is_empty() => (n, Some(v)),
+                _ => (package.as_str(), None),
+            };
+            let mut at = format!("/api/v1/repos/{}/explain?name={}", enc(&repo), enc(name));
+            if let Some(v) = version {
+                at.push_str(&format!("&version={}", enc(v)));
+            }
+            let v = c.get(&at)?;
+            x.print(&v, |v| print_explained(v, 0));
+        }
     }
     Ok(())
+}
+
+/// `pkgpod explain`'s answer, `depth` deep in a group's: the name's
+/// reasons, then each version's (one line each, who and when after
+/// it where the server says), then the member answering for it.
+fn print_explained(v: &Value, depth: usize) {
+    let pad = "  ".repeat(depth);
+    println!(
+        "{pad}{} in {} ({} {})",
+        s(&v["name"]),
+        s(&v["repo"]),
+        s(&v["format"]),
+        s(&v["kind"])
+    );
+    for a in v["about"].as_array().into_iter().flatten() {
+        println!("{pad}  {}", s(&a["says"]));
+    }
+    let versions = v["versions"].as_array().cloned().unwrap_or_default();
+    let mut served = Vec::new();
+    for x in &versions {
+        let rs = x["reasons"].as_array().cloned().unwrap_or_default();
+        if rs.is_empty() {
+            served.push(s(&x["version"]));
+        }
+        for r in &rs {
+            let mut more = Vec::new();
+            if let Some(a) = r["actor"].as_str() {
+                more.push(format!("by {a}"));
+            }
+            if let Some(t) = r["at"].as_i64().or(r["created"].as_i64()) {
+                more.push(when(Some(t)));
+            }
+            if let Some(t) = r["first_seen"].as_i64() {
+                more.push(format!("first seen {}", when(Some(t))));
+            }
+            if let Some(t) = r["upstream"].as_i64() {
+                more.push(format!("published upstream {}", when(Some(t))));
+            }
+            if let Some(why) = r["reason"].as_str().filter(|w| !w.is_empty())
+                && r["kind"] == "hidden"
+            {
+                more.push(why.to_string());
+            }
+            let more = match more.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", more.join(", ")),
+            };
+            println!(
+                "{pad}  {}  {}: {}{more}",
+                s(&x["version"]),
+                s(&r["kind"]),
+                s(&r["says"])
+            );
+        }
+    }
+    match (served.len(), versions.len()) {
+        (0, _) => {}
+        (1, 1) => println!("{pad}  {} {} is served", s(&v["name"]), served[0]),
+        (n, _) => println!("{pad}  {n} other version(s) served"),
+    }
+    if versions.is_empty() && v["kind"] != "group" {
+        println!("{pad}  no version of it is known here");
+    }
+    for m in v["members"].as_array().into_iter().flatten() {
+        print_explained(m, depth + 1);
+    }
 }
 
 /// `pkgpod state`: set a package version's state, or list those not
@@ -3141,6 +3220,10 @@ fn state_cmd(
     x.print(&v, |v| {
         let what = format!("{} {}: {}", s(&v["name"]), s(&v["version"]), s(&v["state"]));
         match (v["changed"] == json!(true), v["published"].as_i64()) {
+            // Lane x (P9c).
+            _ if v["opened_early"] == json!(true) => {
+                println!("{what} (opened before its cooldown ended)")
+            }
             (false, _) => println!("{what} (already)"),
             (true, Some(n)) => println!("{what} (version {n} published)"),
             (true, None) => println!("{what}"),

@@ -625,6 +625,20 @@ pub(crate) enum Cmd {
     /// Package names of a hosted repository.
     #[command(subcommand)]
     Names(NamesCmd),
+    // Lane x (P9c): explain.
+    /// Why a repository does not serve a package's versions, or serves
+    /// them in part: for each version (or the one asked) its state,
+    /// a proxy's cooldown, its redacted files, the held changes that
+    /// would add it; a name a proxy refuses, claims and publish_rules;
+    /// through a group, the member that answers and its reasons. Who
+    /// and when only to the repository's admins.
+    ///
+    /// pkgpod explain npm-proxy left-pad@1.3.0
+    Explain {
+        repo: String,
+        /// The package, NAME or NAME@VERSION (the last @ splits them).
+        package: String,
+    },
 }
 
 /// `pkgpod names`.

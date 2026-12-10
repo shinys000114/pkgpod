@@ -949,12 +949,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         && !a.version.is_empty()
         && let Some(at) = file_opens(&app, &r, &a).await
     {
-        let why = format!(
-            "{} {} opens at {} (cooldown)",
-            a.name,
-            a.version,
-            crate::serving::cooldown::utc(at)
-        );
+        let why = crate::serving::cooldown::why(&a.name, &a.version, at);
         return crate::serving::withheld::refuse(StatusCode::FORBIDDEN, &why);
     }
     if let Some(own) = own {

@@ -25,6 +25,7 @@ mod dart;
 mod deb;
 mod deleted;
 mod distros;
+mod explain;
 mod export;
 mod files;
 mod formats;
