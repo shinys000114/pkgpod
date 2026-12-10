@@ -86,9 +86,9 @@ scripts see (each is described below):
   sync.
 - A hosted repository checks client uploads for secrets by default
   (`scan_secrets`): an upload with a token or a private key in it is
-  held for review and answered 202 (docker and helm count a held
-  manifest push as failed: push again once it is released). Turn it
-  off per repository, or set `scan_verdict` to `warn` or `reject`.
+  held for review and answered 202 (an OCI push by tag 201, so docker
+  and helm end well; its tag moves once the change is released). Turn
+  it off per repository, or set `scan_verdict` to `warn` or `reject`.
 - Who may upload a package file again under the same name and version
   is the setting `replace` (`never`, `admin`, `write`): admins alone in
   Debian, RPM, Alpine, Arch, Helm and Maven repositories, every writer
@@ -871,19 +871,28 @@ Supply chain:
   upload's files and say pass, warn, quarantine or reject, and
   `hooks_on_failure` (`reject` by default) says what a hook that fails
   counts as. A warning is kept with the version's checks; a reject
-  refuses the upload with the hook's message.
-- A quarantined upload is held for review: the client gets 202 with the
-  reason, the held change's id and `X-Pkgpod-Held`; repository admins
-  list, inspect, download, release or reject held changes
-  (`/api/v1/repos/{repo}/held`, `pkgpod held`). A release puts the
-  change on the repository as it is then (a tag moved meanwhile stays
-  where it is); held changes are rejected after `held_days` (14).
+  refuses the upload with the hook's message (409, "rejected by the
+  checks: …"). An OCI push by tag is checked as the image the tag
+  names (its manifests and configs); a push by digest alone is not.
+- A quarantined upload is held for review: the client gets 202 (an
+  OCI push by tag 201) with the reason, the held change's id and
+  `X-Pkgpod-Held`; repository admins list, inspect, download, release
+  or reject held changes, a reject with a reason kept in the audit log
+  and the webhook (`/api/v1/repos/{repo}/held`, `pkgpod held list`,
+  `release`, `reject [--reason]`). A release puts the change on the
+  repository as it is then (a tag moved meanwhile stays where it is),
+  guarded again by the group it was written through; held changes are
+  rejected after `held_days` (14). A held image's manifests are
+  refused by digest (403) to those who may not write. An upload whose
+  checks pass while another is published moves its tags as an upload
+  made then would.
 - Server admins keep the hooks (`/api/v1/hooks`, `pkgpod hooks list`,
   `add`, `remove`, `test`); an HTTP hook gets the files by a signed
   address good for its timeout. `hooks_after` names hooks told of each
   new version once it is published (a command gets the event as JSON,
   an HTTP hook a signed POST), retried as webhooks are; what they note
-  is kept with the version's checks under `hooks`.
+  is kept with the version's checks under `hooks`, shown (as the
+  gate's warnings are) to repository admins only.
 - A package version can be hidden (left out of the indexes clients
   pick from, still downloadable, as a yank), quarantined (left out and
   its files refused, 403) or available again, and a file redacted (410
@@ -898,16 +907,37 @@ Supply chain:
   gives one, else from when the proxy first saw the version; a name's
   versions the proxy saw in its first answer count as old):
   `cooldown_exempt` names exceptions, and a version's file asked for
-  early is refused (403) with when it opens.
+  early is refused (403) with when it opens. `pkgpod state REPO
+  NAME@VER available` on a proxy opens one early (audited).
 - `publish_rules` give new names matching a pattern to a repository's
-  admins; OCI `immutable_tags` keep matching tags from being moved or
-  deleted.
-- `pkgpod repo scan <repo>` (`POST /api/v1/repos/{repo}/scan`) scans a
-  hosted repository's current version for secrets, changes nothing,
-  and ends its log with the `pkgpod redact` commands to run.
-- Webhooks are also told `unlabel`, `delete` and `rejected` (a held
-  change expired), and `label` when a rolling label follows a new
-  version (`rolling: true`).
+  admins (formats with package names: npm, PyPI, Cargo, Go, Maven and
+  OCI); OCI `immutable_tags` keep matching tags from being moved or
+  deleted by uploads and promotes, and cleanup keeps them (rollback
+  and import may move them and say so). `pkgpod names release REPO
+  NAME` (`DELETE /api/v1/repos/{repo}/names/{name}`) frees a hosted
+  name no version of which is left, for proxies to fetch again.
+- `pkgpod explain REPO NAME[@VERSION]` (`GET
+  /api/v1/repos/{repo}/explain`) says why a version is not served:
+  its state, a proxy's cooldown, redacted files, held changes that
+  would add it, claimed and protected names, publish_rules and, through
+  a group, which member answers, in the words clients are refused
+  with (who and when to admins only).
+- `pkgpod share REPO PATH [--expires 7d] [--uses N]` makes a link
+  that downloads one file without a login until it expires (1 hour to
+  30 days) or its uses run out; only its hash is kept, writers list
+  and revoke links, and redacted and quarantined files stay refused.
+- `pkgpod repo token create REPO NAME` makes a repository token: no
+  person's, reading that repository alone (not a group with it),
+  revoked by its admins and with the repository, carried by `admin
+  export --tokens`.
+- `pkgpod repo scan <repo>` (`POST /api/v1/repos/{repo}/scan`) scans
+  every version a hosted repository keeps for secrets, each file once,
+  says every path and version each finding is at, changes nothing, and
+  ends its log with the `pkgpod redact` commands to run, one per file.
+- Webhooks are also told `held`, `released`, `rejected`, `state`,
+  `redacted`, `unredacted`, `unlabel` and `delete`, and `label` when a
+  rolling label follows a new version (`rolling: true`); a delivery
+  error keeps the address without its query or credentials.
 - A dump carries package states, redactions, held changes, first
   sightings and server hooks.
 
