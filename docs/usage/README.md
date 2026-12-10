@@ -1655,9 +1655,10 @@ an HTTP hook's body), or a command by exiting with 0. A command that
 exits otherwise without that JSON, runs past its time or cannot be
 run, and an HTTP answer that is not a 2xx, are no answer: tried again.
 Its `notes` (a list of strings, or one) are kept with the version, in
-its checks under `hooks` by the hook's name, and shown with them by
-`GET /api/v1/repos/<repo>/versions`:
-`"checks": {"hooks": {"cve-scan": ["libfoo 1.2: no known CVE"]}}`. A
+its checks under `hooks` by the hook's name, and shown with them to
+the repository's admins by `GET /api/v1/repos/<repo>/versions`:
+`"checks": {"hooks": {"cve-scan": ["libfoo 1.2: no known CVE"]}}`
+(what the checks before publishing said, `gate`, too). A
 later answer of the same hook replaces them. Its `result` does nothing
 here: the version is out. A name the server has no hook of is refused
 as the setting is saved, and the setting is shown to the repository's
