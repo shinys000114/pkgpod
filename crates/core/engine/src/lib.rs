@@ -11,6 +11,7 @@ pub mod cache;
 pub mod check;
 pub mod first_seen;
 pub mod format;
+pub mod gate;
 pub mod group;
 pub mod held;
 pub mod history;

@@ -333,6 +333,40 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "A label is set only with a note (why it moves).",
         ),
     ];
+    if kind.versioned() {
+        // Checks before publishing (the publish gate): shown to the
+        // repository's admins alone.
+        v.push(Field::bool(
+            "scan_secrets",
+            true,
+            "Before an upload is published, look through its files (and the archives in them) for credentials: tokens, private keys, .npmrc and .env files with a secret.",
+        ));
+        v.push(Field::choice(
+            "scan_verdict",
+            vec!["warn", "quarantine", "reject"],
+            "quarantine",
+            "What a credential found does to the upload: warn (published, with a warning kept with the version), quarantine (held for an admin's review) or reject.",
+        ));
+        v.push(Field::list(
+            "hooks_before",
+            "Server hooks (pkgpod hooks list) that check each upload before it is published, all at once; the heaviest verdict holds.",
+        ));
+        v.push(Field::choice(
+            "hooks_on_failure",
+            vec!["pass", "reject"],
+            "reject",
+            "What a hook that fails (times out, crashes, answers nothing) counts as: pass or reject.",
+        ));
+        v.push(Field {
+            min: Some(1),
+            ..Field::int(
+                "held_days",
+                14,
+                "Days an upload held for review waits for an admin to release or reject it; then it goes.",
+            )
+            .at_most(365)
+        });
+    }
     if !kind.versioned() {
         // Mirrors and groups have no versions to keep or label.
         v.retain(|f| {

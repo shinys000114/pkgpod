@@ -16,7 +16,7 @@
 //! OCI tag): that one is left as it is now, said. The released change
 //! is committed as any change is, its format's checks run again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pkgpod_base::store::Store;
 use pkgpod_base::{Digest, now};
@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::tree::{Change, Edit, Entry};
-use crate::{Actor, Engine, Error, Origin, Outcome, RepoInfo, Result};
+use crate::{Actor, Engine, Error, Format, Origin, Outcome, RepoInfo, Result};
 
 /// A held change.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -169,6 +169,22 @@ pub fn reapply(
         }
     }
     Ok(left)
+}
+
+/// Which paths of `changes` are pointers to [`reapply`]: those format
+/// `f` says are ([`Format::pointer_path`]: npm's dist-tags, OCI's tags),
+/// and every path whose entry, before or after the change, is a link
+/// ([`Entry::Ref`]: a files repository's `link`), which a later upload
+/// moves as a tag.
+pub fn pointers<'a>(f: &'a dyn Format, changes: &'a [Change]) -> impl Fn(&str) -> bool + 'a {
+    let links: HashSet<&str> = changes
+        .iter()
+        .filter(|c| {
+            matches!(c.old, Some(Entry::Ref { .. })) || matches!(c.new, Some(Entry::Ref { .. }))
+        })
+        .map(|c| c.path.as_str())
+        .collect();
+    move |p| f.pointer_path(p) || links.contains(p)
 }
 
 impl Engine {
@@ -411,7 +427,22 @@ impl Engine {
             summary: p.summary,
             changes: p.changes,
             warnings: left,
+            held: None,
         })
+    }
+
+    /// The store of a repository whose held change puts blob `sha256`
+    /// (or one that references it), where one does: where a hook, or a
+    /// repository admin reviewing it, reads it.
+    pub fn held_store(&self, sha256: &Digest) -> Result<Option<Store>> {
+        let Some((storage, _)) = self.held_blobs()?.into_iter().find(|(_, d)| d == sha256) else {
+            return Ok(None);
+        };
+        Ok(self
+            .storages()?
+            .into_iter()
+            .find(|(n, _)| *n == storage)
+            .map(|(_, path)| Store::new(path.join("store"))))
     }
 
     /// The blobs held changes put (and what their formats say those

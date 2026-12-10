@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
+use crate::gate::Verdict;
 use crate::group::{self, Leave, Left, Listed};
 use crate::settings::{self, Addresses, Field};
 use crate::tree::{self, Change, Edit, Entry, Objects};
@@ -235,6 +236,25 @@ fn fetched_from(f: &Field) -> bool {
     )
 }
 
+/// Keeps what gate `j` warned of with checks `checks` (what a format's
+/// checks found), under `gate`.
+fn warn_checks(checks: &mut Option<Value>, j: &crate::gate::Judged) {
+    let gate = serde_json::json!({
+        "verdict": j.verdict,
+        "warnings": j.warnings,
+        "results": j.results,
+    });
+    match checks {
+        Some(Value::Object(m)) => {
+            m.insert("gate".into(), gate);
+        }
+        Some(other) => {
+            *checks = Some(serde_json::json!({"format": other.take(), "gate": gate}));
+        }
+        None => *checks = Some(serde_json::json!({ "gate": gate })),
+    }
+}
+
 /// A change computed but not applied: what it would do.
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
@@ -312,9 +332,26 @@ pub struct Outcome {
     pub version: Option<Version>,
     pub summary: String,
     pub changes: Vec<Change>,
-    /// Its plan's warnings.
+    /// Its plan's warnings. Of a change held for review, the first says
+    /// why: `held for review: <why>`.
     pub warnings: Vec<String>,
+    /// Held for review, not committed ([`crate::gate`]): the held
+    /// change's id ([`Engine::held_one`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<i64>,
 }
+
+impl Outcome {
+    /// Why it was held for review, where it was (see
+    /// [`Outcome::warnings`]).
+    pub fn held_why(&self) -> Option<&str> {
+        self.held?;
+        self.warnings.first()?.strip_prefix(HELD_FOR_REVIEW)
+    }
+}
+
+/// What the first of a held change's warnings starts with.
+const HELD_FOR_REVIEW: &str = "held for review: ";
 
 pub struct Engine {
     db: Arc<Db>,
@@ -323,6 +360,9 @@ pub struct Engine {
     /// The formats' ids in the order they were given (the registry's).
     pub(crate) format_order: Vec<&'static str>,
     signer: RwLock<Arc<dyn Signer>>,
+    /// What checks clients' uploads before they are published
+    /// ([`Engine::set_gate`]); none: nothing does.
+    gate: RwLock<Option<Arc<dyn crate::gate::Gate>>>,
     locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     /// Commits hold it shared; a garbage collection takes it exclusively
     /// for each round of removals, marking the versions committed before
@@ -375,6 +415,7 @@ impl Engine {
             format_order: formats.iter().map(|f| f.id()).collect(),
             formats: formats.into_iter().map(|f| (f.id(), f)).collect(),
             signer: RwLock::new(signer),
+            gate: RwLock::new(None),
             locks: Mutex::new(HashMap::new()),
             gc_lock: RwLock::new(()),
             collecting: Mutex::new(()),
@@ -411,6 +452,29 @@ impl Engine {
 
     pub fn set_signer(&self, s: Arc<dyn Signer>) {
         *self.signer.write().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// Sets what checks clients' uploads before they are published
+    /// ([`crate::gate`]).
+    pub fn set_gate(&self, g: Arc<dyn crate::gate::Gate>) {
+        *self.gate.write().unwrap_or_else(|e| e.into_inner()) = Some(g);
+    }
+
+    /// The gate a change of repository `r` from `origin` that makes
+    /// `changes` is checked by, where it is ([`crate::gate`]).
+    fn gate_of(
+        &self,
+        r: &RepoInfo,
+        origin: &Origin,
+        changes: &[Change],
+    ) -> Option<Arc<dyn crate::gate::Gate>> {
+        if !crate::gate::gated_origin(origin)
+            || !crate::gate::checks_before(r)
+            || !crate::gate::puts_files(changes)
+        {
+            return None;
+        }
+        self.gate.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn formats(&self) -> impl Iterator<Item = &Arc<dyn Format>> {
@@ -1866,6 +1930,42 @@ impl Engine {
                 plan.repo
             )));
         }
+        let mut warnings = plan.warnings.clone();
+        let mut warned = None;
+        // A client's upload (a hotfix of uploaded files), checked with
+        // no lock held as a change of one is.
+        if let Some(gate) = self.gate_of(&r, &plan.made.origin, &plan.changes) {
+            let f = self.format(&r.format)?.clone();
+            let items = crate::gate::items_of(f.as_ref(), &plan.changes);
+            let judged = gate.check(&r, &items, &plan.changes, Actor::from(actor))?;
+            match judged.verdict {
+                Verdict::Reject => return Err(Error::Conflict(judged.message)),
+                // Its label is made with it: it cannot wait for a review.
+                Verdict::Quarantine if plan.made.detach.is_some() => {
+                    return Err(Error::Conflict(format!(
+                        "a hotfix is not held for review, so it is refused: {}",
+                        judged.message
+                    )));
+                }
+                Verdict::Quarantine => {
+                    return self.held_back(
+                        &r,
+                        (plan.base, &plan.changes, &items),
+                        (actor, &plan.made.origin, None),
+                        &plan.summary,
+                        &plan.warnings,
+                        (gate.as_ref(), &judged),
+                    );
+                }
+                Verdict::Warn => {
+                    let mut made = plan.made.clone();
+                    warn_checks(&mut made.checks, &judged);
+                    warnings.extend(judged.warnings.iter().cloned());
+                    warned = Some(made);
+                }
+                Verdict::Pass => {}
+            }
+        }
         let v = self.commit(
             &r,
             plan.base,
@@ -1873,13 +1973,14 @@ impl Engine {
             &plan.summary,
             actor,
             false,
-            &plan.made,
+            warned.as_ref().unwrap_or(&plan.made),
         )?;
         Ok(Outcome {
             version: v,
             summary: plan.summary.clone(),
             changes: plan.changes.clone(),
-            warnings: plan.warnings.clone(),
+            warnings,
+            held: None,
         })
     }
 
@@ -1926,13 +2027,81 @@ impl Engine {
         // deps_from indexes), read before the locks: the check under
         // them, of the tree the change makes there, finds it read.
         self.format(&r.format)?.ready_check(self, r);
-        let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        let gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
         // Read again under the lock, which a delete takes: its current
         // version, the changes queued before this one made.
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
+        // A client's upload where the repository checks one: checked
+        // with no lock held, then committed as the gate says.
+        if let Some(gate) = self.gate_of(r, &p.made.origin, &p.changes) {
+            drop(g);
+            drop(gc);
+            return self.gated(r, p, gate.as_ref(), actor, via, provenance);
+        }
+        let v = self.commit_locked(
+            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
+        )?;
+        drop(g);
+        drop(gc);
+        if v.is_some() {
+            self.bump();
+            self.prune(r)?;
+        }
+        Ok(Outcome {
+            version: v,
+            summary: p.summary,
+            changes: p.changes,
+            warnings: p.warnings,
+            held: None,
+        })
+    }
+
+    /// The rest of change `p` of repository `r` that `gate` checks
+    /// ([`crate::gate`]), previewed under the locks, which are not held
+    /// now: checked, then refused, held back, or committed on the tree
+    /// as it is then, as the gate says. A write through a group is
+    /// guarded before it is held too: a release is not.
+    fn gated(
+        &self,
+        r: &RepoInfo,
+        p: Plan,
+        gate: &dyn crate::gate::Gate,
+        actor: Actor<'_>,
+        via: Option<&group::Via>,
+        provenance: Option<&Value>,
+    ) -> Result<Outcome> {
+        let f = self.format(&r.format)?.clone();
+        let items = crate::gate::items_of(f.as_ref(), &p.changes);
+        let judged = gate.check(r, &items, &p.changes, actor)?;
+        match judged.verdict {
+            Verdict::Reject => return Err(Error::Conflict(judged.message)),
+            Verdict::Quarantine => {
+                if let Some(v) = via {
+                    self.guarded(r, v, &p.changes, f.as_ref())?;
+                }
+                return self.held_back(
+                    r,
+                    (p.base, &p.changes, &items),
+                    (actor.name, &p.made.origin, provenance),
+                    &p.summary,
+                    &p.warnings,
+                    (gate, &judged),
+                );
+            }
+            Verdict::Pass | Verdict::Warn => {}
+        }
+        let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        let l = self.lock(r.id);
+        let g = l.lock().unwrap_or_else(|e| e.into_inner());
+        let r = &self.still(r)?;
+        let mut p = self.again(r, p, actor, f.as_ref())?;
+        if judged.verdict == Verdict::Warn {
+            warn_checks(&mut p.made.checks, &judged);
+            p.warnings.extend(judged.warnings.iter().cloned());
+        }
         let v = self.commit_locked(
             r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
         )?;
@@ -1946,6 +2115,108 @@ impl Engine {
             summary: p.summary,
             changes: p.changes,
             warnings: p.warnings,
+            held: None,
+        })
+    }
+
+    /// Plan `p` of repository `r` (read under its lock, which is held)
+    /// on its tree as it is now: `p` itself where `r` is still at its
+    /// base; else its changes put again on the current tree
+    /// ([`crate::held::reapply`]: a pointer moved since left as it is,
+    /// said; any other path changed since a conflict), with what it
+    /// makes besides its tree, and checked again.
+    fn again(&self, r: &RepoInfo, p: Plan, actor: Actor<'_>, f: &dyn Format) -> Result<Plan> {
+        let cur = self.current(r)?;
+        if cur.as_ref().map(|v| v.seq) == p.base {
+            return Ok(p);
+        }
+        let pointer = crate::held::pointers(f, &p.changes);
+        let mut left = Vec::new();
+        let (origin, versions) = (p.made.origin.clone(), p.made.versions.clone());
+        let summary = p.summary.clone();
+        let edit = |_: &Cx, e: &mut Edit| {
+            e.set_origin(origin);
+            for (path, entry) in versions {
+                e.add_version(&path, entry);
+            }
+            left = crate::held::reapply(e, &p.changes, &pointer).map_err(|e| match e {
+                Error::Conflict(why) => Error::Conflict(format!(
+                    "{}: {}",
+                    r.name,
+                    why.replace(
+                        "changed since the change was held",
+                        "changed while the upload was checked"
+                    )
+                )),
+                e => e,
+            })?;
+            Ok(summary)
+        };
+        let mut q = self.plan_on(r, cur, actor, edit, None)?;
+        q.warnings.splice(0..0, left);
+        Ok(q)
+    }
+
+    /// Holds change (`base`, `changes`, `items`) of repository `r` back
+    /// for review, made by (`actor`, `origin`, `provenance`), as `gate`
+    /// `judged` it ([`Engine::hold`]): it goes after the repository's
+    /// `held_days`. The outcome says it is held, why first.
+    #[allow(clippy::type_complexity)]
+    fn held_back(
+        &self,
+        r: &RepoInfo,
+        (base, changes, items): (Option<i64>, &[Change], &[(String, String)]),
+        (actor, origin, provenance): (&str, &Origin, Option<&Value>),
+        summary: &str,
+        warnings: &[String],
+        (gate, judged): (&dyn crate::gate::Gate, &crate::gate::Judged),
+    ) -> Result<Outcome> {
+        let expires = now() + crate::gate::held_days(r) * 86_400;
+        let id = self.hold(
+            r.id,
+            base,
+            changes,
+            items,
+            actor,
+            origin,
+            provenance,
+            &judged.verdicts(),
+            summary,
+            Some(expires),
+        )?;
+        gate.held(r, id, actor, judged);
+        let mut said = vec![format!("{HELD_FOR_REVIEW}{}", judged.message)];
+        said.extend(warnings.iter().cloned());
+        Ok(Outcome {
+            version: None,
+            summary: summary.to_string(),
+            changes: changes.to_vec(),
+            warnings: said,
+            held: Some(id),
+        })
+    }
+
+    /// Refuses ([`Error::Conflict`]) `changes` of `r` written through a
+    /// group (`via`) where they take a name the group has from another
+    /// member, as their commit would.
+    fn guarded(
+        &self,
+        r: &RepoInfo,
+        via: &group::Via,
+        changes: &[Change],
+        f: &dyn Format,
+    ) -> Result<()> {
+        let guard = self.guard_of(via, r)?;
+        self.db.write(|tx| {
+            for c in changes {
+                if let Some(e) = &c.new
+                    && let Some(name) = f.package_of(&c.path, e)
+                    && let Some(key) = f.name_key(&name).filter(|k| !k.is_empty())
+                {
+                    guard.check(tx, r.id, &name, &key, f)?;
+                }
+            }
+            Ok::<_, Error>(())
         })
     }
 
