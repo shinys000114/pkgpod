@@ -2138,16 +2138,18 @@ impl Engine {
     /// Plan `p` of repository `r` (read under its lock, which is held)
     /// on its tree as it is now: `p` itself where `r` is still at its
     /// base; else its changes put again on the current tree
-    /// ([`crate::held::reapply`]: a pointer moved since left as it is,
-    /// said; any other path changed since a conflict), with what it
-    /// makes besides its tree, and checked again.
+    /// ([`crate::held::reapply`]: any path but a pointer changed since
+    /// a conflict), with what it makes besides its tree, and checked
+    /// again. A pointer (a tag, a link) moved since is moved again by
+    /// the upload, as one made now moves it: of two uploads checked at
+    /// once, the later moves it last (a held change's release, later and
+    /// by another, leaves it).
     fn again(&self, r: &RepoInfo, p: Plan, actor: Actor<'_>, f: &dyn Format) -> Result<Plan> {
         let cur = self.current(r)?;
         if cur.as_ref().map(|v| v.seq) == p.base {
             return Ok(p);
         }
         let pointer = crate::held::pointers(f, &p.changes);
-        let mut left = Vec::new();
         let (origin, versions) = (p.made.origin.clone(), p.made.versions.clone());
         let summary = p.summary.clone();
         let edit = |_: &Cx, e: &mut Edit| {
@@ -2155,7 +2157,23 @@ impl Engine {
             for (path, entry) in versions {
                 e.add_version(&path, entry);
             }
-            left = crate::held::reapply(e, &p.changes, &pointer).map_err(|e| match e {
+            let mut rest = Vec::with_capacity(p.changes.len());
+            for c in &p.changes {
+                if pointer(&c.path) {
+                    let now = e.get(&c.path)?;
+                    if now != c.old && now != c.new {
+                        match &c.new {
+                            Some(x) => e.put(&c.path, x.clone())?,
+                            None => {
+                                e.remove(&c.path)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                rest.push(c.clone());
+            }
+            crate::held::reapply(e, &rest, &pointer).map_err(|e| match e {
                 Error::Conflict(why) => Error::Conflict(format!(
                     "{}: {}",
                     r.name,
@@ -2168,9 +2186,7 @@ impl Engine {
             })?;
             Ok(summary)
         };
-        let mut q = self.plan_on(r, cur, actor, edit, None)?;
-        q.warnings.splice(0..0, left);
-        Ok(q)
+        self.plan_on(r, cur, actor, edit, None)
     }
 
     /// Holds change (`base`, `changes`, `items`) of repository `r` back

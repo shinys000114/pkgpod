@@ -15,8 +15,10 @@
 //! [`Verdict`] says:
 //!
 //! - pass, or warn: the change is put again on the tree as it is then
-//!   ([`crate::held::reapply`]) and committed, a warning's lines kept
-//!   with the version's checks (under `gate`) and told with it;
+//!   ([`crate::held::reapply`]; a tag or a link moved meanwhile is
+//!   moved again by it, as by an upload made then) and committed, a
+//!   warning's lines kept with the version's checks (under `gate`) and
+//!   told with it;
 //! - quarantine: held back ([`crate::Engine::hold`]) until a repository
 //!   admin releases or rejects it, or it expires after the
 //!   repository's `held_days`;
@@ -435,7 +437,8 @@ mod tests {
     /// The gate is asked with no lock held: a change of the same
     /// repository meanwhile is committed, and the upload is put on what
     /// it made. A path it changed meanwhile refuses the upload; a link
-    /// it moved meanwhile is left as it is, said.
+    /// it moved meanwhile is moved again by it, as an upload made then
+    /// moves it.
     #[test]
     fn gate_checks_with_no_lock_held_and_puts_the_upload_again() {
         let s = Setup::new(json!({}));
@@ -487,12 +490,9 @@ mod tests {
             )
             .unwrap();
         assert!(out.version.is_some());
-        assert_eq!(s.at("latest"), Some(link("other_1")));
+        assert_eq!(s.at("latest"), Some(link("hello_4")));
         assert!(s.at("hello_4").is_some());
-        assert_eq!(
-            out.warnings,
-            ["latest changed since the change was held: left as it is now"]
-        );
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
     /// A hotfix of uploaded files is asked of too: a pass applies it; a
