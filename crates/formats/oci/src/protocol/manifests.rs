@@ -94,7 +94,12 @@ pub(super) async fn get_manifest(
         cx.image.clone(),
         re.to_string(),
     );
-    let found = blocking(move || find_manifest(&*app, &r, &image, &re2)).await;
+    // One a held change that ended unreleased brought alone is not
+    // here, to anyone, until it is pushed again ([`rejected`]).
+    let found = blocking(move || {
+        find_manifest(&*app, &r, &image, &re2).filter(|(d, ..)| !rejected(&*app, &r, d))
+    })
+    .await;
     // Of an upload held for review, by its digest: not pulled until it
     // is released (403, and the held change's id). A push again while
     // it is held ends well, as the first did: who may write is answered
@@ -186,10 +191,11 @@ fn held_unread(app: &dyn Host, e: &pkgpod_engine::Error) -> Response {
 /// repository `r`: one that puts it, or keeps it for the tag it moves
 /// ([`crate::Oci`]'s gate input), where no tag of the current version
 /// reaches it. Such a manifest is not pulled by its digest until the
-/// change is released (once rejected, one a digest push put is served
-/// again, as any is). What a tag reaches is known without a query (as
-/// the version's root is); the rest reads the held changes, and where
-/// they cannot be read, is refused (the answer). Blocks.
+/// change is released (once rejected, one a digest push put is not
+/// here until it is pushed again: [`brought_alone`]). What a tag
+/// reaches is known without a query (as the version's root is); the
+/// rest reads the held changes, and where they cannot be read, is
+/// refused (the answer). Blocks.
 pub(super) fn held_for(
     app: &dyn Host,
     r: &RepoInfo,
@@ -412,6 +418,11 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
                     // nothing: no row.
                     if o.version.is_some() {
                         app.audit_in(&actor, "push", &r, &o.summary);
+                    }
+                    // Pushed again: served again, where a held change's
+                    // end that brought it alone refused it.
+                    if let Err(f) = pushed_again(&*app, &r, &d) {
+                        return Err(oci_err(f.status(), "UNKNOWN", f.to_string()));
                     }
                     Ok(o.held.is_some().then_some(o))
                 }

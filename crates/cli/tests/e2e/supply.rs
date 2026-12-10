@@ -781,6 +781,147 @@ fn oci_held_image_blobs_and_referrers() {
     assert_eq!(listed(&anon_reg), [referrer]);
 }
 
+/// A held image rejected: what it alone brought is not here by its
+/// digest, to a reader or a writer (404, as a blob never pushed): its
+/// config, the layer only it has, the platform manifest pushed by its
+/// digest before the index, and the index. A layer an image a tag names
+/// shares is served. Pushed again, a layer is served again.
+#[test]
+fn oci_rejected_image_is_not_here_by_its_digests() {
+    let s = Server::start();
+    s.mkrepo("src -f oci -s visibility=public");
+    let w = s.mktoken("w --repos src --write");
+    let reg = Reg::of(&s, Some(&w));
+    let anon_reg = Reg::of(&s, None);
+    let ask = |r: &Reg, m: Method, p: &str| seen(r.req(m, p).send().unwrap());
+    let shared = b"shared layer";
+    reg.push_image("src/app", "base", shared);
+    let sl = format!("sha256:{}", sha_of(shared));
+    crate::held::hold_uploads(&s, "src");
+
+    // As docker pushes an index: its platform manifest by its digest
+    // (not checked), then the index by its tag (held).
+    let cfg = reg.blob("src/app", br#"{"held":1}"#);
+    let own = reg.blob("src/app", b"held layer");
+    let m = image_manifest(&cfg, &[(&sl, shared.len()), (&own, 10)], None);
+    let dm = format!("sha256:{}", sha_of(m.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &dm, OCI_M, &m).0, 201);
+    let index_of = |dm: &str, size: usize| {
+        format!(
+            r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"mediaType":"{OCI_M}","digest":"{dm}","size":{size}}}]}}"#
+        )
+    };
+    let index = index_of(&dm, m.len());
+    let di = format!("sha256:{}", sha_of(index.as_bytes()));
+    assert_eq!(reg.manifest("src/app", "1.0", OCI_INDEX, &index).0, 201);
+    let id = crate::held::held_id(&s, "src");
+    let blob = |d: &str| format!("/v2/src/app/blobs/{d}");
+    let manifest = |d: &str| format!("/v2/src/app/manifests/{d}");
+    assert_eq!(ask(&anon_reg, Method::GET, &blob(&cfg)).status, 403);
+    assert_eq!(ask(&anon_reg, Method::GET, &manifest(&dm)).status, 403);
+
+    cli_ok(&s, &format!("held reject src {id}"));
+    for (path, code) in [
+        (blob(&cfg), "BLOB_UNKNOWN"),
+        (blob(&own), "BLOB_UNKNOWN"),
+        (manifest(&dm), "MANIFEST_UNKNOWN"),
+        (manifest(&di), "MANIFEST_UNKNOWN"),
+    ] {
+        for r in [&anon_reg, &reg] {
+            let got = ask(r, Method::GET, &path);
+            assert_eq!(got.status, 404, "{path}: {}", got.body);
+            assert!(got.body.contains(code), "{path}: {}", got.body);
+            assert_eq!(ask(r, Method::HEAD, &path).status, 404, "{path}");
+        }
+    }
+    for path in [blob(&sl), manifest("base")] {
+        assert_eq!(ask(&anon_reg, Method::GET, &path).status, 200, "{path}");
+    }
+
+    // Pushed again by a writer: served again; the rest is not.
+    assert_eq!(reg.blob("src/app", b"held layer"), own);
+    assert_eq!(ask(&anon_reg, Method::GET, &blob(&own)).status, 200);
+    assert_eq!(ask(&anon_reg, Method::GET, &blob(&cfg)).status, 404);
+
+    // Pushed again in an image of another config, held and rejected
+    // again: the layer is not here again, though the first image's
+    // platform manifest, rejected, names it still.
+    let cfg2 = reg.blob("src/app", br#"{"held":2}"#);
+    let m2 = image_manifest(&cfg2, &[(&own, 10)], None);
+    let dm2 = format!("sha256:{}", sha_of(m2.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &dm2, OCI_M, &m2).0, 201);
+    let index2 = index_of(&dm2, m2.len());
+    assert_eq!(reg.manifest("src/app", "1.1", OCI_INDEX, &index2).0, 201);
+    let id2 = crate::held::held_id(&s, "src");
+    cli_ok(&s, &format!("held reject src {id2}"));
+    for path in [blob(&own), blob(&cfg2), manifest(&dm2), manifest(&dm)] {
+        let got = ask(&anon_reg, Method::GET, &path);
+        assert_eq!(got.status, 404, "{path}: {}", got.body);
+    }
+    assert_eq!(ask(&anon_reg, Method::GET, &blob(&sl)).status, 200);
+}
+
+/// A dump carries what a rejected push alone brought: taken in by a
+/// new server on new data, its config, its layer and the platform
+/// manifest pushed by its digest, which the tree names still, answer
+/// 404 by their digest there too; what the tag names is served.
+#[test]
+fn oci_rejected_image_stays_refused_across_a_dump() {
+    let mut s = Server::start();
+    s.mkrepo("src -f oci -s visibility=public");
+    let w = s.mktoken("w --repos src --write");
+    let reg = Reg::of(&s, Some(&w));
+    let shared = b"shared layer";
+    reg.push_image("src/app", "base", shared);
+    let sl = format!("sha256:{}", sha_of(shared));
+    crate::held::hold_uploads(&s, "src");
+    let cfg = reg.blob("src/app", br#"{"held":1}"#);
+    let own = reg.blob("src/app", b"held layer");
+    let m = image_manifest(&cfg, &[(&sl, shared.len()), (&own, 10)], None);
+    let dm = format!("sha256:{}", sha_of(m.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &dm, OCI_M, &m).0, 201);
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"mediaType":"{OCI_M}","digest":"{dm}","size":{}}}]}}"#,
+        m.len()
+    );
+    assert_eq!(reg.manifest("src/app", "1.0", OCI_INDEX, &index).0, 201);
+    let id = crate::held::held_id(&s, "src");
+    cli_ok(&s, &format!("held reject src {id}"));
+    let refused = [
+        format!("/v2/src/app/blobs/{cfg}"),
+        format!("/v2/src/app/blobs/{own}"),
+        format!("/v2/src/app/manifests/{dm}"),
+    ];
+    let served = [
+        format!("/v2/src/app/blobs/{sl}"),
+        "/v2/src/app/manifests/base".to_string(),
+    ];
+    let seen_as = |s: &Server| {
+        let anon = Reg::of(s, None);
+        let st = |p: &String| anon.status(Method::GET, p);
+        let got: Vec<u16> = refused.iter().chain(&served).map(st).collect();
+        assert_eq!(got, [404, 404, 404, 200, 200]);
+    };
+    seen_as(&s);
+
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap(), "--blobs", "copy"]);
+    assert!(ok, "{out}");
+    let cfg = s.dir.path().join("new.toml");
+    let mport = free_port();
+    let listen = format!("127.0.0.1:{mport}");
+    crate::server::write_config(&cfg, &s.dir.path().join("new"), &listen, "log = \"warn\"\n");
+    let (ok, out) = crate::server::admin_of(&cfg, &["import", dump.to_str().unwrap()]);
+    assert!(ok && !out.contains("warning"), "{out}");
+    s.api = format!("http://127.0.0.1:{mport}");
+    s.child = crate::server::serve(&cfg, std::process::Stdio::inherit());
+    s.wait_api();
+    s.wait_listening(s.serve_port, Some("default"));
+    seen_as(&s);
+}
+
 /// Time `t` as `fmt` writes it, in UTC.
 fn utc(t: i64, fmt: &str) -> String {
     jiff::Timestamp::from_second(t)

@@ -96,6 +96,8 @@ pub struct RepoReport {
     pub states: u64,
     pub redactions: u64,
     pub held: u64,
+    /// An OCI registry's digests a rejected push brought alone.
+    pub rejected: u64,
     /// Whether its tree is the one exported (the same root).
     pub same_root: Option<bool>,
 }
@@ -1090,6 +1092,9 @@ fn import_repo(
         &dir.join("states.jsonl"),
         &dir.join("redactions.jsonl"),
     )?;
+    // So is what an OCI registry refuses by its digest, as a rejected
+    // push brought it alone: its tree may name it.
+    out.rejected = rejected(app, &info, &dir.join("rejected.jsonl"))?;
     match kind {
         Kind::Hosted => {
             let f = app.engine.format(&info.format)?.clone();
@@ -1303,6 +1308,50 @@ fn first_seen(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<u64> {
         )?;
         for (name, version, at, since) in &rows {
             st.execute(rusqlite::params![r.id, name, version, at, since])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(rows.len() as u64)
+}
+
+/// Takes in what OCI registry `r` refuses by its digest, as a held
+/// change that ended unreleased brought it alone
+/// ([`pkgpod_oci::protocol::rejected_key`]), the lines of `p` (none if
+/// it is not there, as in a dump an older build made): under `r`'s id,
+/// as they were. How many.
+fn rejected(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<u64> {
+    let mut rows = Vec::new();
+    for l in read_lines(p)? {
+        let d = l
+            .get("sha256")
+            .and_then(Value::as_str)
+            .and_then(|h| h.parse::<Digest>().ok());
+        match (d, l.get("at").and_then(Value::as_i64)) {
+            (Some(d), Some(at)) => rows.push((pkgpod_oci::protocol::rejected_key(&d), at)),
+            _ => {
+                return Err(bad(
+                    p,
+                    format!(
+                        "a line without its sha256 or time: {}",
+                        Value::Object(l.clone())
+                    ),
+                ));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    if r.format != "oci" {
+        return Err(bad(p, format!("{} is no OCI registry", r.name)));
+    }
+    app.db.write(|tx| {
+        let mut st = tx.prepare_cached(
+            "INSERT OR REPLACE INTO format_state (format, repo, key, value, created, expires)
+             VALUES (?1, ?2, ?3, x'', ?4, NULL)",
+        )?;
+        for (key, at) in &rows {
+            st.execute(rusqlite::params![r.format, r.id, key, at])?;
         }
         Ok::<_, Error>(())
     })?;

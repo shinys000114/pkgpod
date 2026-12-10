@@ -41,18 +41,24 @@ fn held_of(app: &App, c: &Caller, repo: &str, id: i64) -> Result<(pkgpod_engine:
 /// transaction that deletes the change's row
 /// ([`pkgpod_engine::held::End`]), so none ends unrecorded and none is
 /// recorded that did not end. What formats keep of it goes with it
-/// ([`crate::protocols::kv::held_ended`]).
+/// ([`crate::protocols::kv::held_ended`]); not released, what it alone
+/// brought to an OCI registry is served no more
+/// ([`crate::protocols::oci::held_ended`]).
 pub(crate) fn end_record(
+    app: &App,
     tx: &Transaction,
-    actor: &str,
-    action: &str,
+    (actor, action): (&str, &str),
     (repo, name): (i64, &str),
     h: &Held,
     detail: &str,
 ) -> pkgpod_engine::Result<()> {
     let now = pkgpod_base::now();
+    let released = action == "held release";
     crate::auth::audit::append(tx, now, actor, action, "repo", name, Some(repo), detail)?;
-    crate::protocols::kv::held_ended(tx, repo, h, action == "held release", now)?;
+    crate::protocols::kv::held_ended(tx, repo, h, released, now)?;
+    if !released {
+        crate::protocols::oci::held_ended(app, tx, repo, h)?;
+    }
     Ok(())
 }
 
@@ -202,7 +208,8 @@ pub(crate) async fn held_release(
         });
         let end = |tx: &Transaction, h: &Held| {
             let detail = format!("held change {id} of {}: {}", h.actor, h.summary);
-            end_record(tx, c.name(), "held release", (r.id, &r.name), h, &detail)
+            let by = (c.name(), "held release");
+            end_record(app, tx, by, (r.id, &r.name), h, &detail)
         };
         let out = app.engine.release(id, by, pointer, via.as_ref(), &end)?;
         let version = out.version.as_ref().map(|v| v.seq);
@@ -244,7 +251,8 @@ pub(crate) async fn held_reject(
             if !reason.is_empty() {
                 detail.push_str(&format!(" (because: {reason})"));
             }
-            end_record(tx, c.name(), "held reject", (r.id, &r.name), h, &detail)
+            let by = (c.name(), "held reject");
+            end_record(app, tx, by, (r.id, &r.name), h, &detail)
         };
         let h = app.engine.reject(id, c.name(), &end)?;
         let told = json!({"id": id, "summary": h.summary, "reason": reason, "actor": c.name()});

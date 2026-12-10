@@ -9,7 +9,9 @@
 //! the time it expires, as the format gave it (none: it does not).
 //! A row past its expiry is not there to the format, and garbage
 //! collection drops it ([`sweep`]). OCI keeps there the blobs uploaded
-//! to a repository, for as long as one nothing names is kept.
+//! to a repository, for as long as one nothing names is kept, and what
+//! a held change that ended unreleased brought alone, which the server
+//! writes as it ends ([`crate::protocols::oci::held_ended`]).
 //!
 //! A format's handle is bound to its repository's format, which the
 //! server takes from the repository: no format names another's state.

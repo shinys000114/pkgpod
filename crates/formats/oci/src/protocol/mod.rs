@@ -14,7 +14,12 @@
 //! it or it was uploaded to it within garbage collection's grace (the
 //! registry's state of the repository, keys `uploads/<hex>`, which the
 //! server keeps in `format_state`, drops once expired and with the
-//! repository), never another repository's by digest. Every manifest
+//! repository), never another repository's by digest. What a held
+//! change that ended unreleased (rejected, or past its time) brought
+//! alone, its manifests (an index's children pushed by digest too),
+//! configs and layers, is served by its digest to no one until it is
+//! pushed again or a tag reaches it (keys `rejected/<hex>`, which the
+//! server writes as the change ends: [`brought_alone`]). Every manifest
 //! pushed is a version.
 //! Upload sessions are kept in memory: a restart loses them, and
 //! clients start the upload again. A session is its repository's while
@@ -38,7 +43,7 @@ use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_base::Digest;
 use pkgpod_base::store::Incoming;
 use pkgpod_engine::cache::CacheRow;
-use pkgpod_engine::tree::Entry;
+use pkgpod_engine::tree::{Change, Entry};
 use pkgpod_engine::{Kind, RepoInfo};
 use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::fetch;
@@ -300,7 +305,8 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<Refs> {
 
 /// The registry's state of repository `r`, which the server keeps: the
 /// blobs uploaded to it (it may serve them before a manifest names
-/// them), each at [`upload_key`].
+/// them), each at [`upload_key`]; what held changes that ended
+/// unreleased brought alone, each at [`rejected_key`].
 fn uploaded<'a>(app: &'a dyn Host, r: &RepoInfo) -> Box<dyn pkgpod_proto::host::Kv + 'a> {
     app.kv(r)
 }
@@ -316,13 +322,18 @@ fn upload_key(d: &Digest) -> String {
 const UPLOAD_KEPT: i64 = pkgpod_engine::GRACE.as_secs() as i64;
 
 /// Records, off the async threads, that blob `d` was uploaded to the
-/// request's repository, for [`UPLOAD_KEPT`]. If that fails (the
-/// repository was deleted meanwhile, say), the reply, in the server's
-/// fixed words: the client is not told the blob is there.
+/// request's repository, for [`UPLOAD_KEPT`], and that it was pushed
+/// again ([`pushed_again`]). If that fails (the repository was deleted
+/// meanwhile, say), the reply, in the server's fixed words: the client
+/// is not told the blob is there.
 async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
-    let (app, r, key) = (cx.app.clone(), cx.r.clone(), upload_key(d));
+    let (app, r, key, d) = (cx.app.clone(), cx.r.clone(), upload_key(d), *d);
     let until = pkgpod_base::now() + UPLOAD_KEPT;
-    let failed = match blocking(move || uploaded(&*app, &r).put(&key, b"", Some(until))).await {
+    let put = move || {
+        uploaded(&*app, &r).put(&key, b"", Some(until))?;
+        pushed_again(&*app, &r, &d)
+    };
+    let failed = match blocking(put).await {
         Some(Ok(())) => return Ok(()),
         Some(Err(f)) => f,
         None => pkgpod_proto::Failed::default(),
@@ -330,17 +341,125 @@ async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
     Err(oci_err(failed.status(), "UNKNOWN", failed.to_string()))
 }
 
+/// Where the registry's state records that `d` (a manifest, a config,
+/// a layer) was brought alone by a held change that ended unreleased
+/// ([`brought_alone`]): kept until it is pushed again, or the
+/// repository goes.
+pub fn rejected_key(d: &Digest) -> String {
+    format!("rejected/{}", d.hex())
+}
+
+/// The digest at whose [`rejected_key`] `key` is, if it is one.
+pub fn rejected_of(key: &str) -> Option<Digest> {
+    key.strip_prefix("rejected/")?.parse().ok()
+}
+
+/// The manifests `changes` put (or keep), each with its path and what
+/// it names.
+fn manifests_of(changes: &[Change]) -> impl Iterator<Item = (&str, Digest, Parsed)> {
+    changes
+        .iter()
+        .filter_map(|c| match (&c.new, crate::split_path(&c.path)) {
+            (Some(Entry::Blob { sha256, meta, .. }), Some((_, crate::MANIFESTS, _))) => {
+                Some((c.path.as_str(), *sha256, Parsed::from_meta(meta)))
+            }
+            _ => None,
+        })
+}
+
+/// What a held change of `changes`, ended unreleased (rejected, or past
+/// its time), alone brought to its repository, whose current tree's
+/// leaves are `leaves`, whose other held changes put `others` and which
+/// refuses `rejected` already: the manifests it put or kept (an index's
+/// children a digest push put before it) and their configs and layers,
+/// but what a manifest of the tree not its own names (itself, its
+/// blobs, an index's children; one refused already names nothing),
+/// what a tag reaches, and what another held change brings (refused as
+/// held while that one is). The registry serves none of it by its
+/// digest, to anyone, until it is pushed again or a tag reaches it
+/// ([`rejected_key`]): a config may hold a secret.
+pub fn brought_alone(
+    changes: &[Change],
+    leaves: &[(String, Entry)],
+    others: &[&[Change]],
+    rejected: &HashSet<Digest>,
+) -> BTreeSet<Digest> {
+    let mut out = BTreeSet::new();
+    let mut own = HashSet::new();
+    for (path, d, p) in manifests_of(changes) {
+        own.insert(path);
+        out.insert(d);
+        out.extend(p.blobs);
+    }
+    let mut kept = HashSet::new();
+    for (path, e) in leaves {
+        if let (Entry::Blob { sha256, meta, .. }, Some((_, crate::MANIFESTS, _))) =
+            (e, crate::split_path(path))
+            && !own.contains(path.as_str())
+            && !rejected.contains(sha256)
+        {
+            let p = Parsed::from_meta(meta);
+            kept.insert(*sha256);
+            kept.extend(p.blobs);
+            kept.extend(p.children);
+        }
+    }
+    let im = Images::of(leaves);
+    for (image, ms) in &im.manifests {
+        for d in im.reachable(image) {
+            kept.insert(d);
+            if let Some(p) = ms.get(&d) {
+                kept.extend(p.blobs.iter().copied());
+            }
+        }
+    }
+    for (_, d, p) in others.iter().flat_map(|o| manifests_of(o)) {
+        kept.insert(d);
+        kept.extend(p.blobs);
+    }
+    out.retain(|d| !kept.contains(d));
+    out
+}
+
+/// Whether `d` of repository `r` is refused by its digest as unknown: a
+/// held change that ended unreleased brought it alone
+/// ([`brought_alone`]), no tag reaches it, and it was not pushed again
+/// since.
+fn rejected(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
+    !referenced(app, r).tagged.contains(d) && uploaded(app, r).has(&rejected_key(d))
+}
+
+/// Ends what `d` of `r` was refused for as a held change's end brought
+/// it alone ([`rejected_key`]): it was pushed again. Where that cannot
+/// be written, the server's failure (logged), and `d` stays refused.
+fn pushed_again(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Result<(), pkgpod_proto::Failed> {
+    let (kv, key) = (uploaded(app, r), rejected_key(d));
+    match kv.has(&key) {
+        true => kv.delete(&key),
+        false => Ok(()),
+    }
+}
+
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to
-/// it (recorded, not expired), and in its store, not marked damaged?
-/// One a check marked damaged is not here (a HEAD of it answers 404),
-/// so a push sends it again, which replaces it; nor is it mounted from,
-/// nor taken as there for a manifest pushed meanwhile.
+/// it (recorded, not expired), not refused as a held change's end
+/// brought it alone ([`rejected`]), and in its store, not marked
+/// damaged? One a check marked damaged, or a rejected one, is not here
+/// (a HEAD of it answers 404), so a push sends it again, which replaces
+/// it; nor is it mounted from, nor taken as there for a manifest pushed
+/// meanwhile.
 fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
     let store = r.store();
     if !store.has(d) || store.damaged(d) {
         return false;
     }
-    referenced(app, r).all.contains(d) || uploaded(app, r).has(&upload_key(d))
+    let refs = referenced(app, r);
+    if refs.tagged.contains(d) {
+        return true;
+    }
+    if uploaded(app, r).has(&rejected_key(d)) {
+        return false;
+    }
+    refs.all.contains(d) || uploaded(app, r).has(&upload_key(d))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -684,5 +803,93 @@ mod tests {
         assert_eq!(gate(r, false), Some((403, None, "DENIED".into())));
         assert_eq!(gate(r, true), unauthorized);
         assert!(gate(w, false).is_none());
+    }
+
+    /// What a held change that ended unreleased brought alone: the
+    /// manifests it put or kept and their configs and layers, but what
+    /// a manifest of the tree not its own names (another image's copy
+    /// of one of its manifests, an untagged one pushed by digest), what
+    /// a tag reaches, and what another held change brings.
+    #[test]
+    fn rights_a_rejected_change_brought_alone_what_nothing_else_names() {
+        let d = |c: &str| Digest::of(c.as_bytes());
+        let image = |cfg: &str, layers: &[&str]| Parsed {
+            media_type: crate::OCI_MANIFEST.into(),
+            blobs: std::iter::once(cfg)
+                .chain(layers.iter().copied())
+                .map(d)
+                .collect(),
+            ..Parsed::default()
+        };
+        let leaf = |at: &str, m: &str, p: &Parsed| {
+            let dg = d(m);
+            (crate::manifest_path(at, &dg), Entry::blob(dg, 1, p.meta()))
+        };
+        let put = |at: &str, m: &str, p: &Parsed| {
+            let (path, e) = leaf(at, m, p);
+            Change {
+                path,
+                old: None,
+                new: Some(e),
+            }
+        };
+        let (a, b) = (image("ca", &["l1", "l2"]), image("cb", &["l3"]));
+        let index = Parsed {
+            media_type: crate::OCI_INDEX.into(),
+            children: vec![d("a"), d("b")],
+            ..Parsed::default()
+        };
+        // app:multi, held: index i of a and b, which a digest push put
+        // in the tree, kept by it.
+        let changes = vec![
+            put("app", "i", &index),
+            put("app", "a", &a),
+            put("app", "b", &b),
+            Change {
+                path: crate::tag_path("app", "multi"),
+                old: None,
+                new: Some(Entry::Ref {
+                    target: crate::manifest_path("app", &d("i")),
+                }),
+            },
+        ];
+        let mut leaves = vec![leaf("app", "a", &a), leaf("app", "b", &b)];
+        let alone = |leaves: &[(String, Entry)], others: &[&[Change]], gone: &[&str]| {
+            let gone: HashSet<Digest> = gone.iter().map(|n| d(n)).collect();
+            let got = brought_alone(&changes, leaves, others, &gone);
+            let mut names: Vec<&str> = ["i", "a", "b", "ca", "cb", "l1", "l2", "l3"]
+                .into_iter()
+                .filter(|n| got.contains(&d(n)))
+                .collect();
+            names.sort();
+            assert_eq!(got.len(), names.len(), "{got:?}");
+            names
+        };
+        assert_eq!(
+            alone(&leaves, &[], &[]),
+            ["a", "b", "ca", "cb", "i", "l1", "l2", "l3"]
+        );
+        // app:1.0 names t (layer l2); x, untagged, has l3; image other
+        // has b too; another held change brings l1.
+        let t = image("ct", &["l2"]);
+        leaves.push(leaf("app", "t", &t));
+        leaves.push((
+            crate::tag_path("app", "1.0"),
+            Entry::Ref {
+                target: crate::manifest_path("app", &d("t")),
+            },
+        ));
+        leaves.push(leaf("app", "x", &image("cx", &["l3"])));
+        let held = [put("app", "h", &image("ch", &["l1"]))];
+        let all = ["a", "b", "ca", "cb", "i"];
+        assert_eq!(alone(&leaves, &[&held], &[]), all);
+        // x refused already (an earlier rejected push's, l3 pushed again
+        // since): it keeps nothing, and l3 is this one's alone again; t,
+        // refused too, is still what its tag reaches.
+        let refused = ["a", "b", "ca", "cb", "i", "l3"];
+        assert_eq!(alone(&leaves, &[&held], &["x"]), refused);
+        assert_eq!(alone(&leaves, &[&held], &["x", "t"]), refused);
+        leaves.push(leaf("other", "b", &b));
+        assert_eq!(alone(&leaves, &[&held], &["x"]), ["a", "ca", "i"]);
     }
 }

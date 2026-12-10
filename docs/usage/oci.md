@@ -117,9 +117,12 @@ not move until a repository admin releases it: a pull by the tag gets
 what the tag named before (or 404 for a new tag), and one by the digest
 of a manifest only held changes name is refused (403, `held for
 review` and the id; a HEAD answers 404) to whoever may not write the
-repository. Rejected, the held manifests are left to `prune` and
-garbage collection; a child pushed by its digest is served by its
-digest again, as any manifest pushed so is.
+repository. Rejected, or past its `held_days`, what it alone brought
+(its manifests, a child pushed by its digest before it, their configs
+and layers) is answered 404 by its digest to everyone, as if it was
+never pushed, until it is pushed again; a config or a layer that an
+image a tag names shares is served. The manifests are left to `prune`
+and garbage collection.
 
 ## Operations
 

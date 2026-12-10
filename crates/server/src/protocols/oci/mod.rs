@@ -113,6 +113,63 @@ impl Serving {
     }
 }
 
+/// Records, in `tx` (the transaction that ends it), what held change
+/// `h` of repository `repo` (by id), ended unreleased (rejected, or
+/// past its time), alone brought to it, where it is an OCI registry
+/// ([`pkgpod_oci::protocol::brought_alone`], as its tree and its other
+/// held changes are now, which its lock keeps): none of it is served by
+/// its digest until it is pushed again. Another format's: nothing.
+/// Where what it reads cannot be read, an error, which undoes the end.
+pub(crate) fn held_ended(
+    app: &App,
+    tx: &rusqlite::Transaction,
+    repo: i64,
+    h: &pkgpod_engine::held::Held,
+) -> pkgpod_engine::Result<()> {
+    use pkgpod_oci::protocol::{brought_alone, rejected_key, rejected_of};
+    use rusqlite::OptionalExtension;
+    let found: Option<(String, String)> = tx
+        .query_row(
+            "SELECT name, format FROM repos WHERE id = ?1",
+            [repo],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((name, "oci")) = found.as_ref().map(|(n, f)| (n, f.as_str())) else {
+        return Ok(());
+    };
+    let r = app.engine.repo(name)?;
+    let leaves = match app.engine.current(&r)? {
+        Some(v) => app.engine.objects().walk(&v.root, "")?,
+        None => Vec::new(),
+    };
+    // Read as committed: its own row, deleted in `tx`, is still there.
+    let others = app.engine.held_changes(repo)?;
+    let others: Vec<&[pkgpod_engine::Change]> = others
+        .iter()
+        .filter(|o| o.id != h.id)
+        .map(|o| o.changes.as_slice())
+        .collect();
+    // What it refuses already: a manifest of those names nothing served.
+    let rejected: std::collections::HashSet<pkgpod_base::Digest> = tx
+        .prepare_cached(
+            "SELECT key FROM format_state
+             WHERE repo = ?1 AND format = 'oci' AND key LIKE 'rejected/%'",
+        )?
+        .query_map([repo], |r| r.get::<_, String>(0))?
+        .filter_map(|k| rejected_of(&k.ok()?))
+        .collect();
+    let mut put = tx.prepare_cached(
+        "INSERT OR REPLACE INTO format_state (format, repo, key, value, created, expires)
+         VALUES ('oci', ?1, ?2, x'', ?3, NULL)",
+    )?;
+    let now = pkgpod_base::now();
+    for d in brought_alone(&h.changes, &leaves, &others, &rejected) {
+        put.execute(rusqlite::params![repo, rejected_key(&d), now])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -1080,9 +1137,11 @@ mod tests {
     /// whether only the held change has it or a digest push put it in
     /// the tree (an index's child, which the held change keeps); a
     /// writer is answered as if it were not held; one a served tag
-    /// reaches is served. Released,
-    /// the tag names the image; rejected, the children a digest push put
-    /// are served again by their digest, as any such is.
+    /// reaches is served. Released, the tag names the image. Rejected,
+    /// what it alone brought is not here by its digest, to anyone (the
+    /// children a digest push put and their configs, a GET and a HEAD
+    /// alike), until it is pushed again; a config a served tag reaches
+    /// is served.
     #[tokio::test]
     async fn oci_held_push_by_tag_is_201_and_waits_for_its_release() {
         use crate::serving::proxy::tests::app;
@@ -1278,11 +1337,136 @@ mod tests {
         assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
         assert_eq!(get("app/manifests/latest".into()).await.0, 404);
 
-        // Rejected: the index goes; the children a digest push put are
-        // served again by their digest.
-        app.engine.reject(id2, "admin", &unrecorded).unwrap();
-        assert_eq!(get(format!("app/manifests/{di}")).await.0, 404);
-        assert_eq!(get(format!("app/manifests/{child}")).await.0, 200);
-        assert_eq!(get(format!("app/manifests/{dc}")).await.0, 200);
+        // Rejected, as an admin does: the index goes, and the children
+        // a digest push put and the clean config are not here, to a
+        // reader or a writer; the secret config, which the released tag
+        // reaches, is served.
+        let at = axum::extract::Path(("imgs".to_string(), id2));
+        let (st, me) = (
+            axum::extract::State(app.clone()),
+            crate::api::Who(admin.clone()),
+        );
+        let said = crate::api::held::held_reject(st, me, at, Default::default()).await;
+        assert_eq!(said.unwrap().0["rejected"], id2);
+        let blob = |d: &str| format!("app/blobs/{d}");
+        let gone = [
+            (format!("app/manifests/{di}"), "MANIFEST_UNKNOWN"),
+            (format!("app/manifests/{child}"), "MANIFEST_UNKNOWN"),
+            (format!("app/manifests/{dc}"), "MANIFEST_UNKNOWN"),
+            (blob(&cfgs[1]), "BLOB_UNKNOWN"),
+            (blob(&dc), "BLOB_UNKNOWN"),
+        ];
+        for (rest, code) in &gone {
+            for (by, m) in [(None, http::Method::GET), (who, http::Method::GET)] {
+                let got = imgs(&app, by, m, rest, (b"", "")).await;
+                assert_eq!((got.0, got.2.as_str()), (404, *code), "{rest}");
+            }
+            let head = imgs(&app, None, http::Method::HEAD, rest, (b"", "")).await;
+            assert_eq!(head.0, 404, "{rest}");
+        }
+        assert_eq!(get(blob(&cfgs[0])).await.0, 200);
+        assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
+
+        // Pushed again: served again, the rest still not.
+        let c = config("HELLO=1");
+        let at = format!("app/blobs/uploads?digest={}", cfgs[1]);
+        let up = imgs(&app, who, http::Method::POST, &at, (c.as_bytes(), "")).await;
+        assert_eq!(up.0, 201, "{up:?}");
+        assert_eq!(get(blob(&cfgs[1])).await.0, 200);
+        let rest = format!("app/manifests/{dc}");
+        assert_eq!(get(rest.clone()).await.0, 404);
+        let put = imgs(
+            &app,
+            who,
+            http::Method::PUT,
+            &rest,
+            (clean.as_bytes(), mt.0),
+        )
+        .await;
+        assert_eq!(put.0, 201, "{put:?}");
+        assert_eq!(get(rest).await.0, 200);
+        assert_eq!(get(format!("app/manifests/{child}")).await.0, 404);
+    }
+
+    /// A held push past its time goes as a rejected one does: its
+    /// config and the layer only it has are not here by their digest,
+    /// to anyone; a layer an image a tag names shares is served.
+    #[tokio::test]
+    async fn oci_an_expired_held_push_is_not_here_by_its_digests() {
+        use crate::serving::proxy::tests::app;
+        let (_d, app) = app();
+        let n = pkgpod_engine::NewRepo {
+            name: "imgs".into(),
+            format: "oci".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: serde_json::json!({"visibility": "public"}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let admin = crate::api::held::tests::admin();
+        let who = Some(&admin);
+        let up = |body: Vec<u8>| {
+            let app = app.clone();
+            async move {
+                let at = format!("app/blobs/uploads?digest={}", digest(&body));
+                let up = imgs(&app, who, http::Method::POST, &at, (&body, "")).await;
+                assert_eq!(up.0, 201, "{up:?}");
+                digest(&body)
+            }
+        };
+        let manifest = |cfg: &str, layers: &[&str]| {
+            let ls: Vec<String> = layers
+                .iter()
+                .map(|l| format!(r#"{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{l}","size":1}}"#))
+                .collect();
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"{}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{cfg}","size":2}},"layers":[{}]}}"#,
+                pkgpod_oci::OCI_MANIFEST,
+                ls.join(",")
+            )
+        };
+        let put = |tag: &'static str, body: String| {
+            let app = app.clone();
+            async move {
+                let at = format!("app/manifests/{tag}");
+                let mt = pkgpod_oci::OCI_MANIFEST;
+                imgs(&app, who, http::Method::PUT, &at, (body.as_bytes(), mt)).await
+            }
+        };
+        let (shared, base_cfg) = (up(b"shared layer".to_vec()).await, up(b"{}".to_vec()).await);
+        let base = put("base", manifest(&base_cfg, &[&shared])).await;
+        assert!(base.1.get("x-pkgpod-held").is_none(), "{base:?}");
+        // A GitLab token's shape, made of parts: the scanner holds it.
+        let token = format!("{}{}", ["gl", "pat", "-"].concat(), "x1-_".repeat(5));
+        let secret = format!(r#"{{"os":"linux","config":{{"Env":["TOKEN={token}"]}}}}"#);
+        let (cfg, own) = (
+            up(secret.into_bytes()).await,
+            up(b"own layer".to_vec()).await,
+        );
+        let held = manifest(&cfg, &[&shared, &own]);
+        let dm = digest(held.as_bytes());
+        let got = put("1.0", held).await;
+        assert!(got.1.get("x-pkgpod-held").is_some(), "{got:?}");
+
+        let later = pkgpod_base::now() + 15 * 86_400;
+        assert_eq!(
+            crate::ops::held_expiry::expire(&app, later).unwrap().len(),
+            1
+        );
+        let at = |d: &str| format!("app/blobs/{d}");
+        for (rest, st) in [
+            (at(&cfg), 404),
+            (at(&own), 404),
+            (format!("app/manifests/{dm}"), 404),
+            (at(&shared), 200),
+            (at(&base_cfg), 200),
+        ] {
+            for by in [None, who] {
+                let got = imgs(&app, by, http::Method::GET, &rest, (b"", "")).await;
+                assert_eq!(got.0, st, "{rest}: {got:?}");
+            }
+        }
     }
 }

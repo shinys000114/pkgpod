@@ -68,6 +68,10 @@
 //!                           any: name, version, state, reason, actor, at
 //! repos/<name>/redactions.jsonl its blobs not served, when any: sha256,
 //!                           reason, actor, at
+//! repos/<name>/rejected.jsonl an OCI registry's manifests and blobs not
+//!                           served by their digest, as held changes
+//!                           that ended unreleased brought them alone,
+//!                           when any: sha256, at
 //! repos/<name>/held.jsonl   its held changes, when any: id, base,
 //!                           changes, items, actor, origin, provenance,
 //!                           verdicts, summary, created, expires, and
@@ -163,6 +167,8 @@ pub struct ExportReport {
     pub states: u64,
     pub redactions: u64,
     pub held: u64,
+    /// An OCI registry's digests a rejected push brought alone.
+    pub rejected: u64,
     /// Blobs named (once per storage), and their bytes.
     pub blobs: u64,
     pub bytes: u64,
@@ -400,7 +406,9 @@ pub const LEFT_OUT: &[&str] = &[
     "schema",
     "sessions",
     "jobs",
-    // But what a format keeps of a held change, carried with it.
+    // But what a format keeps of a held change, carried with it, and
+    // what an OCI registry refuses as a rejected push brought it alone
+    // (rejected.jsonl).
     "format_state",
     "webhook_deliveries",
     "publish_tokens",
@@ -989,6 +997,25 @@ pub fn export(
             &dir.join("redactions.jsonl"),
             &mut |_| Ok(()),
         )?;
+        // What an OCI registry refuses by its digest, as a held change
+        // that ended unreleased brought it alone: its tree may name it
+        // still (an index's child pushed by its digest).
+        rep.rejected += lines_of(
+            &c,
+            "SELECT key, created AS at FROM format_state
+             WHERE repo = ?1 AND format = 'oci' AND key LIKE 'rejected/%' ORDER BY key",
+            r.id,
+            &dir.join("rejected.jsonl"),
+            &mut |m| {
+                let key = m.remove("key").unwrap_or_default();
+                let d = key
+                    .as_str()
+                    .and_then(pkgpod_oci::protocol::rejected_of)
+                    .ok_or_else(|| Error::Invalid(format!("{}: state {key}", r.name)))?;
+                m.insert("sha256".into(), Value::String(d.hex()));
+                Ok(())
+            },
+        )?;
         // Its held changes, and the blobs they put (with what those
         // reference), which no version may name; with what its format
         // keeps of each (galaxy: the task of its import), at its key
@@ -1039,10 +1066,10 @@ pub fn export(
         "{} repositories written ({} tree entries, {} cache rows, {} names held, {} file versions)",
         rep.repos, rep.entries, rep.cache_rows, rep.names, rep.history
     ));
-    if rep.first_seen + rep.states + rep.redactions + rep.held > 0 {
+    if rep.first_seen + rep.states + rep.redactions + rep.held + rep.rejected > 0 {
         log(&format!(
-            "{} versions first seen, {} states, {} redactions, {} held changes written",
-            rep.first_seen, rep.states, rep.redactions, rep.held
+            "{} versions first seen, {} states, {} redactions, {} held changes, {} rejected digests written",
+            rep.first_seen, rep.states, rep.redactions, rep.held, rep.rejected
         ));
     }
     drop(c);
@@ -1145,6 +1172,7 @@ pub fn export(
                 "states": rep.states,
                 "redactions": rep.redactions,
                 "held": rep.held,
+                "rejected": rep.rejected,
                 "blobs": rep.blobs,
                 "bytes": rep.bytes,
             },
