@@ -774,8 +774,9 @@ enum AdminCmd {
     Export {
         /// A new or empty directory (mode 0700).
         to: PathBuf,
-        /// The blobs named: none (found in the stores at import), link
-        /// (hard links, same filesystem only) or copy.
+        /// The blobs named: none (the default: the import takes them from
+        /// this server's stores, which it is given with --blobs-from),
+        /// link (hard links, same filesystem only) or copy.
         #[arg(long, default_value = "none", value_parser = ["none", "link", "copy"])]
         blobs: String,
         /// API tokens (their hashes) too.
@@ -805,7 +806,9 @@ enum AdminCmd {
         from: PathBuf,
         /// A store directory (a storage's store/) to take blobs from that
         /// the dump does not hold (hard links where they can be); may be
-        /// given more than once.
+        /// given more than once. A dump made with --blobs none (export's
+        /// default) holds no blobs: name the old server's stores here
+        /// (<old data directory>/storages/main/store, and others').
         #[arg(long = "blobs-from", value_name = "DIR")]
         blobs_from: Vec<PathBuf>,
         /// A storage somewhere else than the dump says (the storage main
@@ -1195,6 +1198,12 @@ fn import(
         return Err(client::CliError::usage(format!(
             "{}: not a whole dump (no DUMP.json)",
             from.display()
+        )));
+    }
+    if let Some(b) = blobs_from.iter().find(|b| !b.is_dir()) {
+        return Err(client::CliError::usage(format!(
+            "--blobs-from {}: not a directory (a storage's store/)",
+            b.display()
         )));
     }
     let mut opt = dump::ImportOptions {

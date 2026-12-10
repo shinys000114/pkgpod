@@ -1184,7 +1184,9 @@ stops the export, below), a mirror's versions and labels (of one that
 keeps its syncs: its tree is served again where it is, and its next
 sync makes a version), uploads under way
 and what formats keep of their repositories outside their versions
-(OCI's record of blobs uploaded before a manifest names them), webhook
+(OCI's record of blobs uploaded before a manifest names them; what one
+keeps of a change held for review, as the galaxy import task that
+tells how it ended, goes with the change), webhook
 deliveries, proxies' upstream secrets and the key they are sealed
 with, and the server's own markers (that it made its default
 listener, that someone logged in to the console, the day it began
@@ -1202,7 +1204,10 @@ which lists each as a warning (`<repo>: protected label <name> is on
 version <n>, not the current one`). A protected label on the current
 version comes along, protected.
 
-`--blobs none` (the default) writes no blob: they stay in the stores.
+`--blobs none` (the default) writes no blob: they stay in the stores,
+and the import needs them (`--blobs-from` each store, as below; a
+repository whose blobs it finds nowhere is not taken in, and says
+`this dump holds no blobs ...`).
 `--blobs link` hard-links them in (refused across filesystems, never a
 silent copy) and `--blobs copy` copies them. Either way every blob the
 dump names is checked to be in its storage, whole; the missing ones,

@@ -279,7 +279,8 @@ impl std::fmt::Display for Failed {
 /// gone, a put fails and nothing is held, even if a repository of the
 /// same name is made meanwhile (that one starts with none). So no
 /// format drops anything itself. `pkgpod admin export` does not carry
-/// it: keep there only what may be lost.
+/// it: keep there only what may be lost. One key is the server's to
+/// keep too: what a format keeps of a held change, at [`held_key`].
 pub trait Kv {
     /// The value at `key`, if the repository holds it and it has not
     /// expired (none if it cannot be read, or the repository is
@@ -298,6 +299,15 @@ pub trait Kv {
     /// Drops `key`, if it is held; [`Failed`] as for [`Kv::put`] if it
     /// could not be. Blocks.
     fn delete(&self, key: &str) -> Result<(), Failed>;
+}
+
+/// The key of what a format keeps of held change `id` ([`Kv`]): put
+/// with no expiry as the change is held, it goes with the change's end
+/// (at once where it was released; else a while after, to tell how it
+/// ended: [`Host::held_end`]), and a dump carries it with the change
+/// while it is held.
+pub fn held_key(id: i64) -> String {
+    format!("held/{id}")
 }
 
 #[cfg(test)]

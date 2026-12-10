@@ -361,9 +361,26 @@ impl Setting {
     /// A count's value: as stored when this build reads it so, else its
     /// default (0 for a setting of another kind).
     pub fn count(&self, db: &Db) -> i64 {
+        self.count_of(self.stored(db))
+    }
+
+    /// [`Setting::count`] as read in `c` (a transaction's, say).
+    pub fn count_read_in(&self, c: &rusqlite::Connection) -> i64 {
+        use rusqlite::OptionalExtension;
+        let stored = c
+            .query_row(
+                "SELECT value FROM settings WHERE name = ?1",
+                [self.name],
+                |r| r.get(0),
+            )
+            .optional();
+        self.count_of(stored.ok().flatten())
+    }
+
+    /// A count's value, `stored` as it is.
+    fn count_of(&self, stored: Option<String>) -> i64 {
         match self.kind {
-            Kind::Count { default, max, .. } => self
-                .stored(db)
+            Kind::Count { default, max, .. } => stored
                 .and_then(|v| v.parse().ok())
                 .filter(|n| (0..=max).contains(n))
                 .unwrap_or(default),

@@ -19,6 +19,11 @@
 //! repository its request found: a put that comes after that one was
 //! deleted (an upload begun before) lands nowhere, though one of the
 //! same name was made meanwhile.
+//!
+//! What a format keeps of a held change (galaxy: its import task's
+//! artifact), at [`pkgpod_proto::host::held_key`], goes with the
+//! change's end ([`held_ended`]), and a dump carries it with the change
+//! while it is held.
 
 use pkgpod_proto::Failed;
 use pkgpod_proto::host::Kv;
@@ -148,6 +153,43 @@ pub(crate) fn sweep(app: &App) -> usize {
             tracing::error!("dropping the formats' expired state: {e}");
             0
         })
+}
+
+/// What formats keep of held change `h` of repository `repo` as it
+/// ends at `now`, in `tx` (the transaction that ends it): dropped where
+/// it was `released` (its upload is published: nothing to tell);
+/// rejected or expired, kept to tell how it ended for as long as the
+/// audit row that says so ([`pkgpod_proto::host::Host::held_end`]) is
+/// kept, `audit_days`, or, where audit rows are kept for good (0, the
+/// default), for as long as the change was held (its `held_days`).
+pub(crate) fn held_ended(
+    tx: &rusqlite::Transaction,
+    repo: i64,
+    h: &pkgpod_engine::held::Held,
+    released: bool,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let key = pkgpod_proto::host::held_key(h.id);
+    if released {
+        tx.execute(
+            "DELETE FROM format_state WHERE repo = ?1 AND key = ?2",
+            params![repo, key],
+        )?;
+        return Ok(());
+    }
+    let kept = match crate::ops::settings::AUDIT_DAYS.count_read_in(tx) {
+        0 => h
+            .expires
+            .map(|t| t - h.created)
+            .filter(|s| *s > 0)
+            .unwrap_or(14 * 86_400),
+        days => days * 86_400,
+    };
+    tx.execute(
+        "UPDATE format_state SET expires = ?3 WHERE repo = ?1 AND key = ?2",
+        params![repo, key, now + kept],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

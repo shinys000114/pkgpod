@@ -285,3 +285,75 @@ fn galaxy_import_of_a_rejected_upload_fails() {
         "{t}"
     );
 }
+
+/// The task of an import held for review goes with its held change
+/// into a dump: taken in by another server, the change rejected there,
+/// the task says it was rejected, and why, as it would have before.
+#[test]
+fn galaxy_task_of_a_held_import_survives_a_dump() {
+    if !have("tar") {
+        return;
+    }
+    let mut s = Server::start();
+    let tok = repo_token(&s, "ans -f galaxy");
+    crate::held::hold_uploads(&s, "ans");
+    let d = s.dir.path().join("galaxydump");
+    let manifest =
+        r#"{"collection_info": {"namespace": "acme", "name": "hello", "version": "1.0.0"}}"#;
+    write_files(&d, &[("MANIFEST.json", manifest)]);
+    let data = tar_gz(&d, &["MANIFEST.json"]);
+    use reqwest::blocking::multipart::{Form, Part};
+    let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
+    let r = reqwest::blocking::Client::new()
+        .post(s.url("/ans/api/v3/artifacts/collections/"))
+        .basic_auth("token", Some(&tok))
+        .multipart(form)
+        .send()
+        .unwrap();
+    let (st, body) = (r.status().as_u16(), r.text().unwrap());
+    assert_eq!(st, 202, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let task = v["task"].as_str().unwrap().to_string();
+    let id = crate::held::held_id(&s, "ans");
+
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap(), "--blobs", "copy"]);
+    assert!(ok, "{out}");
+    let cfg = s.dir.path().join("new.toml");
+    let mport = free_port();
+    let listen = format!("127.0.0.1:{mport}");
+    crate::server::write_config(&cfg, &s.dir.path().join("new"), &listen, "log = \"warn\"\n");
+    let (ok, out) = crate::server::admin_of(&cfg, &["import", dump.to_str().unwrap()]);
+    assert!(ok && !out.contains("warning"), "{out}");
+    s.api = format!("http://127.0.0.1:{mport}");
+    s.child = crate::server::serve(&cfg, std::process::Stdio::inherit());
+    s.wait_api();
+    s.wait_listening(s.serve_port, Some("default"));
+    let pw = admin_password(&s);
+    s.cli_in(
+        &["login", "-u", "admin", "--admin", "--password-stdin"],
+        &pw,
+    )
+    .unwrap();
+
+    let read = || {
+        let r = send_as(reqwest::Method::GET, &task, Who::Pw("admin", &pw), "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    assert_eq!(read()["state"], "held");
+    s.cli(&["held", "reject", "ans", &id, "--reason", "holds a key"])
+        .unwrap();
+    let t = read();
+    assert_eq!(
+        (&t["state"], &t["error"]["code"]),
+        (&"failed".into(), &"rejected".into()),
+        "{t}"
+    );
+    assert_eq!(
+        t["error"]["description"],
+        format!("held change {id} was rejected by admin: holds a key")
+    );
+}

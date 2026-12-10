@@ -36,19 +36,23 @@ fn held_of(app: &App, c: &Caller, repo: &str, id: i64) -> Result<(pkgpod_engine:
     Ok((r, h))
 }
 
-/// Writes the audit row of how a held change of repository `repo` (its
-/// id and name) ended, `action` by `actor`, in `tx`: the transaction
-/// that deletes the change's row ([`pkgpod_engine::held::End`]), so
-/// none ends unrecorded and none is recorded that did not end.
+/// Writes the audit row of how held change `h` of repository `repo`
+/// (its id and name) ended, `action` by `actor`, in `tx`: the
+/// transaction that deletes the change's row
+/// ([`pkgpod_engine::held::End`]), so none ends unrecorded and none is
+/// recorded that did not end. What formats keep of it goes with it
+/// ([`crate::protocols::kv::held_ended`]).
 pub(crate) fn end_record(
     tx: &Transaction,
     actor: &str,
     action: &str,
     (repo, name): (i64, &str),
+    h: &Held,
     detail: &str,
 ) -> pkgpod_engine::Result<()> {
     let now = pkgpod_base::now();
     crate::auth::audit::append(tx, now, actor, action, "repo", name, Some(repo), detail)?;
+    crate::protocols::kv::held_ended(tx, repo, h, action == "held release", now)?;
     Ok(())
 }
 
@@ -198,7 +202,7 @@ pub(crate) async fn held_release(
         });
         let end = |tx: &Transaction, h: &Held| {
             let detail = format!("held change {id} of {}: {}", h.actor, h.summary);
-            end_record(tx, c.name(), "held release", (r.id, &r.name), &detail)
+            end_record(tx, c.name(), "held release", (r.id, &r.name), h, &detail)
         };
         let out = app.engine.release(id, by, pointer, via.as_ref(), &end)?;
         let version = out.version.as_ref().map(|v| v.seq);
@@ -240,7 +244,7 @@ pub(crate) async fn held_reject(
             if !reason.is_empty() {
                 detail.push_str(&format!(" (because: {reason})"));
             }
-            end_record(tx, c.name(), "held reject", (r.id, &r.name), &detail)
+            end_record(tx, c.name(), "held reject", (r.id, &r.name), h, &detail)
         };
         let h = app.engine.reject(id, c.name(), &end)?;
         let told = json!({"id": id, "summary": h.summary, "reason": reason, "actor": c.name()});
@@ -292,12 +296,8 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// A change held for review is told to webhooks (`held`, why), and
-    /// so is its release (`released`, the version it made) or its
-    /// rejection (`rejected`, the reason given, none with no body).
-    #[tokio::test]
-    async fn held_changes_are_told_to_webhooks() {
-        let (_d, app) = app();
+    /// Repository acme of files, whose uploads hook q holds for review.
+    fn holding(app: &App) -> pkgpod_engine::RepoInfo {
         let say = r#"echo '{"result":"quarantine","message":"q looked"}'"#;
         let argv = json!(["/bin/sh", "-c", say]).to_string();
         app.db
@@ -316,21 +316,33 @@ pub(crate) mod tests {
             storage: None,
             settings: json!({"hooks_before": ["q"]}),
         };
-        let r = app
-            .engine
+        app.engine
             .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
-            .unwrap();
-        told_of(&app, &["held", "released", "rejected"]);
-        let up = |path: &str| {
-            let (sha256, size) = r.store().put_bytes(path.as_bytes()).unwrap();
-            let up = pkgpod_engine::Upload {
-                sha256,
-                size,
-                filename: None,
-            };
-            let out = app.engine.upload(&r, &up, &json!({ "path": path }), "dev");
-            out.unwrap().held.expect("held")
+            .unwrap()
+    }
+
+    /// Uploads `path` to `r` (as [`holding`] made it): the id of the
+    /// change held.
+    fn held_upload(app: &App, r: &pkgpod_engine::RepoInfo, path: &str) -> i64 {
+        let (sha256, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+        let up = pkgpod_engine::Upload {
+            sha256,
+            size,
+            filename: None,
         };
+        let out = app.engine.upload(r, &up, &json!({ "path": path }), "dev");
+        out.unwrap().held.expect("held")
+    }
+
+    /// A change held for review is told to webhooks (`held`, why), and
+    /// so is its release (`released`, the version it made) or its
+    /// rejection (`rejected`, the reason given, none with no body).
+    #[tokio::test]
+    async fn held_changes_are_told_to_webhooks() {
+        let (_d, app) = app();
+        let r = holding(&app);
+        told_of(&app, &["held", "released", "rejected"]);
+        let up = |path: &str| held_upload(&app, &r, path);
         let ids = [up("a.txt"), up("b.txt"), up("c.txt")];
         let at = |id: i64| Path(("acme".to_string(), id));
         let out = held_release(State(app.clone()), Who(admin()), at(ids[0]))
@@ -379,5 +391,60 @@ pub(crate) mod tests {
             (&json!(ids[1]), &json!("looked bad"))
         );
         assert_eq!((&q[5]["id"], &q[5]["reason"]), (&json!(ids[2]), &json!("")));
+    }
+
+    /// What a format keeps of a held change ([`pkgpod_proto::host::held_key`])
+    /// goes with its end: at once where it is released; rejected or past
+    /// its time, after audit_days, or, where audit rows are kept for
+    /// good, after as many days as it was held for.
+    #[tokio::test]
+    async fn what_formats_keep_of_held_changes_goes_with_their_end() {
+        use pkgpod_proto::host::{Host, held_key};
+        use rusqlite::OptionalExtension;
+        let (_d, app) = app();
+        let r = holding(&app);
+        let ids = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|p| held_upload(&app, &r, p));
+        for id in ids {
+            app.kv(&r).put(&held_key(id), b"task", None).unwrap();
+        }
+        app.kv(&r).put("other", b"kept", None).unwrap();
+        // When the row of held change `id` expires, if it is there.
+        let expires = |id: i64| -> Option<Option<i64>> {
+            app.db
+                .read(|c| {
+                    c.query_row(
+                        "SELECT expires FROM format_state WHERE repo = ?1 AND key = ?2",
+                        rusqlite::params![r.id, held_key(id)],
+                        |x| x.get(0),
+                    )
+                    .optional()
+                })
+                .unwrap()
+        };
+        let at = |id: i64| Path(("acme".to_string(), id));
+        let none = || axum::body::Bytes::from_static(b"");
+        // Within a few seconds of `secs` from now.
+        let about = |t: Option<Option<i64>>, secs: i64| {
+            let t = t.flatten().expect("an expiry");
+            let want = pkgpod_base::now() + secs;
+            assert!((want - 5..=want).contains(&t), "{t}, not about {want}");
+        };
+
+        let out = held_release(State(app.clone()), Who(admin()), at(ids[0])).await;
+        assert!(out.unwrap().0["version"].is_i64());
+        assert_eq!(expires(ids[0]), None);
+        let said = held_reject(State(app.clone()), Who(admin()), at(ids[1]), none()).await;
+        assert_eq!(said.unwrap().0["rejected"], ids[1]);
+        about(expires(ids[1]), 14 * 86_400);
+        crate::auth::keys::set_setting(&app.db, "audit_days", Some("3")).unwrap();
+        let said = held_reject(State(app.clone()), Who(admin()), at(ids[2]), none()).await;
+        assert_eq!(said.unwrap().0["rejected"], ids[2]);
+        about(expires(ids[2]), 3 * 86_400);
+        let gone = crate::ops::held_expiry::expire(&app, pkgpod_base::now() + 15 * 86_400);
+        assert_eq!(gone.unwrap().len(), 1);
+        about(expires(ids[3]), 3 * 86_400);
+        // The rest is the format's.
+        assert_eq!(app.kv(&r).get("other"), Some(b"kept".to_vec()));
+        assert_eq!(app.kv(&r).get(&held_key(ids[1])), Some(b"task".to_vec()));
     }
 }

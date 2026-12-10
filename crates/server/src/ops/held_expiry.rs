@@ -62,7 +62,7 @@ pub fn expire(app: &App, now: i64) -> crate::Result<Vec<Held>> {
             .optional()?;
         let detail = format!("held change {} {}", h.id, reason(h));
         let name = name.unwrap_or_default();
-        crate::api::held::end_record(tx, ACTOR, "held expire", (h.repo, &name), &detail)
+        crate::api::held::end_record(tx, ACTOR, "held expire", (h.repo, &name), h, &detail)
     };
     let gone = app.engine.expire_held(now, &end)?;
     for h in &gone {

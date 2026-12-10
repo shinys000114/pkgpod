@@ -14,7 +14,9 @@
 //! first held it and by the kind of commit it came in by there. So too
 //! when it first saw each package version (the dump's times, not the
 //! import's) and its held changes, under their ids, each with the blobs
-//! its changes put (one whose blobs are nowhere is left out, said).
+//! its changes put (one whose blobs are nowhere is left out, said) and
+//! what its format keeps of it (`format_state`, none in a dump an older
+//! build made: a galaxy import's task then tells nothing of its end).
 //! Its package versions' states and its redacted blobs (each whether
 //! its blob is anywhere or not: one that comes back is not served) go
 //! in before its tree, so the indexes its commit publishes leave out
@@ -790,8 +792,18 @@ fn place(
     } else {
         "not whole in its store"
     };
+    // A dump made with export's default, --blobs none, needs the old
+    // server's stores.
+    let hint = match sources.is_empty() {
+        true => {
+            "; this dump holds no blobs (export --blobs none, the default, writes none) \
+             and no store was given: name the old server's stores with --blobs-from \
+             (a storage's store/, as <old data directory>/storages/main/store)"
+        }
+        false => "",
+    };
     Err(Error::Invalid(format!(
-        "blob {d} of {path} is {here}, and not in the dump or in the stores given (--blobs-from)"
+        "blob {d} of {path} is {here}, and not in the dump or in the stores given (--blobs-from){hint}"
     )))
 }
 
@@ -1467,6 +1479,15 @@ fn held_changes(
             Some(v) => v.as_i64().is_some_and(|n| n != 0),
             None => false,
         };
+        // What its format keeps of it, as the old server kept it.
+        let kept = match l.get("format_state") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .and_then(unhex)
+                    .ok_or_else(|| bad(p, format!("held change {id}: format_state {v}")))?,
+            ),
+        };
         app.db.write(|tx| {
             tx.execute(
                 "INSERT INTO held (id, repo, base, changes, items, actor, origin, provenance,
@@ -1487,11 +1508,36 @@ fn held_changes(
                     l.get("expires").and_then(Value::as_i64),
                     admin,
                 ],
-            )
+            )?;
+            if let Some(v) = &kept {
+                tx.execute(
+                    "INSERT INTO format_state (format, repo, key, value, created)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        r.format,
+                        r.id,
+                        pkgpod_proto::host::held_key(id),
+                        v,
+                        pkgpod_base::now()
+                    ],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
         })?;
         n += 1;
     }
     Ok(n)
+}
+
+/// The bytes of hex `s` (either case); none if it is not hex.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Takes in the share links of a dump made with `--tokens`, after the
@@ -2540,7 +2586,10 @@ mod tests {
         let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
         assert_eq!(rep.failed.len(), 1, "{:?}", rep.failed);
         assert_eq!(rep.failed[0].0, "tree");
-        assert!(rep.failed[0].1.contains("--blobs-from"), "{:?}", rep.failed);
+        // The dump holds none: the old stores are needed.
+        let why = &rep.failed[0].1;
+        assert!(why.contains("this dump holds no blobs"), "{why}");
+        assert!(why.ends_with("name the old server's stores with --blobs-from (a storage's store/, as <old data directory>/storages/main/store)"), "{why}");
         assert!(new.engine.repo("tree").is_err());
         // Its grant left out with it, said; the one on every repository
         // taken in.
@@ -3401,9 +3450,11 @@ mod tests {
     /// proxy's too), the versions not available, the blobs redacted (one
     /// whose blob is nowhere too, so that it is not served if it comes
     /// back) and the changes held, under their ids, with the blobs they
-    /// put (one whose blobs are nowhere left out, said); the kind of
-    /// commit each name came in by; the hooks, and with --tokens the
-    /// share links. Exported again, they are the same.
+    /// put (one whose blobs are nowhere left out, said) and what their
+    /// format keeps of them (none of other keys; a dump an older build
+    /// made, without it, is taken in too); the kind of commit each name
+    /// came in by; the hooks, and with --tokens the share links.
+    /// Exported again, they are the same.
     #[test]
     fn dump_carries_states_redactions_holds_and_hooks() {
         let d = tempfile::tempdir().unwrap();
@@ -3489,6 +3540,15 @@ mod tests {
                                's3cret', 2);
                      UPDATE repos SET state_gen = 3;",
                 )?;
+                // What the format keeps of held changes 5 and 6, and of
+                // something else.
+                tx.execute(
+                    "INSERT INTO format_state (format, repo, key, value, created)
+                       VALUES ('files', ?1, 'held/5', CAST('bf8c7909f61c7719' AS BLOB), 8),
+                              ('files', ?1, 'held/6', x'00ff', 8),
+                              ('files', ?1, 'uploads/1', x'01', 8)",
+                    [t],
+                )?;
                 Ok::<_, rusqlite::Error>(())
             })
             .unwrap();
@@ -3509,6 +3569,9 @@ mod tests {
         assert_eq!(held_lines[0]["changes"][0]["path"], "acme-2.0.0.txt");
         assert_eq!(held_lines[0]["provenance"], json!({"ref": "main"}));
         assert_eq!(held_lines[0]["items"], json!([["acme", "2.0.0"]]));
+        let hex = pkgpod_base::digest::hex(b"bf8c7909f61c7719").to_uppercase();
+        assert_eq!(held_lines[0]["format_state"], json!(hex));
+        assert_eq!(held_lines[1]["format_state"], "00FF");
         assert!(Store::new(one.join("blobs")).has(&put));
         assert_eq!(rep.missing.len(), 1, "{:?}", rep.missing);
         assert_eq!(rep.missing[0].path, "held change 6: acme-2.0.0.txt");
@@ -3598,6 +3661,46 @@ mod tests {
         assert_eq!(hooks[0]["url"], "https://scan.example.invalid/in");
         assert_eq!(hooks[0]["secret"], "s3cret");
         assert_eq!(hooks[1]["argv"], "[\"/usr/bin/true\"]");
+        // What the format kept of the held change taken in, as it was;
+        // nothing of the one left out, nor of other keys.
+        let kept = |a: &App| -> Vec<(String, String, Vec<u8>, Option<i64>)> {
+            a.db.read(|c| {
+                let mut st = c.prepare(
+                    "SELECT s.format, s.key, s.value, s.expires FROM format_state s
+                     JOIN repos r ON r.id = s.repo WHERE r.name = 'tree' ORDER BY s.key",
+                )?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .unwrap()
+        };
+        let task = b"bf8c7909f61c7719".to_vec();
+        assert_eq!(
+            kept(&new),
+            [("files".into(), "held/5".into(), task.clone(), None)]
+        );
+        // A dump an older build made holds none: taken in all the same.
+        let older = d.path().join("older");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        export(&old, &older, opt, &mut |_| {}).unwrap();
+        let held = older.join("repos/tree/held.jsonl");
+        let without: String = lines(&held)
+            .into_iter()
+            .map(|mut l| {
+                assert!(l.remove("format_state").is_some());
+                format!("{}\n", Value::Object(l))
+            })
+            .collect();
+        std::fs::write(&held, without).unwrap();
+        let other = open(&d.path().join("other"));
+        let rep = import(&other, &older, &ImportOptions::default(), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.repos.iter().find(|r| r.name == "tree").unwrap().held, 1);
+        assert!(other.engine.held_one(5).is_ok());
+        assert!(kept(&other).is_empty());
 
         // Exported again: the same.
         let two = d.path().join("two");

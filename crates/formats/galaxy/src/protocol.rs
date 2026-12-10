@@ -330,9 +330,10 @@ async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, 
 }
 
 /// Where the registry's state keeps the artifact of held change `id`
-/// (its sha256's first 16 hex digits), as its upload's task names it.
+/// (its sha256's first 16 hex digits), as its upload's task names it:
+/// kept by the server with the change ([`pkgpod_proto::host::held_key`]).
 fn held_key(id: i64) -> String {
-    format!("held/{id}")
+    pkgpod_proto::host::held_key(id)
 }
 
 /// How held change `held` of `a`'s repository ended, where it was

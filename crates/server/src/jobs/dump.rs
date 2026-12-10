@@ -11,9 +11,10 @@
 //! each proxy's cache rows, the names each repository has held (and by
 //! what kind of commit), when it first saw each package version, the
 //! states of its package versions, its redacted blobs and its held
-//! changes (with the blobs they put). Not in a dump, on purpose:
-//! sessions, jobs and their logs, formats' state of their repositories
-//! (as OCI's uploads), webhook deliveries, publish tokens, proxies'
+//! changes (with the blobs they put, and what their format keeps of
+//! them). Not in a dump, on purpose: sessions, jobs and their logs,
+//! formats' other state of their repositories (as OCI's uploads),
+//! webhook deliveries, publish tokens, proxies'
 //! upstream secrets (given again after an import), versions before the
 //! current one and the labels on them (a protected one only when asked:
 //! the export is refused otherwise), a mirror's versions and labels (of
@@ -69,7 +70,10 @@
 //!                           reason, actor, at
 //! repos/<name>/held.jsonl   its held changes, when any: id, base,
 //!                           changes, items, actor, origin, provenance,
-//!                           verdicts, summary, created, expires
+//!                           verdicts, summary, created, expires, and
+//!                           format_state (what its format keeps of it,
+//!                           in hex: a galaxy import's task; none in a
+//!                           dump an older build made)
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported): each row
 //!                           with its kind, repository id and hash
@@ -396,6 +400,7 @@ pub const LEFT_OUT: &[&str] = &[
     "schema",
     "sessions",
     "jobs",
+    // But what a format keeps of a held change, carried with it.
     "format_state",
     "webhook_deliveries",
     "publish_tokens",
@@ -985,18 +990,25 @@ pub fn export(
             &mut |_| Ok(()),
         )?;
         // Its held changes, and the blobs they put (with what those
-        // reference), which no version may name.
+        // reference), which no version may name; with what its format
+        // keeps of each (galaxy: the task of its import), at its key
+        // (pkgpod_proto::host::held_key).
         let f = app.engine.format(&r.format)?.clone();
         let st = Store::new(&store);
         rep.held += lines_of(
             &c,
             "SELECT id, base, changes, items, actor, origin, provenance, admin, verdicts,
-                    summary, created, expires
+                    summary, created, expires,
+                    (SELECT hex(s.value) FROM format_state s
+                     WHERE s.repo = held.repo AND s.key = 'held/' || held.id) AS format_state
              FROM held WHERE repo = ?1 ORDER BY id",
             r.id,
             &dir.join("held.jsonl"),
             &mut |m| {
                 let id = m["id"].as_i64().unwrap_or_default();
+                if m.get("format_state").is_some_and(Value::is_null) {
+                    m.remove("format_state");
+                }
                 // Its JSON columns as JSON, not as the text they are
                 // kept in.
                 for k in ["changes", "items", "origin", "provenance", "verdicts"] {
