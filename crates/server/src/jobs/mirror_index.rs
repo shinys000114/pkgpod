@@ -91,7 +91,7 @@ pub(crate) struct Listing {
     strs_at: usize,
     ends: Box<[u32]>,
     /// Where its names' blocks start in `raw`: name `i`'s files and
-    /// users are `at[i]..at[i + 1]` bytes on ([`encode`] says how).
+    /// users are `at[i]..at[i + 1]` bytes on ([`encode_head`] says how).
     blob_at: usize,
     at: Box<[u32]>,
     /// The dists of its own that have places, newest first
@@ -616,11 +616,28 @@ fn others_now(r: &RepoInfo) -> (Vec<(Place, PathBuf)>, Vec<Source>) {
     (places, sources)
 }
 
-/// The stamps of what mirror `r`'s listing would be read from now.
-fn sources_now(r: &RepoInfo) -> Vec<Source> {
-    match r.format.as_str() {
-        "deb" => deb_now(&r.tree_dir()).2,
-        _ => others_now(r).1,
+/// What mirror `r`'s listing would be read from now: a deb tree's
+/// dists, the indexes (each with its file) and the stamps of what they
+/// are read from. Found once (an rsync RPM, Arch or Alpine tree is
+/// walked for its indexes), then compared and read.
+struct Now {
+    dists: Vec<Dist>,
+    found: Vec<(Place, PathBuf)>,
+    sources: Vec<Source>,
+}
+
+fn now_of(r: &RepoInfo) -> Now {
+    let (dists, found, sources) = match r.format.as_str() {
+        "deb" => deb_now(&r.tree_dir()),
+        _ => {
+            let (found, sources) = others_now(r);
+            (Vec::new(), found, sources)
+        }
+    };
+    Now {
+        dists,
+        found,
+        sources,
     }
 }
 
@@ -640,97 +657,281 @@ fn release_head(dist: &Path) -> (String, Option<PathBuf>) {
 }
 
 /// How a relation names a name by that name alone (`libc6`), in
-/// [`Builder::edges`].
+/// [`Edge::clause`].
 const BARE: u32 = u32::MAX;
 
-/// A file as read: (name, version, arch, file, size), strings by id,
-/// the file's with [`Builder::file`]'s mark.
-type Key = (u32, u32, u32, u64, u64);
+/// A hash of `words`: FNV-1a over them, mixed as splitmix64 ends.
+fn hash_words(words: &[u64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mixed(h)
+}
 
-/// What a listing is made of, as it is read.
+fn hash_str(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mixed(h)
+}
+
+fn mixed(mut h: u64) -> u64 {
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Ids by their keys' hash, a slot each (the id + 1; 0: none), looked
+/// along from the slot of the hash; a power of two long, at most 7/10
+/// full. What finds a builder's strings, files and relations again.
+#[derive(Default)]
+struct Table {
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl Table {
+    /// Room for one more id: past 7/10 full, the slots twice as many,
+    /// every id put again by `hash` (its key's).
+    fn room(&mut self, hash: impl Fn(u32) -> u64) {
+        if (self.len + 1) * 10 <= self.slots.len() * 7 {
+            return;
+        }
+        let n = (self.slots.len() * 2).max(1024);
+        let old = std::mem::replace(&mut self.slots, vec![0; n]);
+        for id in old.into_iter().filter(|x| *x != 0) {
+            let mut i = hash(id - 1) as usize & (n - 1);
+            while self.slots[i] != 0 {
+                i = (i + 1) & (n - 1);
+            }
+            self.slots[i] = id;
+        }
+    }
+
+    /// The id of the key hashed `h` (`same` tells it apart); else the
+    /// slot it goes in. After [`Table::room`].
+    fn find(&self, h: u64, same: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            match self.slots[i] {
+                0 => return Err(i),
+                id if same(id - 1) => return Ok(id - 1),
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    fn put(&mut self, slot: usize, id: u32) {
+        self.slots[slot] = id + 1;
+        self.len += 1;
+    }
+}
+
+/// Strings, each kept once, by id: string `i` ends `ends[i]` bytes into
+/// `bytes`, and starts where the one before ends.
+#[derive(Default)]
+struct Strings {
+    bytes: String,
+    ends: Vec<u32>,
+    at: Table,
+    /// More than `u32::MAX` bytes: none of it is listed.
+    over: bool,
+}
+
+impl Strings {
+    fn get(&self, id: u32) -> &str {
+        str_of(&self.bytes, &self.ends, id)
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        let Strings {
+            bytes, ends, at, ..
+        } = self;
+        at.room(|id| hash_str(str_of(bytes, ends, id)));
+        match at.find(hash_str(s), |id| str_of(bytes, ends, id) == s) {
+            Ok(id) => id,
+            Err(slot) => {
+                let id = ends.len() as u32;
+                bytes.push_str(s);
+                self.over |= bytes.len() > u32::MAX as usize;
+                ends.push(bytes.len() as u32);
+                at.put(slot, id);
+                id
+            }
+        }
+    }
+}
+
+fn str_of<'a>(bytes: &'a str, ends: &[u32], id: u32) -> &'a str {
+    let i = id as usize;
+    let start = i.checked_sub(1).map_or(0, |j| ends[j]) as usize;
+    bytes.get(start..ends[i] as usize).unwrap_or("")
+}
+
+/// A file as read: its name, version and arch (string ids), its file
+/// ([`Builder::file`]), its size; the places that list it, the first,
+/// the last, and those after the first in [`Builder::more`] from
+/// `more` (the last first). Places are read in order: one is listed
+/// once.
+struct Rec {
+    name: u32,
+    version: u32,
+    arch: u32,
+    file: u32,
+    size: u64,
+    more: u32,
+    first: u16,
+    last: u16,
+}
+
+type RecKey = (u32, u32, u32, u32, u64);
+
+impl Rec {
+    fn key(&self) -> RecKey {
+        (self.name, self.version, self.arch, self.file, self.size)
+    }
+}
+
+fn hash_rec(k: RecKey) -> u64 {
+    hash_words(&[
+        u64::from(k.0),
+        u64::from(k.1),
+        u64::from(k.2),
+        u64::from(k.3),
+        k.4,
+    ])
+}
+
+/// A name naming another: the strongest relation that does (its index
+/// in [`RELATIONS`]), how it names it (a string id, or [`BARE`]) and
+/// the version of the naming one that said so.
+struct Edge {
+    target: u32,
+    user: u32,
+    clause: u32,
+    version: u32,
+    relation: u8,
+}
+
+/// One index's files and relations as read, kept until it has read
+/// whole (one that does not is listed nowhere): each file's key and
+/// where its relations end, its relations (name named, relation, how).
+#[derive(Default)]
+struct Staged {
+    files: Vec<(RecKey, u32)>,
+    rels: Vec<(u32, u8, u32)>,
+}
+
+/// What a listing is made of as its indexes are read, each index's
+/// parse dropped before the next is read: strings kept once, each file
+/// once with its places, each pair of names once with how one names
+/// the other. [`Builder::finish`] writes it as a listing.
 #[derive(Default)]
 struct Builder {
-    strs: String,
-    spans: Vec<(u32, u32)>,
-    ids: HashMap<Box<str>, u32>,
-    /// A file's places.
-    recs: HashMap<Key, Vec<u16>>,
-    /// (name named, name naming): the strongest relation, how it names
-    /// it, and the version of the naming one that said so.
-    edges: HashMap<(u32, u32), (u8, u32, u32)>,
+    strs: Strings,
+    recs: Vec<Rec>,
+    rec_at: Table,
+    /// Places after a file's first: (place, the one before it + 1).
+    more: Vec<(u16, u32)>,
+    edges: Vec<Edge>,
+    edge_at: Table,
 }
 
 impl Builder {
     fn intern(&mut self, s: &str) -> u32 {
-        if let Some(id) = self.ids.get(s) {
-            return *id;
-        }
-        let id = self.spans.len() as u32;
-        self.spans.push((self.strs.len() as u32, s.len() as u32));
-        self.strs.push_str(s);
-        self.ids.insert(s.into(), id);
-        id
-    }
-
-    fn s(&self, id: u32) -> &str {
-        let (at, len) = self.spans[id as usize];
-        &self.strs[at as usize..(at + len) as usize]
+        self.strs.intern(s)
     }
 
     /// A file's path: a deb pool's directory, where its name is as a
     /// pool names it (low bit clear), else the whole path (set).
-    fn file(&mut self, name: &str, version: &str, arch: &str, path: &str, deb: bool) -> u64 {
+    fn file(&mut self, name: &str, version: &str, arch: &str, path: &str, deb: bool) -> u32 {
         match path.rsplit_once('/') {
             Some((dir, base)) if deb && base == base_name(name, version, arch) => {
-                u64::from(self.intern(&format!("{dir}/"))) << 1
+                self.intern(&format!("{dir}/")) << 1
             }
-            _ => (u64::from(self.intern(path)) << 1) | 1,
+            _ => (self.intern(path) << 1) | 1,
         }
     }
 
-    /// The paragraphs of a `Packages` index, of place `place`.
-    fn read(&mut self, text: &str, place: u16) {
-        let mut p = Para::default();
-        for line in text.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                self.add(&p, place);
-                p = Para::default();
-                continue;
-            }
-            if line.starts_with([' ', '\t']) {
-                // A folded relation goes on.
-                if p.folded
-                    && let Some((_, text)) = p.rels.last_mut()
-                {
-                    text.push(' ');
-                    text.push_str(line.trim());
+    /// File `k` listed at `place`.
+    fn rec(&mut self, k: RecKey, place: u16) {
+        let Builder {
+            recs, rec_at, more, ..
+        } = self;
+        rec_at.room(|id| hash_rec(recs[id as usize].key()));
+        match rec_at.find(hash_rec(k), |id| recs[id as usize].key() == k) {
+            Ok(id) => {
+                let r = &mut recs[id as usize];
+                if r.last != place {
+                    more.push((place, r.more));
+                    r.more = more.len() as u32;
+                    r.last = place;
                 }
-                continue;
             }
-            p.folded = false;
-            let Some((k, v)) = line.split_once(':') else {
-                continue;
-            };
-            let v = v.trim();
-            match k {
-                "Package" => p.name = v.to_string(),
-                "Version" => p.version = v.to_string(),
-                "Architecture" => p.arch = v.to_string(),
-                "Size" => p.size = v.parse().unwrap_or(0),
-                "Filename" => p.filename = v.to_string(),
-                _ => {
-                    if let Some(f) = RELATIONS.iter().position(|r| *r == k) {
-                        p.rels.push((f as u8, v.to_string()));
-                        p.folded = true;
-                    }
-                }
+            Err(slot) => {
+                let id = recs.len() as u32;
+                recs.push(Rec {
+                    name: k.0,
+                    version: k.1,
+                    arch: k.2,
+                    file: k.3,
+                    size: k.4,
+                    more: 0,
+                    first: place,
+                    last: place,
+                });
+                rec_at.put(slot, id);
             }
         }
-        self.add(&p, place);
     }
 
-    fn add(&mut self, p: &Para, place: u16) {
+    /// `user` at `version` names `target` by `relation`, as `clause`
+    /// says: kept where it is the strongest relation of the two, of
+    /// those the newest version of `user`.
+    fn edge(&mut self, target: u32, user: u32, relation: u8, clause: u32, version: u32) {
+        let Builder {
+            strs,
+            edges,
+            edge_at,
+            ..
+        } = self;
+        let key = |e: &Edge| (e.target, e.user);
+        let h = |t: u32, u: u32| hash_words(&[u64::from(t), u64::from(u)]);
+        edge_at.room(|id| {
+            let e = &edges[id as usize];
+            h(e.target, e.user)
+        });
+        match edge_at.find(h(target, user), |id| {
+            key(&edges[id as usize]) == (target, user)
+        }) {
+            Ok(id) => {
+                let e = &mut edges[id as usize];
+                let newer = e.version != version
+                    && pkgpod_deb::version::compare(strs.get(version), strs.get(e.version)).is_gt();
+                if relation < e.relation || (relation == e.relation && newer) {
+                    (e.relation, e.clause, e.version) = (relation, clause, version);
+                }
+            }
+            Err(slot) => {
+                let id = edges.len() as u32;
+                edges.push(Edge {
+                    target,
+                    user,
+                    clause,
+                    version,
+                    relation,
+                });
+                edge_at.put(slot, id);
+            }
+        }
+    }
+
+    /// A `Packages` paragraph read, in `st`: its file, and the names its
+    /// relations name (not itself), with how.
+    fn stage(&mut self, p: &Para, st: &mut Staged) {
         if p.name.is_empty() {
             return;
         }
@@ -738,13 +939,6 @@ impl Builder {
         let version = self.intern(&p.version);
         let arch = self.intern(&p.arch);
         let file = self.file(&p.name, &p.version, &p.arch, &p.filename, true);
-        let on = self
-            .recs
-            .entry((name, version, arch, file, p.size))
-            .or_default();
-        if !on.contains(&place) {
-            on.push(place);
-        }
         for (f, text) in &p.rels {
             for clause in text.split(',').map(str::trim).filter(|c| !c.is_empty()) {
                 let mut clause_id = None;
@@ -758,20 +952,23 @@ impl Builder {
                         true => BARE,
                         false => *clause_id.get_or_insert_with(|| self.intern(clause)),
                     };
-                    match self.edges.get(&(target, name)).copied() {
-                        None => {
-                            self.edges.insert((target, name), (*f, c, version));
-                        }
-                        Some((was, _, by)) => {
-                            let newer = by != version
-                                && pkgpod_deb::version::compare(&p.version, self.s(by)).is_gt();
-                            if *f < was || (*f == was && newer) {
-                                self.edges.insert((target, name), (*f, c, version));
-                            }
-                        }
-                    }
+                    st.rels.push((target, *f, c));
                 }
             }
+        }
+        st.files
+            .push(((name, version, arch, file, p.size), st.rels.len() as u32));
+    }
+
+    /// An index read whole, at `place`: what it staged is listed.
+    fn commit(&mut self, st: &Staged, place: u16) {
+        let mut from = 0;
+        for (k, to) in &st.files {
+            self.rec(*k, place);
+            for (target, f, c) in &st.rels[from..*to as usize] {
+                self.edge(*target, k.0, *f, *c, k.1);
+            }
+            from = *to as usize;
         }
     }
 
@@ -781,39 +978,45 @@ impl Builder {
         let version = self.intern(&p.version);
         let arch = self.intern(&p.arch);
         let file = self.file(&p.name, &p.version, &p.arch, &p.filename, false);
-        let on = self
-            .recs
-            .entry((name, version, arch, file, p.size))
-            .or_default();
-        if !on.contains(&place) {
-            on.push(place);
-        }
+        self.rec((name, version, arch, file, p.size), place);
     }
 
     /// The listing of what was read, as `head` says of it: its strings,
-    /// the names first; each name's files and users, as [`encode`]
-    /// writes them.
+    /// the names first; each name's files and users, as [`encode_head`]
+    /// says. Written straight into the listing's bytes, what was read
+    /// dropped as it goes.
     fn finish(self, deb: bool, head: Listing) -> Option<Listing> {
-        let mut names: Vec<u32> = self.recs.keys().map(|k| k.0).collect();
+        // What finds them again goes first.
+        let Builder {
+            strs,
+            recs,
+            more,
+            mut edges,
+            rec_at,
+            edge_at,
+        } = self;
+        drop((rec_at, edge_at));
+        let Strings {
+            bytes,
+            ends,
+            at,
+            over,
+        } = strs;
+        drop(at);
+        if over {
+            return None;
+        }
+        let s = |id: u32| str_of(&bytes, &ends, id);
+        // The names, sorted; each one's index by its string id.
+        let mut names: Vec<u32> = recs.iter().map(|r| r.name).collect();
         names.sort_unstable();
         names.dedup();
-        names.sort_by(|a, b| self.s(*a).cmp(self.s(*b)));
-        let index_of: HashMap<u32, u32> = names
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (*id, i as u32))
-            .collect();
-        // The strings kept, by their new ids: the names, then the rest
-        // as first written.
-        let mut ids: HashMap<u32, u32> = index_of.clone();
-        let mut order: Vec<u32> = names.clone();
-        let mut keep = |id: u32| -> u64 {
-            u64::from(*ids.entry(id).or_insert_with(|| {
-                order.push(id);
-                (order.len() - 1) as u32
-            }))
-        };
-        let mut recs: Vec<(&Key, &Vec<u16>)> = self.recs.iter().collect();
+        names.sort_by(|a, b| s(*a).cmp(s(*b)));
+        const NONE: u32 = u32::MAX;
+        let mut index_of = vec![NONE; ends.len()];
+        for (i, id) in names.iter().enumerate() {
+            index_of[*id as usize] = i as u32;
+        }
         let version_cmp = |a: &str, b: &str| {
             if deb {
                 pkgpod_deb::version::compare(a, b)
@@ -821,68 +1024,131 @@ impl Builder {
                 a.cmp(b)
             }
         };
-        recs.sort_by(|(a, _), (b, _)| {
-            index_of[&a.0]
-                .cmp(&index_of[&b.0])
-                .then_with(|| version_cmp(self.s(b.1), self.s(a.1)))
-                .then_with(|| self.s(a.2).cmp(self.s(b.2)))
-                .then_with(|| a.3.cmp(&b.3))
+        // Each name's files: newest version first, then by arch, file.
+        let mut order: Vec<u32> = (0..recs.len() as u32).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&recs[*a as usize], &recs[*b as usize]);
+            index_of[a.name as usize]
+                .cmp(&index_of[b.name as usize])
+                .then_with(|| version_cmp(s(b.version), s(a.version)))
+                .then_with(|| s(a.arch).cmp(s(b.arch)))
+                .then_with(|| a.file.cmp(&b.file))
         });
-        let mut edges: Vec<(u32, u32, u8, u32)> = self
-            .edges
-            .iter()
-            .filter_map(|((t, d), (f, c, _))| Some((*index_of.get(t)?, index_of[d], *f, *c)))
-            .collect();
-        edges.sort_unstable();
-        let mut blob = Vec::new();
-        let mut at = vec![0u32];
-        let (mut r, mut e) = (0usize, 0usize);
-        for i in 0..names.len() as u32 {
-            let from = r;
-            while r < recs.len() && index_of[&recs[r].0.0] == i {
-                r += 1;
+        // Each name's users, by the name naming it.
+        edges.retain(|e| index_of[e.target as usize] != NONE);
+        edges.sort_unstable_by_key(|e| (index_of[e.target as usize], index_of[e.user as usize]));
+        // The strings kept, by their new ids: the names, then the rest
+        // as first written.
+        let mut new_id = vec![NONE; ends.len()];
+        let mut kept: Vec<u32> = names.clone();
+        for (i, id) in names.iter().enumerate() {
+            new_id[*id as usize] = i as u32;
+        }
+        let mut keep = |id: u32| -> u64 {
+            let n = &mut new_id[id as usize];
+            if *n == NONE {
+                *n = kept.len() as u32;
+                kept.push(id);
             }
-            put_u(&mut blob, (r - from) as u64);
-            for ((_, version, arch, file, size), on) in &recs[from..r] {
-                put_u(&mut blob, keep(*version));
-                put_u(&mut blob, keep(*arch));
-                put_u(&mut blob, (keep((*file >> 1) as u32) << 1) | (*file & 1));
-                put_u(&mut blob, *size);
-                let mut on = (*on).clone();
-                on.sort_unstable();
-                put_u(&mut blob, on.len() as u64);
-                for p in on {
-                    put_u(&mut blob, u64::from(p));
+            u64::from(*n)
+        };
+        // Each name's block, its length once found ([`encode_head`] says
+        // what it holds); written below as it was found.
+        let block = |i: usize,
+                     r: &mut usize,
+                     e: &mut usize,
+                     keep: &mut dyn FnMut(u32) -> u64,
+                     out: &mut Vec<u8>| {
+            let from = *r;
+            while *r < order.len() && index_of[recs[order[*r] as usize].name as usize] == i as u32 {
+                *r += 1;
+            }
+            put_u(out, (*r - from) as u64);
+            let mut on = Vec::new();
+            for x in &order[from..*r] {
+                let x = &recs[*x as usize];
+                put_u(out, keep(x.version));
+                put_u(out, keep(x.arch));
+                put_u(out, (keep(x.file >> 1) << 1) | u64::from(x.file & 1));
+                put_u(out, x.size);
+                on.clear();
+                on.push(x.first);
+                let mut m = x.more;
+                while m != 0 {
+                    let (p, next) = more[m as usize - 1];
+                    on.push(p);
+                    m = next;
+                }
+                on[1..].reverse();
+                put_u(out, on.len() as u64);
+                for p in &on {
+                    put_u(out, u64::from(*p));
                 }
             }
-            let from = e;
-            while e < edges.len() && edges[e].0 == i {
-                e += 1;
+            let from = *e;
+            while *e < edges.len() && index_of[edges[*e].target as usize] == i as u32 {
+                *e += 1;
             }
-            put_u(&mut blob, (e - from) as u64);
+            put_u(out, (*e - from) as u64);
             let mut last = 0u32;
-            for (_, user, f, clause) in &edges[from..e] {
+            for x in &edges[from..*e] {
+                let user = index_of[x.user as usize];
                 // By the name naming it, in order: the step from the last.
-                put_u(&mut blob, (u64::from(user - last) << 2) | u64::from(*f));
+                put_u(out, (u64::from(user - last) << 2) | u64::from(x.relation));
                 put_u(
-                    &mut blob,
-                    match *clause {
+                    out,
+                    match x.clause {
                         BARE => 0,
                         c => keep(c) + 1,
                     },
                 );
-                last = *user;
+                last = user;
             }
-            at.push(blob.len() as u32);
+        };
+        let (mut r, mut e) = (0, 0);
+        let mut lens = Vec::with_capacity(names.len());
+        let mut scratch = Vec::new();
+        for i in 0..names.len() {
+            scratch.clear();
+            block(i, &mut r, &mut e, &mut keep, &mut scratch);
+            lens.push(u32::try_from(scratch.len()).ok()?);
         }
-        let mut strs = String::new();
-        let mut ends = Vec::with_capacity(order.len());
-        for id in &order {
-            strs.push_str(self.s(*id));
-            ends.push(u32::try_from(strs.len()).ok()?);
+        drop(scratch);
+        // The bytes, each part's size known.
+        let mut o = encode_head(&head);
+        let total: usize = kept.iter().map(|id| s(*id).len()).sum();
+        u32::try_from(total).ok()?;
+        let blob: u64 = lens.iter().map(|l| u64::from(*l)).sum();
+        u32::try_from(blob).ok()?;
+        let mut sizes = Vec::new();
+        put_u(&mut sizes, kept.len() as u64);
+        put_u(&mut sizes, total as u64);
+        for id in &kept {
+            put_u(&mut sizes, s(*id).len() as u64);
         }
-        u32::try_from(blob.len()).ok()?;
-        Listing::read(encode(&head, &strs, &ends, &at, &blob).into())
+        let mut names_head = Vec::new();
+        put_u(&mut names_head, names.len() as u64);
+        put_u(&mut names_head, blob);
+        for l in &lens {
+            put_u(&mut names_head, u64::from(*l));
+        }
+        o.reserve_exact(sizes.len() + total + names_head.len() + blob as usize);
+        o.extend_from_slice(&sizes);
+        drop(sizes);
+        for id in &kept {
+            o.extend_from_slice(s(*id).as_bytes());
+        }
+        // The strings written, they go before the blocks are.
+        drop((bytes, ends, kept));
+        o.extend_from_slice(&names_head);
+        drop(names_head);
+        let (mut r, mut e) = (0, 0);
+        let mut again = |id: u32| u64::from(new_id[id as usize]);
+        for i in 0..names.len() {
+            block(i, &mut r, &mut e, &mut again, &mut o);
+        }
+        drop((recs, more, edges, order, index_of, new_id, lens));
+        Listing::read(o.into_boxed_slice())
     }
 }
 
@@ -899,38 +1165,112 @@ struct Para {
     folded: bool,
 }
 
-/// Reads an index file whole: decompressed by its name's extension.
-fn read_text(file: &Path) -> Result<String, String> {
-    let ext = match file.extension().and_then(|e| e.to_str()) {
-        Some("xz") => "xz",
-        Some("gz") => "gz",
-        _ => "",
-    };
-    std::fs::read(file)
-        .map_err(|e| e.to_string())
-        .and_then(|d| pkgpod_mirror::release::decompress(ext, &d).map_err(|e| e.to_string()))
+impl Para {
+    /// A line of a `Packages` index (without its end); false at the
+    /// blank line that ends a paragraph.
+    fn line(&mut self, line: &str) -> bool {
+        if line.is_empty() {
+            return false;
+        }
+        if line.starts_with([' ', '\t']) {
+            // A folded relation goes on.
+            if self.folded
+                && let Some((_, text)) = self.rels.last_mut()
+            {
+                text.push(' ');
+                text.push_str(line.trim());
+            }
+            return true;
+        }
+        self.folded = false;
+        let Some((k, v)) = line.split_once(':') else {
+            return true;
+        };
+        let v = v.trim();
+        match k {
+            "Package" => self.name = v.to_string(),
+            "Version" => self.version = v.to_string(),
+            "Architecture" => self.arch = v.to_string(),
+            "Size" => self.size = v.parse().unwrap_or(0),
+            "Filename" => self.filename = v.to_string(),
+            _ => {
+                if let Some(f) = RELATIONS.iter().position(|r| *r == k) {
+                    self.rels.push((f as u8, v.to_string()));
+                    self.folded = true;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The longest line of an index read: far more than any real one's.
+const MAX_LINE: u64 = 16 << 20;
+
+/// Reads a `Packages` index (decompressed by its name, or its first
+/// bytes) a line at a time into `st`, at most
+/// [`pkgpod_mirror::pkgs::MAX_INDEX`] bytes of it.
+fn read_packages(b: &mut Builder, file: &Path, st: &mut Staged) -> Result<(), String> {
+    use std::io::{BufRead, Read};
+    let mut r = pkgpod_mirror::rpm::open_decompressed(file).map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut p = Para::default();
+    loop {
+        line.clear();
+        let n = (&mut r)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > pkgpod_mirror::pkgs::MAX_INDEX || n as u64 > MAX_LINE {
+            return Err(format!(
+                "more than {} bytes when decompressed, or a line of more than {MAX_LINE}",
+                pkgpod_mirror::pkgs::MAX_INDEX
+            ));
+        }
+        let l = line.strip_suffix(b"\n").unwrap_or(&line);
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        let l = std::str::from_utf8(l).map_err(|_| "index is not UTF-8".to_string())?;
+        if !p.line(l) {
+            b.stage(&p, st);
+            p = Para::default();
+        }
+    }
+    b.stage(&p, st);
+    Ok(())
 }
 
 /// The listing of mirror `r`'s received tree, read now; None once
 /// `cancel` is set. An index that does not read is a place not read
 /// (its error, which names server paths, logged).
 pub(crate) fn build(r: &RepoInfo, cancel: &AtomicBool) -> Option<Listing> {
+    build_from(r, now_of(r), cancel)
+}
+
+/// [`build`], of what `now` found.
+fn build_from(r: &RepoInfo, now: Now, cancel: &AtomicBool) -> Option<Listing> {
     let tree = r.tree_dir();
     let deb = r.format == "deb";
-    let (dists, found, sources) = if deb {
-        deb_now(&tree)
-    } else {
-        let (places, sources) = others_now(r);
-        (Vec::new(), places, sources)
-    };
+    let Now {
+        dists,
+        found,
+        sources,
+    } = now;
     let mut b = Builder::default();
     let mut places = Vec::new();
+    let mut st = Staged::default();
     for (i, (mut place, file)) in found.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         let read = if deb {
-            read_text(&file).map(|text| b.read(&text, i as u16))
+            st.files.clear();
+            st.rels.clear();
+            read_packages(&mut b, &file, &mut st).map(|()| b.commit(&st, i as u16))
         } else {
             super::mirror_pkgs::read_index(&r.format, &tree, &file).map(|pkgs| {
                 for p in &pkgs {
@@ -944,6 +1284,7 @@ pub(crate) fn build(r: &RepoInfo, cancel: &AtomicBool) -> Option<Listing> {
         }
         places.push(place);
     }
+    drop(st);
     let head = Listing {
         repo: r.id,
         built: pkgpod_base::now(),
@@ -1009,16 +1350,17 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A listing's bytes, of `head`'s header (repository id, when read;
-/// sources, dists, places) and its parts: the magic; the header; the
-/// strings (their count, the bytes of all, each one's length, then
-/// all); the names' count, the bytes of all their blocks, each one's
-/// length, then all. A name's block: its files' count, each file's
-/// version, arch, file (string id << 1, 1 for a whole path), size,
-/// places' count and places; its users' count, each user's step from
-/// the one before (<< 2, its relation) and how it names it (0: by its
-/// name alone, else a string id + 1). Numbers are LEB128.
-fn encode(head: &Listing, strs: &str, ends: &[u32], at: &[u32], blob: &[u8]) -> Vec<u8> {
+/// A listing's bytes: the magic; `head`'s header (repository id, when
+/// read; sources, dists, places); the strings (their count, the bytes
+/// of all, each one's length, then all); the names' count, the bytes
+/// of all their blocks, each one's length, then all. A name's block:
+/// its files' count, each file's version, arch, file (string id << 1,
+/// 1 for a whole path), size, places' count and places; its users'
+/// count, each user's step from the one before (<< 2, its relation)
+/// and how it names it (0: by its name alone, else a string id + 1).
+/// Numbers are LEB128. Here the magic and the header;
+/// [`Builder::finish`] writes the rest after them.
+fn encode_head(head: &Listing) -> Vec<u8> {
     let mut o = MAGIC.to_vec();
     put_u(&mut o, head.repo as u64);
     put_u(&mut o, head.built as u64);
@@ -1049,30 +1391,16 @@ fn encode(head: &Listing, strs: &str, ends: &[u32], at: &[u32], blob: &[u8]) -> 
         put_s(&mut o, &p.arch);
         put_u(&mut o, u64::from(p.read));
     }
-    put_u(&mut o, ends.len() as u64);
-    put_u(&mut o, strs.len() as u64);
-    let mut start = 0;
-    for end in ends {
-        put_u(&mut o, u64::from(end - start));
-        start = *end;
-    }
-    o.extend_from_slice(strs.as_bytes());
-    put_u(&mut o, at.len().saturating_sub(1) as u64);
-    put_u(&mut o, blob.len() as u64);
-    for w in at.windows(2) {
-        put_u(&mut o, u64::from(w[1] - w[0]));
-    }
-    o.extend_from_slice(blob);
     o
 }
 
 impl Listing {
-    /// Its bytes, as [`encode`] wrote them.
+    /// Its bytes, as [`encode_head`] wrote them.
     fn write(&self) -> &[u8] {
         &self.raw
     }
 
-    /// A listing as [`encode`] wrote it, every part checked; None for
+    /// A listing as [`encode_head`] wrote it, every part checked; None for
     /// anything else. Kept as it is: its strings and blocks are read
     /// from it.
     fn read(b: Box<[u8]>) -> Option<Listing> {
@@ -1236,6 +1564,52 @@ fn kept_read(c: &Kept, id: i64, st: &Stamp) -> Option<Arc<Listing>> {
     Some(x)
 }
 
+/// The stamps of what mirror `r`'s listing as last written was read
+/// from, read from its file's header alone; None where it has none of
+/// its own (one whose rest does not read is made again as it is asked
+/// for, [`listing`]).
+fn sources_kept(r: &RepoInfo) -> Option<Vec<Source>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path_of(r)).ok()?;
+    let size = f.metadata().ok()?.len();
+    let mut f = std::io::BufReader::new(f);
+    let mut magic = vec![0; MAGIC.len()];
+    f.read_exact(&mut magic).ok()?;
+    (magic == MAGIC).then_some(())?;
+    let mut byte = [0u8];
+    let mut u = |f: &mut std::io::BufReader<std::fs::File>| -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            f.read_exact(&mut byte).ok()?;
+            v |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    (u(&mut f)? == r.id as u64).then_some(())?;
+    u(&mut f)?;
+    let n = u(&mut f)?;
+    (n <= size).then_some(())?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let len = u(&mut f)?;
+        (len <= size).then_some(())?;
+        let mut p = vec![0; len as usize];
+        f.read_exact(&mut p).ok()?;
+        let p = String::from_utf8(p).ok()?;
+        out.push((p, u(&mut f)?, u(&mut f)?));
+    }
+    Some(out)
+}
+
+/// Mirror `id`'s listing, kept in memory, is not.
+fn forget(id: i64) {
+    let mut g = kept().lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(i, _, _)| *i != id);
+}
+
 /// Mirror `r`'s listing as last written, if it has one of its own.
 /// Blocking: it reads a file.
 fn load(r: &RepoInfo) -> Option<Arc<Listing>> {
@@ -1257,7 +1631,7 @@ fn load(r: &RepoInfo) -> Option<Arc<Listing>> {
 }
 
 /// One listing is read at a time, server-wide: each holds a large
-/// index's text while it reads it.
+/// tree's names and files while it reads them.
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
@@ -1336,13 +1710,15 @@ pub(crate) fn refresh(r: &RepoInfo, cancel: &AtomicBool, log: &(dyn Fn(&str) + S
         return;
     }
     let _one = one_at_a_time();
-    if let Some(x) = load(r)
-        && x.sources == sources_now(r)
-    {
+    let now = now_of(r);
+    if sources_kept(r).is_some_and(|s| s == now.sources) {
         return;
     }
+    // The one kept in memory is not read again, and goes while this
+    // one is read (each holds a large tree's names).
+    forget(r.id);
     let t = std::time::Instant::now();
-    let Some(x) = build(r, cancel) else {
+    let Some(x) = build_from(r, now, cancel) else {
         return;
     };
     match put(r, &x) {
@@ -1613,10 +1989,10 @@ mod tests {
         assert_eq!(x.default_dist(&[]), Some("stable"));
         assert_eq!(x.default_dist(&["testing".into()]), Some("testing"));
         assert_eq!(x.default_dist(&["gone".into()]), Some("stable"));
-        let was = sources_now(&r);
+        let was = now_of(&r).sources;
         std::fs::remove_file(t.join("dists/testing")).unwrap();
         std::os::unix::fs::symlink("stable", t.join("dists/testing")).unwrap();
-        assert_ne!(sources_now(&r), was);
+        assert_ne!(now_of(&r).sources, was);
     }
 
     /// Dists of their own newest first: by their Release's Version, a
@@ -1683,8 +2059,8 @@ mod tests {
     }
 
     /// An index that does not read is a place not read, the others
-    /// listed; a listing written for one repository id, or cut short,
-    /// is none.
+    /// listed: nothing of one that breaks off after its first lines; a
+    /// listing written for one repository id, or cut short, is none.
     #[test]
     fn a_listing_reads_what_it_can_and_only_its_own() {
         let d = tempfile::tempdir().unwrap();
@@ -1693,11 +2069,19 @@ mod tests {
         tree(&t);
         std::fs::remove_file(t.join("dists/stable/main/binary-arm64/Packages")).unwrap();
         write(&t, "dists/stable/main/binary-arm64/Packages.xz", "not xz");
+        let next = t.join("dists/next/main/binary-amd64");
+        std::fs::remove_file(next.join("Packages")).unwrap();
+        let text: String = (0..200)
+            .map(|i| para(&format!("partial-{i}"), "1.0", "amd64", ""))
+            .collect();
+        let gz = pkgpod_apk::gz(text.as_bytes());
+        std::fs::write(next.join("Packages.gz"), &gz[..gz.len() * 2 / 3]).unwrap();
         let never = AtomicBool::new(false);
         let x = build(&r, &never).unwrap();
         let read: Vec<bool> = x.places.iter().map(|p| p.read).collect();
-        assert_eq!(read, [true, true, false]);
+        assert_eq!(read, [false, true, false]);
         assert!(x.find("hello").is_some());
+        assert_eq!(x.find("partial-0"), None);
         let bytes = x.write();
         for cut in [1, bytes.len() / 2, bytes.len() - 1] {
             assert!(Listing::read(bytes[..cut].into()).is_none(), "{cut}");

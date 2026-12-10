@@ -541,9 +541,32 @@ pub fn lags(app: &App) -> BTreeMap<i64, Lag> {
         .unwrap_or_default()
 }
 
-fn keep(app: &App, all: &BTreeMap<i64, Lag>) -> Result<()> {
+/// What the watch found, kept: of the mirrors still there (one deleted
+/// while a round read it is not kept again). One at a time with
+/// [`forget_lag`].
+fn keep(app: &App, all: &mut BTreeMap<i64, Lag>) -> Result<()> {
+    let _one = lag_kept();
+    let there: std::collections::HashSet<i64> = app.engine.repos()?.iter().map(|r| r.id).collect();
+    all.retain(|id, _| there.contains(id));
     let text = serde_json::to_string(all).expect("json");
     crate::auth::keys::set_state(&app.db, KEPT, Some(&text))
+}
+
+fn lag_kept() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the watch found of mirror `id`, deleted, goes with it.
+pub fn forget_lag(app: &App, id: i64) {
+    let _one = lag_kept();
+    let mut all = lags(app);
+    if all.remove(&id).is_some() {
+        let text = serde_json::to_string(&all).expect("json");
+        if let Err(e) = crate::auth::keys::set_state(&app.db, KEPT, Some(&text)) {
+            tracing::warn!("mirror lag: {e}");
+        }
+    }
 }
 
 /// Mirror `r`'s `lag_alert_hours` in seconds (0: never told).
@@ -849,12 +872,17 @@ pub fn check_all(app: &App, now: i64) -> Result<()> {
     for r in &mirrors {
         let was = all.get(&r.id).cloned().unwrap_or_default();
         let mut lag = check(app, r, &was, now);
+        // Deleted while it was read: neither told nor kept.
+        if !app.engine.repo(&r.name).is_ok_and(|x| x.id == r.id) {
+            all.remove(&r.id);
+            continue;
+        }
         if let Err(e) = tell(app, r, &mut lag, now) {
             tracing::warn!("mirror lag of {}: {e}", r.name);
         }
         all.insert(r.id, lag);
     }
-    keep(app, &all)
+    keep(app, &mut all)
 }
 
 /// Runs the lag watch: a round a minute after the start, then every
@@ -1381,6 +1409,30 @@ mod tests {
         let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(sent[0]["payload"]["state"], "caught-up");
+    }
+
+    /// What the watch found of a mirror goes as it is deleted; a round
+    /// that read one deleted since keeps nothing of it.
+    #[test]
+    fn mirror_lag_of_a_deleted_mirror_is_not_kept() {
+        let (_d, app) = app();
+        let ids: Vec<i64> = ["one", "two"]
+            .iter()
+            .map(|n| {
+                let s = json!({"schedule": "0 */6 * * *"});
+                deb_mirror(&app, n, "http://127.0.0.1:9/", s).id
+            })
+            .collect();
+        check_all(&app, pkgpod_base::now()).unwrap();
+        let kept = |app: &App| lags(app).keys().copied().collect::<Vec<i64>>();
+        assert_eq!(kept(&app), ids);
+        app.delete_repo("one", "test", true).unwrap();
+        assert_eq!(kept(&app), [ids[1]]);
+        // As a round that began before the delete would keep it.
+        let mut all = lags(&app);
+        all.insert(ids[0], Lag::default());
+        keep(&app, &mut all).unwrap();
+        assert_eq!(kept(&app), [ids[1]]);
     }
 
     /// The watch's scratch goes as it ends, and with it the state

@@ -699,6 +699,7 @@ impl App {
             self.fetch.forget_repo(r.id);
             crate::jobs::import::remove_staging(&r);
             drop_state(&r);
+            crate::serving::mirrors::forget_lag(self, r.id);
             jobs::remove_logs(self, repo, &jobs);
             if let Err(e) = self.forget_name(repo, actor) {
                 tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
