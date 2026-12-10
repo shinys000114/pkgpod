@@ -183,17 +183,25 @@ pub(crate) async fn tree_part(
     let mirror = info.as_ref().is_some_and(|r| r.kind == Kind::Mirror);
     // Its files withheld: refused as the console's download refuses
     // them (a redacted file 410, a quarantined version's 403), said in
-    // place of the download.
+    // place of the download; a link to a file as the file it leads to.
     if let Some(r) = info
         .clone()
-        .filter(|_| rows.iter().any(|x| !x.sha.is_empty()))
+        .filter(|_| rows.iter().any(|x| !x.sha.is_empty() || x.link == "file"))
     {
         let (app2, c) = (app.clone(), v.caller.clone());
         let files: Vec<(String, String)> = rows
             .iter()
-            .map(|x| (x.path.clone(), x.sha.clone()))
+            .map(|x| match x.link {
+                "file" => (x.to.clone(), String::new()),
+                _ => (x.path.clone(), x.sha.clone()),
+            })
             .collect();
-        let found = api::blocking(&app, move |_| Ok(withheld_of(&app2, &c, &r, &files))).await;
+        let (version, read) = (q.version.clone(), served);
+        let found = api::blocking(&app, move |_| {
+            let files = led_to(&app2, &r, &version, read, files)?;
+            Ok(withheld_of(&app2, &c, &r, &files))
+        })
+        .await;
         for (row, w) in rows.iter_mut().zip(found.unwrap_or_default()) {
             if let Some(w) = w {
                 (row.state, row.class, row.why, row.look) = w;
@@ -267,6 +275,45 @@ pub(crate) async fn tree_part(
 /// and where an admin downloads it for a look.
 type Withheld = (&'static str, &'static str, String, String);
 
+/// `files` (a path, its sha256 in hex) of version `version` of
+/// repository `r` (its current one where empty), of its served tree or
+/// its stored one (`served`), each without a sha256 (a link's target,
+/// the path it leads to) given the sha256 of the file at its path
+/// there. Blocking.
+fn led_to(
+    app: &App,
+    r: &pkgpod_engine::RepoInfo,
+    version: &str,
+    served: bool,
+    files: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    if files.iter().all(|(_, sha)| !sha.is_empty()) || r.kind == Kind::Mirror {
+        return Ok(files);
+    }
+    let v = match version.trim() {
+        "" => app.engine.current(r)?,
+        n => Some(app.engine.resolve(&r.name, n)?),
+    };
+    let Some(v) = v else {
+        return Ok(files);
+    };
+    let root = if served { v.served() } else { v.root };
+    let objects = app.engine.objects();
+    Ok(files
+        .into_iter()
+        .map(|(path, sha)| {
+            if !sha.is_empty() {
+                return (path, sha);
+            }
+            let sha = match objects.resolve(&root, &path) {
+                Ok(Some(Entry::Blob { sha256, .. })) => sha256.hex(),
+                _ => String::new(),
+            };
+            (path, sha)
+        })
+        .collect())
+}
+
 /// Of each of `files` (its path, its sha256 in hex: none for what is
 /// no file) of repository `r`, whether it is withheld, as `c` is told.
 /// Blocking.
@@ -328,36 +375,33 @@ pub(crate) async fn file_download(
         Err(e) => return v.part_err(e),
     };
     let (app2, r2, q2) = (app.clone(), r.clone(), (q.path.clone(), q.version.clone()));
-    let found = tokio::task::spawn_blocking(
-        move || -> Result<Option<(pkgpod_base::Digest, std::path::PathBuf)>> {
-            let ver = if q2.1.is_empty() {
-                app2.engine.current(&r2)?
-            } else {
-                Some(app2.engine.resolve(&r2.name, &q2.1)?)
-            };
-            let Some(ver) = ver else { return Ok(None) };
-            let root = if q.served == "1" {
-                ver.served()
-            } else {
-                ver.root
-            };
-            // A link is followed, within the tree.
-            Ok(
-                match crate::serving::resolve_links_at(app2.engine.objects(), &root, &q2.0)? {
-                    Some((_, Entry::Blob { sha256, .. })) => {
-                        Some((sha256, r2.store().path(&sha256)))
-                    }
-                    _ => None,
-                },
-            )
-        },
-    )
+    let found = tokio::task::spawn_blocking(move || -> Result<Option<(String, Entry)>> {
+        let ver = if q2.1.is_empty() {
+            app2.engine.current(&r2)?
+        } else {
+            Some(app2.engine.resolve(&r2.name, &q2.1)?)
+        };
+        let Some(ver) = ver else { return Ok(None) };
+        let root = if q.served == "1" {
+            ver.served()
+        } else {
+            ver.root
+        };
+        // A link is followed, within the tree.
+        Ok(
+            crate::serving::resolve_links_at(app2.engine.objects(), &root, &q2.0)?
+                .filter(|(_, e)| matches!(e, Entry::Blob { .. })),
+        )
+    })
     .await;
-    let Ok(Ok(Some((sha, file)))) = found else {
+    let Ok(Ok(Some((at, entry @ Entry::Blob { sha256: sha, .. })))) = found else {
         return status_page(StatusCode::NOT_FOUND);
     };
-    // Redacted, or of a version quarantined: as its addresses refuse it.
-    if let Some(no) = crate::serving::withheld::refusal_of(&app, &r, &q.path, Some(sha), None).await
+    let file = r.store().path(&sha);
+    // Redacted, or of a version quarantined: as its addresses refuse it
+    // (a link's, as the file it leads to).
+    if let Some(no) =
+        crate::serving::withheld::refusal_of(&app, &r, &at, Some(sha), Some(entry)).await
     {
         return no;
     }

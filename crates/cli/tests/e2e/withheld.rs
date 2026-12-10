@@ -92,3 +92,67 @@ fn maven_snapshot_quarantined_on_a_proxy() {
     assert_eq!((r.status, r.body.as_str()), (200, "hello snapshot"));
 }
 
+/// Browse says a link to a withheld file as it says the file: its state
+/// in place of Download and Share…, a look for its admins alone; the
+/// console's download by the link is refused as the file's is. A link
+/// to a file served keeps its Download and Share….
+#[test]
+fn console_browse_link_rows_say_withheld_files() {
+    let s = Server::start();
+    s.mkrepo("b -f files -s visibility=public");
+    upload_text(&s, "b", "conf/a.txt", "hello key\n");
+    upload_text(&s, "b", "conf/b.txt", "acme\n");
+    for (path, to) in [
+        ("conf/key.txt", "conf/a.txt"),
+        ("conf/ok.txt", "conf/b.txt"),
+    ] {
+        let (path, to) = (format!("path={path}"), format!("to={to}"));
+        s.cli(&["op", "b", "link", &path, &to, "-y"]).unwrap();
+    }
+    cli_ok(&s, "redact b conf/a.txt --reason leaked");
+    s.add_user("w", &[("b", "write")]);
+    let lead = Console::admin(&s, "lead");
+    let writer = Console::login(&s, "w", "w-password");
+    // A link's row, by the file it leads to.
+    let row = |tree: &str, to: &str| -> String {
+        let at = tree
+            .find(&format!("title=\"a link to {to}\""))
+            .unwrap_or_else(|| panic!("{to}: {tree}"));
+        let end = tree[at..].find("</tr>").unwrap();
+        tree[at..at + end].to_string()
+    };
+    let look = format!(
+        "/api/v1/repos/b/redactions/{}/file",
+        pkgpod_deb::hash::hash_bytes(b"hello key\n").sha256
+    );
+    let tree = lead.text("/r/b/tree?path=conf");
+    let key = row(&tree, "conf/a.txt");
+    for want in [
+        "<span class=\"state bad\">Redacted</span>",
+        "Answers 410: redacted: leaked",
+        &format!("href=\"{look}\""),
+    ] {
+        assert!(key.contains(want), "{want}: {key}");
+    }
+    assert!(
+        !key.contains("Download</a>") && !key.contains("Share…"),
+        "{key}"
+    );
+    let ok = row(&tree, "conf/b.txt");
+    assert!(ok.contains("Download</a>") && ok.contains("Share…"), "{ok}");
+    assert!(!ok.contains("state bad"), "{ok}");
+    let key = row(&writer.text("/r/b/tree?path=conf"), "conf/a.txt");
+    assert!(key.contains("Redacted") && !key.contains(&look), "{key}");
+    assert!(
+        !key.contains("Download</a>") && !key.contains("Share…"),
+        "{key}"
+    );
+    // The download by the link: refused, as the file's own is.
+    for p in ["conf/key.txt", "conf/a.txt"] {
+        let r = lead.get(&format!("/r/b/file?path={p}")).send().unwrap();
+        assert_eq!(r.status().as_u16(), 410, "{p}");
+    }
+    let r = lead.get("/r/b/file?path=conf/ok.txt").send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.text().unwrap(), "acme\n");
+}
