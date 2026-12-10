@@ -163,7 +163,7 @@ A package version's **state** is one of:
 | --- | --- |
 | `available` | Everything (the default). |
 | `hidden` | Left out of the indexes clients pick versions from; its files are downloaded still by their addresses, as a yanked version's are. |
-| `quarantined` | Left out of the indexes, and its files refused (403, with the reason in the body and in `X-Pkgpod-Why`). |
+| `quarantined` | Left out of the indexes, and its files refused (403, with the reason in the body and in `X-Pkgpod-Why`) in every version kept (`@<n>/`, labels, share links, exports), with the files served beside them (a wheel's `.metadata`, a NuGet `.nuspec`, a source package's tarballs, a Maven artifact's jar). |
 
 ```sh
 pkgpod state js hello@1.0.0 quarantined --reason "a bad build"

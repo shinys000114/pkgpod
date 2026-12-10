@@ -816,6 +816,24 @@ pub trait Format: Send + Sync {
         let _ = (store, objects, root, changes);
         Ok(None)
     }
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// The package version a leaf of a state tree is a file of where it
+    /// has no catalog row of its own ([`Format::catalog`]) but goes with
+    /// another's, as the format lays a version's files out (a deb source
+    /// package's tarballs, which its `.dsc` lists; a Maven artifact's
+    /// jar, of its pom's version; a Go module's go.mod, of its zip's):
+    /// that row's name and version. `sibling` reads the leaf of the same
+    /// directory named so. What a quarantine of that version withholds
+    /// with it ([`crate::Engine::quarantined_files`]). None by default.
+    fn file_of(
+        &self,
+        path: &str,
+        entry: &Entry,
+        sibling: &dyn Fn(&str) -> Option<Entry>,
+    ) -> Option<Item> {
+        let _ = (path, entry, sibling);
+        None
+    }
 }
 
 #[cfg(test)]

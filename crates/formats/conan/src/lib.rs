@@ -182,6 +182,19 @@ impl Format for Conan {
         })
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// A revision's other files (its recipe's, a package's), of the
+    /// revision of the manifest beside them.
+    fn file_of(
+        &self,
+        path: &str,
+        _: &Entry,
+        sibling: &dyn Fn(&str) -> Option<Entry>,
+    ) -> Option<Item> {
+        let (dir, _) = path.rsplit_once('/')?;
+        self.catalog(&format!("{dir}/{MANIFEST}"), &sibling(MANIFEST)?)
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         for (path, _) in cx.objects.walk(&cx.root, "")? {
             let n = path.split('/').count();
@@ -212,5 +225,32 @@ mod tests {
         assert_eq!(i["settings"]["os"], "Linux");
         assert_eq!(i["requires"][0], "zlib/1.3.Z");
         assert!(time(0).starts_with("1970-01-01T00:00:00"));
+    }
+
+    /// A revision's files are of the revision of the manifest beside
+    /// them, a package's as its manifest's row is.
+    #[test]
+    fn revision_files_are_of_their_manifest_revision() {
+        let m = Entry::blob(Digest::of(b"manifest"), 8, Value::Null);
+        let beside = |n: &str| (n == MANIFEST).then(|| m.clone());
+        let f = Entry::blob(Digest::of(b"tgz"), 3, Value::Null);
+        let rrev = "0123456789abcdef0123";
+        for (p, extra) in [
+            (format!("hello/1.0/_/_/{rrev}/conan_export.tgz"), "recipe"),
+            (
+                format!("hello/1.0/_/_/{rrev}/packages/abcdef0123456789/{rrev}/conan_package.tgz"),
+                "package abcdef012345",
+            ),
+        ] {
+            let it = Conan.file_of(&p, &f, &beside).unwrap();
+            let want = ("hello/1.0", "#0123456789ab", extra);
+            assert_eq!(
+                (it.name.as_str(), it.version.as_str(), it.extra.as_str()),
+                want
+            );
+        }
+        let none = |_: &str| None;
+        let p = format!("hello/1.0/_/_/{rrev}/conan_export.tgz");
+        assert!(Conan.file_of(&p, &f, &none).is_none());
     }
 }

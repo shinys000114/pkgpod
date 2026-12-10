@@ -15,12 +15,14 @@
 //! keeps of them is good while that is the same. Rows go with their
 //! repository.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pkgpod_base::{Digest, now};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
+use crate::format::RepoInfo;
+use crate::tree::Entry;
 use crate::{Engine, Error, Result};
 
 /// A package version's state where it is not available.
@@ -307,6 +309,107 @@ impl Engine {
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })?)
+    }
+}
+
+// Lane w (P9e): the files of quarantined versions, in every version kept.
+
+/// Blobs of a repository's quarantined package versions, each with its
+/// version's name and version ([`Engine::quarantined_files`]).
+pub type QuarantinedFiles = HashMap<Digest, (String, String)>;
+
+impl Engine {
+    /// Repository `repo`'s (by id) state generation, the number of its
+    /// last version made and how many versions it keeps: what is read of
+    /// the files of its quarantined versions
+    /// ([`Engine::quarantined_files`]) is good while the three are the
+    /// same.
+    pub fn state_marks(&self, repo: i64) -> Result<(i64, i64, i64)> {
+        self.db()
+            .read(|c| {
+                c.query_row(
+                    "SELECT state_gen, last_seq,
+                            (SELECT count(*) FROM versions WHERE repo = ?1)
+                     FROM repos WHERE id = ?1",
+                    [repo],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no repository of id {repo}")))
+    }
+
+    /// The blobs of the versions of repository `r` kept now (detached
+    /// ones too, which labels serve) that are files of its package
+    /// versions `quarantined` (name, version), each with its version:
+    /// a leaf of their state trees whose catalog row is of one
+    /// ([`crate::Format::catalog`]) or that goes with such a row
+    /// ([`crate::Format::file_of`]), and the blobs it references
+    /// ([`crate::Format::references`]: a wheel's core metadata, served
+    /// beside it; a NuGet package's nuspec). Not a blob that is a file of
+    /// a version not quarantined too (an orig tarball two revisions
+    /// share). A directory is read once for each path it is at, however
+    /// many versions hold it. Blocks.
+    pub fn quarantined_files(
+        &self,
+        r: &RepoInfo,
+        quarantined: &HashSet<(String, String)>,
+    ) -> Result<QuarantinedFiles> {
+        let mut out = QuarantinedFiles::new();
+        if quarantined.is_empty() {
+            return Ok(out);
+        }
+        let f = self.format(&r.format)?.clone();
+        let store = r.store();
+        let roots: Vec<Digest> = self.db().read(|c| {
+            let mut st =
+                c.prepare_cached("SELECT root FROM versions WHERE repo = ?1 ORDER BY seq")?;
+            st.query_map([r.id], |x| x.get(0))?
+                .collect::<rusqlite::Result<Vec<Digest>>>()
+        })?;
+        let objects = self.objects();
+        let (mut seen, mut served) = (HashSet::new(), HashSet::new());
+        for root in &roots {
+            objects.reach_paths(root, &mut seen, &mut |path, e, dir| {
+                let Entry::Blob { sha256, .. } = e else {
+                    return Ok(());
+                };
+                let item = match f.catalog(path, e) {
+                    Some(it) => Some(it),
+                    None => {
+                        let failed = std::cell::Cell::new(None);
+                        let sibling = |name: &str| match objects.get(dir) {
+                            Ok(t) => t.get(name).cloned(),
+                            Err(e) => {
+                                failed.set(Some(e));
+                                None
+                            }
+                        };
+                        let it = f.file_of(path, e, &sibling);
+                        if let Some(e) = failed.take() {
+                            return Err(e);
+                        }
+                        it
+                    }
+                };
+                let Some(it) = item else {
+                    return Ok(());
+                };
+                let mut blobs = f.references(e, &store);
+                blobs.push(*sha256);
+                let key = (it.name, it.version);
+                if quarantined.contains(&key) {
+                    for d in blobs {
+                        out.entry(d).or_insert_with(|| key.clone());
+                    }
+                } else {
+                    served.extend(blobs);
+                }
+                Ok(())
+            })?;
+        }
+        out.retain(|d, _| !served.contains(d));
+        Ok(out)
     }
 }
 

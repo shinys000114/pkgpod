@@ -1548,6 +1548,30 @@ impl Format for Deb {
         publish(cx)
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// A source package's other files (its tarballs), of the version of
+    /// the `.dsc` beside them that lists them with their content.
+    fn file_of(
+        &self,
+        path: &str,
+        entry: &Entry,
+        sibling: &dyn Fn(&str) -> Option<Entry>,
+    ) -> Option<Item> {
+        let (d, c, dir, f) = crate::source::split_path(path)?;
+        let Entry::Blob { sha256, .. } = entry else {
+            return None;
+        };
+        let dsc = format!("{}.dsc", dir.strip_suffix("_source")?);
+        let m = crate::source::meta(&sibling(&dsc)?)?;
+        let sha = sha256.hex();
+        let listed = m.files.iter().any(|x| x.name == f && x.sha256 == sha);
+        (listed && crate::source::dir_name(&m.source, &m.version) == dir).then(|| Item {
+            name: m.source,
+            version: m.version,
+            extra: format!("{d}/{c} source"),
+        })
+    }
+
     /// A binary package's architecture; `source` for a source package.
     fn package_arch(&self, path: &str, entry: &Entry) -> Option<String> {
         if crate::source::split_path(path).is_some() {
@@ -2571,5 +2595,50 @@ mod tests {
         ] {
             assert!(check_extra(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A source package's tarballs are files of the version of the
+    /// .dsc beside them that lists them with their content; nothing else
+    /// is, a binary package's own row neither.
+    #[test]
+    fn source_tarballs_are_files_of_their_dsc_version() {
+        let file = |name: &str, data: &[u8]| crate::dsc::DscFile {
+            name: name.into(),
+            size: data.len() as u64,
+            md5: String::new(),
+            sha1: String::new(),
+            sha256: Digest::of(data).hex(),
+        };
+        let meta = crate::source::SrcMeta {
+            source: "hello".into(),
+            version: "1:1.0-1".into(),
+            stanza: String::new(),
+            files: vec![file("hello_1.0.orig.tar.gz", b"orig")],
+            dsc: file("hello_1.0-1.dsc", b"dsc"),
+        };
+        let dsc = Entry::blob(Digest::of(b"dsc"), 3, serde_json::to_value(&meta).unwrap());
+        let sibling = |n: &str| (n == "hello_1.0-1.dsc").then(|| dsc.clone());
+        let dir = "dists/noble/main/hello_1.0-1_source";
+        let orig = |data: &[u8]| Entry::blob(Digest::of(data), 4, Value::Null);
+        let it = Deb
+            .file_of(
+                &format!("{dir}/hello_1.0.orig.tar.gz"),
+                &orig(b"orig"),
+                &sibling,
+            )
+            .unwrap();
+        assert_eq!(
+            (it.name.as_str(), it.version.as_str()),
+            ("hello", "1:1.0-1")
+        );
+        assert_eq!(it.extra, "noble/main source");
+        let other = format!("{dir}/hello_1.0.orig.tar.gz");
+        assert!(Deb.file_of(&other, &orig(b"other"), &sibling).is_none());
+        let unlisted = format!("{dir}/notes.txt");
+        assert!(Deb.file_of(&unlisted, &orig(b"orig"), &sibling).is_none());
+        let elsewhere = "dists/noble/main/hello_1.0-2_source/hello_1.0.orig.tar.gz";
+        assert!(Deb.file_of(elsewhere, &orig(b"orig"), &sibling).is_none());
+        let deb = "dists/noble/main/hello_1.0_all.deb";
+        assert!(Deb.file_of(deb, &orig(b"orig"), &sibling).is_none());
     }
 }

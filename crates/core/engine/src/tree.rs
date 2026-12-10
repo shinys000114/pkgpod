@@ -532,6 +532,61 @@ impl Objects {
         Ok(())
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// [`Objects::reach`] with paths: each tree object reachable from
+    /// `root` visited once per `seen` set (by the path of the directory
+    /// it is, or is a part of, and its id), each entry not a directory
+    /// given to `leaf` with its path and the id of the directory that
+    /// holds it (whole, a large one's parts merged, as [`Objects::get`]
+    /// reads it). A directory at the same path in many versions is read
+    /// once, and a large one that changed by a file costs the parts new
+    /// to `seen`. Read from the database, not through the cache, as
+    /// [`Objects::reach`] is.
+    pub fn reach_paths(
+        &self,
+        root: &Digest,
+        seen: &mut std::collections::HashSet<(String, Digest)>,
+        leaf: &mut dyn FnMut(&str, &Entry, &Digest) -> Result<()>,
+    ) -> Result<()> {
+        self.reach_at(root, root, "", seen, leaf)
+    }
+
+    /// [`Objects::reach_paths`] of object `id`, directory `dir` or a part
+    /// of it, at `path`.
+    fn reach_at(
+        &self,
+        id: &Digest,
+        dir: &Digest,
+        path: &str,
+        seen: &mut std::collections::HashSet<(String, Digest)>,
+        leaf: &mut dyn FnMut(&str, &Entry, &Digest) -> Result<()>,
+    ) -> Result<()> {
+        if *id == empty() || !seen.insert((path.to_string(), *id)) {
+            return Ok(());
+        }
+        let data = self.data(id)?;
+        let bad = |e: serde_json::Error| Error::Corrupt(format!("tree object {id}: {e}"));
+        if is_shard(&data) {
+            let s: ShardObject = serde_json::from_slice(&data).map_err(bad)?;
+            for p in s.shard.parts.values() {
+                self.reach_at(p, dir, path, seen, leaf)?;
+            }
+            return Ok(());
+        }
+        let t: Tree = serde_json::from_slice(&data).map_err(bad)?;
+        for (name, e) in &t {
+            let p = match path {
+                "" => name.clone(),
+                _ => format!("{path}/{name}"),
+            };
+            match e {
+                Entry::Dir { id } => self.reach_at(id, id, &p, seen, leaf)?,
+                e => leaf(&p, e, dir)?,
+            }
+        }
+        Ok(())
+    }
+
     /// What `b` names that `a` does not and that is no longer stored: a
     /// tree object missing from the database (not looked up in this
     /// cache, which may still hold it) or a blob `has` says is gone. The

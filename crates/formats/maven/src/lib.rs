@@ -520,6 +520,20 @@ impl Format for Maven {
         })
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// An artifact's file that is not its pom (its jar, sources, a
+    /// signature), of the version its pom's row names: its coordinates,
+    /// as its path says them (as its metadata does).
+    fn file_of(&self, path: &str, _: &Entry, _: &dyn Fn(&str) -> Option<Entry>) -> Option<Item> {
+        let c = coord(path).ok()?;
+        let version = snapshot_file(&c).map_or_else(|| c.version.clone(), |x| x.0);
+        Some(Item {
+            name: format!("{}:{}", c.group, c.artifact),
+            version,
+            extra: String::new(),
+        })
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let mut view = Edit::new(cx.objects, pkgpod_engine::tree::empty());
         // Artifact directory -> (group, artifact, version -> files).
@@ -796,5 +810,25 @@ mod tests {
         let (md5, sha1, _) = checksums(&b"abc"[..]).unwrap();
         assert_eq!(md5, "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    /// An artifact's files that are not its pom are of the version its
+    /// pom's row names, a timestamped SNAPSHOT's by its build.
+    #[test]
+    fn artifact_files_are_of_their_pom_version() {
+        let none = |_: &str| None;
+        let e = Entry::blob(Digest::of(b"jar"), 3, Value::Null);
+        let of = |p: &str| Maven.file_of(p, &e, &none).map(|it| (it.name, it.version));
+        let release = Some(("org.acme:hello".into(), "1.0.0".into()));
+        assert_eq!(of("org/acme/hello/1.0.0/hello-1.0.0.jar"), release);
+        assert_eq!(of("org/acme/hello/1.0.0/hello-1.0.0-sources.jar"), release);
+        let pom = "org/acme/hello/1.1.0-SNAPSHOT/hello-1.1.0-20261124.055710-2.pom";
+        let jar = "org/acme/hello/1.1.0-SNAPSHOT/hello-1.1.0-20261124.055710-2.jar";
+        let meta = json!({"group": "org.acme", "artifact": "hello", "version": "1.1.0-SNAPSHOT"});
+        let row = Maven
+            .catalog(pom, &Entry::blob(Digest::of(b"pom"), 3, meta))
+            .unwrap();
+        assert_eq!(of(jar), Some((row.name, row.version)));
+        assert_eq!(of("org/acme/hello/maven-metadata.xml"), None);
     }
 }

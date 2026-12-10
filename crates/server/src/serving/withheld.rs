@@ -10,20 +10,30 @@
 //! ([`pkgpod_proto::host::Host::hidden`]). A hidden version's files are
 //! served still, as a yanked one's are.
 //!
+//! A quarantined version's files are refused in every version the
+//! repository keeps (its labels', its numbered ones'), and so are the
+//! files served beside them (a wheel's core metadata, a NuGet package's
+//! nuspec, a source package's tarballs): by their blobs, as the state
+//! trees of those versions name them
+//! ([`pkgpod_engine::Engine::quarantined_files`]).
+//!
 //! What is read of a repository is kept while its state generation is
 //! the same ([`pkgpod_engine::Engine::state_generation`], raised in the
-//! transaction of each change, whichever process makes it): a request
-//! reads that number alone, and the rows only after a change. Mirrors
-//! and groups withhold nothing of their own (a group's members withhold
-//! theirs, read through them).
+//! transaction of each change, whichever process makes it), and the
+//! files of its quarantined versions while its versions are too
+//! ([`pkgpod_engine::Engine::state_marks`]): a request reads those
+//! numbers alone, and the rows only after a change. Mirrors and groups
+//! withhold nothing of their own (a group's members withhold theirs,
+//! read through them).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_engine::format::Hidden;
+use pkgpod_engine::state::QuarantinedFiles;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, RepoInfo, State, States};
 
@@ -35,12 +45,19 @@ pub(crate) const WHY: &str = "x-pkgpod-why";
 /// What one repository withholds, as of its state generation.
 pub struct Withheld {
     generation: i64,
+    /// The number of its last version made and how many it keeps, read
+    /// with the generation: what `files` holds is good while they are
+    /// the same too.
+    versions: (i64, i64),
     /// Its package versions not available, by (name, version).
-    states: States,
+    states: Arc<States>,
     /// The same, as its indexes leave them out.
     pub(crate) hidden: Arc<Hidden>,
     /// Its redacted blobs, each with why.
-    redacted: HashMap<Digest, String>,
+    redacted: Arc<HashMap<Digest, String>>,
+    /// The blobs of its quarantined versions in every version it keeps
+    /// ([`Withheld::files`]), read when a file is first checked.
+    files: Mutex<Option<Arc<QuarantinedFiles>>>,
 }
 
 impl Withheld {
@@ -61,6 +78,29 @@ impl Withheld {
     pub(crate) fn redacted(&self, sha: &Digest) -> Option<&str> {
         self.redacted.get(sha).map(String::as_str)
     }
+
+    /// The blobs of its quarantined package versions in every version
+    /// repository `repo` keeps, with their versions: a hosted one's,
+    /// read the first time they are asked for and kept with the rest;
+    /// none of a proxy's, which keeps no versions. Blocks.
+    fn files(&self, app: &App, repo: &RepoInfo) -> Result<Arc<QuarantinedFiles>> {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = files.as_ref() {
+            return Ok(f.clone());
+        }
+        let quarantined: HashSet<(String, String)> = self
+            .states
+            .iter()
+            .filter(|(_, (s, _))| *s == State::Quarantined)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let f = Arc::new(match repo.kind {
+            Kind::Hosted => app.engine.quarantined_files(repo, &quarantined)?,
+            _ => QuarantinedFiles::new(),
+        });
+        *files = Some(f.clone());
+        Ok(f)
+    }
 }
 
 /// What the server read of each repository it withholds things of, by
@@ -69,32 +109,48 @@ impl Withheld {
 pub struct Kept(Mutex<HashMap<i64, Arc<Withheld>>>);
 
 /// What repository `repo` withholds now: read again only where its state
-/// generation changed since it was last read. Blocks.
+/// generation changed since it was last read; the files of its
+/// quarantined versions, where its versions did too. Blocks.
 pub(crate) fn of(app: &App, repo: &RepoInfo) -> Result<Arc<Withheld>> {
-    // The generation first: rows read after it are as new as it says,
-    // or newer (then the next request reads them again).
-    let generation = app.engine.state_generation(repo.id)?;
-    {
+    // The marks first: rows read after them are as new as they say, or
+    // newer (then the next request reads them again).
+    let (generation, last, count) = app.engine.state_marks(repo.id)?;
+    let versions = (last, count);
+    let same = {
         let kept = app.withheld.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = kept.get(&repo.id)
-            && w.generation == generation
-        {
-            return Ok(w.clone());
+        match kept.get(&repo.id) {
+            Some(w) if w.generation == generation && w.versions == versions => {
+                return Ok(w.clone());
+            }
+            // Its versions changed alone: its states and redactions are
+            // as read.
+            Some(w) if w.generation == generation => {
+                Some((w.states.clone(), w.hidden.clone(), w.redacted.clone()))
+            }
+            _ => None,
         }
-    }
-    let states = app.engine.states(repo.id)?;
-    let hidden = Arc::new(states.keys().cloned().collect::<Hidden>());
-    let redacted = app
-        .engine
-        .redactions(repo.id)?
-        .into_iter()
-        .map(|r| (r.sha256, r.reason))
-        .collect();
+    };
+    let (states, hidden, redacted) = match same {
+        Some(x) => x,
+        None => {
+            let states = app.engine.states(repo.id)?;
+            let hidden = Arc::new(states.keys().cloned().collect::<Hidden>());
+            let redacted = app
+                .engine
+                .redactions(repo.id)?
+                .into_iter()
+                .map(|r| (r.sha256, r.reason))
+                .collect();
+            (Arc::new(states), hidden, Arc::new(redacted))
+        }
+    };
     let w = Arc::new(Withheld {
         generation,
+        versions,
         states,
         hidden,
         redacted,
+        files: Mutex::new(None),
     });
     let mut kept = app.withheld.0.lock().unwrap_or_else(|e| e.into_inner());
     // A repository gone (deleted) leaves its row: ids are never given
@@ -187,10 +243,12 @@ fn said(what: &str, reason: &str) -> String {
 /// package version `item` (its name and version as the format's catalog
 /// names them) where the caller knows it: 410 where the blob is
 /// redacted there; 403 where the package version it is a file of is
-/// quarantined, as `item` says, else as the current version's catalog
-/// lists `path` or `sha`, else as the format reads `entry` at `path`
-/// (an older version's file). With why. None: it is served. A
-/// repository whose rows cannot be read refuses (500). Blocks.
+/// quarantined, as `item` says, else as the versions it keeps name the
+/// blob (a file of that version, or one served beside it, in any of
+/// them: [`Withheld::files`]), else as the format reads `entry` at
+/// `path`, else as the current version's catalog lists `path` or `sha`.
+/// With why. None: it is served. A repository whose rows cannot be read
+/// refuses (500). Blocks.
 pub(crate) fn check(
     app: &App,
     repo: &RepoInfo,
@@ -221,17 +279,28 @@ pub(crate) fn check(
     let found = match item {
         Some((n, v)) => Some((n.to_string(), v.to_string())),
         None => {
-            let listed = match app.engine.catalog_item(repo.id, path, sha) {
+            let files = match sha.map(|_| w.files(app, repo)).transpose() {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::error!("{}: its versions could not be read: {e}", repo.name);
+                    return Some((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "what is withheld could not be read".into(),
+                    ));
+                }
+            };
+            let kept = files.zip(sha).and_then(|(f, d)| f.get(d).cloned());
+            kept.or_else(|| {
+                let f = app.engine.format(&repo.format).ok()?;
+                let it = f.catalog(path, entry?)?;
+                Some((it.name, it.version))
+            })
+            .or_else(|| match app.engine.catalog_item(repo.id, path, sha) {
                 Ok(x) => x,
                 Err(e) => {
                     tracing::error!("{}: its catalog could not be read: {e}", repo.name);
                     None
                 }
-            };
-            listed.or_else(|| {
-                let f = app.engine.format(&repo.format).ok()?;
-                let it = f.catalog(path, entry?)?;
-                Some((it.name, it.version))
             })
         }
     };

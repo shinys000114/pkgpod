@@ -587,6 +587,24 @@ impl Format for Nuget {
         })
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// A version's symbols (.snupkg), of the version they were pushed
+    /// for.
+    fn file_of(&self, _: &str, entry: &Entry, _: &dyn Fn(&str) -> Option<Entry>) -> Option<Item> {
+        let Entry::Blob { meta, .. } = entry else {
+            return None;
+        };
+        let s = |k: &str| meta.get(k).and_then(Value::as_str).map(str::to_string);
+        if !is_symbols(meta) {
+            return None;
+        }
+        Some(Item {
+            name: s("id")?,
+            version: s("version")?,
+            extra: "symbols".into(),
+        })
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         for (p, e) in cx.objects.walk(&cx.root, "")? {
             let ok = match &e {
@@ -722,5 +740,23 @@ mod tests {
             "<packageTypes><packageType name=\"symbolspackage\"></packageType></packageTypes>",
             "x"
         ));
+    }
+
+    /// A version's symbols are of the version they were pushed for; a
+    /// package (its own row) is not a file of another.
+    #[test]
+    fn symbols_are_of_their_version() {
+        let none = |_: &str| None;
+        let sym = json!({"id": "Hello.Pk", "version": "1.0.0", "symbols": true});
+        let e = Entry::blob(Digest::of(b"snupkg"), 6, sym);
+        let it = Nuget.file_of("hello.pk/1.0.0.snupkg", &e, &none).unwrap();
+        assert_eq!(
+            (it.name.as_str(), it.version.as_str()),
+            ("Hello.Pk", "1.0.0")
+        );
+        assert!(Nuget.catalog("hello.pk/1.0.0.snupkg", &e).is_none());
+        let pkg = json!({"id": "Hello.Pk", "version": "1.0.0"});
+        let e = Entry::blob(Digest::of(b"nupkg"), 5, pkg);
+        assert!(Nuget.file_of("hello.pk/1.0.0.nupkg", &e, &none).is_none());
     }
 }

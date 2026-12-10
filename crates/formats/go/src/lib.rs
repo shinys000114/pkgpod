@@ -478,6 +478,19 @@ impl Format for Go {
         })
     }
 
+    // Lane w (P9e): what a quarantine of a package version withholds.
+    /// A version's go.mod, of the version of the zip beside it.
+    fn file_of(
+        &self,
+        path: &str,
+        _: &Entry,
+        sibling: &dyn Fn(&str) -> Option<Entry>,
+    ) -> Option<Item> {
+        let base = path.strip_suffix(".mod")?;
+        let zip = sibling(&format!("{}.zip", base.rsplit('/').next()?))?;
+        self.catalog(&format!("{base}.zip"), &zip)
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let leaves = cx.objects.walk(&cx.root, "")?;
         let paths: std::collections::HashSet<&str> =
@@ -633,5 +646,34 @@ mod tests {
             "v0.0.0-20191109021931-daa7c04131f5",
         ]);
         assert_eq!((list(&vs, &all), latest(&vs, &all)), (String::new(), None));
+    }
+
+    /// A version's go.mod is of the version of the zip beside it; none
+    /// without one.
+    #[test]
+    fn go_mod_is_of_its_zip_version() {
+        let zip = Entry::blob(
+            Digest::of(b"zip"),
+            3,
+            json!({"module": "example.com/hello", "version": "v1.0.0"}),
+        );
+        let m = Entry::blob(Digest::of(b"mod"), 3, json!({}));
+        let beside = |n: &str| (n == "v1.0.0.zip").then(|| zip.clone());
+        let it = Go
+            .file_of("example.com/hello/@v/v1.0.0.mod", &m, &beside)
+            .unwrap();
+        assert_eq!(
+            (it.name.as_str(), it.version.as_str()),
+            ("example.com/hello", "v1.0.0")
+        );
+        let none = |_: &str| None;
+        assert!(
+            Go.file_of("example.com/hello/@v/v1.0.0.mod", &m, &none)
+                .is_none()
+        );
+        assert!(
+            Go.file_of("example.com/hello/@v/v1.0.0.zip", &zip, &beside)
+                .is_none()
+        );
     }
 }

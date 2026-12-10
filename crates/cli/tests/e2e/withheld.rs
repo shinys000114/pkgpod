@@ -5,9 +5,12 @@
 //! numbers, the console, share links) and the files served beside them;
 //! a proxy's redacted files fetched again, and its SNAPSHOT files.
 
+use pkgpod_deb::testutil::{build_deb, have};
 use reqwest::Method;
+use serde_json::{Value, json};
 
 use crate::common::*;
+use crate::formats::{main_key, repo, write_files, zip_of};
 
 /// An anonymous GET of `path` at the serving listener.
 fn anon(s: &Server, path: &str) -> Reply {
@@ -155,4 +158,287 @@ fn console_browse_link_rows_say_withheld_files() {
     let r = lead.get("/r/b/file?path=conf/ok.txt").send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.text().unwrap(), "acme\n");
+}
+
+/// The Filename of package `name` `version` in Packages text `p`.
+fn pool_file(p: &str, name: &str, version: &str) -> String {
+    let stanza = p
+        .split("\n\n")
+        .find(|s| {
+            s.contains(&format!("Package: {name}\n"))
+                && s.contains(&format!("Version: {version}\n"))
+        })
+        .unwrap_or_else(|| panic!("{name} {version}: {p}"));
+    let line = stanza
+        .lines()
+        .find(|l| l.starts_with("Filename: "))
+        .unwrap();
+    line["Filename: ".len()..].to_string()
+}
+
+/// A quarantined version is refused wherever a version kept still
+/// serves it, not only where the current one lists it: deb hello 1.0,
+/// gone from the current version by cleanup and kept by label prod, is
+/// refused (403, saying why) at @prod/ and @<n>/, by the console's
+/// download, by a share link to it and by an export of that version;
+/// available again, it is served there again.
+#[test]
+fn quarantined_version_refused_in_every_kept_version() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "ppa -s visibility=public");
+    let dist = [
+        "op",
+        "ppa",
+        "dist-set",
+        "name=noble",
+        "components=main",
+        "-y",
+    ];
+    s.cli(&dist).unwrap();
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    for v in ["1.0", "2.0"] {
+        let d = build_deb(&debs, "hello", v, "all", "xz", "");
+        s.cli(&["upload", "ppa", d.to_str().unwrap()]).unwrap();
+    }
+    cli_ok(&s, "label ppa prod");
+    let prod = s.json(&["versions", "ppa"])[0]["seq"].as_i64().unwrap();
+    s.cli(&["repo", "set", "ppa", "cleanup_keep_last=1"])
+        .unwrap();
+    s.json(&["cleanup", "ppa", "-y"]);
+    let packages = |at: &str| {
+        anon(
+            &s,
+            &format!("/ppa/{at}dists/noble/main/binary-all/Packages"),
+        )
+        .body
+    };
+    assert!(!packages("").contains("Version: 1.0\n"), "{}", packages(""));
+    let file = pool_file(&packages("@prod/"), "hello", "1.0");
+    let addresses = [format!("/ppa/@prod/{file}"), format!("/ppa/@{prod}/{file}")];
+    for p in &addresses {
+        assert_eq!(anon(&s, p).status, 200, "{p}");
+    }
+    let url = s
+        .cli(&["share", "create", "ppa", &format!("@{prod}/{file}")])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    cli_ok(&s, "state ppa hello@1.0 quarantined --reason bad");
+    let why = "hello 1.0 is quarantined: bad";
+    for p in &addresses {
+        let r = anon(&s, p);
+        assert_eq!(r.status, 403, "{p}: {}", r.body);
+        assert_eq!(r.h("x-pkgpod-why").as_deref(), Some(why), "{p}");
+    }
+    let two = pool_file(&packages(""), "hello", "2.0");
+    assert_eq!(anon(&s, &format!("/ppa/{two}")).status, 200);
+    let lead = Console::admin(&s, "lead");
+    let download = format!("/r/ppa/file?path={file}&served=1&version=prod");
+    let r = lead.get(&download).send().unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let r = send_as(Method::GET, &url, Who::Anon, "");
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.h("x-pkgpod-why").as_deref(), Some(why));
+    let tar = s.dir.path().join("prod.tar");
+    let e = s
+        .cli(&["export", "ppa@prod", "-o", tar.to_str().unwrap()])
+        .unwrap_err();
+    assert!(e.contains(&format!("which is not served ({why})")), "{e}");
+
+    cli_ok(&s, "state ppa hello@1.0 available");
+    for p in &addresses {
+        assert_eq!(anon(&s, p).status, 200, "{p}");
+    }
+    assert_eq!(lead.get(&download).send().unwrap().status().as_u16(), 200);
+}
+
+/// The files served beside a quarantined version's file are refused
+/// with it (403), in a hosted repository: a wheel's core metadata
+/// (`.metadata`, PEP 658).
+#[test]
+fn quarantined_wheel_takes_its_metadata() {
+    if !have("python3") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ph -f pypi -s visibility=public");
+    let dir = s.dir.path().join("dists");
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = make_dist(&dir, "hello", "1.0", "wheel", "", 0);
+    s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
+    let name = w.file_name().unwrap().to_str().unwrap();
+    let whl = format!("/ph/files/hello/{name}");
+    let meta = format!("{whl}.metadata");
+    assert_eq!(anon(&s, &meta).status, 200);
+    cli_ok(&s, "state ph hello@1.0 quarantined --reason bad");
+    for p in [&whl, &meta] {
+        let r = anon(&s, p);
+        assert_eq!(r.status, 403, "{p}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "hello 1.0 is quarantined: bad", "{p}");
+    }
+    cli_ok(&s, "state ph hello@1.0 available");
+    assert_eq!(anon(&s, &meta).status, 200);
+}
+
+/// A quarantined NuGet version's nuspec, served beside its package by
+/// the flat container, is refused with it (403).
+#[test]
+fn quarantined_nuget_version_takes_its_nuspec() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ng -f nuget -s visibility=public");
+    let dir = s.dir.path().join("pk");
+    let nuspec = "<?xml version=\"1.0\"?><package><metadata><id>Hello.Pk</id>\
+                  <version>1.0.0</version><authors>t</authors><description>hello</description>\
+                  </metadata></package>";
+    write_files(
+        &dir,
+        &[("Hello.Pk.nuspec", nuspec), ("readme.txt", "hello")],
+    );
+    let pkg = s.dir.path().join("hello.pk.1.0.0.nupkg");
+    std::fs::write(&pkg, zip_of(&dir, &["."])).unwrap();
+    s.cli(&["upload", "ng", pkg.to_str().unwrap()]).unwrap();
+    let at = "/ng/v3-flatcontainer/hello.pk/1.0.0/hello.pk.1.0.0";
+    for p in [format!("{at}.nupkg"), format!("{at}.nuspec")] {
+        assert_eq!(anon(&s, &p).status, 200, "{p}");
+    }
+    cli_ok(&s, "state ng Hello.Pk@1.0.0 quarantined --reason bad");
+    for p in [format!("{at}.nupkg"), format!("{at}.nuspec")] {
+        let r = anon(&s, &p);
+        assert_eq!(r.status, 403, "{p}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "Hello.Pk 1.0.0 is quarantined: bad", "{p}");
+    }
+}
+
+/// A quarantined source package's tarballs are refused with its .dsc
+/// (403); an orig tarball that a revision not quarantined shares is
+/// served still, and refused once that one is quarantined too.
+#[test]
+fn quarantined_source_package_takes_its_tarballs() {
+    if !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "src -s visibility=public");
+    let dist = [
+        "op",
+        "src",
+        "dist-set",
+        "name=noble",
+        "components=main",
+        "-y",
+    ];
+    s.cli(&dist).unwrap();
+    let root = s.dir.path().join("work");
+    let orig: &[u8] = b"upstream source, version 1.0\n";
+    for rev in ["1", "2"] {
+        let debian = format!("hello_1.0-{rev}.debian.tar.xz");
+        let packaging = format!("packaging, revision {rev}\n");
+        let parts = [
+            ("hello_1.0.orig.tar.gz", orig),
+            (debian.as_str(), packaging.as_bytes()),
+        ];
+        let dsc = write_source(&root.join(rev), &format!("1.0-{rev}"), &parts);
+        s.cli(&["upload", "src", dsc.to_str().unwrap()]).unwrap();
+    }
+    let pool = |f: &str| anon(&s, &format!("/src/pool/main/h/hello/{f}"));
+    let files = [
+        "hello_1.0-1.dsc",
+        "hello_1.0-1.debian.tar.xz",
+        "hello_1.0.orig.tar.gz",
+    ];
+    for f in files {
+        assert_eq!(pool(f).status, 200, "{f}");
+    }
+    cli_ok(&s, "state src hello@1.0-1 quarantined --reason bad");
+    for (f, want) in [(files[0], 403), (files[1], 403), (files[2], 200)] {
+        let r = pool(f);
+        assert_eq!(r.status, want, "{f}: {}", r.body);
+    }
+    let r = pool(files[1]);
+    let why = r.h("x-pkgpod-why").unwrap_or_default();
+    assert_eq!(why, "hello 1.0-1 is quarantined: bad");
+    assert_eq!(pool("hello_1.0-2.debian.tar.xz").status, 200);
+    cli_ok(&s, "state src hello@1.0-2 quarantined --reason bad");
+    assert_eq!(pool(files[2]).status, 403);
+}
+
+/// A quarantined Maven version's jar is refused with its pom (403): the
+/// catalog lists the pom alone, the jar is a file of its version.
+#[test]
+fn quarantined_maven_version_takes_its_jar() {
+    let s = Server::start();
+    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    let pw = admin_password(&s);
+    let dir = "org/acme/hello/1.0.0";
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+               <artifactId>hello</artifactId><version>1.0.0</version></project>";
+    for (file, body) in [("hello-1.0.0.pom", pom), ("hello-1.0.0.jar", "hello jar")] {
+        let url = s.url(&format!("/mh/{dir}/{file}"));
+        let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+        assert_eq!(r.status, 201, "{file}");
+    }
+    let jar = format!("/mh/{dir}/hello-1.0.0.jar");
+    assert_eq!(anon(&s, &jar).status, 200);
+    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    for f in ["hello-1.0.0.pom", "hello-1.0.0.jar"] {
+        let r = anon(&s, &format!("/mh/{dir}/{f}"));
+        assert_eq!(r.status, 403, "{f}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "org.acme:hello 1.0.0 is quarantined: bad", "{f}");
+    }
+}
+
+/// npm's publish of `name` `version` to `repo` with token `w`.
+fn npm_publish(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
+    let tgz = format!("{name} {version}").into_bytes();
+    let doc = json!({
+        "name": name,
+        "versions": {version: {"name": name, "version": version}},
+        "dist-tags": {"latest": version},
+        "_attachments": {format!("{name}-{version}.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/{repo}/{name}")))
+        .bearer_auth(w)
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{name}: {}", r.text().unwrap());
+}
+
+/// npm's labelled address serves a version a label keeps, gone from the
+/// current one by cleanup: quarantined, it is refused there (403, why
+/// in npm's JSON error).
+#[test]
+fn quarantined_npm_version_refused_at_its_label() {
+    let s = Server::start();
+    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    let w = cli_token(&s, "w --repos js --write");
+    npm_publish(&s, &w, "js", "hello", "1.0.0");
+    cli_ok(&s, "label js prod");
+    npm_publish(&s, &w, "js", "hello", "2.0.0");
+    s.cli(&["repo", "set", "js", "cleanup_keep_last=1"])
+        .unwrap();
+    s.json(&["cleanup", "js", "-y"]);
+    let tgz = "/js/-/label/prod/hello/-/hello-1.0.0.tgz";
+    assert_eq!(anon(&s, "/js/hello/-/hello-1.0.0.tgz").status, 404);
+    assert_eq!(anon(&s, tgz).status, 200);
+    cli_ok(&s, "state js hello@1.0.0 quarantined --reason bad");
+    let r = anon(&s, tgz);
+    assert_eq!(r.status, 403, "{}", r.body);
+    let said: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(said, json!({"error": "hello 1.0.0 is quarantined: bad"}));
+    assert_eq!(anon(&s, "/js/hello/-/hello-2.0.0.tgz").status, 200);
 }

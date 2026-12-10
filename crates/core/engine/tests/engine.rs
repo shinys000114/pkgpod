@@ -4811,3 +4811,73 @@ fn group_check_pins_a_versioned_mirror_member() {
         .unwrap();
     e.unlabel("vm", "stable").unwrap();
 }
+
+// Lane w (P9e): the files of quarantined versions, in every version kept.
+
+/// (name, version) pairs, as quarantined.
+fn pairs(of: &[(&str, &str)]) -> std::collections::HashSet<(String, String)> {
+    of.iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect()
+}
+
+/// A quarantined version's files are found in every version kept (one
+/// no longer current, as a label keeps it), with the blobs they
+/// reference; not a blob that a version not quarantined holds too, nor
+/// one of a version retention took. The marks move with each commit and
+/// with retention.
+#[test]
+fn quarantined_files_in_every_kept_version() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    let r = e.repo("r").unwrap();
+    let store = r.store();
+    let put = |path: &str, content: &str, refs: &[Digest]| {
+        let (sha, n) = store.put_bytes(content.as_bytes()).unwrap();
+        let refs: Vec<String> = refs.iter().map(Digest::hex).collect();
+        let entry = Entry::blob(sha, n, json!({ "refs": refs }));
+        let p = e
+            .preview("r", "t", |_, ed| {
+                ed.put(path, entry)?;
+                Ok("put".into())
+            })
+            .unwrap();
+        e.apply(&p, "t").unwrap();
+        sha
+    };
+    let (side, _) = store.put_bytes(b"hello metadata").unwrap();
+    let one = put("p/hello_1", "hello one", &[side]);
+    let shared = put("p/acme_1", "same", &[]);
+    put("q/acme_2", "same", &[]);
+    e.label("r", "old", None, "", false, "t").unwrap();
+    let before = e.state_marks(r.id).unwrap();
+    let p = e.plan_remove("r", &["p/hello_1".into()], "t").unwrap();
+    e.apply(&p, "t").unwrap();
+    let marks = e.state_marks(r.id).unwrap();
+    assert_eq!(marks, (before.0, before.1 + 1, before.2 + 1));
+
+    let hello = ("hello".to_string(), "1".to_string());
+    let files = e
+        .quarantined_files(&r, &pairs(&[("hello", "1"), ("acme", "1")]))
+        .unwrap();
+    assert_eq!(files.get(&one), Some(&hello));
+    assert_eq!(files.get(&side), Some(&hello));
+    assert!(!files.contains_key(&shared), "acme 2 has it too: {files:?}");
+    let files = e
+        .quarantined_files(&r, &pairs(&[("acme", "1"), ("acme", "2")]))
+        .unwrap();
+    assert!(files.contains_key(&shared) && !files.contains_key(&one));
+    assert!(e.quarantined_files(&r, &pairs(&[])).unwrap().is_empty());
+
+    // Retention takes the versions that held hello 1.
+    e.update_settings("r", &json!({"keep_versions": 1, "keep_days": 0}))
+        .unwrap();
+    e.unlabel("r", "old").unwrap();
+    put("p/hello_2", "hello two", &[]);
+    let fewer = e.state_marks(r.id).unwrap();
+    assert_eq!((fewer.0, fewer.1), (marks.0, marks.1 + 1));
+    assert!(fewer.2 < marks.2, "{fewer:?} {marks:?}");
+    let files = e.quarantined_files(&r, &pairs(&[("hello", "1")])).unwrap();
+    assert!(files.is_empty(), "{files:?}");
+    assert!(matches!(e.state_marks(999), Err(Error::NotFound(_))));
+}
