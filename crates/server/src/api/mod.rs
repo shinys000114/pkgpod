@@ -2107,14 +2107,147 @@ pub(crate) async fn packages(
 }
 
 /// Packages the caller may read, at most `limit` of them, and whether
-/// there were more.
+/// there were more. What it finds through a group ([`read_through`]) is
+/// answered as the group's (`repo` the group): what a member it does
+/// not read itself has, never named; what a member pinned at a label
+/// has there; and, where groups are asked (`kind=group`, or `repo` a
+/// group), what every member has. Only what is answered counts to the
+/// limit.
 fn search_hits(app: &App, c: &Caller, q: &SearchQ) -> Result<(Value, bool)> {
     let limit = q.limit.unwrap_or(200).min(2000);
-    let ids: Vec<i64> = searched_repos(app, c, q)?.iter().map(|r| r.id).collect();
-    let mut v = app.engine.search_in(&q.q, Some(&ids), limit + 1)?;
-    let more = v.len() > limit;
+    let (groups, of_groups) = searched_groups(app, c, q)?;
+    let mut ids: Vec<i64> = match of_groups {
+        true => Vec::new(),
+        false => searched_repos(app, c, q)?.iter().map(|r| r.id).collect(),
+    };
+    let through: Vec<Through> = read_through(app, c, &groups)
+        .into_iter()
+        .filter(|t| of_groups || !t.reads || t.pinned.is_some())
+        .collect();
+    ids.extend(
+        through
+            .iter()
+            .filter(|t| t.pinned.is_none())
+            .map(|t| t.repo.id),
+    );
+    let found = app.engine.search_in(&q.q, Some(&ids), limit + 1)?;
+    let mut more = found.len() > limit;
+    let as_groups = |t: &Through, h: pkgpod_engine::Found| {
+        t.groups
+            .iter()
+            .map(|g| pkgpod_engine::Found {
+                repo: g.clone(),
+                ..h.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut v = Vec::new();
+    for h in found {
+        match through
+            .iter()
+            .find(|t| t.pinned.is_none() && t.repo.name == h.repo)
+        {
+            Some(t) => v.extend(as_groups(t, h)),
+            None => v.push(h),
+        }
+    }
+    for t in &through {
+        let Some(at) = &t.pinned else {
+            continue;
+        };
+        let found = app.engine.search_version(&t.repo, at, &q.q, limit + 1)?;
+        more |= found.len() > limit;
+        for h in found {
+            v.extend(as_groups(t, h));
+        }
+    }
+    v.sort_by(|a, b| (&a.name, &a.repo, &a.path).cmp(&(&b.name, &b.repo, &b.path)));
+    v.dedup_by(|a, b| (&a.repo, &a.path) == (&b.repo, &b.path));
+    more |= v.len() > limit;
     v.truncate(limit);
     Ok((json!(v), more))
+}
+
+/// The groups a search of `q` finds packages through, of those caller
+/// `c` reads, and whether it asks for groups alone: the group `repo`
+/// names; none where it names another repository, or another kind than
+/// `group`; else every one (of the format asked).
+pub(crate) fn searched_groups(app: &App, c: &Caller, q: &SearchQ) -> Result<(Vec<RepoInfo>, bool)> {
+    if q.kind.as_deref().is_some_and(|k| k != Kind::Group.as_str()) {
+        return Ok((Vec::new(), false));
+    }
+    let format = |g: &RepoInfo| q.format.as_deref().is_none_or(|f| f == g.format);
+    if let Some(n) = &q.repo {
+        let r = app.repo_for(c, n, Role::Read)?;
+        return Ok(match r.kind {
+            Kind::Group => (Some(r).into_iter().filter(format).collect(), true),
+            _ => (Vec::new(), false),
+        });
+    }
+    let groups = app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|g| g.kind == Kind::Group && format(g))
+        .filter(|g| crate::serving::role(app, c, g).is_some())
+        .collect();
+    Ok((groups, q.kind.is_some()))
+}
+
+/// A repository a group reads, as a search looks through it: its entry
+/// in the groups' lists (its name, or `name@label`), the version a label
+/// pins it at (none: as it is), whether the caller reads it itself, and
+/// the groups searched that list it so.
+pub(crate) struct Through {
+    pub(crate) repo: RepoInfo,
+    pub(crate) entry: String,
+    pub(crate) pinned: Option<pkgpod_engine::Version>,
+    pub(crate) reads: bool,
+    pub(crate) groups: Vec<String>,
+}
+
+/// What groups `groups` read as a search looks through them, each entry
+/// once: their members there, of the group's format and not groups, as
+/// the group reads them ([`crate::serving::group::pinned`]). One pinned
+/// at a label is read as of the version it names, a hosted one alone:
+/// a mirror's listing is of its newest sync, not of the one pinned.
+pub(crate) fn read_through(app: &App, c: &Caller, groups: &[RepoInfo]) -> Vec<Through> {
+    let mut out: Vec<Through> = Vec::new();
+    for g in groups {
+        for e in g.setting_list("members") {
+            let (m, label) = pkgpod_engine::group::member_entry(&e);
+            if m == g.name {
+                continue;
+            }
+            if let Some(t) = out
+                .iter_mut()
+                .find(|t| t.entry == e && t.repo.format == g.format)
+            {
+                if !t.groups.contains(&g.name) {
+                    t.groups.push(g.name.clone());
+                }
+                continue;
+            }
+            let Some(s) = crate::serving::group::pinned(app, m, label) else {
+                continue;
+            };
+            let r = s.repo;
+            if r.kind == Kind::Group
+                || r.format != g.format
+                || (label.is_some() && r.kind != Kind::Hosted)
+            {
+                continue;
+            }
+            out.push(Through {
+                reads: crate::serving::role(app, c, &r).is_some(),
+                pinned: s.current.filter(|_| label.is_some()),
+                entry: e.clone(),
+                groups: vec![g.name.clone()],
+                repo: r,
+            });
+        }
+    }
+    out
 }
 
 /// The repositories a search of `q` looks through: those the caller may

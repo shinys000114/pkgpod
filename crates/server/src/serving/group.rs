@@ -132,7 +132,7 @@ fn members(app: &App, at: &At) -> Vec<Served> {
 /// version's number, which [`App::labelled`] would take too), or is a
 /// mirror that no longer keeps its syncs as versions (whose `@` is a
 /// name of its tree again).
-fn pinned(app: &App, m: &str, label: Option<&str>) -> Option<Served> {
+pub(crate) fn pinned(app: &App, m: &str, label: Option<&str>) -> Option<Served> {
     let mut s = app.served(m).ok()?;
     if let Some(l) = label {
         if s.repo.kind == Kind::Mirror && !s.repo.versioned_mirror() {

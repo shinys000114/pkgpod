@@ -534,10 +534,10 @@ fn console_new_search_rows_by_name_with_filters() {
     // Who reads a group reads its members through it: what a member
     // they may not read has is found, in the group alone, the member
     // named nowhere; not by who does not read the group.
-    s.add_repo("inner npm");
-    s.add_repo("inner-all npm group members=inner");
-    let wi = s.add_token("wi --repos inner --write");
-    npm_publish(&s, &wi, "inner", "zeta", "1.0.0");
+    s.add_repo("vault npm");
+    s.add_repo("inner-all npm group members=vault");
+    let wi = s.add_token("wi --repos vault --write");
+    npm_publish(&s, &wi, "vault", "zeta", "1.0.0");
     s.add_user("gr", &[("inner-all", "read")]);
     let gr = Console::login(&s, "gr", "gr-password");
     let page = gr.text("/search?q=zeta");
@@ -545,21 +545,49 @@ fn console_new_search_rows_by_name_with_filters() {
     let group = "<a href=\"/r/inner-all\">inner-all</a> <span class=\"kind\">Group</span>";
     assert!(row.contains(group) && count(&page) == 1, "{page}");
     assert!(row.contains("<span class=\"name\">zeta</span>"), "{row}");
-    assert!(
-        !row.contains("/r/inner\"") && !row.contains("/r/inner/"),
-        "{row}"
-    );
+    assert!(!page.contains("vault"), "{page}");
     let none = rd.text("/search/rows?q=zeta");
     assert!(none.contains("Nothing matches."), "{none}");
-    // Not a member read at a label: what it has now the group does not
-    // serve.
-    s.pkgpod("label inner stable");
-    npm_publish(&s, &wi, "inner", "zeta-later", "1.0.0");
-    s.add_repo("pinned-all npm group members=inner@stable");
+    // What the group shows counts alone: under another kind, nothing
+    // of its members is looked through.
+    let none = gr.text("/search/rows?q=zeta&kind=hosted");
+    assert!(none.contains("Nothing matches."), "{none}");
+    // A member read at a label: what it has there, in the group alone,
+    // not what it has now; to who reads the member too, the group only
+    // where the label has the name.
+    s.pkgpod("label vault stable");
+    npm_publish(&s, &wi, "vault", "zeta-later", "1.0.0");
+    s.add_repo("pinned-all npm group members=vault@stable");
     s.add_user("pr", &[("pinned-all", "read")]);
     let pr = Console::login(&s, "pr", "pr-password");
-    let none = pr.text("/search/rows?q=zeta");
-    assert!(none.contains("Nothing matches."), "{none}");
+    let page = pr.text("/search/rows?q=zeta");
+    let row = hit(&page, "zeta");
+    let group = "<a href=\"/r/pinned-all\">pinned-all</a> <span class=\"kind\">Group</span>";
+    assert!(row.contains(group) && count(&page) == 1, "{page}");
+    assert!(
+        !page.contains("vault") && !page.contains("stable"),
+        "{page}"
+    );
+    let only = pr.text("/search/rows?q=zeta&repo=pinned-all");
+    assert!(
+        hit(&only, "zeta").contains(group) && count(&only) == 1,
+        "{only}"
+    );
+    s.add_user("both", &[("vault", "read"), ("pinned-all", "read")]);
+    let both = Console::login(&s, "both", "both-password");
+    let page = both.text("/search/rows?q=zeta");
+    let later = hit(&page, "zeta-later");
+    assert!(
+        later.contains("<a href=\"/r/vault/p/zeta-later\">vault</a>")
+            && !later.contains("pinned-all"),
+        "{later}"
+    );
+    let row = hit(&page, "zeta");
+    assert!(row.contains(">vault</a>") && row.contains(group), "{row}");
+    assert!(
+        !page.contains("vault@") && !page.contains("stable"),
+        "{page}"
+    );
 }
 
 /// A sha256 one current file has goes to it; one several paths had

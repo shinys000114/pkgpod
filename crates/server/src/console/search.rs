@@ -228,26 +228,46 @@ pub(crate) fn sha256_asked(q: &str) -> Option<String> {
 /// proxies' caches and the deb mirrors' listings, a row a name of a
 /// format, newest version first found; the groups the caller reads
 /// that have a member of the row in it; then only where the kind and
-/// repository asked are. Blocking.
+/// repository asked are. Only what may be shown is looked through
+/// (so counts to the limit): what the groups asked read, members the
+/// caller does not read and members pinned at a label, are looked
+/// through only where groups are shown ([`api::searched_groups`]),
+/// and where groups are asked, their members alone. Blocking.
 fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     let q = a.q.trim();
     if q.is_empty() {
         return Ok(SearchRows::default());
     }
     let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-    // A group holds no package: one asked for, or groups, are found
-    // through their members, all looked through.
-    let group = a.kind == "group"
-        || (!a.repo.is_empty() && app.repo_for(c, &a.repo, Role::Read)?.kind == Kind::Group);
     let ask = api::SearchQ {
         q: q.to_string(),
-        repo: if group { None } else { some(&a.repo) },
+        repo: some(&a.repo),
         limit: Some(LIMIT),
         format: some(&a.format),
-        kind: if group { None } else { some(&a.kind) },
+        kind: some(&a.kind),
     };
-    let mut repos = api::searched_repos(app, c, &ask)?;
-    let hidden = through_groups(app, c, a, group, &mut repos)?;
+    // A group holds no package: one asked for, or groups, are found
+    // through their members alone.
+    let (searched, of_groups) = api::searched_groups(app, c, &ask)?;
+    let through = api::read_through(app, c, &searched);
+    let mut repos = match of_groups {
+        true => Vec::new(),
+        false => api::searched_repos(app, c, &ask)?,
+    };
+    // A member read through a group alone is named nowhere, nor one
+    // pinned at a label (what it has there, the group alone serves): by
+    // its entry (`name@label`).
+    let mut hidden: HashSet<String> = HashSet::new();
+    for t in &through {
+        if t.pinned.is_some() {
+            hidden.insert(t.entry.clone());
+        } else if !t.reads {
+            hidden.insert(t.repo.name.clone());
+            repos.push(t.repo.clone());
+        } else if of_groups {
+            repos.push(t.repo.clone());
+        }
+    }
     let ids: Vec<i64> = repos
         .iter()
         .filter(|r| r.kind == Kind::Hosted)
@@ -259,12 +279,25 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
         .map(|r| r.id)
         .collect();
     let mut hits = app.engine.search_in(q, Some(&ids), LIMIT + 1)?;
+    // What a member pinned at a label has there, by its entry.
+    let mut pinned = Vec::new();
+    for t in &through {
+        let Some(at) = &t.pinned else {
+            continue;
+        };
+        let found = app.engine.search_version(&t.repo, at, q, LIMIT + 1)?;
+        pinned.extend(found.into_iter().map(|h| pkgpod_engine::Found {
+            repo: t.entry.clone(),
+            ..h
+        }));
+    }
+    pinned.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cached = if proxies.is_empty() {
         Vec::new()
     } else {
         api::search_cached(app, q, &proxies, LIMIT + 1)?
     };
-    let mut more = hits.len() > LIMIT || cached.len() > LIMIT;
+    let mut more = hits.len() > LIMIT || cached.len() > LIMIT || pinned.len() > LIMIT;
     hits.truncate(LIMIT);
     cached.truncate(LIMIT);
     // A mirror's names, a row a version, from its listing; how many
@@ -313,7 +346,8 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     // versions.
     let mut rows: Vec<(String, String, Vec<Versions>)> = Vec::new();
     let mut at: HashMap<(String, String), usize> = HashMap::new();
-    for h in hits.into_iter().chain(cached) {
+    pinned.truncate(LIMIT);
+    for h in hits.into_iter().chain(cached).chain(pinned) {
         let i = *at
             .entry((h.name.clone(), h.format.clone()))
             .or_insert_with(|| {
@@ -338,18 +372,16 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
         .formats()
         .map(|f| (f.id().to_string(), f.title().to_string()))
         .collect();
-    // The groups the caller reads, and what they read.
+    // The groups the caller reads, and what they read: each member by
+    // its entry, so that one pinned at a label has a name there only
+    // where it had at the label.
     let groups: Vec<(String, String, Vec<String>)> = app
         .engine
         .repos()?
         .into_iter()
         .filter(|g| g.kind == Kind::Group && crate::serving::role(app, c, g).is_some())
         .map(|g| {
-            let members = g
-                .setting_list("members")
-                .iter()
-                .map(|m| pkgpod_engine::group::member_repo(m).to_string())
-                .collect();
+            let members = g.setting_list("members");
             (g.name, g.format, members)
         })
         .collect();
@@ -443,42 +475,6 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
 
 /// A repository's name and the versions found there of a name.
 type Versions = (String, Vec<String>);
-
-/// The members of the groups caller `c` reads that it does not read
-/// itself (of the format asked; where no other repository is asked,
-/// or a group), added to `repos`: a group reads every member, so what
-/// they have is found, in the group alone. Their names, said nowhere.
-/// Not one a group reads at a label: what it has now is not what the
-/// group serves.
-fn through_groups(
-    app: &App,
-    c: &Caller,
-    a: &SearchArgs,
-    group: bool,
-    repos: &mut Vec<pkgpod_engine::RepoInfo>,
-) -> Result<std::collections::HashSet<String>> {
-    let mut hidden = std::collections::HashSet::new();
-    if !a.repo.is_empty() && !group {
-        return Ok(hidden);
-    }
-    let all = app.engine.repos()?;
-    let read = |r: &pkgpod_engine::RepoInfo| crate::serving::role(app, c, r).is_some();
-    for g in all.iter().filter(|g| g.kind == Kind::Group && read(g)) {
-        for m in g.setting_list("members") {
-            let (m, None) = pkgpod_engine::group::member_entry(&m) else {
-                continue;
-            };
-            let Some(r) = all.iter().find(|r| r.name == m && r.kind != Kind::Group) else {
-                continue;
-            };
-            let asked = a.format.is_empty() || r.format == a.format;
-            if asked && !read(r) && hidden.insert(r.name.clone()) {
-                repos.push(r.clone());
-            }
-        }
-    }
-    Ok(hidden)
-}
 
 /// A kind as the rows say it.
 fn kind_said(k: Kind) -> &'static str {

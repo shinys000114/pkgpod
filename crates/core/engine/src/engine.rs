@@ -2871,6 +2871,50 @@ impl Engine {
         Ok(v)
     }
 
+    /// [`search_in`](Self::search_in) of version `v` of repository `r`
+    /// (one a group pins at a label): the catalog's rows where it is
+    /// the current one, else its state tree's, read as the catalog
+    /// reads a version's (a name matched as `LIKE` matches it, ASCII
+    /// letters in either case), in the catalog's order, at most `limit`.
+    pub fn search_version(
+        &self,
+        r: &RepoInfo,
+        v: &Version,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<Found>> {
+        if r.current == Some(v.id) {
+            return self.search_in(q, Some(&[r.id]), limit);
+        }
+        let f = self.format(&r.format)?.clone();
+        let q = q.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for (path, e) in self.objects.walk(&v.root, "")? {
+            let Some(it) = f.catalog(&path, &e) else {
+                continue;
+            };
+            if !it.name.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let size = match e {
+                Entry::Blob { size, .. } => size,
+                _ => 0,
+            };
+            out.push(Found {
+                repo: r.name.clone(),
+                format: r.format.clone(),
+                path,
+                name: it.name,
+                version: it.version,
+                extra: it.extra,
+                size,
+            });
+        }
+        out.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     // ---- retention ----
 
     /// Deletes versions retention does not keep: not current, not

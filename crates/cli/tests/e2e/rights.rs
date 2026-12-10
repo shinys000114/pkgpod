@@ -2691,6 +2691,106 @@ fn search_tells_nothing_of_private_repositories() {
     assert_eq!(search("q=inner", admin).1.len(), 6);
 }
 
+/// Who reads a group finds through it what its members have, answered
+/// as the group's: what a member they may not read has (the member named
+/// nowhere), what a member pinned at a label has there (not what it has
+/// now), and, where groups are asked, what any member has. What is not
+/// answered counts nothing to the limit; who does not read the group
+/// finds nothing of it.
+#[test]
+fn search_finds_through_a_group_naming_no_member_unread() {
+    let s = Server::start();
+    s.add_repo("vault files");
+    s.add_repo("open files visibility=public");
+    s.upload_text("vault", "lib/zeta.txt", "zeta");
+    s.pkgpod("label vault stable");
+    s.upload_text("vault", "lib/zeta-later.txt", "later");
+    s.upload_text("open", "lib/zeta-open.txt", "open");
+    s.add_repo("inner-all files group members=vault");
+    s.add_repo("pinned-all files group members=vault@stable");
+    s.add_user("gr", &[("inner-all", "read")]);
+    s.add_user("pr", &[("pinned-all", "read")]);
+    s.add_user("both", &[("vault", "read"), ("pinned-all", "read")]);
+    s.add_user("rd", &[]);
+    let search = |q: &str, who: Who| {
+        let url = format!("{}/api/v1/search?{q}", s.api);
+        let r = send_as(Method::GET, &url, who, "");
+        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        let rows: Vec<String> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                format!(
+                    "{} {}",
+                    h["repo"].as_str().unwrap(),
+                    h["name"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let more = r.headers.contains_key("x-pkgpod-more");
+        (r.status, rows, more, r.body)
+    };
+    let rows = |q: &str, who: Who| {
+        let (st, rows, more, body) = search(q, who);
+        assert_eq!(st, 200, "{q}: {body}");
+        assert!(
+            !body.contains("vault@") && !body.contains("stable"),
+            "{q}: {body}"
+        );
+        (rows, more)
+    };
+    let open = "open zeta-open.txt";
+    // Through the group alone: answered as the group's, the member
+    // never named.
+    let (got, more) = rows("q=zeta", Who::User("gr"));
+    assert_eq!(
+        (got, more),
+        (
+            vec![
+                "inner-all zeta-later.txt".into(),
+                open.into(),
+                "inner-all zeta.txt".into()
+            ],
+            false
+        )
+    );
+    assert!(!search("q=zeta", Who::User("gr")).3.contains("vault"));
+    let (got, more) = rows("q=zeta&limit=1", Who::User("gr"));
+    assert_eq!((got, more), (vec!["inner-all zeta-later.txt".into()], true));
+    // Under another kind its members are not looked through: they take
+    // no place under the limit, nor tell there are more.
+    let (got, more) = rows("q=zeta&kind=hosted&limit=1", Who::User("gr"));
+    assert_eq!((got, more), (vec![open.to_string()], false));
+    for q in ["q=zeta&repo=inner-all", "q=zeta&kind=group"] {
+        let (got, _) = rows(q, Who::User("gr"));
+        let want = ["inner-all zeta-later.txt", "inner-all zeta.txt"];
+        assert_eq!(got, want, "{q}");
+    }
+    // Pinned at a label: what it had there.
+    let (got, _) = rows("q=zeta", Who::User("pr"));
+    assert_eq!(got, [open, "pinned-all zeta.txt"]);
+    assert!(!search("q=zeta", Who::User("pr")).3.contains("vault"));
+    // Who reads the member too finds what it has as its own, and the
+    // pinned group's only where its label has it.
+    let (got, _) = rows("q=zeta", Who::User("both"));
+    let want = [
+        "vault zeta-later.txt",
+        open,
+        "pinned-all zeta.txt",
+        "vault zeta.txt",
+    ];
+    assert_eq!(got, want);
+    // Who reads no group: nothing of them, a group as one not there.
+    for who in [Who::User("rd"), Who::Anon] {
+        assert_eq!(rows("q=zeta", who), (vec![open.to_string()], false));
+        let group = search("q=zeta&repo=inner-all", who);
+        let nosuch = search("q=zeta&repo=nosuch", who);
+        assert_ne!(group.0, 200);
+        assert_eq!(group.0, nosuch.0);
+    }
+}
+
 /// A caller without a right to a repository learns nothing of it: not
 /// its notes, not which labels it has; a logged-in one is answered as if
 /// it were not there, and only a reader who may not write is refused.

@@ -1789,7 +1789,11 @@ RPM, Arch, Alpine; a mirror's hit opens its Packages at the first dist
 or index that lists it), with its newest version and
 each repository it is found in (and a group you may read that reads
 one of them); Format, Kind and Repository narrow it (`format=`,
-`kind=`, `repo=` in the address). A file's sha256 (`sha256:` before
+`kind=`, `repo=` in the address).
+A group you may read finds what its members have, a member pinned at
+a label as of that label, and names no member you may not read
+itself; only what can be shown counts to the rows' limit.
+A file's sha256 (`sha256:` before
 it or not) held by the current version of one repository goes to it;
 else Search lists each path of a repository you may read that held
 it, from which version and when, whether the current version holds
@@ -1948,7 +1952,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions, each with its `origin`; a CI deploy's `provenance` to a caller who logged in (trusted publishing). |
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
-| `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=&format=&kind=` | Packages (search: in the repositories you may read, narrowed to one repository, format or kind). |
+| `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=&format=&kind=` | Packages (search: in the repositories you may read, narrowed to one repository, format or kind; what a group you read finds through its members is answered as the group's, `repo` the group: what a member you may not read has, what a member pinned at a label has there, and with `kind=group` or `repo=<group>` what every member has). |
 | `POST /api/v1/repos/<repo>/upload` | An upload: the file as the body (`?filename=`), or a multipart form whose file fields are one upload; the query (or the form's other fields) holds the format's upload parameters, and `sha256`, what each file must be ([Checksums](files.md#checksums)). |
 | `POST /api/v1/repos/<repo>/ops/<op>` | A format operation; the body holds its parameters. |
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |
