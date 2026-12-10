@@ -214,18 +214,20 @@ pub fn run(
     // Each file once, under its path in the newest version that has it.
     let mut walked = HashSet::new();
     let mut seen = HashSet::new();
-    let mut blobs: Vec<(String, Digest)> = Vec::new();
+    // Each with whether its path is the current version's.
+    let mut blobs: Vec<(String, Digest, bool)> = Vec::new();
     for v in &kept {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let at = match Some(v.seq) == current {
+        let now = Some(v.seq) == current;
+        let at = match now {
             true => String::new(),
             false => format!("@{}/", v.seq),
         };
         each_new(objs, &v.root, "", &mut walked, &mut |path, sha| {
             if seen.insert(sha) {
-                blobs.push((format!("{at}{path}"), sha));
+                blobs.push((format!("{at}{path}"), sha, now));
             }
         })
         .map_err(|e| format!("reading version {}: {e}", v.seq))?;
@@ -237,7 +239,7 @@ pub fn run(
         blobs.len()
     ));
     let mut found: Vec<(Digest, Vec<Found>)> = Vec::new();
-    for (i, (path, sha)) in blobs.iter().enumerate() {
+    for (i, (path, sha, now)) in blobs.iter().enumerate() {
         if cancelled() {
             return Err("cancelled".into());
         }
@@ -266,11 +268,12 @@ pub fn run(
             let line = f.line.map(|l| format!(", line {l}")).unwrap_or_default();
             log(&format!("  {} in {}{line}: {}", f.rule, f.path, f.preview));
             these.push(Found {
-                // Of the current version, as its path says; else by its
-                // sha256, which `pkgpod redact` takes of any version.
-                file: match path.starts_with('@') {
-                    false => path.clone(),
-                    true => format!("sha256:{}", sha.hex()),
+                // Of the current version, by its path (an npm scope's
+                // starts with '@' too); else by its sha256, which
+                // `pkgpod redact` takes of any version.
+                file: match now {
+                    true => path.clone(),
+                    false => format!("sha256:{}", sha.hex()),
                 },
                 path: f.path,
                 line: f.line,
@@ -511,6 +514,40 @@ mod tests {
         };
         assert_eq!(summary(&clean), "no secrets found in 1 file of 2 versions");
         assert!(commands("acme", &clean).is_empty());
+    }
+
+    /// A file of the current version whose path starts with '@' (an npm
+    /// scope's) is named by its path, as any of the current version is.
+    #[test]
+    fn repo_scan_names_a_scoped_path_of_the_current_version() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        put(&app, "acme", &[("@acme/hello/conf.ini", &aws_pair())]);
+        let r = app.engine.repo("acme").unwrap();
+        let rep = run(
+            &app,
+            &r,
+            &Limits::default(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(rep.findings.len(), 1, "{:?}", rep.findings);
+        assert_eq!(rep.findings[0].file, "@acme/hello/conf.ini");
+        let rule = rep.findings[0].rule.as_str();
+        assert_eq!(
+            rep.commands,
+            [redact_command("acme", "@acme/hello/conf.ini", &[rule])]
+        );
     }
 
     /// A scan reads every version the repository keeps, each file once
