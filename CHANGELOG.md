@@ -940,6 +940,21 @@ Supply chain:
   error keeps the address without its query or credentials.
 - A dump carries package states, redactions, held changes, first
   sightings and server hooks.
+- The console: a repository's Held for review tab (shown while any
+  upload is held) and a page for each held upload, with what the
+  checks found, each check's answer and the files, and Release… and
+  Reject… (with an optional reason); repository admins get a line on
+  the home page, counted by the bell. Package pages show each
+  version's state and redacted files, with why (who and when, and
+  Hide…, Quarantine…, Make available…, Redact… and Serve again…, for
+  its admins); a proxy's package page lists the versions seen
+  upstream, when each was first seen, its state and when a cooldown
+  lets it through. Repository settings gain Checks before publishing,
+  After publishing, Names and replacing (with Claim a name…) and
+  Cooldown, for its admins, without the settings its format ignores;
+  Server → Hooks lists, adds, changes, tests and removes hooks; Scan
+  for secrets, from a repository's ⋮ menu, ends on a job page with
+  Redact… for each file and Redact all….
 
 Operations:
 
