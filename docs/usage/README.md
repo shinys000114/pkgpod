@@ -2166,3 +2166,7 @@ wrong with the server, each finding with the command that fixes it
 | Ansible Galaxy | `galaxy` | hosted | [galaxy](galaxy.md) |
 | Conan | `conan` | hosted | [conan](conan.md) |
 | Swift | `swift` | hosted | [swift](swift.md) |
+
+What the checks before publishing, states, cooldowns and package names
+do in each format, and how clients see a held upload: [Supply
+chain](supply-chain.md).
