@@ -280,10 +280,17 @@ pub(crate) async fn mirror_index_packages(
         out.note = PREPARING.into();
         return render(&out);
     };
+    // The index asked; a link to a name in it (search, a package's
+    // page) names it as its dist.
+    let asked = if q.place.is_empty() {
+        &q.dist
+    } else {
+        &q.place
+    };
     let chosen = x
         .places
         .iter()
-        .position(|p| p.dist == q.place)
+        .position(|p| p.dist == *asked)
         .or((!x.places.is_empty()).then_some(0));
     out.places = x
         .places
@@ -1006,6 +1013,110 @@ mod tests {
                 && page.contains("/el/el9/Packages/gcc-c++-14-1.x86_64.rpm\" download>"),
             "{page}"
         );
+    }
+
+    /// An Alpine mirror's names are found by a search, a hit opening
+    /// the index that lists it; a hosted package's page says what of
+    /// the mirror it depends on, and which of its packages depend on its
+    /// name there.
+    #[tokio::test]
+    async fn console_apk_mirror_names_are_searched_and_depended_on() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let repo = |name: &str, kind: Kind, settings: serde_json::Value| {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "apk".into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap()
+        };
+        let set = json!({"source": "http://127.0.0.1:9/", "branches": ["v3.21"],
+            "repos": ["main", "community"], "architectures": ["x86_64"]});
+        let m = repo("alpine", Kind::Mirror, set);
+        let stanza =
+            |p: &str, d: &str| format!("C:Q1aGVsbG8=\nP:{p}\nV:1.0-r0\nA:x86_64\nS:5\nD:{d}\n\n");
+        let musl = "so:libc.musl-x86_64.so.1";
+        for (r, text) in [
+            ("main", stanza("busybox", musl) + &stanza("hello", musl)),
+            ("community", stanza("acme", &format!("hello>=1.0 {musl}"))),
+        ] {
+            let dir = m.tree_dir().join(format!("v3.21/{r}/x86_64"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let tar = pkgpod_apk::tar(&[("APKINDEX", text.as_bytes())], 0, false);
+            std::fs::write(dir.join("APKINDEX.tar.gz"), pkgpod_apk::gz(&tar)).unwrap();
+        }
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::jobs::mirror_index::refresh(&m, &never, &|_| {});
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let rows = shown(&app, &sid, "/search/rows?q=acme").await;
+        let href = "/r/alpine?tab=packages&#38;q=acme&#38;dist=v3.21%2Fcommunity%2Fx86_64";
+        assert!(
+            rows.contains(&format!("<a href=\"{href}\">alpine</a>")),
+            "{rows}"
+        );
+        let tab = shown(
+            &app,
+            &sid,
+            "/r/alpine/packages?q=acme&dist=v3.21%2Fcommunity%2Fx86_64",
+        )
+        .await;
+        assert!(tab.contains("<b>acme</b>"), "{tab}");
+        // A hosted package, as an upload of it would be kept.
+        let r = repo("alp", Kind::Hosted, json!({}));
+        app.engine
+            .change(&r, "test", |cx, e| {
+                let (sha, size) = cx.store.put_bytes(b"hello")?;
+                let stanza = format!("P:hello\nV:1.0-r0\nD:busybox>=1.36 {musl}\n");
+                e.put(
+                    "v3.21/main/x86_64/hello-1.0-r0.apk",
+                    Entry::blob(
+                        sha,
+                        size,
+                        json!({"name": "hello", "version": "1.0-r0", "arch": "x86_64", "stanza": stanza}),
+                    ),
+                )?;
+                Ok("hello".into())
+            })
+            .unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog SET name = 'hello', version = '1.0-r0' WHERE repo = ?1",
+                    [r.id],
+                )
+            })
+            .unwrap();
+        let admin = Caller {
+            user: Some(u),
+            scope: None,
+        };
+        let p = super::super::package::package_of_for_tests(&app, &admin, "alp", "hello");
+        let said: Vec<(&str, &str, bool, Vec<&str>)> = p
+            .relations
+            .iter()
+            .map(|x| {
+                let found = x.found.iter().map(|f| f.0.as_str()).collect();
+                (x.field, x.text.as_str(), x.by_name, found)
+            })
+            .collect();
+        let busybox = "/r/alpine?tab=packages&q=busybox&dist=v3.21%2Fmain%2Fx86_64";
+        assert_eq!(
+            said,
+            [
+                ("Depends", "busybox>=1.36", true, vec![busybox]),
+                ("Depends", musl, false, vec![]),
+            ]
+        );
+        let used: Vec<(&str, &str, &str)> = p
+            .used_by
+            .iter()
+            .map(|u| (u.name.as_str(), u.relation.as_str(), u.repo.as_str()))
+            .collect();
+        assert_eq!(used, [("acme", "Depends: hello>=1.0", "alpine")]);
+        assert!(p.relations_read && p.used_read && p.used_hosted);
     }
 
     /// A Packages tab reads [`READ_ROWS`] rows at most, and says when

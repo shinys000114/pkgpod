@@ -111,6 +111,9 @@ pub struct Package {
     pub href: String,
     pub sha256: String,
     pub size: u64,
+    /// What it requires (`glibc >= 2.34`, `/bin/sh`, `libc.so.6()(64bit)`),
+    /// as [`parse_primary_with`] reads it when asked; else none.
+    pub requires: Vec<String>,
 }
 
 fn attr(e: &BytesStart, name: &str) -> Option<String> {
@@ -226,9 +229,43 @@ pub fn parse_repomd(xml: &[u8]) -> Result<Vec<Data>, Error> {
 
 /// `primary`'s packages, read as a stream (it can be hundreds of MB).
 pub fn parse_primary(r: impl BufRead) -> Result<Vec<Package>, Error> {
+    parse_primary_with(r, false)
+}
+
+/// What a requirement says: its name, and how it is bound
+/// (`glibc >= 2.34`).
+fn requirement(e: &BytesStart) -> Option<String> {
+    let name = attr(e, "name").filter(|n| !n.is_empty())?;
+    let op = match attr(e, "flags").as_deref() {
+        Some("EQ") => "=",
+        Some("LT") => "<",
+        Some("GT") => ">",
+        Some("LE") => "<=",
+        Some("GE") => ">=",
+        _ => return Some(name),
+    };
+    let ver = attr(e, "ver").unwrap_or_default();
+    if ver.is_empty() {
+        return Some(name);
+    }
+    let mut v = match attr(e, "epoch").as_deref() {
+        None | Some("0") | Some("") => ver,
+        Some(ep) => format!("{ep}:{ver}"),
+    };
+    if let Some(rel) = attr(e, "rel").filter(|r| !r.is_empty()) {
+        v = format!("{v}-{rel}");
+    }
+    Some(format!("{name} {op} {v}"))
+}
+
+/// [`parse_primary`], each package's requirements read too where
+/// `requires` (its `rpm:requires`, not what it provides, conflicts
+/// with or obsoletes).
+pub fn parse_primary_with(r: impl BufRead, requires: bool) -> Result<Vec<Package>, Error> {
     let mut r = quick_xml::Reader::from_reader(r);
     let mut out = Vec::new();
     let mut cur: Option<Package> = None;
+    let mut in_requires = false;
     let mut sum_type = String::new();
     let mut in_sum = false;
     // The package's own <name> and <arch> (not those of its format).
@@ -240,12 +277,14 @@ pub fn parse_primary(r: impl BufRead) -> Result<Vec<Package>, Error> {
         let ev = r
             .read_event_into(&mut buf)
             .map_err(|e| xml_err("primary", e))?;
+        let start = matches!(ev, Event::Start(_));
         match ev {
             Event::Start(e) | Event::Empty(e) => {
                 let name = e.local_name();
                 match name.as_ref() {
                     "package" => {
                         depth = 0;
+                        in_requires = false;
                         cur = Some(Package {
                             name: String::new(),
                             version: String::new(),
@@ -253,7 +292,14 @@ pub fn parse_primary(r: impl BufRead) -> Result<Vec<Package>, Error> {
                             href: String::new(),
                             sha256: String::new(),
                             size: 0,
+                            requires: Vec::new(),
                         })
+                    }
+                    "requires" if requires && depth > 0 => in_requires = start,
+                    "entry" if in_requires => {
+                        if let (Some(p), Some(q)) = (&mut cur, requirement(&e)) {
+                            p.requires.push(q);
+                        }
                     }
                     n @ ("name" | "arch") if cur.is_some() && depth == 0 => {
                         field = Some(if n == "name" { "name" } else { "arch" });
@@ -301,6 +347,7 @@ pub fn parse_primary(r: impl BufRead) -> Result<Vec<Package>, Error> {
             Event::Text(t) if in_sum || field.is_some() => text.push_str(&t.into_inner()),
             Event::End(e) => match e.local_name().as_ref() {
                 "format" if depth > 0 => depth -= 1,
+                "requires" => in_requires = false,
                 n @ ("name" | "arch")
                     if field == Some(if n == "name" { "name" } else { "arch" }) =>
                 {
@@ -688,7 +735,8 @@ mod tests {
                     arch: "noarch".into(),
                     href: "Packages/a/a-1.rpm".into(),
                     sha256: "1111".into(),
-                    size: 10
+                    size: 10,
+                    requires: Vec::new(),
                 },
                 Package {
                     name: "b".into(),
@@ -696,9 +744,23 @@ mod tests {
                     arch: "x86_64".into(),
                     href: "Packages/b/b-1.rpm".into(),
                     sha256: "2222".into(),
-                    size: 5
+                    size: 5,
+                    requires: Vec::new(),
                 },
             ]
+        );
+        // Asked, what it requires; not what it provides or conflicts with.
+        let with = xml.replace(
+            r#"<rpm:requires><rpm:entry name="b"/></rpm:requires>"#,
+            r#"<rpm:provides><rpm:entry name="a" flags="EQ" ver="1.0"/></rpm:provides><rpm:requires><rpm:entry name="b"/><rpm:entry name="c" flags="GE" epoch="1" ver="2" rel="3"/><rpm:entry name="/bin/sh"/></rpm:requires><rpm:conflicts><rpm:entry name="d"/></rpm:conflicts>"#,
+        );
+        let p = parse_primary_with(with.as_bytes(), true).unwrap();
+        assert_eq!(p[0].requires, ["b", "c >= 1:2-3", "/bin/sh"]);
+        assert!(p[1].requires.is_empty());
+        assert!(
+            parse_primary(with.as_bytes()).unwrap()[0]
+                .requires
+                .is_empty()
         );
     }
 

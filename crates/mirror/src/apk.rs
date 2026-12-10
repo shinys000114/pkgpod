@@ -90,10 +90,13 @@ pub struct Package {
     pub size: u64,
     /// `Q1…`
     pub checksum: String,
+    /// What it depends on, as `D:` says (`so:libc.musl-x86_64.so.1`,
+    /// `busybox>=1.36`, `!conflict`).
+    pub depends: Vec<String>,
 }
 
 /// An `APKINDEX.tar.gz`'s packages (its `APKINDEX` stanzas: `P:`, `V:`,
-/// `S:`, `C:`).
+/// `S:`, `C:`, `D:`).
 pub fn parse_index(data: &[u8]) -> Result<Vec<Package>, Error> {
     let mut tar = Vec::new();
     crate::pkgs::read_index(flate2::read::MultiGzDecoder::new(data), &mut tar)
@@ -155,6 +158,9 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Package>, Error> {
             file,
             size,
             checksum: c,
+            depends: field('D')
+                .map(|d| d.split_whitespace().map(String::from).collect())
+                .unwrap_or_default(),
         });
     }
     Ok(out)
@@ -346,7 +352,7 @@ mod tests {
 
     #[test]
     fn an_index_names_its_packages() {
-        let text = "C:Q100eg1kKEqP5BEuJ8JXPN20E4TME=\nP:2bwm\nV:0.3-r2\nA:x86_64\nS:22857\n\n\
+        let text = "C:Q100eg1kKEqP5BEuJ8JXPN20E4TME=\nP:2bwm\nV:0.3-r2\nA:x86_64\nS:22857\nD:so:libc.musl-x86_64.so.1 busybox>=1.36\n\n\
                     C:Q15EUAS06PzPympjNLAOYZtO9HyeA=\nP:2bwm-doc\nV:0.3-r2\nA:x86_64\nS:4926\n\n";
         let tar = pkgpod_apk::tar(
             &[("DESCRIPTION", b"v3.21"), ("APKINDEX", text.as_bytes())],
@@ -363,7 +369,8 @@ mod tests {
                 arch: "x86_64".into(),
                 file: "2bwm-0.3-r2.apk".into(),
                 size: 22857,
-                checksum: "Q100eg1kKEqP5BEuJ8JXPN20E4TME=".into()
+                checksum: "Q100eg1kKEqP5BEuJ8JXPN20E4TME=".into(),
+                depends: vec!["so:libc.musl-x86_64.so.1".into(), "busybox>=1.36".into()],
             }
         );
         assert_eq!(p.len(), 2);

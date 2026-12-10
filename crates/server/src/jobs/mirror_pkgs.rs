@@ -80,6 +80,18 @@ pub(crate) struct Pkg {
     pub size: u64,
     /// Its file, as a path in the tree.
     pub filename: String,
+    /// The names it depends on by name, each with how it says so
+    /// ([`super::mirror_index::dep_name`]).
+    pub depends: Vec<(String, String)>,
+}
+
+/// Of `clauses`, those of `format` that name a package by its name:
+/// (the name, the clause).
+fn named(format: &str, clauses: Vec<String>) -> Vec<(String, String)> {
+    clauses
+        .into_iter()
+        .filter_map(|c| Some((super::mirror_index::dep_name(format, &c)?.to_string(), c)))
+        .collect()
 }
 
 /// The text of a `Packages` index in `dir` (any compression), if any.
@@ -255,7 +267,7 @@ pub(crate) fn read_index(format: &str, tree: &FsPath, index: &FsPath) -> Result<
             pkgpod_mirror::safe_rel(&primary.href).map_err(err)?;
             let f =
                 pkgpod_mirror::rpm::open_decompressed(&repo.join(&primary.href)).map_err(err)?;
-            pkgpod_mirror::rpm::parse_primary(f)
+            pkgpod_mirror::rpm::parse_primary_with(f, true)
                 .map_err(err)?
                 .into_iter()
                 .map(|p| Pkg {
@@ -264,6 +276,7 @@ pub(crate) fn read_index(format: &str, tree: &FsPath, index: &FsPath) -> Result<
                         .strip_prefix(tree)
                         .map(|x| x.to_string_lossy().into_owned())
                         .unwrap_or_default(),
+                    depends: named("rpm", p.requires),
                     name: p.name,
                     version: p.version,
                     arch: p.arch,
@@ -278,6 +291,7 @@ pub(crate) fn read_index(format: &str, tree: &FsPath, index: &FsPath) -> Result<
                 .into_iter()
                 .map(|p| Pkg {
                     filename: rel(&p.filename),
+                    depends: named("arch", p.depends),
                     name: p.name,
                     version: p.version,
                     arch: p.arch,
@@ -292,6 +306,7 @@ pub(crate) fn read_index(format: &str, tree: &FsPath, index: &FsPath) -> Result<
                 .into_iter()
                 .map(|p| Pkg {
                     filename: rel(&p.file),
+                    depends: named("apk", p.depends),
                     name: p.name,
                     version: p.version,
                     arch: p.arch,

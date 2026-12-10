@@ -100,7 +100,7 @@ pub struct SearchRows {
     /// A group or a proxy to install a name through (proxies list only
     /// what they fetched); empty: none the viewer reads.
     pub hint: String,
-    /// Deb mirrors not looked through: their listings are being made.
+    /// Mirrors not looked through: their listings are being made.
     pub preparing: Vec<String>,
 }
 
@@ -267,13 +267,14 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     let mut more = hits.len() > LIMIT || cached.len() > LIMIT;
     hits.truncate(LIMIT);
     cached.truncate(LIMIT);
-    // A deb mirror's names, a row a version, from its listing; how many
-    // dists each is in. One not listed yet is said.
+    // A mirror's names, a row a version, from its listing; how many
+    // dists each is in, and where it is first. One not listed yet is
+    // said.
     let mut dists: HashMap<(String, String), (usize, String)> = HashMap::new();
     let mut preparing = Vec::new();
     for m in repos
         .iter()
-        .filter(|r| r.kind == Kind::Mirror && r.format == "deb")
+        .filter(|r| crate::jobs::mirror_index::listed(r))
     {
         let Some(x) = crate::jobs::mirror_index::listing(app, m) else {
             preparing.push(m.name.clone());
@@ -286,7 +287,7 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             }
             let name = x.name(i).to_string();
             let on = x.dists_of(i);
-            let first = on.first().map(|d| d.to_string()).unwrap_or_default();
+            let first = x.first_place(i).to_string();
             dists.insert((name.clone(), m.name.clone()), (on.len(), first));
             let mut seen: Vec<&str> = Vec::new();
             for f in x.files(i) {
@@ -523,13 +524,13 @@ fn install_through(
 
 /// The filters above the rows: format, kind and repository, each set or
 /// a menu of the values among the repositories the caller reads (those
-/// that list packages: of mirrors, the deb ones).
+/// that list packages: of mirrors, those with a listing).
 fn chips_of(app: &App, c: &Caller, a: &SearchArgs) -> Result<Vec<Chip>> {
     let mut repos: Vec<pkgpod_engine::RepoInfo> = app
         .engine
         .repos()?
         .into_iter()
-        .filter(|r| r.kind != Kind::Mirror || r.format == "deb")
+        .filter(|r| r.kind != Kind::Mirror || crate::jobs::mirror_index::listed(r))
         .filter(|r| crate::serving::role(app, c, r).is_some())
         .collect();
     repos.sort_by(|x, y| x.name.cmp(&y.name));

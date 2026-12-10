@@ -96,11 +96,13 @@ pub struct Package {
     pub filename: String,
     pub sha256: String,
     pub size: u64,
+    /// What it depends on, as `%DEPENDS%` says (`glibc>=2.38`).
+    pub depends: Vec<String>,
 }
 
 /// A repository database's packages: each entry's `desc` (`%FILENAME%`,
-/// `%SHA256SUM%`, `%CSIZE%`). The database may be gzip, zstd, xz or
-/// plain tar.
+/// `%SHA256SUM%`, `%CSIZE%`, `%DEPENDS%`). The database may be gzip,
+/// zstd, xz or plain tar.
 pub fn parse_db(data: &[u8]) -> Result<Vec<Package>, Error> {
     let tar = decompress_any("db", data)?;
     let mut a = tar::Archive::new(&tar[..]);
@@ -130,6 +132,16 @@ pub fn parse_db(data: &[u8]) -> Result<Vec<Package>, Error> {
             }
             None
         };
+        // A list: its lines up to a blank one.
+        let list = |name: &str| -> Vec<String> {
+            let head = format!("%{name}%");
+            text.lines()
+                .skip_while(|l| *l != head)
+                .skip(1)
+                .take_while(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .collect()
+        };
         let filename = field("FILENAME").unwrap_or_default();
         let sha256 = field("SHA256SUM").unwrap_or_default();
         let size = field("CSIZE").and_then(|s| s.parse().ok());
@@ -148,6 +160,7 @@ pub fn parse_db(data: &[u8]) -> Result<Vec<Package>, Error> {
                     filename,
                     sha256,
                     size,
+                    depends: list("DEPENDS"),
                 })
             }
             _ => {
@@ -357,7 +370,7 @@ mod tests {
         let d = db(&[(
             "acl-2.4.0-1/desc",
             &format!(
-                "%FILENAME%\nacl-2.4.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nacl\n\n%CSIZE%\n150821\n\n%SHA256SUM%\n{sha}\n"
+                "%FILENAME%\nacl-2.4.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nacl\n\n%CSIZE%\n150821\n\n%SHA256SUM%\n{sha}\n\n%DEPENDS%\nglibc>=2.38\nattr\n\n%MAKEDEPENDS%\ngettext\n"
             ),
         )]);
         assert_eq!(
@@ -368,7 +381,8 @@ mod tests {
                 arch: String::new(),
                 filename: "acl-2.4.0-1-x86_64.pkg.tar.zst".into(),
                 sha256: sha.clone(),
-                size: 150821
+                size: 150821,
+                depends: vec!["glibc>=2.38".into(), "attr".into()],
             }]
         );
         let bad = db(&[(

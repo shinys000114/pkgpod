@@ -6,9 +6,11 @@
 //! ([`listing`]); never in a request. Per package name, its files
 //! (version, architecture, size, file) with the places that list each (a
 //! deb dist, component and architecture; another format's index), and
-//! of a deb mirror the names whose relations name it, with the relation
-//! (Used by); and a deb tree's dists, each with what its Release says of
-//! it (How to install), a dist whose directory is a link to another's
+//! the names whose relations name it, with the relation (Used by: a deb
+//! package's relation fields, an RPM, Arch or Alpine package's depends
+//! that name a package by its name); and a deb tree's dists, each with
+//! what its Release says of it and its components (How to install), a
+//! dist whose directory is a link to another's
 //! (`stable` to `trixie`) an alias of that one, its indexes read once.
 //! Kept in the mirror's state directory, under the repository's id (a
 //! mirror made again under its name lists nothing of the one before),
@@ -29,10 +31,20 @@ use crate::App;
 /// Its file, in the mirror's state directory.
 const FILE: &str = "console-packages";
 /// Its first bytes: what it is, and the layout's number.
-const MAGIC: &[u8] = b"pkgpod mirror listing 2\n";
+const MAGIC: &[u8] = b"pkgpod mirror listing 3\n";
 
-/// The relations whose names Used by is told of, strongest first.
+/// The relations whose names Used by is told of, strongest first. An
+/// RPM, Arch or Alpine package's are its Depends ([`dep_name`]).
 pub(crate) const RELATIONS: [&str; 4] = ["Pre-Depends", "Depends", "Recommends", "Suggests"];
+
+/// What a package of `format` calls `relation` (of [`RELATIONS`]): an
+/// RPM package's Depends are its Requires.
+pub(crate) fn relation_word(format: &str, relation: &'static str) -> &'static str {
+    match (format, relation) {
+        ("rpm", "Depends") => "Requires",
+        _ => relation,
+    }
+}
 
 /// The formats whose mirrors have a listing.
 pub(crate) fn listed(r: &RepoInfo) -> bool {
@@ -55,6 +67,10 @@ pub(crate) struct Dist {
     /// Its Release has an Origin or a Label
     /// ([`pkgpod_deb::format::release_named`]).
     pub(crate) named: bool,
+    /// Its components, as its Release names them (`updates/main` as
+    /// `main`), else those it has a directory of indexes of, by name:
+    /// what clients name of a dist no index of which is kept.
+    pub(crate) components: Vec<String>,
 }
 
 /// An index of the tree: a deb dist (never an alias), component and
@@ -267,6 +283,20 @@ impl Listing {
             .collect()
     }
 
+    /// Where name `i` is shown first: the newest dist of its own it is
+    /// in ([`Listing::dists_of`]); of another format's, the first index
+    /// that lists it.
+    pub(crate) fn first_place(&self, i: usize) -> &str {
+        if let Some(d) = self.dists_of(i).first() {
+            return d;
+        }
+        self.files(i)
+            .filter_map(|f| f.places().min())
+            .min()
+            .and_then(|p| self.places.get(p as usize))
+            .map_or("", |p| p.dist.as_str())
+    }
+
     /// The names whose relations name name `i`: their index, the
     /// strongest relation that does ([`RELATIONS`]) and how it does
     /// (`hello (>= 1.0)`, its newest version's).
@@ -337,9 +367,19 @@ impl Listing {
     }
 
     /// Its dists clients may name, those of its own first (newest
-    /// first), then their aliases (by name).
+    /// first; listing packages of none, every one, by name), then their
+    /// aliases (by name).
     pub(crate) fn dist_names(&self) -> Vec<String> {
-        let own: Vec<&str> = self.codenames().map(|d| d.name.as_str()).collect();
+        let mut own: Vec<&str> = self.codenames().map(|d| d.name.as_str()).collect();
+        if own.is_empty() {
+            own = self
+                .dists
+                .iter()
+                .filter(|d| d.alias_of.is_empty())
+                .map(|d| d.name.as_str())
+                .collect();
+            own.sort_unstable();
+        }
         let mut aliases: Vec<&str> = self
             .dists
             .iter()
@@ -388,6 +428,17 @@ impl Listing {
         (comps, archs)
     }
 
+    /// The components clients may name of `dist` (or the dist it is an
+    /// alias of): those it keeps an index of, else those its Release
+    /// names ([`Dist::components`]).
+    pub(crate) fn comps_of(&self, dist: &str) -> Vec<String> {
+        let kept = self.kept_in(dist).0;
+        match self.own_dist(dist) {
+            Some(d) if kept.is_empty() => d.components.clone(),
+            _ => kept,
+        }
+    }
+
     /// What it holds in memory, in bytes (near enough: its parts'
     /// lengths).
     pub(crate) fn bytes(&self) -> usize {
@@ -404,7 +455,8 @@ impl Listing {
                     &d.version,
                     &d.origin,
                     &d.label,
-                ]) + 8
+                ]) + text(&d.components.iter().collect::<Vec<_>>())
+                    + 8
             })
             .sum();
         let places: usize = self
@@ -542,6 +594,7 @@ fn deb_now(tree: &Path) -> (Vec<Dist>, Vec<(Place, PathBuf)>, Vec<Source>) {
             label: field("Label"),
             valid_until: !field("Valid-Until").is_empty(),
             named: pkgpod_deb::format::release_named(head.as_bytes()),
+            components: components_of(&dir(d), &field("Components")),
         });
     }
     let said: Vec<(String, String)> = dists
@@ -654,6 +707,44 @@ fn release_head(dist: &Path) -> (String, Option<PathBuf>) {
         }
     }
     (String::new(), None)
+}
+
+/// Dist directory `dir`'s components: those `said` (its Release's
+/// Components) names, else its directories that hold a `binary-*` or
+/// `source` directory, by name.
+fn components_of(dir: &Path, said: &str) -> Vec<String> {
+    let plain = |x: &str| !x.is_empty() && !x.contains(['\\', '\0']) && x != "." && x != "..";
+    let mut out: Vec<String> = Vec::new();
+    for c in said.split_whitespace() {
+        let c = c.rsplit('/').next().unwrap_or(c);
+        if plain(c) && !out.iter().any(|x| x == c) {
+            out.push(c.to_string());
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let holds_indexes = |p: &Path| {
+        std::fs::read_dir(p).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                (n == "source" || n.starts_with("binary-")) && e.path().is_dir()
+            })
+        })
+    };
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let Ok(n) = e.file_name().into_string() else {
+                continue;
+            };
+            if plain(&n) && holds_indexes(&e.path()) {
+                out.push(n);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// How a relation names a name by that name alone (`libc6`), in
@@ -825,11 +916,41 @@ struct Staged {
     rels: Vec<(u32, u8, u32)>,
 }
 
+/// How two versions compare.
+type Cmp = fn(&str, &str) -> std::cmp::Ordering;
+
+/// How versions of `format` compare, as its clients compare them.
+fn version_cmp(format: &str) -> Cmp {
+    match format {
+        "deb" => pkgpod_deb::version::compare,
+        "arch" => pkgpod_arch::vercmp,
+        _ => pkgpod_engine::version::cmp,
+    }
+}
+
+/// The package name a relation of a package of `format` names, where
+/// it names one by its name (else none): Arch's `glibc>=2.38`, not a
+/// library (`libalpm.so=15-64`); of Alpine's, not `so:`, `cmd:` or
+/// other provided names, nor a conflict (`!x`); of RPM's, not a file
+/// (`/bin/sh`) or a capability (`libc.so.6()(64bit)`, `(a or b)`).
+pub(crate) fn dep_name<'a>(format: &str, clause: &'a str) -> Option<&'a str> {
+    let clause = clause.trim();
+    let n = match format {
+        "arch" if clause.split(['<', '>', '=']).next()?.ends_with(".so") => return None,
+        "arch" => clause.split(['<', '>', '=']).next()?,
+        "apk" if clause.starts_with('!') => return None,
+        "apk" => clause.split(['<', '>', '=', '~']).next()?,
+        "rpm" => clause.split_whitespace().next()?,
+        _ => return None,
+    };
+    let any = |c: &[char]| n.contains(c);
+    (!n.is_empty() && !n.starts_with('/') && !any(&[':', '(', ')'])).then_some(n)
+}
+
 /// What a listing is made of as its indexes are read, each index's
 /// parse dropped before the next is read: strings kept once, each file
 /// once with its places, each pair of names once with how one names
 /// the other. [`Builder::finish`] writes it as a listing.
-#[derive(Default)]
 struct Builder {
     strs: Strings,
     recs: Vec<Rec>,
@@ -838,9 +959,23 @@ struct Builder {
     more: Vec<(u16, u32)>,
     edges: Vec<Edge>,
     edge_at: Table,
+    /// How its format's versions compare.
+    cmp: Cmp,
 }
 
 impl Builder {
+    fn new(format: &str) -> Self {
+        Builder {
+            strs: Strings::default(),
+            recs: Vec::new(),
+            rec_at: Table::default(),
+            more: Vec::new(),
+            edges: Vec::new(),
+            edge_at: Table::default(),
+            cmp: version_cmp(format),
+        }
+    }
+
     fn intern(&mut self, s: &str) -> u32 {
         self.strs.intern(s)
     }
@@ -896,6 +1031,7 @@ impl Builder {
             strs,
             edges,
             edge_at,
+            cmp,
             ..
         } = self;
         let key = |e: &Edge| (e.target, e.user);
@@ -909,8 +1045,8 @@ impl Builder {
         }) {
             Ok(id) => {
                 let e = &mut edges[id as usize];
-                let newer = e.version != version
-                    && pkgpod_deb::version::compare(strs.get(version), strs.get(e.version)).is_gt();
+                let newer =
+                    e.version != version && cmp(strs.get(version), strs.get(e.version)).is_gt();
                 if relation < e.relation || (relation == e.relation && newer) {
                     (e.relation, e.clause, e.version) = (relation, clause, version);
                 }
@@ -972,20 +1108,33 @@ impl Builder {
         }
     }
 
-    /// A package of another format's index, of place `place`.
+    /// A package of another format's index, of place `place`, and the
+    /// names it depends on (as [`RELATIONS`]' Depends).
     fn add_pkg(&mut self, p: &super::mirror_pkgs::Pkg, place: u16) {
         let name = self.intern(&p.name);
         let version = self.intern(&p.version);
         let arch = self.intern(&p.arch);
         let file = self.file(&p.name, &p.version, &p.arch, &p.filename, false);
         self.rec((name, version, arch, file, p.size), place);
+        for (n, clause) in &p.depends {
+            if *n == p.name {
+                continue;
+            }
+            let target = self.intern(n);
+            let c = if clause == n {
+                BARE
+            } else {
+                self.intern(clause)
+            };
+            self.edge(target, name, 1, c, version);
+        }
     }
 
     /// The listing of what was read, as `head` says of it: its strings,
     /// the names first; each name's files and users, as [`encode_head`]
     /// says. Written straight into the listing's bytes, what was read
     /// dropped as it goes.
-    fn finish(self, deb: bool, head: Listing) -> Option<Listing> {
+    fn finish(self, head: Listing) -> Option<Listing> {
         // What finds them again goes first.
         let Builder {
             strs,
@@ -994,6 +1143,7 @@ impl Builder {
             mut edges,
             rec_at,
             edge_at,
+            cmp,
         } = self;
         drop((rec_at, edge_at));
         let Strings {
@@ -1017,20 +1167,13 @@ impl Builder {
         for (i, id) in names.iter().enumerate() {
             index_of[*id as usize] = i as u32;
         }
-        let version_cmp = |a: &str, b: &str| {
-            if deb {
-                pkgpod_deb::version::compare(a, b)
-            } else {
-                a.cmp(b)
-            }
-        };
         // Each name's files: newest version first, then by arch, file.
         let mut order: Vec<u32> = (0..recs.len() as u32).collect();
         order.sort_by(|a, b| {
             let (a, b) = (&recs[*a as usize], &recs[*b as usize]);
             index_of[a.name as usize]
                 .cmp(&index_of[b.name as usize])
-                .then_with(|| version_cmp(s(b.version), s(a.version)))
+                .then_with(|| cmp(s(b.version), s(a.version)))
                 .then_with(|| s(a.arch).cmp(s(b.arch)))
                 .then_with(|| a.file.cmp(&b.file))
         });
@@ -1260,7 +1403,7 @@ fn build_from(r: &RepoInfo, now: Now, cancel: &AtomicBool) -> Option<Listing> {
         found,
         sources,
     } = now;
-    let mut b = Builder::default();
+    let mut b = Builder::new(&r.format);
     let mut places = Vec::new();
     let mut st = Staged::default();
     for (i, (mut place, file)) in found.into_iter().enumerate() {
@@ -1293,7 +1436,7 @@ fn build_from(r: &RepoInfo, now: Now, cancel: &AtomicBool) -> Option<Listing> {
         places,
         ..Listing::default()
     };
-    b.finish(deb, head)
+    b.finish(head)
 }
 
 // ---- written and read ----
@@ -1351,7 +1494,7 @@ impl<'a> Reader<'a> {
 }
 
 /// A listing's bytes: the magic; `head`'s header (repository id, when
-/// read; sources, dists, places); the strings (their count, the bytes
+/// read; sources, dists with their components, places); the strings (their count, the bytes
 /// of all, each one's length, then all); the names' count, the bytes
 /// of all their blocks, each one's length, then all. A name's block:
 /// its files' count, each file's version, arch, file (string id << 1,
@@ -1383,6 +1526,10 @@ fn encode_head(head: &Listing) -> Vec<u8> {
             put_s(&mut o, s);
         }
         put_u(&mut o, u64::from(d.valid_until) | (u64::from(d.named) << 1));
+        put_u(&mut o, d.components.len() as u64);
+        for c in &d.components {
+            put_s(&mut o, c);
+        }
     }
     put_u(&mut o, head.places.len() as u64);
     for p in &head.places {
@@ -1423,6 +1570,10 @@ impl Listing {
             }
             let flags = r.u()?;
             let [name, alias_of, suite, version, origin, label] = s.map(String::from);
+            let mut components = Vec::new();
+            for _ in 0..r.n()? {
+                components.push(r.s()?.to_string());
+            }
             x.dists.push(Dist {
                 name,
                 alias_of,
@@ -1432,6 +1583,7 @@ impl Listing {
                 label,
                 valid_until: flags & 1 != 0,
                 named: flags & 2 != 0,
+                components,
             });
         }
         for _ in 0..r.n()? {
@@ -2091,8 +2243,8 @@ mod tests {
     }
 
     /// A sync's end reads the listing again only where an index it was
-    /// read from changed; a mirror made again under the name lists
-    /// nothing of the one before.
+    /// read from changed, or it was written in another layout; a mirror
+    /// made again under the name lists nothing of the one before.
     #[test]
     fn a_listing_is_read_again_when_its_indexes_change() {
         let d = tempfile::tempdir().unwrap();
@@ -2117,34 +2269,59 @@ mod tests {
         let x = load(&r).unwrap();
         assert_eq!(lines.lock().unwrap().len(), 2);
         assert!(x.find("other").is_some() && x.files(x.find("hello").unwrap()).count() == 2);
+        // The layout before: read again, though its indexes are as
+        // they were.
+        let file = path_of(&r);
+        let mut b = std::fs::read(&file).unwrap();
+        b[MAGIC.len() - 2] = b'2';
+        std::fs::write(&file, &b).unwrap();
+        refresh(&r, &never, &log);
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        assert!(std::fs::read(&file).unwrap().starts_with(MAGIC));
         r.id = 4;
         assert!(load(&r).is_none());
     }
 
-    /// An RPM mirror's listing: its index's packages, by the index's
-    /// name, their files as paths in the tree.
+    /// An RPM mirror's listing: its indexes' packages, by each index's
+    /// name, their files as paths in the tree, newest as RPM compares
+    /// versions; who requires a name by its name, as the newest says.
     #[test]
     fn an_rpm_mirror_is_listed_by_its_index() {
         let d = tempfile::tempdir().unwrap();
-        let r = mirror(d.path(), "rpm", serde_json::json!({"repos": ["el"]}));
+        let r = mirror(d.path(), "rpm", serde_json::json!({"repos": ["el", "ext"]}));
         let t = r.tree_dir();
         let repomd = r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><checksum type="sha256">aa</checksum><location href="repodata/aa-primary.xml"/></data></repomd>"#;
-        let pkg = |n: &str, ver: &str| {
+        let pkg = |n: &str, ver: &str, req: &str| {
             format!(
-                r#"<package type="rpm"><name>{n}</name><arch>x86_64</arch><version epoch="0" ver="{ver}" rel="1"/><checksum type="sha256" pkgid="YES">bb</checksum><size package="5"/><location href="Packages/{n}-{ver}-1.x86_64.rpm"/></package>"#
+                r#"<package type="rpm"><name>{n}</name><arch>x86_64</arch><version epoch="0" ver="{ver}" rel="1"/><checksum type="sha256" pkgid="YES">bb</checksum><size package="5"/><location href="Packages/{n}-{ver}-1.x86_64.rpm"/><format><rpm:requires>{req}</rpm:requires></format></package>"#
             )
         };
-        let primary = format!(
-            r#"<metadata xmlns="http://linux.duke.edu/metadata/common" packages="3">{}{}{}</metadata>"#,
-            pkg("tool", "1.0"),
-            pkg("tool", "1.2"),
-            pkg("hello", "1.0")
-        );
-        write(&t, "el/repodata/repomd.xml", repomd);
-        write(&t, "el/repodata/aa-primary.xml", &primary);
+        let entry = |n: &str| format!(r#"<rpm:entry name="{n}" flags="GE" ver="1.0"/>"#);
+        let primary = |pkgs: &[String]| {
+            format!(
+                r#"<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">{}</metadata>"#,
+                pkgs.concat()
+            )
+        };
+        let tool = |v: &str| pkg("tool", v, &[entry("hello"), entry("/bin/sh")].concat());
+        let el = [tool("1.2"), tool("1.10"), pkg("hello", "1.0", "")];
+        let ext = [pkg(
+            "acme",
+            "1.0",
+            r#"<rpm:entry name="tool"/><rpm:entry name="libc.so.6()(64bit)"/>"#,
+        )];
+        for (repo, pkgs) in [("el", &el[..]), ("ext", &ext[..])] {
+            write(&t, &format!("{repo}/repodata/repomd.xml"), repomd);
+            write(
+                &t,
+                &format!("{repo}/repodata/aa-primary.xml"),
+                &primary(pkgs),
+            );
+        }
         let x = build(&r, &AtomicBool::new(false)).unwrap();
-        assert_eq!(x.places.len(), 1);
-        assert_eq!((x.places[0].dist.as_str(), x.places[0].read), ("el", true));
+        let places: Vec<(&str, bool)> =
+            x.places.iter().map(|p| (p.dist.as_str(), p.read)).collect();
+        assert_eq!(places, [("el", true), ("ext", true)]);
         let tool = x.find("tool").unwrap();
         let files: Vec<(String, String)> = x
             .files(tool)
@@ -2153,11 +2330,74 @@ mod tests {
         assert_eq!(
             files,
             [
-                ("1.2-1".into(), "el/Packages/tool-1.2-1.x86_64.rpm".into()),
-                ("1.0-1".into(), "el/Packages/tool-1.0-1.x86_64.rpm".into())
+                ("1.10-1".into(), "el/Packages/tool-1.10-1.x86_64.rpm".into()),
+                ("1.2-1".into(), "el/Packages/tool-1.2-1.x86_64.rpm".into())
             ]
         );
         assert!(x.dists.is_empty() && x.dists_of(tool).is_empty());
+        let users = |n: &str| -> Vec<(String, &str, String)> {
+            x.used_by(x.find(n).unwrap())
+                .into_iter()
+                .map(|(j, rel, how)| (x.name(j).to_string(), rel, how.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            users("hello"),
+            [("tool".into(), "Depends", "hello >= 1.0".into())]
+        );
+        assert_eq!(users("tool"), [("acme".into(), "Depends", "tool".into())]);
+        assert_eq!(x.find("/bin/sh"), None);
+        assert_eq!(
+            (x.first_place(tool), x.first_place(x.find("acme").unwrap())),
+            ("el", "ext")
+        );
+    }
+
+    /// What names a package by its name, of each format.
+    #[test]
+    fn a_dependency_names_a_package_by_its_name() {
+        let names = |format: &str, clauses: &[&str]| -> Vec<Option<String>> {
+            clauses
+                .iter()
+                .map(|c| dep_name(format, c).map(String::from))
+                .collect()
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            names(
+                "arch",
+                &["glibc>=2.38", "sh", "java-runtime=17", "libalpm.so=15-64"]
+            ),
+            [some("glibc"), some("sh"), some("java-runtime"), None]
+        );
+        assert_eq!(
+            names(
+                "apk",
+                &[
+                    "so:libc.musl-x86_64.so.1",
+                    "cmd:sh",
+                    "busybox>=1.36",
+                    "!acme",
+                    "musl~1.2",
+                    "/bin/sh"
+                ]
+            ),
+            [None, None, some("busybox"), None, some("musl"), None]
+        );
+        assert_eq!(
+            names(
+                "rpm",
+                &[
+                    "glibc >= 2.34",
+                    "/bin/sh",
+                    "libc.so.6()(64bit)",
+                    "(a or b)",
+                    "config(x)"
+                ]
+            ),
+            [some("glibc"), None, None, None, None]
+        );
+        assert_eq!(names("deb", &["libc6"]), [None]);
     }
 
     /// Listings are kept in memory up to a number of bytes, the one read

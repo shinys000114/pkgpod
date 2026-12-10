@@ -64,6 +64,9 @@ pub struct AlsoIn {
 pub struct Relation {
     pub field: &'static str,
     pub text: String,
+    /// It names a package by its name (else a file, a capability or a
+    /// provided name: looked up nowhere).
+    pub by_name: bool,
     /// (address, words): the first package of each name found.
     pub found: Vec<(String, String)>,
 }
@@ -100,7 +103,15 @@ pub(crate) struct PackagePage {
     pub(crate) choices: Vec<(String, String, bool)>,
     pub(crate) installs: Vec<Method>,
     pub(crate) rows: Vec<PkgVersionRow>,
+    /// Depends on: what it names, where its format's relations are
+    /// read (deb, RPM, Arch, Alpine).
+    pub(crate) relations_read: bool,
     pub(crate) relations: Vec<Relation>,
+    /// Used by: the packages of its format whose relations name it, of
+    /// the hosted repositories where they are read (not RPM's), and of
+    /// the mirrors' listings.
+    pub(crate) used_read: bool,
+    pub(crate) used_hosted: bool,
     pub(crate) used_by: Vec<UsedBy>,
     /// Packages looked at for Used by, and whether that was all of them.
     pub(crate) used_looked: usize,
@@ -184,6 +195,86 @@ fn relation_names(field: &str) -> Vec<String> {
             (!n.is_empty()).then(|| n.to_string())
         })
         .collect()
+}
+
+/// A relation of a package: what it is called (Depends, Requires…), as
+/// it says it, and the names it names by their name (none: a file, a
+/// capability or a provided name).
+type Rel = (&'static str, String, Vec<String>);
+
+/// What a hosted package of `format` names in its relations, as its
+/// metadata `meta` says: a deb package's relation fields; an Arch or
+/// Alpine package's depends. None for another format (an RPM package's
+/// requirements are in its repodata parts: [`rpm_requires`]).
+fn relations_of(format: &str, meta: &Value) -> Option<Vec<Rel>> {
+    let one = |field: &'static str, clause: &str| -> Rel {
+        let names = crate::jobs::mirror_index::dep_name(format, clause)
+            .map(String::from)
+            .into_iter()
+            .collect();
+        (field, clause.trim().to_string(), names)
+    };
+    match format {
+        "deb" => {
+            let c = control_of(meta)?;
+            let mut out = Vec::new();
+            for field in RELATIONS {
+                let text = c.get(field).unwrap_or("");
+                for rel in text.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    out.push((field, rel.to_string(), relation_names(rel)));
+                }
+            }
+            Some(out)
+        }
+        "arch" => {
+            let info = meta.get("info")?;
+            let depends = info.get("depend").and_then(Value::as_array);
+            Some(
+                depends
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|c| one("Depends", c))
+                    .collect(),
+            )
+        }
+        "apk" => {
+            let stanza = meta.get("stanza")?.as_str()?;
+            let depends = stanza.lines().find_map(|l| l.strip_prefix("D:"));
+            Some(
+                depends
+                    .into_iter()
+                    .flat_map(str::split_whitespace)
+                    .map(|c| one("Depends", c))
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// What a hosted RPM package requires, from its repodata parts (as its
+/// upload read them: not rpmlib's, nor what it provides itself).
+fn rpm_requires(store: &pkgpod_base::store::Store, meta: &Value) -> Option<Vec<Rel>> {
+    let d: pkgpod_base::Digest = meta.get("frag")?.as_str()?.parse().ok()?;
+    let parts: Value = serde_json::from_slice(&store.read(&d).ok()?).ok()?;
+    let primary = parts.get("primary")?.as_str()?;
+    let xml =
+        format!("<metadata xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\">{primary}</metadata>");
+    let p = pkgpod_mirror::rpm::parse_primary_with(xml.as_bytes(), true).ok()?;
+    let requires = p.into_iter().next()?.requires;
+    Some(
+        requires
+            .into_iter()
+            .map(|c| {
+                let names = crate::jobs::mirror_index::dep_name("rpm", &c)
+                    .map(String::from)
+                    .into_iter()
+                    .collect();
+                ("Requires", c, names)
+            })
+            .collect(),
+    )
 }
 
 /// A deb package's control fields, from a stored file's metadata.
@@ -441,7 +532,10 @@ fn package_of(
         choices,
         installs: Vec::new(),
         rows,
+        relations_read: false,
         relations: Vec::new(),
+        used_read: false,
+        used_hosted: false,
         used_by: Vec::new(),
         used_looked: 0,
         used_all: true,
@@ -537,8 +631,6 @@ fn package_of(
     let base = base_url(app, &r, &urls, host);
     let mut details = Vec::new();
     if deb {
-        // The deb mirrors its viewer reads, for Depends and Used by.
-        let mirrors = mirror_listings(app, caller);
         if let Some(c) = control_of(&meta) {
             let (first, rest) = description(c.get("Description").unwrap_or(""));
             page.summary = first;
@@ -546,19 +638,6 @@ fn package_of(
             for k in ["Maintainer", "Homepage"] {
                 if let Some(v) = c.get(k).filter(|v| !v.is_empty()) {
                     page.stated.push((k.to_string(), v.to_string()));
-                }
-            }
-            let readable = readable_ids(app, caller, &r.format);
-            for field in RELATIONS {
-                let Some(text) = c.get(field).filter(|t| !t.trim().is_empty()) else {
-                    continue;
-                };
-                for rel in text.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                    page.relations.push(Relation {
-                        field,
-                        text: rel.to_string(),
-                        found: found_where(app, &r, &relation_names(rel), &readable, &mirrors),
-                    });
                 }
             }
             if let Some(a) = c.get("Architecture") {
@@ -578,11 +657,6 @@ fn package_of(
                 details.push(("Section".to_string(), section.join(" · ")));
             }
         }
-        let (mut used, looked, all) = used_by(app, caller, &r, name);
-        page.used_more = used_in_mirrors(&mirrors, name, &mut used);
-        page.used_by = used;
-        page.used_looked = looked;
-        page.used_all = all;
         page.files_place = f.extra.clone();
         match files_of(&r.store(), &sha, !caller.is_anonymous()) {
             Ok(mut files) => {
@@ -620,6 +694,43 @@ fn package_of(
                 page.stated.push((label.to_string(), t.to_string()));
             }
         }
+    }
+    // What it names, and what names it: in the repositories and the
+    // mirrors of its format its viewer reads.
+    if matches!(r.format.as_str(), "deb" | "rpm" | "arch" | "apk") {
+        let mirrors = mirror_listings(app, caller, &r.format);
+        let own = match r.format.as_str() {
+            // A deb package without its control text depends on nothing
+            // said.
+            "deb" => Some(relations_of("deb", &meta).unwrap_or_default()),
+            "rpm" => rpm_requires(&r.store(), &meta),
+            f => relations_of(f, &meta),
+        };
+        if let Some(own) = own {
+            let readable = readable_ids(app, caller, &r.format);
+            page.relations_read = true;
+            for (field, text, names) in own {
+                page.relations.push(Relation {
+                    field,
+                    by_name: !names.is_empty(),
+                    found: found_where(app, &r, &names, &readable, &mirrors),
+                    text,
+                });
+            }
+        }
+        // A hosted RPM package's requirements are in its repodata
+        // parts, one file each: not read for this.
+        page.used_hosted = r.format != "rpm";
+        let (mut used, looked, all) = if page.used_hosted {
+            used_by(app, caller, &r, name)
+        } else {
+            (Vec::new(), 0, true)
+        };
+        page.used_read = true;
+        page.used_more = used_in_mirrors(&mirrors, &r.format, name, &mut used);
+        page.used_by = used;
+        page.used_looked = looked;
+        page.used_all = all;
     }
     let mut at: Vec<String> = files
         .iter()
@@ -910,18 +1021,20 @@ fn readable_ids(app: &App, caller: &Caller, format: &str) -> Vec<i64> {
         .collect()
 }
 
-/// The deb mirrors `caller` reads that have a listing (read as a sync
-/// ended; one that has none yet is made in the background), by name.
+/// The mirrors of `format` `caller` reads that have a listing (read as
+/// a sync ended; one that has none yet is made in the background), by
+/// name.
 fn mirror_listings(
     app: &App,
     caller: &Caller,
+    format: &str,
 ) -> Vec<(String, std::sync::Arc<crate::jobs::mirror_index::Listing>)> {
     let mut out: Vec<_> = app
         .engine
         .repos()
         .unwrap_or_default()
         .into_iter()
-        .filter(|o| o.kind == Kind::Mirror && o.format == "deb")
+        .filter(|o| o.format == format && crate::jobs::mirror_index::listed(o))
         .filter(|o| crate::serving::role(app, caller, o) >= Some(Role::Read))
         .filter_map(|o| Some((o.name.clone(), crate::jobs::mirror_index::listing(app, &o)?)))
         .collect();
@@ -978,8 +1091,7 @@ fn found_where(
             if let Some(i) = x.find(n) {
                 let on = x.dists_of(i);
                 let words = format!("{n} in {}", in_mirror(m, &on));
-                let first = on.first().copied().unwrap_or_default();
-                out.push((mirror_list_href(m, n, first), words));
+                out.push((mirror_list_href(m, n, x.first_place(i)), words));
             }
         }
     }
@@ -998,11 +1110,12 @@ fn in_mirror(m: &str, on: &[&str]) -> String {
     }
 }
 
-/// The packages of `mirrors` whose relations name `name`, after `used`
-/// (the hosted ones'), [`USED_FROM_MIRRORS`] at most; how many more
-/// there are, in words (empty: none).
+/// The packages of `mirrors` (of `format`) whose relations name
+/// `name`, after `used` (the hosted ones'), [`USED_FROM_MIRRORS`] at
+/// most; how many more there are, in words (empty: none).
 fn used_in_mirrors(
     mirrors: &[(String, std::sync::Arc<crate::jobs::mirror_index::Listing>)],
+    format: &str,
     name: &str,
     used: &mut Vec<UsedBy>,
 ) -> String {
@@ -1018,8 +1131,9 @@ fn used_in_mirrors(
             }
             shown += 1;
             let on = x.dists_of(j);
+            let relation = crate::jobs::mirror_index::relation_word(format, relation);
             used.push(UsedBy {
-                href: mirror_list_href(m, x.name(j), on.first().copied().unwrap_or_default()),
+                href: mirror_list_href(m, x.name(j), x.first_place(j)),
                 name: x.name(j).to_string(),
                 version: x
                     .files(j)
@@ -1044,9 +1158,9 @@ fn used_in_mirrors(
     }
 }
 
-/// The deb packages of the hosted repositories `caller` reads whose
-/// relations name `name`; how many were looked at, and whether that was
-/// all of them ([`USED_BY_LOOK`]).
+/// The packages of `r`'s format (deb, Arch, Alpine) of the hosted
+/// repositories `caller` reads whose relations name `name`; how many
+/// were looked at, and whether that was all of them ([`USED_BY_LOOK`]).
 fn used_by(
     app: &App,
     caller: &Caller,
@@ -1086,14 +1200,13 @@ fn used_by(
             else {
                 continue;
             };
-            let Some(c) = control_of(&meta) else { continue };
-            let hit = RELATIONS.iter().find_map(|field| {
-                let text = c.get(field)?;
-                text.split(',')
-                    .map(str::trim)
-                    .find(|rel| relation_names(rel).iter().any(|n| n == name))
-                    .map(|rel| format!("{field}: {rel}"))
-            });
+            let Some(rels) = relations_of(&o.format, &meta) else {
+                continue;
+            };
+            let hit = rels
+                .into_iter()
+                .find(|(_, _, names)| names.iter().any(|n| n == name))
+                .map(|(field, rel, _)| format!("{field}: {rel}"));
             if let Some(relation) = hit {
                 out.push(UsedBy {
                     href: pkg_href(&o.name, &f.name),
@@ -1162,6 +1275,17 @@ pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin
     }
 }
 
+/// [`package_of`]'s page of `name` in `repo`, as `caller` sees it.
+#[cfg(test)]
+pub(crate) fn package_of_for_tests(
+    app: &App,
+    caller: &Caller,
+    repo: &str,
+    name: &str,
+) -> PackagePage {
+    package_of(app, caller, repo, name, "", "localhost").unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,6 +1297,20 @@ mod tests {
             ["libc6", "libc6.1", "hello-data"]
         );
         assert_eq!(relation_names(" "), Vec::<String>::new());
+        let arch = json!({"info": {"depend": ["glibc>=2.38", "libalpm.so=15-64"]}});
+        assert_eq!(
+            relations_of("arch", &arch).unwrap(),
+            [
+                (
+                    "Depends",
+                    "glibc>=2.38".to_string(),
+                    vec!["glibc".to_string()]
+                ),
+                ("Depends", "libalpm.so=15-64".to_string(), vec![])
+            ]
+        );
+        assert_eq!(relations_of("arch", &json!({"info": {}})).unwrap(), []);
+        assert!(relations_of("rpm", &json!({"frag": "aa"})).is_none());
         assert_eq!(pkg_href("npm", "@team/lib"), "/r/npm/p/@team/lib");
         assert_eq!(pkg_href("web", "a b"), "/r/web/p/a%20b");
         assert_eq!(
@@ -1326,7 +1464,7 @@ mod tests {
                 &web,
                 &["foo".into(), "bar".into()],
                 &readable_ids(&app, c, "deb"),
-                &mirror_listings(&app, c),
+                &mirror_listings(&app, c, "deb"),
             )
         };
         let at = |repo: &str, words: &str| vec![(format!("/r/{repo}/p/foo"), words.to_string())];
@@ -1410,7 +1548,8 @@ mod tests {
         crate::jobs::mirror_index::test_mirror(&app, "secret", "private", &text);
         let mut used = Vec::new();
         let more = used_in_mirrors(
-            &mirror_listings(&app, &Caller::anonymous()),
+            &mirror_listings(&app, &Caller::anonymous(), "deb"),
+            "deb",
             "hello",
             &mut used,
         );
@@ -1432,10 +1571,103 @@ mod tests {
         );
         let mut none = Vec::new();
         let more = used_in_mirrors(
-            &mirror_listings(&app, &Caller::anonymous()),
+            &mirror_listings(&app, &Caller::anonymous(), "deb"),
+            "deb",
             "nothing",
             &mut none,
         );
         assert!(none.is_empty() && more.is_empty());
+    }
+
+    /// A hosted RPM package's page says what it requires, from its
+    /// repodata parts (a file or a capability not looked up), and which
+    /// packages of the RPM mirrors require it; hosted ones are not read
+    /// for that, and it says so.
+    #[test]
+    fn console_rpm_package_requires_and_is_required() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let repo = |name: &str, kind: Kind, settings: Value| {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "rpm".into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap()
+        };
+        let pkg = |n: &str, req: &str| {
+            format!(
+                r#"<package type="rpm"><name>{n}</name><arch>x86_64</arch><version epoch="0" ver="1.0" rel="1"/><checksum type="sha256" pkgid="YES">bb</checksum><size package="5"/><location href="Packages/{n}-1.0-1.x86_64.rpm"/><format><rpm:requires>{req}</rpm:requires></format></package>"#
+            )
+        };
+        let m = repo(
+            "el",
+            Kind::Mirror,
+            json!({"source": "http://127.0.0.1:9/", "repos": ["el9"]}),
+        );
+        let repodata = m.tree_dir().join("el9/repodata");
+        std::fs::create_dir_all(&repodata).unwrap();
+        let repomd = r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><checksum type="sha256">aa</checksum><location href="repodata/aa-primary.xml"/></data></repomd>"#;
+        std::fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+        let primary = format!(
+            r#"<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">{}{}{}</metadata>"#,
+            pkg("glibc", ""),
+            pkg("hello", ""),
+            pkg("acme", r#"<rpm:entry name="hello" flags="GE" ver="1.0"/>"#)
+        );
+        std::fs::write(repodata.join("aa-primary.xml"), primary).unwrap();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::jobs::mirror_index::refresh(&m, &never, &|_| {});
+        // A hosted package, as an upload of it would be kept.
+        let r = repo("web", Kind::Hosted, json!({"sign": false}));
+        let req = r#"<rpm:entry name="glibc" flags="GE" ver="2.34"/><rpm:entry name="/bin/sh"/>"#;
+        app.engine
+            .change(&r, "test", |cx, e| {
+                let parts = json!({"primary": pkg("hello", req), "filelists": "", "other": ""});
+                let (frag, _) = cx.store.put_bytes(parts.to_string().as_bytes())?;
+                let (sha, size) = cx.store.put_bytes(b"hello")?;
+                let meta = json!({"name": "hello", "epoch": "0", "version": "1.0", "release": "1",
+                    "arch": "x86_64", "summary": "", "frag": frag.hex()});
+                e.put(
+                    "x86_64/hello-1.0-1.x86_64.rpm",
+                    Entry::blob(sha, size, meta),
+                )?;
+                Ok("hello".into())
+            })
+            .unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog SET name = 'hello', version = '1.0-1' WHERE repo = ?1",
+                    [r.id],
+                )
+            })
+            .unwrap();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let p = package_of_for_tests(&app, &admin, "web", "hello");
+        let said: Vec<(&str, &str, bool, usize)> = p
+            .relations
+            .iter()
+            .map(|x| (x.field, x.text.as_str(), x.by_name, x.found.len()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Requires", "glibc >= 2.34", true, 1),
+                ("Requires", "/bin/sh", false, 0)
+            ]
+        );
+        assert_eq!(p.relations[0].found[0].1, "glibc in el");
+        let used: Vec<(&str, &str)> = p
+            .used_by
+            .iter()
+            .map(|u| (u.name.as_str(), u.relation.as_str()))
+            .collect();
+        assert_eq!(used, [("acme", "Requires: hello >= 1.0")]);
+        assert!(p.relations_read && p.used_read && !p.used_hosted);
     }
 }

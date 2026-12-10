@@ -44,19 +44,24 @@
   </dl>
   {% if origin.is_empty() && provenance.is_empty() && stated.is_empty() %}<p class="empty-hint">Where it came from is not known: it came before the versions kept.</p>{% endif %}
   {% if !about.is_empty() %}<h2 class="sec">About</h2><p class="pre-line">{{ about }}</p>{% endif %}
-  {% if format == "deb" %}
+  {% if relations_read %}
   <h2 class="sec">Depends on</h2>
   {% if relations.is_empty() %}<p class="empty-hint">It depends on nothing.</p>{% else %}
   <table class="table">
-    <tbody>{% for x in relations %}<tr><td class="kind">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}; {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="kind">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for x in relations %}<tr><td class="kind">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}; {% endif %}{% endfor %}{% if !x.by_name %}<span class="kind">not a package name: not looked up</span>{% else if x.found.is_empty() %}<span class="kind">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
   </table>{% endif %}
+  {% endif %}
+  {% if used_read %}
   <h2 class="sec">Used by</h2>
-  {% if used_by.is_empty() %}<p class="empty-hint">No package you may read names it.</p>{% else %}
+  {% if used_by.is_empty() %}<p class="empty-hint">{% if used_hosted %}No package you may read names it.{% else %}No package of a mirror you read names it.{% endif %}</p>{% else %}
   <table class="table">
     <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <code>{{ u.version }}</code></td><td class="mono">{{ u.relation }}</td><td class="kind">{{ u.repo }}</td></tr>{% endfor %}</tbody>
   </table>{% endif %}
   {% if !used_more.is_empty() %}<p class="empty-hint">{{ used_more }}</p>{% endif %}
   {% if !used_all %}<p class="empty-hint">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
+  {% if !used_hosted %}<p class="empty-hint">Hosted {{ format_title }} packages are not looked through for it: only mirrors' are.</p>{% endif %}
+  {% endif %}
+  {% if format == "deb" %}
   <h2 class="sec">What it holds</h2>
   {% if !files_none.is_empty() %}<p class="empty-hint">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty-hint">It holds no files.</p>{% else %}
   <p class="empty-hint files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out).{% if !s.guest %} <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.{% endif %}</p>

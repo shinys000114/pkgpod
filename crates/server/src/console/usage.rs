@@ -98,17 +98,18 @@ fn mirror_dists(app: &App, r: &pkgpod_engine::RepoInfo) -> Vec<String> {
 }
 
 /// The components of deb mirror `r` in `dist` its clients may name: as
-/// its listing has them (those it keeps an index of), else those it is
-/// set to sync; `main` for none.
+/// its listing has them (those it keeps an index of, else those the
+/// dist's Release names), else those it is set to sync; `main` for
+/// none.
 fn mirror_comps(
     listing: Option<&crate::jobs::mirror_index::Listing>,
     r: &pkgpod_engine::RepoInfo,
     dist: &str,
 ) -> String {
-    let comps = match listing {
-        Some(x) => x.kept_in(dist).0,
-        None => r.setting_list("components"),
-    };
+    let comps = listing
+        .map(|x| x.comps_of(dist))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| r.setting_list("components"));
     if comps.is_empty() {
         "main".into()
     } else {
@@ -2270,6 +2271,31 @@ mod tests {
                 .any(|(_, t)| t.contains("https://pkg.example.org/dm/ stable main'")),
             "{said:?}"
         );
+    }
+
+    /// A deb mirror set to no dists whose listing lists no packages
+    /// names its tree's dists, each with the components its Release
+    /// says, else those it has directories of; not `main` alone.
+    #[test]
+    fn console_use_of_a_mirror_with_no_places_names_its_components() {
+        let (_d, app) = app();
+        let s = json!({"source": "rsync://127.0.0.1:1/debian/", "visibility": "public"});
+        let r = repo(&app, "dm", "deb", Kind::Mirror, s);
+        let dists = r.tree_dir().join("dists");
+        let rel =
+            "Suite: stable\nCodename: trixie\nComponents: main contrib\nArchitectures: amd64\n";
+        std::fs::create_dir_all(dists.join("trixie")).unwrap();
+        std::fs::write(dists.join("trixie/Release"), rel).unwrap();
+        for d in ["main/binary-amd64", "non-free/source", "i18n"] {
+            std::fs::create_dir_all(dists.join("bookworm").join(d)).unwrap();
+        }
+        std::fs::write(dists.join("bookworm/Release"), "Codename: bookworm\n").unwrap();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::jobs::mirror_index::refresh(&r, &never, &|_| {});
+        assert_eq!(usage_places(&app, &r), ["bookworm", "trixie"]);
+        let comps = |d: &str| AptSource::of(&app, &r, d).comps;
+        assert_eq!(comps("trixie"), "main contrib");
+        assert_eq!(comps("bookworm"), "main non-free");
     }
 
     /// How to install says the commands first where reading needs no
