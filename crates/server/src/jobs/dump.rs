@@ -93,6 +93,8 @@ use serde_json::{Map, Value, json};
 use crate::{App, Error, Result};
 
 mod load;
+
+pub(crate) use load::shell;
 pub use load::{ImportOptions, ImportReport, RepoReport, import};
 
 /// The dump format this build writes.

@@ -3,8 +3,9 @@
 //! Jobs: mirror syncs, imports and republishes, run in the background
 //! with a log, one at a time per repository; syncs are started by hand
 //! or by a mirror's schedule, imports by hand, republishes by the
-//! server ([`republish`]). The server's own jobs, a full check and a
-//! backup, are of no repository ([`start_server`]).
+//! server ([`republish`]), scans for secrets by hand ([`scan`]). The
+//! server's own jobs, a full check and a backup, are of no repository
+//! ([`start_server`]).
 
 pub mod backup;
 pub mod cleanup;
@@ -17,6 +18,7 @@ pub(crate) mod mirror_version;
 pub mod promote;
 pub mod republish;
 pub mod resign;
+pub mod scan;
 pub mod schedules;
 
 use std::collections::{HashMap, VecDeque};
@@ -106,12 +108,16 @@ pub const HIDDEN: &str = "its summary and log are shown to those who may sync th
 /// caller (`whole_to`).
 pub const HIDDEN_ANONYMOUS: &str = "its summary and log are shown to logged-in readers";
 
+/// A scan's summary to a caller who is not a repository admin
+/// (`whole_to`).
+pub const HIDDEN_ADMINS: &str = "its summary and log are shown to the repository's admins";
+
 /// What a job of `kind`'s summary says to a caller not shown it whole.
 pub fn hidden(kind: &str) -> &'static str {
-    if kind == "sync" {
-        HIDDEN
-    } else {
-        HIDDEN_ANONYMOUS
+    match kind {
+        "sync" => HIDDEN,
+        scan::KIND => HIDDEN_ADMINS,
+        _ => HIDDEN_ANONYMOUS,
     }
 }
 
@@ -122,12 +128,13 @@ pub fn hidden(kind: &str) -> &'static str {
 /// sees the source ([`crate::serving::sees_upstream`], never a caller
 /// who has not logged in). Another job's (an import's source, a
 /// republish's packages) to logged-in readers: not to an anonymous
-/// reader of a public repository.
+/// reader of a public repository. A scan's (the first characters of
+/// the secrets it found) to the repository's admins.
 pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool {
-    if kind == "sync" {
-        crate::serving::sees_upstream(app, c, r)
-    } else {
-        !c.is_anonymous()
+    match kind {
+        "sync" => crate::serving::sees_upstream(app, c, r),
+        scan::KIND => crate::serving::role(app, c, r) >= Some(crate::auth::Role::Admin),
+        _ => !c.is_anonymous(),
     }
 }
 

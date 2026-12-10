@@ -1758,7 +1758,7 @@ fn schemas() -> Value {
                     (
                         "kind",
                         text(
-                            "sync, import or republish; check or backup for a job of the server's own, whose repo is \"\".",
+                            "sync, import, republish or scan; check or backup for a job of the server's own, whose repo is \"\".",
                         ),
                     ),
                     (
@@ -2687,13 +2687,15 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/repos/{repo}/import", "import", "Import into a hosted repository as one version (write): an apt archive (deb), a tree (files) or images (oci); returns the job.")
             .body("Import")
             .reply(202, "Started.", sref("JobStarted")),
+        op("post", "/api/v1/repos/{repo}/scan", "scan", "Scan the current version of a hosted repository for secrets with the server's scanner, changing nothing (admin); returns the job. Its log names each file with a secret and ends with the pkgpod redact commands for them; its report is {version, files, read, findings: [{file, path, line, rule, preview, sha256}], redacted, incomplete}. Its summary, report and log are shown to the repository's admins alone.")
+            .reply(202, "Started.", sref("JobStarted")),
         op("get", "/api/v1/repos/{repo}/jobs", "repo_jobs", "Recent jobs of a repository.")
             .query("before", integer(), "Only jobs older than this one (the next page).")
             .query("limit", integer(), "At most this many (1 to 500, default 50).")
             .reply(200, "Newest first.", array(sref("Job"))),
         op("get", "/api/v1/jobs", "all_jobs", "Every repository's jobs, filtered (server admin).")
             .query("repo", string(), "Only this repository's.")
-            .query("kind", json!({"type": "string", "enum": ["sync", "import", "republish", "check", "backup"]}), "Only syncs, imports, republishes, full checks or backups.")
+            .query("kind", json!({"type": "string", "enum": ["sync", "import", "republish", "scan", "check", "backup"]}), "Only syncs, imports, republishes, scans, full checks or backups.")
             .query("state", json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped", "active"]}), "Only in this state; active: queued or running.")
             .query("before", integer(), "Only jobs older than this one (the next page).")
             .query("limit", integer(), "At most this many (1 to 500, default 200).")
@@ -3181,6 +3183,7 @@ mod tests {
                                 | "admin_add"
                                 | "key_default"
                                 | "sync"
+                                | "scan"
                                 | "job_cancel"
                                 | "badge_token_new"
                                 | "cleanup"

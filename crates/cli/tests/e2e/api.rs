@@ -938,6 +938,28 @@ fn openapi_describes_what_the_api_sends() {
     a.ok("post", &cancel, None, 409);
     assert_eq!(len(&a.get("/api/v1/repos/mir/jobs")), 1);
     assert_eq!(len(&a.get("/api/v1/jobs")), 2);
+    // A scan for secrets, which finds none there.
+    let scan = a.ok("post", "/api/v1/repos/web/scan", None, 202)["job"]
+        .as_i64()
+        .unwrap();
+    let t = Instant::now();
+    let v = loop {
+        let v = a.get(&format!("/api/v1/jobs/{scan}"));
+        if v["state"] != "running" {
+            break v;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "job {scan} still runs"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        (&v["state"], &v["kind"]),
+        (&json!("ok"), &json!("scan")),
+        "{v}"
+    );
+    assert_eq!(v["report"]["findings"], json!([]), "{v}");
     let v = a.ok("post", "/api/v1/gc", Some(json!({"dry_run": true})), 200);
     assert_eq!(v["dry_run"], true);
     // The server's own jobs: a full check; a backup, refused while no

@@ -376,8 +376,8 @@ pub(crate) enum Cmd {
         /// admins.
         #[arg(long)]
         state: Option<String>,
-        /// Only syncs, imports, republishes, full checks or backups
-        /// (check, backup: the server's own); server admins.
+        /// Only syncs, imports, republishes, scans, full checks or
+        /// backups (check, backup: the server's own); server admins.
         #[arg(long)]
         kind: Option<String>,
         /// At most this many, the newest first.

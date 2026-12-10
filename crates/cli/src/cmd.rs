@@ -76,6 +76,16 @@ pub enum RepoCmd {
     },
     /// Publish the current state again.
     Republish { name: String },
+    /// Scan the current version of a hosted repository for secrets
+    /// (repository admins): a job that changes nothing; its log names
+    /// each file with a secret and ends with the pkgpod redact commands
+    /// for them, its report (--json on pkgpod job) lists the findings.
+    Scan {
+        name: String,
+        /// Wait for it and print its log.
+        #[arg(long, short)]
+        wait: bool,
+    },
     /// Packages of the current version.
     Packages {
         name: String,
@@ -3599,6 +3609,10 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 &Value::Null,
             )?;
             x.print(&v, |v| println!("version {}", s(&v["version"])));
+        }
+        RepoCmd::Scan { name, wait } => {
+            let v = c.post(&format!("/api/v1/repos/{}/scan", enc(&name)), &Value::Null)?;
+            follow(x, &v, wait)?;
         }
         RepoCmd::Packages { name, query, limit } => {
             let (v, more) = c.get_list(&format!(

@@ -192,7 +192,7 @@ fn insert(tx: &Transaction, table: &str, cols: &[&str], row: &Value) -> rusqlite
 }
 
 /// A word for a shell command line, quoted when it needs to be.
-fn shell(s: &str) -> String {
+pub(crate) fn shell(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_./:=,@+-".contains(&b))

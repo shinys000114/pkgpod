@@ -3,10 +3,10 @@
 {% block title %}Jobs · Server · pkgpod{% endblock %}
 {% block section %}
 <div class="card">
-  <div class="card-head"><h2>Jobs</h2><span class="hint">every repository's syncs, imports and republishes, and the server's full checks and backups, newest first; a job's page has its log</span><a class="button small" href="/activity">Activity</a> <a class="button small" href="/schedules">Schedules</a></div>
+  <div class="card-head"><h2>Jobs</h2><span class="hint">every repository's syncs, imports, republishes and scans, and the server's full checks and backups, newest first; a job's page has its log</span><a class="button small" href="/activity">Activity</a> <a class="button small" href="/schedules">Schedules</a></div>
   <form class="toolbar jobs-filter" method="get" action="/admin/server/jobs">
     <select name="repo" aria-label="Repository"><option value="">all repositories</option>{% for r in repos %}<option{% if *r == repo %} selected{% endif %}>{{ r }}</option>{% endfor %}</select>
-    <select name="kind" aria-label="Kind"><option value="">every kind</option><option value="sync"{% if kind == "sync" %} selected{% endif %}>syncs</option><option value="import"{% if kind == "import" %} selected{% endif %}>imports</option><option value="republish"{% if kind == "republish" %} selected{% endif %}>republishes</option><option value="check"{% if kind == "check" %} selected{% endif %}>full checks</option><option value="backup"{% if kind == "backup" %} selected{% endif %}>backups</option></select>
+    <select name="kind" aria-label="Kind"><option value="">every kind</option><option value="sync"{% if kind == "sync" %} selected{% endif %}>syncs</option><option value="import"{% if kind == "import" %} selected{% endif %}>imports</option><option value="republish"{% if kind == "republish" %} selected{% endif %}>republishes</option><option value="scan"{% if kind == "scan" %} selected{% endif %}>scans</option><option value="check"{% if kind == "check" %} selected{% endif %}>full checks</option><option value="backup"{% if kind == "backup" %} selected{% endif %}>backups</option></select>
     <select name="state" aria-label="State"><option value="">any state</option>{% for (v, l) in [("active", "queued or running"), ("failed", "failed"), ("cancelled", "cancelled"), ("stopped", "stopped"), ("ok", "ok")] %}<option value="{{ v }}"{% if *v == state %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
     <button type="submit">Show</button>{% if !query.is_empty() %} <a class="small" href="/admin/server/jobs">all</a>{% endif %}
   </form>

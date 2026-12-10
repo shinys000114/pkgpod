@@ -122,8 +122,12 @@ pub struct Event {
 pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static str> {
     let job_end = matches!(detail, "ok" | "failed" | "cancelled" | "stopped");
     match action {
-        "sync start" | "import start" => None,
-        "sync" | "import" | "republish" | jobs::CHECK | jobs::BACKUP if job_end => None,
+        "sync start" | "import start" | "scan start" => None,
+        "sync" | "import" | "republish" | jobs::scan::KIND | jobs::CHECK | jobs::BACKUP
+            if job_end =>
+        {
+            None
+        }
         "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
         "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
         "repo create" | "repo settings" | "repo delete" | "grant" | "revoke" | "label"
@@ -748,6 +752,8 @@ mod tests {
         assert!(!f.takes(&e("acme", "bob", SYNCS)));
         assert!(!f.takes(&e("acme", "ann", UPLOADS)));
         assert_eq!(what_of("import start", "repo", "3"), None);
+        assert_eq!(what_of("scan start", "repo", "3"), None);
+        assert_eq!(what_of("scan", "repo", "ok"), None);
         assert_eq!(what_of("republish", "repo", "failed"), None);
         assert_eq!(what_of("yank", "repo", ""), Some(UPLOADS));
         assert_eq!(what_of("grant", "repo", "user:bob write"), Some(SETTINGS));

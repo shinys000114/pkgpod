@@ -4743,3 +4743,111 @@ fn schedule_that_never_runs_is_refused() {
     assert_eq!(next.weekday(), jiff::civil::Weekday::Monday, "{next}");
     assert_eq!(next.day() % 2, 1, "{next}");
 }
+
+/// `pkgpod repo scan` reads every file of a hosted repository's current
+/// version as the scanner reads an upload, packages opened: its log
+/// names the file with a secret (a key pair built from parts, in a
+/// .deb) and where in it, and ends with the command that would redact
+/// it; its report lists the findings. It changes nothing, and is a
+/// repository admin's: a reader may not start one, nor read one's
+/// summary, report or log.
+#[test]
+fn jobs_repo_scan_finds_a_secret_in_a_package_and_changes_nothing() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    let id = ["AK", "IA", "QWERTY", "ASDFGH", "ZXCV"].concat();
+    let secret = ["wJalrXUtnFEMI", "K7MDENGbPxRfi", "CYzZ8a9b0c1d2e"].concat();
+    let root = s.dir.path().join("scan-build");
+    std::fs::create_dir_all(root.join("DEBIAN")).unwrap();
+    std::fs::create_dir_all(root.join("etc/acme")).unwrap();
+    std::fs::write(
+        root.join("DEBIAN/control"),
+        "Package: hello\nVersion: 1.0.0\nArchitecture: all\nMaintainer: Test <test@example.invalid>\n\
+         Description: test package hello\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/acme/credentials"),
+        format!("[default]\naws_access_key_id = {id}\naws_secret_access_key = {secret}\n"),
+    )
+    .unwrap();
+    let src = s.dir.path().join("scan-src");
+    std::fs::create_dir_all(src.join("pool")).unwrap();
+    std::fs::write(src.join("README.txt"), "hello 1.0.0\n").unwrap();
+    let st = Command::new("dpkg-deb")
+        .args(["--root-owner-group", "-Zgzip", "--build"])
+        .arg(&root)
+        .arg(src.join("pool/hello_1.0.0_all.deb"))
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    s.add_repo("acme files");
+    s.pkgpod(&format!("import acme {} --wait", src.display()));
+    let versions = || s.json(&["versions", "acme"]);
+    let before = versions();
+    let out = s.pkgpod("repo scan acme --wait");
+    let deb = "pool/hello_1.0.0_all.deb";
+    assert!(out.contains(&format!("{deb}: 1 secret(s)")), "{out}");
+    assert!(
+        out.contains("aws-access-key in pool/hello_1.0.0_all.deb!"),
+        "{out}"
+    );
+    assert!(out.contains("etc/acme/credentials, line 2: AKIA…"), "{out}");
+    assert!(!out.contains(&id) && !out.contains(&secret), "{out}");
+    let redact =
+        format!("pkgpod redact acme {deb} --reason 'secret found by repo scan: aws-access-key'");
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.ends_with(&redact));
+    assert!(at.is_some_and(|i| i + 2 == lines.len()), "{out}");
+    assert!(
+        lines[lines.len() - 1].contains("ok: 1 secret(s) found in 1 of 2 files"),
+        "{out}"
+    );
+    assert_eq!(versions(), before, "changed nothing");
+    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
+    let j = s.json(&["job", &job.to_string()]);
+    assert_eq!(j["kind"], "scan", "{j}");
+    let found = &j["report"]["findings"][0];
+    assert_eq!(found["file"], deb, "{j}");
+    assert_eq!(found["rule"], "aws-access-key", "{j}");
+    assert_eq!(found["line"], 2, "{j}");
+    assert!(
+        found["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("etc/acme/credentials"),
+        "{j}"
+    );
+    assert!(
+        found["preview"].as_str().unwrap().starts_with("AKIA…"),
+        "{j}"
+    );
+    assert_eq!(j["report"]["commands"], json!([redact]), "{j}");
+    s.add_user("bob", &[("acme", "write")]);
+    let url = format!("{}/api/v1/jobs/{job}", s.api);
+    let r = send_as(Method::GET, &url, Who::User("bob"), "");
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        v["summary"],
+        "its summary and log are shown to the repository's admins"
+    );
+    assert_eq!(v["report"], Value::Null);
+    assert!(!r.body.contains("AKIA"), "{}", r.body);
+    let r = send_as(Method::GET, &format!("{url}/log"), Who::User("bob"), "");
+    assert_eq!(r.status, 403, "{}", r.body);
+    let scan = format!("{}/api/v1/repos/acme/scan", s.api);
+    assert_eq!(
+        send_as(Method::POST, &scan, Who::User("bob"), "").status,
+        403
+    );
+    // A mirror's files are not scanned.
+    s.add_repo("m files mirror source=http://127.0.0.1:9/");
+    let e = s.try_pkgpod("repo scan m").unwrap_err();
+    assert!(e.contains("only a hosted repository"), "{e}");
+}

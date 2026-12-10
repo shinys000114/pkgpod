@@ -898,6 +898,7 @@ pub fn router() -> Router<Arc<App>> {
         )
         .route("/api/v1/repos/{repo}/sync", post(sync))
         .route("/api/v1/repos/{repo}/import", post(import))
+        .route("/api/v1/repos/{repo}/scan", post(scan))
         .route("/api/v1/repos/{repo}/jobs", get(repo_jobs))
         .route("/api/v1/jobs", get(all_jobs))
         .route("/api/v1/logs", get(logs))
@@ -4306,7 +4307,7 @@ pub(crate) async fn all_jobs(
     }
     // A filter nothing can match is a mistake, not an empty list.
     if let Some(k) = given(&q.kind)
-        && !["sync", "import", "republish", "check", "backup"].contains(&k)
+        && !["sync", "import", "republish", "scan", "check", "backup"].contains(&k)
     {
         return Err(Error::Invalid(format!(
             "kind {k:?}: sync, import, republish, check or backup"
@@ -4496,6 +4497,27 @@ pub(crate) async fn import(
         let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, c.name())?;
         app.auth
             .audit(c.name(), "import start", &repo, &id.to_string());
+        Ok(id)
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
+}
+
+/// `POST /api/v1/repos/{repo}/scan`: starts a scan of a hosted
+/// repository's current version for secrets, which changes nothing
+/// ([`crate::jobs::scan`]; repository admins): its job.
+pub(crate) async fn scan(
+    State(app): St,
+    Who(c): Who,
+    Path(repo): Path<String>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let app2 = app.clone();
+    let id = blocking(&app, move |app| {
+        let held = app.hold_names();
+        app.repo_for(&c, &repo, Role::Admin)?;
+        let id = crate::jobs::scan::start(&app2, &held, &repo, c.name())?;
+        app.auth
+            .audit(c.name(), "scan start", &repo, &id.to_string());
         Ok(id)
     })
     .await?;
