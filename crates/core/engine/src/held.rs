@@ -108,6 +108,26 @@ fn held_row(r: &Row) -> rusqlite::Result<Held> {
     })
 }
 
+/// What `changes` put at each of their paths, in order of the paths, as
+/// a push again of the same puts it: a blob by its content (its
+/// metadata may say when it came, as helm's, maven's or go's does),
+/// anything else as it is, a removal as none; what they found there
+/// aside (the repository may have moved on since).
+fn puts(changes: &[Change]) -> Vec<(&str, Option<String>)> {
+    let mut out: Vec<(&str, Option<String>)> = changes
+        .iter()
+        .map(|c| {
+            let put = c.new.as_ref().map(|e| match e {
+                Entry::Blob { sha256, .. } => sha256.hex(),
+                e => text(e),
+            });
+            (c.path.as_str(), put)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Whether a change from `origin` is held: released, it is committed as
 /// it came, and one the checks do not refuse (an import, a rollback, a
 /// cleanup) or that a label detaches (a hotfix) is not.
@@ -240,6 +260,51 @@ impl Engine {
         summary: &str,
         expires: Option<i64>,
     ) -> Result<i64> {
+        let what = (changes, items, actor, origin, provenance, verdicts);
+        self.hold_as(false, repo, base, what, summary, expires)
+            .map(|(id, _)| id)
+    }
+
+    /// [`Engine::hold`], unless a change held in the repository, not
+    /// expired, puts what `changes` put ([`puts`]: a push again of what
+    /// was pushed): then that one's id, and nothing is added. Whether it
+    /// was added. Looked up and added in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hold_once(
+        &self,
+        repo: i64,
+        base: Option<i64>,
+        changes: &[Change],
+        items: &[(String, String)],
+        actor: &str,
+        origin: &Origin,
+        provenance: Option<&Value>,
+        verdicts: &Value,
+        summary: &str,
+        expires: Option<i64>,
+    ) -> Result<(i64, bool)> {
+        let what = (changes, items, actor, origin, provenance, verdicts);
+        self.hold_as(true, repo, base, what, summary, expires)
+    }
+
+    /// [`Engine::hold`]; with `once`, [`Engine::hold_once`].
+    #[allow(clippy::type_complexity)]
+    fn hold_as(
+        &self,
+        once: bool,
+        repo: i64,
+        base: Option<i64>,
+        (changes, items, actor, origin, provenance, verdicts): (
+            &[Change],
+            &[(String, String)],
+            &str,
+            &Origin,
+            Option<&Value>,
+            &Value,
+        ),
+        summary: &str,
+        expires: Option<i64>,
+    ) -> Result<(i64, bool)> {
         let r = self.hosted_of(repo)?;
         holdable(&r, origin)?;
         if changes.is_empty() {
@@ -253,6 +318,23 @@ impl Engine {
         // puts, uploaded a moment ago, are not taken meanwhile.
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         Ok(self.db().write(|tx| {
+            if once {
+                let want = puts(changes);
+                let mut st = tx.prepare_cached(
+                    "SELECT id, changes FROM held
+                     WHERE repo = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY id",
+                )?;
+                let rows = st.query_map(params![r.id, created], |x| {
+                    Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, text) = row?;
+                    let theirs: Vec<Change> = json(id, "changes", &text)?;
+                    if puts(&theirs) == want {
+                        return Ok((id, false));
+                    }
+                }
+            }
             tx.execute(
                 "INSERT INTO held (repo, base, changes, items, actor, origin, provenance,
                                    verdicts, summary, created, expires)
@@ -271,7 +353,7 @@ impl Engine {
                     expires
                 ],
             )?;
-            Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+            Ok::<_, rusqlite::Error>((tx.last_insert_rowid(), true))
         })?)
     }
 
@@ -612,6 +694,73 @@ mod tests {
 
     fn no_pointer(_: &str) -> bool {
         false
+    }
+
+    /// A change held again that puts the same (each blob by its content,
+    /// its metadata and what it found aside, in any order) is answered
+    /// with the one held already, added once; another blob, another
+    /// path or one expired is held anew; [`Engine::hold`] always adds.
+    #[test]
+    fn a_change_held_again_is_the_one_held() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "hello");
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        let at_noon = match &one {
+            Entry::Blob { sha256, size, .. } => Entry::blob(*sha256, *size, json!({"time": 12})),
+            _ => unreachable!(),
+        };
+        let hold = |changes: &[Change], expires: Option<i64>| {
+            e.hold_once(
+                r.id,
+                None,
+                changes,
+                &[],
+                "dev",
+                &Origin::Upload,
+                None,
+                &Value::Null,
+                "upload",
+                expires,
+            )
+            .unwrap()
+        };
+        let first = [
+            change("a/hello_1", None, Some(&one)),
+            change("tags/latest", None, Some(&two)),
+        ];
+        let (id, added) = hold(&first, None);
+        assert!(added);
+        let again = [
+            change("tags/latest", Some(&one), Some(&two)),
+            change("a/hello_1", None, Some(&at_noon)),
+        ];
+        assert_eq!(hold(&again, None), (id, false));
+        assert_eq!(e.held_changes(r.id).unwrap().len(), 1);
+        let other = [change("a/hello_1", None, Some(&two))];
+        assert!(hold(&other, None).1);
+        let moved = [change("a/hello_2", None, Some(&one))];
+        assert!(hold(&moved, None).1);
+        // One that has expired is not answered.
+        let gone = [change("b/acme_1", None, Some(&one))];
+        let (old, _) = hold(&gone, Some(now() - 1));
+        let (new, added) = hold(&gone, None);
+        assert!(added && new != old);
+        let plain = e
+            .hold(
+                r.id,
+                None,
+                &first,
+                &[],
+                "dev",
+                &Origin::Upload,
+                None,
+                &Value::Null,
+                "upload",
+                None,
+            )
+            .unwrap();
+        assert_ne!(plain, id);
     }
 
     /// A path a change adds is put where nothing is; where the same

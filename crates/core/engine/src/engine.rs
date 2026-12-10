@@ -1785,7 +1785,8 @@ impl Engine {
         let mut changes = self.objects.diff(&root, &new)?;
         let mut summary = summary;
         // A tag its immutable_tags name: a cleanup keeps it; a rollback
-        // or an import may move it, and says so.
+        // by an admin of the repository, or an import, may move it, and
+        // says so; one by a writer is refused, naming the tags.
         let fmt = self.format(&r.format)?.clone();
         let moved: Vec<(String, Change)> =
             crate::protect::immutable_moved(r, fmt.as_ref(), &changes)
@@ -1805,6 +1806,14 @@ impl Engine {
                     new = e.finish()?;
                     changes = self.objects.diff(&root, &new)?;
                     summary = format!("{summary}; kept immutable tags {}", tags.join(", "));
+                }
+                Origin::Rollback { .. } if !actor.admin => {
+                    return Err(Error::Conflict(format!(
+                        "the rollback moves immutable tags of {} (immutable_tags): {}; only an admin of {} rolls them back",
+                        r.name,
+                        tags.join(", "),
+                        r.name
+                    )));
                 }
                 Origin::Rollback { .. } | Origin::Import { .. } => {
                     summary.push_str(&crate::protect::moved_note(&tags));
@@ -2283,7 +2292,10 @@ impl Engine {
     /// group `via`), as `gate` `judged` it ([`Engine::hold`]): it goes
     /// after the repository's `held_days`. The group is kept with its
     /// verdicts ([`crate::held::Held::via`]), so its release is guarded
-    /// as the write was. The outcome says it is held, why first.
+    /// as the write was. The outcome says it is held, why first. A
+    /// change held already that puts the same (a client's push again
+    /// while it waits) is answered instead, added and told of once
+    /// ([`Engine::hold_once`]).
     #[allow(clippy::type_complexity)]
     fn held_back(
         &self,
@@ -2299,7 +2311,7 @@ impl Engine {
         if let (Some(g), Some(o)) = (via, verdicts.as_object_mut()) {
             o.insert("via".into(), Value::String(g.to_string()));
         }
-        let id = self.hold(
+        let (id, added) = self.hold_once(
             r.id,
             base,
             changes,
@@ -2311,7 +2323,9 @@ impl Engine {
             summary,
             Some(expires),
         )?;
-        gate.held(r, id, actor, judged);
+        if added {
+            gate.held(r, id, actor, judged);
+        }
         let mut said = vec![format!("{HELD_FOR_REVIEW}{}", judged.message)];
         said.extend(warnings.iter().cloned());
         Ok(Outcome {

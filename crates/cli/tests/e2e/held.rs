@@ -84,7 +84,7 @@ fn served(s: &Server, path: &str) -> (u16, String) {
 /// published; the repository's admin sees what was found, downloads
 /// the file, releases it (published as uploaded) or rejects it (gone).
 /// The API, the CLI and a tree PUT alike; each step is in the audit
-/// log.
+/// log. Uploaded again while it waits, it is the same held change.
 #[test]
 fn a_secret_holds_an_upload_for_review() {
     let s = Server::start();
@@ -104,6 +104,11 @@ fn a_secret_holds_an_upload_for_review() {
         "{msg}"
     );
     assert_eq!(served(&s, "/acme/conf/hello.txt").0, 404);
+    // Uploaded again while it waits: the same held change, told once.
+    let r = api_upload(&s, "acme", "conf/hello.txt", &secret_text());
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.h("x-pkgpod-held"), Some(id.to_string()));
+    assert_eq!(audited_rows(&s, "acme", "upload held").len(), 1);
 
     // What was found, by whom, the file.
     let (st, h) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id}"), None);

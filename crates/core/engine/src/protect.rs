@@ -18,8 +18,9 @@
 //!   ([`Engine::published_here`]).
 //! - `immutable_tags` (OCI): a tag matching one is not moved or deleted
 //!   by an upload, a change or a promotion; a cleanup keeps it, saying
-//!   so in its summary; a rollback or an import may move it, its
-//!   summary naming the tags moved.
+//!   so in its summary; a rollback by an admin of the repository, or an
+//!   import, may move it, its summary naming the tags moved (a writer's
+//!   rollback that would is refused, as it is planned).
 //!
 //! A name a hosted repository has held stays in its names (so proxies
 //! do not fetch it) until it is released, once no version of it is
@@ -701,7 +702,9 @@ mod tests {
     }
 
     /// A cleanup keeps a tag immutable_tags name, and says so in its
-    /// summary; a rollback moves one, and says which.
+    /// summary; a rollback by an admin of the repository moves one, and
+    /// says which; a writer's is refused, naming it, while one that
+    /// moves none is a writer's to make.
     #[test]
     fn immutable_tags_kept_by_cleanup_moved_by_rollback() {
         let d = tempfile::tempdir().unwrap();
@@ -728,7 +731,17 @@ mod tests {
         let at = |p: &str| e.objects().resolve(&now().root, p).unwrap();
         assert_eq!(at("tags/app_v1"), Some(one));
         assert_eq!(at("tags/app_latest"), None);
-        let plan = e.plan_rollback("img", before, "admin").unwrap();
+        conflict(
+            e.plan_rollback("img", before, "dev").map(|_| ()),
+            "the rollback moves immutable tags of img (immutable_tags): app:v1; only an admin of img rolls them back",
+        );
+        e.plan_rollback("img", before + 1, "dev").unwrap();
+        let admin = Actor {
+            name: "admin",
+            reads: None,
+            admin: true,
+        };
+        let plan = e.plan_rollback("img", before, admin).unwrap();
         assert_eq!(
             plan.summary,
             format!("rollback to version {before} (moves immutable tags app:v1)")

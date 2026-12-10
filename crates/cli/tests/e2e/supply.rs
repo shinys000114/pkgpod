@@ -521,7 +521,8 @@ fn oci_redacted_and_quarantined() {
     );
 }
 
-/// An image held for review keeps its blobs as its manifests are kept:
+/// An image held for review, pushed again, is the same held change. It
+/// keeps its blobs as its manifests are kept:
 /// its config and the layers only it has are refused by their digest
 /// to who may not write (403 with the held change's id, a HEAD 404) and
 /// mounted by none of them into another repository (nor is a redacted
@@ -549,6 +550,9 @@ fn oci_held_image_blobs_and_referrers() {
     let m = image_manifest(&cfg, &[(&sl, shared.len()), (&own, 10)], None);
     assert_eq!(reg.manifest("src/app", "1.0", OCI_M, &m).0, 201);
     let id = crate::held::held_id(&s, "src");
+    // Pushed again while it waits: the same held change.
+    assert_eq!(reg.manifest("src/app", "1.0", OCI_M, &m).0, 201);
+    assert_eq!(crate::held::held_id(&s, "src"), id);
     for d in [&cfg, &own] {
         let at = format!("/v2/src/app/blobs/{d}");
         let r = ask(&anon_reg, Method::GET, &at);
@@ -882,7 +886,8 @@ fn withheld_through_a_group() {
 
 /// A tag an `immutable_tags` pattern matches is not moved by a push of
 /// another manifest, nor deleted (409); another tag is moved. A
-/// rollback moves it, its audit row naming it.
+/// rollback by an admin of the repository moves it, its audit row
+/// naming it; a writer's is refused (409), naming it.
 #[test]
 fn oci_immutable_tags() {
     let s = Server::start();
@@ -906,7 +911,24 @@ fn oci_immutable_tags() {
         reg.status(Method::DELETE, "/v2/img/app/manifests/latest"),
         202
     );
-    // A rollback may move it: its audit row names the tags moved.
+    // A writer's rollback that would move it is refused, naming it; an
+    // admin's may move it: its audit row names the tags moved.
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/repos/img/rollback?apply=1", s.api))
+        .bearer_auth(&w)
+        .json(&json!({"version": "1"}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    let said = r.text().unwrap();
+    assert!(
+        said.contains("moves immutable tags of img (immutable_tags): app:v1"),
+        "{said}"
+    );
+    assert!(
+        said.contains("only an admin of img rolls them back"),
+        "{said}"
+    );
     cli_ok(&s, "rollback img 1 -y");
     let moved = "rollback to version 1 (moves immutable tags app:v1)";
     let rows = audited_rows(&s, "img", "change");
