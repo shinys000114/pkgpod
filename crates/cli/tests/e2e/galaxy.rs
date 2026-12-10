@@ -214,7 +214,8 @@ fn galaxy_import_of_a_held_upload_says_held() {
 /// An upload held for review and then rejected ends its import task
 /// failed, as ansible-galaxy reads a failure (`error.code`,
 /// `error.description`): who rejected it and why to its uploader, that
-/// it was rejected alone to another reader.
+/// it was rejected alone to another reader; a task id guessed from the
+/// held change's number, not its artifact's digits, tells nothing.
 #[test]
 fn galaxy_import_of_a_rejected_upload_fails() {
     if !have("tar") {
@@ -271,6 +272,16 @@ fn galaxy_import_of_a_rejected_upload_fails() {
     assert_eq!(
         t["error"]["description"],
         format!("held change {id} was rejected"),
+        "{t}"
+    );
+    // Its id with other digits than its artifact's: nothing told of it.
+    let digits = task.trim_end_matches('/').rsplit('/').next().unwrap();
+    let digits = digits.split_once('-').unwrap().0;
+    let guessed = task.replace(digits, "0123456789abcdef");
+    let t = read(&guessed, Who::User("dev"));
+    assert_eq!(
+        (&t["state"], &t["error"]),
+        (&"completed".into(), &Value::Null),
         "{t}"
     );
 }

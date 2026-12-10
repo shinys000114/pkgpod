@@ -261,7 +261,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             // Imported when uploaded: done (failures were the upload's),
             // or held for review, which ends the import as ansible-galaxy
             // waits for it, with a warning saying so; once its held
-            // change is rejected (`<sha>-<held id>`), failed, saying so.
+            // change is rejected (`<sha>-<held id>`, the artifact's digits
+            // those of the change's), failed, saying so.
             let now = crate::time(pkgpod_base::now());
             let (sha, held) = match id.split_once('-') {
                 Some((sha, n)) => (sha, n.parse::<i64>().ok()),
@@ -275,7 +276,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                            "messages": [{"level": "WARNING", "message": said, "time": t}]}),
                 );
             }
-            if let Some(why) = held_end(&app, &a, held).await {
+            if let Some(why) = held_end(&app, &a, sha, held).await {
                 return reply(
                     StatusCode::OK,
                     json!({"id": id, "state": "failed", "created_at": now,
@@ -328,16 +329,31 @@ async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, 
     .flatten()
 }
 
+/// Where the registry's state keeps the artifact of held change `id`
+/// (its sha256's first 16 hex digits), as its upload's task names it.
+fn held_key(id: i64) -> String {
+    format!("held/{id}")
+}
+
 /// How held change `held` of `a`'s repository ended, where it was
 /// rejected (or held past its time): in words for `a`'s caller
-/// ([`Host::held_end`]).
-async fn held_end(app: &Arc<dyn Host>, a: &Ask, held: Option<i64>) -> Option<String> {
+/// ([`Host::held_end`]). Only where `sha` (the task's) is the digits
+/// of the artifact the change was held with: of another id, nothing is
+/// told, as of a task that is not there.
+async fn held_end(app: &Arc<dyn Host>, a: &Ask, sha: &str, held: Option<i64>) -> Option<String> {
     let held = held?;
     let (app, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
-    tokio::task::spawn_blocking(move || app.held_end(&r, held, &*who))
-        .await
-        .ok()
-        .flatten()
+    let sha = sha.to_ascii_lowercase();
+    tokio::task::spawn_blocking(move || {
+        let kept = app.kv(&r).get(&held_key(held))?;
+        if kept != sha.as_bytes() {
+            return None;
+        }
+        app.held_end(&r, held, &*who)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Base64 that comes in pieces, decoded four characters at a time:
@@ -483,6 +499,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let who = a.caller.clone();
+    let digits = sha256.hex()[..16].to_string();
     let res = tokio::task::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
@@ -495,6 +512,12 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             .inspect(|o| {
                 if o.version.is_some() {
                     app2.audit_in(&actor, "publish", &r, &o.summary);
+                }
+                // Held: its task, which names the change with the
+                // artifact's digits, tells how it ended (not where it
+                // could not be kept: logged).
+                if let Some(id) = o.held {
+                    let _ = app2.kv(&r).put(&held_key(id), digits.as_bytes(), None);
                 }
             })
     })
