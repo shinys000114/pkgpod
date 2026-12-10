@@ -9,6 +9,7 @@ pub mod auth;
 pub mod checks;
 pub mod config;
 pub mod fetch;
+pub mod hooks;
 pub mod jobs;
 pub mod ops;
 pub mod protocols;
