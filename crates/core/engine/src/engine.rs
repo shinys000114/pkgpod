@@ -1409,6 +1409,7 @@ impl Engine {
                 created,
                 signer: pinned.as_deref().unwrap_or(signer.as_ref()),
                 prev_view: prev.as_ref().and_then(|v| v.view),
+                hidden: crate::format::Hidden::none(),
             })?
         };
         // A republish that publishes the same as now is no version.

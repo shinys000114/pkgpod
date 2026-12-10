@@ -400,8 +400,14 @@ pub fn rev(pkg: &str, p: &Packages) -> String {
 }
 
 /// The packument of `pkg`, its tarballs under `base` (an absolute URL
-/// ending in `/`).
-pub fn packument(pkg: &str, p: &Packages, base: &str) -> Option<Value> {
+/// ending in `/`), the versions `hidden` left out as a proxy leaves them
+/// out ([`rules::leave_out`]); none where none is left.
+pub fn packument(
+    pkg: &str,
+    p: &Packages,
+    base: &str,
+    hidden: &std::collections::BTreeSet<String>,
+) -> Option<Value> {
     let versions = p.versions.get(pkg)?;
     let fmt_time = iso_time;
     let mut vs = Map::new();
@@ -425,11 +431,6 @@ pub fn packument(pkg: &str, p: &Packages, base: &str) -> Option<Value> {
         .flatten()
         .map(|(t, v)| (t.clone(), json!(v)))
         .collect();
-    let latest = tags.get("latest").and_then(Value::as_str).map(String::from);
-    let shown = latest
-        .and_then(|l| vs.get(&l).cloned())
-        .or_else(|| vs.values().next_back().cloned())
-        .unwrap_or(Value::Null);
     // npm puts the revision in the URLs of unpublish.
     let mut out = json!({
         "_id": pkg,
@@ -439,6 +440,18 @@ pub fn packument(pkg: &str, p: &Packages, base: &str) -> Option<Value> {
         "versions": vs,
         "time": times,
     });
+    if !hidden.is_empty() {
+        rules::leave_out(&mut out, hidden);
+        if out["versions"].as_object().is_none_or(Map::is_empty) {
+            return None;
+        }
+    }
+    let vs = out["versions"].as_object()?;
+    let latest = out["dist-tags"]["latest"].as_str();
+    let shown = latest
+        .and_then(|l| vs.get(l).cloned())
+        .or_else(|| vs.values().next_back().cloned())
+        .unwrap_or(Value::Null);
     for k in [
         "description",
         "license",
@@ -712,7 +725,61 @@ impl Format for Npm {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+
+    /// A packument leaves out the versions asked as a proxy's does: from
+    /// its versions, times and tags, `latest` moved to the highest
+    /// release left and its fields shown of it; none left, none. With
+    /// none left out it is as before, byte for byte.
+    #[test]
+    fn a_packument_leaves_versions_out() {
+        let mut p = Packages::default();
+        for (v, t) in [("1.0.0", 0), ("1.1.0", 86400), ("2.0.0", 172_800)] {
+            let m = VersionMeta {
+                manifest: json!({"name": "hello", "version": v, "description": format!("v{v}")}),
+                shasum: String::new(),
+                integrity: String::new(),
+                time: t,
+            };
+            let vs = p.versions.entry("hello".into()).or_default();
+            vs.insert(v.into(), (m, Digest::of(v.as_bytes()), 1));
+        }
+        let tags = p.tags.entry("hello".into()).or_default();
+        tags.insert("latest".into(), "2.0.0".into());
+        tags.insert("beta".into(), "2.0.0".into());
+        let set = |vs: &[&str]| vs.iter().map(|v| v.to_string()).collect::<BTreeSet<_>>();
+        let all = packument("hello", &p, "http://h/n/", &set(&[])).unwrap();
+        let tarball = |v: &str| format!("http://h/n/hello/-/hello-{v}.tgz");
+        let version = |v: &str| {
+            format!(
+                r#""{v}":{{"name":"hello","version":"{v}","description":"v{v}","dist":{{"tarball":"{}"}},"_id":"hello@{v}"}}"#,
+                tarball(v)
+            )
+        };
+        assert_eq!(
+            all.to_string(),
+            format!(
+                r#"{{"_id":"hello","_rev":"{}","name":"hello","dist-tags":{{"beta":"2.0.0","latest":"2.0.0"}},"versions":{{{},{},{}}},"time":{{"1.0.0":"1970-01-01T00:00:00.000Z","1.1.0":"1970-01-02T00:00:00.000Z","2.0.0":"1970-01-03T00:00:00.000Z","created":"1970-01-01T00:00:00.000Z","modified":"1970-01-03T00:00:00.000Z"}},"description":"v2.0.0"}}"#,
+                rev("hello", &p),
+                version("1.0.0"),
+                version("1.1.0"),
+                version("2.0.0")
+            )
+        );
+        let left = packument("hello", &p, "http://h/n/", &set(&["2.0.0"])).unwrap();
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&left["versions"]), ["1.0.0", "1.1.0"]);
+        assert_eq!(
+            keys(&left["time"]),
+            ["1.0.0", "1.1.0", "created", "modified"]
+        );
+        assert_eq!(left["dist-tags"], json!({"latest": "1.1.0"}));
+        assert_eq!(left["description"], "v1.1.0");
+        let every = set(&["1.0.0", "1.1.0", "2.0.0"]);
+        assert_eq!(packument("hello", &p, "http://h/n/", &every), None);
+    }
 
     #[test]
     fn names_versions_tags() {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::{Kept, versions};
 use http::{Method, StatusCode};
+use pkgpod_engine::format::Hidden;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
@@ -94,11 +95,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (["index.json"], _) if reading => reply(StatusCode::OK, service_index(&base)),
         (["v3-flatcontainer", id, "index.json"], _) if reading => {
             let vs = kept(&app, &a, id).await;
-            if vs.is_empty() {
-                return not_found();
+            let hidden = hidden(&app, &a).await;
+            match flat_index(&vs, &hidden) {
+                Some(index) => reply(StatusCode::OK, index),
+                None => not_found(),
             }
-            let list: Vec<String> = vs.iter().map(|k| k.version.to_ascii_lowercase()).collect();
-            reply(StatusCode::OK, json!({"versions": list}))
         }
         (["v3-flatcontainer", id, ver, file], _) if reading => {
             let vs = kept(&app, &a, id).await;
@@ -130,10 +131,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         }
         (["registration", id, "index.json"], _) if reading => {
             let vs = kept(&app, &a, id).await;
-            if vs.is_empty() {
-                return not_found();
+            let hidden = hidden(&app, &a).await;
+            match registration(&base, id, &vs, &hidden) {
+                Some(index) => reply(StatusCode::OK, index),
+                None => not_found(),
             }
-            reply(StatusCode::OK, registration(&base, id, &vs))
         }
         // A version's leaf, where the index and search point.
         (["registration", id, leaf], _) if reading => {
@@ -239,6 +241,27 @@ async fn kept(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Vec<Kept> {
     .unwrap_or_default()
 }
 
+/// The package versions the repository asked leaves out of its indexes
+/// ([`Host::hidden`]).
+async fn hidden(app: &Arc<dyn Host>, a: &Ask) -> Arc<Hidden> {
+    let (app2, r) = (app.clone(), a.repo.clone());
+    tokio::task::spawn_blocking(move || app2.hidden(&r))
+        .await
+        .unwrap_or_default()
+}
+
+/// A package's flat container index of versions `vs` ([`kept`]): the
+/// versions, in lower case, but those `hidden` leaves out. None where
+/// none is left.
+fn flat_index(vs: &[Kept], hidden: &Hidden) -> Option<Value> {
+    let list: Vec<String> = vs
+        .iter()
+        .filter(|k| !hidden.hides(&k.id, &k.version))
+        .map(|k| k.version.to_ascii_lowercase())
+        .collect();
+    (!list.is_empty()).then(|| json!({"versions": list}))
+}
+
 fn content_url(base: &str, k: &Kept) -> String {
     let (id, v) = (k.id.to_ascii_lowercase(), k.version.to_ascii_lowercase());
     format!("{base}v3-flatcontainer/{id}/{v}/{id}.{v}.nupkg")
@@ -271,7 +294,17 @@ fn registration_leaf(base: &str, k: &Kept) -> Value {
     })
 }
 
-fn registration(base: &str, id: &str, vs: &[Kept]) -> Value {
+/// The registration index of package `id`, of its versions `vs`
+/// ([`kept`]) but those `hidden` leaves out (a leaf of one is served
+/// still). None where none is left.
+fn registration(base: &str, id: &str, vs: &[Kept], hidden: &Hidden) -> Option<Value> {
+    let vs: Vec<&Kept> = vs
+        .iter()
+        .filter(|k| !hidden.hides(&k.id, &k.version))
+        .collect();
+    if vs.is_empty() {
+        return None;
+    }
     let lower = id.to_ascii_lowercase();
     let reg = format!("{base}registration/{lower}/");
     let items: Vec<Value> = vs.iter().map(|k| registration_leaf(base, k)).collect();
@@ -279,7 +312,7 @@ fn registration(base: &str, id: &str, vs: &[Kept]) -> Value {
         vs.first().map_or(String::new(), |k| k.version.clone()),
         vs.last().map_or(String::new(), |k| k.version.clone()),
     );
-    json!({
+    Some(json!({
         "@id": format!("{reg}index.json"),
         "count": 1,
         "items": [{
@@ -289,7 +322,7 @@ fn registration(base: &str, id: &str, vs: &[Kept]) -> Value {
             "upper": hi,
             "items": items,
         }],
-    })
+    }))
 }
 
 async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
@@ -433,4 +466,59 @@ fn engine_err(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
 fn internal() -> Response {
     let f = pkgpod_proto::Failed::default();
     text(f.status(), f.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(id: &str, version: &str) -> Kept {
+        Kept {
+            id: id.into(),
+            version: version.into(),
+            meta: json!({"id": id, "version": version}),
+            sha256: pkgpod_base::Digest::of(version.as_bytes()),
+            size: 1,
+        }
+    }
+
+    /// The flat container index and the registration index leave out the
+    /// versions asked, by the id and version as packed; none left, none.
+    /// With none left out they are as before.
+    #[test]
+    fn versions_left_out_of_the_indexes() {
+        let vs = [
+            kept("Acme.Hello", "1.0.0"),
+            kept("Acme.Hello", "1.1.0-Beta"),
+        ];
+        let none = Hidden::none();
+        assert_eq!(
+            flat_index(&vs, none),
+            Some(json!({"versions": ["1.0.0", "1.1.0-beta"]}))
+        );
+        let all = registration("http://h/", "acme.hello", &vs, none).unwrap();
+        let reg = "http://h/registration/acme.hello/";
+        assert_eq!(
+            all["items"][0]["@id"],
+            format!("{reg}index.json#page/1.0.0/1.1.0-Beta")
+        );
+        assert_eq!(
+            all["items"][0]["items"][1],
+            registration_leaf("http://h/", &vs[1])
+        );
+        let some: Hidden = [("Acme.Hello", "1.1.0-Beta")].into_iter().collect();
+        assert_eq!(flat_index(&vs, &some), Some(json!({"versions": ["1.0.0"]})));
+        let left = registration("http://h/", "acme.hello", &vs, &some).unwrap();
+        assert_eq!(left["items"][0]["count"], 1);
+        assert_eq!(left["items"][0]["upper"], "1.0.0");
+        assert_eq!(
+            left["items"][0]["items"],
+            json!([registration_leaf("http://h/", &vs[0])])
+        );
+        let every: Hidden = [("Acme.Hello", "1.0.0"), ("Acme.Hello", "1.1.0-Beta")]
+            .into_iter()
+            .collect();
+        assert_eq!(flat_index(&vs, &every), None);
+        assert_eq!(registration("http://h/", "acme.hello", &vs, &every), None);
+    }
 }

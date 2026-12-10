@@ -386,7 +386,20 @@ impl Format for Pypi {
             let Entry::Dir { id } = entry else {
                 continue;
             };
-            let inputs = json!({"generator": GENERATOR, "state": id.hex()});
+            let mut inputs = json!({"generator": GENERATOR, "state": id.hex()});
+            // Its files left out of its pages: the pages made without
+            // them are not the ones made with them.
+            let mut left_out = Vec::new();
+            if !cx.hidden.is_empty() {
+                for (f, e) in objs.get(id)?.iter() {
+                    if cx.hidden.hides_leaf(self, &format!("{project}/{f}"), e) {
+                        left_out.push(f.clone());
+                    }
+                }
+            }
+            if !left_out.is_empty() {
+                inputs["hidden"] = json!(left_out);
+            }
             // A project whose state did not change keeps its pages and
             // files from the version before.
             if let Some(prev) = cx.prev_view
@@ -425,6 +438,10 @@ impl Format for Pypi {
                         &format!("files/{project}/{f}.metadata"),
                         Entry::blob(md, n, Value::Null),
                     )?;
+                }
+                // A version left out is served still, on no page.
+                if left_out.contains(f) {
+                    continue;
                 }
                 files.push((f.clone(), sha, m));
             }
@@ -477,5 +494,76 @@ impl Format for Pypi {
             view.put(&format!("simple/{n}"), Entry::blob(d, len, Value::Null))?;
         }
         Ok(Some(view.finish()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pkgpod_engine::format::{Hidden, Scratch};
+
+    use super::*;
+
+    /// A version left out goes from its project's pages, its files
+    /// served still; a project with none left goes from the index. With
+    /// none left out each page is the one the engine publishes, and a
+    /// page made with some left out is not reused without them.
+    #[test]
+    fn versions_left_out_of_the_pages() {
+        let s = Scratch::new(std::sync::Arc::new(Pypi), json!({}));
+        let meta = |name: &str, version: &str| FileMeta {
+            name: name.into(),
+            version: version.into(),
+            ..FileMeta::default()
+        };
+        let v = s.put(&[
+            (
+                "hello/hello-1.0.tar.gz",
+                b"a",
+                meta("Hello", "1.0").to_json(),
+            ),
+            (
+                "hello/hello-1.1.tar.gz",
+                b"b",
+                meta("Hello", "1.1").to_json(),
+            ),
+            (
+                "other/other-2.0.tar.gz",
+                b"c",
+                meta("other", "2.0").to_json(),
+            ),
+        ]);
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let page = |view| s.text(&view, "simple/hello/index.html");
+        assert!(page(all).contains(">hello-1.1.tar.gz<"));
+        // By the catalog's name, as the project's metadata writes it.
+        let some: Hidden = [("Hello", "1.1")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        assert!(page(view).contains(">hello-1.0.tar.gz<"));
+        assert!(!page(view).contains("hello-1.1"), "{}", page(view));
+        let json = s.text(&view, "simple/hello/index.json");
+        assert!(!json.contains("hello-1.1"), "{json}");
+        assert_eq!(
+            s.read(&view, "files/hello/hello-1.1.tar.gz").as_deref(),
+            Some(&b"b"[..])
+        );
+        // Reused with the same left out; made again without them.
+        assert_eq!(s.view(&v, Some(view), &some), view);
+        assert_eq!(s.view(&v, Some(view), Hidden::none()), all);
+        let normalized: Hidden = [("hello", "1.1")].into_iter().collect();
+        assert_eq!(s.view(&v, Some(all), &normalized), all);
+        // None left: no page, not in the index.
+        let every: Hidden = [("Hello", "1.0"), ("Hello", "1.1")].into_iter().collect();
+        let view = s.view(&v, Some(all), &every);
+        assert_eq!(page(view), "");
+        let index = s.text(&view, "simple/index.html");
+        assert!(
+            index.contains("other/") && !index.contains("hello/"),
+            "{index}"
+        );
+        assert_eq!(
+            s.read(&view, "files/hello/hello-1.0.tar.gz").as_deref(),
+            Some(&b"a"[..])
+        );
     }
 }

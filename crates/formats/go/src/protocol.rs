@@ -68,20 +68,22 @@ pub async fn read(
     if crate::unescape(&module).is_none_or(|m| crate::check_module(&m).is_err()) {
         return not_found();
     }
-    let (app2, root, dir) = (app.clone(), v.root, format!("{module}/@v"));
-    let versions = tokio::task::spawn_blocking(move || {
+    let (app2, root, dir, r2) = (app.clone(), v.root, format!("{module}/@v"), repo.clone());
+    let path = crate::unescape(&module).unwrap_or_default();
+    let (versions, hidden) = tokio::task::spawn_blocking(move || {
         let leaves = app2
             .engine()
             .objects()
             .walk(&root, &dir)
             .unwrap_or_default();
-        crate::versions(&leaves)
+        let hidden = app2.hidden(&r2).versions(&path).clone();
+        (crate::versions(&leaves), hidden)
     })
     .await
     .unwrap_or_default();
     let info = |ver: &str, t: i64| text(&req, "application/json", crate::info(ver, t).to_string());
     let Some(file) = what else {
-        return match crate::latest(&versions) {
+        return match crate::latest(&versions, &hidden) {
             Some((ver, t)) => info(ver, *t),
             None => not_found(),
         };
@@ -91,11 +93,7 @@ pub async fn read(
         return not_found();
     }
     if file == "list" {
-        let mut body = String::new();
-        for (ver, _) in versions.iter().filter(|(x, _)| !crate::is_pseudo(x)) {
-            body.push_str(ver);
-            body.push('\n');
-        }
+        let body = crate::list(&versions, &hidden);
         return text(&req, "text/plain; charset=utf-8", body);
     }
     let Some((esc, ext)) = file.rsplit_once('.') else {

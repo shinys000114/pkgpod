@@ -354,9 +354,11 @@ async fn read(
     }
     match rest {
         [] => {
-            let (app2, name2, base2) = (app.clone(), name.clone(), base.to_string());
+            let (app2, name2, base2, r2) = (app.clone(), name.clone(), base.to_string(), r.clone());
             let doc = tokio::task::spawn_blocking(move || {
-                crate::packument(&name2, &packages(&*app2, &v, &name2), &base2)
+                let hidden = app2.hidden(&r2);
+                let p = packages(&*app2, &v, &name2);
+                crate::packument(&name2, &p, &base2, hidden.versions(&name2))
             })
             .await
             .ok()

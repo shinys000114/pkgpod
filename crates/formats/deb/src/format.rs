@@ -1603,6 +1603,9 @@ struct Pkg {
     ip: IndexPackage,
     sha256: Digest,
     size: u64,
+    /// Left out of the dist's indexes ([`PublishCx::hidden`]), its file
+    /// in the pool still.
+    hidden: bool,
 }
 
 /// Where the view keeps the pool layout it was published with.
@@ -1712,11 +1715,20 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
                 },
                 sha256,
                 size,
+                hidden: cx.hidden.hides(&m.package, &m.version),
             });
         }
         for p in &pkgs {
             view.put(&p.pool, Entry::blob(p.sha256, p.size, Value::Null))?;
         }
+        // What its indexes leave out, by catalog name and version:
+        // indexes made without it are not the ones made with it.
+        let mut left_out: Vec<String> = pkgs
+            .iter()
+            .filter(|p| p.hidden)
+            .map(|p| format!("{} {}", p.comp, p.pool))
+            .collect();
+        pkgs.retain(|p| !p.hidden);
         let mut srcs = Vec::new();
         for ((comp, dir), files) in &src_dirs {
             if let Some(p) = crate::source::problem(dir, files) {
@@ -1732,6 +1744,10 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
                     )?;
                 }
             }
+            if cx.hidden.hides(&m.source, &m.version) {
+                left_out.push(format!("{comp} {dir}"));
+                continue;
+            }
             srcs.push(Src {
                 comp: comp.clone(),
                 stanza: crate::source::stanza(&m, &pool)?,
@@ -1739,7 +1755,10 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
                 version: m.version,
             });
         }
-        let inputs = inputs_of(&dist_state);
+        let mut inputs = inputs_of(&dist_state);
+        if !left_out.is_empty() {
+            inputs["hidden"] = json!(left_out);
+        }
         // Unchanged since the previous version (and no expiry): keep it.
         if valid_days == 0
             && let Some(prev) = cx.prev_view

@@ -16,6 +16,8 @@
 //! version; `list`, `.info` and `@latest` are made per request. A version
 //! is published once: the checksum database and every go.sum hold it.
 
+use std::collections::BTreeSet;
+
 use pkgpod_base::Digest;
 use pkgpod_base::zip;
 use pkgpod_engine::format::{OpSpec, PublishCx};
@@ -287,15 +289,33 @@ fn sort_key(v: &str) -> Option<semver::Version> {
         .and_then(|s| semver::Version::parse(s).ok())
 }
 
-/// What `@latest` names: the highest release, else the highest
+/// What `@latest` names of versions `vs` ([`versions`]), but those
+/// `hidden` leaves out: the highest release, else the highest
 /// prerelease, else the highest pseudo-version.
-pub fn latest(vs: &[(String, i64)]) -> Option<&(String, i64)> {
+pub fn latest<'v>(vs: &'v [(String, i64)], hidden: &BTreeSet<String>) -> Option<&'v (String, i64)> {
+    let shown = |v: &&(String, i64)| !hidden.contains(&v.0);
     let tagged = |pre: bool| {
         vs.iter()
             .rev()
+            .filter(shown)
             .find(|(v, _)| !is_pseudo(v) && sort_key(v).is_some_and(|s| s.pre.is_empty() != pre))
     };
-    tagged(false).or_else(|| tagged(true)).or_else(|| vs.last())
+    tagged(false)
+        .or_else(|| tagged(true))
+        .or_else(|| vs.iter().rev().find(shown))
+}
+
+/// A module's `@v/list` of versions `vs` ([`versions`]): its tagged ones
+/// (no pseudo-version), a line each, but those `hidden` leaves out.
+pub fn list(vs: &[(String, i64)], hidden: &BTreeSet<String>) -> String {
+    let mut body = String::new();
+    for (ver, _) in vs {
+        if !is_pseudo(ver) && !hidden.contains(ver) {
+            body.push_str(ver);
+            body.push('\n');
+        }
+    }
+    body
 }
 
 /// `.info`: the version and its time.
@@ -575,11 +595,43 @@ mod tests {
         .collect();
         let mut vs = vs;
         vs.sort_by_key(|a| sort_key(&a.0));
-        assert_eq!(latest(&vs).unwrap().0, "v1.0.0");
+        assert_eq!(latest(&vs, &BTreeSet::new()).unwrap().0, "v1.0.0");
         assert_eq!(
-            latest(&vs[..1]).unwrap().0,
+            latest(&vs[..1], &BTreeSet::new()).unwrap().0,
             "v0.0.0-20191109021931-daa7c04131f5"
         );
         assert_eq!(info("v1.0.0", 0)["Time"], "1970-01-01T00:00:00Z");
+    }
+
+    /// `@v/list` and `@latest` leave out the versions asked: the list
+    /// their lines, `@latest` the next one down; with none left out the
+    /// list is every tagged version as before.
+    #[test]
+    fn versions_left_out_of_the_list_and_latest() {
+        let mut vs: Vec<(String, i64)> = [
+            "v1.0.0",
+            "v1.1.0",
+            "v1.2.0-rc.1",
+            "v0.0.0-20191109021931-daa7c04131f5",
+        ]
+        .iter()
+        .map(|v| (v.to_string(), 0))
+        .collect();
+        vs.sort_by_key(|a| sort_key(&a.0));
+        let set = |vs: &[&str]| vs.iter().map(|v| v.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(list(&vs, &set(&[])), "v1.0.0\nv1.1.0\nv1.2.0-rc.1\n");
+        assert_eq!(latest(&vs, &set(&[])).unwrap().0, "v1.1.0");
+        let some = set(&["v1.1.0", "v1.2.0-rc.1"]);
+        assert_eq!(list(&vs, &some), "v1.0.0\n");
+        assert_eq!(latest(&vs, &some).unwrap().0, "v1.0.0");
+        let tagged = set(&["v1.0.0", "v1.1.0"]);
+        assert_eq!(latest(&vs, &tagged).unwrap().0, "v1.2.0-rc.1");
+        let all = set(&[
+            "v1.0.0",
+            "v1.1.0",
+            "v1.2.0-rc.1",
+            "v0.0.0-20191109021931-daa7c04131f5",
+        ]);
+        assert_eq!((list(&vs, &all), latest(&vs, &all)), (String::new(), None));
     }
 }

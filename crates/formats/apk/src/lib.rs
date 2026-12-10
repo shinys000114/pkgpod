@@ -497,7 +497,9 @@ impl Format for Apk {
 
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let objs = cx.objects;
-        type Pkgs = Vec<(String, Digest, u64, String)>;
+        // Each place's packages: file, blob, size, index stanza, and
+        // whether its index leaves it out.
+        type Pkgs = Vec<(String, Digest, u64, String, bool)>;
         let mut places: BTreeMap<(String, String), BTreeMap<String, Pkgs>> = BTreeMap::new();
         for (path, entry) in objs.walk(&cx.root, "")? {
             let parts: Vec<&str> = path.split('/').collect();
@@ -523,7 +525,13 @@ impl Format for Apk {
                 .or_default()
                 .entry(arch.to_string())
                 .or_default()
-                .push((file.to_string(), *sha256, *size, p.stanza));
+                .push((
+                    file.to_string(),
+                    *sha256,
+                    *size,
+                    p.stanza,
+                    cx.hidden.hides_leaf(self, &path, &entry),
+                ));
         }
         let mut arches: Vec<String> = cx.repo.setting_list("architectures");
         if arches.is_empty() {
@@ -549,22 +557,25 @@ impl Format for Apk {
                 let mut pkgs: Pkgs = by_arch.get(arch).cloned().unwrap_or_default();
                 // As `apk index --rewrite-arch`: apk fetches a package
                 // from the directory its A: names.
-                pkgs.extend(noarch.iter().map(|(f, d, n, s)| {
+                pkgs.extend(noarch.iter().map(|(f, d, n, s, hidden)| {
                     (
                         f.clone(),
                         *d,
                         *n,
                         s.replacen("\nA:noarch\n", &format!("\nA:{arch}\n"), 1),
+                        *hidden,
                     )
                 }));
                 pkgs.sort();
-                for (file, sha, size, _) in &pkgs {
+                for (file, sha, size, ..) in &pkgs {
                     view.put(
                         &format!("{dir}/{file}"),
                         Entry::blob(*sha, *size, Value::Null),
                     )?;
                 }
-                let stanzas: Vec<&str> = pkgs.iter().map(|x| x.3.as_str()).collect();
+                // A version left out is served still, in no index.
+                let stanzas: Vec<&str> =
+                    pkgs.iter().filter(|x| !x.4).map(|x| x.3.as_str()).collect();
                 let inputs = json!({
                     "generator": GENERATOR,
                     "key": key_name,
@@ -679,6 +690,92 @@ pub mod testutil {
 mod tests {
     use super::*;
     use testutil::make_apk;
+
+    /// Signs as a test's key: its signature the digest of what it signs.
+    struct TestKey;
+
+    impl pkgpod_engine::Signer for TestKey {
+        fn clearsign(&self, _: Option<&str>, _: &[u8]) -> Result<Vec<u8>> {
+            Err(invalid("no OpenPGP key"))
+        }
+        fn detach_sign(&self, _: Option<&str>, _: &[u8]) -> Result<Vec<u8>> {
+            Err(invalid("no OpenPGP key"))
+        }
+        fn rsa_sign(&self, data: &[u8]) -> Result<(String, Vec<u8>)> {
+            Ok(("k.rsa.pub".into(), Digest::of(data).hex().into_bytes()))
+        }
+        fn rsa_public_key(&self) -> Result<(String, Vec<u8>)> {
+            Ok(("k.rsa.pub".into(), b"pem".to_vec()))
+        }
+    }
+
+    /// A version left out goes from the APKINDEX of every architecture
+    /// it is in (a noarch one's too), its package served still: the
+    /// index is the one made of the others' stanzas. With none left out
+    /// it is as the engine publishes it; an index made with some left
+    /// out is not reused without them.
+    #[test]
+    fn versions_left_out_of_the_index() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::signed(
+            std::sync::Arc::new(Apk),
+            json!({}),
+            std::sync::Arc::new(TestKey),
+        );
+        let pkg = |name: &str, v: &str, arch: &str| {
+            let p = Package {
+                name: name.into(),
+                version: v.into(),
+                arch: arch.into(),
+                stanza: format!("P:{name}\nV:{v}\nA:{arch}\nT:test"),
+            };
+            (format!("v3.20/main/{arch}/{}", p.file_name()), p.to_json())
+        };
+        let files = [
+            pkg("hello", "1.0-r0", "x86_64"),
+            pkg("hello", "1.1-r0", "x86_64"),
+            pkg("docs", "1.0-r0", "noarch"),
+        ];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"apk"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let made = |stanzas: &[&str]| {
+            index("r", stanzas, v.created as u64, |b| {
+                pkgpod_engine::Signer::rsa_sign(&TestKey, b)
+            })
+            .unwrap()
+        };
+        let at = |view, arch: &str| s.read(&view, &format!("v3.20/main/{arch}/APKINDEX.tar.gz"));
+        let (docs, docs_arm) = (
+            "P:docs\nV:1.0-r0\nA:x86_64\nT:test",
+            "P:docs\nV:1.0-r0\nA:aarch64\nT:test",
+        );
+        let (h0, h1) = (
+            "P:hello\nV:1.0-r0\nA:x86_64\nT:test",
+            "P:hello\nV:1.1-r0\nA:x86_64\nT:test",
+        );
+        assert_eq!(at(all, "x86_64"), Some(made(&[docs, h0, h1])));
+        let some: Hidden = [("hello", "1.1-r0"), ("docs", "1.0-r0")]
+            .into_iter()
+            .collect();
+        let view = s.view(&v, Some(all), &some);
+        assert_eq!(at(view, "x86_64"), Some(made(&[h0])));
+        assert_eq!(at(view, "aarch64"), Some(made(&[])));
+        assert_eq!(at(all, "aarch64"), Some(made(&[docs_arm])));
+        for f in ["x86_64/hello-1.1-r0.apk", "aarch64/docs-1.0-r0.apk"] {
+            assert_eq!(
+                s.read(&view, &format!("v3.20/main/{f}")).as_deref(),
+                Some(&b"apk"[..]),
+                "{f}"
+            );
+        }
+        assert_eq!(s.view(&v, Some(view), Hidden::none()), all);
+    }
 
     /// Its mirrors offer no lag_alert_hours, which nothing would read
     /// (the lag watch asks deb mirrors' upstreams alone): set, it is

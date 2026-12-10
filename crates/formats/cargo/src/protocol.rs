@@ -139,11 +139,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let Some(v) = a.version.clone() else {
                 return not_found();
             };
-            let (app2, name2) = (app.clone(), name.to_string());
+            let (app2, name2, r2) = (app.clone(), name.to_string(), a.repo.clone());
             let lines = tokio::task::spawn_blocking(move || {
                 let leaves = app2.engine().objects().walk(&v.root, &name2).ok()?;
                 let vs = crate::versions(&leaves);
-                (!vs.is_empty()).then(|| crate::index_lines(&vs))
+                let lines = crate::index_lines(&vs, &app2.hidden(&r2));
+                (!lines.is_empty()).then_some(lines)
             })
             .await
             .ok()

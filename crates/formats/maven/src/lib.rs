@@ -274,6 +274,54 @@ pub fn snapshot_metadata(
     Some(s)
 }
 
+/// The versions of artifact `group`:`artifact` its metadata lists, of
+/// `versions`, with those `hidden` leaves out left out, as its catalog
+/// rows name them: a release by its version, a SNAPSHOT's build by its
+/// timestamped version (its files go from the SNAPSHOT's metadata),
+/// and a SNAPSHOT version whose every build is left out, or that is
+/// named itself. Their files are served still.
+fn shown_versions(
+    hidden: &pkgpod_engine::format::Hidden,
+    group: &str,
+    artifact: &str,
+    versions: &BTreeMap<String, VersionFiles>,
+) -> BTreeMap<String, VersionFiles> {
+    let name = format!("{group}:{artifact}");
+    let mut out = BTreeMap::new();
+    for (v, files) in versions {
+        if hidden.hides(&name, v) {
+            continue;
+        }
+        let build = |file: &str| {
+            let c = Coord {
+                group: group.into(),
+                artifact: artifact.into(),
+                version: v.clone(),
+                file: file.into(),
+            };
+            snapshot_file(&c).map(|x| x.0)
+        };
+        let kept: Vec<(String, i64)> = files
+            .files
+            .iter()
+            .filter(|(f, _)| !build(f).is_some_and(|b| hidden.hides(&name, &b)))
+            .cloned()
+            .collect();
+        let built = files.files.iter().any(|(f, _)| build(f).is_some());
+        if built && !kept.iter().any(|(f, _)| build(f).is_some()) {
+            continue;
+        }
+        out.insert(
+            v.clone(),
+            VersionFiles {
+                first: files.first,
+                files: kept,
+            },
+        );
+    }
+    out
+}
+
 /// The goal prefix and name of a Maven plugin, from its jar's
 /// META-INF/maven/plugin.xml; `None` for other jars.
 pub fn plugin_of(jar: &[u8]) -> Option<(String, String)> {
@@ -531,6 +579,14 @@ impl Format for Maven {
             put_sums(view, &path, [md5, sha1, Digest::of(b).hex(), sha512])
         };
         for (dir, (group, artifact, versions)) in &arts {
+            let shown;
+            let versions = match cx.hidden.is_empty() {
+                true => versions,
+                false => {
+                    shown = shown_versions(cx.hidden, group, artifact, versions);
+                    &shown
+                }
+            };
             let mut text = artifact_metadata(group, artifact, versions);
             // A group path that is an artifact's too: one file with both.
             if let Some(p) = plugins.remove(dir) {
@@ -564,6 +620,95 @@ impl Format for Maven {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release left out goes from its artifact's metadata, which then
+    /// names another release; a SNAPSHOT's build left out goes from the
+    /// SNAPSHOT's metadata, and a SNAPSHOT with every build left out
+    /// from the artifact's. Their files and checksums are served still,
+    /// the metadata's checksums are of what it is now; with none left
+    /// out it is all as the engine publishes it.
+    #[test]
+    fn versions_left_out_of_the_metadata() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::new(std::sync::Arc::new(Maven), json!({}));
+        let pom = |v: &str, file: &str, time: i64| {
+            let meta = json!({"group": "org.acme", "artifact": "up", "version": v,
+                "time": time, "md5": "", "sha1": "", "sha512": ""});
+            (format!("org/acme/up/{v}/{file}"), meta)
+        };
+        let files = [
+            pom("1.0.0", "up-1.0.0.pom", 1),
+            pom("1.1.0", "up-1.1.0.pom", 2),
+            pom("2.0-SNAPSHOT", "up-2.0-20261201.120000-1.pom", 3),
+            pom("2.0-SNAPSHOT", "up-2.0-20261202.120000-2.pom", 4),
+        ];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"<project/>"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let meta = |view| s.text(&view, "org/acme/up/maven-metadata.xml");
+        let snap = |view| s.text(&view, "org/acme/up/2.0-SNAPSHOT/maven-metadata.xml");
+        let tag = |text: &str, t: &str| {
+            let open = format!("<{t}>");
+            let at = text.find(&open).map(|i| i + open.len())?;
+            Some(text[at..at + text[at..].find('<')?].to_string())
+        };
+        let listed = |text: &str| -> Vec<String> {
+            text.split("<version>")
+                .skip(1)
+                .map(|x| x.split('<').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(listed(&meta(all)), ["1.0.0", "1.1.0", "2.0-SNAPSHOT"]);
+        let name = "org.acme:up";
+        let some: Hidden = [(name, "1.1.0")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        let text = meta(view);
+        assert_eq!(listed(&text), ["1.0.0", "2.0-SNAPSHOT"]);
+        assert_eq!(tag(&text, "release").as_deref(), Some("1.0.0"));
+        assert_eq!(tag(&text, "latest").as_deref(), Some("2.0-SNAPSHOT"));
+        let sha1 = |data: &str| checksums(data.as_bytes()).unwrap().1;
+        assert_eq!(
+            s.text(&view, "org/acme/up/maven-metadata.xml.sha1"),
+            sha1(&text)
+        );
+        assert_eq!(
+            s.text(&view, "org/acme/up/1.1.0/up-1.1.0.pom"),
+            "<project/>"
+        );
+        assert_eq!(
+            s.text(&view, "org/acme/up/1.1.0/up-1.1.0.pom.sha256"),
+            Digest::of(b"<project/>").hex()
+        );
+        assert_eq!(snap(view), snap(all));
+        // A SNAPSHOT's build, by the version its catalog row gives it.
+        let build: Hidden = [(name, "2.0-20261202.120000-2")].into_iter().collect();
+        let view = s.view(&v, Some(all), &build);
+        assert_eq!(listed(&meta(view)), listed(&meta(all)));
+        assert_eq!(
+            tag(&meta(view), "lastUpdated").as_deref(),
+            Some("19700101000003")
+        );
+        assert_eq!(tag(&snap(all), "buildNumber").as_deref(), Some("2"));
+        assert_eq!(tag(&snap(view), "buildNumber").as_deref(), Some("1"));
+        // Every build of it: the SNAPSHOT goes, its metadata too.
+        let builds: Hidden = [
+            (name, "2.0-20261202.120000-2"),
+            (name, "2.0-20261201.120000-1"),
+        ]
+        .into_iter()
+        .collect();
+        let view = s.view(&v, Some(all), &builds);
+        assert_eq!(listed(&meta(view)), ["1.0.0", "1.1.0"]);
+        assert_eq!(tag(&meta(view), "latest").as_deref(), Some("1.1.0"));
+        assert_eq!(snap(view), "");
+        let named: Hidden = [(name, "2.0-SNAPSHOT")].into_iter().collect();
+        assert_eq!(s.view(&v, Some(all), &named), view);
+    }
 
     #[test]
     fn coordinates() {

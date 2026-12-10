@@ -1210,3 +1210,66 @@ fn contents_of_packages_kept_before_are_read_before_any_change() {
     let listed = Some(Ok(vec!["usr/share/hello/marker".to_string()]));
     assert_eq!(pkgpod_deb::contents::files_of(&r.store(), &sha), listed);
 }
+
+/// A version left out (by its catalog row's name and version) goes from
+/// its dist's Packages and Contents, its file in the pool still; with
+/// none left out they are the engine's. A dist published with some left
+/// out is not reused without them.
+#[test]
+fn versions_left_out_of_the_indexes() {
+    use pkgpod_engine::format::{Hidden, publish_hiding};
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64"]}),
+    )
+    .unwrap();
+    for (name, v) in [("hello", "1.0-1"), ("hello", "1.1-1"), ("world", "2.0")] {
+        let deb = build_deb(f.dir.path(), name, v, "amd64", "gzip", "");
+        f.upload(&deb, json!({})).unwrap().unwrap();
+    }
+    let r = f.e.repo("ppa").unwrap();
+    let v = f.e.current(&r).unwrap().unwrap();
+    let signer = Gpg(f.key.signer());
+    let view = |prev, hidden: &Hidden| {
+        publish_hiding(&f.e, &r, &v, &signer, prev, hidden)
+            .unwrap()
+            .unwrap()
+    };
+    let read = |view, path: &str| match f.e.objects().resolve(&view, path).unwrap() {
+        Some(Entry::Blob { sha256, .. }) => Some(r.store().read(&sha256).unwrap()),
+        _ => None,
+    };
+    let packages = |view| {
+        String::from_utf8(read(view, "dists/noble/main/binary-amd64/Packages").unwrap()).unwrap()
+    };
+    let contents = |view| {
+        let gz = read(view, "dists/noble/main/Contents-amd64.gz").unwrap();
+        let mut text = String::new();
+        use std::io::Read as _;
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    let all = view(None, Hidden::none());
+    let served = f.served("dists/noble/main/binary-amd64/Packages").unwrap();
+    assert_eq!(packages(all).as_bytes(), served);
+    assert!(packages(all).contains("Version: 1.1-1\n"));
+    assert!(contents(all).contains("usr/share/world/marker"));
+    let some: Hidden = [("hello", "1.1-1"), ("world", "2.0")].into_iter().collect();
+    let left = view(Some(all), &some);
+    let text = packages(left);
+    assert!(text.contains("Version: 1.0-1\n"), "{text}");
+    assert!(!text.contains("1.1-1") && !text.contains("world"), "{text}");
+    assert!(!contents(left).contains("world"), "{}", contents(left));
+    assert!(contents(left).contains("usr/share/hello/marker"));
+    for pool in [
+        "pool/main/h/hello/hello_1.1-1_amd64.deb",
+        "pool/main/w/world/world_2.0_amd64.deb",
+    ] {
+        assert!(read(left, pool).is_some(), "{pool}");
+    }
+    let again = view(Some(left), Hidden::none());
+    assert_eq!(packages(again), packages(all));
+}

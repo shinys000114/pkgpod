@@ -18,3 +18,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+# Scratch engines for formats' tests (format::Scratch).
+testutil = []

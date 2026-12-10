@@ -788,7 +788,10 @@ impl Format for Rpm {
 
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let objs = cx.objects;
-        let mut groups: BTreeMap<String, Vec<(String, Digest, u64, Digest)>> = BTreeMap::new();
+        // Each group's packages: file, blob, size, repodata parts, and
+        // whether its repodata leaves it out.
+        type Pkg = (String, Digest, u64, Digest, bool);
+        let mut groups: BTreeMap<String, Vec<Pkg>> = BTreeMap::new();
         for (path, entry) in objs.walk(&cx.root, "")? {
             let (Some((group, file)), Entry::Blob { sha256, size, meta }) =
                 (path.split_once('/'), &entry)
@@ -801,6 +804,7 @@ impl Format for Rpm {
                 *sha256,
                 *size,
                 frag,
+                cx.hidden.hides_leaf(self, &path, &entry),
             ));
         }
         let sign = cx
@@ -813,12 +817,14 @@ impl Format for Rpm {
         let mut view = Edit::new(objs, pkgpod_engine::tree::empty());
         for (group, pkgs) in &mut groups {
             pkgs.sort();
-            for (file, sha, size, _) in pkgs.iter() {
+            for (file, sha, size, ..) in pkgs.iter() {
                 view.put(
                     &format!("{group}/Packages/{file}"),
                     Entry::blob(*sha, *size, Value::Null),
                 )?;
             }
+            // A version left out is served still, in no repodata.
+            pkgs.retain(|p| !p.4);
             let inputs = json!({
                 "generator": GENERATOR,
                 "sign": sign,
@@ -836,7 +842,7 @@ impl Format for Rpm {
                 view.put(&format!("{group}/repodata"), old)?;
             } else {
                 let mut parts = Vec::with_capacity(pkgs.len());
-                for (file, _, _, frag) in pkgs.iter() {
+                for (file, _, _, frag, _) in pkgs.iter() {
                     let raw = std::fs::read(cx.store.path(frag))?;
                     let v: Value = serde_json::from_slice(&raw).map_err(|e| {
                         Error::Corrupt(format!("{group}/{file}: its repodata parts: {e}"))
@@ -879,6 +885,74 @@ impl Format for Rpm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version left out goes from its group's repodata, its package
+    /// served still: the repodata is the one made of the others' parts.
+    /// With none left out it is as the engine publishes it; repodata
+    /// made with some left out is not reused without them.
+    #[test]
+    fn versions_left_out_of_the_repodata() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::new(std::sync::Arc::new(Rpm), json!({"sign": false}));
+        let store = s.repo().store();
+        let part = |nvr: &str| {
+            let p = json!({"primary": format!("<package>{nvr}</package>\n"),
+                "filelists": format!("<f>{nvr}</f>\n"), "other": format!("<o>{nvr}</o>\n")});
+            store.put_bytes(p.to_string().as_bytes()).unwrap().0.hex()
+        };
+        let pkg = |v: &str, epoch: &str| {
+            let meta = json!({"name": "hello", "version": v, "release": "1", "epoch": epoch,
+                "arch": "noarch", "frag": part(&format!("hello-{v}-1"))});
+            (format!("el9/hello-{v}-1.noarch.rpm"), meta)
+        };
+        let files = [pkg("1.0", ""), pkg("1.1", "2")];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"rpm"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let made = |view: &Digest| {
+            let mut files = s.engine.objects().walk(view, "el9/repodata").unwrap();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files
+                .into_iter()
+                .map(|(p, _)| {
+                    let data = s.read(view, &p).unwrap();
+                    (p.trim_start_matches("el9/repodata/").to_string(), data)
+                })
+                .collect::<Vec<_>>()
+        };
+        let parts = |vs: &[&str]| {
+            let mut out: Vec<(String, Vec<u8>)> = repodata(
+                &vs.iter()
+                    .map(|nvr| {
+                        (
+                            format!("<package>{nvr}</package>\n"),
+                            format!("<f>{nvr}</f>\n"),
+                            format!("<o>{nvr}</o>\n"),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                v.created,
+            );
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        assert_eq!(made(&all), parts(&["hello-1.0-1", "hello-1.1-1"]));
+        // By its catalog row's version, its epoch in it.
+        let some: Hidden = [("hello", "2:1.1-1")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        assert_eq!(made(&view), parts(&["hello-1.0-1"]));
+        assert_eq!(
+            s.read(&view, "el9/Packages/hello-1.1-1.noarch.rpm")
+                .as_deref(),
+            Some(&b"rpm"[..])
+        );
+        assert_eq!(s.view(&v, Some(view), Hidden::none()), all);
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!(

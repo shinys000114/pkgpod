@@ -117,6 +117,18 @@ pub trait Host: Send + Sync {
     /// server takes the format from the repository: no format names
     /// another's state.
     fn kv(&self, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_>;
+    /// The package versions the indexes a format makes per request of
+    /// repository `repo` leave out (an npm packument, a cargo index
+    /// file, a go version list, a NuGet flat container and
+    /// registration): its hidden and quarantined ones, as its catalog
+    /// names them ([`pkgpod_engine::format::Hidden`]). None by default.
+    /// Blocks.
+    fn hidden(&self, repo: &pkgpod_engine::RepoInfo) -> Arc<pkgpod_engine::format::Hidden> {
+        let _ = repo;
+        static NONE: std::sync::LazyLock<Arc<pkgpod_engine::format::Hidden>> =
+            std::sync::LazyLock::new(Arc::default);
+        NONE.clone()
+    }
 }
 
 /// Why a request's body was not stored ([`Host::store_body`]): the

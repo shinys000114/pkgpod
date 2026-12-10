@@ -362,10 +362,17 @@ pub fn versions(leaves: &[(String, Entry)]) -> Vec<(VersionMeta, Digest, u64)> {
     out
 }
 
-/// The index file of a crate: one line per version, oldest first.
-pub fn index_lines(vs: &[(VersionMeta, Digest, u64)]) -> String {
+/// The index file of a crate: one line per version, oldest first, but
+/// those `hidden` leaves out (by the crate's name as published).
+pub fn index_lines(
+    vs: &[(VersionMeta, Digest, u64)],
+    hidden: &pkgpod_engine::format::Hidden,
+) -> String {
     let mut s = String::new();
     for (m, _, _) in vs {
+        if hidden.hides(m.name(), m.vers()) {
+            continue;
+        }
         s.push_str(&m.line());
         s.push('\n');
     }
@@ -581,6 +588,34 @@ impl Format for Cargo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crate's index file leaves out the versions asked, by the crate's
+    /// name as published; with none left out it is every line as before.
+    #[test]
+    fn versions_left_out_of_the_index_file() {
+        use pkgpod_engine::format::Hidden;
+        let vs: Vec<_> = ["1.0.0", "1.1.0", "2.0.0"]
+            .iter()
+            .map(|v| {
+                let m = VersionMeta {
+                    entry: json!({"name": "Hello", "vers": v, "deps": [], "cksum": ""}),
+                    yanked: false,
+                    description: String::new(),
+                };
+                (m, Digest::of(v.as_bytes()), 1)
+            })
+            .collect();
+        let line = |v: &str| {
+            format!(r#"{{"name":"Hello","vers":"{v}","deps":[],"cksum":"","yanked":false}}"#)
+        };
+        let all = format!("{}\n{}\n{}\n", line("1.0.0"), line("1.1.0"), line("2.0.0"));
+        assert_eq!(index_lines(&vs, Hidden::none()), all);
+        let some: Hidden = [("Hello", "1.1.0")].into_iter().collect();
+        let left = format!("{}\n{}\n", line("1.0.0"), line("2.0.0"));
+        assert_eq!(index_lines(&vs, &some), left);
+        let lower: Hidden = [("hello", "1.1.0")].into_iter().collect();
+        assert_eq!(index_lines(&vs, &lower), all);
+    }
 
     fn crate_bytes(top: &str, extra: Option<&str>) -> Vec<u8> {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(

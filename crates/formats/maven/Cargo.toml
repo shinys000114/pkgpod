@@ -20,3 +20,4 @@ jiff.workspace = true
 
 [dev-dependencies]
 pkgpod-base = { workspace = true, features = ["testutil"] }
+pkgpod-engine = { workspace = true, features = ["testutil"] }

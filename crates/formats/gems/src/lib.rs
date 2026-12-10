@@ -690,7 +690,10 @@ impl Format for Gems {
                 &format!("quick/Marshal.4.8/{stem}.gemspec.rz"),
                 Entry::blob(quick, n, Value::Null),
             )?;
-            let yanked = meta.get("yanked").and_then(Value::as_bool) == Some(true);
+            // A version left out goes as a yanked one does: from the
+            // indexes, its .gem and gemspec still served.
+            let yanked = meta.get("yanked").and_then(Value::as_bool) == Some(true)
+                || cx.hidden.hides_leaf(self, &path, &entry);
             if !yanked {
                 tuples.push((s("name"), s("version"), s("platform")));
             }
@@ -733,6 +736,74 @@ mod tests {
         h.set_mode(0o444);
         b.append_data(&mut h, "metadata.gz", &mgz[..]).unwrap();
         b.into_inner().unwrap()
+    }
+
+    /// A version left out goes from the compact and the full indexes as
+    /// a yanked one does, its .gem and gemspec served still; with none
+    /// left out each index is the one the engine publishes.
+    #[test]
+    fn versions_left_out_of_the_indexes() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::new(std::sync::Arc::new(Gems), json!({}));
+        let quick = s.repo().store().put_bytes(b"spec").unwrap().0.hex();
+        let gem = |v: &str, platform: &str| {
+            let file = match platform {
+                "ruby" => format!("hello-{v}.gem"),
+                p => format!("hello-{v}-{p}.gem"),
+            };
+            let meta = json!({"name": "hello", "version": v, "platform": platform,
+                "summary": "", "info": format!("{v} |checksum:00"), "quick": quick,
+                "yanked": false});
+            (format!("hello/{file}"), meta)
+        };
+        let files = [
+            gem("1.0.0", "ruby"),
+            gem("1.1.0", "ruby"),
+            gem("1.1.0", "x86_64-linux"),
+        ];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"gem"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let listed = |view| {
+            let info = s.text(&view, "info/hello");
+            let versions = s.text(&view, "versions");
+            let line = versions.lines().last().unwrap_or("").to_string();
+            (info, line.rsplit_once(' ').map(|x| x.0.to_string()))
+        };
+        assert_eq!(
+            listed(all),
+            (
+                "---\n1.0.0 |checksum:00\n1.1.0 |checksum:00\n1.1.0 |checksum:00\n".into(),
+                Some("hello 1.0.0,1.1.0,1.1.0".into())
+            )
+        );
+        // The x86_64-linux build of 1.1.0, by its catalog row's version.
+        let some: Hidden = [("hello", "1.1.0-x86_64-linux")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        assert_eq!(
+            listed(view),
+            (
+                "---\n1.0.0 |checksum:00\n1.1.0 |checksum:00\n".into(),
+                Some("hello 1.0.0,1.1.0".into())
+            )
+        );
+        assert_ne!(s.read(&view, "specs.4.8.gz"), s.read(&all, "specs.4.8.gz"));
+        for f in ["gems/hello-1.1.0-x86_64-linux.gem", "gems/hello-1.1.0.gem"] {
+            assert_eq!(s.read(&view, f).as_deref(), Some(&b"gem"[..]), "{f}");
+        }
+        // Every version: no line, no info.
+        let every: Hidden = ["1.0.0", "1.1.0", "1.1.0-x86_64-linux"]
+            .into_iter()
+            .map(|v| ("hello", v))
+            .collect();
+        let view = s.view(&v, Some(all), &every);
+        assert_eq!(listed(view), (String::new(), None));
+        assert_eq!(s.text(&view, "names"), "---\n");
     }
 
     #[test]

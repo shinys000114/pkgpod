@@ -18,6 +18,9 @@ tar.workspace = true
 sha1.workspace = true
 base64.workspace = true
 
+[dev-dependencies]
+pkgpod-engine = { workspace = true, features = ["testutil"] }
+
 [features]
 # Packages made the way abuild makes them, for tests.
 testutil = []

@@ -413,6 +413,10 @@ impl Format for Helm {
                 &format!("charts/{file}"),
                 Entry::blob(*sha256, *size, Value::Null),
             )?;
+            // A version left out is served still, in no index.
+            if cx.hidden.hides_leaf(self, &path, &entry) {
+                continue;
+            }
             charts.push((chart, *sha256, time, file));
         }
         let text = index(&charts, cx.created);
@@ -425,6 +429,43 @@ impl Format for Helm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version left out goes from index.yaml, its chart served still;
+    /// with none left out the index is the one the engine publishes.
+    #[test]
+    fn versions_left_out_of_the_index() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::new(std::sync::Arc::new(Helm), json!({}));
+        let chart = |v: &str| {
+            let meta = json!({"chart": {"apiVersion": "v2", "name": "web", "version": v},
+                "time": 0});
+            (format!("web/web-{v}.tgz"), meta)
+        };
+        let files = [chart("1.0.0"), chart("1.1.0")];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"tgz"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let index = s.text(&all, "index.yaml");
+        assert!(index.contains("version: 1.1.0") && index.contains("version: 1.0.0"));
+        let some: Hidden = [("web", "1.1.0")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        let left = s.text(&view, "index.yaml");
+        let entry = format!(
+            "    - apiVersion: v2\n      name: web\n      version: 1.1.0\n      created: \"1970-01-01T00:00:00Z\"\n      digest: {}\n      urls:\n        - charts/web-1.1.0.tgz\n",
+            Digest::of(b"tgz").hex()
+        );
+        assert!(index.contains(&entry), "{index}");
+        assert_eq!(left, index.replace(&entry, ""));
+        assert_eq!(
+            s.read(&view, "charts/web-1.1.0.tgz").as_deref(),
+            Some(&b"tgz"[..])
+        );
+    }
 
     fn chart_tgz(dir: &str, yaml: &str) -> Vec<u8> {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(

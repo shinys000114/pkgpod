@@ -17,3 +17,6 @@ http.workspace = true
 tokio.workspace = true
 flate2.workspace = true
 tar.workspace = true
+
+[dev-dependencies]
+pkgpod-engine = { workspace = true, features = ["testutil"] }

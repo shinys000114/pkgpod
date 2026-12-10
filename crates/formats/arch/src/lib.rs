@@ -670,11 +670,16 @@ impl Format for Arch {
                 all.extend(any.iter().cloned());
                 all.sort_by(|a, b| a.0.cmp(&b.0));
                 // Every file is served; the databases name the newest
-                // version of each package (as repo-add keeps them).
+                // version of each package (as repo-add keeps them) of
+                // those not left out (by their catalog rows' name and
+                // version).
                 let one = |m: &Value, k: &str| m["info"][k][0].as_str().unwrap_or("").to_string();
                 let mut newest: BTreeMap<String, &Pkg> = BTreeMap::new();
                 for p in &all {
                     let name = one(&p.3, "pkgname");
+                    if cx.hidden.hides(&name, &one(&p.3, "pkgver")) {
+                        continue;
+                    }
                     match newest.get(&name) {
                         Some(q) if vercmp(&one(&q.3, "pkgver"), &one(&p.3, "pkgver")).is_ge() => {}
                         _ => {
@@ -796,6 +801,55 @@ impl Format for Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version left out goes from the databases, which name the newest
+    /// version left of its package instead, its file served still. With
+    /// none left out they are as the engine publishes them.
+    #[test]
+    fn versions_left_out_of_the_databases() {
+        use pkgpod_engine::format::{Hidden, Scratch};
+        let s = Scratch::new(std::sync::Arc::new(Arch), json!({"sign": false}));
+        let pkg = |name: &str, v: &str| {
+            let meta = json!({"info": {"pkgname": [name], "pkgver": [v], "arch": ["x86_64"]}});
+            (format!("core/x86_64/{name}-{v}-x86_64.pkg.tar.zst"), meta)
+        };
+        let files = [
+            pkg("hello", "1.0-1"),
+            pkg("hello", "1.1-1"),
+            pkg("other", "2.0-1"),
+        ];
+        let v = s.put(
+            &files
+                .iter()
+                .map(|(p, m)| (p.as_str(), &b"pkg"[..], m.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let all = s.view(&v, None, Hidden::none());
+        assert_eq!(Some(all), v.view);
+        let named = |view| {
+            let db = s.read(&view, "core/x86_64/core.db").unwrap();
+            let mut t = tar::Archive::new(flate2::read::GzDecoder::new(&db[..]));
+            let mut out: Vec<String> = t
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().display().to_string())
+                .filter_map(|p| p.strip_suffix("/desc").map(String::from))
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(named(all), ["hello-1.1-1", "other-2.0-1"]);
+        let some: Hidden = [("hello", "1.1-1")].into_iter().collect();
+        let view = s.view(&v, Some(all), &some);
+        assert_eq!(named(view), ["hello-1.0-1", "other-2.0-1"]);
+        let f = "core/x86_64/hello-1.1-1-x86_64.pkg.tar.zst";
+        assert_eq!(s.read(&view, f).as_deref(), Some(&b"pkg"[..]));
+        let both: Hidden = [("hello", "1.1-1"), ("hello", "1.0-1")]
+            .into_iter()
+            .collect();
+        assert_eq!(named(s.view(&v, Some(all), &both)), ["other-2.0-1"]);
+        assert_eq!(s.view(&v, Some(view), Hidden::none()), all);
+    }
 
     /// Its mirrors offer no lag_alert_hours, which nothing would read
     /// (the lag watch asks deb mirrors' upstreams alone): set, it is

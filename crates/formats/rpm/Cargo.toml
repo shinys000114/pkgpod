@@ -14,3 +14,6 @@ pkgpod-engine.workspace = true
 pkgpod-proto.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+
+[dev-dependencies]
+pkgpod-engine = { workspace = true, features = ["testutil"] }
