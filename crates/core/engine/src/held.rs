@@ -659,9 +659,7 @@ mod tests {
             None,
             Some(&tag("hello/hello_2")),
         )];
-        let got = e
-            .reapply("hello", root(&e, &r), &added, &pointer)
-            .unwrap();
+        let got = e.reapply("hello", root(&e, &r), &added, &pointer).unwrap();
         assert_eq!(
             got.warnings,
             ["hello/_dist-tags/beta changed since the change was held: left as it is now"]

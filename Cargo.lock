@@ -2756,12 +2756,15 @@ name = "pkgpod-server"
 version = "0.0.0"
 dependencies = [
  "aes-gcm",
+ "ar",
  "argon2 0.6.0",
  "askama",
  "axum",
  "base64 0.23.1",
+ "bzip2",
  "crc32fast",
  "ed25519-dalek 3.0.0",
+ "flate2",
  "futures-util",
  "glob",
  "http",
@@ -2769,6 +2772,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "libc",
+ "liblzma",
  "p256",
  "pkgpod-apk",
  "pkgpod-arch",
@@ -2821,6 +2825,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
