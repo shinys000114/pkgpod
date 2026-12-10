@@ -266,7 +266,7 @@ fn console_package_page_says_states_and_redactions() {
     assert!(!p.contains("lead, just now."), "{p}");
     let p = lead.text(&format!("{page}?v=2.0.0"));
     assert!(
-        p.contains(why) && p.contains("“looking” lead, just now."),
+        p.contains(why) && p.contains("“looking”, by lead, just now."),
         "{p}"
     );
     let p = lead.text(&format!("{page}?v=1.0.0"));
@@ -314,6 +314,28 @@ fn console_package_page_says_states_and_redactions() {
         !p.contains(&look) && !p.contains("/r/acme/file?path=hello%2F1.0.0"),
         "{p}"
     );
+
+    // Browse says the state in place of Download: a look at a redacted
+    // file for its admins alone.
+    let tree = lead.text("/r/acme/tree?path=hello/1.0.0");
+    for want in [
+        "<span class=\"state bad\">Redacted</span>",
+        "Answers 410: redacted: leaked",
+        &format!("href=\"{look}\""),
+    ] {
+        assert!(tree.contains(want), "{want}: {tree}");
+    }
+    assert!(!tree.contains("/r/acme/file?path="), "{tree}");
+    let tree = reader.text("/r/acme/tree?path=hello/1.0.0");
+    assert!(tree.contains("Redacted") && !tree.contains(&look), "{tree}");
+    let tree = reader.text("/r/acme/tree?path=hello/2.0.0");
+    for want in [
+        "<span class=\"state bad\">Quarantined</span>",
+        "Refused (403): hello.txt 2.0.0 is quarantined: looking",
+    ] {
+        assert!(tree.contains(want), "{want}: {tree}");
+    }
+    assert!(!tree.contains("/r/acme/file?path="), "{tree}");
 
     // Serve again….
     let un = [
@@ -404,8 +426,8 @@ fn console_proxy_package_page() {
         // Why, as explain says it; Make available… on the version the
         // cooldown holds back opens it early, and only there.
         "<h2 class=\"sec\" id=\"why-h\">Why is 2.0.0 not served?</h2>",
-        "hello 2.0.0 opens at",
-        "It opens in 6 days.",
+        "2.0.0 is left out of the version list, and its file is refused (403)",
+        "It opens in 6 days, on ",
         "data-for=\"early\"",
     ] {
         assert!(p.contains(want), "{want}: {p}");
@@ -994,4 +1016,58 @@ fn console_repository_tokens_and_share_links() {
         Value::Null,
     );
     assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+}
+
+/// Under each version on the Versions tab, its repository's admins see
+/// what the checks before publishing warned of; readers do not. An
+/// upload from the Upload drawer that is held for review says so, with
+/// its page to the repository's admins and a sentence to its writers.
+#[test]
+fn console_versions_checks_and_held_uploads() {
+    use reqwest::blocking::multipart::{Form, Part};
+    let s = Server::start();
+    s.add_repo("acme files");
+    let warn = "echo '{\"result\":\"warn\",\"message\":\"look again\"}'";
+    s.cli(&["hooks", "add", "w", "--command", "/bin/sh", "-c", warn])
+        .unwrap();
+    s.cli(&["repo", "set", "acme", "hooks_before=w"]).unwrap();
+    s.upload_text("acme", "hello/1.0.0/hello.txt", "hello one");
+    s.add_user("reader", &[("acme", "read")]);
+    s.add_user("writer", &[("acme", "write")]);
+    s.add_user("lead", &[("acme", "admin")]);
+    let lead = Console::login(&s, "lead", "lead-password");
+    let writer = Console::login(&s, "writer", "writer-password");
+    let reader = Console::login(&s, "reader", "reader-password");
+    let said = "Checks: w warned “look again”.";
+    let v = lead.text("/r/acme/versions");
+    assert!(v.contains(said), "{v}");
+    let v = reader.text("/r/acme/versions");
+    assert!(!v.contains("Checks:") && !v.contains("look again"), "{v}");
+
+    // Held for review, from the drawer.
+    crate::held::hold_uploads(&s, "acme");
+    let up = |who: &Console, name: &'static str| {
+        let form = Form::new()
+            .text("path", "held/")
+            .part("file", Part::text(name).file_name(name));
+        let r = who.post("/c/r/acme/upload").multipart(form).send().unwrap();
+        r.text().unwrap()
+    };
+    let p = up(&lead, "a.txt");
+    for want in [
+        "data-held=",
+        "<b>Held for review: a.txt",
+        "q: “q looked”.",
+        "It is not published until an admin of acme releases it.",
+        "href=\"/r/acme/held/",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    assert!(!p.contains("nothing changed"), "{p}");
+    let p = up(&writer, "b.txt");
+    assert!(
+        p.contains("data-held=") && p.contains("an admin of acme"),
+        "{p}"
+    );
+    assert!(!p.contains("/r/acme/held/"), "{p}");
 }

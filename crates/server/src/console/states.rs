@@ -178,24 +178,39 @@ fn why_line(r: &Value, repo: &str, v: &str, admin: bool, now: i64) -> WhyLine {
         }
     };
     let says = r["says"].as_str().unwrap_or_default();
-    // The version named where what explain says does not name it.
-    let says = match v.is_empty() || says.contains(v) {
-        true => says.to_string(),
-        false => format!("{v}: {says}"),
+    // The version named where what explain says does not name it. A
+    // cooldown's says what a client is told (its time in UTC, for
+    // machines): in words here, when below.
+    let says = match kind {
+        "cooldown" if !v.is_empty() => format!(
+            "{v} is left out of the version list, and its file is refused \
+             (403), until the cooldown opens it."
+        ),
+        _ if v.is_empty() || says.contains(v) => says.to_string(),
+        _ => format!("{v}: {says}"),
     };
     let int = |k: &str| r[k].as_i64();
     let mut more = Vec::new();
     if let Some(at) = int("opens") {
-        more.push(format!("It opens {}.", until(at, now)));
+        more.push(format!(
+            "It opens {}, on {}.",
+            until(at, now),
+            when(Some(at))
+        ));
     }
+    // Why, who and when, as a file's row says them.
     if admin {
         let why = quoted(r["reason"].as_str().unwrap_or_default());
-        if !why.is_empty() {
-            more.push(why);
-        }
         let actor = r["actor"].as_str().unwrap_or_default();
-        if let Some(t) = int("at").or(int("created")).filter(|_| !actor.is_empty()) {
-            more.push(format!("{actor}, {}.", since(t, now)));
+        let by = int("at")
+            .or(int("created"))
+            .filter(|_| !actor.is_empty())
+            .map(|t| format!("{actor}, {}", since(t, now)));
+        match (why.is_empty(), by) {
+            (false, Some(by)) => more.push(format!("{why}, by {by}.")),
+            (false, None) => more.push(format!("{why}.")),
+            (true, Some(by)) => more.push(format!("By {by}.")),
+            (true, None) => {}
         }
     }
     let (href, link) = match (kind, int("id")) {
@@ -548,7 +563,7 @@ mod tests {
         assert_eq!(head, "Why is 1.0.0 not served?");
         let words: Vec<_> = lines.iter().map(|l| (l.word.as_str(), l.class)).collect();
         assert_eq!(words, [("Quarantined", "bad"), ("File redacted", "bad")]);
-        assert_eq!(lines[0].more, "“bad” alice, 2 min ago.");
+        assert_eq!(lines[0].more, "“bad”, by alice, 2 min ago.");
         assert_eq!(lines[1].says, "1.0.0: hello/a.txt: redacted");
         let (_, lines) = why_lines(&x(false), "acme", "hello", Some("1.0.0"), now);
         assert_eq!(lines[0].more, "");
@@ -577,9 +592,15 @@ mod tests {
         ]});
         let (head, lines) = why_lines(&cool, "np", "hello", None, now);
         assert_eq!(head, "Why is 2.0.0 not served?");
+        let on = when(Some(now + 2 * 86_400));
         assert_eq!(
             (lines[0].word.as_str(), lines[0].more.as_str()),
-            ("Cooldown", "It opens in 2 days.")
+            ("Cooldown", format!("It opens in 2 days, on {on}.").as_str())
+        );
+        assert_eq!(
+            lines[0].says,
+            "2.0.0 is left out of the version list, and its file is refused \
+             (403), until the cooldown opens it."
         );
         let named = json!({"admin": false, "about": [{"kind": "published_here", "says": "x"}], "versions": []});
         assert_eq!(

@@ -119,24 +119,76 @@ pub(crate) async fn upload(
     };
     // Form fields are params; unchecked boxes and empty fields dropped by
     // the API's multipart reading.
-    match api::upload_into(app, c, r, req).await {
-        Ok(Json(list)) => render(&Message {
-            ok: true,
-            lines: list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|r| match r["version"].as_i64() {
-                    Some(n) => format!("{}: version {n}", s(&r["summary"])),
-                    None if r["held"].is_i64() => {
-                        format!("{}: {}", s(&r["summary"]), s(&r["message"]))
-                    }
-                    None => format!("{}: nothing changed", s(&r["summary"])),
-                })
-                .collect(),
-        }),
-        Err(e) => err_part(e),
+    let (app2, c2, r2) = (app.clone(), c.clone(), r.clone());
+    let list = match api::upload_into(app, c, r, req).await {
+        Ok(Json(list)) => list,
+        Err(e) => return err_part(e),
+    };
+    let each: Vec<Value> = list.as_array().cloned().unwrap_or_default();
+    let lines = each
+        .iter()
+        .filter(|r| !r["held"].is_i64())
+        .map(|r| match r["version"].as_i64() {
+            Some(n) => format!("{}: version {n}", s(&r["summary"])),
+            None => format!("{}: nothing changed", s(&r["summary"])),
+        })
+        .collect();
+    // Held for review: what and why, and its page to the repository's
+    // admins (who alone may open it).
+    let ids: Vec<i64> = each.iter().filter_map(|r| r["held"].as_i64()).collect();
+    let held = api::blocking(&app2, move |app| {
+        let admin = crate::serving::role(app, &c2, &r2) >= Some(Role::Admin);
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let h = app.engine.held_one(*id).ok();
+                HeldUpload {
+                    id: *id,
+                    what: h
+                        .as_ref()
+                        .map(held_what)
+                        .unwrap_or_else(|| format!("upload {id}")),
+                    why: h.as_ref().map(why_held).map(sentence).unwrap_or_default(),
+                    href: match admin {
+                        true => {
+                            format!("/r/{}/held/{id}", crate::serving::percent_encode(&r2.name))
+                        }
+                        false => String::new(),
+                    },
+                }
+            })
+            .collect())
+    })
+    .await
+    .unwrap_or_default();
+    render(&Uploaded { repo, lines, held })
+}
+
+/// `s` as a sentence: a full stop after it unless it has one (inside
+/// its closing quote too).
+fn sentence(s: String) -> String {
+    match s.trim_end_matches('”').ends_with(['.', '!', '?']) || s.is_empty() {
+        true => s,
+        false => s + ".",
     }
+}
+
+/// An upload held for review, as the Upload drawer says it.
+pub struct HeldUpload {
+    pub id: i64,
+    pub what: String,
+    pub why: String,
+    /// Its page (to its repository's admins; empty: none).
+    pub href: String,
+}
+
+/// What an upload from the Upload drawer did.
+#[derive(Template)]
+#[template(path = "uploaded.html")]
+struct Uploaded {
+    repo: String,
+    lines: Vec<String>,
+    held: Vec<HeldUpload>,
 }
 
 pub(crate) async fn remove(

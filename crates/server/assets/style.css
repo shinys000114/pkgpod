@@ -1433,3 +1433,7 @@ ul.plain-list a { overflow-wrap: anywhere; }
    it found. */
 #pp-versions td.num { white-space: nowrap; }
 #scan .table-wrap { margin-top: 14px; }
+/* == P9d lane c: console follow-ups == */
+/* Browse: a withheld file's state in place of Download, the size of
+   the row's links. */
+.table.tree-t td.acts .state { font-size: 13px; margin-right: 4px; }

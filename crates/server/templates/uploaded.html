@@ -1,0 +1,8 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# What an upload from the Upload drawer did (Uploaded): each change's
+   line (the version it made, or nothing changed); an upload held for
+   review said so, with its page to the repository's admins. #}
+{% if !lines.is_empty() %}<div class="plan done">
+{% for l in lines %}<p class="mono-wrap">{{ l }}</p>{% endfor %}
+</div>{% endif %}
+{% for h in held %}<div class="notice warn" data-held="{{ h.id }}"><p><b>Held for review: {{ h.what }}.</b> {% if !h.why.is_empty() %}{{ h.why }} {% endif %}It is not published until an admin of {{ repo }} releases it.{% if !h.href.is_empty() %} <a href="{{ h.href }}">Review it</a>{% endif %}</p></div>{% endfor %}

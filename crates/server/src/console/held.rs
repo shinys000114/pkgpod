@@ -67,7 +67,12 @@ fn verdict_words(verdict: &str, failed: bool) -> (&'static str, &'static str) {
 /// and hello-cli 0.3.0`, `hello 1.2.1 and 2 more`; its summary where it
 /// names no package version.
 pub(crate) fn held_what(h: &Held) -> String {
-    let each: Vec<String> = h.items.iter().map(|(n, v)| format!("{n} {v}")).collect();
+    // A name without a version (a file at the top) has no space after.
+    let each: Vec<String> = h
+        .items
+        .iter()
+        .map(|(n, v)| format!("{n} {v}").trim_end().to_string())
+        .collect();
     match &each[..] {
         [] => h.summary.clone(),
         [one] => one.clone(),

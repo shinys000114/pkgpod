@@ -10,6 +10,7 @@
   <div class="vtext">{{ v.summary }}{% if v.current %} <span class="lbl now">current</span>{% endif %}{% if v.detached %} <span class="lbl off">not current</span>{% endif %}{% for c in v.chips %} <button type="button" class="lbl" data-pop="pop-lbl-{{ v.seq }}-{{ loop.index }}" aria-haspopup="dialog" aria-expanded="false">{{ c.name }}</button>{% endfor %}
     <span class="who">{% if !v.actor.is_empty() %}{{ v.actor }}, {% endif %}{{ v.when }}</span>
     {% if !v.provenance.is_empty() %}<span class="who mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</span>{% endif %}
+    {% for c in v.checks %}<span class="who">Checks: {{ c }}</span>{% endfor %}
   </div>
   <div class="va">{% if let Some(p) = v.parent %}{% if !guest %}<button class="btn small" type="button" hx-get="/r/{{ repo }}/diff?from={{ p }}&amp;to={{ v.seq }}" hx-target="#ver-result" title="What it changed from v{{ p }}">Compare</button>{% endif %}{% endif %}{% if can_admin && !mirror && !v.current && !v.detached %}<button class="btn small" type="button" data-modal="m-plan" hx-post="/c/r/{{ repo }}/rollback" hx-vals='{"version": "{{ v.seq }}"}' hx-target="#m-plan-result">Go back to this</button>{% endif %}</div>
   {% for c in v.chips %}<div class="pop lbl-pop" id="pop-lbl-{{ v.seq }}-{{ loop.index }}" role="dialog" aria-label="Label {{ c.name }}" hidden>

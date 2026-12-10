@@ -21,6 +21,15 @@ pub struct TreeRow {
     pub to: String,
     /// What its Share… fills its modal with (empty: none).
     pub share: String,
+    /// A file's content, its sha256 in hex (empty: not a file).
+    pub sha: String,
+    /// Withheld, as a download of it is refused: its state's words
+    /// (Redacted, Quarantined; empty: served), its class and why; where
+    /// its repository's admins download a redacted one for a look.
+    pub state: &'static str,
+    pub class: &'static str,
+    pub why: String,
+    pub look: String,
 }
 
 #[derive(Template)]
@@ -151,6 +160,14 @@ pub(crate) async fn tree_part(
                     .collect::<Vec<_>>()
                     .join("/"),
                 share: String::new(),
+                sha: match ty.as_str() {
+                    "file" => s(&e["sha256"]),
+                    _ => String::new(),
+                },
+                state: "",
+                class: "",
+                why: String::new(),
+                look: String::new(),
                 name,
                 path: p,
             }
@@ -164,6 +181,25 @@ pub(crate) async fn tree_part(
     }) >= Some(Role::Write);
     let info = app.engine.repo(&repo).ok();
     let mirror = info.as_ref().is_some_and(|r| r.kind == Kind::Mirror);
+    // Its files withheld: refused as the console's download refuses
+    // them (a redacted file 410, a quarantined version's 403), said in
+    // place of the download.
+    if let Some(r) = info
+        .clone()
+        .filter(|_| rows.iter().any(|x| !x.sha.is_empty()))
+    {
+        let (app2, c) = (app.clone(), v.caller.clone());
+        let files: Vec<(String, String)> = rows
+            .iter()
+            .map(|x| (x.path.clone(), x.sha.clone()))
+            .collect();
+        let found = api::blocking(&app, move |_| Ok(withheld_of(&app2, &c, &r, &files))).await;
+        for (row, w) in rows.iter_mut().zip(found.unwrap_or_default()) {
+            if let Some(w) = w {
+                (row.state, row.class, row.why, row.look) = w;
+            }
+        }
+    }
     // What clients fetch the shown files at: the served tree (a files
     // repository's or a mirror's is the stored one), current or labelled.
     let base = match &info {
@@ -198,7 +234,7 @@ pub(crate) async fn tree_part(
         && note.is_empty();
     if let Some(at) = at.filter(|_| can_share) {
         for r in rows.iter_mut() {
-            if !r.dir && !r.value && r.link != "dir" && r.link != "broken" {
+            if !r.dir && !r.value && r.link != "dir" && r.link != "broken" && r.state.is_empty() {
                 r.share = share_fill(&format!("{at}{}", r.path), &r.name);
             }
         }
@@ -225,6 +261,47 @@ pub(crate) async fn tree_part(
         }),
         can_share,
     })
+}
+
+/// A withheld file's state as Browse says it: its words, class, why,
+/// and where an admin downloads it for a look.
+type Withheld = (&'static str, &'static str, String, String);
+
+/// Of each of `files` (its path, its sha256 in hex: none for what is
+/// no file) of repository `r`, whether it is withheld, as `c` is told.
+/// Blocking.
+fn withheld_of(
+    app: &App,
+    c: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    files: &[(String, String)],
+) -> Vec<Option<Withheld>> {
+    let admin = crate::serving::role(app, c, r) >= Some(Role::Admin);
+    files
+        .iter()
+        .map(|(path, sha)| {
+            let d = sha.parse::<pkgpod_base::Digest>().ok()?;
+            let (st, why) = crate::serving::withheld::check(app, r, path, Some(&d), None, None)?;
+            Some(match st {
+                StatusCode::GONE => (
+                    "Redacted",
+                    "bad",
+                    format!("Answers 410: {why}"),
+                    match admin {
+                        true => states::look_href(&r.name, sha),
+                        false => String::new(),
+                    },
+                ),
+                StatusCode::FORBIDDEN => (
+                    "Quarantined",
+                    "bad",
+                    format!("Refused (403): {why}"),
+                    String::new(),
+                ),
+                _ => ("Not served", "bad", why, String::new()),
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]

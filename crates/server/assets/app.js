@@ -1553,3 +1553,18 @@
     if (p) toast(p.textContent);
   });
 })();
+
+// == P9d lane c: an upload from the Upload drawer held for review is
+// said so on each of its files (the drawer's own handler, above, ran
+// first and said "nothing changed": nothing is published yet).
+(function () {
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var f = ev.detail.elt && ev.detail.elt.closest && ev.detail.elt.closest(".r-upload");
+    var res = f && f.querySelector("#up-result");
+    if (!res || !res.querySelector("[data-held]")) return;
+    f.querySelectorAll(".up-results li .state").forEach(function (s) {
+      s.className = "state warn";
+      s.textContent = "Held for review";
+    });
+  });
+})();

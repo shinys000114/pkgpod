@@ -44,6 +44,43 @@ pub struct VersionRow {
     pub chips: Vec<LabelChip>,
     /// The version it was made from, to compare with.
     pub parent: Option<i64>,
+    /// What the checks before publishing warned of and the hooks told
+    /// after noted, a line each ([`checks_lines`]): to its admins.
+    pub checks: Vec<String>,
+}
+
+/// What a version's `checks` hold of its upload's checks, a line each:
+/// each warning of the gate before it was published (`gate.warnings`,
+/// as `hook: message`), each note a hook told after left
+/// (`hooks.<name>`), the built-in secret scan said so.
+pub(crate) fn checks_lines(checks: &Value) -> Vec<String> {
+    // In a sentence: the secret scan, else the hook by its name.
+    let check_words = |hook: &str| match hook {
+        crate::hooks::gate::SCANNER => "the secret scan".to_string(),
+        h => h.to_string(),
+    };
+    let mut out = Vec::new();
+    for w in checks["gate"]["warnings"].as_array().into_iter().flatten() {
+        let w = s(w);
+        out.push(match w.split_once(": ") {
+            Some((hook, msg)) if !hook.contains(' ') => {
+                format!("{} warned “{msg}”.", check_words(hook))
+            }
+            Some((h, msg)) if h.ends_with(" failed") => {
+                let hook = h.trim_end_matches(" failed");
+                format!("{} failed: {msg}.", check_words(hook))
+            }
+            _ => format!("{w}."),
+        });
+    }
+    if let Some(hooks) = checks["hooks"].as_object() {
+        for (name, notes) in hooks {
+            for n in notes.as_array().into_iter().flatten() {
+                out.push(format!("{} noted “{}”.", check_words(name), s(n)));
+            }
+        }
+    }
+    out
 }
 
 /// A cell of the lineage drawn beside the list: a line from the row's
@@ -456,6 +493,10 @@ async fn versions_tab_moving(
                 .filter_map(|l| chips.iter().find(|c| c.name == *l).cloned())
                 .collect(),
             parent: x["parent"].as_i64(),
+            checks: match can_admin {
+                true => checks_lines(&x["checks"]),
+                false => Vec::new(),
+            },
         })
         .collect();
     let int = |k: &str, d: i64| r.settings.get(k).and_then(Value::as_i64).unwrap_or(d);
@@ -1093,6 +1134,32 @@ mod tests {
         let dirs: Vec<(&str, usize)> = g.iter().map(|g| (g.dir.as_str(), g.lines.len())).collect();
         assert_eq!(dirs, [("/", 1), ("b/2d11768/", 9), ("b/03f42ef/", 1)]);
         assert_eq!(g[2].lines[0].path, "app.bin");
+    }
+
+    /// A version's checks, to its admins: the gate's warnings (the
+    /// secret scan by its name, a hook that failed), the hooks' notes.
+    #[test]
+    fn console_versions_say_their_checks() {
+        let checks = json!({
+            "gate": {"verdict": "warn", "warnings": [
+                "secrets: Not every file could be scanned",
+                "lic failed: timed out",
+                "lic says warn",
+            ]},
+            "hooks": {"sbom-store": ["SBOM kept as hello.cdx.json"]},
+            "deps": {"ok": true},
+        });
+        assert_eq!(
+            checks_lines(&checks),
+            [
+                "the secret scan warned “Not every file could be scanned”.",
+                "lic failed: timed out.",
+                "lic says warn.",
+                "sbom-store noted “SBOM kept as hello.cdx.json”.",
+            ]
+        );
+        assert!(checks_lines(&json!({"deps": {"ok": true}})).is_empty());
+        assert!(checks_lines(&Value::Null).is_empty());
     }
 
     #[test]
