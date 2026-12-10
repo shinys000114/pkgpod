@@ -523,6 +523,8 @@ fn console_settings_group_checks_names_and_cooldown() {
     s.add_repo("fp files proxy upstream=http://127.0.0.1:9/");
     s.cli(&["hooks", "add", "lc", "--command", "/bin/true"])
         .unwrap();
+    // Where an HTTP hook downloads what it checks.
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
     s.cli(&[
         "hooks",
         "add",
@@ -681,18 +683,23 @@ fn console_server_hooks_page() {
         ],
     );
     assert!(again && said.contains("Added hook lc."), "{said}");
-    let (again, said) = changed(
-        &boss,
-        "/c/hooks",
-        &[
-            ("mode", "add"),
-            ("name", "ms"),
-            ("kind", "http"),
-            ("url", "http://127.0.0.1:9/check"),
-            ("secret", "made-up-secret"),
-            ("timeout_secs", "120"),
-        ],
+    let ms = [
+        ("mode", "add"),
+        ("name", "ms"),
+        ("kind", "http"),
+        ("url", "http://127.0.0.1:9/check"),
+        ("secret", "made-up-secret"),
+        ("timeout_secs", "120"),
+    ];
+    // An HTTP hook downloads what it checks from the console_url: not
+    // added without one.
+    let (again, said) = changed(&boss, "/c/hooks", &ms);
+    assert!(
+        !again && said.contains("console_url, which is not set"),
+        "{said}"
     );
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    let (again, said) = changed(&boss, "/c/hooks", &ms);
     assert!(again && said.contains("Added hook ms."), "{said}");
     let h = hooks();
     let lc = h

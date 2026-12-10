@@ -10,7 +10,9 @@
 //! - tar (GNU and POSIX; read on past end-of-archive blocks, so a tar
 //!   of several tars joined, as an apk is, is read whole);
 //! - zip (a wheel, jar, nupkg or .conda): stored, deflated, bzip2 and
-//!   zstd members, zip64 too;
+//!   zstd members, zip64 too; found by its first bytes, or by the end
+//!   of its central directory at the file's end (a jar with a launch
+//!   script in front, whose script is read too);
 //! - an rpm: its lead and headers passed over, then its payload, a
 //!   newc cpio archive (compressed or not);
 //! - a newc cpio archive;
@@ -22,7 +24,12 @@
 //! What is read is bounded ([`Limits`]), as an upload may be made to
 //! be large when opened: past a limit the scan stops, or passes that
 //! file over, and says why in [`Scan::incomplete`]. It never fails:
-//! a file that is not what its first bytes say is told there too.
+//! a file that is not what its first bytes say is told there too. A
+//! zip whose members cannot be read (a damaged one, an encrypted
+//! member, a compression method not read) is told in
+//! [`Scan::unreadable`] as well: what it holds was not looked at. The
+//! files of one upload are read in one scan ([`scan_files`]), within
+//! one budget and, where it is given, a deadline.
 //!
 //! A level is an archive opened: the members of the file uploaded are
 //! one level down, the members of those two, and so on. Compression is
@@ -33,6 +40,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -71,6 +79,12 @@ pub struct Scan {
     /// Why the scan did not see everything, one line each: empty when
     /// it did.
     pub incomplete: Vec<String>,
+    /// Of those, the zips not read, or not whole, for their form: a
+    /// damaged one, an encrypted member, a compression method not read
+    /// (each also in `incomplete`).
+    pub unreadable: Vec<String>,
+    /// It stopped at its deadline.
+    pub late: bool,
     /// Files read for secrets.
     pub files: u64,
     /// Members of archives met.
@@ -105,24 +119,24 @@ const MAX_NAME: u64 = 4096;
 /// Scans the file at `path`, called `name` in findings (the path it has
 /// in its repository, say).
 pub fn scan_file(path: &Path, name: &str, limits: &Limits) -> Scan {
+    scan_files(&[(path, name)], limits, None)
+}
+
+/// Scans the files at each path, called by its name in findings, as one
+/// upload: within one budget of [`Limits`] and, where given, by
+/// `deadline` (past it the scan stops, [`Scan::late`]).
+pub fn scan_files(files: &[(&Path, &str)], limits: &Limits, deadline: Option<Instant>) -> Scan {
     let budget = Budget {
         used: Cell::new(0),
         max: limits.unpacked,
+        deadline,
     };
     let mut w = Walk::new(limits, &budget);
-    match File::open(path) {
-        Err(e) => w.note(format!("{name}: could not be read: {e}")),
-        Ok(f) => {
-            let mut f = BufReader::with_capacity(64 << 10, f);
-            // A zip is read where its members are, from its end: not
-            // held whole, however large.
-            let zip = peek_kind(&mut f).map(|k| k == Kind::Zip);
-            match zip {
-                Err(e) => w.failed(name, &e),
-                Ok(true) if limits.depth > 0 => w.zip(&mut f, name, 0),
-                Ok(_) => w.visit(&mut f, name, 0, 0),
-            }
+    for (path, name) in files {
+        if w.stop || w.late() {
+            break;
         }
+        w.file(path, name);
     }
     w.done()
 }
@@ -133,6 +147,7 @@ pub fn scan_reader(mut r: impl Read, name: &str, limits: &Limits) -> Scan {
     let budget = Budget {
         used: Cell::new(0),
         max: limits.unpacked,
+        deadline: None,
     };
     let mut w = Walk::new(limits, &budget);
     w.visit(&mut r, name, 0, 0);
@@ -225,20 +240,26 @@ fn decoder<'r, R: Read + 'r>(kind: Kind, r: R) -> io::Result<Box<dyn Read + 'r>>
     })
 }
 
-/// The bytes out of decompression so far, and how many may be.
+/// The bytes out of decompression so far, how many may be, and until
+/// when the scan may read.
 struct Budget {
     used: Cell<u64>,
     max: u64,
+    deadline: Option<Instant>,
 }
 
 impl Budget {
     fn over(&self) -> bool {
         self.used.get() > self.max
     }
+
+    fn late(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
 }
 
 /// A decompressor whose bytes are counted: it fails once past the
-/// budget.
+/// budget or its time.
 struct Counted<'b, R> {
     inner: R,
     budget: &'b Budget,
@@ -248,6 +269,9 @@ impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.budget.over() {
             return Err(io::Error::other("past the unpacked limit"));
+        }
+        if self.budget.late() {
+            return Err(io::Error::other("past its time"));
         }
         let n = self.inner.read(buf)?;
         self.budget.used.set(self.budget.used.get() + n as u64);
@@ -307,21 +331,39 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// An error reading `path`: the unpacked limit reached (the scan
-    /// stops), or what it read is not what it said it was.
+    /// Notes `why` a zip's content was not read for its form.
+    fn unreadable(&mut self, why: String) {
+        if self.scan.unreadable.len() < MAX_NOTES {
+            self.scan.unreadable.push(why.clone());
+        }
+        self.note(why);
+    }
+
+    /// Whether the scan is past its deadline: then it stops, saying so.
+    fn late(&mut self) -> bool {
+        if self.budget.late() {
+            self.scan.late = true;
+            self.halt("past its time: stopped there".into());
+        }
+        self.scan.late
+    }
+
+    /// An error reading `path`: the unpacked limit or the deadline
+    /// reached (the scan stops), or what it read is not what it said
+    /// it was.
     fn failed(&mut self, path: &str, e: &io::Error) {
         if self.budget.over() {
             self.halt(format!(
                 "more than {} unpacked: stopped there",
                 size(self.lim.unpacked)
             ));
-        } else {
+        } else if !self.late() {
             self.note(format!("{path}: could not be read: {e}"));
         }
     }
 
     /// Counts an archive member: false (and the scan stopped) past the
-    /// limit.
+    /// limit or the deadline.
     fn entry(&mut self) -> bool {
         self.scan.entries += 1;
         if self.scan.entries > self.lim.entries {
@@ -330,13 +372,55 @@ impl<'a> Walk<'a> {
                 self.lim.entries
             ));
         }
-        !self.stop
+        !self.late() && !self.stop
+    }
+
+    /// Reads the file at `path`, called `name`: a zip from its end (by
+    /// its first bytes, or by the end of its central directory, the
+    /// bytes before it read as a file too), else as it is.
+    fn file(&mut self, path: &Path, name: &str) {
+        let f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => return self.note(format!("{name}: could not be read: {e}")),
+        };
+        let mut f = BufReader::with_capacity(64 << 10, f);
+        let kind = match peek_kind(&mut f) {
+            Ok(k) => k,
+            Err(e) => return self.failed(name, &e),
+        };
+        if self.lim.depth == 0 {
+            return self.visit(&mut f, name, 0, 0);
+        }
+        match kind {
+            // A zip is read where its members are, from its end: not
+            // held whole, however large.
+            Kind::Zip => self.zip(&mut f, name, 0),
+            Kind::Plain => match zip_start(&mut f) {
+                Ok(Some(start)) => {
+                    if start > 0 {
+                        if let Err(e) = f.seek(SeekFrom::Start(0)) {
+                            return self.failed(name, &e);
+                        }
+                        self.leaf(&mut (&mut f).take(start), name);
+                    }
+                    self.zip(&mut f, name, 0);
+                }
+                Ok(None) => {
+                    if let Err(e) = f.seek(SeekFrom::Start(0)) {
+                        return self.failed(name, &e);
+                    }
+                    self.visit(&mut f, name, 0, 0)
+                }
+                Err(e) => self.unreadable(format!("{name}: could not be read as a zip: {e}")),
+            },
+            _ => self.visit(&mut f, name, 0, 0),
+        }
     }
 
     /// Reads `r`, the content of `path`, `depth` archives down and
     /// `wraps` compressions into it since its archive.
     fn visit(&mut self, r: &mut dyn Read, path: &str, depth: usize, wraps: usize) {
-        if self.stop {
+        if self.stop || self.late() {
             return;
         }
         let (kind, mut r) = match peek(r) {
@@ -360,6 +444,7 @@ impl<'a> Walk<'a> {
                 };
                 self.visit(&mut c, path, depth, wraps + 1);
             }
+            Kind::Plain if depth < self.lim.depth => self.leaf_or_zip(&mut r, path, depth),
             Kind::Plain => self.leaf(&mut r, path),
             _ if depth >= self.lim.depth => self.note(format!(
                 "{path}: archives nested more than {} deep: not opened",
@@ -375,6 +460,36 @@ impl<'a> Walk<'a> {
 
     /// Reads a file for secrets: its first [`Limits::file`] bytes.
     fn leaf(&mut self, r: &mut dyn Read, path: &str) {
+        let data = self.leaf_bytes(r, path);
+        self.secrets(&data, path);
+    }
+
+    /// A file in an archive, `depth` down: a zip where the end of its
+    /// central directory ends it (the bytes before it read as a file),
+    /// else read for secrets.
+    fn leaf_or_zip(&mut self, r: &mut dyn Read, path: &str, depth: usize) {
+        let data = self.leaf_bytes(r, path);
+        if data.len() as u64 <= self.lim.file {
+            let mut c = Cursor::new(&data[..]);
+            match zip_start(&mut c) {
+                Ok(Some(start)) => {
+                    if start > 0 {
+                        self.secrets(&data[..start as usize], path);
+                    }
+                    return self.zip(&mut c, path, depth);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return self.unreadable(format!("{path}: could not be read as a zip: {e}"));
+                }
+            }
+        }
+        self.secrets(&data, path);
+    }
+
+    /// The first [`Limits::file`] bytes of a file (one more where it is
+    /// larger, said in a note), counted as a file read.
+    fn leaf_bytes(&mut self, r: &mut dyn Read, path: &str) -> Vec<u8> {
         self.scan.files += 1;
         let max = self.lim.file;
         let mut data = Vec::new();
@@ -383,14 +498,20 @@ impl<'a> Walk<'a> {
             self.failed(path, &e);
         }
         if data.len() as u64 > max {
-            data.truncate(max as usize);
             self.note(format!(
                 "{path}: larger than {}: only its start read",
                 size(max)
             ));
         }
+        data
+    }
+
+    /// Reads `data`, of the file at `path`, for secrets: its first
+    /// [`Limits::file`] bytes.
+    fn secrets(&mut self, data: &[u8], path: &str) {
+        let data = &data[..data.len().min(self.lim.file as usize)];
         let name = path.rsplit(['!', '/']).next().unwrap_or(path);
-        for h in secrets::scan(name, &data) {
+        for h in secrets::scan(name, data) {
             if self.scan.findings.len() >= MAX_FINDINGS {
                 self.halt(format!("more than {MAX_FINDINGS} findings: stopped there"));
                 return;
@@ -469,7 +590,7 @@ impl<'a> Walk<'a> {
     fn zip<R: Read + Seek>(&mut self, r: &mut R, path: &str, depth: usize) {
         let members = match zip_members(r, self.lim.entries) {
             Ok(m) => m,
-            Err(e) => return self.note(format!("{path}: could not be read as a zip: {e}")),
+            Err(e) => return self.unreadable(format!("{path}: could not be read as a zip: {e}")),
         };
         for m in members {
             if !self.entry() {
@@ -480,11 +601,11 @@ impl<'a> Walk<'a> {
             }
             let at = format!("{path}!{}", m.name);
             if m.flags & 1 != 0 {
-                self.note(format!("{at}: encrypted: not read"));
+                self.unreadable(format!("{at}: encrypted: not read"));
                 continue;
             }
             if let Err(e) = zip_data(r, m.header) {
-                self.note(format!("{at}: could not be read: {e}"));
+                self.unreadable(format!("{at}: could not be read: {e}"));
                 continue;
             }
             let raw = r.by_ref().take(m.csize);
@@ -501,9 +622,9 @@ impl<'a> Walk<'a> {
                 }
                 93 => match zstd::stream::read::Decoder::new(raw) {
                     Ok(inner) => self.visit(&mut Counted { inner, budget }, &at, depth + 1, 0),
-                    Err(e) => self.failed(&at, &e),
+                    Err(e) => self.unreadable(format!("{at}: could not be read: {e}")),
                 },
-                other => self.note(format!("{at}: compression method {other}: not read")),
+                other => self.unreadable(format!("{at}: compression method {other}: not read")),
             }
             if self.stop {
                 return;
@@ -653,6 +774,94 @@ fn rpm_header(r: &mut impl Read) -> io::Result<u64> {
     Ok(16 + n * 16 + store)
 }
 
+/// Where a zip that ends `r` starts, found by the end of its central
+/// directory alone (a zip whose first bytes are not one's: a jar with a
+/// launch script in front): none where no such end ends `r` (its
+/// comment runs to the end) or its directory is not right before it.
+/// An error for a zip64 end that cannot be read. `r` is left anywhere.
+fn zip_start<R: Read + Seek>(r: &mut R) -> io::Result<Option<u64>> {
+    let len = r.seek(SeekFrom::End(0))?;
+    let Some(z) = zip_end(r, len, true)? else {
+        return Ok(None);
+    };
+    let Some(start) = z.end.checked_sub(z.cd_size) else {
+        return Ok(None);
+    };
+    if z.count > 0 && !starts_with(r, start, b"PK\x01\x02")? {
+        return Ok(None);
+    }
+    Ok(start.checked_sub(z.cd_at))
+}
+
+/// Whether `r` has `sig` at `at`.
+fn starts_with<R: Read + Seek>(r: &mut R, at: u64, sig: &[u8; 4]) -> io::Result<bool> {
+    r.seek(SeekFrom::Start(at))?;
+    let mut got = [0u8; 4];
+    Ok(read_full(r, &mut got)? == 4 && &got == sig)
+}
+
+/// The end of a zip's central directory, as it says: how many members,
+/// the directory's size and where it is from the zip's start; and
+/// where the end record (zip64's, where there is one) is in the file.
+struct ZipEnd {
+    count: u64,
+    cd_size: u64,
+    cd_at: u64,
+    end: u64,
+}
+
+/// The end of the zip that ends a file of `len` bytes, zip64's read
+/// where it has one: none where there is no end record (`strict`: none
+/// whose comment runs to the file's end).
+fn zip_end<R: Read + Seek>(r: &mut R, len: u64, strict: bool) -> io::Result<Option<ZipEnd>> {
+    let tail_len = len.min(22 + 0xffff);
+    r.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0; tail_len as usize];
+    r.read_exact(&mut tail)?;
+    let comment_ends = |i: usize| le(&tail, i + 20, 2).ok() == Some((tail.len() - i - 22) as u64);
+    let Some(e) = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&i| tail[i..].starts_with(b"PK\x05\x06") && (!strict || comment_ends(i)))
+    else {
+        return Ok(None);
+    };
+    let count = le(&tail, e + 10, 2)?;
+    let cd_size = le(&tail, e + 12, 4)?;
+    let cd_at = le(&tail, e + 16, 4)?;
+    let at = len - tail_len + e as u64;
+    if count != 0xffff && cd_size != 0xffff_ffff && cd_at != 0xffff_ffff {
+        return Ok(Some(ZipEnd {
+            count,
+            cd_size,
+            cd_at,
+            end: at,
+        }));
+    }
+    let l = e
+        .checked_sub(20)
+        .filter(|&l| tail[l..].starts_with(b"PK\x06\x07"))
+        .ok_or_else(|| bad("a zip64 end without its locator"))?;
+    // Its record is right before its locator (where it has no data of
+    // its own after it), else where the locator says.
+    let stated = le(&tail, l + 8, 8)?;
+    let rec_at = match (at - 20).checked_sub(56) {
+        Some(b) if starts_with(r, b, b"PK\x06\x06")? => b,
+        _ => stated,
+    };
+    r.seek(SeekFrom::Start(rec_at))?;
+    let mut rec = [0u8; 56];
+    r.read_exact(&mut rec)?;
+    if !rec.starts_with(b"PK\x06\x06") {
+        return Err(bad("no zip64 end of central directory"));
+    }
+    Ok(Some(ZipEnd {
+        count: le(&rec, 32, 8)?,
+        cd_size: le(&rec, 40, 8)?,
+        cd_at: le(&rec, 48, 8)?,
+        end: rec_at,
+    }))
+}
+
 /// A member of a zip, as its central directory says.
 struct ZipMember {
     name: String,
@@ -668,39 +877,30 @@ fn le(b: &[u8], at: usize, n: usize) -> io::Result<u64> {
 }
 
 /// A zip's members, at most `max` and one more, from its central
-/// directory (found from the end, zip64's too).
+/// directory (found from the end, zip64's too). A zip with bytes before
+/// it (a launch script) is read where its directory is: right before
+/// its end, its offsets counted from its own start.
 fn zip_members<R: Read + Seek>(r: &mut R, max: u64) -> io::Result<Vec<ZipMember>> {
     let len = r.seek(SeekFrom::End(0))?;
-    let tail_len = len.min(22 + 0xffff);
-    r.seek(SeekFrom::Start(len - tail_len))?;
-    let mut tail = vec![0; tail_len as usize];
-    r.read_exact(&mut tail)?;
-    let e = (0..=tail.len().saturating_sub(22))
-        .rev()
-        .find(|&i| tail[i..].starts_with(b"PK\x05\x06"))
-        .ok_or_else(|| bad("no end of central directory"))?;
-    let mut count = le(&tail, e + 10, 2)?;
-    let mut cd_size = le(&tail, e + 12, 4)?;
-    let mut cd_at = le(&tail, e + 16, 4)?;
-    if count == 0xffff || cd_size == 0xffff_ffff || cd_at == 0xffff_ffff {
-        let l = e
-            .checked_sub(20)
-            .filter(|&l| tail[l..].starts_with(b"PK\x06\x07"))
-            .ok_or_else(|| bad("a zip64 end without its locator"))?;
-        r.seek(SeekFrom::Start(le(&tail, l + 8, 8)?))?;
-        let mut rec = [0u8; 56];
-        r.read_exact(&mut rec)?;
-        if !rec.starts_with(b"PK\x06\x06") {
-            return Err(bad("no zip64 end of central directory"));
-        }
-        count = le(&rec, 32, 8)?;
-        cd_size = le(&rec, 40, 8)?;
-        cd_at = le(&rec, 48, 8)?;
-    }
-    if cd_size > MAX_DIRECTORY || cd_at.checked_add(cd_size).is_none_or(|end| end > len) {
+    let z = zip_end(r, len, false)?.ok_or_else(|| bad("no end of central directory"))?;
+    let (count, cd_size, cd_at) = (z.count, z.cd_size, z.cd_at);
+    // Where its offsets count from: the file's start, or the zip's.
+    let base = match z
+        .end
+        .checked_sub(cd_size)
+        .and_then(|s| s.checked_sub(cd_at))
+    {
+        Some(b) if b > 0 && starts_with(r, b + cd_at, b"PK\x01\x02")? => b,
+        _ => 0,
+    };
+    if cd_size > MAX_DIRECTORY
+        || (base + cd_at)
+            .checked_add(cd_size)
+            .is_none_or(|end| end > len)
+    {
         return Err(bad("a central directory that is not in the file"));
     }
-    r.seek(SeekFrom::Start(cd_at))?;
+    r.seek(SeekFrom::Start(base + cd_at))?;
     let mut cd = vec![0; cd_size as usize];
     r.read_exact(&mut cd)?;
     let mut out = Vec::new();
@@ -738,7 +938,7 @@ fn zip_members<R: Read + Seek>(r: &mut R, max: u64) -> io::Result<Vec<ZipMember>
             method,
             flags,
             csize,
-            header,
+            header: base.saturating_add(header),
         });
         at += 46 + nlen + elen + clen;
     }
@@ -892,6 +1092,7 @@ mod tests {
     }
 
     /// The one finding of `s`, whose scan was complete.
+    #[track_caller]
     fn one(s: &Scan) -> (&str, u64, &str) {
         assert!(s.complete(), "{:?}", s.incomplete);
         assert_eq!(s.findings.len(), 1, "{:?}", s.findings);
@@ -1204,5 +1405,126 @@ mod tests {
         // Plain text is read as it is.
         let s = scan(&secret, "notes.txt");
         assert_eq!(one(&s), ("notes.txt", 2, "github-token"));
+        // A broken zip's content was not looked at: told apart.
+        assert_eq!(scan(&zip, "cut.zip").unreadable.len(), 1);
+        assert!(scan(&t[..t.len() / 2], "cut.tgz").unreadable.is_empty());
+    }
+
+    /// A zip found by the end of its central directory: a jar with a
+    /// launch script in front (its offsets from the zip's start, or
+    /// from the file's), on disk or in an archive; the script is read
+    /// too. Text that holds the end's signature is still text.
+    #[test]
+    fn a_zip_with_a_script_in_front() {
+        let secret = secret_text();
+        let jar = pkgpod_base::zip::make(&[
+            ("META-INF/MANIFEST.MF", b"Main-Class: acme.Main\n", true),
+            ("config.properties", &secret, true),
+        ]);
+        let script = b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".to_vec();
+        let mut launcher = script.clone();
+        launcher.extend_from_slice(&jar);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("blob");
+        std::fs::write(&p, &launcher).unwrap();
+        let s = scan_file(&p, "acme", &Limits::default());
+        assert_eq!(one(&s), ("acme!config.properties", 2, "github-token"));
+        assert_eq!(s.files, 3, "the script, and the jar's two");
+        // Its offsets made the file's (zip -A).
+        let mut moved = launcher.clone();
+        let n = script.len() as u32;
+        let cd = moved.len() - 22;
+        let at = u32::from_le_bytes(moved[cd + 16..cd + 20].try_into().unwrap()) + n;
+        moved[cd + 16..cd + 20].copy_from_slice(&at.to_le_bytes());
+        let mut e = at as usize;
+        while moved[e..].starts_with(b"PK\x01\x02") {
+            let h = u32::from_le_bytes(moved[e + 42..e + 46].try_into().unwrap()) + n;
+            moved[e + 42..e + 46].copy_from_slice(&h.to_le_bytes());
+            let len = |i: usize| usize::from(u16::from_le_bytes([moved[e + i], moved[e + i + 1]]));
+            e += 46 + len(28) + len(30) + len(32);
+        }
+        std::fs::write(&p, &moved).unwrap();
+        let s = scan_file(&p, "acme", &Limits::default());
+        assert_eq!(one(&s).0, "acme!config.properties");
+        // The script holding the secret is read too.
+        let mut leaky = format!("#!/bin/sh\n{}", String::from_utf8_lossy(&secret)).into_bytes();
+        leaky.extend_from_slice(&pkgpod_base::zip::make(&[("a", b"hello", true)]));
+        std::fs::write(&p, &leaky).unwrap();
+        let s = scan_file(&p, "acme", &Limits::default());
+        assert_eq!(one(&s), ("acme", 3, "github-token"));
+        // In an archive.
+        let s = scan(&tar_of(&[("bin/acme", &launcher)]), "acme.tar");
+        assert_eq!(one(&s).0, "acme.tar!bin/acme!config.properties");
+        // Text with the signature in it, not at its end as a zip's is.
+        let mut text = b"notes\nPK\x05\x06".to_vec();
+        text.extend_from_slice(&[0; 30]);
+        text.extend_from_slice(&secret);
+        std::fs::write(&p, &text).unwrap();
+        let s = scan_file(&p, "notes", &Limits::default());
+        assert_eq!(one(&s), ("notes", 3, "github-token"));
+        assert!(s.unreadable.is_empty());
+    }
+
+    /// A zip member it does not read is told as unreadable, apart from
+    /// what a limit kept from being read.
+    #[test]
+    fn zips_not_read_are_unreadable() {
+        let mut z = pkgpod_base::zip::make(&[("a.class", b"hello", false)]);
+        for at in [8, z.len() - 22 - 46 - 7 + 10] {
+            z[at] = 14;
+        }
+        let s = scan(&z, "acme.jar");
+        assert_eq!(
+            s.unreadable,
+            ["acme.jar!a.class: compression method 14: not read"]
+        );
+        assert_eq!(s.incomplete, s.unreadable);
+        let mut e = pkgpod_base::zip::make(&[("a", b"hello", false)]);
+        e[6] = 1;
+        let cd = e.len() - 22 - 46 - 1;
+        e[cd + 8] = 1;
+        let s = scan(&e, "e.zip");
+        assert_eq!(s.unreadable, ["e.zip!a: encrypted: not read"]);
+        let lim = Limits {
+            file: 3,
+            ..Limits::default()
+        };
+        let s = scan_reader(&b"hello"[..], "x", &lim);
+        assert!(s.unreadable.is_empty() && !s.incomplete.is_empty());
+    }
+
+    /// The files of one upload share one budget, and a deadline.
+    #[test]
+    fn an_upload_s_files_share_a_budget_and_a_deadline() {
+        let secret = secret_text();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, gz(&[b'x'; 8000])).unwrap();
+        std::fs::write(&b, gz(&tar_of(&[("x", &[b'x'; 1000][..]), ("s", &secret)]))).unwrap();
+        let lim = Limits {
+            unpacked: 8192,
+            ..Limits::default()
+        };
+        // Each alone is within it; together they are not.
+        assert!(scan_file(&a, "a.gz", &lim).complete());
+        assert_eq!(one(&scan_file(&b, "b.tgz", &lim)).0, "b.tgz!s");
+        let s = scan_files(&[(&a, "a.gz"), (&b, "b.tgz")], &lim, None);
+        assert_eq!(
+            s.incomplete,
+            ["more than 8192 bytes unpacked: stopped there"]
+        );
+        assert!(s.findings.is_empty());
+        assert!(!s.late);
+        // Past its deadline it stops, and says so.
+        let s = scan_files(&[(&a, "a.gz")], &Limits::default(), Some(Instant::now()));
+        assert!(s.late, "{s:?}");
+        assert_eq!(s.incomplete, ["past its time: stopped there"]);
+        let s = scan_files(
+            &[(&b, "b.tgz")],
+            &Limits::default(),
+            Some(Instant::now() + std::time::Duration::from_secs(600)),
+        );
+        assert_eq!(one(&s).0, "b.tgz!s");
     }
 }

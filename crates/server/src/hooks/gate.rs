@@ -14,6 +14,16 @@
 //! (`GET /api/v1/hook-files/{sha256}?repo=&exp=&sig=`, [`file_url`]),
 //! good for the hook's time and a minute more, which answers only a
 //! file of a change being checked now ([`Checking`]) or of a held one.
+//! That address is the server's `console_url`: without it an HTTP hook
+//! is not added or tested, and one run fails ([`NO_CONSOLE_URL`]).
+//!
+//! The scanner reads the files of an upload as one, within one budget,
+//! by its time (the most a hook may take).
+//!
+//! A client is told of a refusal which hook refused it, or failed, and
+//! the reason a hook gave ([`HookResult::told`]); the audit log has what
+//! admins are told ([`HookResult::detail`]): why a hook failed, what a
+//! command wrote.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,6 +45,10 @@ pub const SCANNER: &str = "secrets";
 
 /// How long a signed address of a file stays good past its hook's time.
 const GRACE: i64 = 60;
+
+/// Why an HTTP hook is not added, tested or run: it could not download
+/// the files it checks.
+pub const NO_CONSOLE_URL: &str = "an HTTP hook downloads the files it checks from the server's console_url, which is not set: set it first (pkgpod settings --console-url)";
 
 /// The files of the changes being checked now, which a hook may
 /// download by a signed address: by repository and sha256, the file in
@@ -111,9 +125,11 @@ impl Gate for HookGate {
             _ => None,
         };
         if let Some(action) = action {
+            // What admins are told: a hook's own words too.
+            let (message, warnings) = details(&j, on_failure(repo));
             let detail = match j.verdict {
-                Said::Warn => j.warnings.join("; "),
-                _ => j.message.clone(),
+                Said::Warn => warnings.join("; "),
+                _ => message,
             };
             app.auth
                 .audit_repo(actor.name, action, repo.id, &repo.name, &detail);
@@ -123,7 +139,8 @@ impl Gate for HookGate {
 
     fn held(&self, repo: &RepoInfo, id: i64, actor: &str, judged: &Judged) {
         if let Some(app) = self.app.upgrade() {
-            let detail = format!("held change {id}: {}", judged.message);
+            let (message, _) = details(judged, on_failure(repo));
+            let detail = format!("held change {id}: {message}");
             app.auth
                 .audit_repo(actor, "upload held", repo.id, &repo.name, &detail);
             let summary = app
@@ -178,6 +195,7 @@ fn hooks_of(app: &App, r: &RepoInfo) -> crate::Result<(Vec<Hook>, Vec<HookResult
                 verdict: scan_verdict(r),
                 limits: Limits::default(),
             },
+            // Its deadline: the most a hook may take.
             timeout: Duration::from_secs(defs::MAX_TIMEOUT as u64),
         });
     }
@@ -247,18 +265,21 @@ fn run_all(app: &Arc<App>, repo: i64, hooks: &[Hook], input: &HookInput) -> Vec<
                 let (rt, egress) = (rt.clone(), egress.clone());
                 let input = match h.kind {
                     HookKind::Http { .. } => with_urls(app, repo, input, h.timeout),
-                    _ => input.clone(),
+                    _ => Ok(input.clone()),
                 };
-                s.spawn(move || match &h.kind {
-                    HookKind::Http { url, secret } => match rt {
+                s.spawn(move || match (&h.kind, input) {
+                    (_, Err(why)) => HookResult::failure(&h.name, why),
+                    (HookKind::Http { url, secret }, Ok(input)) => match rt {
                         Some(rt) => {
                             rt.block_on(run::http(&h.name, url, secret, h.timeout, &input, &egress))
                         }
                         None => HookResult::failure(&h.name, "HTTP hooks run in the server alone"),
                     },
-                    HookKind::Command { argv } => run::command(&h.name, argv, h.timeout, &input),
-                    HookKind::Scanner { verdict, limits } => {
-                        run::scanner(&h.name, &input, *verdict, limits)
+                    (HookKind::Command { argv }, Ok(input)) => {
+                        run::command(&h.name, argv, h.timeout, &input)
+                    }
+                    (HookKind::Scanner { verdict, limits }, Ok(input)) => {
+                        run::scanner(&h.name, &input, *verdict, limits, h.timeout)
                     }
                 })
             })
@@ -275,42 +296,64 @@ fn run_all(app: &Arc<App>, repo: i64, hooks: &[Hook], input: &HookInput) -> Vec<
 }
 
 /// `input` with a signed address of each file, good for `timeout` and
-/// [`GRACE`] more.
-fn with_urls(app: &App, repo: i64, input: &HookInput, timeout: Duration) -> HookInput {
+/// [`GRACE`] more: none without a `console_url` ([`NO_CONSOLE_URL`]).
+fn with_urls(
+    app: &App,
+    repo: i64,
+    input: &HookInput,
+    timeout: Duration,
+) -> std::result::Result<HookInput, String> {
+    let base = api_base(app).ok_or(NO_CONSOLE_URL)?;
     let mut i = input.clone();
     let exp = pkgpod_base::now() + timeout.as_secs() as i64 + GRACE;
     for f in &mut i.files {
         if let Ok(d) = f.sha256.parse::<Digest>() {
-            f.url = file_url(app, repo, &d, exp);
+            f.url = file_url(app, &base, repo, &d, exp);
         }
     }
-    i
+    Ok(i)
 }
 
-/// A result as one line: the hook and what it said.
-fn said(r: &HookResult) -> String {
-    match &r.failed {
-        Some(why) => format!("{} failed: {why}", r.hook),
-        None if r.message.is_empty() => format!("{} says {}", r.hook, r.verdict),
-        None => format!("{}: {}", r.hook, r.message),
+/// What admins are told of `j`, judged with failures counted as
+/// `on_failure`: its message and its warnings, each in a hook's own
+/// words ([`HookResult::detail`]), read again from its results.
+fn details(j: &Judged, on_failure: Verdict) -> (String, Vec<String>) {
+    let results: Vec<HookResult> = serde_json::from_value(j.results.clone()).unwrap_or_default();
+    let (message, warnings) = lines(&results, on_failure, HookResult::detail);
+    match message.is_empty() && warnings.is_empty() {
+        true => (j.message.clone(), j.warnings.clone()),
+        false => (message, warnings),
     }
 }
 
-/// The verdict of `results`, a failed one counted as `on_failure`: the
-/// heaviest; its message the first of those that gave it, each warning
-/// a line.
-pub fn combine(results: Vec<HookResult>, on_failure: Verdict) -> Judged {
-    let v = verdict_of(&results, on_failure);
+/// Of `results`, failures counted as `on_failure`, the line `line` says
+/// of the first that gave the heaviest verdict (none for a pass), and
+/// of each that warned.
+fn lines(
+    results: &[HookResult],
+    on_failure: Verdict,
+    line: impl Fn(&HookResult) -> String,
+) -> (String, Vec<String>) {
+    let v = verdict_of(results, on_failure);
     let message = results
         .iter()
         .find(|r| v != Verdict::Pass && r.verdict_or(on_failure) == v)
-        .map(said)
+        .map(&line)
         .unwrap_or_default();
     let warnings = results
         .iter()
         .filter(|r| r.verdict_or(on_failure) == Verdict::Warn)
-        .map(said)
+        .map(&line)
         .collect();
+    (message, warnings)
+}
+
+/// The verdict of `results`, a failed one counted as `on_failure`: the
+/// heaviest; its message the first of those that gave it, each warning
+/// a line, as the client is told them ([`HookResult::told`]).
+pub fn combine(results: Vec<HookResult>, on_failure: Verdict) -> Judged {
+    let v = verdict_of(&results, on_failure);
+    let (message, warnings) = lines(&results, on_failure, |r| r.told(on_failure));
     Judged {
         verdict: match v {
             Verdict::Pass => Said::Pass,
@@ -333,29 +376,28 @@ fn mac(app: &App, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
     Some(m.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Where the API answers: the console's address where it is set, else
-/// the management listener's.
-fn api_base(app: &App) -> String {
-    match crate::ops::cli_dl::console_url(app) {
-        Some(u) => u.trim_end_matches('/').to_string(),
-        None => {
-            let scheme = if app.cfg.tls_cert.is_some() {
-                "https"
-            } else {
-                "http"
-            };
-            format!("{scheme}://{}", app.cfg.listen)
-        }
+/// Where the API answers a hook that may run elsewhere: the console's
+/// address, where it is set. The address the management listener is
+/// bound to is none a hook elsewhere could reach.
+fn api_base(app: &App) -> Option<String> {
+    crate::ops::cli_dl::console_url(app).map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// Refuses to add or test an HTTP hook while the server has no
+/// `console_url` ([`NO_CONSOLE_URL`]).
+pub fn http_hooks_reach(app: &App) -> crate::Result<()> {
+    match api_base(app) {
+        Some(_) => Ok(()),
+        None => Err(crate::Error::Invalid(NO_CONSOLE_URL.into())),
     }
 }
 
-/// A signed address of file `sha256` of repository `repo`, good until
-/// `exp`.
-pub fn file_url(app: &App, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
+/// A signed address of file `sha256` of repository `repo` at `base`
+/// (the API's), good until `exp`.
+pub fn file_url(app: &App, base: &str, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
     let sig = mac(app, repo, sha256, exp)?;
     Some(format!(
-        "{}/api/v1/hook-files/{}?repo={repo}&exp={exp}&sig={sig}",
-        api_base(app),
+        "{base}/api/v1/hook-files/{}?repo={repo}&exp={exp}&sig={sig}",
         sha256.hex()
     ))
 }

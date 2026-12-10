@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
 use crate::hooks::defs::{self, HookChange, HookDef};
-use crate::hooks::{HookFile, HookInput, run};
+use crate::hooks::{Hook, HookFile, HookInput, HookKind, run};
 use crate::{Error, Result};
 
 /// Every hook, with the repositories that run each (server admin).
@@ -75,7 +75,8 @@ fn said(h: &HookDef) -> String {
 }
 
 /// Runs a hook on a sample upload (server admin): one made-up file of
-/// a made-up repository. What it said.
+/// a made-up repository. What it said, all of it. An HTTP hook is not
+/// tested while the server has no `console_url`, as it is not run.
 pub(crate) async fn hook_test(
     State(app): St,
     Who(c): Who,
@@ -83,9 +84,19 @@ pub(crate) async fn hook_test(
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     let n = name.clone();
-    let hook = blocking(&app, move |app| defs::load(app, &n))
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("no hook {name}")))?;
+    let hook = blocking(&app, move |app| {
+        let h = defs::load(app, &n)?;
+        if let Some(Hook {
+            kind: HookKind::Http { .. },
+            ..
+        }) = &h
+        {
+            crate::hooks::gate::http_hooks_reach(app)?;
+        }
+        Ok(h)
+    })
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("no hook {name}")))?;
     let body = b"hello from pkgpod hooks test\n";
     let dir = tempfile::tempdir().map_err(|e| Error::Invalid(format!("a sample file: {e}")))?;
     let file = dir.path().join("hello-1.0.0.txt");

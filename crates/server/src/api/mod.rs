@@ -389,13 +389,16 @@ pub fn outcome_json(o: &Outcome) -> Value {
 
 /// What [`shown_settings`] left out: how many members, whether an
 /// upstream or a source, a group's settings of names, each with how
-/// many patterns or names it holds, and how many `deps_from` entries.
+/// many patterns or names it holds, how many `deps_from` entries, and
+/// whether settings of the checks before publishing or of the hooks
+/// after it.
 #[derive(Default)]
 struct Hidden {
     members: usize,
     address: bool,
     rules: Vec<(&'static str, usize)>,
     deps_from: usize,
+    gate: bool,
 }
 
 /// Settings `s` of repository `r`, all of them or a change to them, as
@@ -461,9 +464,9 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
     // its admins' alone.
     if crate::serving::role(app, c, r) != Some(Role::Admin) {
         for key in crate::hooks::GATE_SETTINGS {
-            s.remove(key);
+            h.gate |= s.remove(key).is_some();
         }
-        s.remove(crate::hooks::after::SETTING);
+        h.gate |= s.remove(crate::hooks::after::SETTING).is_some();
     }
     h
 }
@@ -580,14 +583,27 @@ pub(crate) fn repos_audit(
     Ok(rows)
 }
 
+/// The audit rows of what the checks before publishing said of an
+/// upload: their detail (a hook's words, what a command wrote, why a
+/// hook failed) is for the repository's admins.
+const GATE_ROWS: [&str; 3] = ["upload held", "upload warned", "upload rejected"];
+
+/// The detail of a row of [`GATE_ROWS`] to others than the repository's
+/// admins.
+pub(crate) const GATE_ROW_HIDDEN: &str =
+    "What the checks said is shown to the repository's admins.";
+
 /// Audit row `a` of repository `r` as caller `c` is shown it
-/// ([`repo_audit`]).
+/// ([`repo_audit`]): of what the checks said ([`GATE_ROWS`]), to others
+/// than its admins, only that it was said.
 fn shown_row(app: &App, c: &Caller, r: &RepoInfo, a: &mut Value) {
     let detail = a["detail"].as_str().unwrap_or_default();
     if a["action"] == "repo settings" {
         a["detail"] = json!(settings_detail(app, c, r, detail));
     } else if a["action"] == "change" {
         a["detail"] = json!(shown_summary(app, c, detail));
+    } else if GATE_ROWS.iter().any(|x| a["action"] == *x) && !admin_of(app, c, r) {
+        a["detail"] = json!(GATE_ROW_HIDDEN);
     }
 }
 
@@ -610,10 +626,13 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     };
     let besides = &d[sent.byte_offset()..];
     let h = shown_settings(app, c, r, &mut s);
-    if h.members == 0 && !h.address && h.rules.is_empty() && h.deps_from == 0 {
+    if h.members == 0 && !h.address && h.rules.is_empty() && h.deps_from == 0 && !h.gate {
         return d.to_string();
     }
     let mut out = s.to_string();
+    if h.gate {
+        out.push_str("; the checks before or after publishing not shown");
+    }
     if h.members > 0 {
         let n = h.members;
         out.push_str(&format!(

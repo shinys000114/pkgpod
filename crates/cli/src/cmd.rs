@@ -1927,6 +1927,10 @@ pub fn run(
                     if !s(&v["message"]).is_empty() {
                         println!("  {}", s(&v["message"]));
                     }
+                    // What a command answering by its exit code wrote.
+                    if !s(&v["output"]).is_empty() {
+                        println!("  {}", s(&v["output"]));
+                    }
                     for f in v["findings"].as_array().into_iter().flatten() {
                         println!("  found {} in {}", s(&f["rule"]), s(&f["path"]));
                     }

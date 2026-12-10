@@ -29,7 +29,7 @@ several the heaviest holds:
 | `pass` | Published. |
 | `warn` | Published; the warning is kept with the version's checks (under `gate`), shown to the repository's admins (`GET /api/v1/repos/<repo>/versions`). |
 | `quarantine` | Held for review: not published until a repository admin releases it ([Held uploads](#held-uploads)). |
-| `reject` | Refused, the client told `rejected by the checks: <message>` (409 for a plain upload; a client's protocol answers it as it answers a refusal). |
+| `reject` | Refused, the client told `rejected by the checks: <hook> refused it: <reason>` (the reason the hook gave, where it gave one) or `<hook> failed` (409 for a plain upload; a client's protocol answers it as it answers a refusal). |
 
 The checks run with no lock held, so a slow hook keeps nothing else of
 the repository waiting; an upload whose checks pass while another is
@@ -53,14 +53,19 @@ pkgpod repo set js scan_verdict=reject hooks_before=lint
 ### The secret scanner
 
 The built-in scanner opens deb, RPM, Alpine, tar, zip, wheel, gem,
-crate and conda packages (within 1 GiB unpacked, 100 000 entries and
-32 MiB a file; past that it warns rather than reading on) and looks
-for pkgpod tokens, the tokens of common code hosts, package
+crate and conda packages (the files of one upload together within
+1 GiB unpacked, 100 000 entries and 32 MiB a file, past which it warns
+rather than reading on, and within 600 seconds, past which it failed
+as a hook past its time does) and looks for pkgpod tokens, the tokens of common code hosts, package
 registries, chat and cloud services by their shapes (checking their
 checksums where they have one), private keys, and the secrets in
 `.npmrc`, `.pypirc` and `.netrc` files. What it finds is named by the
 file, the line, the rule and the first 4 characters of the value,
-never the whole value.
+never the whole value. A zip is found by its first bytes or by the end
+of its central directory (a jar with a launch script in front, the
+script read too); one whose content it cannot read (a damaged one, an
+encrypted member, a compression method it does not read) counts as a
+finding does, `scan_verdict`, and is named.
 
 ### Hooks
 
@@ -82,14 +87,22 @@ the hook may run). A command runs with no shell, from a new empty
 directory, with `PATH` and `LANG` alone in its environment, the JSON
 on its standard input; an HTTP hook gets it in a POST signed as a
 webhook is (`X-Pkgpod-Signature-256` with the hook's secret). Its time
-is 1 to 600 seconds (60 unless set).
+is 1 to 600 seconds (60 unless set). The signed addresses are the
+server's `console_url` (`pkgpod settings --console-url`): without one
+an HTTP hook is not added or tested, and one run fails, saying so.
 
 It answers with JSON, `{"result": "warn", "message": "...",
 "findings": [...], "notes": [...]}`, `result` being one of the
-verdicts above; a command may answer by its exit code instead (0
-passes, 1 rejects). Anything else is a failure, counted as
-`hooks_on_failure` says. `pkgpod hooks test` runs one on a made-up
-upload and prints what it said.
+verdicts above: all a command writes to stdout or, exiting with 0, its
+last line. A command may answer by its exit code instead (0 passes, 1
+rejects); exiting with 1 it rejects whatever its JSON says, which
+gives only the reason, findings and notes. Anything else is a failure,
+counted as `hooks_on_failure` says. A client whose upload a hook
+refused is told which hook, and the first line of the `message` it
+gave, or that it failed; what a command wrote, an HTTP hook's answer
+and why a hook failed are for admins (the held change, the audit log).
+`pkgpod hooks test` runs one on a made-up upload and prints all it
+said.
 
 An OCI push by tag is checked as the image the tag names: its
 manifest, an index's children and their configs, not the layers. A

@@ -952,6 +952,10 @@ fn schemas() -> Value {
                         json!({"type": "string", "enum": ["pass", "warn", "quarantine", "reject"]}),
                     ),
                     ("message", string()),
+                    (
+                        "output",
+                        json!({"type": "string", "description": "What a command that answered by its exit code wrote (its last 2000 characters: stdout, else stderr), for admins; left out when empty."}),
+                    ),
                     ("findings", array(sref("Finding"))),
                     ("notes", strings()),
                     ("failed", nullable("string", "Why it gave no verdict.")),

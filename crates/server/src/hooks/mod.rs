@@ -13,10 +13,17 @@
 //! A hook answers with JSON, `{"result", "message", "findings",
 //! "notes"}`, where `result` is `pass`, `warn`, `quarantine` or
 //! `reject`. A command may answer by its exit code instead: 0 passes,
-//! 1 rejects. A hook that cannot answer (it timed out, it crashed, it
-//! said something else) has [`HookResult::failed`] set and no verdict
-//! of its own: the repository says what a failure counts as
-//! ([`HookResult::verdict_or`]).
+//! 1 rejects. A command's JSON is all its stdout, or (exiting with 0)
+//! its last line; exiting with 1 it rejects, whatever its JSON says,
+//! which gives only the reason, findings and notes. A hook that cannot
+//! answer (it timed out, it crashed, it said something else) has
+//! [`HookResult::failed`] set: the repository says what a failure
+//! counts as ([`HookResult::verdict_or`]).
+//!
+//! The client whose upload a hook refused is told which hook, and the
+//! reason the hook gave as its answer's `message` (its first line):
+//! never what a command wrote to stdout or stderr, an HTTP hook's
+//! answer or why a hook failed, which only admins see.
 //!
 //! A repository may also name hooks told of each new version once it
 //! is published ([`after`]): what they note is kept with the version.
@@ -129,16 +136,25 @@ pub struct HookFile {
 pub struct HookResult {
     /// The hook's name.
     pub hook: String,
-    /// Its verdict: [`Verdict::Pass`] where it failed, which does not
-    /// count ([`HookResult::verdict_or`]).
+    /// Its verdict: [`Verdict::Pass`] where it failed, unless it found
+    /// something before (the scanner, past its time): no lighter than
+    /// that counts ([`HookResult::verdict_or`]).
     pub verdict: Verdict,
+    /// The reason it gave for its verdict: a JSON answer's `message`,
+    /// the scanner's line. The first line of it is what a client whose
+    /// upload it refused or held is told.
     pub message: String,
+    /// What a command that answered by its exit code wrote: the end of
+    /// its stdout, or of its stderr where stdout had nothing. For
+    /// admins alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
     pub findings: Vec<Finding>,
     /// What it asks to be kept with the version.
     pub notes: Vec<String>,
     /// Why it gave no verdict: a timeout, an exit code other than 0 or
     /// 1 (with the end of what it wrote to stderr), an answer that is
-    /// not one.
+    /// not one. For admins alone: a client is told that it failed.
     pub failed: Option<String>,
 }
 
@@ -149,21 +165,60 @@ impl HookResult {
             hook: hook.to_string(),
             verdict: Verdict::Pass,
             message: String::new(),
+            output: String::new(),
             findings: Vec::new(),
             notes: Vec::new(),
             failed: Some(why.into()),
         }
     }
 
-    /// The verdict to act on: the hook's, or `on_failure` (the
-    /// repository's choice, pass or reject) where it failed.
+    /// The verdict to act on: the hook's, or where it failed
+    /// `on_failure` (the repository's choice, pass or reject), never
+    /// lighter than what it found before it failed.
     pub fn verdict_or(&self, on_failure: Verdict) -> Verdict {
         match self.failed {
-            Some(_) => on_failure,
+            Some(_) => self.verdict.max(on_failure),
             None => self.verdict,
         }
     }
+
+    /// What the client whose upload it decided is told of it, in a
+    /// line: that it failed, that it refused the upload, or what it
+    /// said, with the first line of the reason it gave
+    /// ([`HookResult::message`]) and nothing it wrote besides.
+    pub fn told(&self, on_failure: Verdict) -> String {
+        let reason = self.message.lines().next().unwrap_or("").trim();
+        let reason: String = reason.chars().take(MAX_TOLD).collect();
+        let with = |s: String| match reason.is_empty() {
+            true => s,
+            false => format!("{s}: {reason}"),
+        };
+        match (&self.failed, self.verdict_or(on_failure)) {
+            (Some(_), v) if v > self.verdict => format!("{} failed", self.hook),
+            (_, Verdict::Reject) => with(format!("{} refused it", self.hook)),
+            _ if reason.is_empty() => format!("{} says {}", self.hook, self.verdict),
+            _ => format!("{}: {reason}", self.hook),
+        }
+    }
+
+    /// What admins are told of it, in a line: why it failed, the reason
+    /// it gave, or what it wrote.
+    pub fn detail(&self) -> String {
+        let said = match (&self.failed, self.message.as_str(), self.output.as_str()) {
+            (Some(why), ..) => return format!("{} failed: {why}", self.hook),
+            (None, "", "") => return format!("{} says {}", self.hook, self.verdict),
+            (None, "", out) => out,
+            (None, m, _) => m,
+        };
+        match self.verdict {
+            Verdict::Reject => format!("{} refused it: {said}", self.hook),
+            _ => format!("{}: {said}", self.hook),
+        }
+    }
 }
+
+/// The most of a hook's reason a client is told, in characters.
+const MAX_TOLD: usize = 300;
 
 /// The verdict of several hooks: the heaviest, a failed one counted as
 /// `on_failure`.
@@ -247,6 +302,53 @@ mod tests {
         let both = [warned, failed];
         assert_eq!(verdict_of(&both, Verdict::Pass), Verdict::Warn);
         assert_eq!(verdict_of(&both, Verdict::Reject), Verdict::Reject);
+    }
+
+    /// A client is told which hook refused or failed, and the first line
+    /// of the reason it gave; admins what it wrote and why it failed. A
+    /// failure counts as the repository says, but never lighter than
+    /// what the hook found before it.
+    #[test]
+    fn clients_are_told_the_hook_and_its_reason() {
+        let said = |verdict, message: &str, output: &str| HookResult {
+            verdict,
+            message: message.into(),
+            output: output.into(),
+            failed: None,
+            ..HookResult::failure("lic", "")
+        };
+        let r = said(Verdict::Reject, "a licence not allowed\nsee /srv/x", "");
+        assert_eq!(
+            r.told(Verdict::Pass),
+            "lic refused it: a licence not allowed"
+        );
+        let r = said(Verdict::Reject, "", "Traceback: /srv/hooks/lic.py");
+        assert_eq!(r.told(Verdict::Pass), "lic refused it");
+        assert_eq!(r.detail(), "lic refused it: Traceback: /srv/hooks/lic.py");
+        let r = said(Verdict::Warn, "an old dependency", "");
+        assert_eq!(r.told(Verdict::Reject), "lic: an old dependency");
+        assert_eq!(
+            said(Verdict::Quarantine, "", "").told(Verdict::Reject),
+            "lic says quarantine"
+        );
+        let failed = HookResult::failure("lic", "exited with 3: /srv/db: no such file");
+        assert_eq!(failed.told(Verdict::Reject), "lic failed");
+        assert_eq!(
+            failed.detail(),
+            "lic failed: exited with 3: /srv/db: no such file"
+        );
+        let late = HookResult {
+            verdict: Verdict::Quarantine,
+            message: "Found a github-token in .env".into(),
+            ..HookResult::failure("secrets", "timed out after 600 s")
+        };
+        assert_eq!(late.verdict_or(Verdict::Pass), Verdict::Quarantine);
+        assert_eq!(late.verdict_or(Verdict::Reject), Verdict::Reject);
+        assert_eq!(
+            late.told(Verdict::Pass),
+            "secrets: Found a github-token in .env"
+        );
+        assert_eq!(late.told(Verdict::Reject), "secrets failed");
     }
 
     #[test]

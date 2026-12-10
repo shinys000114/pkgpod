@@ -15,7 +15,7 @@ pub mod unpack;
 
 use serde::{Deserialize, Serialize};
 
-pub use unpack::{Limits, Scan, scan_file, scan_reader};
+pub use unpack::{Limits, Scan, scan_file, scan_files, scan_reader};
 
 /// A secret found: where, by which rule, and the start of its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

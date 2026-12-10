@@ -1085,6 +1085,9 @@ fn openapi_describes_what_the_api_sends() {
     let say = "echo '{\"result\":\"quarantine\"}'";
     let q = json!({"name": "q", "argv": ["/bin/sh", "-c", say]});
     a.ok("post", "/api/v1/hooks", Some(q), 201);
+    // An HTTP hook downloads the files from the console_url.
+    let base = json!({ "console_url": s.api });
+    a.ok("patch", "/api/v1/settings", Some(base), 200);
     let hook = json!({"name": "web", "url": url, "secret": "hello"});
     let v = a.ok("post", "/api/v1/hooks", Some(hook), 201);
     assert_eq!(

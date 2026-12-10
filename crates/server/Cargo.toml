@@ -14,7 +14,8 @@ rand.workspace = true
 crc32fast.workspace = true
 aes-gcm.workspace = true
 ed25519-dalek.workspace = true
-rustix.workspace = true
+# poll(2): a command hook's pipes, read and written with a deadline.
+rustix = { workspace = true, features = ["event"] }
 # adjtimex(2): whether the kernel's clock is synchronized (doctor).
 libc.workspace = true
 pkgpod-base.workspace = true

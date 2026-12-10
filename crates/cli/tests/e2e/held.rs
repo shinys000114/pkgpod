@@ -206,6 +206,72 @@ fn a_secret_holds_an_upload_for_review() {
     }
 }
 
+/// A zip of one stored member, `name` holding `data`, as `zip -0`
+/// writes it; `method` in its headers.
+fn stored_zip(name: &str, data: &[u8], method: u16) -> Vec<u8> {
+    let crc = !data.iter().fold(!0u32, |mut c, b| {
+        c ^= u32::from(*b);
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        }
+        c
+    });
+    let n = |x: usize| u32::try_from(x).unwrap();
+    let common = |z: &mut Vec<u8>| {
+        for h in [20u16, 0, method, 0, 0] {
+            z.extend(h.to_le_bytes());
+        }
+        for w in [crc, n(data.len()), n(data.len())] {
+            z.extend(w.to_le_bytes());
+        }
+        z.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
+    };
+    let mut z = b"PK\x03\x04".to_vec();
+    common(&mut z);
+    z.extend([0, 0]);
+    z.extend(name.as_bytes());
+    z.extend(data);
+    let at = z.len();
+    z.extend(b"PK\x01\x02\x14\x00");
+    common(&mut z);
+    // No extra field or comment, disk 0, no attributes, at 0.
+    z.extend([0; 16]);
+    z.extend(name.as_bytes());
+    let size = n(z.len() - at);
+    z.extend(b"PK\x05\x06\0\0\0\0\x01\x00\x01\x00");
+    z.extend(size.to_le_bytes());
+    z.extend(n(at).to_le_bytes());
+    z.extend([0, 0]);
+    z
+}
+
+/// A jar with a launch script in front is read as a zip: a secret in it
+/// holds the upload, and so does a member the scanner cannot read,
+/// named in why.
+#[test]
+fn the_scanner_reads_a_jar_behind_a_launch_script() {
+    let s = Server::start();
+    repo(&s, "acme -f files");
+    let upload = |path: &str, member: &[u8], method: u16| {
+        let mut f = b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".to_vec();
+        f.extend(stored_zip("config.properties", member, method));
+        let p = s.dir.path().join("acme");
+        std::fs::write(&p, &f).unwrap();
+        let path = format!("path={path}");
+        s.cli(&["upload", "acme", p.to_str().unwrap(), "-s", &path])
+            .unwrap()
+    };
+    let out = upload("bin/one", secret_text().as_bytes(), 0);
+    assert!(out.contains("held for review: secrets"), "{out}");
+    assert!(out.contains("one!config.properties"), "{out}");
+    let out = upload("bin/two", b"hello", 0);
+    assert!(!out.contains("held"), "{out}");
+    let out = upload("bin/three", b"hello", 14);
+    assert!(out.contains("held for review: secrets"), "{out}");
+    assert!(out.contains("Could not read what is in"), "{out}");
+    assert!(out.contains("three!config.properties"), "{out}");
+}
+
 /// Server hooks: added by server admins, picked by name; an unknown
 /// name is refused, one in use is not removed. A repository's readers
 /// do not see its checks' settings. A reject refuses the upload with
@@ -243,7 +309,7 @@ fn hooks_decide_what_is_published() {
         "--command",
         "/bin/sh",
         "-c",
-        "exit 3",
+        "echo 'no table /srv/boom.db' >&2; exit 3",
     ])
     .unwrap();
     let (st, _) = api(
@@ -321,18 +387,49 @@ fn hooks_decide_what_is_published() {
     }
 
     // A hook that fails: rejected, or passed, as the repository says.
+    // The client is told it failed; why, with what it wrote, is for
+    // admins.
     cli_ok(&s, "repo set acme hooks_before=boom");
     let r = api_upload(&s, "acme", "b.txt", "hello\n");
     assert_eq!(r.status, 409, "{}", r.body);
     assert!(r.body.contains("boom failed"), "{}", r.body);
+    assert!(!r.body.contains("/srv/boom.db"), "{}", r.body);
+    let refused = audited_rows(&s, "acme", "upload rejected");
+    assert!(
+        refused[0].contains("boom failed: exited with 3: no table /srv/boom.db"),
+        "{refused:?}"
+    );
+    // A writer's Activity says what was refused or warned, not what the
+    // checks said, nor which hooks the settings name.
+    user(&s, "dev");
+    cli_ok(&s, "grant set acme user:dev write");
+    let dev = Console::login(&s, "dev", "dev-password");
+    let act = dev.text("/r/acme/activity");
+    assert!(
+        act.contains("What the checks said is shown to the repository"),
+        "{act}"
+    );
+    assert!(
+        act.contains("the checks before or after publishing not shown"),
+        "{act}"
+    );
+    for not in ["boom", "r said so", "w said so", "hooks_before"] {
+        assert!(!act.contains(not), "{not}: {act}");
+    }
     cli_ok(&s, "repo set acme hooks_on_failure=pass");
     let r = api_upload(&s, "acme", "b.txt", "hello\n");
     assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.body.contains("boom.db"), "{}", r.body);
 
     // An HTTP hook: posted the upload with a signed address of each
     // file, which answers while the change is held, and nothing else.
+    // That address is the server's console_url: without one it is not
+    // added.
     let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
     let (url, got) = receiver(code);
+    let e = s.cli(&["hooks", "add", "web", "--http", &url]).unwrap_err();
+    assert!(e.contains("console_url, which is not set"), "{e}");
+    cli_ok(&s, &format!("settings --console-url {}", s.api));
     s.cli(&["hooks", "add", "web", "--http", &url]).unwrap();
     cli_ok(&s, "repo set acme hooks_before=q,web");
     let r = api_upload(&s, "acme", "c.txt", "hello held\n");
@@ -363,12 +460,63 @@ fn hooks_decide_what_is_published() {
     assert!(hooks.contains(&"q") && hooks.contains(&"web"), "{h}");
     cli_ok(&s, &format!("held reject acme {id}"));
     assert_eq!(get(&at, None).0, 404);
+    // Without a console_url an HTTP hook fails, and says why; it is not
+    // tested either.
+    let (st, _) = api(
+        &s,
+        M::PATCH,
+        "/api/v1/settings",
+        Some(json!({"console_url": ""})),
+    );
+    assert_eq!(st, 200);
+    let r = api_upload(&s, "acme", "d.txt", "hello held\n");
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id: i64 = r.h("x-pkgpod-held").unwrap().parse().unwrap();
+    let (_, h) = api(&s, M::GET, &format!("/api/v1/repos/acme/held/{id}"), None);
+    let web = h["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook"] == "web")
+        .unwrap()
+        .clone();
+    assert!(
+        web["failed"].as_str().unwrap().contains("console_url"),
+        "{h}"
+    );
+    assert_eq!(got.lock().unwrap().len(), 1, "not posted");
+    let e = cli_fails(&s, "hooks test web");
+    assert!(e.contains("console_url"), "{e}");
+    cli_ok(&s, &format!("held reject acme {id}"));
 
     let out = cli_ok(&s, "hooks list");
     assert!(out.contains("web") && out.contains("acme"), "{out}");
     cli_ok(&s, "repo set acme hooks_before=");
     cli_ok(&s, "hooks remove r");
     assert_eq!(audited_rows(&s, "acme", "upload rejected").len(), 2);
+    // A hook that echoes what it was given and exits with 1 rejects,
+    // whatever JSON it echoed; its reason, from all of its JSON, is
+    // what the client is told.
+    let echo = "echo '{\"result\":\"pass\"}'; exit 1";
+    s.cli(&["hooks", "add", "echo", "--command", "/bin/sh", "-c", echo])
+        .unwrap();
+    let why = "echo '{\"result\":\"pass\",\"message\":\"a licence not allowed\"}'; exit 1";
+    s.cli(&["hooks", "add", "lic", "--command", "/bin/sh", "-c", why])
+        .unwrap();
+    cli_ok(&s, "repo set acme hooks_before=echo");
+    let r = api_upload(&s, "acme", "e.txt", "hello\n");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("echo refused it"), "{}", r.body);
+    assert!(!r.body.contains("result"), "{}", r.body);
+    cli_ok(&s, "repo set acme hooks_before=lic");
+    let r = api_upload(&s, "acme", "e.txt", "hello\n");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(
+        r.body.contains("lic refused it: a licence not allowed"),
+        "{}",
+        r.body
+    );
+    assert_eq!(served(&s, "/acme/e.txt").0, 404);
     assert_eq!(audited_rows(&s, "acme", "upload warned").len(), 1);
     assert_eq!(audited_rows(&s, "q", "hook").len(), 1);
 }

@@ -198,7 +198,11 @@ pub(crate) struct HookTested {
 
 /// What hook `name` said of a sample upload, in words.
 fn tested(name: &str, r: &Value) -> HookTested {
-    let message = s(&r["message"]);
+    // Its reason, or what it wrote where it gave none.
+    let message = match s(&r["message"]) {
+        m if m.is_empty() => s(&r["output"]),
+        m => m,
+    };
     if let Some(why) = r["failed"].as_str() {
         return HookTested {
             class: "bad",

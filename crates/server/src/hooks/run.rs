@@ -8,7 +8,10 @@
 //! environment of `PATH=/usr/bin:/bin` and `LANG=C.UTF-8` only, in a
 //! process group of its own: past its time, or once it has ended, the
 //! group is killed, so nothing it started outlives it. Its stdout is
-//! read up to [`MAX_ANSWER`]; more is a failure.
+//! read up to [`MAX_ANSWER`]; more is a failure. Its pipes are written
+//! and read on the thread that runs it, each with a deadline, and
+//! closed then: a process that left its group and holds them keeps no
+//! thread of the server waiting.
 //!
 //! An HTTP hook is posted the same JSON through the server's Egress, at
 //! a server admin's reach (hooks are theirs to define), with
@@ -24,13 +27,14 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_net::{Egress, Options, Scope};
+use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use serde_json::{Map, Value};
 
@@ -47,10 +51,13 @@ const STDERR_TAIL: usize = 2 << 10;
 const MAX_TEXT: usize = 2000;
 const MAX_FINDINGS: usize = 1000;
 const MAX_NOTES: usize = 100;
-/// How long the readers of a command's output are waited for after it
-/// ended and its group was killed: a process that left the group may
-/// hold them open.
+/// How long a command's output is waited for to end after it ended
+/// and its group was killed: a process that left the group may hold it
+/// open.
 const GRACE: Duration = Duration::from_secs(5);
+/// How long a wait on a command's pipes lasts at most, before whether
+/// it ended is looked at again.
+const TICK: Duration = Duration::from_millis(50);
 
 /// Runs `hook` on `input`; a command or the scanner on a thread that
 /// may block.
@@ -68,7 +75,9 @@ pub async fn run(hook: &Hook, input: &HookInput, egress: &Egress) -> HookResult 
 fn run_here(hook: &Hook, input: &HookInput) -> HookResult {
     match &hook.kind {
         HookKind::Command { argv } => command(&hook.name, argv, hook.timeout, input),
-        HookKind::Scanner { verdict, limits } => scanner(&hook.name, input, *verdict, limits),
+        HookKind::Scanner { verdict, limits } => {
+            scanner(&hook.name, input, *verdict, limits, hook.timeout)
+        }
         HookKind::Http { .. } => HookResult::failure(&hook.name, "an HTTP hook is not run here"),
     }
 }
@@ -94,7 +103,11 @@ fn last(s: &str, max: usize) -> String {
     s.chars().skip(n.saturating_sub(max)).collect()
 }
 
-/// Runs the command `argv` on `input`, for at most `timeout`.
+/// Runs the command `argv` on `input`, for at most `timeout`. Exiting
+/// with 0 it answers by its JSON (all its stdout, or its last line) or
+/// passes; exiting with 1 it rejects, its JSON (all its stdout) giving
+/// the reason, findings and notes, never a lighter verdict; any other
+/// end is a failure.
 pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput) -> HookResult {
     let fail = |why: String| HookResult::failure(name, why);
     let mut body = match serde_json::to_vec(input) {
@@ -106,9 +119,16 @@ pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput
         Ok(r) => r,
         Err(why) => return fail(why),
     };
-    if let Some(r) = answer(name, &ran.stdout) {
-        return r;
-    }
+    let verdict = match ran.status.code() {
+        Some(0) => {
+            if let Some(r) = answer(name, &ran.stdout, true) {
+                return r;
+            }
+            Verdict::Pass
+        }
+        Some(1) => Verdict::Reject,
+        _ => return fail(ran.failure()),
+    };
     let stdout = String::from_utf8_lossy(&ran.stdout);
     let stderr = String::from_utf8_lossy(&ran.stderr);
     let said = if stdout.trim().is_empty() {
@@ -116,19 +136,25 @@ pub fn command(name: &str, argv: &[String], timeout: Duration, input: &HookInput
     } else {
         &stdout
     };
-    let verdict = match ran.status.code() {
-        Some(0) => Verdict::Pass,
-        Some(1) => Verdict::Reject,
-        _ => return fail(ran.failure()),
-    };
-    HookResult {
+    let mut r = HookResult {
         hook: name.to_string(),
         verdict,
-        message: last(said, MAX_TEXT),
+        message: String::new(),
+        output: last(said, MAX_TEXT),
         findings: Vec::new(),
         notes: Vec::new(),
         failed: None,
+    };
+    // Refusing, its JSON says why, never that it passes.
+    if verdict == Verdict::Reject
+        && let Some(o) = object(&ran.stdout, false)
+    {
+        r.message = o.get("message").map(text).unwrap_or_default();
+        r.findings = findings(&o);
+        r.notes = notes(&o);
+        r.output = String::new();
     }
+    r
 }
 
 /// What a command run to its end gave: how it ended, all it wrote to
@@ -176,17 +202,12 @@ fn run_command(argv: &[String], timeout: Duration, body: Vec<u8>) -> Result<Ran,
         .spawn();
     let mut child = spawned.map_err(|e| format!("{program} could not be run: {e}"))?;
     let pid = Pid::from_child(&child);
-    if let Some(mut stdin) = child.stdin.take() {
-        // A hook that does not read all of it has not failed for that.
-        thread::spawn(move || {
-            let _ = stdin.write_all(&body);
-        });
-    }
-    let out = keep(child.stdout.take(), MAX_ANSWER, false);
-    let err = keep(child.stderr.take(), STDERR_TAIL, true);
+    let deadline = Instant::now() + timeout;
+    let mut pipes = Pipes::of(&mut child, body);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         // Waited for, not reaped: until it is, its group is its own.
+        // It ends, as its group is killed below.
         let ended = loop {
             let opts = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
             match rustix::process::waitid(WaitId::Pid(pid), opts) {
@@ -196,26 +217,34 @@ fn run_command(argv: &[String], timeout: Duration, body: Vec<u8>) -> Result<Ran,
         };
         let _ = tx.send(ended);
     });
-    let timed_out = matches!(
-        rx.recv_timeout(timeout),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    );
+    let ended = pipes.pump(deadline, &mut |_| rx.try_recv().is_ok());
     // What it started and left running goes with it; and it, if it
     // left its group.
     let _ = rustix::process::kill_process_group(pid, Signal::KILL);
     let _ = child.kill();
     let status = child.wait();
-    // Its answer must be whole: a process that left its group and
-    // keeps the output open would otherwise turn exit 0 into a pass.
-    let stdout = out.recv_timeout(GRACE).ok();
-    let (stderr, _) = err.recv_timeout(GRACE).unwrap_or_default();
-    drop(dir);
-    if timed_out {
+    // Given all it read, or nothing more: what is left of the input
+    // is not its to read now.
+    pipes.stdin = None;
+    if !ended {
+        drop(pipes);
+        drop(dir);
         return Err(format!("timed out after {}", secs(timeout)));
     }
-    let Some((stdout, over)) = stdout else {
+    // Its answer must be whole: a process that left its group and
+    // keeps the output open would otherwise turn exit 0 into a pass.
+    pipes.pump(Instant::now() + GRACE, &mut |p| p.stdout.is_none());
+    let (whole, over) = (pipes.stdout.is_none(), pipes.over);
+    let (stdout, stderr) = (
+        std::mem::take(&mut pipes.out),
+        std::mem::take(&mut pipes.err),
+    );
+    // Closed: a write to them fails from now on, and nothing waits.
+    drop(pipes);
+    drop(dir);
+    if !whole {
         return Err("its output did not end".to_string());
-    };
+    }
     let status = status.map_err(|e| format!("could not be waited for: {e}"))?;
     if over {
         return Err(format!("it wrote more than {} MiB", MAX_ANSWER >> 20));
@@ -227,46 +256,187 @@ fn run_command(argv: &[String], timeout: Duration, body: Vec<u8>) -> Result<Ran,
     })
 }
 
-/// Reads all `r` gives on a thread of its own, keeping the first `max`
-/// bytes (or the last, `tail`); and whether there were more.
-fn keep<R: Read + Send + 'static>(
-    r: Option<R>,
-    max: usize,
-    tail: bool,
-) -> mpsc::Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let (mut kept, mut over) = (Vec::new(), false);
-        if let Some(mut r) = r {
-            let mut buf = [0u8; 8192];
-            loop {
-                match r.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        kept.extend_from_slice(&buf[..n]);
-                        if kept.len() > max {
-                            over = true;
-                            if tail {
-                                kept.drain(..kept.len() - max);
-                            } else {
-                                kept.truncate(max);
-                            }
-                        }
+/// A command's pipes, written and read on one thread with a deadline:
+/// its input and how much of it went, its stdout ([`MAX_ANSWER`] at
+/// most, `over` where it wrote more) and the end of its stderr. A pipe
+/// is `None` once it is closed: an input given whole, an output ended.
+struct Pipes {
+    stdin: Option<ChildStdin>,
+    body: Vec<u8>,
+    sent: usize,
+    stdout: Option<ChildStdout>,
+    out: Vec<u8>,
+    over: bool,
+    stderr: Option<ChildStderr>,
+    err: Vec<u8>,
+}
+
+/// What a read of a pipe came to.
+enum Got {
+    /// Nothing more now.
+    Later,
+    /// It ended, or failed: closed.
+    Ended,
+}
+
+impl Pipes {
+    /// The pipes of `child`, taken from it, read and written without
+    /// waiting; `body` to be given on its standard input.
+    fn of(child: &mut std::process::Child, body: Vec<u8>) -> Pipes {
+        // One that cannot be is closed now rather than waited on.
+        let unblocked =
+            |f: &dyn std::os::fd::AsFd| rustix::io::ioctl_fionbio(f.as_fd(), true).is_ok();
+        Pipes {
+            stdin: child.stdin.take().filter(|f| unblocked(f)),
+            body,
+            sent: 0,
+            stdout: child.stdout.take().filter(|f| unblocked(f)),
+            out: Vec::new(),
+            over: false,
+            stderr: child.stderr.take().filter(|f| unblocked(f)),
+            err: Vec::new(),
+        }
+    }
+
+    /// Writes and reads what may be until `done` says so (true), or
+    /// until `until` (false).
+    fn pump(&mut self, until: Instant, done: &mut dyn FnMut(&Pipes) -> bool) -> bool {
+        loop {
+            if done(self) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return false;
+            }
+            self.once((until - now).min(TICK));
+        }
+    }
+
+    /// Waits at most `wait` for a pipe to be ready, and writes or reads
+    /// what it may.
+    fn once(&mut self, wait: Duration) {
+        if self.sent >= self.body.len() {
+            // All of it given: the end of its input.
+            self.stdin = None;
+        }
+        let ready = |f: PollFlags| {
+            f.intersects(
+                PollFlags::IN | PollFlags::OUT | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL,
+            )
+        };
+        let (mut w, mut o, mut e) = (false, false, false);
+        {
+            let mut fds = Vec::with_capacity(3);
+            let mut which = Vec::with_capacity(3);
+            if let Some(f) = &self.stdin {
+                fds.push(PollFd::new(f, PollFlags::OUT));
+                which.push(0);
+            }
+            if let Some(f) = &self.stdout {
+                fds.push(PollFd::new(f, PollFlags::IN));
+                which.push(1);
+            }
+            if let Some(f) = &self.stderr {
+                fds.push(PollFd::new(f, PollFlags::IN));
+                which.push(2);
+            }
+            let t = Timespec {
+                tv_sec: wait.as_secs() as _,
+                tv_nsec: wait.subsec_nanos() as _,
+            };
+            match rustix::event::poll(&mut fds, Some(&t)) {
+                Ok(_) => {}
+                // Interrupted, or out of memory: looked at again.
+                Err(_) => return,
+            }
+            for (fd, n) in fds.iter().zip(&which) {
+                if ready(fd.revents()) {
+                    match n {
+                        0 => w = true,
+                        1 => o = true,
+                        _ => e = true,
                     }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
                 }
             }
         }
-        let _ = tx.send((kept, over));
-    });
-    rx
+        if w {
+            self.write();
+        }
+        if o && let Some(f) = &mut self.stdout
+            && let Got::Ended = drain(f, &mut self.out, MAX_ANSWER, false, &mut self.over)
+        {
+            self.stdout = None;
+        }
+        let mut cut = false;
+        if e && let Some(f) = &mut self.stderr
+            && let Got::Ended = drain(f, &mut self.err, STDERR_TAIL, true, &mut cut)
+        {
+            self.stderr = None;
+        }
+    }
+
+    /// Gives what it may of the input.
+    fn write(&mut self) {
+        let Some(f) = &mut self.stdin else {
+            return;
+        };
+        loop {
+            match f.write(&self.body[self.sent..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.sent += n;
+                    if self.sent >= self.body.len() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                // It closed its input: a hook that does not read all
+                // of it has not failed for that.
+                Err(_) => {
+                    self.stdin = None;
+                    return;
+                }
+            }
+        }
+        if self.sent >= self.body.len() {
+            self.stdin = None;
+        }
+    }
 }
 
-/// A hook's answer, when it wrote JSON with a `result` ([`object`]):
-/// None when it did not.
-fn answer(name: &str, out: &[u8]) -> Option<HookResult> {
-    let o = object(out)?;
+/// Reads what `r` has now into `kept`, keeping the first `max` bytes
+/// (or the last, `tail`), `over` set where there were more; at most a
+/// few reads, so that the deadline is looked at again.
+fn drain(r: &mut impl Read, kept: &mut Vec<u8>, max: usize, tail: bool, over: &mut bool) -> Got {
+    let mut buf = [0u8; 8192];
+    for _ in 0..16 {
+        match r.read(&mut buf) {
+            Ok(0) => return Got::Ended,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > max {
+                    *over = true;
+                    if tail {
+                        kept.drain(..kept.len() - max);
+                    } else {
+                        kept.truncate(max);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Got::Later,
+            Err(_) => return Got::Ended,
+        }
+    }
+    Got::Later
+}
+
+/// A hook's answer, when it wrote JSON with a `result` ([`object`]; its
+/// last line too where `last`): None when it did not.
+fn answer(name: &str, out: &[u8], last: bool) -> Option<HookResult> {
+    let o = object(out, last)?;
     let result = o.get("result")?;
     let Some(verdict) = result.as_str().and_then(Verdict::parse) else {
         return Some(HookResult::failure(
@@ -277,28 +447,33 @@ fn answer(name: &str, out: &[u8]) -> Option<HookResult> {
             ),
         ));
     };
-    let findings = match o.get("findings") {
-        Some(Value::Array(a)) => a.iter().filter_map(finding).take(MAX_FINDINGS).collect(),
-        _ => Vec::new(),
-    };
     Some(HookResult {
         hook: name.to_string(),
         verdict,
         message: o.get("message").map(text).unwrap_or_default(),
-        findings,
+        output: String::new(),
+        findings: findings(&o),
         notes: notes(&o),
         failed: None,
     })
 }
 
-/// The JSON object a hook wrote: all it wrote, or what follows its log
-/// from the last line that starts with `{`.
-fn object(out: &[u8]) -> Option<Map<String, Value>> {
+/// The findings of a hook's answer.
+fn findings(o: &Map<String, Value>) -> Vec<Finding> {
+    match o.get("findings") {
+        Some(Value::Array(a)) => a.iter().filter_map(finding).take(MAX_FINDINGS).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The JSON object a hook wrote: all it wrote (trimmed), or, where
+/// `last`, its last line, after its log.
+fn object(out: &[u8], last: bool) -> Option<Map<String, Value>> {
     let out = String::from_utf8_lossy(out);
     let out = out.trim();
     let v: Value = serde_json::from_str(out).ok().or_else(|| {
-        let at = out.rfind("\n{")? + 1;
-        serde_json::from_str(&out[at..]).ok()
+        let line = out.rsplit('\n').next().filter(|_| last)?;
+        serde_json::from_str(line.trim()).ok()
     })?;
     match v {
         Value::Object(o) => Some(o),
@@ -376,7 +551,7 @@ pub async fn http(
     };
     match post(&to, body, egress).await {
         Ok((_, got)) => {
-            answer(name, &got).unwrap_or_else(|| fail("its answer has no result".into()))
+            answer(name, &got, true).unwrap_or_else(|| fail("its answer has no result".into()))
         }
         Err((_, why)) => fail(why),
     }
@@ -463,8 +638,9 @@ pub fn after_command(argv: &[String], timeout: Duration, event: &Value) -> Told 
     let mut body = event.to_string().into_bytes();
     body.push(b'\n');
     let ran = run_command(argv, timeout, body)?;
+    // Its result does nothing: its notes are kept however it exited.
     let answered =
-        object(&ran.stdout).filter(|o| o.contains_key("result") || o.contains_key("notes"));
+        object(&ran.stdout, true).filter(|o| o.contains_key("result") || o.contains_key("notes"));
     match answered {
         Some(o) => Ok(notes(&o)),
         None if ran.status.code() == Some(0) => Ok(Vec::new()),
@@ -495,7 +671,7 @@ pub async fn after_http(
     match post(&to, body, egress).await {
         Ok((status, got)) => (
             Some(status),
-            Ok(object(&got).map(|o| notes(&o)).unwrap_or_default()),
+            Ok(object(&got, true).map(|o| notes(&o)).unwrap_or_default()),
         ),
         Err((status, why)) => (status, Err(why)),
     }
@@ -520,50 +696,69 @@ fn unanswered(e: reqwest::Error, timeout: Duration) -> String {
     why
 }
 
-/// The built-in secret scanner as a hook: each file of `input` scanned
-/// within `limits`. Findings count as `verdict`; a file not read whole
-/// is a warning, each reason a note.
-pub fn scanner(name: &str, input: &HookInput, verdict: Verdict, limits: &Limits) -> HookResult {
-    let (mut findings, mut unread, mut files) = (Vec::new(), Vec::new(), 0);
-    for f in &input.files {
-        let label = if f.path.is_empty() { &f.name } else { &f.path };
-        let s = checks::scan_file(&f.read_path, label, limits);
-        files += s.files;
-        findings.extend(s.findings);
-        unread.extend(s.incomplete);
-    }
-    let message = match (findings.first(), &unread[..]) {
-        (Some(f), _) => {
+/// The built-in secret scanner as a hook: the files of `input` scanned
+/// as one, within `limits` and by `timeout`. Findings count as
+/// `verdict`, and so does a zip whose content could not be read (its
+/// form); a file not read whole for a limit is a warning, each reason a
+/// note. Past its time it failed, as a hook past its time does, what it
+/// found before still counting.
+pub fn scanner(
+    name: &str,
+    input: &HookInput,
+    verdict: Verdict,
+    limits: &Limits,
+    timeout: Duration,
+) -> HookResult {
+    let files: Vec<(&std::path::Path, &str)> = input
+        .files
+        .iter()
+        .map(|f| {
+            let label = if f.path.is_empty() { &f.name } else { &f.path };
+            (f.read_path.as_path(), label.as_str())
+        })
+        .collect();
+    let s = checks::scan_files(&files, limits, Some(Instant::now() + timeout));
+    let message = match (s.findings.first(), s.unreadable.first(), &s.incomplete[..]) {
+        (Some(f), ..) => {
             let line = f.line.map(|l| format!(", line {l}")).unwrap_or_default();
             let at = format!("a {} in {}{line}", f.rule, f.path);
-            match findings.len() {
+            match s.findings.len() {
                 1 => format!("Found {at}"),
                 n => format!("Found {n} secrets, the first {at}"),
             }
         }
-        (None, []) if files == 1 => "No secrets found in 1 file".to_string(),
-        (None, []) => format!("No secrets found in {files} files"),
-        (None, [why, ..]) => format!("Not every file could be scanned: {why}"),
+        (None, Some(why), _) => format!("Could not read what is in {why}"),
+        (None, None, []) if s.files == 1 => "No secrets found in 1 file".to_string(),
+        (None, None, []) => format!("No secrets found in {} files", s.files),
+        (None, None, [why, ..]) => format!("Not every file could be scanned: {why}"),
     };
+    let counts = |found: bool| if found { verdict } else { Verdict::Pass };
+    let limited = s.incomplete.len() > s.unreadable.len() && !s.late;
     let verdict = Verdict::heaviest([
-        if findings.is_empty() {
-            Verdict::Pass
-        } else {
-            verdict
-        },
-        if unread.is_empty() {
-            Verdict::Pass
-        } else {
+        counts(!s.findings.is_empty()),
+        counts(!s.unreadable.is_empty()),
+        if limited {
             Verdict::Warn
+        } else {
+            Verdict::Pass
         },
     ]);
+    let notes = s
+        .incomplete
+        .iter()
+        .map(|w| match s.unreadable.contains(w) {
+            true => format!("unreadable: {w}"),
+            false => format!("incomplete: {w}"),
+        })
+        .collect();
     HookResult {
         hook: name.to_string(),
         verdict,
         message,
-        findings,
-        notes: unread.iter().map(|w| format!("incomplete: {w}")).collect(),
-        failed: None,
+        output: String::new(),
+        findings: s.findings,
+        notes,
+        failed: s.late.then(|| format!("timed out after {}", secs(timeout))),
     }
 }
 
@@ -605,29 +800,69 @@ mod tests {
 
     /// A command that leaves a process holding its output open has no
     /// whole answer: a failure, never the pass its exit 0 would say.
+    /// Its pipes are closed then, and nothing of the server waits on
+    /// them: the process left holding them, given more input than a
+    /// pipe holds and reading none, finds its output closed.
     #[test]
     fn command_whose_output_stays_open_fails() {
         let r = sh("setsid sleep 30 & sleep 1; exit 0");
         assert_eq!(r.failed.as_deref(), Some("its output did not end"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("closed");
+        let held = r#"setsid sh -c 'trap "" PIPE; sleep 1
+            for i in $(seq 200); do echo x || { touch "$1"; exit 0; }; sleep 0.1; done' sh "$1" &
+            sleep 1; exit 0"#;
+        let argv = ["/bin/sh", "-c", held, "sh", &flag.display().to_string()].map(String::from);
+        let mut i = input();
+        // More than a pipe holds (64 KiB): its writer would wait.
+        i.files = (0..1000)
+            .map(|n| {
+                file(
+                    &format!("hello-{n}/{}", "x".repeat(80)),
+                    Path::new("/nonexistent"),
+                )
+            })
+            .collect();
+        assert!(serde_json::to_vec(&i).unwrap().len() > 128 << 10);
+        let t = Instant::now();
+        let r = command("held", &argv, Duration::from_secs(30), &i);
+        assert_eq!(r.failed.as_deref(), Some("its output did not end"));
+        assert!(
+            t.elapsed() < GRACE + Duration::from_secs(4),
+            "{:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        while !flag.exists() && t.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(flag.exists(), "its output is still read");
     }
 
+    /// What it wrote is kept for admins, apart from the reason a client
+    /// is told: it gave none.
     #[test]
     fn commands_answer_by_their_exit_code() {
         let r = sh("cat >/dev/null; echo looks fine");
         assert_eq!(r.failed, None);
         assert_eq!(
-            (r.verdict, r.message.as_str()),
-            (Verdict::Pass, "looks fine")
+            (r.verdict, r.message.as_str(), r.output.as_str()),
+            (Verdict::Pass, "", "looks fine")
         );
         let r = sh("cat >/dev/null; echo 'a licence not allowed' >&2; exit 1");
         assert_eq!(r.failed, None);
         assert_eq!(
-            (r.verdict, r.message.as_str()),
-            (Verdict::Reject, "a licence not allowed")
+            (r.verdict, r.message.as_str(), r.output.as_str()),
+            (Verdict::Reject, "", "a licence not allowed")
         );
+        assert_eq!(r.told(Verdict::Reject), "check refused it");
+        assert_eq!(r.detail(), "check refused it: a licence not allowed");
         // Anything else is a failure, said with the end of stderr.
         let r = sh("echo 'no database' >&2; exit 3");
         assert_eq!(r.failed.as_deref(), Some("exited with 3: no database"));
+        assert_eq!(r.told(Verdict::Reject), "check failed");
+        assert_eq!(r.detail(), "check failed: exited with 3: no database");
         let r = sh("kill -9 $$");
         assert_eq!(r.failed.as_deref(), Some("killed by signal 9"));
         let r = command(
@@ -648,9 +883,7 @@ mod tests {
     #[test]
     fn commands_answer_in_json() {
         let r = sh(
-            r#"cat >/dev/null; echo checking; echo '{"result": "warn", "message": "an old dependency",
-            "findings": [{"path": "a.txt", "line": 3, "rule": "cve", "message": "CVE-1"}, "plain", 7],
-            "notes": "see the report"}'"#,
+            r#"cat >/dev/null; echo checking; echo '{"result": "warn", "message": "an old dependency", "findings": [{"path": "a.txt", "line": 3, "rule": "cve", "message": "CVE-1"}, "plain", 7], "notes": "see the report"}'"#,
         );
         assert_eq!(r.failed, None);
         assert_eq!(
@@ -669,9 +902,39 @@ mod tests {
             }
         );
         assert_eq!(r.findings[1].preview, "plain");
-        // Its JSON is its answer, whatever its exit code.
-        let r = sh(r#"echo '{"result": "quarantine"}'; exit 1"#);
-        assert_eq!((r.verdict, r.failed), (Verdict::Quarantine, None));
+        // All of its stdout, over lines.
+        let r = sh("echo '{\"result\":\n \"quarantine\", \"message\": \"held\"}'");
+        assert_eq!((r.verdict, &r.failed), (Verdict::Quarantine, &None));
+        assert_eq!(r.told(Verdict::Reject), "check: held");
+        // Exiting with 1 it rejects, whatever its JSON says: a log that
+        // echoes what it was given gives no lighter verdict.
+        for script in [
+            r#"echo '{"result": "pass"}'; exit 1"#,
+            r#"echo '{"result": "quarantine"}'; exit 1"#,
+            r#"echo checking; echo '{"result": "pass"}'; exit 1"#,
+        ] {
+            let r = sh(script);
+            assert_eq!((r.verdict, &r.failed), (Verdict::Reject, &None), "{script}");
+            assert_eq!(r.told(Verdict::Reject), "check refused it", "{script}");
+        }
+        // Its JSON, all its stdout, says why.
+        let r = sh(
+            r#"echo '{"result": "pass", "message": "a licence not allowed", "notes": "n"}'; exit 1"#,
+        );
+        assert_eq!(r.verdict, Verdict::Reject);
+        assert_eq!(
+            r.told(Verdict::Reject),
+            "check refused it: a licence not allowed"
+        );
+        assert_eq!(r.notes, ["n"]);
+        // Its last line is its answer only where it exited with 0.
+        let r = sh(
+            r#"echo '{"result": "pass", "message": "no"}' >&2; echo checking; echo '{"result": "warn"}'"#,
+        );
+        assert_eq!((r.verdict, r.failed), (Verdict::Warn, None));
+        // Any other end is a failure, whatever its JSON.
+        let r = sh(r#"echo '{"result": "reject"}'; exit 2"#);
+        assert_eq!(r.failed.as_deref(), Some("exited with 2"));
         let r = sh(r#"echo '{"result": "maybe"}'"#);
         assert_eq!(
             r.failed.as_deref(),
@@ -897,6 +1160,9 @@ mod tests {
         let mut i = input();
         i.files = vec![file("hello-1.0.0.txt", &clean)];
         let lim = Limits::default();
+        let t = Duration::from_secs(600);
+        let scanner =
+            |name: &str, i: &HookInput, v: Verdict, lim: &Limits| scanner(name, i, v, lim, t);
         let r = scanner("secrets", &i, Verdict::Quarantine, &lim);
         assert_eq!(
             (r.verdict, r.message.as_str()),
@@ -924,6 +1190,35 @@ mod tests {
         let why = "hello-1.0.0.txt: larger than 3 bytes: only its start read";
         assert_eq!(r.message, format!("Not every file could be scanned: {why}"));
         assert_eq!(r.notes, [format!("incomplete: {why}")]);
+
+        // A zip it cannot read counts as a finding does, naming it.
+        let jar = dir.path().join("jar");
+        let mut z = pkgpod_base::zip::make(&[("a.class", b"hello", false)]);
+        // Its member's method, in the local header and the directory.
+        for at in [8, z.len() - 22 - 46 - 7 + 10] {
+            z[at] = 14;
+        }
+        std::fs::write(&jar, &z).unwrap();
+        i.files = vec![file("acme.jar", &jar)];
+        let r = scanner("secrets", &i, Verdict::Quarantine, &lim);
+        assert_eq!(r.verdict, Verdict::Quarantine);
+        let why = "acme.jar!a.class: compression method 14: not read";
+        assert_eq!(r.message, format!("Could not read what is in {why}"));
+        assert_eq!(r.notes, [format!("unreadable: {why}")]);
+        assert_eq!(
+            r.told(Verdict::Reject),
+            format!("secrets: Could not read what is in {why}")
+        );
+        let r = scanner("secrets", &i, Verdict::Warn, &lim);
+        assert_eq!(r.verdict, Verdict::Warn);
+
+        // Past its time it failed, as a hook does; what it found before
+        // still counts.
+        i.files = vec![file("acme/.env", &leaky(dir.path()))];
+        let r = super::scanner("secrets", &i, Verdict::Quarantine, &lim, Duration::ZERO);
+        assert_eq!(r.failed.as_deref(), Some("timed out after 0 s"));
+        assert_eq!(r.verdict_or(Verdict::Pass), Verdict::Pass);
+        assert_eq!(r.told(Verdict::Reject), "secrets failed");
     }
 
     /// `run` takes each kind where it runs.

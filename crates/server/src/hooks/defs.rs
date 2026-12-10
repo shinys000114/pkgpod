@@ -5,7 +5,9 @@
 //! long it may take. Repositories pick the ones they run by name
 //! (`hooks_before`; `hooks_after`). An HTTP hook's secret is kept as a
 //! webhook's is and never shown back: [`HookDef::has_secret`] says
-//! whether it has one. A hook a repository runs is not removed.
+//! whether it has one. A hook a repository runs is not removed. An HTTP
+//! hook is added only where the server has a `console_url`, the
+//! address it downloads files from ([`super::gate::NO_CONSOLE_URL`]).
 
 use std::time::Duration;
 
@@ -241,6 +243,10 @@ pub fn create(app: &App, mut d: HookDef) -> Result<HookDef> {
         check_argv(a)?;
     }
     let url = d.url.as_deref().map(check_url).transpose()?;
+    // It could not download what it checks.
+    if kind == "http" {
+        super::gate::http_hooks_reach(app)?;
+    }
     let timeout = d.timeout_secs.unwrap_or(TIMEOUT);
     check_timeout(timeout)?;
     let secret = match kind {
