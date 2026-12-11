@@ -697,12 +697,21 @@ fn unanswered(e: reqwest::Error, timeout: Duration) -> String {
     why
 }
 
+/// What the scanner reads of an upload apart from its files as one:
+/// files read alone, each within limits of its own as a file uploaded
+/// alone is (an image's layers; by their place in the upload's files),
+/// and what it does not read, each with why (a foreign layer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Apart {
+    pub alone: Vec<usize>,
+    pub unread: Vec<String>,
+}
+
 /// The built-in secret scanner as a hook: the files of `input` scanned
 /// as one, within `limits` and by `timeout`. Findings count as
 /// `verdict`, and so does a zip whose content could not be read (its
-/// form); a file not read whole for a limit is a warning, each reason a
-/// note. Past its time it failed, as a hook past its time does, what it
-/// found before still counting.
+/// form); a file not read whole for a limit, or by its time, is a
+/// warning, each reason a note, what it found before still counting.
 pub fn scanner(
     name: &str,
     input: &HookInput,
@@ -710,15 +719,40 @@ pub fn scanner(
     limits: &Limits,
     timeout: Duration,
 ) -> HookResult {
-    let files: Vec<(&std::path::Path, &str)> = input
-        .files
-        .iter()
-        .map(|f| {
-            let label = if f.path.is_empty() { &f.name } else { &f.path };
-            (f.read_path.as_path(), label.as_str())
-        })
-        .collect();
-    let s = checks::scan_files(&files, limits, Some(Instant::now() + timeout));
+    scan_upload(name, input, &Apart::default(), verdict, limits, timeout)
+}
+
+/// [`scanner`] of an upload some of whose files are read apart
+/// ([`Apart`]): those read alone after the rest, all by the same time.
+/// A file not read is a warning, as one not read whole is.
+pub fn scan_upload(
+    name: &str,
+    input: &HookInput,
+    apart: &Apart,
+    verdict: Verdict,
+    limits: &Limits,
+    timeout: Duration,
+) -> HookResult {
+    let deadline = Some(Instant::now() + timeout);
+    let (mut together, mut alone) = (Vec::new(), Vec::new());
+    for (i, f) in input.files.iter().enumerate() {
+        let label = if f.path.is_empty() { &f.name } else { &f.path };
+        let file = (f.read_path.as_path(), label.as_str());
+        match apart.alone.contains(&i) {
+            true => alone.push(file),
+            false => together.push(file),
+        }
+    }
+    let mut s = checks::scan_files(&together, limits, deadline);
+    for file in alone {
+        if s.late {
+            break;
+        }
+        s.merge(checks::scan_files(&[file], limits, deadline));
+    }
+    for why in &apart.unread {
+        s.note(why.clone());
+    }
     let message = match (s.findings.first(), s.unreadable.first(), &s.incomplete[..]) {
         (Some(f), ..) => {
             let line = f.line.map(|l| format!(", line {l}")).unwrap_or_default();
@@ -734,7 +768,7 @@ pub fn scanner(
         (None, None, [why, ..]) => format!("Not every file could be scanned: {why}"),
     };
     let counts = |found: bool| if found { verdict } else { Verdict::Pass };
-    let limited = s.incomplete.len() > s.unreadable.len() && !s.late;
+    let limited = s.incomplete.len() > s.unreadable.len();
     let verdict = Verdict::heaviest([
         counts(!s.findings.is_empty()),
         counts(!s.unreadable.is_empty()),
@@ -759,7 +793,7 @@ pub fn scanner(
         output: String::new(),
         findings: s.findings,
         notes,
-        failed: s.late.then(|| format!("timed out after {}", secs(timeout))),
+        failed: None,
     }
 }
 
@@ -1216,13 +1250,95 @@ mod tests {
         let r = scanner("secrets", &i, Verdict::Warn, &lim);
         assert_eq!(r.verdict, Verdict::Warn);
 
-        // Past its time it failed, as a hook does; what it found before
-        // still counts.
+        // Past its time it is a warning, as a limit is: never a failure
+        // that rejects; what it found before still counts.
         i.files = vec![file("acme/.env", &leaky(dir.path()))];
         let r = super::scanner("secrets", &i, Verdict::Quarantine, &lim, Duration::ZERO);
-        assert_eq!(r.failed.as_deref(), Some("timed out after 0 s"));
-        assert_eq!(r.verdict_or(Verdict::Pass), Verdict::Pass);
-        assert_eq!(r.told(Verdict::Reject), "secrets failed");
+        assert_eq!((r.verdict, r.failed.as_deref()), (Verdict::Warn, None));
+        assert_eq!(
+            r.message,
+            "Not every file could be scanned: past its time: stopped there"
+        );
+        assert_eq!(r.verdict_or(Verdict::Reject), Verdict::Warn);
+    }
+
+    /// Files read apart: each read alone within limits of its own (an
+    /// image's layers: a large one does not keep the next from being
+    /// read), after the rest as one; one not read is a warning, named.
+    #[test]
+    fn the_scanner_reads_layers_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gz = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut e, data).unwrap();
+            e.finish().unwrap()
+        };
+        let big = dir.path().join("big");
+        std::fs::write(&big, gz(&[b'x'; 6000])).unwrap();
+        let leak = dir.path().join("leak");
+        let text = std::fs::read(leaky(dir.path())).unwrap();
+        std::fs::write(&leak, gz(&text)).unwrap();
+        let clean = dir.path().join("clean");
+        std::fs::write(&clean, "{}").unwrap();
+        let mut i = input();
+        let m = "img/_manifests/sha256:aa";
+        i.files = vec![
+            file(m, &clean),
+            file(&format!("{m}!sha256:bb"), &big),
+            file(&format!("{m}!sha256:cc"), &leak),
+        ];
+        let lim = Limits {
+            unpacked: 4096,
+            ..Limits::default()
+        };
+        let t = Duration::from_secs(600);
+        // As one, the first layer's bytes leave none for the second.
+        let r = scanner("secrets", &i, Verdict::Quarantine, &lim, t);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.findings.is_empty());
+        let apart = Apart {
+            alone: vec![1, 2],
+            unread: vec![format!(
+                "{m}!sha256:dd: a foreign layer, kept elsewhere: not read"
+            )],
+        };
+        let r = scan_upload("secrets", &i, &apart, Verdict::Quarantine, &lim, t);
+        assert_eq!(r.verdict, Verdict::Quarantine);
+        assert_eq!(
+            r.message,
+            format!("Found a github-token in {m}!sha256:cc, line 1")
+        );
+        assert_eq!(
+            r.notes,
+            [
+                "incomplete: more than 4096 bytes unpacked: stopped there".to_string(),
+                format!("incomplete: {m}!sha256:dd: a foreign layer, kept elsewhere: not read"),
+            ]
+        );
+        // Nothing found: what it did not read is a warning, named.
+        i.files.truncate(2);
+        let r = scan_upload("secrets", &i, &apart, Verdict::Quarantine, &lim, t);
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert!(
+            r.message.starts_with("Not every file could be scanned: "),
+            "{}",
+            r.message
+        );
+        let r = scan_upload(
+            "secrets",
+            &i,
+            &apart,
+            Verdict::Quarantine,
+            &Limits::default(),
+            t,
+        );
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(
+            r.message,
+            format!(
+                "Not every file could be scanned: {m}!sha256:dd: a foreign layer, kept elsewhere: not read"
+            )
+        );
     }
 
     /// `run` takes each kind where it runs.

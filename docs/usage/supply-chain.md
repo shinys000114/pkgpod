@@ -53,10 +53,11 @@ pkgpod repo set js scan_verdict=reject hooks_before=lint
 ### The secret scanner
 
 The built-in scanner opens deb, RPM, Alpine, tar, zip, wheel, gem,
-crate and conda packages (the files of one upload together within
-1 GiB unpacked, 100 000 entries and 32 MiB a file, past which it warns
-rather than reading on, and within 600 seconds, past which it failed
-as a hook past its time does) and looks for pkgpod tokens, the tokens of common code hosts, package
+crate and conda packages and the layers of OCI images (the files of one
+upload together within 1 GiB unpacked, 100 000 entries and 32 MiB a
+file, each image layer within those on its own, and all within 600
+seconds; past any of them it warns rather than reading on) and looks
+for pkgpod tokens, the tokens of common code hosts, package
 registries, chat and cloud services by their shapes (checking their
 checksums where they have one), private keys, and the secrets in
 `.npmrc`, `.pypirc` and `.netrc` files. What it finds is named by the
@@ -402,9 +403,10 @@ and `/tokens/<id>` (`DELETE`).
 
 The checks before publishing see new uploads only. `pkgpod repo scan
 REPO` reads every file of every version a hosted repository keeps for
-secrets, as the scanner reads an upload, changes nothing, and ends its
-log with the `pkgpod redact` commands for what it found, for a
-repository admin to run after a look
+secrets, as the scanner reads an upload (an OCI image's configs and
+layers too, each named by its sha256 in the commands), changes nothing,
+and ends its log with the `pkgpod redact` commands for what it found,
+for a repository admin to run after a look
 ([Jobs: syncs and imports](README.md#jobs-syncs-and-imports)):
 
 ```sh

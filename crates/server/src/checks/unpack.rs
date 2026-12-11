@@ -100,6 +100,39 @@ impl Scan {
     pub fn complete(&self) -> bool {
         self.incomplete.is_empty()
     }
+
+    /// Adds what `other`, a scan of other files, found and did not
+    /// read, as far as one scan tells.
+    pub fn merge(&mut self, other: Scan) {
+        let room = MAX_FINDINGS.saturating_sub(self.findings.len());
+        let over = other.findings.len() > room;
+        self.findings.extend(other.findings.into_iter().take(room));
+        if over {
+            self.note(format!("more than {MAX_FINDINGS} findings: stopped there"));
+        }
+        for why in other.unreadable {
+            if self.unreadable.len() < MAX_NOTES {
+                self.unreadable.push(why);
+            }
+        }
+        for why in other.incomplete {
+            self.note(why);
+        }
+        self.late |= other.late;
+        self.files += other.files;
+        self.entries += other.entries;
+        self.unpacked += other.unpacked;
+    }
+
+    /// Notes `why` it did not see everything, as far as it tells.
+    pub fn note(&mut self, why: String) {
+        let n = &mut self.incomplete;
+        if n.len() < MAX_NOTES {
+            n.push(why);
+        } else if n.len() == MAX_NOTES {
+            n.push("more not told".into());
+        }
+    }
 }
 
 /// Bytes read to tell what a file is: a tar's magic is at 257.
@@ -315,12 +348,7 @@ impl<'a> Walk<'a> {
     }
 
     fn note(&mut self, why: String) {
-        let n = &mut self.scan.incomplete;
-        if n.len() < MAX_NOTES {
-            n.push(why);
-        } else if n.len() == MAX_NOTES {
-            n.push("more not told".into());
-        }
+        self.scan.note(why);
     }
 
     /// Stops the scan, saying why.

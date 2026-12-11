@@ -13,9 +13,12 @@
 //! A file is read once, whatever paths and versions it is at: under its
 //! path in the newest version that has it (a file of no longer the
 //! current version as `@<n>/<path>`); one redacted already is not read
-//! again. A tree that versions share is walked once. It is shown whole
-//! only to the repository's admins: the values' first characters are
-//! in it ([`super::whole_to`]).
+//! again. A tree that versions share is walked once. An OCI image's
+//! configs and layers are read as files in the first manifest that
+//! names them (`<manifest path>!sha256:<hex>`, as the publish gate
+//! reads them), redacted by their sha256; a foreign layer is told as
+//! not read. It is shown whole only to the repository's admins: the
+//! values' first characters are in it ([`super::whole_to`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -186,6 +189,18 @@ fn located(
     Ok(out)
 }
 
+/// The config and layers the OCI manifest stored as `sha` names; none
+/// of an index, or where it cannot be read.
+fn named_in(store: &pkgpod_base::store::Store, sha: &Digest) -> Vec<pkgpod_oci::Named> {
+    let path = store.path(sha);
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() <= pkgpod_oci::MAX_MANIFEST as u64 => std::fs::read(&path)
+            .map(|b| pkgpod_oci::named_blobs(&b))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// Scans every version `r` keeps with `limits`, logging as it goes:
 /// what it found. Stops, with an error, once `cancel` is set.
 pub fn run(
@@ -231,6 +246,30 @@ pub fn run(
             }
         })
         .map_err(|e| format!("reading version {}: {e}", v.seq))?;
+    }
+    // An image's configs and layers, each once, and the manifests that
+    // name each (for where it is).
+    let mut namers: HashMap<Digest, Vec<Digest>> = HashMap::new();
+    if r.format == "oci" {
+        for (path, m, _) in blobs.clone() {
+            for n in named_in(&store, &m) {
+                let by = namers.entry(n.digest).or_default();
+                if !by.contains(&m) {
+                    by.push(m);
+                }
+                if !seen.insert(n.digest) {
+                    continue;
+                }
+                let at = pkgpod_oci::blob_label(&path, &n.digest);
+                match n.unread {
+                    Some(why) => {
+                        log(&format!("{at}: {why}"));
+                        out.incomplete.push(format!("{at}: {why}"));
+                    }
+                    None => blobs.push((at, n.digest, false)),
+                }
+            }
+        }
     }
     log(&format!(
         "scanning {} of {}: {} file(s)",
@@ -285,8 +324,12 @@ pub fn run(
         }
         found.push((*sha, these));
     }
-    // Where each file with a secret is: every path, in every version.
-    let want: HashSet<Digest> = found.iter().map(|(sha, _)| *sha).collect();
+    // Where each file with a secret is: every path, in every version (a
+    // blob a manifest names: in each manifest that names it).
+    let mut want: HashSet<Digest> = found.iter().map(|(sha, _)| *sha).collect();
+    for (sha, _) in &found {
+        want.extend(namers.get(sha).into_iter().flatten().copied());
+    }
     let mut places: HashMap<Digest, BTreeMap<String, Vec<i64>>> = HashMap::new();
     if !want.is_empty() {
         let mut memo = HashMap::new();
@@ -304,9 +347,14 @@ pub fn run(
         log("where the files with secrets are:");
     }
     for (sha, these) in found {
-        let at: Vec<Place> = places
-            .remove(&sha)
-            .unwrap_or_default()
+        let mut here = places.get(&sha).cloned().unwrap_or_default();
+        for m in namers.get(&sha).into_iter().flatten() {
+            for (path, versions) in places.get(m).into_iter().flatten() {
+                let at = pkgpod_oci::blob_label(path, &sha);
+                here.entry(at).or_default().extend(versions);
+            }
+        }
+        let at: Vec<Place> = here
             .into_iter()
             .map(|(path, versions)| Place { path, versions })
             .collect();
@@ -645,5 +693,94 @@ mod tests {
             &|_| {},
         );
         assert_eq!(e, Err("cancelled".to_string()));
+    }
+
+    /// Of an OCI repository, a scan reads each image's config and
+    /// layers once, as files in the manifest that names them first,
+    /// redacted by their sha256, and says where they are: in each
+    /// manifest that names them (each version once, a layer a manifest
+    /// lists twice too). A foreign layer is told as not read.
+    #[test]
+    fn repo_scan_reads_oci_layers() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "img".into(),
+            format: "oci".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let pair = aws_pair();
+        let r = app.engine.repo("img").unwrap();
+        let (layer, foreign) = (Digest::of(pair.as_bytes()), Digest::of(b"elsewhere"));
+        let mut manifests = Vec::new();
+        app.engine
+            .change(&r, "test", |cx, e| {
+                let (cfg, _) = cx.store.put_bytes(b"{}")?;
+                cx.store.put_bytes(pair.as_bytes())?;
+                for (tag, extra) in [("1.0", 1), ("1.1", 2)] {
+                    let body = format!(
+                        r#"{{"schemaVersion":2,"mediaType":"{}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:{}","size":{extra}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:{l}","size":1}},{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:{l}","size":1}},{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:{}","size":1,"urls":["https://example.org/x"]}}]}}"#,
+                        pkgpod_oci::OCI_MANIFEST,
+                        cfg.hex(),
+                        foreign.hex(),
+                        l = layer.hex()
+                    );
+                    let p = pkgpod_oci::parse_manifest(body.as_bytes(), None).unwrap();
+                    let (m, size) = cx.store.put_bytes(body.as_bytes())?;
+                    let at = pkgpod_oci::manifest_path("app", &m);
+                    e.put(&at, Entry::blob(m, size, p.meta()))?;
+                    e.put(
+                        &pkgpod_oci::tag_path("app", tag),
+                        Entry::Ref { target: at.clone() },
+                    )?;
+                    manifests.push(at);
+                }
+                Ok("push".to_string())
+            })
+            .unwrap();
+        manifests.sort();
+        let r = app.engine.repo("img").unwrap();
+        let v = r.current.unwrap();
+        let lines = std::sync::Mutex::new(Vec::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let rep = run(&app, &r, &Limits::default(), &AtomicBool::new(false), &log).unwrap();
+        // Two manifests, the config and the layer once.
+        assert_eq!(rep.files, 4, "{rep:?}");
+        assert_eq!(rep.findings.len(), 1, "{:?}", rep.findings);
+        let f = &rep.findings[0];
+        let label = |m: &str| pkgpod_oci::blob_label(m, &layer);
+        assert_eq!(f.file, format!("sha256:{}", layer.hex()));
+        assert!(manifests.iter().any(|m| f.path == label(m)), "{}", f.path);
+        let at: Vec<Place> = manifests
+            .iter()
+            .map(|m| Place {
+                path: label(m),
+                versions: vec![v],
+            })
+            .collect();
+        assert_eq!(f.at, at);
+        assert_eq!(
+            rep.commands,
+            [redact_command("img", &f.file, &[f.rule.as_str()])]
+        );
+        let unread = "a foreign layer, kept elsewhere: not read";
+        assert_eq!(rep.incomplete.len(), 1, "{:?}", rep.incomplete);
+        assert!(rep.incomplete[0].ends_with(&format!("!sha256:{}: {unread}", foreign.hex())));
+        // Redacted, it is not read again.
+        app.engine.redact(r.id, &layer, "a key", "admin").unwrap();
+        let rep = run(
+            &app,
+            &r,
+            &Limits::default(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+        assert!(rep.findings.is_empty());
+        assert_eq!(rep.redacted, std::slice::from_ref(&f.path));
     }
 }

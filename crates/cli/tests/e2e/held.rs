@@ -800,3 +800,76 @@ fn an_oci_push_over_an_immutable_tag_is_refused_not_held() {
         Some(1)
     );
 }
+
+/// The scanner reads an OCI image's layers, each within limits of its
+/// own. A push by tag of an image whose layer (a tar.gz) holds a secret
+/// is refused, as the repository says (`scan_verdict=reject`), the
+/// finding named by the manifest's path, the layer's digest and the
+/// file in it. An image whose layer holds a file larger than the
+/// scanner reads (32 MiB) is taken with a warning, as an over-limit
+/// file is; so is one with a foreign layer, which is not here to read.
+#[test]
+fn oci_layers_are_scanned() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let sha = |b: &[u8]| format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b).sha256);
+    let gz_layers = |m: String| m.replace("layer.v1.tar\"", "layer.v1.tar+gzip\"");
+    let cfg = reg.blob("img/app", b"{}");
+
+    let dir = s.dir.path().join("leaky");
+    std::fs::create_dir_all(dir.join("etc/acme")).unwrap();
+    std::fs::write(dir.join("etc/acme/settings.yml"), secret_text()).unwrap();
+    let leaky = crate::formats::tar_gz(&dir, &["etc"]);
+    let base = reg.blob("img/app", b"hello base layer");
+    let l = reg.blob("img/app", &leaky);
+    let m = gz_layers(image_manifest(
+        &cfg,
+        &[(&base, 16), (&l, leaky.len())],
+        None,
+    ));
+    let (st, body) = reg.manifest("img/app", "1.0", OCI_M, &m);
+    assert_eq!(st, 409, "{body}");
+    let at = format!(
+        "app/_manifests/{}!{l}!etc/acme/settings.yml, line 2",
+        sha(m.as_bytes())
+    );
+    assert!(
+        body.contains("rejected by the checks: secrets refused it: Found a gitlab-token in ")
+            && body.contains(&at),
+        "{body}"
+    );
+    assert_eq!(reg.status(M::GET, "/v2/img/app/manifests/1.0"), 404);
+
+    let dir = s.dir.path().join("big");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("zeros.bin"), vec![0u8; 33 << 20]).unwrap();
+    let big = crate::formats::tar_gz(&dir, &["zeros.bin"]);
+    let l = reg.blob("img/app", &big);
+    let m = gz_layers(image_manifest(&cfg, &[(&l, big.len())], None));
+    let (st, body) = reg.manifest("img/app", "2.0", OCI_M, &m);
+    assert_eq!(st, 201, "{body}");
+    let warned = audited_rows(&s, "img", "upload warned");
+    let why = format!(
+        "app/_manifests/{}!{l}!zeros.bin: larger than 32 MiB: only its start read",
+        sha(m.as_bytes())
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(&why), "{warned:?}");
+    assert_eq!(reg.status(M::GET, "/v2/img/app/manifests/2.0"), 200);
+
+    let elsewhere = sha(b"a layer kept elsewhere");
+    let m = image_manifest(&cfg, &[(&elsewhere, 22)], None).replace(
+        &format!(r#""digest":"{elsewhere}","size":22"#),
+        &format!(r#""digest":"{elsewhere}","size":22,"urls":["https://example.org/l"]"#),
+    );
+    let (st, body) = reg.manifest("img/app", "3.0", OCI_M, &m);
+    assert_eq!(st, 201, "{body}");
+    let warned = audited_rows(&s, "img", "upload warned");
+    let why = format!(
+        "app/_manifests/{}!{elsewhere}: a foreign layer, kept elsewhere: not read",
+        sha(m.as_bytes())
+    );
+    assert!(warned.iter().any(|w| w.contains(&why)), "{warned:?}");
+}

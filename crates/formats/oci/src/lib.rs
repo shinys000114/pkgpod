@@ -20,7 +20,8 @@
 //! Where a repository checks uploads ([`pkgpod_engine::gate`]), a push
 //! by tag is checked as the image the tag names, and one by digest alone
 //! is not ([`Format::gate_input`]): a client pushes an index's children
-//! by digest before the index by its tag.
+//! by digest before the index by its tag. The checks read its manifests,
+//! and the configs and layers they name ([`named_blobs`]).
 
 pub mod protocol;
 
@@ -40,9 +41,14 @@ pub struct Oci;
 
 pub const MANIFESTS: &str = "_manifests";
 pub const TAGS: &str = "_tags";
-/// Where the gate is told an image's config is
-/// (`<image>/_blobs/sha256:<hex>`): no path of the tree.
-pub const BLOBS: &str = "_blobs";
+
+/// In the meta of a file the gate is given ([`Format::gate_input`]):
+/// the scanner reads it within limits of its own, as a file uploaded
+/// alone (an image's layer).
+pub const GATE_ALONE: &str = "alone";
+/// In the meta of a file the gate is given: why it is not read (a
+/// foreign layer, an encrypted one). No hook is given it.
+pub const GATE_UNREAD: &str = "unread";
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -297,6 +303,98 @@ pub fn parse_manifest(body: &[u8], content_type: Option<&str>) -> Result<Parsed>
         }
     }
     Ok(p)
+}
+
+/// A blob an image manifest names, its config or a layer, as the checks
+/// read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub digest: Digest,
+    pub media_type: String,
+    /// A layer, not the config.
+    pub layer: bool,
+    /// Why it is not read: a foreign layer (it has `urls`, kept
+    /// elsewhere), an encrypted one. Any other is read by its bytes,
+    /// whatever its media type says.
+    pub unread: Option<&'static str>,
+}
+
+/// The config and layers an image manifest's `body` names, in its
+/// order: none of an index, or of what is not a manifest.
+pub fn named_blobs(body: &[u8]) -> Vec<Named> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let one = |d: &Value, layer: bool| -> Option<Named> {
+        let digest = parse_digest(d.get("digest")?.as_str()?).ok()?;
+        let media_type = d.get("mediaType").and_then(Value::as_str).unwrap_or("");
+        let foreign = d
+            .get("urls")
+            .is_some_and(|u| u.as_array().is_some_and(|a| !a.is_empty()));
+        let unread = if foreign {
+            Some("a foreign layer, kept elsewhere: not read")
+        } else if media_type.contains("+encrypted") {
+            Some("an encrypted layer: not read")
+        } else {
+            None
+        };
+        Some(Named {
+            digest,
+            media_type: media_type.to_string(),
+            layer,
+            unread,
+        })
+    };
+    let mut out: Vec<Named> = v
+        .get("config")
+        .and_then(|c| one(c, false))
+        .into_iter()
+        .collect();
+    for l in v
+        .get("layers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        out.extend(one(l, true));
+    }
+    out
+}
+
+/// The config and layers manifest `manifest` (an entry of the tree)
+/// names, read from its body in `store`; where that cannot be read,
+/// those its metadata keeps (with no media types).
+pub fn named_by(store: &Store, manifest: &Entry) -> Vec<Named> {
+    let Entry::Blob { sha256, size, meta } = manifest else {
+        return Vec::new();
+    };
+    let p = Parsed::from_meta(meta);
+    if p.is_index() {
+        return Vec::new();
+    }
+    if *size <= MAX_MANIFEST as u64
+        && let Ok(body) = std::fs::read(store.path(sha256))
+    {
+        return named_blobs(&body);
+    }
+    let named = |(i, d): (usize, &Digest)| Named {
+        digest: *d,
+        media_type: String::new(),
+        layer: i > 0,
+        unread: None,
+    };
+    let mut out: Vec<Named> = p.blobs.iter().enumerate().map(named).collect();
+    out.extend(p.foreign.iter().map(|d| Named {
+        unread: Some("a foreign layer, kept elsewhere: not read"),
+        ..named((1, d))
+    }));
+    out
+}
+
+/// Where the checks name blob `d` of the manifest at `manifest_path`:
+/// as a file in it, `<image>/_manifests/sha256:<hex>!sha256:<hex>`.
+pub fn blob_label(manifest_path: &str, d: &Digest) -> String {
+    format!("{manifest_path}!sha256:{}", d.hex())
 }
 
 /// Images of a tree and, for each, its manifests (digest -> parsed) and
@@ -583,10 +681,13 @@ impl Format for Oci {
     /// A push by digest alone is not checked: it names nothing a client
     /// pulls by a tag (an index's children go first, so). A push by tag
     /// is, as the image the tag names in `root`: its manifest, an index's
-    /// children, and their configs (each at `<image>/_blobs/sha256:<hex>`,
-    /// read alone; layers are not read). Held, it keeps the manifests of
-    /// that image no other tag reaches, which a digest push put before
-    /// it and `prune` may take before it is released.
+    /// children, and the configs and layers they name, each once, as a
+    /// file in the manifest that names it first ([`blob_label`]; no path
+    /// of the tree). A layer is read within limits of its own
+    /// ([`GATE_ALONE`]); one not read ([`Named::unread`], or not in the
+    /// store) is told with why ([`GATE_UNREAD`]). Held, it keeps the
+    /// manifests of that image no other tag reaches, which a digest push
+    /// put before it and `prune` may take before it is released.
     fn gate_input(
         &self,
         store: &Store,
@@ -597,6 +698,7 @@ impl Format for Oci {
         let own: BTreeSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
         let mut input = GateInput::default();
         let mut seen = BTreeSet::new();
+        let mut blobs_seen = BTreeSet::new();
         let mut served: BTreeMap<&str, BTreeSet<Digest>> = BTreeMap::new();
         for c in changes {
             let (Some(Entry::Ref { target }), Some((image, TAGS, _))) =
@@ -622,27 +724,38 @@ impl Format for Oci {
                 let p = Parsed::from_meta(meta);
                 todo.extend(p.children.iter().rev().map(|d| manifest_path(image, d)));
                 let d = split_path(&path).and_then(|(_, _, n)| parse_digest(n).ok());
+                let named = named_by(store, &e);
                 let put = Change {
                     path,
                     old: None,
-                    new: Some(e.clone()),
+                    new: Some(e),
                 };
                 if !own.contains(put.path.as_str())
                     && d.is_some_and(|d| !served.get(image).is_some_and(|s| s.contains(&d)))
                 {
                     input.keep.push(put.clone());
                 }
+                let at = put.path.clone();
                 input.files.push(put);
-                if let Some(cfg) = p.blobs.first().filter(|_| !p.is_index()) {
-                    let at = format!("{image}/{BLOBS}/sha256:{}", cfg.hex());
-                    if seen.insert(at.clone()) {
-                        let size = std::fs::metadata(store.path(cfg)).map_or(0, |m| m.len());
-                        input.files.push(Change {
-                            path: at,
-                            old: None,
-                            new: Some(Entry::blob(*cfg, size, Value::Null)),
-                        });
+                for n in named {
+                    if !blobs_seen.insert(n.digest) {
+                        continue;
                     }
+                    let size = std::fs::metadata(store.path(&n.digest))
+                        .ok()
+                        .map(|m| m.len());
+                    let mut meta = json!({"mediaType": n.media_type});
+                    match (n.unread, size) {
+                        (Some(why), _) => meta[GATE_UNREAD] = json!(why),
+                        (None, None) => meta[GATE_UNREAD] = json!("not stored here: not read"),
+                        (None, Some(_)) if n.layer => meta[GATE_ALONE] = json!(true),
+                        (None, Some(_)) => {}
+                    }
+                    input.files.push(Change {
+                        path: blob_label(&at, &n.digest),
+                        old: None,
+                        new: Some(Entry::blob(n.digest, size.unwrap_or(0), meta)),
+                    });
                 }
             }
         }
@@ -714,6 +827,55 @@ mod tests {
         assert!(parse_digest(&h).is_err());
         assert!(parse_digest(&format!("sha512:{h}")).is_err());
         assert!(parse_digest(&format!("sha256:{}", "A".repeat(64))).is_err());
+    }
+
+    /// The checks read an image manifest's config and layers, in its
+    /// order, by their bytes whatever their type; not a foreign layer
+    /// or an encrypted one. Of an index, none.
+    #[test]
+    fn blobs_a_manifest_names() {
+        let d = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let m = format!(
+            r#"{{"schemaVersion":2,"config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":1}},"layers":[
+            {{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{}","size":2}},
+            {{"mediaType":"application/vnd.acme.notes","digest":"{}","size":2}},
+            {{"mediaType":"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip","digest":"{}","size":3,"urls":["https://x"]}},
+            {{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip+encrypted","digest":"{}","size":3}}]}}"#,
+            d('a'),
+            d('b'),
+            d('c'),
+            d('d'),
+            d('e')
+        );
+        let got: Vec<(String, bool, Option<&str>)> = named_blobs(m.as_bytes())
+            .into_iter()
+            .map(|n| (format!("sha256:{}", n.digest.hex()), n.layer, n.unread))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (d('a'), false, None),
+                (d('b'), true, None),
+                (d('c'), true, None),
+                (
+                    d('d'),
+                    true,
+                    Some("a foreign layer, kept elsewhere: not read")
+                ),
+                (d('e'), true, Some("an encrypted layer: not read")),
+            ]
+        );
+        let i = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{}"}}]}}"#,
+            d('f')
+        );
+        assert!(named_blobs(i.as_bytes()).is_empty());
+        assert!(named_blobs(b"not json").is_empty());
+        let a: Digest = d('a').parse().unwrap();
+        assert_eq!(
+            blob_label(&manifest_path("img/app", &a), &a),
+            format!("img/app/_manifests/{}!{}", d('a'), d('a'))
+        );
     }
 
     #[test]

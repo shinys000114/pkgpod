@@ -137,8 +137,8 @@ pub struct HookResult {
     /// The hook's name.
     pub hook: String,
     /// Its verdict: [`Verdict::Pass`] where it failed, unless it found
-    /// something before (the scanner, past its time): no lighter than
-    /// that counts ([`HookResult::verdict_or`]).
+    /// something before it failed: no lighter than that counts
+    /// ([`HookResult::verdict_or`]).
     pub verdict: Verdict,
     /// The reason it gave for its verdict: a JSON answer's `message`,
     /// the scanner's line. The first line of it is what a client whose

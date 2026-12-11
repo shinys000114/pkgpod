@@ -18,7 +18,13 @@
 //! is not added or tested, and one run fails ([`NO_CONSOLE_URL`]).
 //!
 //! The scanner reads the files of an upload as one, within one budget,
-//! by its time (the most a hook may take).
+//! by its time (the most a hook may take). A file the OCI format says
+//! is read alone (an image's layer, [`pkgpod_oci::GATE_ALONE`]) is read
+//! within a budget of its own, by the same time; one it says is not
+//! read ([`pkgpod_oci::GATE_UNREAD`]: a foreign layer) is given to no
+//! hook, and the scanner warns of it ([`run::Apart`]). Every hook is
+//! given an image's configs and layers as files, named
+//! `<manifest path>!sha256:<hex>`.
 //!
 //! A client is told of a refusal which hook refused it, or failed, and
 //! the reason a hook gave ([`HookResult::told`]); the audit log has what
@@ -34,6 +40,7 @@ use pkgpod_base::Digest;
 use pkgpod_engine::gate::{Gate, Judged, Verdict as Said};
 use pkgpod_engine::tree::{Change, Entry};
 use pkgpod_engine::{Actor, RepoInfo};
+use serde_json::Value;
 
 use super::run;
 use super::{Hook, HookFile, HookInput, HookKind, HookResult, Verdict, defs, verdict_of};
@@ -214,10 +221,23 @@ pub fn judge(
     let store = r.store();
     let mut files = Vec::new();
     let mut named = Vec::new();
+    let mut apart = run::Apart::default();
+    // What the OCI format says of the files it gives (it builds their
+    // meta itself): another format's entry may hold a package's own
+    // words, never read as these.
+    let oci = r.format == "oci";
     for c in changes {
-        let Some(e @ Entry::Blob { sha256, size, .. }) = &c.new else {
+        let Some(e @ Entry::Blob { sha256, size, meta }) = &c.new else {
             continue;
         };
+        let said = |k: &str| meta.get(k).filter(|_| oci);
+        if let Some(why) = said(pkgpod_oci::GATE_UNREAD).and_then(Value::as_str) {
+            apart.unread.push(format!("{}: {why}", c.path));
+            continue;
+        }
+        if said(pkgpod_oci::GATE_ALONE).and_then(Value::as_bool) == Some(true) {
+            apart.alone.push(files.len());
+        }
         let (name, version) = f
             .catalog(&c.path, e)
             .map(|it| (it.name, it.version))
@@ -248,14 +268,21 @@ pub fn judge(
         files,
     };
     let _named = app.hook_files.add(r.id, &named);
-    results.extend(run_all(app, r.id, &hooks, &input));
+    results.extend(run_all(app, r.id, &hooks, &input, &apart));
     Ok(combine(results, on_failure(r)))
 }
 
 /// Runs `hooks` on `input`, all at once, each within its time: an HTTP
 /// one through the server's runtime (failed where there is none), the
-/// others on threads of their own.
-fn run_all(app: &Arc<App>, repo: i64, hooks: &[Hook], input: &HookInput) -> Vec<HookResult> {
+/// others on threads of their own; the scanner reading `apart` what it
+/// says.
+fn run_all(
+    app: &Arc<App>,
+    repo: i64,
+    hooks: &[Hook],
+    input: &HookInput,
+    apart: &run::Apart,
+) -> Vec<HookResult> {
     let rt = tokio::runtime::Handle::try_current().ok();
     let egress = app.egress();
     std::thread::scope(|s| {
@@ -279,7 +306,7 @@ fn run_all(app: &Arc<App>, repo: i64, hooks: &[Hook], input: &HookInput) -> Vec<
                         run::command(&h.name, argv, h.timeout, &input)
                     }
                     (HookKind::Scanner { verdict, limits }, Ok(input)) => {
-                        run::scanner(&h.name, &input, *verdict, limits, h.timeout)
+                        run::scan_upload(&h.name, &input, apart, *verdict, limits, h.timeout)
                     }
                 })
             })
