@@ -861,7 +861,9 @@ mod tests {
     /// A cleanup keeps a tag immutable_tags name, and says so in its
     /// summary; a rollback by an admin of the repository moves one, and
     /// says which; a writer's is refused, naming it, while one that
-    /// moves none is a writer's to make.
+    /// moves none is a writer's to make. An admin's plan is refused
+    /// where it is applied by one who does not administer the
+    /// repository (an admin no more), the tag left; an admin applies it.
     #[test]
     fn immutable_tags_kept_by_cleanup_moved_by_rollback() {
         let d = tempfile::tempdir().unwrap();
@@ -886,7 +888,7 @@ mod tests {
             "cleanup: removed 2 tags; kept immutable tags app:v1"
         );
         let at = |p: &str| e.objects().resolve(&now().root, p).unwrap();
-        assert_eq!(at("tags/app_v1"), Some(one));
+        assert_eq!(at("tags/app_v1"), Some(one.clone()));
         assert_eq!(at("tags/app_latest"), None);
         conflict(
             e.plan_rollback("img", before, "dev").map(|_| ()),
@@ -904,7 +906,12 @@ mod tests {
             format!("rollback to version {before} (moves immutable tags app:v1)")
         );
         assert!(moves_immutable(&plan.summary) && !moves_immutable(&out.summary));
-        e.apply(&plan, "admin").unwrap();
+        conflict(
+            e.apply(&plan, "admin").map(|_| ()),
+            "the rollback moves immutable tags of img (immutable_tags): app:v1; only an admin of img rolls them back",
+        );
+        assert_eq!(at("tags/app_v1"), Some(one));
+        e.apply(&plan, admin).unwrap();
         assert_eq!(at("tags/app_v1"), None);
     }
 

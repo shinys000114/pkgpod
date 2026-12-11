@@ -255,6 +255,18 @@ fn warn_checks(checks: &mut Option<Value>, j: &crate::gate::Judged) {
     }
 }
 
+/// The refusal of a rollback of repository `r` that moves its
+/// immutable tags `tags` (as `name:tag`), by one who does not
+/// administer it.
+fn rollback_moves(r: &RepoInfo, tags: &[&str]) -> Error {
+    Error::Conflict(format!(
+        "the rollback moves immutable tags of {} (immutable_tags): {}; only an admin of {} rolls them back",
+        r.name,
+        tags.join(", "),
+        r.name
+    ))
+}
+
 /// A change computed but not applied: what it would do.
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
@@ -1833,12 +1845,7 @@ impl Engine {
                     summary = format!("{summary}; kept immutable tags {}", tags.join(", "));
                 }
                 Origin::Rollback { .. } if !actor.admin => {
-                    return Err(Error::Conflict(format!(
-                        "the rollback moves immutable tags of {} (immutable_tags): {}; only an admin of {} rolls them back",
-                        r.name,
-                        tags.join(", "),
-                        r.name
-                    )));
+                    return Err(rollback_moves(r, &tags));
                 }
                 Origin::Rollback { .. } | Origin::Import { .. } => {
                     summary.push_str(&crate::protect::moved_note(&tags));
@@ -2037,10 +2044,10 @@ impl Engine {
     }
 
     /// Applies a plan, if the repository has not changed since, as
-    /// `actor`: its checks, and the rules of what it puts (`replace`,
-    /// `publish_rules`), read whether the applier administers the
-    /// repository, not who made the plan (a rollback's immutable tags
-    /// are ruled on as it is made).
+    /// `actor`: its checks, the rules of what it puts (`replace`,
+    /// `publish_rules`) and the immutable tags a rollback moves, read
+    /// whether the applier administers the repository now, not who made
+    /// the plan.
     pub fn apply<'a>(&self, plan: &Plan, actor: impl Into<Actor<'a>>) -> Result<Outcome> {
         let by = actor.into();
         let actor = by.name;
@@ -2050,6 +2057,17 @@ impl Engine {
                 "{} was deleted and made again since the change was computed; compute it again",
                 plan.repo
             )));
+        }
+        // A rollback that moves immutable tags is an admin's, as the
+        // repository's settings are now: the one who made it may not be
+        // one any more, and one who applies it may not be.
+        if matches!(plan.made.origin, Origin::Rollback { .. }) && !by.admin {
+            let f = self.format(&r.format)?;
+            let moved = crate::protect::immutable_moved(&r, f.as_ref(), &plan.changes);
+            if !moved.is_empty() {
+                let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
+                return Err(rollback_moves(&r, &tags));
+            }
         }
         let mut warnings = plan.warnings.clone();
         let mut made = plan.made.clone();
