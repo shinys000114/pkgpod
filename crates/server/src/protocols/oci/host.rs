@@ -89,4 +89,8 @@ impl Host for App {
     fn repo(&self, name: &str) -> Option<RepoInfo> {
         App::served(self, name).ok().map(|s| s.repo)
     }
+
+    fn saw_image(&self, repo: &RepoInfo, image: &str) {
+        crate::serving::cooldown::saw_name(self, repo, image);
+    }
 }

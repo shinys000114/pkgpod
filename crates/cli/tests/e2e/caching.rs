@@ -1211,6 +1211,8 @@ fn group_answers_are_revalidated() {
     let pw = admin_password(&s);
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.lib</groupId>\
                <artifactId>lib</artifactId><version>1.0</version></project>";
+    // The proxy served its jar: a name seen upstream, claimed first.
+    cli_ok(&s, "names claim mh org.lib:lib");
     for (file, body) in [("lib-1.0.pom", pom), ("lib-1.0.jar", "INTERNAL-JAR")] {
         let at = s.url(&format!("/mh/{dir}/{file}"));
         assert_eq!(put_with(&at, ("admin", &pw), body).0, 201, "{file}");

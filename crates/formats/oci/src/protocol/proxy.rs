@@ -472,6 +472,12 @@ pub(super) async fn proxy(
             if by_tag && let Some(no) = quarantined(app, r, image, &named, sha, true).await {
                 return (Said::Answer, no);
             }
+            // By its digest, no tag read (a pinned pull): the image is
+            // seen upstream all the same.
+            if !by_tag {
+                let (app, r, image) = (app.clone(), r.clone(), image.to_string());
+                blocking(move || app.saw_image(&r, &image)).await;
+            }
             // As a hosted repository's: its ETag the digest, a 304 to
             // an If-None-Match that names it (once the tag is settled
             // above, so a client asking again sees it move).

@@ -233,6 +233,13 @@ pub trait Host: pkgpod_proto::host::Host {
     fn state(&self) -> &State;
     /// A repository by its name.
     fn repo(&self, name: &str) -> Option<RepoInfo>;
+    /// Proxy `repo` served a manifest of image `image` by its digest, a
+    /// tag not read (a pull of a pinned digest): the image is seen
+    /// upstream, as a tag kept is, so a hosted registry here publishes
+    /// it only once it claims it. Nothing by default. Blocks.
+    fn saw_image(&self, repo: &RepoInfo, image: &str) {
+        let _ = (repo, image);
+    }
 }
 
 /// What a version's manifests reference ([`referenced`]): every blob

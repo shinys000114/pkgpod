@@ -1232,6 +1232,87 @@ fn go_proxy_sees_a_module_by_its_pinned_files() {
     assert_eq!(st, 201, "{body}");
 }
 
+/// A Maven proxy that serves an artifact's jar alone (what a pom's
+/// pinned dependency asks for: the artifact's metadata is not read) sees
+/// the artifact upstream: a hosted repository in a group with the proxy
+/// publishes it only once it claims it.
+#[test]
+fn maven_proxy_sees_an_artifact_by_its_pinned_jar() {
+    let dir = "org/acme/pinned/1.0.0";
+    let jar = format!("{dir}/pinned-1.0.0.jar");
+    let (port, asked) = stub_upstream_log(vec![(format!("/{jar}"), b"pinned jar".to_vec())]);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create mp -f maven -k proxy -s upstream=http://127.0.0.1:{port}/ \
+             -s visibility=public"
+        ),
+    );
+    let w = crate::formats::repo_token(&s, "mh -f maven");
+    cli_ok(&s, "repo create mg -f maven -k group -s members=mh,mp");
+    for _ in 0..2 {
+        let r = anon(&s, &format!("/mp/{jar}"));
+        assert_eq!((r.status, r.body.as_str()), (200, "pinned jar"));
+    }
+    let sent = asked.lock().unwrap().clone();
+    assert!(
+        sent.iter().all(|p| p.starts_with(&format!("/{jar}"))),
+        "{sent:?}"
+    );
+
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+               <artifactId>pinned</artifactId><version>1.0.0</version></project>";
+    let at = format!("/mh/{dir}/pinned-1.0.0.pom");
+    let (st, body) = crate::formats::put_as(&s, &at, &w, pom);
+    assert_ne!(st, 201, "{body}");
+    assert!(
+        body.contains("pkgpod names claim mh org.acme:pinned"),
+        "{body}"
+    );
+    cli_ok(&s, "names claim mh org.acme:pinned");
+    let (st, body) = crate::formats::put_as(&s, &at, &w, pom);
+    assert_eq!(st, 201, "{body}");
+}
+
+/// An OCI proxy that serves an image's manifest by its digest alone (a
+/// pull of a pinned digest reads no tag) sees the image upstream: a
+/// hosted push of it is refused until the name is claimed.
+#[test]
+fn oci_proxy_sees_an_image_pulled_by_its_digest() {
+    let up = Server::start();
+    up.mkrepo("hub -f oci -s visibility=public");
+    let uw = up.mktoken("w --repos hub --write");
+    let ureg = Reg::of(&up, Some(&uw));
+    let cfg = ureg.blob("hub/library/pinned", b"{}");
+    let l = ureg.blob("hub/library/pinned", b"pinned upstream");
+    let m = image_manifest(&cfg, &[(&l, 15)], None);
+    let digest = format!("sha256:{}", sha_of(m.as_bytes()));
+    assert_eq!(ureg.manifest("hub/library/pinned", "1.0", OCI_M, &m).0, 201);
+    let s = Server::start();
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
+        up.serve_port
+    ));
+    s.mkrepo("mine -f oci");
+    let w = s.mktoken("w --repos mine --write");
+    let anon_reg = Reg::of(&s, None);
+    let pinned = format!("/v2/op/library/pinned/manifests/{digest}");
+    assert_eq!(anon_reg.status(Method::GET, &pinned), 200);
+    let reg = Reg::of(&s, Some(&w));
+    let cfg = reg.blob("mine/library/pinned", b"{}");
+    let l = reg.blob("mine/library/pinned", b"pinned here");
+    let m = image_manifest(&cfg, &[(&l, 11)], None);
+    let (st, body) = reg.manifest("mine/library/pinned", "x", OCI_M, &m);
+    assert_eq!(st, 409, "{body}");
+    assert!(
+        body.contains("pkgpod names claim mine library/pinned"),
+        "{body}"
+    );
+    cli_ok(&s, "names claim mine library/pinned");
+    assert_eq!(reg.manifest("mine/library/pinned", "x", OCI_M, &m).0, 201);
+}
+
 /// A PyPI proxy dates each file by its own upload time: a wheel added
 /// a day ago to a release made years ago is left out of the project's
 /// page and refused (403, saying when it opens), its upstream not

@@ -984,9 +984,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let Some(sha) = row.sha256 else {
         return lost();
     };
-    // A go module's file of a version, which its upstream has: the
-    // module is seen there, its list read or not.
-    if a.kind == CacheKind::File && !a.version.is_empty() {
+    // A file of a version, which its upstream has (a Maven SNAPSHOT's
+    // too, kept as a document): the package is seen there, its document
+    // read or not.
+    if !a.version.is_empty() {
         crate::serving::cooldown::saw_pinned(&app, &r, &a.name).await;
     }
     // Redacted here: refused.

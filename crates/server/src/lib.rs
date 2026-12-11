@@ -267,8 +267,8 @@ pub struct App {
     /// an import ([`App::names_changed`]): what [`App::published_here`]
     /// kept before is read again.
     names_gen: std::sync::atomic::AtomicU64,
-    /// The go modules proxies saw by their pinned files, written
-    /// ([`serving::cooldown::saw_pinned`]).
+    /// The packages proxies saw by their pinned files, written
+    /// ([`serving::cooldown::saw_name`]).
     pub(crate) pinned: serving::cooldown::Pinned,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.

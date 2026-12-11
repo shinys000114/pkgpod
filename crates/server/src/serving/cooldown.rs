@@ -29,8 +29,10 @@
 //! An OCI proxy has no cooldown, but its first sights of an image's
 //! tags are recorded as it keeps their manifests: a name a proxy saw
 //! upstream first is not published here unclaimed (as any format's).
-//! So a go module's, cooldown or none, once a proxy served a file of one
-//! of its versions, its list read or not ([`saw_pinned`]).
+//! So is any package's, cooldown or none, once a proxy served a file of
+//! one of its versions by its path, its document read or not (a Maven
+//! jar a pom pins, a go module's `.mod`, an OCI manifest by its digest:
+//! [`saw_name`]).
 //!
 //! A repository admin opens a version before its cooldown ends by making
 //! it available (`pkgpod state REPO NAME@VERSION available`,
@@ -167,29 +169,45 @@ impl Pinned {
     }
 }
 
-/// Records that go proxy `r` saw module `name` upstream, as it serves
-/// a file of one of its versions (`.info`, `.mod`, `.zip`: what go asks
-/// for of a version go.mod pins, its list not read): the name alone
-/// where none of its sights is written
+/// Records that proxy `r` saw package `name` upstream, as it serves a
+/// file of one of its versions by its path, its document read or not
+/// (what a lock file or a pin asks for: a Maven artifact's jar, a go
+/// module's `.mod` and `.zip`, an OCI image's manifest by its digest):
+/// the name alone where none of its sights is written
 /// ([`pkgpod_engine::Engine::saw_name`]), which dates no version (a
-/// cooldown reads the module's list itself). So a hosted repository
-/// publishes a module fetched upstream first only once it claims it.
-/// Asks its upstream nothing; written once a name, what is written
-/// kept ([`Pinned`]). Logged where it fails. Blocks on a name not kept.
-pub(crate) async fn saw_pinned(app: &std::sync::Arc<App>, r: &RepoInfo, name: &str) {
-    if r.format != "go" {
+/// cooldown reads the package's document itself). So a hosted
+/// repository publishes a package fetched upstream first only once it
+/// claims it. Of a format with no package names (files), nothing. Asks
+/// its upstream nothing; written once a name, what is written kept
+/// ([`Pinned`]). Logged where it fails. Blocks on a name not kept.
+pub(crate) fn saw_name(app: &App, r: &RepoInfo, name: &str) {
+    let Some(key) = app
+        .engine
+        .format(&r.format)
+        .ok()
+        .and_then(|f| f.name_key(name))
+        .filter(|k| !k.is_empty())
+    else {
         return;
-    }
-    let at = (r.id, key_of(app, r, name));
+    };
+    let at = (r.id, key);
     if app.pinned.has(&at) {
         return;
     }
-    let (app, repo) = (app.clone(), r.name.clone());
-    let _ = tokio::task::spawn_blocking(move || match app.engine.saw_name(at.0, &at.1) {
+    match app.engine.saw_name(at.0, &at.1) {
         Ok(_) => app.pinned.keep(at),
-        Err(e) => tracing::warn!("{repo}: the first sight of {}: {e}", at.1),
-    })
-    .await;
+        Err(e) => tracing::warn!("{}: the first sight of {}: {e}", r.name, at.1),
+    }
+}
+
+/// [`saw_name`], off the async threads where the name is not kept.
+pub(crate) async fn saw_pinned(app: &std::sync::Arc<App>, r: &RepoInfo, name: &str) {
+    let key = key_of(app, r, name);
+    if name.is_empty() || app.pinned.has(&(r.id, key)) {
+        return;
+    }
+    let (app, r, name) = (app.clone(), r.clone(), name.to_string());
+    let _ = tokio::task::spawn_blocking(move || saw_name(&app, &r, &name)).await;
 }
 
 /// The versions document `row` of proxy `r` lists, as its format's

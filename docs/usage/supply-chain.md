@@ -258,9 +258,10 @@ format:
   is not fetched by proxies of the format (404, `X-Pkgpod-Why:
   published here`) unless a proxy's `include` names it exactly; and a
   first upload of a name such a proxy already fetched upstream is
-  refused until the name is claimed (a Go module is fetched once a
-  proxy served one of its files, a version's `.mod` or `.zip` that
-  go.mod pins too, its version list read or not).
+  refused until the name is claimed (a package is fetched once a
+  proxy served one of its files: a version a lock file pins too, its
+  index read or not, as a Maven jar, a Go module's `.mod` or `.zip`,
+  or an OCI manifest pulled by its digest).
 - `pkgpod names claim REPO NAME` claims a name before its first
   upload; `pkgpod names release REPO NAME` lets one with no version
   left go, for proxies to fetch again, once no version the repository
