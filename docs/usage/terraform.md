@@ -83,8 +83,9 @@ pkgpod upload tf terraform-provider-hello_1.0.0_darwin_arm64.zip -s namespace=te
 
 The zip must hold the `terraform-provider-<type>` program, named as
 terraform finds it: that name alone or followed by `_` or `.`
-(`terraform-provider-hello_v1.0.0`, `terraform-provider-hello.exe`).
-Its source in a configuration is `pkg.example.org/team/hello`.
+(`terraform-provider-hello_v1.0.0`, `terraform-provider-hello.exe`),
+not encrypted. Its source in a configuration is
+`pkg.example.org/team/hello`.
 
 ### Modules
 

@@ -234,7 +234,8 @@ pub fn read_module_zip(data: &[u8]) -> Result<Module> {
         {
             return Err(invalid(format!("{}: not a clean path", m.name)));
         }
-        total += m.size;
+        // A zip64 directory's sizes are any 64-bit value.
+        total = total.saturating_add(m.size);
         if total > MAX_ZIP {
             return Err(invalid("a module is at most 500 MiB unzipped"));
         }
@@ -628,6 +629,30 @@ mod tests {
         assert!(read_module_zip(&z).is_err());
         let z = zip::make(&[("a.com/x@v1.0.0/../go.mod", b"", false)]);
         assert!(read_module_zip(&z).is_err());
+    }
+
+    /// A zip64 module zip is read as a zip is; one whose go.mod is
+    /// encrypted is refused, one with another file encrypted is taken.
+    #[test]
+    fn zip64_and_encrypted_module_zips() {
+        let files: &[(&str, &[u8], bool)] = &[
+            ("a.com/x@v1.0.0/go.mod", b"module a.com/x\n", true),
+            ("a.com/x@v1.0.0/x.go", b"package x\n", true),
+        ];
+        let m = read_module_zip(&zip::make_as(files, true, &[])).unwrap();
+        assert_eq!(m.gomod, b"module a.com/x\n");
+        let z = zip::make_as(files, false, &["a.com/x@v1.0.0/x.go"]);
+        assert_eq!(read_module_zip(&z).unwrap().gomod, b"module a.com/x\n");
+        let z = zip::make_as(files, false, &["a.com/x@v1.0.0/go.mod"]);
+        let e = read_module_zip(&z).unwrap_err().to_string();
+        assert!(e.contains("a.com/x@v1.0.0/go.mod is encrypted"), "{e}");
+        // Sizes that add up past 64 bits are too large, not small.
+        let mut z = zip::make_as(files, true, &[]);
+        let cd = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let size_at = cd + 46 + files[0].0.len() + 4;
+        z[size_at..size_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let e = read_module_zip(&z).unwrap_err().to_string();
+        assert!(e.contains("at most 500 MiB unzipped"), "{e}");
     }
 
     #[test]

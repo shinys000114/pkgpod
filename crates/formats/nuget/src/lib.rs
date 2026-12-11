@@ -708,6 +708,18 @@ mod tests {
         assert_eq!(path(&n.id, &n.version), "hello.pk/1.0.0.nupkg");
         assert!(read_nupkg(&zip::make(&[("x.txt", b"", false)])).is_err());
         assert!(check_id("../x").is_err());
+        // zip64; a file encrypted beside its .nuspec, and the .nuspec.
+        let files: &[(&str, &[u8], bool)] = &[
+            ("Hello.Pk.nuspec", NUSPEC.as_bytes(), true),
+            ("lib/net10.0/Hello.Pk.dll", b"MZ", false),
+        ];
+        let z = zip::make_as(files, true, &[]);
+        assert_eq!(read_nupkg(&z).unwrap().0.id, n.id);
+        let z = zip::make_as(files, false, &["lib/net10.0/Hello.Pk.dll"]);
+        assert_eq!(read_nupkg(&z).unwrap().0.id, n.id);
+        let z = zip::make_as(files, false, &["Hello.Pk.nuspec"]);
+        let e = read_nupkg(&z).unwrap_err().to_string();
+        assert!(e.contains("Hello.Pk.nuspec is encrypted"), "{e}");
     }
 
     /// A symbol package is one by its package type: a package whose

@@ -10,7 +10,8 @@
 //! - tar (GNU and POSIX; read on past end-of-archive blocks, so a tar
 //!   of several tars joined, as an apk is, is read whole);
 //! - zip (a wheel, jar, nupkg or .conda): stored, deflated, bzip2 and
-//!   zstd members, zip64 too; found by its first bytes, or by the end
+//!   zstd members, zip64 too, its directory read as packages' are
+//!   ([`pkgpod_base::zip`]); found by its first bytes, or by the end
 //!   of its central directory at the file's end (a jar with a launch
 //!   script in front, whose script is read too);
 //! - an rpm: its lead and headers passed over, then its payload, a
@@ -42,6 +43,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Instant;
 
+use pkgpod_base::zip;
 use serde::Serialize;
 
 use super::{Finding, secrets};
@@ -111,8 +113,6 @@ const MAX_FINDINGS: usize = 1000;
 /// The memory an xz decoder may take (its dictionary): `xz -9`'s is
 /// 64 MiB.
 const XZ_MEMORY: u64 = 128 << 20;
-/// A zip's central directory, at most.
-const MAX_DIRECTORY: u64 = 64 << 20;
 /// A cpio member's name, at most.
 const MAX_NAME: u64 = 4096;
 
@@ -588,9 +588,11 @@ impl<'a> Walk<'a> {
     }
 
     fn zip<R: Read + Seek>(&mut self, r: &mut R, path: &str, depth: usize) {
-        let members = match zip_members(r, self.lim.entries) {
+        let members = match zip::directory(r, self.lim.entries, false) {
             Ok(m) => m,
-            Err(e) => return self.unreadable(format!("{path}: could not be read as a zip: {e}")),
+            Err(e) => {
+                return self.unreadable(format!("{path}: could not be read as a zip: {}", e.0));
+            }
         };
         for m in members {
             if !self.entry() {
@@ -600,7 +602,7 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let at = format!("{path}!{}", m.name);
-            if m.flags & 1 != 0 {
+            if m.encrypted() {
                 self.unreadable(format!("{at}: encrypted: not read"));
                 continue;
             }
@@ -781,7 +783,7 @@ fn rpm_header(r: &mut impl Read) -> io::Result<u64> {
 /// An error for a zip64 end that cannot be read. `r` is left anywhere.
 fn zip_start<R: Read + Seek>(r: &mut R) -> io::Result<Option<u64>> {
     let len = r.seek(SeekFrom::End(0))?;
-    let Some(z) = zip_end(r, len, true)? else {
+    let Some(z) = zip::end(r, len, true).map_err(zip_error)? else {
         return Ok(None);
     };
     let Some(start) = z.end.checked_sub(z.cd_size) else {
@@ -800,176 +802,16 @@ fn starts_with<R: Read + Seek>(r: &mut R, at: u64, sig: &[u8; 4]) -> io::Result<
     Ok(read_full(r, &mut got)? == 4 && &got == sig)
 }
 
-/// The end of a zip's central directory, as it says: how many members,
-/// the directory's size and where it is from the zip's start; and
-/// where the end record (zip64's, where there is one) is in the file.
-struct ZipEnd {
-    count: u64,
-    cd_size: u64,
-    cd_at: u64,
-    end: u64,
-}
-
-/// The end of the zip that ends a file of `len` bytes, zip64's read
-/// where it has one: none where there is no end record (`strict`: none
-/// whose comment runs to the file's end).
-fn zip_end<R: Read + Seek>(r: &mut R, len: u64, strict: bool) -> io::Result<Option<ZipEnd>> {
-    let tail_len = len.min(22 + 0xffff);
-    r.seek(SeekFrom::Start(len - tail_len))?;
-    let mut tail = vec![0; tail_len as usize];
-    r.read_exact(&mut tail)?;
-    let comment_ends = |i: usize| le(&tail, i + 20, 2).ok() == Some((tail.len() - i - 22) as u64);
-    let Some(e) = (0..=tail.len().saturating_sub(22))
-        .rev()
-        .find(|&i| tail[i..].starts_with(b"PK\x05\x06") && (!strict || comment_ends(i)))
-    else {
-        return Ok(None);
-    };
-    let count = le(&tail, e + 10, 2)?;
-    let cd_size = le(&tail, e + 12, 4)?;
-    let cd_at = le(&tail, e + 16, 4)?;
-    let at = len - tail_len + e as u64;
-    if count != 0xffff && cd_size != 0xffff_ffff && cd_at != 0xffff_ffff {
-        return Ok(Some(ZipEnd {
-            count,
-            cd_size,
-            cd_at,
-            end: at,
-        }));
-    }
-    let l = e
-        .checked_sub(20)
-        .filter(|&l| tail[l..].starts_with(b"PK\x06\x07"))
-        .ok_or_else(|| bad("a zip64 end without its locator"))?;
-    // Its record is right before its locator (where it has no data of
-    // its own after it), else where the locator says.
-    let stated = le(&tail, l + 8, 8)?;
-    let rec_at = match (at - 20).checked_sub(56) {
-        Some(b) if starts_with(r, b, b"PK\x06\x06")? => b,
-        _ => stated,
-    };
-    r.seek(SeekFrom::Start(rec_at))?;
-    let mut rec = [0u8; 56];
-    r.read_exact(&mut rec)?;
-    if !rec.starts_with(b"PK\x06\x06") {
-        return Err(bad("no zip64 end of central directory"));
-    }
-    Ok(Some(ZipEnd {
-        count: le(&rec, 32, 8)?,
-        cd_size: le(&rec, 40, 8)?,
-        cd_at: le(&rec, 48, 8)?,
-        end: rec_at,
-    }))
-}
-
-/// A member of a zip, as its central directory says.
-struct ZipMember {
-    name: String,
-    method: u16,
-    flags: u16,
-    csize: u64,
-    header: u64,
-}
-
-fn le(b: &[u8], at: usize, n: usize) -> io::Result<u64> {
-    let s = b.get(at..at + n).ok_or_else(|| bad("cut short"))?;
-    Ok(s.iter().rev().fold(0, |a, &x| (a << 8) | u64::from(x)))
-}
-
-/// A zip's members, at most `max` and one more, from its central
-/// directory (found from the end, zip64's too). A zip with bytes before
-/// it (a launch script) is read where its directory is: right before
-/// its end, its offsets counted from its own start.
-fn zip_members<R: Read + Seek>(r: &mut R, max: u64) -> io::Result<Vec<ZipMember>> {
-    let len = r.seek(SeekFrom::End(0))?;
-    let z = zip_end(r, len, false)?.ok_or_else(|| bad("no end of central directory"))?;
-    let (count, cd_size, cd_at) = (z.count, z.cd_size, z.cd_at);
-    // Where its offsets count from: the file's start, or the zip's.
-    let base = match z
-        .end
-        .checked_sub(cd_size)
-        .and_then(|s| s.checked_sub(cd_at))
-    {
-        Some(b) if b > 0 && starts_with(r, b + cd_at, b"PK\x01\x02")? => b,
-        _ => 0,
-    };
-    if cd_size > MAX_DIRECTORY
-        || (base + cd_at)
-            .checked_add(cd_size)
-            .is_none_or(|end| end > len)
-    {
-        return Err(bad("a central directory that is not in the file"));
-    }
-    r.seek(SeekFrom::Start(base + cd_at))?;
-    let mut cd = vec![0; cd_size as usize];
-    r.read_exact(&mut cd)?;
-    let mut out = Vec::new();
-    let mut at = 0;
-    for _ in 0..count.min(max.saturating_add(1)) {
-        if cd.get(at..at + 4) != Some(b"PK\x01\x02") {
-            return Err(bad("a broken central directory"));
-        }
-        let flags = le(&cd, at + 8, 2)? as u16;
-        let method = le(&cd, at + 10, 2)? as u16;
-        let mut csize = le(&cd, at + 20, 4)?;
-        let mut size = le(&cd, at + 24, 4)?;
-        let nlen = le(&cd, at + 28, 2)? as usize;
-        let elen = le(&cd, at + 30, 2)? as usize;
-        let clen = le(&cd, at + 32, 2)? as usize;
-        let mut header = le(&cd, at + 42, 4)?;
-        let name = cd
-            .get(at + 46..at + 46 + nlen)
-            .ok_or_else(|| bad("cut short"))?;
-        let extra = cd
-            .get(at + 46 + nlen..at + 46 + nlen + elen)
-            .ok_or_else(|| bad("cut short"))?;
-        // zip64's sizes and offset, those that are 0xffffffff above, in
-        // this order.
-        if let Some(mut z) = zip64_extra(extra) {
-            for v in [&mut size, &mut csize, &mut header] {
-                if *v == 0xffff_ffff && z.len() >= 8 {
-                    *v = le(z, 0, 8)?;
-                    z = &z[8..];
-                }
-            }
-        }
-        out.push(ZipMember {
-            name: String::from_utf8_lossy(name).into_owned(),
-            method,
-            flags,
-            csize,
-            header: base.saturating_add(header),
-        });
-        at += 46 + nlen + elen + clen;
-    }
-    Ok(out)
-}
-
-/// The data of a zip64 extra field (id 1) in `extra`.
-fn zip64_extra(mut extra: &[u8]) -> Option<&[u8]> {
-    while extra.len() >= 4 {
-        let id = u16::from_le_bytes([extra[0], extra[1]]);
-        let n = usize::from(u16::from_le_bytes([extra[2], extra[3]]));
-        let data = extra.get(4..4 + n)?;
-        if id == 1 {
-            return Some(data);
-        }
-        extra = &extra[4 + n..];
-    }
-    None
+/// What the zip reader says is wrong, as an error of reading.
+fn zip_error(e: zip::Error) -> io::Error {
+    bad(&e.0)
 }
 
 /// Leaves `r` at the data of the member whose local header is at
 /// `header`.
 fn zip_data<R: Read + Seek>(r: &mut R, header: u64) -> io::Result<()> {
-    r.seek(SeekFrom::Start(header))?;
-    let mut h = [0u8; 30];
-    r.read_exact(&mut h)?;
-    if !h.starts_with(b"PK\x03\x04") {
-        return Err(bad("no local header"));
-    }
-    let skip = le(&h, 26, 2)? + le(&h, 28, 2)?;
-    r.seek(SeekFrom::Current(skip as i64))?;
+    let at = zip::data_at(r, header).map_err(zip_error)?;
+    r.seek(SeekFrom::Start(at))?;
     Ok(())
 }
 
@@ -1228,6 +1070,33 @@ mod tests {
         assert!(
             s.incomplete[0].starts_with("gone: could not be read"),
             "{s:?}"
+        );
+    }
+
+    /// A zip64 archive is read as a zip is, on disk and in an archive;
+    /// of one with an encrypted member, the others are read, and that
+    /// member is told as not read.
+    #[test]
+    fn a_zip64_and_an_encrypted_member() {
+        let secret = secret_text();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("blob");
+        let files: &[(&str, &[u8], bool)] = &[
+            ("acme.nuspec", b"<package/>", true),
+            ("content/appsettings.json", &secret, true),
+        ];
+        let z = pkgpod_base::zip::make_as(files, true, &[]);
+        std::fs::write(&p, &z).unwrap();
+        let s = scan_file(&p, "acme.1.0.0.nupkg", &Limits::default());
+        assert_eq!(one(&s).0, "acme.1.0.0.nupkg!content/appsettings.json");
+        let s = scan(&tar_of(&[("a.nupkg", &z)]), "t.tar");
+        assert_eq!(one(&s).0, "t.tar!a.nupkg!content/appsettings.json");
+        let z = pkgpod_base::zip::make_as(files, true, &["acme.nuspec"]);
+        let s = scan(&z, "acme.1.0.0.nupkg");
+        assert_eq!(s.findings.len(), 1, "{s:?}");
+        assert_eq!(
+            s.unreadable,
+            ["acme.1.0.0.nupkg!acme.nuspec: encrypted: not read"]
         );
     }
 

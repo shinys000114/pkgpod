@@ -634,3 +634,39 @@ fn go_group_answers_404_above_a_hosted_module_and_asks_no_proxy() {
     );
     assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
 }
+
+/// A module zip in zip64's form (`zip -fz`: its directory's end in a
+/// zip64 end record, each member's sizes in a zip64 extra field) is
+/// taken as any module zip, the scanner reading it too, and served as
+/// uploaded.
+#[test]
+fn go_module_zip64_upload() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "gz -f go -s visibility=public");
+    let w = token(&s, "w", "gz", true);
+    let dir = s.dir.path().join("z64");
+    let top = dir.join("example.com/acme/big@v1.0.0");
+    std::fs::create_dir_all(&top).unwrap();
+    let gomod = "module example.com/acme/big\n\ngo 1.21\n";
+    std::fs::write(top.join("go.mod"), gomod).unwrap();
+    std::fs::write(top.join("big.go"), hello_go("big", "big v1.0.0")).unwrap();
+    // No directory entries (-D): a module zip's names are its files'.
+    let out = Command::new("zip")
+        .args(["-q", "-fz", "-D", "-r", "../m.zip", "example.com"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    succeeded(outcome(out));
+    let zip = std::fs::read(s.dir.path().join("m.zip")).unwrap();
+    assert!(zip.windows(4).any(|w| w == b"PK\x06\x06"), "not zip64");
+    answered(201, put_as(&s, "/gz/upload", &w, zip.clone()));
+    let at = |p: &str| s.url(&format!("/gz/example.com/acme/big/@v/{p}"));
+    assert_eq!(get(&at("list"), None), (200, "v1.0.0\n".into()));
+    assert_eq!(get(&at("v1.0.0.mod"), None), (200, gomod.into()));
+    let r = reqwest::blocking::get(at("v1.0.0.zip")).unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.bytes().unwrap().to_vec(), zip);
+}

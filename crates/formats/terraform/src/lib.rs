@@ -230,12 +230,7 @@ impl Format for Terraform {
             check_version(&version)?;
             check_platform("os", &os)?;
             check_platform("arch", &arch)?;
-            let members = zip::members(&data).map_err(|e| invalid(e.to_string()))?;
-            if !members.iter().any(|m| is_program(&m.name, &typ)) {
-                return Err(invalid(format!(
-                    "the zip holds no terraform-provider-{typ} program"
-                )));
-            }
+            check_provider_zip(&data, &typ)?;
             let mut protocols: Vec<String> = s("protocols")
                 .split([',', ' '])
                 .filter(|x| !x.is_empty())
@@ -425,6 +420,22 @@ pub fn listed_keys(signers: &[(String, Vec<u8>)]) -> Vec<Value> {
 /// `typ`, as terraform finds it: the name, or the name and then a `_` or
 /// `.` (`terraform-provider-hello_v1.0.0`, `terraform-provider-hello.exe`),
 /// not another type's (`terraform-provider-helloworld`).
+/// Checks a provider's zip: it holds its program, which terraform can
+/// unzip (not encrypted).
+fn check_provider_zip(data: &[u8], typ: &str) -> Result<()> {
+    let members = zip::members(data).map_err(|e| invalid(e.to_string()))?;
+    let mut programs = members.iter().filter(|m| is_program(&m.name, typ));
+    match programs.find(|m| !m.encrypted()) {
+        Some(_) => Ok(()),
+        None if members.iter().any(|m| is_program(&m.name, typ)) => Err(invalid(format!(
+            "the zip's terraform-provider-{typ} program is encrypted"
+        ))),
+        None => Err(invalid(format!(
+            "the zip holds no terraform-provider-{typ} program"
+        ))),
+    }
+}
+
 fn is_program(name: &str, typ: &str) -> bool {
     name.strip_prefix("terraform-provider-")
         .and_then(|n| n.strip_prefix(typ))
@@ -486,6 +497,20 @@ pub fn module_versions(versions: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider's zip holds its program, not encrypted; other files
+    /// may be.
+    #[test]
+    fn provider_zips() {
+        let prog = "terraform-provider-hello_v1.2.0";
+        let files: &[(&str, &[u8], bool)] = &[(prog, b"ELF", true), ("README", b"hi", false)];
+        assert!(check_provider_zip(&zip::make_as(files, true, &[]), "hello").is_ok());
+        assert!(check_provider_zip(&zip::make_as(files, false, &["README"]), "hello").is_ok());
+        let e = check_provider_zip(&zip::make_as(files, false, &[prog]), "hello").unwrap_err();
+        assert!(e.to_string().contains("program is encrypted"), "{e}");
+        let e = check_provider_zip(&zip::make(&files[1..]), "hello").unwrap_err();
+        assert!(e.to_string().contains("holds no"), "{e}");
+    }
 
     #[test]
     fn names_sums_armor() {
