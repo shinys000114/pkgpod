@@ -1177,6 +1177,83 @@ fn import_moves_immutable_tags_as_an_admin_s() {
     );
 }
 
+/// An import says what its change warned of, as an upload does: its
+/// job's summary how many, its log which (a package whose dependency
+/// neither its dist nor deps_from meets).
+#[test]
+fn import_says_its_change_s_warnings() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    s.add_repo("up deb visibility=public sign=false");
+    s.pkgpod("op up dist-set name=stable components=main -y");
+    let debs = s.dir.path().join("debs/up");
+    std::fs::create_dir_all(&debs).unwrap();
+    let hello = build_deb(&debs, "hello", "1.0", "amd64", "xz", "Depends: libnone\n");
+    s.pkgpod(&format!("upload up {}", hello.display()));
+    s.add_repo("d deb sign=false");
+    s.pkgpod("op d dist-set name=stable components=main -y");
+    s.add_user("a", &[("d", "admin")]);
+    let body = json!({"source": s.url("/up/"), "dists": ["stable"]});
+    let a = As::User("a", "a-password");
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/repos/d/import", a, body);
+    assert_eq!(st, 202, "{v}");
+    let (state, summary) = ended_job(&s, "d");
+    assert_eq!(state, "ok", "{summary}");
+    assert!(summary.ends_with("; 1 warning(s), in the log"), "{summary}");
+    let at = format!("{}/api/v1/jobs/{}/log", s.api, v["job"]);
+    let (st, log) = get(&at, Some(("a", "a-password")));
+    assert_eq!(st, 200, "{log}");
+    let said = "warning: hello 1.0 (amd64) in stable needs libnone, which neither stable nor deps_from has";
+    assert!(log.contains(said), "{log}");
+}
+
+/// Where its repository reads deps_from, an import's job log, which
+/// every logged-in reader sees, says how many warnings alone: not what
+/// the check found as its caller reads deps_from, nor that it left out
+/// one its caller may not read. A reader who may not read that one is
+/// told nothing of it.
+#[test]
+fn import_log_says_nothing_of_deps_from() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    s.add_repo("up deb visibility=public sign=false");
+    s.pkgpod("op up dist-set name=stable components=main -y");
+    let debs = s.dir.path().join("debs/up");
+    std::fs::create_dir_all(&debs).unwrap();
+    let hello = build_deb(&debs, "hello", "1.0", "amd64", "xz", "Depends: libnone\n");
+    s.pkgpod(&format!("upload up {}", hello.display()));
+    s.add_repo("base deb sign=false");
+    s.pkgpod("op base dist-set name=stable components=main -y");
+    s.add_repo_with("d deb sign=false", &["deps_from=base"]);
+    s.pkgpod("op d dist-set name=stable components=main -y");
+    s.add_user("a", &[("d", "admin")]);
+    s.add_user("r", &[("d", "read")]);
+    let body = json!({"source": s.url("/up/"), "dists": ["stable"]});
+    let a = As::User("a", "a-password");
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/repos/d/import", a, body);
+    assert_eq!(st, 202, "{v}");
+    let (state, summary) = ended_job(&s, "d");
+    assert_eq!(state, "ok", "{summary}");
+    assert!(
+        summary.ends_with(" warning(s), in the version's checks"),
+        "{summary}"
+    );
+    let at = format!("{}/api/v1/jobs/{}/log", s.api, v["job"]);
+    let (st, log) = get(&at, Some(("r", "r-password")));
+    assert_eq!(st, 200, "{log}");
+    assert!(
+        log.contains("not written here: the repository reads deps_from"),
+        "{log}"
+    );
+    for not in ["libnone", "left out", "deps_from base", "may not read"] {
+        assert!(!log.contains(not), "{not}: {log}");
+    }
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {

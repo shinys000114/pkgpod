@@ -4592,7 +4592,7 @@ pub(crate) async fn import(
         // administers the repository.
         let reads = deps_reads(app, &c, &repo);
         let by = actor_of(app, &c, &repo, &reads);
-        let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, by)?;
+        let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, &c, by)?;
         app.auth
             .audit(c.name(), "import start", &repo, &id.to_string());
         Ok(id)

@@ -16,6 +16,7 @@ use pkgpod_net::Reach;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::{Caller, Role};
 use crate::jobs::Fetching;
 use crate::{App, Error, Result};
 
@@ -101,28 +102,55 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
 }
 
 /// Who an import job acts as: its caller as it started the job, kept
-/// for the job's thread ([`By::actor`]).
+/// for the job's thread ([`By::at_commit`]).
 struct By {
     name: String,
     reads: Option<BTreeSet<String>>,
     admin: bool,
+    /// The caller itself (its user, its token's limits), whose role is
+    /// read again as the job's change is committed.
+    caller: Caller,
 }
 
 impl By {
-    fn of(a: Actor<'_>) -> By {
+    fn of(c: &Caller, a: Actor<'_>) -> By {
         By {
             name: a.name.to_string(),
             reads: a.reads.cloned(),
             admin: a.admin,
+            caller: c.clone(),
         }
     }
 
-    fn actor(&self) -> Actor<'_> {
+    /// Who commits the job's change in repository `r`: an admin of it
+    /// only while the caller is one still, as an applied plan's role is
+    /// its applier's now. A fetch may take hours, and the caller may
+    /// have lost the role meanwhile; one it did not have as it started
+    /// is not given.
+    fn at_commit(&self, app: &App, r: &RepoInfo) -> Actor<'_> {
         Actor {
             name: &self.name,
             reads: self.reads.as_ref(),
-            admin: self.admin,
+            admin: self.admin && self.admin_now(app, r),
         }
+    }
+
+    /// Whether the caller administers repository `r` now: its user read
+    /// again (one deleted or disabled does not), its token's limits as
+    /// they were.
+    fn admin_now(&self, app: &App, r: &RepoInfo) -> bool {
+        let user = match &self.caller.user {
+            Some(was) => match app.auth.user(&was.name) {
+                Ok(u) if u.id == was.id && !u.disabled => Some(u),
+                _ => return false,
+            },
+            None => None,
+        };
+        let now = Caller {
+            user,
+            scope: self.caller.scope.clone(),
+        };
+        crate::serving::role(app, &now, r) == Some(Role::Admin)
     }
 }
 
@@ -135,10 +163,11 @@ impl By {
 /// starts while the repository's disk, or the data directory's, takes no
 /// new bytes ([`crate::ops::disk::Disks::takes`]).
 ///
-/// The job's change is `actor`'s, as an upload is: the repository's
-/// `replace`, `publish_rules` and `immutable_tags` (an image's tag it
-/// moves) read whether it administers the repository
-/// ([`Actor::admin`]), as it did when the job was started.
+/// The job's change is `actor`'s (caller `c`'s), as an upload is: the
+/// repository's `replace`, `publish_rules` and `immutable_tags` (an
+/// image's tag it moves) read whether it administers the repository
+/// ([`Actor::admin`]), as it did when the job was started and does
+/// still as its change is committed ([`By::at_commit`]).
 /// What it takes in is not checked before (hooks, the scanner): `pkgpod
 /// repo scan` reads it.
 pub fn start<'a>(
@@ -147,9 +176,10 @@ pub fn start<'a>(
     repo: &str,
     req: ImportReq,
     reach: Reach,
+    c: &Caller,
     actor: impl Into<Actor<'a>>,
 ) -> Result<i64> {
-    let by = By::of(actor.into());
+    let by = By::of(c, actor.into());
     let actor = by.name.clone();
     let r = app.engine.repo(repo)?;
     app.disk.takes(&r.storage)?;
@@ -185,7 +215,7 @@ pub fn start<'a>(
                 // of it.
                 let out = Fetching::new(app.egress(), reach);
                 out.check(reg.origin().host())?;
-                run_oci(app, r, &req, &reg, &out, by.actor(), cancel, log)
+                run_oci(app, r, &req, &reg, &out, &by, cancel, log)
             }),
         );
     }
@@ -202,7 +232,7 @@ pub fn start<'a>(
                 "import",
                 &actor,
                 Box::new(move |app, r, cancel, log| {
-                    run_files_local(app, r, &req, &src, &dir, &prefix, by.actor(), cancel, log)
+                    run_files_local(app, r, &req, &src, &dir, &prefix, &by, cancel, log)
                 }),
             );
         }
@@ -214,7 +244,7 @@ pub fn start<'a>(
             &actor,
             Box::new(move |app, r, cancel, log| {
                 let out = Fetching::new(app.egress(), reach);
-                run_files(app, r, &req, &src, &out, &prefix, by.actor(), cancel, log)
+                run_files(app, r, &req, &src, &out, &prefix, &by, cancel, log)
             }),
         );
     }
@@ -237,7 +267,7 @@ pub fn start<'a>(
         &actor,
         Box::new(move |app, r, cancel, log| {
             let out = Fetching::new(app.egress(), reach);
-            run(app, r, &req, &src, &out, by.actor(), cancel, log)
+            run(app, r, &req, &src, &out, &by, cancel, log)
         }),
     )
 }
@@ -274,7 +304,7 @@ fn run(
     req: &ImportReq,
     src: &Address,
     out: &Fetching,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -297,7 +327,7 @@ fn fetch_and_take_in(
     req: &ImportReq,
     src: &Address,
     out: &Fetching,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
     staging: &std::path::Path,
@@ -537,7 +567,7 @@ fn fetch_and_take_in(
     let n = uploads.len();
     let out = app
         .engine
-        .change(r, by, |cx, e| {
+        .change(r, by.at_commit(app, r), |cx, e| {
             e.set_origin(IMPORTED);
             let have: BTreeSet<String> = pkgpod_deb::format::dists(e)?.into_keys().collect();
             for d in &plan {
@@ -598,15 +628,57 @@ fn fetch_and_take_in(
             ))
         })
         .map_err(|e| e.to_string())?;
-    let summary = match &out.version {
-        Some(v) => format!("{}: version {}", out.summary, v.seq),
-        None => format!("{}: nothing changed", out.summary),
-    };
+    let summary = ended(app, r, &out, log);
     Ok((
         true,
         summary,
         json!({"files": n, "sources": n_src, "changes": out.changes.len()}),
     ))
+}
+
+/// The summary of an import job of repository `r` whose change ended as
+/// `out`: what it did and the version it made, and how many warnings the
+/// change gave, which are written to the job's log as [`warned`] says,
+/// as a backup's are.
+fn ended(
+    app: &App,
+    r: &RepoInfo,
+    out: &pkgpod_engine::Outcome,
+    log: &(dyn Fn(&str) + Sync),
+) -> String {
+    let did = match &out.version {
+        Some(v) => format!("{}: version {}", out.summary, v.seq),
+        None => format!("{}: nothing changed", out.summary),
+    };
+    // As it started, or as the change found it.
+    let reads = |r: &RepoInfo| !r.setting_list("deps_from").is_empty();
+    let deps = reads(r) || app.engine.repo(&r.name).map_or(true, |now| reads(&now));
+    format!("{did}{}", warned(&out.warnings, deps, log))
+}
+
+/// Writes `warnings`, what an import's change warned of (a deb
+/// repository's dependency check, links it leaves pointing at nothing),
+/// to the job's log, and says how many for its summary. The log is shown
+/// to every logged-in reader of the repository, not to its caller alone
+/// as an upload's answer is: where the repository reads `deps_from`
+/// (`deps`), what the check found there, as its caller may read it, may
+/// tell of a repository one of them may not read, so the log says how
+/// many alone, and the version's checks show them to who may read it.
+fn warned(warnings: &[String], deps: bool, log: &(dyn Fn(&str) + Sync)) -> String {
+    let n = warnings.len();
+    if n == 0 {
+        return String::new();
+    }
+    if deps {
+        log(&format!(
+            "warning: {n} warning(s), not written here: the repository reads deps_from; its version's checks show them to who may read it"
+        ));
+        return format!("; {n} warning(s), in the version's checks");
+    }
+    for w in warnings {
+        log(&format!("warning: {w}"));
+    }
+    format!("; {n} warning(s), in the log")
 }
 
 /// A new dist's origin or label, as the source's Release has it
@@ -652,7 +724,7 @@ fn run_files(
     src: &Address,
     out: &Fetching,
     prefix: &str,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -696,7 +768,7 @@ fn run_files_local(
     src: &Address,
     dir: &std::path::Path,
     prefix: &str,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -718,7 +790,7 @@ fn take_in_tree(
     root: &std::path::Path,
     excludes: Option<&pkgpod_mirror::files::Excludes>,
     prefix: &str,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -816,7 +888,7 @@ fn take_in_tree(
     let source = src.to_string();
     let out = app
         .engine
-        .change(r, by, |cx, e| {
+        .change(r, by.at_commit(app, r), |cx, e| {
             e.set_origin(IMPORTED);
             for (path, mtime, up) in &ups {
                 f.ingest(
@@ -836,10 +908,7 @@ fn take_in_tree(
             ))
         })
         .map_err(|e| e.to_string())?;
-    let summary = match &out.version {
-        Some(v) => format!("{}: version {}", out.summary, v.seq),
-        None => format!("{}: nothing changed", out.summary),
-    };
+    let summary = ended(app, r, &out, log);
     Ok((
         true,
         summary,
@@ -916,7 +985,7 @@ fn run_oci(
     req: &ImportReq,
     src: &RegistryAddr,
     out: &Fetching,
-    by: Actor<'_>,
+    by: &By,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -1040,7 +1109,7 @@ fn run_oci(
     let (n_img, n_man) = (req.images.len(), manifests.len());
     let out = app
         .engine
-        .change(r, by, |_, e| {
+        .change(r, by.at_commit(app, r), |_, e| {
             e.set_origin(IMPORTED);
             for m in &manifests {
                 e.put(
@@ -1065,12 +1134,9 @@ fn run_oci(
     // rollback's are.
     if out.version.is_some() && pkgpod_engine::moves_immutable(&out.summary) {
         app.auth
-            .audit_repo(by.name, "import", r.id, &r.name, &out.summary);
+            .audit_repo(&by.name, "import", r.id, &r.name, &out.summary);
     }
-    let summary = match &out.version {
-        Some(v) => format!("{}: version {}", out.summary, v.seq),
-        None => format!("{}: nothing changed", out.summary),
-    };
+    let summary = ended(app, r, &out, log);
     Ok((
         true,
         summary,
@@ -1121,6 +1187,103 @@ mod tests {
         assert_eq!(as_source("Acme", "ppa"), "Acme");
         assert_eq!(as_source("", "ppa"), pkgpod_deb::format::NONE);
         assert_eq!(as_source("", ""), "");
+    }
+
+    /// An import job's warnings are written to its log, and its summary
+    /// says how many; where its repository reads deps_from, the log
+    /// every logged-in reader sees says how many alone.
+    #[test]
+    fn import_warnings_go_to_the_log_but_of_deps_from() {
+        let lines = std::sync::Mutex::new(Vec::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        assert_eq!(warned(&[], true, &log), "");
+        assert!(lines.lock().unwrap().is_empty());
+        let ws = [
+            "hello 1.0 (amd64) in stable needs libnone, which neither stable nor deps_from has"
+                .to_string(),
+            "link current points at builds/b1, which is not there".to_string(),
+        ];
+        assert_eq!(warned(&ws, false, &log), "; 2 warning(s), in the log");
+        let said = std::mem::take(&mut *lines.lock().unwrap());
+        assert_eq!(said, ws.clone().map(|w| format!("warning: {w}")));
+        let ws = [
+            ws[0].clone(),
+            "deps_from secret/stable: no dist stable".to_string(),
+            "1 deps_from repository was left out of these warnings: you may not read it"
+                .to_string(),
+        ];
+        assert_eq!(
+            warned(&ws, true, &log),
+            "; 3 warning(s), in the version's checks"
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "warning: 3 warning(s), not written here: the repository reads deps_from; its version's checks show them to who may read it"
+            ]
+        );
+    }
+
+    /// An import job commits as an admin of its repository only while
+    /// its caller is one still: one whose grant went, or who is
+    /// disabled, does not; a token's role stays its ceiling; a writer
+    /// made an admin meanwhile is not one.
+    #[test]
+    fn import_job_reads_its_caller_s_admin_role_again() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let n = NewRepo {
+            name: "k".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: Value::Null,
+        };
+        let k = app.engine.create_repo(n, "test").unwrap();
+        let ann = app.auth.create_user("ann", "ann-password", false).unwrap();
+        let grant = |role: &str| {
+            app.db
+                .write(|tx| {
+                    tx.execute("DELETE FROM grants WHERE user = ?1", [ann.id])?;
+                    tx.execute(
+                        "INSERT INTO grants (user, repo, role) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![ann.id, k.id, role],
+                    )
+                })
+                .unwrap();
+        };
+        let reads = BTreeSet::new();
+        let by = |c: &Caller| {
+            let admin = crate::serving::role(&app, c, &k) == Some(Role::Admin);
+            By::of(
+                c,
+                Actor {
+                    admin,
+                    ..Actor::reading("ann", &reads)
+                },
+            )
+        };
+        let c = Caller {
+            user: Some(ann.clone()),
+            scope: None,
+        };
+        grant("admin");
+        let started = by(&c);
+        assert!(started.admin && started.at_commit(&app, &k).admin);
+        grant("write");
+        assert!(!started.at_commit(&app, &k).admin);
+        let writer = by(&c);
+        grant("admin");
+        assert!(started.at_commit(&app, &k).admin);
+        assert!(!writer.at_commit(&app, &k).admin);
+        app.db
+            .write(|tx| tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [ann.id]))
+            .unwrap();
+        assert!(!started.at_commit(&app, &k).admin);
     }
 
     /// An import stages by its repository's id: one made again under the

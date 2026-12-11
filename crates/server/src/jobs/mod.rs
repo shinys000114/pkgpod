@@ -2095,7 +2095,9 @@ mod tests {
         assert_eq!((e.to_string().as_str(), e.status().as_u16()), (full, 507));
         let req: import::ImportReq =
             serde_json::from_value(json!({"source": "http://127.0.0.1:9/files/"})).unwrap();
-        let e = import::start(&app, &names, "hello", req, Reach::Internal, "ann").unwrap_err();
+        let anon = crate::auth::Caller::anonymous();
+        let e = import::start(&app, &names, "hello", req, Reach::Internal, &anon, "ann");
+        let e = e.unwrap_err();
         assert_eq!(e.to_string(), full);
         drop(names);
         let w = crate::serving::proxy::tests::Warned::default();
