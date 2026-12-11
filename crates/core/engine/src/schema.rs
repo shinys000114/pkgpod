@@ -274,14 +274,17 @@ CREATE TABLE pkg_state (
     PRIMARY KEY (repo, name, version)
 ) WITHOUT ROWID;
 -- A blob of a repository that is not served (it holds a secret): why,
--- who said so and when. Garbage collection keeps it, so that it can be
--- looked at; it goes with its repository.
+-- who said so and when, and the blob it was redacted with (`beside`:
+-- one it is served beside, made from the same upload), NULL where it
+-- was redacted on its own. Garbage collection keeps it, so that it can
+-- be looked at; it goes with its repository.
 CREATE TABLE redactions (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     sha256 BLOB NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     actor TEXT NOT NULL,
     at INTEGER NOT NULL,
+    beside BLOB,
     PRIMARY KEY (repo, sha256)
 ) WITHOUT ROWID;
 -- A change to a hosted repository held back, not committed: computed on

@@ -70,13 +70,16 @@ pub struct StateRow {
     pub at: i64,
 }
 
-/// A redacted blob: why, who said so and when.
+/// A redacted blob: why, who said so and when; the blob it was redacted
+/// with ([`Engine::redact_beside`]), none where it was redacted on its
+/// own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Redaction {
     pub sha256: Digest,
     pub reason: String,
     pub actor: String,
     pub at: i64,
+    pub beside: Option<Digest>,
 }
 
 fn state_of(s: String) -> rusqlite::Result<State> {
@@ -211,9 +214,11 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("no repository of id {repo}")))
     }
 
-    /// Redacts blob `sha256` of repository `repo` (by id): why
-    /// (`reason`), said by `actor`. Whether it was not redacted before;
-    /// one redacted again takes the reason given.
+    /// Redacts blob `sha256` of repository `repo` (by id) on its own:
+    /// why (`reason`), said by `actor`. Whether it was not redacted
+    /// before; one redacted again takes the reason given, and one
+    /// redacted beside another ([`Engine::redact_beside`]) is its own
+    /// from then on.
     pub fn redact(&self, repo: i64, sha256: &Digest, reason: &str, actor: &str) -> Result<bool> {
         let at = now();
         // A collection's round marks it, or waits for it: it does not
@@ -233,14 +238,44 @@ impl Engine {
                 "INSERT INTO redactions (repo, sha256, reason, actor, at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (repo, sha256) DO UPDATE SET reason = excluded.reason,
-                     actor = excluded.actor, at = excluded.at
-                 WHERE reason != excluded.reason",
+                     actor = excluded.actor, at = excluded.at, beside = NULL
+                 WHERE reason != excluded.reason OR beside IS NOT NULL",
                 params![repo, sha256, reason, actor, at],
             )?;
             if n > 0 {
                 raise(tx, repo)?;
             }
             Ok(!was)
+        })
+    }
+
+    /// Redacts blob `sha256` of repository `repo` (by id) with blob
+    /// `with`, which it is served beside (made from the same upload),
+    /// for the same `reason`, said by `actor`, unless it is redacted
+    /// already: whether it was not. Serving `with` again may serve it
+    /// again; one redacted on its own stays.
+    pub fn redact_beside(
+        &self,
+        repo: i64,
+        sha256: &Digest,
+        with: &Digest,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        let at = now();
+        let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        self.db().write(|tx| {
+            there(tx, repo)?;
+            let n = tx.execute(
+                "INSERT INTO redactions (repo, sha256, reason, actor, at, beside)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (repo, sha256) DO NOTHING",
+                params![repo, sha256, reason, actor, at, with],
+            )?;
+            if n > 0 {
+                raise(tx, repo)?;
+            }
+            Ok(n > 0)
         })
     }
 
@@ -264,7 +299,8 @@ impl Engine {
     pub fn redacted(&self, repo: i64, sha256: &Digest) -> Result<Option<Redaction>> {
         Ok(self.db().read(|c| {
             c.query_row(
-                "SELECT reason, actor, at FROM redactions WHERE repo = ?1 AND sha256 = ?2",
+                "SELECT reason, actor, at, beside FROM redactions
+                 WHERE repo = ?1 AND sha256 = ?2",
                 params![repo, sha256],
                 |r| {
                     Ok(Redaction {
@@ -272,6 +308,7 @@ impl Engine {
                         reason: r.get(0)?,
                         actor: r.get(1)?,
                         at: r.get(2)?,
+                        beside: r.get(3)?,
                     })
                 },
             )
@@ -283,7 +320,7 @@ impl Engine {
     pub fn redactions(&self, repo: i64) -> Result<Vec<Redaction>> {
         Ok(self.db().read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT sha256, reason, actor, at FROM redactions WHERE repo = ?1
+                "SELECT sha256, reason, actor, at, beside FROM redactions WHERE repo = ?1
                  ORDER BY at DESC, sha256",
             )?;
             st.query_map([repo], |r| {
@@ -292,6 +329,7 @@ impl Engine {
                     reason: r.get(1)?,
                     actor: r.get(2)?,
                     at: r.get(3)?,
+                    beside: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -516,5 +554,28 @@ pub(crate) mod tests {
         assert_eq!(e.redacted_blobs().unwrap(), [("main".to_string(), b)]);
         let err = e.redact(9, &a, "", "admin").unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "{err}");
+    }
+
+    /// A blob redacted beside another keeps which; one redacted already
+    /// is left as it is; redacted on its own then, it is its own.
+    #[test]
+    fn redaction_beside_another_blob() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        row(&e, 7, "hosted");
+        let (a, b, c) = (Digest::of(b"a"), Digest::of(b"b"), Digest::of(b"c"));
+        assert!(e.redact(7, &a, "holds a key", "admin").unwrap());
+        assert!(e.redact_beside(7, &b, &a, "holds a key", "admin").unwrap());
+        assert!(e.redact(7, &c, "own", "dev").unwrap());
+        assert!(!e.redact_beside(7, &c, &a, "holds a key", "admin").unwrap());
+        let beside = |x: &Digest| e.redacted(7, x).unwrap().unwrap().beside;
+        assert_eq!((beside(&a), beside(&b), beside(&c)), (None, Some(a), None));
+        assert_eq!(e.redacted(7, &c).unwrap().unwrap().reason, "own");
+        assert_eq!(e.state_generation(7).unwrap(), 3);
+        assert!(!e.redact(7, &b, "holds a key", "dev").unwrap());
+        assert_eq!(beside(&b), None);
+        assert_eq!(e.state_generation(7).unwrap(), 4);
+        let listed: Vec<_> = e.redactions(7).unwrap().iter().map(|x| x.beside).collect();
+        assert_eq!(listed, [None, None, None]);
     }
 }

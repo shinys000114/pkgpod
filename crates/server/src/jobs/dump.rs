@@ -67,7 +67,8 @@
 //! repos/<name>/states.jsonl its package versions not available, when
 //!                           any: name, version, state, reason, actor, at
 //! repos/<name>/redactions.jsonl its blobs not served, when any: sha256,
-//!                           reason, actor, at
+//!                           reason, actor, at, beside (the blob it was
+//!                           redacted with; null: on its own)
 //! repos/<name>/rejected.jsonl an OCI registry's manifests and blobs not
 //!                           served by their digest, as held changes
 //!                           that ended unreleased brought them alone,
@@ -992,7 +993,8 @@ pub fn export(
         )?;
         rep.redactions += lines_of(
             &c,
-            "SELECT sha256, reason, actor, at FROM redactions WHERE repo = ?1 ORDER BY sha256",
+            "SELECT sha256, reason, actor, at, beside FROM redactions WHERE repo = ?1
+             ORDER BY sha256",
             r.id,
             &dir.join("redactions.jsonl"),
             &mut |_| Ok(()),

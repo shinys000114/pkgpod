@@ -1458,6 +1458,9 @@ fn states(
                 s("reason").unwrap_or_default().to_string(),
                 s("actor").unwrap_or("import").to_string(),
                 at,
+                // Redacted with another blob; else on its own, where
+                // it stays redacted.
+                s("beside").and_then(|h| h.parse::<Digest>().ok()),
             )),
             _ => {
                 return Err(bad(
@@ -1484,11 +1487,11 @@ fn states(
             ])?;
         }
         let mut ins = tx.prepare_cached(
-            "INSERT OR REPLACE INTO redactions (repo, sha256, reason, actor, at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO redactions (repo, sha256, reason, actor, at, beside)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for (d, reason, actor, at) in &red {
-            ins.execute(rusqlite::params![r.id, d, reason, actor, at])?;
+        for (d, reason, actor, at, beside) in &red {
+            ins.execute(rusqlite::params![r.id, d, reason, actor, at, beside])?;
         }
         tx.execute(
             "UPDATE repos SET state_gen = state_gen + 1 WHERE id = ?1",
@@ -3328,7 +3331,8 @@ mod tests {
 
     /// A dump's states and redactions go in before its tree: the index
     /// the import's commit publishes leaves out a quarantined version,
-    /// and a redacted file is withheld from the start.
+    /// and a redacted file is withheld from the start, one redacted with
+    /// another still beside it.
     #[test]
     fn dump_states_go_in_before_the_tree_is_published() {
         let d = tempfile::tempdir().unwrap();
@@ -3359,6 +3363,10 @@ mod tests {
         let two = Digest::of(b"hello/hello-2.0.tar.gz");
         old.engine
             .redact(r.id, &two, "holds a key", "admin")
+            .unwrap();
+        let one = Digest::of(b"hello/hello-1.0.tar.gz");
+        old.engine
+            .redact_beside(r.id, &one, &two, "holds a key", "admin")
             .unwrap();
         let dump = d.path().join("dump");
         export(&old, &dump, all(), &mut |_| {}).unwrap();
@@ -3391,6 +3399,8 @@ mod tests {
         let w = crate::serving::withheld::of(&new, &py).unwrap();
         assert_eq!(w.redacted(&two), Some("holds a key"));
         assert_eq!(w.quarantined("hello", "1.0"), Some("a bad build"));
+        let with = |x: &Digest| new.engine.redacted(py.id, x).unwrap().unwrap().beside;
+        assert_eq!((with(&two), with(&one)), (None, Some(two)));
     }
 
     /// The versions of files a files repository keeps go with its dump

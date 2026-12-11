@@ -201,7 +201,8 @@ do the files served beside it that hold what it holds or are made from
 it (a wheel's `.metadata`; a Maven file's checksums and its `.asc`
 signature, with the signature's own checksums). Its admins still
 download it to look at it, and serve it again, with those, when it is
-fixed or was a false alarm:
+fixed or was a false alarm; a file beside it that was redacted on its
+own stays redacted until it is served again itself:
 
 ```sh
 pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
@@ -210,7 +211,10 @@ pkgpod unredact ppa pool/main/h/hello/hello_1.0_amd64.deb
 ```
 
 A file is named by its path in the current version (or a proxy's
-cache) or by `sha256:<hex>`. The API has
+cache) or by `sha256:<hex>`, of a file any version kept holds (an OCI
+layer only an older manifest names, as `pkgpod repo scan` gives it).
+The list of redactions (`pkgpod --json redactions`) says with each
+the file it was redacted with (`with`; null: on its own). The API has
 `/api/v1/repos/<repo>/states` (`GET`, `PUT`) and
 `/api/v1/repos/<repo>/redactions` (`GET`, `POST`; `DELETE
 /redactions/<sha256>`; `GET /redactions/<sha256>/file` for the

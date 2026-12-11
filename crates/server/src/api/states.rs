@@ -239,7 +239,8 @@ pub(crate) async fn state_set(
     .await
 }
 
-/// Redaction `x` of repository `r`, with the paths it held the blob at.
+/// Redaction `x` of repository `r`, with the paths it held the blob at,
+/// and the blob it was redacted with (`with`; null: on its own).
 fn redaction_json(app: &App, r: &RepoInfo, x: &pkgpod_engine::Redaction) -> Result<Value> {
     Ok(json!({
         "sha256": x.sha256.hex(),
@@ -247,6 +248,7 @@ fn redaction_json(app: &App, r: &RepoInfo, x: &pkgpod_engine::Redaction) -> Resu
         "actor": x.actor,
         "at": x.at,
         "paths": app.engine.blob_paths(r.id, &x.sha256, PATHS)?,
+        "with": x.beside.map(|d| d.hex()),
     }))
 }
 
@@ -313,23 +315,29 @@ fn blob_at(app: &App, r: &RepoInfo, path: &str) -> Result<Option<Digest>> {
 }
 
 /// Whether repository `r` holds or held blob `sha`: at a path of one of
-/// its versions (a proxy's cache), or referenced by a blob of its current
-/// version (an OCI manifest's layers, [`pkgpod_engine::Format::references`]).
+/// its versions (a proxy's cache), or referenced by a blob of a version
+/// it keeps (an OCI manifest's layers, [`pkgpod_engine::Format::references`]),
+/// an older one's too, as its scan reads them ([`crate::jobs::scan`]).
+/// A directory versions share is read once.
 fn holds(app: &App, r: &RepoInfo, sha: &Digest) -> Result<bool> {
     if !app.engine.blob_paths(r.id, sha, 1)?.is_empty() {
         return Ok(true);
     }
-    let Some(v) = app.engine.current(r)? else {
-        return Ok(false);
-    };
     let f = app.engine.format(&r.format)?;
     let store = r.store();
-    Ok(app
-        .engine
-        .objects()
-        .walk(&v.root, "")?
-        .iter()
-        .any(|(_, e)| f.references(e, &store).contains(sha)))
+    let objects = app.engine.objects();
+    let mut seen = HashSet::new();
+    let mut found = false;
+    for v in app.engine.versions(&r.name)? {
+        objects.reach_paths(&v.root, &mut seen, &mut |_, e, _| {
+            found = found || f.references(e, &store).contains(sha);
+            Ok(())
+        })?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The blobs repository `r` serves beside blob `sha`, made from the
@@ -388,7 +396,8 @@ fn beside(app: &App, r: &RepoInfo, sha: &Digest) -> Result<Vec<(Digest, String)>
 /// repository on its storage names). What the repository serves beside
 /// it from the same upload ([`beside`]: a wheel's core metadata, which
 /// holds its README) is redacted with it, for the same reason, where it
-/// is not already.
+/// is not already ([`pkgpod_engine::Engine::redact_beside`]); a file
+/// redacted with another before is its own once redacted itself.
 pub(crate) async fn redact(
     State(app): St,
     Who(c): Who,
@@ -440,7 +449,7 @@ pub(crate) async fn redact(
             if app.engine.redacted(r.id, &d)?.is_some() {
                 continue;
             }
-            let new = app.engine.redact(r.id, &d, reason, c.name())?;
+            let new = app.engine.redact_beside(r.id, &d, &sha, reason, c.name())?;
             let detail = match reason {
                 "" => format!("sha256:{} (beside sha256:{})", d.hex(), sha.hex()),
                 why => format!("sha256:{} (beside sha256:{}): {why}", d.hex(), sha.hex()),
@@ -463,10 +472,11 @@ pub(crate) async fn redact(
 }
 
 /// Serves a redacted blob again, and what is served beside it from the
-/// same upload ([`beside`], beside those in turn too) where that is
-/// redacted, unless another file still redacted, not one of those, has
-/// it beside it too (two wheels of a version may hold the same core
-/// metadata).
+/// same upload ([`beside`], beside those in turn too) where that was
+/// redacted with a file, not on its own, unless a file that stays
+/// redacted has it beside it too: one redacted on its own (a signature
+/// keeps its checksums), or another file (two wheels of a version may
+/// hold the same core metadata).
 pub(crate) async fn unredact(
     State(app): St,
     Who(c): Who,
@@ -492,27 +502,41 @@ pub(crate) async fn unredact(
         let path = first_path(app, &r, &sha);
         let told = json!({"sha256": sha.hex(), "path": path, "reason": "", "actor": c.name()});
         crate::ops::webhooks::emit_or_log(app, "unredacted", &r.name, told);
-        let with = beside(app, &r, &sha)?;
-        let mut still = None;
-        for (d, path) in &with {
-            let (d, path) = (*d, path.clone());
-            if app.engine.redacted(r.id, &d)?.is_none() {
-                continue;
+        // The files beside it redacted with a file: served again with
+        // it, unless what stays redacted keeps them.
+        let mut lift: Vec<(Digest, String)> = Vec::new();
+        for (d, path) in beside(app, &r, &sha)? {
+            if app
+                .engine
+                .redacted(r.id, &d)?
+                .is_some_and(|x| x.beside.is_some())
+            {
+                lift.push((d, path));
             }
-            // What the other redactions keep redacted beside them, read
-            // once: those of files beside this one, served again with
-            // it, keep nothing.
-            if still.is_none() {
-                let mut kept = Vec::new();
-                for x in app.engine.redactions(r.id)? {
-                    if with.iter().any(|(w, _)| *w == x.sha256) {
-                        continue;
-                    }
-                    kept.extend(beside(app, &r, &x.sha256)?.into_iter().map(|(d, _)| d));
+        }
+        let lifted = |d: &Digest| lift.iter().any(|(l, _)| l == d);
+        // What stays redacted (every other file, those beside this one
+        // redacted on their own too) keeps what is beside it, and that
+        // in turn what is beside it.
+        let mut stays: Vec<Digest> = app
+            .engine
+            .redactions(r.id)?
+            .into_iter()
+            .map(|x| x.sha256)
+            .filter(|x| *x != sha && !lifted(x))
+            .collect();
+        let mut kept = HashSet::new();
+        let mut i = 0;
+        while i < stays.len() && !lift.is_empty() {
+            for (d, _) in beside(app, &r, &stays[i])? {
+                if kept.insert(d) && lifted(&d) {
+                    stays.push(d);
                 }
-                still = Some(kept);
             }
-            if still.as_ref().is_some_and(|k| k.contains(&d)) || !app.engine.unredact(r.id, &d)? {
+            i += 1;
+        }
+        for (d, path) in &lift {
+            if kept.contains(d) || !app.engine.unredact(r.id, d)? {
                 continue;
             }
             let detail = format!("sha256:{} (beside sha256:{})", d.hex(), sha.hex());

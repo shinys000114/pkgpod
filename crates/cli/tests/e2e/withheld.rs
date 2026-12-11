@@ -553,6 +553,80 @@ fn maven_checksums_and_signature_go_with_their_file() {
     }
 }
 
+/// A file redacted on its own stays redacted when a file it is served
+/// beside is served again: a Maven jar's signature redacted first (its
+/// checksums with it), then the jar; or redacted with the jar, then on
+/// its own. Unredacting the jar serves it and its checksums again, not
+/// the signature or the signature's checksums, until the signature is
+/// unredacted itself.
+#[test]
+fn unredact_keeps_a_file_redacted_on_its_own() {
+    let s = Server::start();
+    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    let pw = admin_password(&s);
+    let dir = "org/acme/hello/1.0.0";
+    let pom = hello_pom("1.0.0");
+    for (file, body) in [
+        ("hello-1.0.0.pom", pom.as_str()),
+        ("hello-1.0.0.jar", "hello jar"),
+        ("hello-1.0.0.jar.asc", "hello signature"),
+    ] {
+        let url = s.url(&format!("/mh/{dir}/{file}"));
+        let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+        assert_eq!(r.status, 201, "{file}: {}", r.body);
+    }
+    let with_sums = |file: &str| -> Vec<String> {
+        let mut v = vec![file.to_string()];
+        v.extend(["md5", "sha1", "sha256", "sha512"].map(|x| format!("{file}.{x}")));
+        v
+    };
+    let (jar, asc) = (
+        with_sums("hello-1.0.0.jar"),
+        with_sums("hello-1.0.0.jar.asc"),
+    );
+    // Each file's answer, and why where it is refused.
+    let answers = |files: &[String]| -> Vec<(u16, Option<String>)> {
+        files
+            .iter()
+            .map(|f| {
+                let r = anon(&s, &format!("/mh/{dir}/{f}"));
+                (r.status, r.h("x-pkgpod-why"))
+            })
+            .collect()
+    };
+    let served = vec![(200, None); 5];
+    let gone = |why: &str| vec![(410, Some(format!("redacted: {why}"))); 5];
+    let redact = |file: &str, why: &str| {
+        cli_ok(&s, &format!("redact mh {dir}/{file} --reason {why}"));
+    };
+    // The signature on its own, then the jar.
+    redact("hello-1.0.0.jar.asc", "forged");
+    redact("hello-1.0.0.jar", "leaked");
+    assert_eq!(
+        (answers(&jar), answers(&asc)),
+        (gone("leaked"), gone("forged"))
+    );
+    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    assert_eq!(
+        (answers(&jar), answers(&asc)),
+        (served.clone(), gone("forged"))
+    );
+    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar.asc"));
+    assert_eq!(answers(&asc), served);
+    // With the jar, then on its own: its own from then, its checksums
+    // kept with it.
+    redact("hello-1.0.0.jar", "leaked");
+    assert_eq!(answers(&asc), gone("leaked"));
+    redact("hello-1.0.0.jar.asc", "forged");
+    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    assert_eq!(answers(&jar), served);
+    let mut kept = gone("leaked");
+    kept[0] = (410, Some("redacted: forged".into()));
+    assert_eq!(answers(&asc), kept);
+    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar.asc"));
+    assert_eq!(answers(&asc), served);
+}
+
 /// A quarantined Terraform provider version's sums and their signature,
 /// made here beside its packages, are refused with them (403), and
 /// served again once it is available.

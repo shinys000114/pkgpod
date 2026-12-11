@@ -542,6 +542,46 @@ fn oci_redacted_and_quarantined() {
     );
 }
 
+/// A layer only an older version names (its tag pushed again, the old
+/// manifest pruned) is redacted by the command a scan of the repository
+/// gives for it, by its sha256, as the scan reads every version kept.
+/// A blob no version names is not.
+#[test]
+fn oci_layer_only_an_older_version_names_is_redacted() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s scan_secrets=false");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let dir = s.dir.path().join("leaky");
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    let token = format!("{}{}", ["gl", "pat", "-"].concat(), "x1-_".repeat(5));
+    let body = format!("settings\ntoken: {token}\n");
+    std::fs::write(dir.join("etc/settings.yml"), body).unwrap();
+    let leaky = crate::formats::tar_gz(&dir, &["etc"]);
+    let cfg = reg.blob("img/app", b"{}");
+    let l = reg.blob("img/app", &leaky);
+    let m = image_manifest(&cfg, &[(&l, leaky.len())], None)
+        .replace("layer.v1.tar\"", "layer.v1.tar+gzip\"");
+    assert_eq!(reg.manifest("img/app", "1.0", OCI_M, &m).0, 201);
+    reg.push_image("img/app", "1.0", b"hello clean layer");
+    cli_ok(&s, "op img prune -y");
+    let out = s.pkgpod("repo scan img --wait");
+    let redact = format!("pkgpod redact img {l} --reason ");
+    let cmd = out.lines().find(|x| x.contains(&redact));
+    assert!(cmd.is_some(), "{out}");
+    let out = s.cli(&["redact", "img", &l, "--reason", "leaked"]).unwrap();
+    assert!(out.contains(&format!("redacted {l}")), "{out}");
+    let listed = s.json(&["redactions", "img"]);
+    assert_eq!(
+        listed[0]["sha256"],
+        l.trim_start_matches("sha256:"),
+        "{listed}"
+    );
+    let stray = reg.blob("img/app", b"hello stray blob");
+    let e = cli_fails(&s, &format!("redact img {stray}"));
+    assert!(e.contains("img holds no file of sha256"), "{e}");
+}
+
 /// A quarantined tag's whole image is refused by its digests, hosted
 /// and in a proxy: its index's platform manifests, their layers, and
 /// its manifests asked for as blobs, at any image's address; a config
