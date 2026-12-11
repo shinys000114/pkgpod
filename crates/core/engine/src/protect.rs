@@ -6,11 +6,12 @@
 //!
 //! - `replace` (never, admin, write; the formats that have it): a change
 //!   of a package version's file to other content ([`Format::replaced`])
-//!   by an upload, a change or a promotion is allowed only as it says.
-//!   Where uploads ask for a replacement (a `replace` parameter), they
-//!   still do: the setting says who may.
+//!   by an upload, a change, a promotion or an import job is allowed
+//!   only as it says. Where uploads and imports ask for a replacement (a
+//!   `replace` parameter), they still do: the setting says who may.
 //! - `publish_rules` (`[{pattern, role: admin}]`): a new name matching
-//!   one is published first by an admin of the repository.
+//!   one is published first by an admin of the repository (an upload's,
+//!   a change's, a promotion's or an import job's).
 //! - `protect_names` (on by default): a first upload of a name a proxy of
 //!   the same format already saw upstream is refused until the name is
 //!   claimed ([`Engine::claim_name`]); and the names published here or
@@ -21,6 +22,11 @@
 //!   so in its summary; a rollback by an admin of the repository, or an
 //!   import, may move it, its summary naming the tags moved (a writer's
 //!   rollback that would is refused, as it is planned).
+//!
+//! An import job (an archive, a tree, images; [`Origin::Import`] with no
+//! `version`) is judged as its caller, as an upload is; a dump's import
+//! (`admin import`, which names the version it was) puts back what was,
+//! as a rollback does, and is not.
 //!
 //! A name a hosted repository has held stays in its names (so proxies
 //! do not fetch it) until it is released, once no version of it is
@@ -232,15 +238,18 @@ pub(crate) fn check_commit(
     if r.kind != Kind::Hosted {
         return Ok(());
     }
-    // What a client or a promotion brings in; a rollback, a cleanup, a
-    // republish, an import or a sync puts back or takes out what was.
+    // What a client, a promotion or an import job brings in, as its
+    // caller; a rollback, a cleanup, a republish, a dump's import or a
+    // sync puts back or takes out what was.
     let upload = made.origin == Origin::Upload;
-    if !(upload || matches!(made.origin, Origin::Change | Origin::Promote { .. })) {
+    let import = matches!(made.origin, Origin::Import { version: None, .. });
+    if !(upload || import || matches!(made.origin, Origin::Change | Origin::Promote { .. })) {
         return Ok(());
     }
     let replace = r.setting_str("replace");
-    // A tag that is not moved or deleted.
-    if let Some((tag, _)) = immutable_moved(r, f, changes).first() {
+    // A tag that is not moved or deleted: an import may move one, its
+    // summary naming it (as it is planned).
+    if !import && let Some((tag, _)) = immutable_moved(r, f, changes).first() {
         return Err(Error::Conflict(format!(
             "{tag} is an immutable tag of {} (immutable_tags): it is not moved or deleted",
             r.name
@@ -305,7 +314,9 @@ pub(crate) fn check_commit(
                 it.name, r.name
             )));
         }
-        // Which proxy is not said: the uploader may not read it.
+        // Which proxy is not said: the uploader may not read it. An
+        // import's names are not published here to proxies, so it is
+        // not asked to claim them.
         if upload && protect && upstream_first(tx, &r.format, &key)? {
             return Err(Error::Conflict(format!(
                 "{} came from upstream first (a proxy of {} repositories here has fetched it): to publish it here, claim it first (pkgpod names claim {} {})",
@@ -984,5 +995,60 @@ mod tests {
             e.release_name("docs", "hello"),
             Err(Error::Invalid(_))
         ));
+    }
+
+    /// An import job is judged as its caller: a writer's that replaces a
+    /// package version's file (replace=admin) or brings a name
+    /// publish_rules give to admins is refused, an admin's taken in. It
+    /// may move an immutable tag, naming it. A dump's import (its
+    /// version named) puts back what was, a writer's too.
+    #[test]
+    fn an_import_job_replaces_and_publishes_as_its_caller() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let rules = json!({"publish_rules": [{"pattern": "acme-*", "role": "admin"}]});
+        let r = hosted(&e, "acme", rules).unwrap();
+        // Its tags' files replaced by whoever writes.
+        let tags = json!({"immutable_tags": ["v*"], "replace": "write"});
+        let img = hosted(&e, "img", tags).unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        upload(&e, &r, "p/hello_1", Some(one.clone()), false).unwrap();
+        upload(&e, &img, "tags/app_v1", Some(one.clone()), false).unwrap();
+        // Puts `path` into `r` as an import, a dump's where `dump`.
+        let import_in = |r: &RepoInfo, path: &str, entry: &Entry, admin: bool, dump: bool| {
+            let by = Actor {
+                name: "dev",
+                reads: None,
+                admin,
+            };
+            e.change(r, by, |_, ed| {
+                ed.set_origin(Origin::Import {
+                    version: dump.then_some(1),
+                    was: None,
+                });
+                ed.put(path, entry.clone())?;
+                Ok(format!("imported {path}"))
+            })
+        };
+        let import = |path: &str, entry: &Entry, admin: bool, dump: bool| {
+            import_in(&r, path, entry, admin, dump)
+        };
+        let refused = |path: &str, says: &str| {
+            conflict(import(path, &two, false, false).map(drop), says);
+        };
+        refused("p/hello_1", "replace=admin");
+        refused(
+            "p/acme-tool_1",
+            "acme-tool is a new name in acme, whose publish_rules give it to its admins",
+        );
+        import("p/hello_1", &two, true, false).unwrap();
+        import("p/acme-tool_1", &two, true, false).unwrap();
+        let out = import_in(&img, "tags/app_v1", &two, false, false).unwrap();
+        assert_eq!(
+            out.summary,
+            "imported tags/app_v1 (moves immutable tags app:v1)"
+        );
+        import("p/hello_1", &one, false, true).unwrap();
+        import("p/acme-dump_1", &one, false, true).unwrap();
     }
 }

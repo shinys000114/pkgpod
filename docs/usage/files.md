@@ -448,7 +448,8 @@ The source is `rsync://`, `host::module`, an `http(s)://` directory
 (its listings), or a directory on the server (server admins only),
 read where it is and left as it was; symbolic links there are left
 out. `--exclude` takes the same patterns as a mirror's `excludes`;
-`--replace` replaces files at the same path with other content. In the
+`--replace` replaces files at the same path with other content, as the
+repository's `replace` lets the one who starts the import. In the
 console: Upload & change, Import.
 
 ## Proxies

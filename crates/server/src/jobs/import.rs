@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pkgpod_base::addr::{Address, RegistryAddr, Use};
-use pkgpod_engine::{RepoInfo, Upload};
+use pkgpod_engine::{Actor, RepoInfo, Upload};
 use pkgpod_net::Reach;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -99,6 +99,32 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(d)
 }
 
+/// Who an import job acts as: its caller as it started the job, kept
+/// for the job's thread ([`By::actor`]).
+struct By {
+    name: String,
+    reads: Option<BTreeSet<String>>,
+    admin: bool,
+}
+
+impl By {
+    fn of(a: Actor<'_>) -> By {
+        By {
+            name: a.name.to_string(),
+            reads: a.reads.cloned(),
+            admin: a.admin,
+        }
+    }
+
+    fn actor(&self) -> Actor<'_> {
+        Actor {
+            name: &self.name,
+            reads: self.reads.as_ref(),
+            admin: self.admin,
+        }
+    }
+}
+
 /// Starts an import job into repository `repo`, read with the names
 /// held ([`crate::jobs::start`]), for one whose fetches reach `reach`:
 /// a server admin ([`Reach::Internal`]), whose import may also read a
@@ -107,14 +133,22 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
 /// once, for the repository's format; the job fetches from that. None
 /// starts while the repository's disk, or the data directory's, takes no
 /// new bytes ([`crate::ops::disk::Disks::takes`]).
-pub fn start(
+///
+/// The job's change is `actor`'s, as an upload is: the repository's
+/// `replace` and `publish_rules` read whether it administers the
+/// repository ([`Actor::admin`]), as it did when the job was started.
+/// What it takes in is not checked before (hooks, the scanner): `pkgpod
+/// repo scan` reads it.
+pub fn start<'a>(
     app: &Arc<App>,
     names: &crate::Names,
     repo: &str,
     req: ImportReq,
     reach: Reach,
-    actor: &str,
+    actor: impl Into<Actor<'a>>,
 ) -> Result<i64> {
+    let by = By::of(actor.into());
+    let actor = by.name.clone();
     let r = app.engine.repo(repo)?;
     app.disk.takes(&r.storage)?;
     // The source goes into the job's log and summary and the version's,
@@ -131,7 +165,6 @@ pub fn start(
         Address::Local(p) => Some(local_dir(p.path())?),
         _ => None,
     };
-    let actor2 = actor.to_string();
     if let Address::Registry(reg) = src {
         if req.images.is_empty() {
             return Err(Error::Invalid("name the images to import".into()));
@@ -144,13 +177,13 @@ pub fn start(
             names,
             r,
             "import",
-            actor,
+            &actor,
             Box::new(move |app, r, cancel, log| {
                 // The registry's host, checked before anything is asked
                 // of it.
                 let out = Fetching::new(app.egress(), reach);
                 out.check(reg.origin().host())?;
-                run_oci(app, r, &req, &reg, &out, &actor2, cancel, log)
+                run_oci(app, r, &req, &reg, &out, by.actor(), cancel, log)
             }),
         );
     }
@@ -165,9 +198,9 @@ pub fn start(
                 names,
                 r,
                 "import",
-                actor,
+                &actor,
                 Box::new(move |app, r, cancel, log| {
-                    run_files_local(app, r, &req, &src, &dir, &prefix, &actor2, cancel, log)
+                    run_files_local(app, r, &req, &src, &dir, &prefix, by.actor(), cancel, log)
                 }),
             );
         }
@@ -176,10 +209,10 @@ pub fn start(
             names,
             r,
             "import",
-            actor,
+            &actor,
             Box::new(move |app, r, cancel, log| {
                 let out = Fetching::new(app.egress(), reach);
-                run_files(app, r, &req, &src, &out, &prefix, &actor2, cancel, log)
+                run_files(app, r, &req, &src, &out, &prefix, by.actor(), cancel, log)
             }),
         );
     }
@@ -199,10 +232,10 @@ pub fn start(
         names,
         r,
         "import",
-        actor,
+        &actor,
         Box::new(move |app, r, cancel, log| {
             let out = Fetching::new(app.egress(), reach);
-            run(app, r, &req, &src, &out, &actor2, cancel, log)
+            run(app, r, &req, &src, &out, by.actor(), cancel, log)
         }),
     )
 }
@@ -239,7 +272,7 @@ fn run(
     req: &ImportReq,
     src: &Address,
     out: &Fetching,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -249,7 +282,7 @@ fn run(
     let room = |e: std::io::Error| format!("the import's work directory: {e}");
     std::fs::create_dir_all(&staging).map_err(room)?;
     std::fs::create_dir_all(&cache).map_err(room)?;
-    let res = fetch_and_take_in(app, r, req, src, out, actor, cancel, log, &staging, &cache);
+    let res = fetch_and_take_in(app, r, req, src, out, by, cancel, log, &staging, &cache);
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&cache);
     res
@@ -262,7 +295,7 @@ fn fetch_and_take_in(
     req: &ImportReq,
     src: &Address,
     out: &Fetching,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
     staging: &std::path::Path,
@@ -502,7 +535,7 @@ fn fetch_and_take_in(
     let n = uploads.len();
     let out = app
         .engine
-        .change(r, actor, |cx, e| {
+        .change(r, by, |cx, e| {
             e.set_origin(IMPORTED);
             let have: BTreeSet<String> = pkgpod_deb::format::dists(e)?.into_keys().collect();
             for d in &plan {
@@ -617,7 +650,7 @@ fn run_files(
     src: &Address,
     out: &Fetching,
     prefix: &str,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -643,7 +676,7 @@ fn run_files(
             return Err(format!("fetching failed: {summary}"));
         }
         log(&format!("fetched: {summary}; taking the files in"));
-        take_in_tree(app, r, req, src, &staging, None, prefix, actor, cancel, log)
+        take_in_tree(app, r, req, src, &staging, None, prefix, by, cancel, log)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&state);
@@ -661,13 +694,13 @@ fn run_files_local(
     src: &Address,
     dir: &std::path::Path,
     prefix: &str,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
     let ex = pkgpod_mirror::files::Excludes::new(&req.excludes).map_err(|e| e.to_string())?;
     log(&format!("reading {} on the server", dir.display()));
-    take_in_tree(app, r, req, src, dir, Some(&ex), prefix, actor, cancel, log)
+    take_in_tree(app, r, req, src, dir, Some(&ex), prefix, by, cancel, log)
 }
 
 /// Takes every regular file under `root` into a files repository under
@@ -683,7 +716,7 @@ fn take_in_tree(
     root: &std::path::Path,
     excludes: Option<&pkgpod_mirror::files::Excludes>,
     prefix: &str,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -781,7 +814,7 @@ fn take_in_tree(
     let source = src.to_string();
     let out = app
         .engine
-        .change(r, actor, |cx, e| {
+        .change(r, by, |cx, e| {
             e.set_origin(IMPORTED);
             for (path, mtime, up) in &ups {
                 f.ingest(
@@ -881,7 +914,7 @@ fn run_oci(
     req: &ImportReq,
     src: &RegistryAddr,
     out: &Fetching,
-    actor: &str,
+    by: Actor<'_>,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
@@ -1005,7 +1038,7 @@ fn run_oci(
     let (n_img, n_man) = (req.images.len(), manifests.len());
     let out = app
         .engine
-        .change(r, actor, |_, e| {
+        .change(r, by, |_, e| {
             e.set_origin(IMPORTED);
             for m in &manifests {
                 e.put(
@@ -1029,7 +1062,7 @@ fn run_oci(
     // Immutable tags it moved: audited, named, as a rollback's are.
     if out.version.is_some() && pkgpod_engine::moves_immutable(&out.summary) {
         app.auth
-            .audit_repo(actor, "import", r.id, &r.name, &out.summary);
+            .audit_repo(by.name, "import", r.id, &r.name, &out.summary);
     }
     let summary = match &out.version {
         Some(v) => format!("{}: version {}", out.summary, v.seq),

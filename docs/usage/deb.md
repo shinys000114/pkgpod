@@ -971,7 +971,9 @@ admins only), read where it is and left as it was. `--keyring` is the
 upstream's armored public key: the signature is checked, and every file
 against its index; a wrong key refuses the import. `--components`,
 `--architectures` narrow it, `--replace` replaces package files of the
-same name with other content. Importing again what is there changes
+same name with other content, as the repository's `replace` lets the
+one who starts the import (its admins, by default): else the import
+fails, naming the file. Importing again what is there changes
 nothing. In the console: Upload & change, Import.
 
 ## Example

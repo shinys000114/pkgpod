@@ -308,7 +308,10 @@ Maven release file), the hosted repository's `replace` says who may:
 write to it). A refused replacement is answered 409, saying who may.
 Where the format's uploads ask for a replacement (deb's upload
 parameter `replace`), they still have to. The formats that have it
-are in [Formats](#formats).
+are in [Formats](#formats). An import (`pkgpod import`) is judged as
+the one who started it, as an upload is, by `replace` and
+`publish_rules` alike; an `admin import` of a dump puts back what was
+and is not.
 
 ## Immutable tags
 

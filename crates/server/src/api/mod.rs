@@ -4587,7 +4587,12 @@ pub(crate) async fn import(
         } else {
             pkgpod_net::Reach::Public
         };
-        let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, c.name())?;
+        // Its change is the caller's, as an upload is: who may replace
+        // a package's file or publish a name reads whether it
+        // administers the repository.
+        let reads = deps_reads(app, &c, &repo);
+        let by = actor_of(app, &c, &repo, &reads);
+        let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, by)?;
         app.auth
             .audit(c.name(), "import start", &repo, &id.to_string());
         Ok(id)

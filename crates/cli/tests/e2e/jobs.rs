@@ -1059,6 +1059,80 @@ fn import_log_no_ip_names_the_rsync_source_alone() {
     );
 }
 
+/// An import is its caller's change, as an upload is. A writer's that
+/// would replace a package's file of other content in a deb repository
+/// whose replace is admin (its default) fails, saying who may, and the
+/// file stays; the same import by an admin of the repository replaces
+/// it. A new name an OCI repository's publish_rules give to its admins
+/// is refused in a writer's import and taken in by an admin's; another
+/// name in a writer's.
+#[test]
+fn import_replaces_and_publishes_as_its_caller() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    // The source: a public deb repository of this server, unsigned, and
+    // a public registry.
+    s.add_repo("up deb visibility=public sign=false");
+    s.pkgpod("op up dist-set name=stable components=main -y");
+    let theirs = upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    s.add_repo("reg oci visibility=public");
+    let tok = s.mktoken("ci --repos reg --write");
+    let reg = Reg::of(&s, Some(&tok));
+    reg.push_image("reg/acme-tool", "1.0", b"acme layer");
+    reg.push_image("reg/hello", "1.0", b"hello layer");
+    // The targets: hello 1.0 here already, built otherwise; names
+    // acme-* given to the admins.
+    s.add_repo("d deb sign=false visibility=public");
+    s.pkgpod("op d dist-set name=stable components=main -y");
+    let own = s.dir.path().join("debs/own");
+    std::fs::create_dir_all(&own).unwrap();
+    let extra = "Homepage: https://example.invalid/\n";
+    let ours = build_deb(&own, "hello", "1.0", "amd64", "xz", extra);
+    s.pkgpod(&format!("upload d {}", ours.display()));
+    let rules = r#"publish_rules=[{"pattern": "acme-*", "role": "admin"}]"#;
+    s.add_repo_with("o oci visibility=public", &[rules]);
+    s.add_user("w", &[("d", "write"), ("o", "write")]);
+    s.add_user("a", &[("d", "admin"), ("o", "admin")]);
+    let (w, a) = (As::User("w", "w-password"), As::User("a", "a-password"));
+    let import = |who: As, repo: &str, body: Value| {
+        let path = format!("/api/v1/repos/{repo}/import");
+        let (st, v, _) = call(&s, Method::POST, &path, who, body);
+        assert_eq!(st, 202, "{repo}: {v}");
+        ended_job(&s, repo)
+    };
+    let sha = |p: &Path| pkgpod_deb::hash::hash_bytes(&std::fs::read(p).unwrap()).sha256;
+    let listed = |deb: &Path| {
+        let (_, pk) = get(&s.url("/d/dists/stable/main/binary-amd64/Packages"), None);
+        pk.contains(&format!("SHA256: {}\n", sha(deb)))
+    };
+    assert!(listed(&ours));
+
+    let deb = json!({"source": s.url("/up/"), "dists": ["stable"], "replace": true});
+    let (state, summary) = import(w, "d", deb.clone());
+    assert_eq!(state, "failed", "{summary}");
+    let why = "is there with other content: only an admin of d replaces a package version's file (replace=admin)";
+    assert!(summary.contains(why), "{summary}");
+    assert!(listed(&ours));
+    let (state, summary) = import(a, "d", deb);
+    assert_eq!(state, "ok", "{summary}");
+    assert!(listed(&theirs) && !listed(&ours));
+
+    let image = |i: &str| json!({"source": s.url("/reg"), "images": [i]});
+    let (state, summary) = import(w, "o", image("acme-tool:1.0"));
+    assert_eq!(state, "failed", "{summary}");
+    let why = "acme-tool is a new name in o, whose publish_rules give it to its admins";
+    assert!(summary.contains(why), "{summary}");
+    let pulled = |p: &str| get(&s.url(&format!("/v2/o/{p}/manifests/1.0")), None).0;
+    assert_eq!(pulled("acme-tool"), 404);
+    let (state, summary) = import(w, "o", image("hello:1.0"));
+    assert_eq!(state, "ok", "{summary}");
+    let (state, summary) = import(a, "o", image("acme-tool:1.0"));
+    assert_eq!(state, "ok", "{summary}");
+    assert_eq!((pulled("acme-tool"), pulled("hello")), (200, 200));
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {
