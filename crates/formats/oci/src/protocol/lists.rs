@@ -52,32 +52,60 @@ pub(super) async fn tags(cx: &Ctx, q: &str) -> Response {
 }
 
 /// The referrers of a manifest: those of its image whose subject it
-/// is. One that held changes alone name ([`held_only`]) is listed only
-/// to who may write, as it is pulled. One that a held change ended
-/// unreleased brought alone, and every one of a manifest such a change
-/// brought alone, is listed to no one, as neither is pulled
-/// ([`rejected`]).
+/// is. One that held changes alone name ([`held_only`]: a signature
+/// pushed by its digest and held for review, or one only a held push
+/// keeps) is listed only to who may write, as it is given to them by
+/// its digest ([`held_for`]); where the held changes cannot be read,
+/// the list is refused. One that a held change ended unreleased
+/// brought alone, and every one of a manifest such a change brought
+/// alone, is listed to no one, as neither is pulled ([`rejected`]).
 pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
     let Ok(subject) = parse_digest(d) else {
         return oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", d.to_string());
     };
     let filter = query(q).get("artifactType").cloned();
+    // Asked of one logged in alone: an anonymous caller writes nothing.
+    let writes = !cx.caller.anonymous() && {
+        let vis = visibility(&*cx.app, &cx.r);
+        role_of(&cx.caller, &cx.r.name, vis).await >= Some(Role::Write)
+    };
     let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
     let store = cx.r.store();
-    let list = blocking(move || {
+    let list = blocking(move || -> Result<Vec<Value>, Response> {
         let im = images(&*app, &r);
         let mut out = Vec::new();
-        let ms = im.manifests.get(&image);
+        let none = BTreeMap::new();
+        let ms = im.manifests.get(&image).unwrap_or(&none);
         // The held changes, and what ended ones brought, read once,
-        // where there is a referrer.
-        let any = ms.is_some_and(|ms| ms.values().any(|p| p.subject == Some(subject)));
-        if !any || rejected(&*app, &r, &subject) {
-            return out;
+        // where there is a referrer, or one who may write is given
+        // those held changes alone put.
+        let any = ms.values().any(|p| p.subject == Some(subject));
+        if !(any || writes) || rejected(&*app, &r, &subject) {
+            return Ok(out);
         }
-        let all = app.engine().held_changes(r.id).unwrap_or_default();
+        let all = app
+            .engine()
+            .held_changes(r.id)
+            .map_err(|e| held_unread(&*app, &e))?;
         let held = held_only(&all, &im, &image);
-        for (dg, p) in ms.into_iter().flatten() {
-            if p.subject != Some(subject) || rejected(&*app, &r, dg) {
+        // What held changes put that the version has not: theirs alone.
+        let mut only_held = BTreeMap::new();
+        for c in all.iter().flat_map(|h| &h.changes).filter(|_| writes) {
+            if let (Some(Entry::Blob { sha256, meta, .. }), Some((i, crate::MANIFESTS, _))) =
+                (&c.new, crate::split_path(&c.path))
+                && i == image
+                && !ms.contains_key(sha256)
+            {
+                only_held
+                    .entry(*sha256)
+                    .or_insert_with(|| Parsed::from_meta(meta));
+            }
+        }
+        for (dg, p) in ms.iter().chain(&only_held) {
+            if p.subject != Some(subject)
+                || (held.contains_key(dg) && !writes)
+                || rejected(&*app, &r, dg)
+            {
                 continue;
             }
             let body = store.read(dg).unwrap_or_default();
@@ -98,24 +126,16 @@ pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
             if v["annotations"].as_object().is_some_and(|a| !a.is_empty()) {
                 e["annotations"] = v["annotations"].clone();
             }
-            out.push((e, held.contains_key(dg)));
+            out.push(e);
         }
-        out
+        Ok(out)
     })
-    .await
-    .unwrap_or_default();
-    let writes = match list.iter().any(|(_, held)| *held) {
-        true => {
-            let vis = visibility(&*cx.app, &cx.r);
-            role_of(&cx.caller, &cx.r.name, vis).await >= Some(Role::Write)
-        }
-        false => true,
+    .await;
+    let list = match list {
+        Some(Ok(list)) => list,
+        Some(Err(no)) => return no,
+        None => return oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
     };
-    let list: Vec<Value> = list
-        .into_iter()
-        .filter(|(_, held)| writes || !held)
-        .map(|(e, _)| e)
-        .collect();
     let mut resp = pkgpod_proto::reply::json(
         StatusCode::OK,
         &json!({"schemaVersion": 2, "mediaType": crate::OCI_INDEX, "manifests": list}),

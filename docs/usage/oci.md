@@ -129,7 +129,9 @@ what the tag named before (or 404 for a new tag), and one by the digest
 of a manifest only held changes name is refused (403, `held for
 review` and the id; a HEAD answers 404) to whoever may not write the
 repository; a writer gets it (helm reads back by its digest what it
-pushed, to tag it). Rejected, or past its `held_days`, what it alone brought
+pushed, to tag it). The referrers list is the same: a signature or an
+SBOM held for review is listed to a writer alone. Rejected, or past
+its `held_days`, what it alone brought
 (its manifests, a child pushed by its digest before it, their configs
 and layers) is answered 404 by its digest to everyone, as if it was
 never pushed, until it is pushed again; a config or a layer that an

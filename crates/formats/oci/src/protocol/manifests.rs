@@ -183,7 +183,7 @@ pub(super) async fn get_manifest(
 
 /// The answer where the held changes could not be read: the server's
 /// failure (`e`, logged), refused.
-fn held_unread(app: &dyn Host, e: &pkgpod_engine::Error) -> Response {
+pub(super) fn held_unread(app: &dyn Host, e: &pkgpod_engine::Error) -> Response {
     let st = app
         .failed(e)
         .map_or(StatusCode::INTERNAL_SERVER_ERROR, |f| f.status());

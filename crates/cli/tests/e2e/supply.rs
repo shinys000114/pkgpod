@@ -824,6 +824,77 @@ fn oci_held_image_blobs_and_referrers() {
     assert_eq!(listed(&anon_reg), [referrer]);
 }
 
+/// A referrer held for review (a signature pushed by its digest) is
+/// listed to who may write, as it is given to them by its digest; not
+/// to a reader, logged in or not, who is refused it (403). Released,
+/// it is listed to all; rejected, to none.
+#[test]
+fn oci_held_referrer_is_listed_to_writers() {
+    let s = Server::start();
+    s.mkrepo("src -f oci -s visibility=public");
+    let w = s.mktoken("w --repos src --write");
+    let r = s.mktoken("r --repos src");
+    let reg = Reg::of(&s, Some(&w));
+    let reader = Reg::of(&s, Some(&r));
+    let anon = Reg::of(&s, None);
+    let (_, subject, _) = reg.push_image("src/app", "1.0", b"hello layer");
+    crate::held::hold_uploads(&s, "src");
+    let listed = |r: &Reg| -> Vec<String> {
+        let got = seen(
+            r.req(Method::GET, &format!("/v2/src/app/referrers/{subject}"))
+                .send()
+                .unwrap(),
+        );
+        assert_eq!(got.status, 200, "{}", got.body);
+        let v: Value = serde_json::from_str(&got.body).unwrap();
+        let mut all: Vec<String> = v["manifests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["digest"].as_str().unwrap().to_string())
+            .collect();
+        all.sort();
+        all
+    };
+    let cfg = reg.blob("src/app", b"{}");
+    let mut sigs = Vec::new();
+    for by in ["acme", "hello"] {
+        let note = reg.blob("src/app", format!("signed by {by}").as_bytes());
+        let sig = image_manifest(&cfg, &[(&note, 9 + by.len())], Some(&subject));
+        let d = format!("sha256:{}", sha_of(sig.as_bytes()));
+        assert_eq!(reg.manifest("src/app", &d, OCI_M, &sig).0, 201);
+        sigs.push(d);
+    }
+    sigs.sort();
+    assert_eq!(listed(&reg), sigs);
+    for r in [&reader, &anon] {
+        assert!(listed(r).is_empty());
+    }
+    for d in &sigs {
+        let at = format!("/v2/src/app/manifests/{d}");
+        assert_eq!(reg.status(Method::GET, &at), 200, "{d}");
+        assert_eq!(reader.status(Method::GET, &at), 403, "{d}");
+        assert_eq!(anon.status(Method::GET, &at), 403, "{d}");
+    }
+
+    // One released, the other rejected.
+    let held = s.json(&["held", "list", "src"]);
+    // A push's summary names its digest's first 12 digits.
+    let id_of = |d: &str| {
+        let short = format!("@{}", &d[..19]);
+        let all = held.as_array().unwrap();
+        let h = all
+            .iter()
+            .find(|h| h["summary"].as_str().unwrap().contains(&short));
+        h.unwrap_or_else(|| panic!("{d}: {held}"))["id"].to_string()
+    };
+    cli_ok(&s, &format!("held release src {}", id_of(&sigs[0])));
+    cli_ok(&s, &format!("held reject src {}", id_of(&sigs[1])));
+    for r in [&reg, &reader, &anon] {
+        assert_eq!(listed(r), [sigs[0].clone()]);
+    }
+}
+
 /// Rejects every change held in `repo`.
 fn reject_all(s: &Server, repo: &str) {
     for h in s.json(&["held", "list", repo]).as_array().unwrap() {
