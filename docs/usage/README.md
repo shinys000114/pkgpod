@@ -1646,7 +1646,9 @@ hours when it fails, with the `version` event's JSON (above): a
 command on its standard input, an HTTP hook in a POST signed as a
 `json` webhook is (`X-Pkgpod-Event: version`, `X-Pkgpod-Delivery`,
 `X-Pkgpod-Timestamp`, and `X-Pkgpod-Signature-256` with the hook's
-secret). A hook made after a version is not told of it.
+secret). A hook made after a version is not told of it. What was
+queued for an HTTP hook before its URL changed is not sent where it
+goes now: it fails, as a webhook's does.
 
 ```sh
 pkgpod repo set ppa hooks_after=cve-scan,sbom

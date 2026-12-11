@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use pkgpod_base::addr::{Address, Use};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -307,15 +307,37 @@ pub fn change(app: &App, name: &str, c: HookChange) -> Result<HookDef> {
         .map(|a| serde_json::to_string(a).expect("a list"));
     let secret = c.secret.as_deref().map(str::trim);
     app.db.write(|tx| {
+        let was: Option<(i64, Option<String>)> = tx
+            .query_row("SELECT id, url FROM hooks WHERE name = ?1", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
         tx.execute(
             "UPDATE hooks SET argv = coalesce(?2, argv), url = coalesce(?3, url),
                secret = coalesce(?4, secret), timeout_secs = coalesce(?5, timeout_secs)
              WHERE name = ?1",
             params![name, argv, url, secret, c.timeout_secs],
-        )
+        )?;
+        // Queued for where it went: not sent to where it goes now, as a
+        // webhook's are not.
+        if let (Some((id, old)), Some(new)) = (was, &url)
+            && old.as_ref() != Some(new)
+        {
+            tx.execute(
+                "UPDATE webhook_deliveries SET state = 'failed', next_try = NULL, done = ?1,
+                   error = ?2
+                 WHERE state = 'pending' AND server_hook = ?3",
+                params![pkgpod_base::now(), NOT_SENT, id],
+            )?;
+        }
+        Ok::<_, rusqlite::Error>(())
     })?;
     get(app, name)
 }
+
+/// Why a delivery after publishing, queued before its HTTP hook's URL
+/// changed, is not sent.
+pub const NOT_SENT: &str = "not sent: the hook's URL changed after it was queued";
 
 /// Removes hook `name`, unless a repository runs it (the refusal names
 /// them).

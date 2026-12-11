@@ -8,7 +8,9 @@
 //! and a failed one is tried again as a webhook's is, and listed as its
 //! are ([`deliveries`]). A command hook is given the `version` event's
 //! JSON on its standard input, an HTTP hook is posted it, signed
-//! ([`run::after_command`], [`run::after_http`]).
+//! ([`run::after_command`], [`run::after_http`]). What was queued for
+//! an HTTP hook whose URL changed since fails, not sent where it goes
+//! now ([`super::defs::NOT_SENT`]), as a webhook's does.
 //!
 //! What a hook notes is kept with the version's checks, under `hooks`
 //! by its name ([`pkgpod_engine::Engine::set_hook_notes`]): shown where
@@ -288,11 +290,13 @@ fn record(app: &App, d: &Due, status: Option<u16>, told: &run::Told) -> Result<(
             None => ("failed", why, None),
         },
     };
+    // One that failed meanwhile (its hook's URL changed) is not tried
+    // again: what it came to is written, but not as one to try again.
     app.db.write(|tx| {
         tx.execute(
             "UPDATE webhook_deliveries SET state = ?1, attempts = ?2, status = ?3, error = ?4,
                next_try = ?5, done = CASE WHEN ?1 = 'pending' THEN NULL ELSE ?6 END
-             WHERE id = ?7",
+             WHERE id = ?7 AND (state = 'pending' OR ?1 != 'pending')",
             params![state, tries, status, error, next, now, d.id],
         )
     })?;

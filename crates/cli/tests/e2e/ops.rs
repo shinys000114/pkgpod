@@ -1979,3 +1979,90 @@ fn hooks_after_publish_deliveries_are_listed() {
     let e = cli_fails(&s, "hooks deliveries nope");
     assert!(e.contains("no hook nope"), "{e}");
 }
+
+/// What was queued for an HTTP hook after publishing before its URL
+/// changed is not sent where it goes now, as a webhook's is not: listed
+/// failed, saying so, with what its last try got. The new receiver is
+/// told only of the versions after the change.
+#[test]
+fn hooks_after_publish_queued_before_a_url_change_are_not_sent() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU16;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    let (old, got_old) = receiver(Arc::new(AtomicU16::new(500)));
+    let (new, got_new) = receiver(Arc::new(AtomicU16::new(200)));
+    s.cli(&["hooks", "add", "tell", "--http", &format!("{old}/tell")])
+        .unwrap();
+    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.upload_text("pub", "hello.txt", "hello 1.0.0");
+    let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
+        let t = Instant::now();
+        loop {
+            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let d = v.as_array().unwrap().clone();
+            if done(&d) {
+                return d;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    // Tried once at the old address, to be tried again.
+    let first = listed(&|d| d.len() == 2 && d.iter().all(|x| x["attempts"] == 1));
+    for d in &first {
+        assert_eq!(d["state"], "pending", "{d}");
+    }
+    let sent_old = got_old.lock().unwrap().len();
+    assert_eq!(sent_old, 2);
+    let pw = admin_password(&s);
+    let r = reqwest::blocking::Client::new()
+        .patch(format!("{}/api/v1/hooks/tell", s.api))
+        .basic_auth("admin", Some(&pw))
+        .json(&serde_json::json!({"url": format!("{new}/tell")}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ids = |d: &[Value]| -> Vec<i64> { d.iter().map(|x| x["id"].as_i64().unwrap()).collect() };
+    let not_sent = |d: &Value| {
+        assert_eq!(
+            (&d["state"], &d["error"], &d["status"], &d["attempts"]),
+            (
+                &"failed".into(),
+                &"not sent: the hook's URL changed after it was queued".into(),
+                &500.into(),
+                &1.into()
+            ),
+            "{d}"
+        );
+    };
+    let failed = s.json(&["hooks", "deliveries", "tell"]);
+    let failed = failed.as_array().unwrap();
+    assert_eq!(ids(failed), ids(&first));
+    for d in failed {
+        not_sent(d);
+        assert!(d["next_try"].is_null() && d["done"].is_i64(), "{d}");
+    }
+    // Were they due now, still not sent; what comes after is, there.
+    sql(
+        &s,
+        "UPDATE webhook_deliveries SET next_try = 0 WHERE server_hook IS NOT NULL",
+    );
+    s.upload_text("pub", "bye.txt", "bye 1.0.0");
+    let now = listed(&|d| d.len() == 3 && d[0]["state"] == "ok");
+    assert_eq!(ids(&now[1..]), ids(failed));
+    now[1..].iter().for_each(not_sent);
+    let told: Vec<i64> = got_new
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, h, _)| {
+            assert_eq!(p, "/tell");
+            let id = h.iter().find(|(k, _)| k == "x-pkgpod-delivery").unwrap();
+            id.1.parse().unwrap()
+        })
+        .collect();
+    assert_eq!(told, [now[0]["id"].as_i64().unwrap()]);
+    assert_eq!(got_old.lock().unwrap().len(), sent_old);
+}
