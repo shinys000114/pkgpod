@@ -109,6 +109,10 @@ pub struct ImportReport {
     pub failed: Vec<(String, String)>,
     /// What to make again by hand.
     pub remake: Vec<String>,
+    /// Users, listeners and grants taken in.
+    pub users: usize,
+    pub listeners: usize,
+    pub grants: usize,
     /// API tokens taken in (of a dump made with `--tokens`).
     pub tokens: usize,
     /// Share links taken in (of a dump made with `--tokens`).
@@ -125,6 +129,36 @@ pub struct ImportReport {
     /// data's mark (the old server's, or none), used once adopted.
     pub offline: Vec<pkgpod_engine::check::Offline>,
     pub warnings: Vec<String>,
+}
+
+impl ImportReport {
+    /// What was taken in, counted, as the import's audit row says it:
+    /// the repositories (and those not taken in), their entries, blobs
+    /// and proxies' cache rows, the server's users, listeners, grants,
+    /// tokens and share links, and the problems and warnings it gave.
+    pub fn counts(&self) -> String {
+        let sum = |f: fn(&RepoReport) -> u64| self.repos.iter().map(f).sum::<u64>();
+        format!(
+            "{} repositories taken in, {} not; {} entries, blobs {} there, {} linked, {} copied; \
+             {} cache rows ({} left out); {} users, {} listeners, {} grants, {} API tokens, \
+             {} share links; {} problems, {} warnings",
+            self.repos.len(),
+            self.failed.len(),
+            sum(|r| r.entries),
+            sum(|r| r.present),
+            sum(|r| r.linked),
+            sum(|r| r.copied),
+            sum(|r| r.cache_rows),
+            sum(|r| r.cache_skipped),
+            self.users,
+            self.listeners,
+            self.grants,
+            self.tokens,
+            self.share_links,
+            self.problems.len(),
+            self.warnings.len(),
+        )
+    }
 }
 
 fn bad(p: &Path, what: impl std::fmt::Display) -> Error {
@@ -539,6 +573,11 @@ pub fn import(
             "{tokens} API token(s) of the old server are not taken in: make new ones (pkgpod token create)"
         ));
     }
+    rep.users = users.len();
+    rep.listeners = match opt.keep_listeners {
+        true => 0,
+        false => rows(&server, "listeners").len(),
+    };
     log(&format!(
         "{} user(s), {} listener(s){} taken in",
         users.len(),
@@ -572,8 +611,8 @@ pub fn import(
             }
         }
     }
-    let n = grants(app, &server, &mut rep.warnings)?;
-    log(&format!("{n} grant(s) taken in"));
+    rep.grants = grants(app, &server, &mut rep.warnings)?;
+    log(&format!("{} grant(s) taken in", rep.grants));
     if server.get("tokens").is_some() {
         rep.tokens = take_tokens(app, &server, &mut rep.warnings)?;
         log(&format!("{} API token(s) taken in", rep.tokens));
@@ -604,8 +643,15 @@ pub fn import(
             .warnings
             .push(format!("reading the storages' marks: {e}")),
     }
+    // The new data's audit log (the dump's is not taken in) starts with
+    // what was taken in, by whoever runs the server's commands on its
+    // host.
+    app.auth.audit("host", AUDIT_ACTION, "", &rep.counts());
     Ok(rep)
 }
+
+/// The audit row of an import (of kind server).
+const AUDIT_ACTION: &str = "admin import";
 
 /// The addresses of a dump, read again as this pkgpod reads them.
 struct Readdressed {
@@ -1890,6 +1936,41 @@ mod tests {
         );
         // The token, taken in.
         assert_eq!(rep.tokens, 1);
+        // What was taken in is the new data's first audit row: by the
+        // host, of the server, with the counts the import gives.
+        let audit = new.auth.audit_log(10).unwrap();
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        let row = &audit[0];
+        assert_eq!(
+            (&row["actor"], &row["action"], &row["kind"], &row["target"]),
+            (
+                &json!("host"),
+                &json!("admin import"),
+                &json!("server"),
+                &json!("")
+            ),
+            "{row}"
+        );
+        assert_eq!(row["detail"], rep.counts(), "{row}");
+        let n = rep.repos.len();
+        let said = format!("{n} repositories taken in, 0 not; ");
+        assert!(rep.counts().starts_with(&said), "{}", rep.counts());
+        let users = format!("; {} users, ", rep.users);
+        assert!(
+            rep.users > 0 && rep.counts().contains(&users),
+            "{}",
+            rep.counts()
+        );
+        assert!(
+            rep.counts().contains(", 1 API tokens, "),
+            "{}",
+            rep.counts()
+        );
+        assert!(
+            rep.counts().ends_with("; 0 problems, 0 warnings"),
+            "{}",
+            rep.counts()
+        );
         // The proxy's upstream secret is set again: none was taken in.
         assert_eq!(
             rep.remake[1],

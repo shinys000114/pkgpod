@@ -2009,9 +2009,8 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "key import" | "key generate" | "key default" | "key delete" | "key rotate"
         | "key rotate cancel" | "key rotation end" => "key",
         "storage" | "storage delete" | "storage adopt" => "storage",
-        "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" | "check" | "backup" => {
-            "server"
-        }
+        "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" | "check" | "backup"
+        | "admin import" => "server",
         _ => "repo",
     }
 }
@@ -2372,6 +2371,7 @@ mod tests {
             ("settings", ""),
             ("gc", ""),
             ("disk", ""),
+            ("admin import", ""),
             ("repo create", "hello"),
             ("upload", "hello"),
             ("grant", "*"),
@@ -2404,6 +2404,7 @@ mod tests {
                 k("settings", "server", None),
                 k("gc", "server", None),
                 k("disk", "server", None),
+                k("admin import", "server", None),
                 k("repo create", "repo", Some(hello)),
                 k("upload", "repo", Some(hello)),
                 // Every repository's grant, and a name no repository has.
