@@ -89,9 +89,9 @@ scripts see (each is described below):
   held for review and answered 202 (an OCI push by tag 201, so docker
   and helm end well; its tag moves once the change is released). Turn
   it off per repository, or set `scan_verdict` to `warn` or `reject`.
-  A zip it cannot read counts as a finding, and a scan that runs past
-  the upload's time counts as a failed check (`hooks_on_failure`,
-  reject by default).
+  A zip it cannot read counts as a finding; a scan that runs past its
+  600 seconds warns, as a file past its limits does. An OCI push, by
+  tag or by digest alone, is scanned with its configs and layers.
 - A command hook that exits with 1 rejects the upload whatever JSON it
   prints; after publishing, a hook's JSON counts only when it exits
   with 0 (another exit fails and is tried again). npm is answered 403
@@ -111,6 +111,18 @@ scripts see (each is described below):
   claim`) before its first upload; OCI proxies count too. `pkgpod
   names release` waits until no version the repository keeps has the
   name.
+- Hooks before publishing get an OCI image's configs and layers as
+  files named `<manifest path>!sha256:<hex>` (configs were
+  `<image>/_blobs/sha256:<hex>`), and a manifest pushed by its digest
+  alone is checked too. A blob uploaded that no manifest names is
+  served to writers only; readers get 404.
+- A proxy of any format with package names sees a name upstream when
+  it serves one of its files by path (a Maven jar, an OCI manifest by
+  digest), so a hosted repository claims it before its first upload.
+- Imports (`pkgpod import`, the console's Import) follow `replace` and
+  `publish_rules` as the user who starts them: a writer's import that
+  replaces a package file only admins may replace, or brings in a name
+  `publish_rules` give to admins, fails naming it.
 
 Formats:
 
@@ -284,7 +296,9 @@ Formats:
   to writers; a reader gets a placeholder); labelled versions as
   read-only registries.
 - **Go**: a module proxy (`GOPROXY`): list, info, go.mod, zip, latest;
-  modules uploaded as their zip; private ones over https.
+  modules uploaded as their zip; private ones over https. Go, NuGet,
+  Composer, Swift, conda and Terraform uploads may be zip64, and a
+  zip member they do not need may be encrypted.
 - **Alpine**: apk packages by branch, repository and architecture, an
   APKINDEX per architecture signed with the server's RSA key (made on
   first use, kept in `<data_dir>/rsa` and backed up); noarch packages in
@@ -887,8 +901,10 @@ Supply chain:
   counts as. A warning is kept with the version's checks; a reject
   refuses the upload with the hook's message (409, npm 403, "rejected
   by the checks: …"). An OCI push by tag is checked as the image the
-  tag names (its manifests and configs); a push by digest alone is
-  not.
+  tag names, and a push by digest alone as its own manifest: their
+  manifests, configs and layers, each layer within the limits of a
+  file uploaded alone (a foreign or encrypted layer warns, unread). A
+  scan past its 600 seconds warns.
 - A quarantined upload is held for review: the client gets 202 (an
   OCI push by tag 201) with the reason, the held change's id and
   `X-Pkgpod-Held`; repository admins list, inspect, download, release
@@ -907,7 +923,10 @@ Supply chain:
   new version once it is published (a command gets the event as JSON,
   an HTTP hook a signed POST), retried as webhooks are; what they note
   is kept with the version's checks under `hooks`, shown (as the
-  gate's warnings are) to repository admins only.
+  gate's warnings are) to repository admins only. `pkgpod hooks
+  deliveries NAME` (`GET /api/v1/hooks/{name}/deliveries`, and the
+  console's Server → Hooks) lists a hook's last deliveries; those
+  queued before its URL changes fail unsent, as webhooks' do.
 - A package version can be hidden (left out of the indexes clients
   pick from, still downloadable, as a yank), quarantined (left out and
   its files refused, 403) or available again, and a file redacted (410
@@ -928,8 +947,9 @@ Supply chain:
   admins (formats with package names: npm, PyPI, Cargo, Go, Maven and
   OCI); OCI `immutable_tags` keep matching tags from being moved or
   deleted by uploads and promotes, and cleanup keeps them (a rollback
-  by an admin of the repository and an import may move them and say
-  so). `pkgpod names release REPO
+  by an admin of the repository, checked again as whoever applies its
+  plan, and an import may move them and say so). `pkgpod names
+  release REPO
   NAME` (`DELETE /api/v1/repos/{repo}/names/{name}`) frees a hosted
   name no version of which is left, for proxies to fetch again.
 - `pkgpod explain REPO NAME[@VERSION]` (`GET
@@ -1045,10 +1065,33 @@ Supply chain:
   brought (its manifests, the index children pushed by digest, their
   configs and layers) pullable by digest: they answer 404 until pushed
   again or a tag reaches them, and dumps carry that; layers that a
-  tagged image shares stay served. A Go proxy, with or without a
-  cooldown, sees a module upstream when it serves its pinned `.info`,
-  `.mod` or `.zip`, so a hosted repository claims the name before its
-  first upload; no version is dated by that.
+  tagged image shares stay served. A proxy, with or without a
+  cooldown, sees a name upstream when it serves one of its files by
+  path (a Go module's pinned `.info`, `.mod` or `.zip`, a Maven jar,
+  an OCI manifest by digest), so a hosted repository claims the name
+  before its first upload; no version is dated by that.
+- OCI referrers leave out what a rejected push alone brought, and a
+  rejected manifest has none. A manifest held for review is given by
+  its digest to who may write, as it was pushed, and an index's push
+  takes in a child held on its own. A push released after another
+  moved its tag is summarized by its digest; an npm publish names the
+  dist-tags it set.
+- Redacting a file also withholds what is beside its beside files (a
+  Maven jar's signature's checksums); unredacting it brings back those
+  redacted with it, not one redacted on its own. The redactions list
+  says which file each was redacted with (`with`), and dumps carry it.
+  `pkgpod redact REPO sha256:<hex>` takes a blob any kept version
+  references, as `pkgpod repo scan` prints it (an older OCI layer).
+- Deletes, yanks and unlists (Helm, RubyGems, NuGet, Conan, OCI) and
+  the console's Debian dists act with the caller's admin role and
+  reads, as uploads do; an applied plan is checked as whoever applies
+  it. A label is a snapshot: its index can list a version quarantined
+  later, which is still refused at download.
+- Imports follow the repository's `replace` and `publish_rules` as the
+  user who starts them (the checks still skip them; `pkgpod repo scan`
+  reads what came in). `admin import` of a dump is not judged, and
+  writes an audit row with what it took in, shown in Activity. A
+  galaxy task id the server did not give answers 404.
 - The console: a repository's Held for review tab (shown while any
   upload is held) and a page for each held upload, with what the
   checks found, each check's answer and the files, and Release… and
