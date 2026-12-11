@@ -1053,6 +1053,11 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/hooks/{name}/deliveries",
             get(hooks::hook_deliveries),
         )
+        // Lane h (P9h): one of them sent again.
+        .route(
+            "/api/v1/hooks/{name}/deliveries/{id}/retry",
+            post(hooks::hook_retry),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

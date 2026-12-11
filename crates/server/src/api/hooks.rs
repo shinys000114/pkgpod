@@ -6,7 +6,8 @@
 //! `/api/v1/hook-files/{sha256}` is where an HTTP hook downloads a file
 //! it is asked about, by the signed address it was given
 //! ([`crate::hooks::gate::file_url`]). A hook's deliveries after
-//! publishing are listed at `/api/v1/hooks/{name}/deliveries`.
+//! publishing are listed at `/api/v1/hooks/{name}/deliveries`, and one
+//! is sent again at `.../deliveries/{id}/retry`.
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
@@ -78,6 +79,19 @@ pub(crate) async fn hook_deliveries(
     })
     .await?;
     Ok(Json(json!(v)))
+}
+
+/// A hook's delivery after publishing sent again, now, whatever its
+/// state, as a webhook's is (server admin; not audited, as a webhook's
+/// is not).
+pub(crate) async fn hook_retry(
+    State(app): St,
+    Who(c): Who,
+    Path((name, id)): Path<(String, i64)>,
+) -> Result<StatusCode> {
+    app.require_admin(&c)?;
+    blocking(&app, move |app| crate::hooks::after::retry(app, &name, id)).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// A hook as the audit log says it: never its secret.

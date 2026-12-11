@@ -5,8 +5,9 @@
 //! new version of it, as webhooks are ([`crate::ops::webhooks`]): the
 //! watch finds the version, queues a delivery for each hook made by
 //! then (`server_hook`, beside the webhooks' in `webhook_deliveries`),
-//! and a failed one is tried again as a webhook's is, and listed as its
-//! are ([`deliveries`]). A command hook is given the `version` event's
+//! and a failed one is tried again as a webhook's is, listed as its are
+//! ([`deliveries`]) and sent again at once by a server admin as one is
+//! ([`retry`]). A command hook is given the `version` event's
 //! JSON on its standard input, an HTTP hook is posted it, signed
 //! ([`run::after_command`], [`run::after_http`]). What was queued for
 //! an HTTP hook whose URL changed since fails, not sent where it goes
@@ -172,12 +173,31 @@ pub(crate) fn queue_in(
 /// state, tries, the last one's status and error (which names no URL)
 /// and times. None of a hook no repository told of a version.
 pub fn deliveries(app: &App, name: &str, limit: usize) -> Result<Vec<Value>> {
+    let id = hook_id(app, name)?;
+    crate::ops::webhooks::delivery_rows(app, crate::ops::webhooks::To::ServerHook(id), limit)
+}
+
+/// Delivery `delivery` of hook `name` again, at once, whatever its
+/// state, as a webhook's is ([`crate::ops::webhooks::retry`]): a
+/// command run again, an HTTP hook posted where its URL is now. One of
+/// another hook's, a webhook's or none is not found.
+pub fn retry(app: &App, name: &str, delivery: i64) -> Result<()> {
+    let id = hook_id(app, name)?;
+    crate::ops::webhooks::retry_of(
+        app,
+        crate::ops::webhooks::To::ServerHook(id),
+        name,
+        delivery,
+    )
+}
+
+/// Hook `name`'s id.
+fn hook_id(app: &App, name: &str) -> Result<i64> {
     let id: Option<i64> = app.db.read(|c| {
         c.query_row("SELECT id FROM hooks WHERE name = ?1", [name], |r| r.get(0))
             .optional()
     })?;
-    let id = id.ok_or_else(|| Error::NotFound(format!("no hook {name}")))?;
-    crate::ops::webhooks::delivery_rows(app, crate::ops::webhooks::To::ServerHook(id), limit)
+    id.ok_or_else(|| Error::NotFound(format!("no hook {name}")))
 }
 
 /// How a hook is run, as its row says.

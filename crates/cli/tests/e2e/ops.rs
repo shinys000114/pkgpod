@@ -2066,3 +2066,98 @@ fn hooks_after_publish_queued_before_a_url_change_are_not_sent() {
     assert_eq!(told, [now[0]["id"].as_i64().unwrap()]);
     assert_eq!(got_old.lock().unwrap().len(), sent_old);
 }
+
+/// A server admin sends a hook's delivery after publishing again, now,
+/// whatever its state, as a webhook's is (`pkgpod hooks retry`, the
+/// API, Send again in Server → Hooks): one that failed as its HTTP
+/// hook's URL changed reaches the receiver the hook names now, told
+/// after its second try; the other stays failed. A delivery of another
+/// hook, or none, is 404 and changes nothing; others are refused.
+#[test]
+fn hooks_after_publish_deliveries_are_sent_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU16;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    let (old, _) = receiver(Arc::new(AtomicU16::new(500)));
+    let (new, got) = receiver(Arc::new(AtomicU16::new(200)));
+    s.cli(&["hooks", "add", "tell", "--http", &format!("{old}/tell")])
+        .unwrap();
+    s.cli(&["hooks", "add", "other", "--command", "/bin/true"])
+        .unwrap();
+    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.upload_text("pub", "hello.txt", "hello 1.0.0");
+    let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
+        let t = Instant::now();
+        loop {
+            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let d = v.as_array().unwrap().clone();
+            if done(&d) {
+                return d;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    listed(&|d| d.len() == 2 && d.iter().all(|x| x["attempts"] == 1));
+    let pw = admin_password(&s);
+    let r = reqwest::blocking::Client::new()
+        .patch(format!("{}/api/v1/hooks/tell", s.api))
+        .basic_auth("admin", Some(&pw))
+        .json(&serde_json::json!({"url": format!("{new}/tell")}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let failed = listed(&|d| d.iter().all(|x| x["state"] == "failed"));
+    let (id, kept) = (failed[0]["id"].as_i64().unwrap(), &failed[1]);
+    let boss = Console::admin(&s, "boss");
+    let again = format!("hx-post=\"/c/hooks/tell/retry/{id}\"");
+    let page = boss.text("/admin/server/hooks");
+    assert!(
+        page.contains(&again) && page.contains(">Send again</button>"),
+        "{page}"
+    );
+
+    // Another hook's, none, a hook there is not: not found; others may
+    // not.
+    add_users(&s, &["dev"]);
+    let at = |hook: &str, id: i64| format!("{}/api/v1/hooks/{hook}/deliveries/{id}/retry", s.api);
+    for (hook, id, who, want) in [
+        ("other", id, Who::Pw("admin", &pw), 404),
+        ("tell", 999_999, Who::Pw("admin", &pw), 404),
+        ("nope", id, Who::Pw("admin", &pw), 404),
+        ("tell", id, Who::User("dev"), 403),
+    ] {
+        let r = send_as(reqwest::Method::POST, &at(hook, id), who, "");
+        assert_eq!(r.status, want, "{hook} {id}: {}", r.body);
+    }
+    let e = cli_fails(&s, &format!("hooks retry other {id}"));
+    assert!(e.contains(&format!("no delivery {id} of other")), "{e}");
+    let v = s.json(&["hooks", "deliveries", "tell"]);
+    assert_eq!(v.as_array().unwrap(), &failed);
+    assert!(got.lock().unwrap().is_empty());
+
+    // Sent again: there, once, the other left as it was.
+    s.cli(&["hooks", "retry", "tell", &id.to_string()]).unwrap();
+    let now = listed(&|d| d[0]["state"] == "ok");
+    assert_eq!(
+        (&now[0]["id"], &now[0]["attempts"], &now[0]["status"]),
+        (&id.into(), &2.into(), &200.into()),
+        "{}",
+        now[0]
+    );
+    assert_eq!(&now[1], kept);
+    let told: Vec<(String, i64)> = got
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, h, _)| {
+            let d = h.iter().find(|(k, _)| k == "x-pkgpod-delivery").unwrap();
+            (p.clone(), d.1.parse().unwrap())
+        })
+        .collect();
+    assert_eq!(told, [("/tell".to_string(), id)]);
+    let page = boss.text("/admin/server/hooks");
+    assert!(!page.contains(&again), "{page}");
+}

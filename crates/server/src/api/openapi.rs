@@ -2911,6 +2911,9 @@ fn ops() -> Vec<Op> {
         // Lane h (P9g): a hook's deliveries after publishing.
         op("get", "/api/v1/hooks/{name}/deliveries", "hook_deliveries", "A hook's last 50 deliveries after publishing (a version of a repository that names it in hooks_after), newest first, as a webhook's are listed: what it was sent, its state, how many tries, the last one's HTTP status (an HTTP hook's) and error, and when (server admin). A failed try is made again after 1, 5, 30 and 120 minutes.")
             .reply(200, "The deliveries.", array(sref("Delivery"))),
+        // Lane h (P9h): one of them sent again.
+        op("post", "/api/v1/hooks/{name}/deliveries/{id}/retry", "hook_retry", "Send a hook's delivery after publishing again, now, whatever its state, as a webhook's is (server admin): a command run again, an HTTP hook posted where its URL is now. A delivery of another hook, or none, is 404.")
+            .empty(202, "Queued."),
     ]
 }
 
@@ -3493,6 +3496,7 @@ mod tests {
                                 | "hook_test"
                                 | "held_release"
                                 | "storage_adopt"
+                                | "hook_retry"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

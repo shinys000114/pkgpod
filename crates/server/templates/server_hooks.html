@@ -1,8 +1,9 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Server → Hooks (HooksPart): the server's hooks, their last
-   deliveries after publishing, Test and a menu of each; the drawer
-   Add hook and Change… open (filled by the button: data-fill, app.js
-   lane c) and Remove…'s modal. #}
+   deliveries after publishing (Send again on one that did not go),
+   Test and a menu of each; the drawer Add hook and Change… open
+   (filled by the button: data-fill, app.js lane c) and Remove…'s
+   modal. #}
 <div class="head">
   <div><h2 class="sec first">Hooks</h2>
     <p class="what">Checks an upload goes through before it is published, or programs told of each new version after; unlike a webhook, a hook can hold or refuse an upload. Each repository picks its own in its settings.</p></div>
@@ -13,7 +14,7 @@
 <table class="table" id="hooks-t">
   <thead><tr><th>Hook</th><th>Runs</th><th class="hide-s">Time limit</th><th>Used by</th><th class="hide-s">Told after publishing</th><th></th></tr></thead>
   <tbody>{% for h in hooks %}<tr><td class="name nowrap">{{ h.name }}</td><td>{{ h.runs }}<span class="sub"><code class="wrap">{{ h.what }}</code></span></td><td class="hide-s nowrap">{{ h.time }}</td><td class="used">{% if h.used_by.is_empty() %}<span class="kind">Nobody</span>{% endif %}{% for r in h.used_by %}<a href="/r/{{ r }}?tab=settings">{{ r }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</td>
-    <td class="hide-s">{% for d in h.told %}<span class="sub"><span class="state {{ d.class }}">{{ d.word }}</span> {{ d.what }}, {{ d.when }}{% if !d.more.is_empty() %}; {{ d.more }}{% endif %}</span>{% endfor %}</td>
+    <td class="hide-s">{% for d in h.told %}<span class="sub"><span class="state {{ d.class }}">{{ d.word }}</span> {{ d.what }}, {{ d.when }}{% if !d.more.is_empty() %}; {{ d.more }}{% endif %}{% if d.again %} <button class="btn small" type="button" hx-post="/c/hooks/{{ h.name|urlencode }}/retry/{{ d.id }}" hx-target="#hook-test">Send again</button>{% endif %}</span>{% endfor %}</td>
     <td class="rowmenu"><button class="btn small" type="button" hx-post="/c/hooks/{{ h.name|urlencode }}/test" hx-target="#hook-test">Test</button> <button class="btn small icon" type="button" data-pop="hm-{{ loop.index }}" aria-label="More for {{ h.name }}" aria-haspopup="true" aria-expanded="false">⋮</button>
       <div class="pop" id="hm-{{ loop.index }}" hidden><button class="item" type="button" data-drawer="d-hook" data-fill="{{ h.change }}">Change…</button>{% if h.off.is_empty() %}<button class="item" type="button" data-modal="m-hook-rm" data-fill="{{ h.remove }}">Remove…</button>{% else %}<button class="item" type="button" disabled>Remove…</button><div class="hint">{{ h.off }}</div>{% endif %}</div></td></tr>{% endfor %}</tbody>
 </table>

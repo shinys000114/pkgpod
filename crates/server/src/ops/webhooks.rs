@@ -843,13 +843,29 @@ pub fn ping(app: &App, name: &str) -> Result<i64> {
 /// A delivery again, at once.
 pub fn retry(app: &App, name: &str, delivery: i64) -> Result<()> {
     let id = hook_id(app, name)?;
-    let n = app.db.write(|tx| {
-        tx.execute(
+    retry_of(app, To::Webhook(id), name, delivery)
+}
+
+/// Delivery `delivery` of `to` (named `name`) again, at once, whatever
+/// its state: to the hook as it is now (one that failed as its URL
+/// changed goes where it goes now). One of another hook's, or of none,
+/// is not found.
+pub(crate) fn retry_of(app: &App, to: To, name: &str, delivery: i64) -> Result<()> {
+    let (q, id) = match to {
+        To::Webhook(id) => (
             "UPDATE webhook_deliveries SET state = 'pending', next_try = ?1, done = NULL
              WHERE id = ?2 AND hook = ?3",
-            params![pkgpod_base::now(), delivery, id],
-        )
-    })?;
+            id,
+        ),
+        To::ServerHook(id) => (
+            "UPDATE webhook_deliveries SET state = 'pending', next_try = ?1, done = NULL
+             WHERE id = ?2 AND server_hook = ?3",
+            id,
+        ),
+    };
+    let n = app
+        .db
+        .write(|tx| tx.execute(q, params![pkgpod_base::now(), delivery, id]))?;
     if n == 0 {
         return Err(Error::NotFound(format!("no delivery {delivery} of {name}")));
     }
@@ -2775,5 +2791,72 @@ mod tests {
         assert!(idle.is_empty(), "{idle:?}");
         let e = crate::hooks::after::deliveries(&app, "nope", 50).unwrap_err();
         assert!(matches!(e, Error::NotFound(_)), "{e}");
+    }
+
+    /// A hook's delivery after publishing is sent again as a webhook's
+    /// is: due at once, whatever its state, its tries kept. One of
+    /// another hook's, a webhook's or none is not found, nor a hook's
+    /// by a webhook's name, and nothing changes.
+    #[test]
+    fn hooks_after_deliveries_are_sent_again_as_a_webhooks_are() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        server_hook(&app, "tell", "exit 0", 0);
+        server_hook(&app, "other", "exit 0", 0);
+        put_hook(&app, hook("w", "json", &["version"])).unwrap();
+        let (told, other) = app
+            .db
+            .write(|tx| {
+                let id = |n: &str| {
+                    tx.query_row("SELECT id FROM hooks WHERE name = ?1", [n], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                };
+                let p = json!({"event": "version", "repo": "acme", "version": 1});
+                let told = crate::hooks::after::queue_in(tx, id("tell")?, 1, "version", &p)?;
+                let other = crate::hooks::after::queue_in(tx, id("other")?, 1, "version", &p)?;
+                tx.execute(
+                    "UPDATE webhook_deliveries SET state = 'failed', attempts = 5,
+                       next_try = NULL, done = 1, error = 'exited with 3' WHERE id = ?1",
+                    [told],
+                )?;
+                Ok::<_, rusqlite::Error>((told, other))
+            })
+            .unwrap();
+        let pinged = ping(&app, "w").unwrap();
+        type Row = (String, i64, Option<i64>, Option<i64>);
+        let row = |id: i64| -> Row {
+            app.db
+                .read(|c| {
+                    c.query_row(
+                        "SELECT state, attempts, next_try, done FROM webhook_deliveries
+                         WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                })
+                .unwrap()
+        };
+        let rows = || [row(told), row(other), row(pinged)];
+        let before = rows();
+        let again = crate::hooks::after::retry;
+        for (name, id) in [
+            ("other", told),
+            ("tell", other),
+            ("tell", pinged),
+            ("tell", 999_999),
+            ("nope", told),
+        ] {
+            let e = again(&app, name, id).unwrap_err();
+            assert!(matches!(e, Error::NotFound(_)), "{name} {id}: {e}");
+        }
+        let e = retry(&app, "w", told).unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
+        assert_eq!(rows(), before);
+        let now = pkgpod_base::now();
+        again(&app, "tell", told).unwrap();
+        let (state, tries, next, done) = row(told);
+        assert_eq!((state.as_str(), tries, done), ("pending", 5, None));
+        assert!(next.is_some_and(|t| t >= now && t <= now + 5), "{next:?}");
+        assert_eq!(rows()[1..], before[1..]);
     }
 }

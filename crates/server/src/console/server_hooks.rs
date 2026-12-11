@@ -12,7 +12,7 @@
 //! opens it (app.js, lane c: `data-fill`); a command is one argument a
 //! line, an HTTP hook an address and a secret, never shown again. A
 //! hook's row shows its last deliveries after publishing, as Webhooks
-//! shows a webhook's.
+//! shows a webhook's: Send again sends one that did not go again, now.
 
 use crate::hooks::defs::{self, HookDef};
 
@@ -44,6 +44,8 @@ const TOLD: usize = 3;
 
 /// A delivery to a hook after publishing, as its row shows it.
 pub struct Told {
+    /// Its id.
+    pub id: i64,
     /// Its colour: ok, run, warn or bad.
     pub class: &'static str,
     /// What came of it: `Told`, `Waiting`, `Trying again`, `Failed`.
@@ -55,6 +57,8 @@ pub struct Told {
     /// Its tries, and why the last one did not go; when it is tried
     /// again.
     pub more: String,
+    /// Whether it did not go (trying again, or failed): Send again.
+    pub again: bool,
 }
 
 /// Delivery `d` as the API lists it ([`crate::hooks::after::deliveries`]),
@@ -84,11 +88,13 @@ fn told_of(d: &Value) -> Told {
         more.push(format!("again at {}", when(d["next_try"].as_i64())));
     }
     Told {
+        id: d["id"].as_i64().unwrap_or(0),
         class,
         word,
         what,
         when: when(d["done"].as_i64().or(d["created"].as_i64())),
         more: more.join("; "),
+        again: matches!(word, "Trying again" | "Failed"),
     }
 }
 
@@ -238,6 +244,18 @@ pub(crate) async fn server_hook_save(
     }
 }
 
+/// Send again: hook `name`'s delivery `id` after publishing, now.
+pub(crate) async fn server_hook_retry(
+    State(app): St,
+    v: Viewer,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    match api::hooks::hook_retry(State(app), v.who(), Path((name.clone(), id))).await {
+        Ok(_) => done_again(&format!("Sending the delivery to {name} again.")),
+        Err(e) => err_part(e),
+    }
+}
+
 /// Remove…: hook `name`, which no repository runs.
 pub(crate) async fn server_hook_remove(
     State(app): St,
@@ -355,11 +373,12 @@ mod tests {
     }
 
     /// A delivery after publishing says what came of it, what it told
-    /// of, its tries and why the last one did not go.
+    /// of, its tries and why the last one did not go; one that did not
+    /// go may be sent again.
     #[test]
     fn console_hooks_say_what_they_were_told() {
         let d = |state: &str, attempts: i64, error: &str| {
-            json!({"state": state, "attempts": attempts, "error": error, "event": "version",
+            json!({"id": 7, "state": state, "attempts": attempts, "error": error, "event": "version",
                    "status": null, "created": 0, "next_try": null, "done": null,
                    "payload": {"event": "version", "repo": "acme", "version": 2}})
         };
@@ -368,18 +387,19 @@ mod tests {
             (t.class, t.word, t.what.as_str()),
             ("ok", "Told", "acme version 2")
         );
-        assert_eq!(t.more, "2 tries");
+        assert_eq!((t.more.as_str(), t.id, t.again), ("2 tries", 7, false));
         let t = told_of(&d("pending", 0, ""));
         assert_eq!((t.class, t.word, t.more.as_str()), ("run", "Waiting", ""));
+        assert!(!t.again);
         let t = told_of(&d("pending", 1, "answered 500: no"));
-        assert_eq!((t.class, t.word), ("warn", "Trying again"));
+        assert_eq!((t.class, t.word, t.again), ("warn", "Trying again", true));
         assert!(
             t.more.starts_with("answered 500: no; again at "),
             "{}",
             t.more
         );
         let t = told_of(&d("failed", 5, "exited with 3"));
-        assert_eq!((t.class, t.word), ("bad", "Failed"));
+        assert_eq!((t.class, t.word, t.again), ("bad", "Failed", true));
         assert_eq!(t.more, "5 tries; exited with 3");
     }
 }

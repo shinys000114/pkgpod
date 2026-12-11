@@ -1648,11 +1648,12 @@ command on its standard input, an HTTP hook in a POST signed as a
 `X-Pkgpod-Timestamp`, and `X-Pkgpod-Signature-256` with the hook's
 secret). A hook made after a version is not told of it. What was
 queued for an HTTP hook before its URL changed is not sent where it
-goes now: it fails, as a webhook's does.
+goes now: it fails, as a webhook's does, and `hooks retry` sends one
+there.
 
 ```sh
 pkgpod repo set ppa hooks_after=cve-scan,sbom
-pkgpod hooks deliveries cve-scan
+pkgpod hooks deliveries cve-scan          # pkgpod hooks retry cve-scan <id>
 ```
 
 Server admins see each hook's last deliveries as a webhook's are
@@ -1660,6 +1661,10 @@ listed: `pkgpod hooks deliveries NAME`, `GET
 /api/v1/hooks/<name>/deliveries` (the last 50, newest first: what it
 was sent, its state, tries, the last try's status and error, and
 when), and the last three of each in the console's Server → Hooks.
+`pkgpod hooks retry NAME ID` (`POST
+/api/v1/hooks/<name>/deliveries/<id>/retry`; in the console, Send
+again beside one that did not go) sends one again now, whatever its
+state, as `webhook retry` does.
 
 A command answers by exiting with 0, an HTTP hook by a 2xx, with JSON
 that has `notes` or without (all a command writes, or its last line

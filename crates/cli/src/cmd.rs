@@ -459,6 +459,9 @@ pub enum HooksCmd {
     /// a repository that names it in hooks_after), newest first: each
     /// one's state, tries, the last one's status and error.
     Deliveries { name: String },
+    /// Send a delivery after publishing again, now (its ID as
+    /// `pkgpod hooks deliveries NAME` lists it).
+    Retry { name: String, id: i64 },
 }
 
 /// `pkgpod held`: each its own word, so no repository's name (release,
@@ -1990,6 +1993,12 @@ pub fn run(
                     }
                     table(rows);
                 });
+            }
+            HooksCmd::Retry { name, id } => {
+                c.post(
+                    &format!("/api/v1/hooks/{}/deliveries/{id}/retry", enc(&name)),
+                    &Value::Null,
+                )?;
             }
         },
         Cmd::Held(h) => match h.cmd {

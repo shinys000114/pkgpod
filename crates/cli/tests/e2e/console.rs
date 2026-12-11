@@ -335,6 +335,23 @@ fn console_changes_need_their_rights() {
         assert!(t.elapsed() < Duration::from_secs(20), "{v}");
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Lane h (P9h): a hook told of a repository's versions after
+    // publishing, its deliveries settled too.
+    s.cli(&["hooks", "add", "told", "--command", "/bin/true"])
+        .unwrap();
+    s.add_repo("ht files hooks_after=told");
+    s.upload_text("ht", "t.txt", "t");
+    let t = Instant::now();
+    let told = loop {
+        let path = "/api/v1/hooks/told/deliveries";
+        let (_, v, _) = call(&s, Method::GET, path, admin, Value::Null);
+        let d = v.as_array().unwrap();
+        if d.len() == 2 && d.iter().all(|d| d["state"] == "ok") {
+            break d[0]["id"].as_i64().unwrap();
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{v}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     jobs_done(&s, admin);
 
     // In the order a server admin sends them: what a change needs made
@@ -504,6 +521,13 @@ fn console_changes_need_their_rights() {
         ),
         ch(Write, "/c/r/:repo=fl/share", "/share/").form("path=a/a.txt"),
         ch(Write, &format!("/c/r/:repo=fl/share/:id={link}/revoke"), ""),
+        // P9h lane h: a hook's delivery after publishing sent again, by
+        // server admins.
+        ch(
+            ServerAdmin,
+            &format!("/c/hooks/:name=told/retry/:id={told}"),
+            "Sending the delivery to told again",
+        ),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),

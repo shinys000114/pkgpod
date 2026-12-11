@@ -235,6 +235,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/hooks", post(server_hook_save))
         .route("/c/hooks/remove", post(server_hook_remove))
         .route("/c/hooks/{name}/test", post(server_hook_test))
+        .route("/c/hooks/{name}/retry/{id}", post(server_hook_retry))
         .route("/c/webhooks", post(hook_set))
         .route("/c/webhooks/{name}/delete", post(hook_delete))
         .route("/c/webhooks/{name}/ping", post(hook_ping))
