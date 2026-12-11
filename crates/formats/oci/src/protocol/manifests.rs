@@ -380,11 +380,7 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
                 oci_err(e.status(), "UNKNOWN", e.to_string())
             })?;
             let meta = parsed.meta();
-            let short = &d.hex()[..12];
-            let summary = match &tag {
-                Some(t) => format!("push {image}:{t} (sha256:{short})"),
-                None => format!("push {image}@sha256:{short}"),
-            };
+            let summary = crate::push_summary(&image, tag.as_deref(), &d);
             // Into the repository the request found, not one made again
             // under its name since.
             let by = pkgpod_engine::Actor {

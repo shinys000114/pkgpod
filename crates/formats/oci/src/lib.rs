@@ -149,6 +149,16 @@ pub fn tag_path(image: &str, tag: &str) -> String {
     format!("{image}/{TAGS}/{tag}")
 }
 
+/// The summary of a push of manifest `d` of `image`, by tag `tag` or by
+/// its digest alone.
+pub fn push_summary(image: &str, tag: Option<&str>, d: &Digest) -> String {
+    let short = &d.hex()[..12];
+    match tag {
+        Some(t) => format!("push {image}:{t} (sha256:{short})"),
+        None => format!("push {image}@sha256:{short}"),
+    }
+}
+
 /// (image, `_manifests` or `_tags`, name) of a state path.
 pub fn split_path(p: &str) -> Option<(&str, &str, &str)> {
     let (rest, name) = p.rsplit_once('/')?;
@@ -671,6 +681,23 @@ impl Format for Oci {
         split_path(path).is_some_and(|(_, kind, _)| kind == TAGS)
     }
 
+    /// A push by tag ([`push_summary`]) whose tag was left as another
+    /// change moved it: a push of the manifest by its digest.
+    fn summary_without(&self, summary: &str, path: &str) -> String {
+        let Some((image, TAGS, tag)) = split_path(path) else {
+            return summary.to_string();
+        };
+        let Some(rest) = summary.strip_prefix(&format!("push {image}:{tag} (")) else {
+            return summary.to_string();
+        };
+        match rest.split_once(')') {
+            Some((digest, after)) if digest.starts_with("sha256:") => {
+                format!("push {image}@{digest}{after}")
+            }
+            _ => summary.to_string(),
+        }
+    }
+
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         let leaves = cx.objects.walk(&cx.root, "")?;
         if let Some(p) = Images::of(&leaves).problem() {
@@ -813,6 +840,42 @@ mod tests {
         ] {
             assert_eq!(Oci.pointer_path(path), pointer, "{path}");
         }
+    }
+
+    /// A push by tag whose tag a held change's release left (another
+    /// change moved it meanwhile) is said as a push of its manifest by
+    /// its digest; another path, or another tag's or image's, leaves
+    /// the summary as it is.
+    #[test]
+    fn a_push_whose_tag_was_left_is_a_push_by_digest() {
+        let d: Digest = "ab".repeat(32).parse().unwrap();
+        let short = format!("sha256:{}", &d.hex()[..12]);
+        let pushed = push_summary("team/app", Some("1.0"), &d);
+        assert_eq!(pushed, format!("push team/app:1.0 ({short})"));
+        let by_digest = push_summary("team/app", None, &d);
+        assert_eq!(by_digest, format!("push team/app@{short}"));
+        assert_eq!(
+            Oci.summary_without(&pushed, &tag_path("team/app", "1.0")),
+            by_digest
+        );
+        let released = format!("{pushed} (held change 3, released by admin)");
+        assert_eq!(
+            Oci.summary_without(&released, &tag_path("team/app", "1.0")),
+            format!("{by_digest} (held change 3, released by admin)")
+        );
+        for other in [
+            tag_path("team/app", "1.1"),
+            tag_path("app", "1.0"),
+            tag_path("team/app/x", "1.0"),
+            manifest_path("team/app", &d),
+            "team/app".to_string(),
+        ] {
+            assert_eq!(Oci.summary_without(&pushed, &other), pushed, "{other}");
+        }
+        assert_eq!(
+            Oci.summary_without(&by_digest, &tag_path("team/app", "1.0")),
+            by_digest
+        );
     }
 
     #[test]
