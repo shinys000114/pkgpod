@@ -2793,7 +2793,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/hooks", "hook_create", "Add a hook {name, argv | url, secret?, timeout_secs?} (server admin); a name taken is 409.")
             .body("Hook")
             .reply(201, "The hook.", sref("Hook")),
-        op("patch", "/api/v1/hooks/{name}", "hook_patch", "Change a hook: what is left out stays (server admin).")
+        op("patch", "/api/v1/hooks/{name}", "hook_patch", "Change a hook: what is left out stays (server admin). Deliveries after publishing queued before its URL changed fail; a new secret alone keeps them.")
             .body("HookChange")
             .reply(200, "The hook.", sref("Hook")),
         op("delete", "/api/v1/hooks/{name}", "hook_delete", "Remove a hook (server admin); one a repository runs is 409, naming them.")
