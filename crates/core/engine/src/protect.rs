@@ -162,6 +162,18 @@ pub(crate) fn moved_note(tags: &[&str]) -> String {
     format!("{MOVES}{})", tags.join(", "))
 }
 
+/// A rollback's or an import's summary `s` with the note of the
+/// immutable tags `tags` it moves, in place of the one it had (its
+/// plan's, made while the repository's tags were others); none where it
+/// moves none.
+pub(crate) fn with_moved_note(s: &str, tags: &[&str]) -> String {
+    let base = s.find(MOVES).map_or(s, |at| &s[..at]);
+    match tags.is_empty() {
+        true => base.to_string(),
+        false => format!("{base}{}", moved_note(tags)),
+    }
+}
+
 /// The refusal of a rollback or an import job (`origin`) of repository
 /// `r` that moves its immutable tags `tags` (as `name:tag`), by one who
 /// does not administer it.
@@ -951,6 +963,45 @@ mod tests {
         assert_eq!(at("tags/app_v1"), Some(one));
         e.apply(&plan, admin).unwrap();
         assert_eq!(at("tags/app_v1"), None);
+    }
+
+    /// A rollback planned before its tags were immutable names none it
+    /// moves: applied by an admin once they are, its summary and its
+    /// version's name those it moves then. One planned while they were,
+    /// applied once they are not, names none.
+    #[test]
+    fn an_applied_rollback_names_the_tags_it_moves_now() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "img", json!({})).unwrap();
+        let now = || e.current(&e.repo("img").unwrap()).unwrap().unwrap();
+        upload(&e, &r, "tags/app_v1", Some(blob(&r, "one")), true).unwrap();
+        let before = now().seq;
+        upload(&e, &r, "tags/app_v1", Some(blob(&r, "two")), true).unwrap();
+        let admin = Actor {
+            name: "admin",
+            reads: None,
+            admin: true,
+        };
+        let plan = e.plan_rollback("img", before, admin).unwrap();
+        assert_eq!(plan.summary, format!("rollback to version {before}"));
+        e.update_settings("img", &json!({"immutable_tags": ["v*"]}))
+            .unwrap();
+        let out = e.apply(&plan, admin).unwrap();
+        let said = format!("rollback to version {before} (moves immutable tags app:v1)");
+        assert_eq!(out.summary, said);
+        assert!(moves_immutable(&out.summary));
+        let v = out.version.unwrap();
+        assert_eq!(e.version("img", v.seq).unwrap().summary, said);
+
+        let plan = e.plan_rollback("img", v.seq - 1, admin).unwrap();
+        assert!(moves_immutable(&plan.summary), "{}", plan.summary);
+        e.update_settings("img", &json!({"immutable_tags": []}))
+            .unwrap();
+        let out = e.apply(&plan, admin).unwrap();
+        let said = format!("rollback to version {}", v.seq - 1);
+        assert_eq!(out.summary, said);
+        assert_eq!(now().summary, said);
     }
 
     /// A name is released once the repository has no version of it,

@@ -2055,7 +2055,8 @@ impl Engine {
     /// `actor`: its checks, the rules of what it puts (`replace`,
     /// `publish_rules`) and the immutable tags a rollback moves, read
     /// whether the applier administers the repository now, not who made
-    /// the plan.
+    /// the plan. The summary of a rollback or an import names the
+    /// immutable tags it moves as the repository's settings are now.
     pub fn apply<'a>(&self, plan: &Plan, actor: impl Into<Actor<'a>>) -> Result<Outcome> {
         let by = actor.into();
         let actor = by.name;
@@ -2068,14 +2069,22 @@ impl Engine {
         }
         // A rollback that moves immutable tags is an admin's, as the
         // repository's settings are now: the one who made it may not be
-        // one any more, and one who applies it may not be.
-        if matches!(plan.made.origin, Origin::Rollback { .. }) && !by.admin {
+        // one any more, and one who applies it may not be. What it moves
+        // is said as they are now too: its plan, made before the tags
+        // were immutable, may name none.
+        let mut summary = plan.summary.clone();
+        if matches!(
+            plan.made.origin,
+            Origin::Rollback { .. } | Origin::Import { .. }
+        ) {
             let f = self.format(&r.format)?;
             let moved = crate::protect::immutable_moved(&r, f.as_ref(), &plan.changes);
-            if !moved.is_empty() {
-                let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
+            let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
+            if !tags.is_empty() && !by.admin && matches!(plan.made.origin, Origin::Rollback { .. })
+            {
                 return Err(crate::protect::moves_refused(&r, &plan.made.origin, &tags));
             }
+            summary = crate::protect::with_moved_note(&plan.summary, &tags);
         }
         let mut warnings = plan.warnings.clone();
         let mut made = plan.made.clone();
@@ -2123,10 +2132,10 @@ impl Engine {
                 Verdict::Pass => {}
             }
         }
-        let v = self.commit(&r, plan.base, plan.root, &plan.summary, actor, false, &made)?;
+        let v = self.commit(&r, plan.base, plan.root, &summary, actor, false, &made)?;
         Ok(Outcome {
             version: v,
-            summary: plan.summary.clone(),
+            summary,
             changes: plan.changes.clone(),
             warnings,
             held: None,
