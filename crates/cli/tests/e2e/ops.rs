@@ -1866,3 +1866,116 @@ fn hooks_after_publish_answer_by_exiting_with_0() {
         assert!(hooks.get("bad").is_none(), "{v}");
     }
 }
+
+/// A server hook's deliveries after publishing are listed to server
+/// admins as a webhook's are (`pkgpod hooks deliveries`, the API,
+/// Server → Hooks), newest first: an HTTP hook whose receiver answers
+/// 500 is listed trying again, its status and error kept; tried again
+/// once the receiver answers 200, it is listed told, after 2 tries, the
+/// receiver given each delivery twice, by its id. Others are refused
+/// the list; a hook the server does not have has none.
+#[test]
+fn hooks_after_publish_deliveries_are_listed() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    let status = std::sync::Arc::new(AtomicU16::new(500));
+    let (url, got) = receiver(status.clone());
+    let to = format!("{url}/tell");
+    s.cli(&["hooks", "add", "tell", "--http", &to]).unwrap();
+    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.upload_text("pub", "hello.txt", "hello 1.0.0");
+    // The deliveries the CLI lists, once `done` says they are there.
+    let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
+        let t = Instant::now();
+        loop {
+            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let d = v.as_array().unwrap().clone();
+            if done(&d) {
+                return d;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let tried = |n: i64| move |d: &[Value]| d.len() == 2 && d.iter().all(|x| x["attempts"] == n);
+    let first = listed(&tried(1));
+    let versions: Vec<&Value> = first.iter().map(|x| &x["payload"]["version"]).collect();
+    assert_eq!(versions, [&serde_json::json!(2), &serde_json::json!(1)]);
+    let now = pkgpod_base_now();
+    for d in &first {
+        assert_eq!(
+            (&d["state"], &d["status"]),
+            (&"pending".into(), &500.into()),
+            "{d}"
+        );
+        assert!(
+            d["error"].as_str().unwrap().starts_with("answered 500"),
+            "{d}"
+        );
+        assert!(d["next_try"].as_i64().unwrap() > now + 30, "{d}");
+        assert!(d["done"].is_null(), "{d}");
+    }
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/admin/server/hooks");
+    let trying = "<span class=\"state warn\">Trying again</span> pub version 2, ";
+    assert!(page.contains(trying), "{page}");
+    // Tried again, now, its receiver answering.
+    let sent_first = got.lock().unwrap().len();
+    status.store(200, Ordering::Relaxed);
+    sql(
+        &s,
+        "UPDATE webhook_deliveries SET next_try = 0 WHERE server_hook IS NOT NULL AND state = 'pending'",
+    );
+    let second = listed(&|d: &[Value]| tried(2)(d) && d.iter().all(|x| x["state"] == "ok"));
+    let ids = |d: &[Value]| {
+        d.iter()
+            .map(|x| x["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&second), ids(&first));
+    for d in &second {
+        assert_eq!(
+            (&d["status"], &d["error"]),
+            (&200.into(), &"".into()),
+            "{d}"
+        );
+        assert!(d["done"].is_i64() && d["next_try"].is_null(), "{d}");
+    }
+    // Each delivery posted once answered 500, then once answered 200.
+    let posted = |range: std::ops::Range<usize>| {
+        let all = got.lock().unwrap().clone();
+        let mut v: Vec<i64> = all[range]
+            .iter()
+            .filter(|(p, _, _)| p == "/tell")
+            .map(|(_, h, _)| {
+                let id = h.iter().find(|(k, _)| k == "x-pkgpod-delivery").unwrap();
+                id.1.parse().unwrap()
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let mut want = ids(&first);
+    want.sort_unstable();
+    let sent = got.lock().unwrap().len();
+    assert_eq!(posted(0..sent_first), want);
+    assert_eq!(posted(sent_first..sent), want);
+    let page = boss.text("/admin/server/hooks");
+    let told = "<span class=\"state ok\">Told</span> pub version 2, ";
+    assert!(
+        page.contains(told) && page.contains("; 2 tries</span>"),
+        "{page}"
+    );
+    // Server admins alone.
+    add_users(&s, &["dev"]);
+    let at = |hook: &str| format!("{}/api/v1/hooks/{hook}/deliveries", s.api);
+    let r = send_as(reqwest::Method::GET, &at("tell"), Who::User("dev"), "");
+    assert_eq!(r.status, 403, "{}", r.body);
+    let pw = admin_password(&s);
+    let r = send_as(reqwest::Method::GET, &at("nope"), Who::Pw("admin", &pw), "");
+    assert_eq!(r.status, 404, "{}", r.body);
+    let e = cli_fails(&s, "hooks deliveries nope");
+    assert!(e.contains("no hook nope"), "{e}");
+}

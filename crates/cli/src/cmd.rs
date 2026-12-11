@@ -455,6 +455,10 @@ pub enum HooksCmd {
     /// Run a hook on a sample upload (one made-up file) and say what it
     /// said.
     Test { name: String },
+    /// The last deliveries to a hook after publishing (a new version of
+    /// a repository that names it in hooks_after), newest first: each
+    /// one's state, tries, the last one's status and error.
+    Deliveries { name: String },
 }
 
 /// `pkgpod held`: each its own word, so no repository's name (release,
@@ -1950,6 +1954,41 @@ pub fn run(
                     for f in v["findings"].as_array().into_iter().flatten() {
                         println!("  found {} in {}", s(&f["rule"]), s(&f["path"]));
                     }
+                });
+            }
+            HooksCmd::Deliveries { name } => {
+                let v = c.get(&format!("/api/v1/hooks/{}/deliveries", enc(&name)))?;
+                x.print(&v, |v| {
+                    let mut rows = vec![vec![
+                        "ID".into(),
+                        "VERSION".into(),
+                        "STATE".into(),
+                        "TRIES".into(),
+                        "STATUS".into(),
+                        "WHEN".into(),
+                        "ERROR".into(),
+                    ]];
+                    for d in v.as_array().into_iter().flatten() {
+                        let p = &d["payload"];
+                        let version = match (p["repo"].as_str(), p["version"].as_i64()) {
+                            (Some(r), Some(n)) => format!("{r} {n}"),
+                            _ => s(&d["event"]),
+                        };
+                        rows.push(vec![
+                            s(&d["id"]),
+                            version,
+                            s(&d["state"]),
+                            s(&d["attempts"]),
+                            if d["status"].is_null() {
+                                "-".into()
+                            } else {
+                                s(&d["status"])
+                            },
+                            when(d["done"].as_i64().or(d["created"].as_i64())),
+                            s(&d["error"]),
+                        ]);
+                    }
+                    table(rows);
                 });
             }
         },

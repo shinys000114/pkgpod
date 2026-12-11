@@ -1650,7 +1650,14 @@ secret). A hook made after a version is not told of it.
 
 ```sh
 pkgpod repo set ppa hooks_after=cve-scan,sbom
+pkgpod hooks deliveries cve-scan
 ```
+
+Server admins see each hook's last deliveries as a webhook's are
+listed: `pkgpod hooks deliveries NAME`, `GET
+/api/v1/hooks/<name>/deliveries` (the last 50, newest first: what it
+was sent, its state, tries, the last try's status and error, and
+when), and the last three of each in the console's Server → Hooks.
 
 A command answers by exiting with 0, an HTTP hook by a 2xx, with JSON
 that has `notes` or without (all a command writes, or its last line

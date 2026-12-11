@@ -2904,6 +2904,9 @@ fn ops() -> Vec<Op> {
             .reply(200, "The tokens.", array(sref("RepoToken"))),
         op("delete", "/api/v1/repos/{repo}/tokens/{id}", "repo_token_revoke", "Revoke a repository token (its admins): it is refused from now on. Audited. Deleting the repository, or making one of its name, revokes them all.")
             .empty(204, "Revoked."),
+        // Lane h (P9g): a hook's deliveries after publishing.
+        op("get", "/api/v1/hooks/{name}/deliveries", "hook_deliveries", "A hook's last 50 deliveries after publishing (a version of a repository that names it in hooks_after), newest first, as a webhook's are listed: what it was sent, its state, how many tries, the last one's HTTP status (an HTTP hook's) and error, and when (server admin). A failed try is made again after 1, 5, 30 and 120 minutes.")
+            .reply(200, "The deliveries.", array(sref("Delivery"))),
     ]
 }
 

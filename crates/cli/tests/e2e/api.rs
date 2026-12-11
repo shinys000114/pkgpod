@@ -1181,6 +1181,9 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(v["info"]["repo"], "sh", "{v}");
     assert_eq!(len(&a.get(rt)), 1);
     a.ok("delete", &format!("{rt}/{}", v["info"]["id"]), None, 204);
+    // Lane h (P9g): a hook's deliveries after publishing (none: no
+    // repository names it in hooks_after).
+    assert_eq!(len(&a.get("/api/v1/hooks/web/deliveries")), 0);
 
     // Every route was called.
     if tools {

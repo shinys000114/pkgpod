@@ -555,11 +555,34 @@ fn hook_id(app: &App, name: &str) -> Result<i64> {
 /// A hook's recent deliveries, newest first.
 pub fn deliveries(app: &App, name: &str, limit: usize) -> Result<Vec<Value>> {
     let id = hook_id(app, name)?;
-    Ok(app.db.read(|c| {
-        let mut st = c.prepare(
+    delivery_rows(app, To::Webhook(id), limit)
+}
+
+/// Whose deliveries [`delivery_rows`] reads: a webhook's or a server
+/// hook's (after publishing), by its id.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum To {
+    Webhook(i64),
+    ServerHook(i64),
+}
+
+/// The recent deliveries to `to`, newest first, at most `limit`: each
+/// as the API lists a webhook's.
+pub(crate) fn delivery_rows(app: &App, to: To, limit: usize) -> Result<Vec<Value>> {
+    let (q, id) = match to {
+        To::Webhook(id) => (
             "SELECT id, event, state, attempts, status, error, created, next_try, done, payload
              FROM webhook_deliveries WHERE hook = ?1 ORDER BY id DESC LIMIT ?2",
-        )?;
+            id,
+        ),
+        To::ServerHook(id) => (
+            "SELECT id, event, state, attempts, status, error, created, next_try, done, payload
+             FROM webhook_deliveries WHERE server_hook = ?1 ORDER BY id DESC LIMIT ?2",
+            id,
+        ),
+    };
+    Ok(app.db.read(|c| {
+        let mut st = c.prepare_cached(q)?;
         st.query_map(params![id, limit as i64], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
@@ -2678,5 +2701,79 @@ mod tests {
             "{e}"
         );
         assert!(e.to_string().contains("no hook \"nope\""), "{e}");
+    }
+
+    /// A hook's deliveries after publishing are listed as a webhook's
+    /// are, newest first, its own alone: an HTTP hook that got no
+    /// answer keeps why without its address (whose query may carry a
+    /// token). A hook the server does not have has none to list.
+    #[tokio::test]
+    async fn hooks_after_deliveries_are_listed_without_their_address() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(seen(&app).is_empty());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/hook?token=s3cret");
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO hooks (name, kind, url, timeout_secs, created)
+                     VALUES ('away', 'http', ?1, 5, 0)",
+                    [&url],
+                )
+            })
+            .unwrap();
+        server_hook(&app, "idle", "exit 0", 0);
+        put_hook(&app, hook("w", "json", &["version"])).unwrap();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({"hooks_after": ["away"]}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        put(&app, "acme", "a.txt");
+        seen(&app);
+        let running = crate::hooks::after::Running::default();
+        assert_eq!(
+            crate::hooks::after::deliver(&app, &running).await.unwrap(),
+            2
+        );
+        let t = std::time::Instant::now();
+        while !running.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(30), "hooks still run");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let v = crate::hooks::after::deliveries(&app, "away", 50).unwrap();
+        let versions: Vec<&Value> = v.iter().map(|d| &d["payload"]["version"]).collect();
+        assert_eq!(versions, [&json!(2), &json!(1)], "{v:?}");
+        for d in &v {
+            assert_eq!(
+                (&d["state"], &d["attempts"]),
+                (&json!("pending"), &json!(1))
+            );
+            assert_eq!(
+                (&d["event"], &d["status"]),
+                (&json!("version"), &Value::Null)
+            );
+            assert!(d["next_try"].as_i64().is_some(), "{d}");
+            let why = d["error"].as_str().unwrap();
+            assert!(!why.is_empty(), "{d}");
+            for no in ["s3cret", "token", "/hook"] {
+                assert!(!why.contains(no), "{no}: {why}");
+            }
+        }
+        // Not a webhook's, nor another hook's.
+        assert!(deliveries(&app, "w", 50).unwrap().len() >= 2);
+        let idle = crate::hooks::after::deliveries(&app, "idle", 50).unwrap();
+        assert!(idle.is_empty(), "{idle:?}");
+        let e = crate::hooks::after::deliveries(&app, "nope", 50).unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
     }
 }

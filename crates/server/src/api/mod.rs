@@ -1048,6 +1048,11 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/repos/{repo}/tokens/{id}",
             delete(repo_tokens::repo_token_revoke),
         )
+        // Lane h (P9g): a hook's deliveries after publishing.
+        .route(
+            "/api/v1/hooks/{name}/deliveries",
+            get(hooks::hook_deliveries),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

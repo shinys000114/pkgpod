@@ -5,7 +5,8 @@
 //! (`/api/v1/hooks`), repositories pick them by name (`hooks_before`).
 //! `/api/v1/hook-files/{sha256}` is where an HTTP hook downloads a file
 //! it is asked about, by the signed address it was given
-//! ([`crate::hooks::gate::file_url`]).
+//! ([`crate::hooks::gate::file_url`]). A hook's deliveries after
+//! publishing are listed at `/api/v1/hooks/{name}/deliveries`.
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
@@ -62,6 +63,21 @@ pub(crate) async fn hook_delete(
     blocking(&app, move |app| defs::remove(app, &n)).await?;
     app.auth.audit(c.name(), "hook remove", &name, "");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A hook's last 50 deliveries after publishing, newest first, as a
+/// webhook's are listed (server admin).
+pub(crate) async fn hook_deliveries(
+    State(app): St,
+    Who(c): Who,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    app.require_admin(&c)?;
+    let v = blocking(&app, move |app| {
+        crate::hooks::after::deliveries(app, &name, 50)
+    })
+    .await?;
+    Ok(Json(json!(v)))
 }
 
 /// A hook as the audit log says it: never its secret.

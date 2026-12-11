@@ -10,7 +10,9 @@
 //!
 //! Add hook and Change… open one drawer, filled by the button that
 //! opens it (app.js, lane c: `data-fill`); a command is one argument a
-//! line, an HTTP hook an address and a secret, never shown again.
+//! line, an HTTP hook an address and a secret, never shown again. A
+//! hook's row shows its last deliveries after publishing, as Webhooks
+//! shows a webhook's.
 
 use crate::hooks::defs::{self, HookDef};
 
@@ -33,6 +35,61 @@ pub struct HookLine {
     /// What Change… fills the drawer with, and Remove… its modal.
     pub change: String,
     pub remove: String,
+    /// Its last deliveries after publishing, newest first.
+    pub told: Vec<Told>,
+}
+
+/// How many deliveries after publishing a hook's row shows.
+const TOLD: usize = 3;
+
+/// A delivery to a hook after publishing, as its row shows it.
+pub struct Told {
+    /// Its colour: ok, run, warn or bad.
+    pub class: &'static str,
+    /// What came of it: `Told`, `Waiting`, `Trying again`, `Failed`.
+    pub word: &'static str,
+    /// What it told of: `acme version 2`.
+    pub what: String,
+    /// When it ended, or was queued.
+    pub when: String,
+    /// Its tries, and why the last one did not go; when it is tried
+    /// again.
+    pub more: String,
+}
+
+/// Delivery `d` as the API lists it ([`crate::hooks::after::deliveries`]),
+/// in words.
+fn told_of(d: &Value) -> Told {
+    let tries = d["attempts"].as_i64().unwrap_or(0);
+    let (class, word) = match (d["state"].as_str().unwrap_or(""), tries) {
+        ("ok", _) => ("ok", "Told"),
+        ("pending", 0) => ("run", "Waiting"),
+        ("pending", _) => ("warn", "Trying again"),
+        _ => ("bad", "Failed"),
+    };
+    let p = &d["payload"];
+    let what = match (p["repo"].as_str(), p["version"].as_i64()) {
+        (Some(r), Some(n)) => format!("{r} version {n}"),
+        _ => s(&d["event"]),
+    };
+    let mut more = Vec::new();
+    if tries > 1 {
+        more.push(format!("{tries} tries"));
+    }
+    let error = s(&d["error"]);
+    if !error.is_empty() {
+        more.push(error);
+    }
+    if word == "Trying again" {
+        more.push(format!("again at {}", when(d["next_try"].as_i64())));
+    }
+    Told {
+        class,
+        word,
+        what,
+        when: when(d["done"].as_i64().or(d["created"].as_i64())),
+        more: more.join("; "),
+    }
 }
 
 /// Server → Hooks, drawn into the Server page.
@@ -88,12 +145,21 @@ fn line_of(h: &HookDef) -> HookLine {
         off,
         change: fill_of("change", Some(h)),
         remove: json!({ "name": h.name }).to_string(),
+        told: Vec::new(),
     }
 }
 
 /// Server → Hooks, drawn (server admins; blocking).
 pub(crate) fn hooks_part(app: &App) -> Result<String> {
-    let hooks = defs::list(app)?.iter().map(line_of).collect();
+    let hooks = defs::list(app)?
+        .iter()
+        .map(|h| {
+            let mut l = line_of(h);
+            let sent = crate::hooks::after::deliveries(app, &h.name, TOLD)?;
+            l.told = sent.iter().map(told_of).collect();
+            Ok(l)
+        })
+        .collect::<Result<_>>()?;
     HooksPart {
         hooks,
         add: fill_of("add", None),
@@ -286,5 +352,34 @@ mod tests {
             &json!({"verdict": "pass", "failed": "timed out after 2 s"}),
         );
         assert_eq!(t.head, "x failed: timed out after 2 s.");
+    }
+
+    /// A delivery after publishing says what came of it, what it told
+    /// of, its tries and why the last one did not go.
+    #[test]
+    fn console_hooks_say_what_they_were_told() {
+        let d = |state: &str, attempts: i64, error: &str| {
+            json!({"state": state, "attempts": attempts, "error": error, "event": "version",
+                   "status": null, "created": 0, "next_try": null, "done": null,
+                   "payload": {"event": "version", "repo": "acme", "version": 2}})
+        };
+        let t = told_of(&d("ok", 2, ""));
+        assert_eq!(
+            (t.class, t.word, t.what.as_str()),
+            ("ok", "Told", "acme version 2")
+        );
+        assert_eq!(t.more, "2 tries");
+        let t = told_of(&d("pending", 0, ""));
+        assert_eq!((t.class, t.word, t.more.as_str()), ("run", "Waiting", ""));
+        let t = told_of(&d("pending", 1, "answered 500: no"));
+        assert_eq!((t.class, t.word), ("warn", "Trying again"));
+        assert!(
+            t.more.starts_with("answered 500: no; again at "),
+            "{}",
+            t.more
+        );
+        let t = told_of(&d("failed", 5, "exited with 3"));
+        assert_eq!((t.class, t.word), ("bad", "Failed"));
+        assert_eq!(t.more, "5 tries; exited with 3");
     }
 }

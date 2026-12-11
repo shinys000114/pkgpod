@@ -5,9 +5,10 @@
 //! new version of it, as webhooks are ([`crate::ops::webhooks`]): the
 //! watch finds the version, queues a delivery for each hook made by
 //! then (`server_hook`, beside the webhooks' in `webhook_deliveries`),
-//! and a failed one is tried again as a webhook's is. A command hook is
-//! given the `version` event's JSON on its standard input, an HTTP hook
-//! is posted it, signed ([`run::after_command`], [`run::after_http`]).
+//! and a failed one is tried again as a webhook's is, and listed as its
+//! are ([`deliveries`]). A command hook is given the `version` event's
+//! JSON on its standard input, an HTTP hook is posted it, signed
+//! ([`run::after_command`], [`run::after_http`]).
 //!
 //! What a hook notes is kept with the version's checks, under `hooks`
 //! by its name ([`pkgpod_engine::Engine::set_hook_notes`]): shown where
@@ -23,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pkgpod_engine::RepoInfo;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 use super::run;
@@ -161,6 +162,20 @@ pub(crate) fn queue_in(
         ],
     )?;
     Ok(tx.last_insert_rowid())
+}
+
+/// Hook `name`'s recent deliveries after publishing, newest first, at
+/// most `limit`: as a webhook's are listed
+/// ([`crate::ops::webhooks::deliveries`]), what each was sent, its
+/// state, tries, the last one's status and error (which names no URL)
+/// and times. None of a hook no repository told of a version.
+pub fn deliveries(app: &App, name: &str, limit: usize) -> Result<Vec<Value>> {
+    let id: Option<i64> = app.db.read(|c| {
+        c.query_row("SELECT id FROM hooks WHERE name = ?1", [name], |r| r.get(0))
+            .optional()
+    })?;
+    let id = id.ok_or_else(|| Error::NotFound(format!("no hook {name}")))?;
+    crate::ops::webhooks::delivery_rows(app, crate::ops::webhooks::To::ServerHook(id), limit)
 }
 
 /// How a hook is run, as its row says.
