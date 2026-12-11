@@ -318,9 +318,10 @@ and is not.
 An OCI repository's `immutable_tags` (`v*`, `1.*`, or `team/app:1.*`
 for one image's) are not moved or deleted once pushed, by an admin
 either: a push, a delete or a promote that would is refused (409). A
-cleanup keeps them and says so; a rollback by an admin of the
-repository or an import may move them, and its summary names the tags
-moved (a writer's rollback that would is refused).
+cleanup keeps them and says so; a rollback or an import by an admin of
+the repository may move them, and its summary names the tags moved (a
+writer's rollback that would is refused, a writer's import fails,
+naming them). An `admin import` of a dump puts back what was.
 
 ## Why a version is not served
 

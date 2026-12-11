@@ -1350,13 +1350,7 @@ fn used_by(
 /// Whether a version was made by taking in a dump (its rows' actor is
 /// "import", no one's).
 pub(crate) fn dump_import(o: &pkgpod_engine::Origin) -> bool {
-    matches!(
-        o,
-        pkgpod_engine::Origin::Import {
-            version: Some(_),
-            ..
-        }
-    )
+    o.from_dump()
 }
 
 /// Where a version came from, in words; a repository it names only to
@@ -1380,9 +1374,7 @@ pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin
             _ => "promoted from another repository".into(),
         },
         Origin::Republish => "published again".into(),
-        Origin::Import {
-            version: Some(_), ..
-        } => "imported from a dump".into(),
+        Origin::Import { dump: true, .. } => "imported from a dump".into(),
         Origin::Import { .. } => "an import".into(),
         Origin::Hotfix {
             label,
@@ -1626,10 +1618,12 @@ mod tests {
         let (_d, app) = crate::serving::proxy::tests::app();
         let anon = Caller::anonymous();
         let dump = Origin::Import {
+            dump: true,
             version: Some(10),
             was: Some(Box::new(Origin::Upload)),
         };
         let job = Origin::Import {
+            dump: false,
             version: None,
             was: None,
         };

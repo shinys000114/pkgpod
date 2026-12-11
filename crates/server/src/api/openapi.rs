@@ -438,10 +438,14 @@ fn schemas() -> Value {
                 vec![
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["create", "upload", "change", "cleanup", "rollback", "promote", "republish", "import", "hotfix", "sync"], "description": "create: the repository's first, empty version; upload: an upload (the API, the console, a package client); change: an operation, a removal; cleanup: its cleanup rules; rollback: to its version `version`; promote: paths of repository `repo`, its version `version` (none from a mirror; neither to a caller who may not read `repo`); republish: published again; import: an import job's, or a dump's (`version` it was there, `was` where that came from); hotfix: on label `label`, which named its version `version`, a version beside the current one, its files from repository `repo`'s version `from` (neither to a caller who may not read `repo`) or uploaded; sync: a mirror's, of the upstream's archive `serial`."}),
+                        json!({"type": "string", "enum": ["create", "upload", "change", "cleanup", "rollback", "promote", "republish", "import", "hotfix", "sync"], "description": "create: the repository's first, empty version; upload: an upload (the API, the console, a package client); change: an operation, a removal; cleanup: its cleanup rules; rollback: to its version `version`; promote: paths of repository `repo`, its version `version` (none from a mirror; neither to a caller who may not read `repo`); republish: published again; import: an import job's, or a dump's (`dump`; the `version` it was there, `was` where that came from); hotfix: on label `label`, which named its version `version`, a version beside the current one, its files from repository `repo`'s version `from` (neither to a caller who may not read `repo`) or uploaded; sync: a mirror's, of the upstream's archive `serial`."}),
                     ),
                     ("repo", string()),
                     ("version", integer()),
+                    (
+                        "dump",
+                        json!({"type": "boolean", "description": "import: a dump's (pkgpod admin import), which puts back what was; left out for an import job's."}),
+                    ),
                     ("was", sref("Origin")),
                     ("label", string()),
                     ("from", integer()),

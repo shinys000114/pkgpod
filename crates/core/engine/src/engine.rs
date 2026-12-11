@@ -77,10 +77,13 @@ pub enum Origin {
     },
     /// Published again as it was (a key or a setting changed).
     Republish,
-    /// An import: a job's (an archive, a tree, images), or a dump's,
-    /// whose version was `version` where the dump was made and came
-    /// from `was`.
+    /// An import: a job's (an archive, a tree, images), judged as its
+    /// caller; or a dump's (`dump`: `admin import`), which puts back
+    /// what was, whose version was `version` where the dump was made and
+    /// came from `was` ([`Origin::from_dump`]).
     Import {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dump: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +135,21 @@ impl Origin {
             Origin::Hotfix { .. } => "hotfix",
             Origin::Sync { .. } => "sync",
         }
+    }
+
+    /// Whether it is a dump's import (`admin import`), marked so: it
+    /// puts back what was, as a rollback does, and is not judged as an
+    /// import job is ([`Origin::import_job`]), with a version named or
+    /// not.
+    pub fn from_dump(&self) -> bool {
+        matches!(self, Origin::Import { dump: true, .. })
+    }
+
+    /// Whether it is an import job's (an archive, a tree, images): an
+    /// import not marked a dump's, judged as its caller, as an upload
+    /// is.
+    pub fn import_job(&self) -> bool {
+        matches!(self, Origin::Import { dump: false, .. })
     }
 }
 
@@ -253,18 +271,6 @@ fn warn_checks(checks: &mut Option<Value>, j: &crate::gate::Judged) {
         }
         None => *checks = Some(serde_json::json!({ "gate": gate })),
     }
-}
-
-/// The refusal of a rollback of repository `r` that moves its
-/// immutable tags `tags` (as `name:tag`), by one who does not
-/// administer it.
-fn rollback_moves(r: &RepoInfo, tags: &[&str]) -> Error {
-    Error::Conflict(format!(
-        "the rollback moves immutable tags of {} (immutable_tags): {}; only an admin of {} rolls them back",
-        r.name,
-        tags.join(", "),
-        r.name
-    ))
 }
 
 /// A change computed but not applied: what it would do.
@@ -1822,8 +1828,10 @@ impl Engine {
         let mut changes = self.objects.diff(&root, &new)?;
         let mut summary = summary;
         // A tag its immutable_tags name: a cleanup keeps it; a rollback
-        // by an admin of the repository, or an import, may move it, and
-        // says so; one by a writer is refused, naming the tags.
+        // or an import job by an admin of the repository, or a dump's
+        // import, may move it, and says so; a writer's rollback is
+        // refused here, naming the tags, a writer's import job as it is
+        // committed ([`crate::protect::check_commit`]).
         let fmt = self.format(&r.format)?.clone();
         let moved: Vec<(String, Change)> =
             crate::protect::immutable_moved(r, fmt.as_ref(), &changes)
@@ -1845,7 +1853,7 @@ impl Engine {
                     summary = format!("{summary}; kept immutable tags {}", tags.join(", "));
                 }
                 Origin::Rollback { .. } if !actor.admin => {
-                    return Err(rollback_moves(r, &tags));
+                    return Err(crate::protect::moves_refused(r, &origin, &tags));
                 }
                 Origin::Rollback { .. } | Origin::Import { .. } => {
                     summary.push_str(&crate::protect::moved_note(&tags));
@@ -2066,7 +2074,7 @@ impl Engine {
             let moved = crate::protect::immutable_moved(&r, f.as_ref(), &plan.changes);
             if !moved.is_empty() {
                 let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
-                return Err(rollback_moves(&r, &tags));
+                return Err(crate::protect::moves_refused(&r, &plan.made.origin, &tags));
             }
         }
         let mut warnings = plan.warnings.clone();

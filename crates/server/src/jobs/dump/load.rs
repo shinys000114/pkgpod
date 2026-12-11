@@ -1177,9 +1177,11 @@ fn import_repo(
                 let seq = cur["seq"].as_i64().unwrap_or(0);
                 let was = serde_json::from_value::<Origin>(cur["origin"].clone()).ok();
                 // The same tree as the empty one made with the repository
-                // is no new version, and no failure.
+                // is no new version, and no failure. Marked a dump's: it
+                // puts back what was, judged as no caller's.
                 let made = app.engine.change(&info, "import", |_, e| {
                     e.set_origin(Origin::Import {
+                        dump: true,
                         version: Some(seq),
                         was: was.map(Box::new),
                     });
@@ -2075,11 +2077,11 @@ mod tests {
                 .unwrap()
                 .contains("(was version 4)")
         );
-        // An import's version: the one it was, and where that came from;
-        // what its checks found.
+        // An import's version, marked a dump's: the one it was, and
+        // where that came from; what its checks found.
         assert_eq!(
             b["current"]["origin"],
-            json!({"kind": "import", "version": 4, "was": {"kind": "change"}})
+            json!({"kind": "import", "dump": true, "version": 4, "was": {"kind": "change"}})
         );
         assert_eq!(b["current"]["checks"], a["current"]["checks"]);
         // The paths of the tree that held each blob, as of the version

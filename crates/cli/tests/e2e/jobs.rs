@@ -1133,6 +1133,50 @@ fn import_replaces_and_publishes_as_its_caller() {
     assert_eq!((pulled("acme-tool"), pulled("hello")), (200, 200));
 }
 
+/// An import that would move an OCI repository's immutable tag is an
+/// admin's, as a rollback is: a writer's fails, naming the tags, and the
+/// tag stays; an admin's of the repository moves it, its summary and
+/// its audit row naming the tags moved.
+#[test]
+fn import_moves_immutable_tags_as_an_admin_s() {
+    let s = Server::start();
+    s.add_repo("reg oci visibility=public");
+    s.add_repo_with("o oci visibility=public", &["immutable_tags=v*"]);
+    let tok = s.mktoken("ci --repos reg,o --write");
+    let reg = Reg::of(&s, Some(&tok));
+    let (theirs, _, _) = reg.push_image("reg/app", "v1", b"acme layer");
+    let (ours, _, _) = reg.push_image("o/app", "v1", b"hello layer");
+    s.add_user("w", &[("o", "write")]);
+    s.add_user("a", &[("o", "admin")]);
+    let (w, a) = (As::User("w", "w-password"), As::User("a", "a-password"));
+    let import = |who: As| {
+        let body = json!({"source": s.url("/reg"), "images": ["app:v1"]});
+        let (st, v, _) = call(&s, Method::POST, "/api/v1/repos/o/import", who, body);
+        assert_eq!(st, 202, "{v}");
+        ended_job(&s, "o")
+    };
+    let tagged = || get(&s.url("/v2/o/app/manifests/v1"), None).1;
+
+    let (state, summary) = import(w);
+    assert_eq!(state, "failed", "{summary}");
+    let why = "the import moves immutable tags of o (immutable_tags): app:v1; only an admin of o imports over them";
+    assert!(summary.contains(why), "{summary}");
+    assert_eq!(tagged(), ours);
+    let (state, summary) = import(a);
+    assert_eq!(state, "ok", "{summary}");
+    assert!(
+        summary.contains("(moves immutable tags app:v1): version"),
+        "{summary}"
+    );
+    assert_eq!(tagged(), theirs);
+    let rows = audited_rows(&s, "o", "import");
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with("(moves immutable tags app:v1)")),
+        "{rows:?}"
+    );
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {

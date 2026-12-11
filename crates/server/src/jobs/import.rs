@@ -20,8 +20,9 @@ use crate::jobs::Fetching;
 use crate::{App, Error, Result};
 
 /// Where the version an import job makes comes from: an import (its
-/// source is in its summary).
+/// source is in its summary), not a dump's.
 const IMPORTED: pkgpod_engine::Origin = pkgpod_engine::Origin::Import {
+    dump: false,
     version: None,
     was: None,
 };
@@ -135,8 +136,9 @@ impl By {
 /// new bytes ([`crate::ops::disk::Disks::takes`]).
 ///
 /// The job's change is `actor`'s, as an upload is: the repository's
-/// `replace` and `publish_rules` read whether it administers the
-/// repository ([`Actor::admin`]), as it did when the job was started.
+/// `replace`, `publish_rules` and `immutable_tags` (an image's tag it
+/// moves) read whether it administers the repository
+/// ([`Actor::admin`]), as it did when the job was started.
 /// What it takes in is not checked before (hooks, the scanner): `pkgpod
 /// repo scan` reads it.
 pub fn start<'a>(
@@ -1059,7 +1061,8 @@ fn run_oci(
             ))
         })
         .map_err(|e| e.to_string())?;
-    // Immutable tags it moved: audited, named, as a rollback's are.
+    // Immutable tags an admin's import moved: audited, named, as a
+    // rollback's are.
     if out.version.is_some() && pkgpod_engine::moves_immutable(&out.summary) {
         app.auth
             .audit_repo(by.name, "import", r.id, &r.name, &out.summary);

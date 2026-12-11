@@ -1019,6 +1019,7 @@ mod tests {
             Origin::Cleanup,
             Origin::Rollback { version: 1 },
             Origin::Import {
+                dump: false,
                 version: None,
                 was: None,
             },

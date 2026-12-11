@@ -19,14 +19,16 @@
 //!   ([`Engine::published_here`]).
 //! - `immutable_tags` (OCI): a tag matching one is not moved or deleted
 //!   by an upload, a change or a promotion; a cleanup keeps it, saying
-//!   so in its summary; a rollback by an admin of the repository, or an
-//!   import, may move it, its summary naming the tags moved (a writer's
-//!   rollback that would is refused, as it is planned).
+//!   so in its summary; a rollback or an import job by an admin of the
+//!   repository may move it, its summary naming the tags moved (a
+//!   writer's that would is refused, naming them: a rollback as it is
+//!   planned and applied, an import as it is committed). A dump's
+//!   import moves one too, saying so.
 //!
-//! An import job (an archive, a tree, images; [`Origin::Import`] with no
-//! `version`) is judged as its caller, as an upload is; a dump's import
-//! (`admin import`, which names the version it was) puts back what was,
-//! as a rollback does, and is not.
+//! An import job (an archive, a tree, images; [`Origin::import_job`])
+//! is judged as its caller, as an upload is; a dump's import (`admin
+//! import`, [`Origin::from_dump`]) puts back what was, as a rollback
+//! does, and is not.
 //!
 //! A name a hosted repository has held stays in its names (so proxies
 //! do not fetch it) until it is released, once no version of it is
@@ -160,6 +162,22 @@ pub(crate) fn moved_note(tags: &[&str]) -> String {
     format!("{MOVES}{})", tags.join(", "))
 }
 
+/// The refusal of a rollback or an import job (`origin`) of repository
+/// `r` that moves its immutable tags `tags` (as `name:tag`), by one who
+/// does not administer it.
+pub(crate) fn moves_refused(r: &RepoInfo, origin: &Origin, tags: &[&str]) -> Error {
+    let (what, does) = match origin {
+        Origin::Rollback { .. } => ("rollback", "rolls them back"),
+        _ => ("import", "imports over them"),
+    };
+    Error::Conflict(format!(
+        "the {what} moves immutable tags of {} (immutable_tags): {}; only an admin of {} {does}",
+        r.name,
+        tags.join(", "),
+        r.name
+    ))
+}
+
 /// Whether a version's summary `s` says it moved immutable tags (a
 /// rollback's or an import's): who made it is audited saying so.
 pub fn moves_immutable(s: &str) -> bool {
@@ -242,18 +260,26 @@ pub(crate) fn check_commit(
     // caller; a rollback, a cleanup, a republish, a dump's import or a
     // sync puts back or takes out what was.
     let upload = made.origin == Origin::Upload;
-    let import = matches!(made.origin, Origin::Import { version: None, .. });
+    let import = made.origin.import_job();
     if !(upload || import || matches!(made.origin, Origin::Change | Origin::Promote { .. })) {
         return Ok(());
     }
     let replace = r.setting_str("replace");
-    // A tag that is not moved or deleted: an import may move one, its
-    // summary naming it (as it is planned).
-    if !import && let Some((tag, _)) = immutable_moved(r, f, changes).first() {
-        return Err(Error::Conflict(format!(
-            "{tag} is an immutable tag of {} (immutable_tags): it is not moved or deleted",
-            r.name
-        )));
+    // A tag that is not moved or deleted: an import job by an admin of
+    // the repository may move one, as a rollback, its summary naming it
+    // (as it is planned).
+    let moved = immutable_moved(r, f, changes);
+    if let Some((tag, _)) = moved.first() {
+        if !import {
+            return Err(Error::Conflict(format!(
+                "{tag} is an immutable tag of {} (immutable_tags): it is not moved or deleted",
+                r.name
+            )));
+        }
+        if !made.admin {
+            let tags: Vec<&str> = moved.iter().map(|(t, _)| t.as_str()).collect();
+            return Err(moves_refused(r, &made.origin, &tags));
+        }
     }
     let rules: Vec<String> = publish_rules(&r.settings)?
         .iter()
@@ -761,6 +787,7 @@ mod tests {
         let r = hosted(&e, "acme", json!({})).unwrap();
         e.change(&r, "admin", |_, ed| {
             ed.set_origin(Origin::Import {
+                dump: false,
                 version: None,
                 was: None,
             });
@@ -998,10 +1025,12 @@ mod tests {
     }
 
     /// An import job is judged as its caller: a writer's that replaces a
-    /// package version's file (replace=admin) or brings a name
-    /// publish_rules give to admins is refused, an admin's taken in. It
-    /// may move an immutable tag, naming it. A dump's import (its
-    /// version named) puts back what was, a writer's too.
+    /// package version's file (replace=admin), brings a name
+    /// publish_rules give to admins or moves an immutable tag is refused
+    /// (the tags named), an admin's taken in, its summary naming the tags
+    /// it moves. A dump's import puts back what was, a writer's too. What
+    /// tells the two apart is the dump's mark, not whether a version is
+    /// named.
     #[test]
     fn an_import_job_replaces_and_publishes_as_its_caller() {
         let d = tempfile::tempdir().unwrap();
@@ -1014,8 +1043,11 @@ mod tests {
         let (one, two) = (blob(&r, "one"), blob(&r, "two"));
         upload(&e, &r, "p/hello_1", Some(one.clone()), false).unwrap();
         upload(&e, &img, "tags/app_v1", Some(one.clone()), false).unwrap();
-        // Puts `path` into `r` as an import, a dump's where `dump`.
-        let import_in = |r: &RepoInfo, path: &str, entry: &Entry, admin: bool, dump: bool| {
+        upload(&e, &img, "tags/app_v2", Some(one.clone()), false).unwrap();
+        // Puts `paths` into `r` as an import: a dump's where `dump`, of
+        // version 1 where `version`.
+        let import_in = |r: &RepoInfo, paths: &[&str], entry: &Entry, admin, how: (bool, bool)| {
+            let (dump, version) = how;
             let by = Actor {
                 name: "dev",
                 reads: None,
@@ -1023,32 +1055,83 @@ mod tests {
             };
             e.change(r, by, |_, ed| {
                 ed.set_origin(Origin::Import {
-                    version: dump.then_some(1),
+                    dump,
+                    version: version.then_some(1),
                     was: None,
                 });
-                ed.put(path, entry.clone())?;
-                Ok(format!("imported {path}"))
+                for p in paths {
+                    ed.put(p, entry.clone())?;
+                }
+                Ok(format!("imported {}", paths.join(", ")))
             })
         };
-        let import = |path: &str, entry: &Entry, admin: bool, dump: bool| {
-            import_in(&r, path, entry, admin, dump)
+        const JOB: (bool, bool) = (false, false);
+        const DUMP: (bool, bool) = (true, true);
+        let import = |path: &str, entry: &Entry, admin: bool, how: (bool, bool)| {
+            import_in(&r, &[path], entry, admin, how)
         };
-        let refused = |path: &str, says: &str| {
-            conflict(import(path, &two, false, false).map(drop), says);
+        let refused = |path: &str, how: (bool, bool), says: &str| {
+            conflict(import(path, &two, false, how).map(drop), says);
         };
-        refused("p/hello_1", "replace=admin");
+        refused("p/hello_1", JOB, "replace=admin");
         refused(
             "p/acme-tool_1",
+            JOB,
             "acme-tool is a new name in acme, whose publish_rules give it to its admins",
         );
-        import("p/hello_1", &two, true, false).unwrap();
-        import("p/acme-tool_1", &two, true, false).unwrap();
-        let out = import_in(&img, "tags/app_v1", &two, false, false).unwrap();
+        // A version named is no dump's mark: judged as a job.
+        refused("p/hello_1", (false, true), "replace=admin");
+        import("p/hello_1", &two, true, JOB).unwrap();
+        import("p/acme-tool_1", &two, true, JOB).unwrap();
+
+        let tags = ["tags/app_v1", "tags/app_v2"];
+        let at = |p: &str| {
+            let v = e.current(&e.repo("img").unwrap()).unwrap().unwrap();
+            e.objects().resolve(&v.root, p).unwrap()
+        };
+        conflict(
+            import_in(&img, &tags, &two, false, JOB).map(drop),
+            "the import moves immutable tags of img (immutable_tags): app:v1, app:v2; only an admin of img imports over them",
+        );
+        assert_eq!(at("tags/app_v1"), Some(one.clone()));
+        let out = import_in(&img, &tags, &two, true, JOB).unwrap();
         assert_eq!(
             out.summary,
-            "imported tags/app_v1 (moves immutable tags app:v1)"
+            "imported tags/app_v1, tags/app_v2 (moves immutable tags app:v1, app:v2)"
         );
-        import("p/hello_1", &one, false, true).unwrap();
-        import("p/acme-dump_1", &one, false, true).unwrap();
+        assert!(moves_immutable(&out.summary));
+        assert_eq!(at("tags/app_v1"), Some(two.clone()));
+
+        // A dump's, a writer's: what was, put back.
+        import("p/hello_1", &one, false, DUMP).unwrap();
+        import("p/acme-dump_1", &one, false, DUMP).unwrap();
+        let out = import_in(&img, &tags[..1], &one, false, DUMP).unwrap();
+        assert!(moves_immutable(&out.summary), "{}", out.summary);
+        // Marked, with no version named: a dump's still.
+        import("p/hello_1", &two, false, (true, false)).unwrap();
+        import_in(&img, &tags[..1], &two, false, (true, false)).unwrap();
+    }
+
+    /// An import is a dump's by its mark alone, as it is kept: one
+    /// without reads as an import job's.
+    #[test]
+    fn a_dump_import_is_marked() {
+        let dump = Origin::Import {
+            dump: true,
+            version: None,
+            was: None,
+        };
+        let job = Origin::Import {
+            dump: false,
+            version: Some(3),
+            was: None,
+        };
+        assert!(dump.from_dump() && !dump.import_job());
+        assert!(job.import_job() && !job.from_dump());
+        assert!(!Origin::Upload.from_dump() && !Origin::Upload.import_job());
+        let kept = serde_json::to_string(&dump).unwrap();
+        assert_eq!(kept, r#"{"kind":"import","dump":true}"#);
+        let read: Origin = serde_json::from_str(r#"{"kind":"import","version":3}"#).unwrap();
+        assert_eq!(read, job);
     }
 }

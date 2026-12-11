@@ -3641,7 +3641,10 @@ fn origin_text(o: &Value) -> String {
     match kind.as_str() {
         "rollback" => format!("rollback to {}", s(&o["version"])),
         "promote" => format!("promote from {}", at(&o["repo"], &o["version"])),
-        "import" if o["version"].is_i64() => format!("import (was {})", s(&o["version"])),
+        "import" if o["dump"] == true => match o["version"].as_i64() {
+            Some(n) => format!("import of a dump (was {n})"),
+            None => "import of a dump".into(),
+        },
         "hotfix" => {
             let on = format!("hotfix on {} ({})", s(&o["label"]), s(&o["version"]));
             match o["repo"].is_string() {
@@ -4389,6 +4392,19 @@ mod tests {
         }
         let deb = json!({"format": "deb"});
         assert_eq!(download_name(&deb, &p(&["path=m/hello.img"]), f), None);
+    }
+
+    /// A dump's import is told by its mark, with the version it was or
+    /// without; an import job's is an import, whatever it names.
+    #[test]
+    fn origin_text_tells_a_dump_by_its_mark() {
+        let dump = json!({"kind": "import", "dump": true, "version": 4});
+        assert_eq!(origin_text(&dump), "import of a dump (was 4)");
+        let dump = json!({"kind": "import", "dump": true});
+        assert_eq!(origin_text(&dump), "import of a dump");
+        assert_eq!(origin_text(&json!({"kind": "import"})), "import");
+        let job = json!({"kind": "import", "version": 4});
+        assert_eq!(origin_text(&job), "import");
     }
 
     /// A graph's lines: a hotfix beside the current line joins the

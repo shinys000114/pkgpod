@@ -3661,6 +3661,7 @@ fn origin_is_kept_with_each_version() {
     let r = e.repo("r").unwrap();
     e.change(&r, "t", |_, ed| {
         ed.set_origin(Origin::Import {
+            dump: true,
             version: Some(9),
             was: Some(Box::new(Origin::Upload)),
         });
@@ -3679,6 +3680,7 @@ fn origin_is_kept_with_each_version() {
         version: Some(2),
     };
     let import = Origin::Import {
+        dump: true,
         version: Some(9),
         was: Some(Box::new(Origin::Upload)),
     };
@@ -3701,7 +3703,7 @@ fn origin_is_kept_with_each_version() {
     );
     assert_eq!(
         serde_json::to_value(&import).unwrap(),
-        json!({"kind": "import", "version": 9, "was": {"kind": "upload"}})
+        json!({"kind": "import", "dump": true, "version": 9, "was": {"kind": "upload"}})
     );
     assert_eq!(v.get("detached"), None);
     assert_eq!(v.get("checks"), None);
@@ -4142,6 +4144,7 @@ fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
     let out = e
         .change(&e.repo("main").unwrap(), "test", |_, ed| {
             ed.set_origin(Origin::Import {
+                dump: false,
                 version: None,
                 was: None,
             });
@@ -4365,6 +4368,7 @@ fn origin_kind_is_its_stored_kind() {
         },
         Origin::Republish,
         Origin::Import {
+            dump: false,
             version: None,
             was: None,
         },

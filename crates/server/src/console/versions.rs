@@ -1000,10 +1000,12 @@ mod tests {
     fn console_versions_a_dump_import_has_no_actor() {
         let x = |origin: Origin| json!({"actor": "import", "origin": origin});
         let dump = Origin::Import {
+            dump: true,
             version: Some(10),
             was: None,
         };
         let job = Origin::Import {
+            dump: false,
             version: None,
             was: None,
         };

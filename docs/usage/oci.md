@@ -66,9 +66,9 @@ settings](README.md#common-settings) and `immutable_tags`: tags that
 are not moved or deleted once pushed, changed or promoted, by an admin
 either (409; `v*` matches every tag starting with `v`, `team/app:1.*`
 one image's). A cleanup keeps them, saying so in its summary; a
-rollback by an admin of the repository or an import may move them,
+rollback or an import by an admin of the repository may move them,
 its summary naming the tags moved (a writer's rollback that would is
-refused, 409).
+refused, 409; a writer's import fails, naming them).
 Groups have `members`, `reserve`,
 `block` and `release` (no `deploy`: see [Groups](#groups)); proxies
 `upstream` (default `docker.io`), `fallbacks`, `metadata_minutes`,
