@@ -53,7 +53,10 @@ pub(super) async fn tags(cx: &Ctx, q: &str) -> Response {
 
 /// The referrers of a manifest: those of its image whose subject it
 /// is. One that held changes alone name ([`held_only`]) is listed only
-/// to who may write, as it is pulled.
+/// to who may write, as it is pulled. One that a held change ended
+/// unreleased brought alone, and every one of a manifest such a change
+/// brought alone, is listed to no one, as neither is pulled
+/// ([`rejected`]).
 pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
     let Ok(subject) = parse_digest(d) else {
         return oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", d.to_string());
@@ -65,16 +68,16 @@ pub(super) async fn referrers(cx: &Ctx, d: &str, q: &str) -> Response {
         let im = images(&*app, &r);
         let mut out = Vec::new();
         let ms = im.manifests.get(&image);
-        // The held changes read once, where there is a referrer.
-        let held = match ms.is_some_and(|ms| ms.values().any(|p| p.subject == Some(subject))) {
-            true => {
-                let all = app.engine().held_changes(r.id).unwrap_or_default();
-                held_only(&all, &im, &image)
-            }
-            false => HashMap::new(),
-        };
+        // The held changes, and what ended ones brought, read once,
+        // where there is a referrer.
+        let any = ms.is_some_and(|ms| ms.values().any(|p| p.subject == Some(subject)));
+        if !any || rejected(&*app, &r, &subject) {
+            return out;
+        }
+        let all = app.engine().held_changes(r.id).unwrap_or_default();
+        let held = held_only(&all, &im, &image);
         for (dg, p) in ms.into_iter().flatten() {
-            if p.subject != Some(subject) {
+            if p.subject != Some(subject) || rejected(&*app, &r, dg) {
                 continue;
             }
             let body = store.read(dg).unwrap_or_default();

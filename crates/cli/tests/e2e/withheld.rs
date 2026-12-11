@@ -443,6 +443,46 @@ fn quarantined_npm_version_refused_at_its_label() {
     assert_eq!(anon(&s, "/js/hello/-/hello-2.0.0.tgz").status, 200);
 }
 
+/// A label is a snapshot: a Maven repository's labelled view, made as
+/// its version was published, lists a version quarantined after the
+/// label was set (its metadata as it was then, where the current one
+/// leaves it out), but that version's jar is refused there (403) as at
+/// the current address.
+#[test]
+fn quarantined_maven_version_listed_but_refused_at_an_older_label() {
+    let s = Server::start();
+    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    let pw = admin_password(&s);
+    for v in ["1.0.0", "2.0.0"] {
+        let pom = hello_pom(v);
+        let jar = format!("jar {v}");
+        for (file, body) in [("pom", &pom), ("jar", &jar)] {
+            let url = s.url(&format!("/mh/org/acme/hello/{v}/hello-{v}.{file}"));
+            let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+            assert_eq!(r.status, 201, "{v} {file}: {}", r.body);
+        }
+    }
+    cli_ok(&s, "label mh rel");
+    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    let meta = "org/acme/hello/maven-metadata.xml";
+    let listed = |at: &str| {
+        let r = anon(&s, at);
+        assert_eq!(r.status, 200, "{at}: {}", r.body);
+        r.body.contains("<version>1.0.0</version>")
+    };
+    assert!(listed(&format!("/mh/@rel/{meta}")));
+    assert!(!listed(&format!("/mh/{meta}")));
+    let jar = "org/acme/hello/1.0.0/hello-1.0.0.jar";
+    for at in [format!("/mh/@rel/{jar}"), format!("/mh/{jar}")] {
+        let r = anon(&s, &at);
+        assert_eq!(r.status, 403, "{at}: {}", r.body);
+        let why = r.h("x-pkgpod-why").unwrap_or_default();
+        assert_eq!(why, "org.acme:hello 1.0.0 is quarantined: bad", "{at}");
+    }
+    let two = "/mh/@rel/org/acme/hello/2.0.0/hello-2.0.0.jar";
+    assert_eq!(anon(&s, two).status, 200);
+}
+
 // Lane w (P9f): the files made beside a withheld file go with it; a
 // files proxy's HEAD; NuGet's search; what is withheld, read again.
 
@@ -457,7 +497,8 @@ fn hello_pom(version: &str) -> String {
 /// A Maven file's checksums (made here) and its signature (uploaded
 /// beside it) go with the file: refused with a quarantined version's
 /// files (403, the signature's checksums too), and with a redacted file
-/// (410), each saying why; served again with it.
+/// (410, the signature's checksums too), each saying why; served again
+/// with it.
 #[test]
 fn maven_checksums_and_signature_go_with_their_file() {
     let s = Server::start();
@@ -497,7 +538,7 @@ fn maven_checksums_and_signature_go_with_their_file() {
         &s,
         &format!("redact mh {dir}/hello-1.0.0.jar --reason leaked"),
     );
-    for f in &jar {
+    for f in jar.iter().chain(&asc) {
         let r = anon(&s, &at(f));
         assert_eq!(r.status, 410, "{f}: {}", r.body);
         let why = r.h("x-pkgpod-why");

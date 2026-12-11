@@ -199,8 +199,9 @@ Gone, with why, at every address of the repository: the current
 version, older ones (`@<n>/`), labels and groups that read it, and so
 do the files served beside it that hold what it holds or are made from
 it (a wheel's `.metadata`; a Maven file's checksums and its `.asc`
-signature). Its admins still download it to look at it, and serve it
-again when it is fixed or was a false alarm:
+signature, with the signature's own checksums). Its admins still
+download it to look at it, and serve it again, with those, when it is
+fixed or was a false alarm:
 
 ```sh
 pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"

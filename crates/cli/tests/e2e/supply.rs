@@ -861,6 +861,83 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
     assert_eq!(ask(&anon_reg, Method::GET, &blob(&sl)).status, 200);
 }
 
+/// Rejected pushes list no referrers: not those of the image one put
+/// (a signature pushed by its digest after it), nor one it alone kept
+/// (pushed by its digest, then named by its index), of an image pushed
+/// by its digest; to a reader or a writer, as neither is pulled. A
+/// referrer of an image a tag names is listed still.
+#[test]
+fn oci_rejected_push_lists_no_referrers() {
+    let s = Server::start();
+    s.mkrepo("src -f oci -s visibility=public");
+    let w = s.mktoken("w --repos src --write");
+    let reg = Reg::of(&s, Some(&w));
+    let anon_reg = Reg::of(&s, None);
+    let listed = |r: &Reg, subject: &str| -> Vec<String> {
+        let got = seen(
+            r.req(Method::GET, &format!("/v2/src/app/referrers/{subject}"))
+                .send()
+                .unwrap(),
+        );
+        assert_eq!(got.status, 200, "{}", got.body);
+        let v: Value = serde_json::from_str(&got.body).unwrap();
+        v["manifests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["digest"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let digest = |m: &str| format!("sha256:{}", sha_of(m.as_bytes()));
+    let by_digest = |m: &str| assert_eq!(reg.manifest("src/app", &digest(m), OCI_M, m).0, 201);
+    let cfg = reg.blob("src/app", b"{}");
+    let image = |n: usize| {
+        let layer = reg.blob("src/app", format!("layer {n}").as_bytes());
+        image_manifest(&cfg, &[(&layer, 7)], None)
+    };
+    let signed = |subject: &str, n: usize| {
+        let layer = reg.blob("src/app", format!("signature {n}").as_bytes());
+        image_manifest(&cfg, &[(&layer, 11)], Some(subject))
+    };
+    let base = image(0);
+    assert_eq!(reg.manifest("src/app", "base", OCI_M, &base).0, 201);
+    let mine = signed(&digest(&base), 0);
+    by_digest(&mine);
+    let untagged = image(1);
+    by_digest(&untagged);
+    crate::held::hold_uploads(&s, "src");
+
+    // A held image, and a signature of it pushed by its digest.
+    let held = image(2);
+    assert_eq!(reg.manifest("src/app", "1.0", OCI_M, &held).0, 201);
+    let sig = signed(&digest(&held), 1);
+    by_digest(&sig);
+    // A signature of the untagged image pushed by its digest, then
+    // named by a held index: listed to a writer alone.
+    let theirs = signed(&digest(&untagged), 2);
+    by_digest(&theirs);
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"mediaType":"{OCI_M}","digest":"{}","size":{}}}]}}"#,
+        digest(&theirs),
+        theirs.len()
+    );
+    assert_eq!(reg.manifest("src/app", "multi", OCI_INDEX, &index).0, 201);
+    assert_eq!(listed(&reg, &digest(&untagged)), [digest(&theirs)]);
+    assert_eq!(listed(&reg, &digest(&held)), [digest(&sig)]);
+
+    for h in s.json(&["held", "list", "src"]).as_array().unwrap() {
+        cli_ok(&s, &format!("held reject src {}", h["id"]));
+    }
+    let at = |d: String| format!("/v2/src/app/manifests/{d}");
+    assert_eq!(anon_reg.status(Method::GET, &at(digest(&theirs))), 404);
+    assert_eq!(anon_reg.status(Method::GET, &at(digest(&untagged))), 200);
+    for r in [&anon_reg, &reg] {
+        assert!(listed(r, &digest(&held)).is_empty());
+        assert!(listed(r, &digest(&untagged)).is_empty());
+        assert_eq!(listed(r, &digest(&base)), [digest(&mine)]);
+    }
+}
+
 /// A dump carries what a rejected push alone brought: taken in by a
 /// new server on new data, its config, its layer and the platform
 /// manifest pushed by its digest, which the tree names still, answer

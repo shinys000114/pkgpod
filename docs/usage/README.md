@@ -1006,7 +1006,10 @@ number of the version current then (`@20261101/dists/noble/InRelease` to
 the first version, or whose version retention took since, is not found
 (404). Such an address is read only: an upload to it is refused
 before its body is taken in (405; 404 where the label is not there;
-401 first to a caller who has not logged in).
+401 first to a caller who has not logged in). A label is a snapshot,
+so its index can still list a version hidden or quarantined after the
+label was set; a quarantined version is still refused at download
+there (403), as at the current address.
 A mirror has these addresses where it keeps its syncs as versions
 (`versions=true`, see [deb](deb.md#versions-of-a-mirror)); groups and
 proxies have no versions, so none; OCI registries have versions and

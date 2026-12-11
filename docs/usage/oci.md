@@ -125,8 +125,9 @@ repository. Rejected, or past its `held_days`, what it alone brought
 (its manifests, a child pushed by its digest before it, their configs
 and layers) is answered 404 by its digest to everyone, as if it was
 never pushed, until it is pushed again; a config or a layer that an
-image a tag names shares is served. The manifests are left to `prune`
-and garbage collection.
+image a tag names shares is served. Nor are its manifests listed as
+referrers, nor the referrers of one of them. The manifests are left to
+`prune` and garbage collection.
 
 ## Operations
 

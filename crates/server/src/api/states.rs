@@ -20,6 +20,7 @@
 //! it as the same, is the catalog's); a proxy's, the package in its
 //! format's key of a name ([`pkgpod_engine::Format::name_key`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -333,7 +334,8 @@ fn holds(app: &App, r: &RepoInfo, sha: &Digest) -> Result<bool> {
 
 /// The blobs repository `r` serves beside blob `sha`, made from the
 /// same upload ([`pkgpod_engine::Format::beside`]: a wheel's core
-/// metadata), each with its path: at the paths beside those that held
+/// metadata), and beside those in turn (a Maven jar's signature's
+/// checksums), each with its path: at the paths beside those that held
 /// `sha` (20 at most), in its current version's served tree, else in a
 /// kept one's ([`pkgpod_engine::Engine::held_before`]), or in a proxy's
 /// cache. Never `sha` itself.
@@ -341,8 +343,15 @@ fn beside(app: &App, r: &RepoInfo, sha: &Digest) -> Result<Vec<(Digest, String)>
     let f = app.engine.format(&r.format)?;
     let mut out: Vec<(Digest, String)> = Vec::new();
     let mut current = None;
-    for p in app.engine.blob_paths(r.id, sha, PATHS)? {
+    let mut todo = app.engine.blob_paths(r.id, sha, PATHS)?;
+    let mut looked: HashSet<String> = todo.iter().cloned().collect();
+    let mut i = 0;
+    while let Some(p) = todo.get(i).cloned() {
+        i += 1;
         for q in f.beside(&p) {
+            if !looked.insert(q.clone()) {
+                continue;
+            }
             let found = if r.kind == Kind::Proxy {
                 app.engine.cache_row(r.id, &q)?.and_then(|row| row.sha256)
             } else {
@@ -362,12 +371,13 @@ fn beside(app: &App, r: &RepoInfo, sha: &Digest) -> Result<Vec<(Digest, String)>
                     _ => None,
                 }
             };
-            if let Some(d) = found
-                && d != *sha
-                && !out.iter().any(|(x, _)| *x == d)
-            {
-                out.push((d, q));
+            let Some(d) = found else {
+                continue;
+            };
+            if d != *sha && !out.iter().any(|(x, _)| *x == d) {
+                out.push((d, q.clone()));
             }
+            todo.push(q);
         }
     }
     Ok(out)
@@ -453,9 +463,10 @@ pub(crate) async fn redact(
 }
 
 /// Serves a redacted blob again, and what is served beside it from the
-/// same upload ([`beside`]) where that is redacted, unless another file
-/// still redacted has it beside it too (two wheels of a version may
-/// hold the same core metadata).
+/// same upload ([`beside`], beside those in turn too) where that is
+/// redacted, unless another file still redacted, not one of those, has
+/// it beside it too (two wheels of a version may hold the same core
+/// metadata).
 pub(crate) async fn unredact(
     State(app): St,
     Who(c): Who,
@@ -483,15 +494,20 @@ pub(crate) async fn unredact(
         crate::ops::webhooks::emit_or_log(app, "unredacted", &r.name, told);
         let with = beside(app, &r, &sha)?;
         let mut still = None;
-        for (d, path) in with {
+        for (d, path) in &with {
+            let (d, path) = (*d, path.clone());
             if app.engine.redacted(r.id, &d)?.is_none() {
                 continue;
             }
             // What the other redactions keep redacted beside them, read
-            // once.
+            // once: those of files beside this one, served again with
+            // it, keep nothing.
             if still.is_none() {
                 let mut kept = Vec::new();
                 for x in app.engine.redactions(r.id)? {
+                    if with.iter().any(|(w, _)| *w == x.sha256) {
+                        continue;
+                    }
                     kept.extend(beside(app, &r, &x.sha256)?.into_iter().map(|(d, _)| d));
                 }
                 still = Some(kept);
