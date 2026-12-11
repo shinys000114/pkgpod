@@ -24,14 +24,19 @@
 //! read ([`pkgpod_oci::GATE_UNREAD`]: a foreign layer) is given to no
 //! hook, and the scanner warns of it ([`run::Apart`]). Every hook is
 //! given an image's configs and layers as files, named
-//! `<manifest path>!sha256:<hex>`.
+//! `<manifest path>!sha256:<hex>`. Of an index's push, a child a gate
+//! judged already (passed, or warned of, as it was pushed by its digest
+//! within a day) is left out with its config and layers, and so is one
+//! held for review, the push held with it as that held change's checks
+//! said ([`oci_apart`]).
 //!
 //! A client is told of a refusal which hook refused it, or failed, and
 //! the reason a hook gave ([`HookResult::told`]); the audit log has what
 //! admins are told ([`HookResult::detail`]): why a hook failed, what a
 //! command wrote.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -39,7 +44,8 @@ use std::time::Duration;
 use pkgpod_base::Digest;
 use pkgpod_engine::gate::{Gate, Judged, Verdict as Said};
 use pkgpod_engine::tree::{Change, Entry};
-use pkgpod_engine::{Actor, RepoInfo};
+use pkgpod_engine::{Actor, Held, RepoInfo};
+use pkgpod_proto::host::Host as _;
 use serde_json::Value;
 
 use super::run;
@@ -125,7 +131,15 @@ impl Gate for HookGate {
                 "the server is stopping".into(),
             ));
         };
-        let j = judge(&app, repo, changes, actor.name)?;
+        let oci = repo.format == "oci";
+        let (read, held) = match oci {
+            true => oci_apart(&app, repo, changes),
+            false => (Cow::Borrowed(changes), Vec::new()),
+        };
+        let j = judge(&app, repo, &read, actor.name, held)?;
+        if oci {
+            oci_judged(&app, repo, &read, j.verdict);
+        }
         let action = match j.verdict {
             Said::Reject => Some("upload rejected"),
             Said::Warn => Some("upload warned"),
@@ -209,13 +223,110 @@ fn hooks_of(app: &App, r: &RepoInfo) -> crate::Result<(Vec<Hook>, Vec<HookResult
     Ok((hooks, missing))
 }
 
+/// Of an OCI push's gate input `files`, what the checks read
+/// ([`pkgpod_oci::gate_apart`]), and the results they take instead of
+/// reading the children left out as held. A child the push takes from
+/// a held change is not read again: the push is held with it, as the
+/// checks that held the oldest held change that puts it (its own push's)
+/// said: those that held it, or one saying so where none can be read. A child the tree has is left out where a
+/// gate let it be published within a day ([`judged_key`]) and no held
+/// change's end refused it since ([`rejected_key`]). What is not found
+/// so is read.
+///
+/// [`judged_key`]: pkgpod_oci::protocol::judged_key
+/// [`rejected_key`]: pkgpod_oci::protocol::rejected_key
+fn oci_apart<'a>(
+    app: &App,
+    r: &RepoInfo,
+    files: &'a [Change],
+) -> (Cow<'a, [Change]>, Vec<HookResult>) {
+    use pkgpod_oci::protocol::{judged_key, rejected_key};
+    let kv = app.kv(r);
+    let mut held: Option<Vec<Held>> = None;
+    let mut taken = HashSet::new();
+    let mut results = Vec::new();
+    let read = pkgpod_oci::gate_apart(files, |path, d, from_held| {
+        if !from_held {
+            return kv.has(&judged_key(d)) && !kv.has(&rejected_key(d));
+        }
+        // Read once, where a child is held; where they cannot be read,
+        // none is found.
+        let all = held.get_or_insert_with(|| app.engine.held_changes(r.id).unwrap_or_default());
+        let puts = |h: &&Held| {
+            h.changes
+                .iter()
+                .any(|c| c.path == path && matches!(c.new, Some(Entry::Blob { .. })))
+        };
+        let Some(h) = all.iter().find(puts) else {
+            return false;
+        };
+        if taken.insert(h.id) {
+            results.extend(held_by(h, path));
+        }
+        true
+    });
+    (Cow::Owned(read), results)
+}
+
+/// The results of the checks that held change `h`, which puts `path`,
+/// was held by: those that said to hold it, else one of its own that
+/// says it is held.
+fn held_by(h: &Held, path: &str) -> Vec<HookResult> {
+    let all: Vec<HookResult> =
+        serde_json::from_value(h.verdicts["results"].clone()).unwrap_or_default();
+    let mut out: Vec<HookResult> = all
+        .into_iter()
+        .filter(|x| x.failed.is_none() && x.verdict == Verdict::Quarantine)
+        .collect();
+    if out.is_empty() {
+        out.push(HookResult {
+            hook: format!("held change {}", h.id),
+            verdict: Verdict::Quarantine,
+            message: format!("{path} is held for review"),
+            output: String::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            failed: None,
+        });
+    }
+    out
+}
+
+/// Records in OCI repository `r`'s state the manifests of `read` (what
+/// its checks read of a push) as judged `v`: let be published (passed,
+/// or warned of) for a day ([`JUDGED_KEPT`]), so the push of an index
+/// that lists them leaves them out ([`oci_apart`]); else not. Where it
+/// cannot be written (the server logs why), a child is read again.
+///
+/// [`JUDGED_KEPT`]: pkgpod_oci::protocol::JUDGED_KEPT
+fn oci_judged(app: &App, r: &RepoInfo, read: &[Change], v: Said) {
+    use pkgpod_oci::protocol::{JUDGED_KEPT, judged_key};
+    let kv = app.kv(r);
+    let until = pkgpod_base::now() + JUDGED_KEPT;
+    for c in read {
+        let Some((_, pkgpod_oci::MANIFESTS, name)) = pkgpod_oci::split_path(&c.path) else {
+            continue;
+        };
+        // A config's or a layer's label names no digest alone.
+        let Ok(d) = pkgpod_oci::parse_digest(name) else {
+            continue;
+        };
+        let _ = match v {
+            Said::Pass | Said::Warn => kv.put(&judged_key(&d), b"", Some(until)),
+            Said::Quarantine | Said::Reject => kv.delete(&judged_key(&d)),
+        };
+    }
+}
+
 /// What the checks of repository `r` say of `changes` by `actor`: its
-/// hooks and scanner run on the files they put.
+/// hooks and scanner run on the files they put, with `held`, results
+/// taken as they are (an OCI index's held child's: [`oci_apart`]).
 pub fn judge(
     app: &Arc<App>,
     r: &RepoInfo,
     changes: &[Change],
     actor: &str,
+    held: Vec<HookResult>,
 ) -> pkgpod_engine::Result<Judged> {
     let f = app.engine.format(&r.format)?.clone();
     let store = r.store();
@@ -256,7 +367,10 @@ pub fn judge(
         });
     }
     if files.is_empty() {
-        return Ok(Judged::pass());
+        return Ok(match held.is_empty() {
+            true => Judged::pass(),
+            false => combine(held, on_failure(r)),
+        });
     }
     let (hooks, mut results) =
         hooks_of(app, r).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
@@ -269,6 +383,11 @@ pub fn judge(
     };
     let _named = app.hook_files.add(r.id, &named);
     results.extend(run_all(app, r.id, &hooks, &input, &apart));
+    for x in held {
+        if !results.contains(&x) {
+            results.push(x);
+        }
+    }
     Ok(combine(results, on_failure(r)))
 }
 

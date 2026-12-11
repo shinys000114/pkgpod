@@ -970,3 +970,91 @@ fn oci_a_push_by_digest_alone_is_checked() {
         .collect();
     assert_eq!(digests, [sha(sig.as_bytes())]);
 }
+
+/// An index's children a gate judged already, as they were pushed by
+/// their digest, are not read again under the index's push: a child
+/// with a foreign layer is warned of once, at its own push; one pushed
+/// while the repository checked nothing is read with the index. A child
+/// whose push by its digest was refused is taken by no index. An index
+/// that lists a child held for review is held with it, for what was
+/// found in it.
+#[test]
+fn oci_index_children_are_checked_once() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let sha = |b: &[u8]| format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b).sha256);
+    let oci_index = "application/vnd.oci.image.index.v1+json";
+    let cfg = reg.blob("img/app", b"{}");
+    // An image of a layer kept elsewhere, which is warned of.
+    let foreign = |what: &str| {
+        let (d, n) = (sha(what.as_bytes()), what.len());
+        image_manifest(&cfg, &[(&d, n)], None).replace(
+            &format!(r#""digest":"{d}","size":{n}"#),
+            &format!(r#""digest":"{d}","size":{n},"urls":["https://example.org/l"]"#),
+        )
+    };
+    let index_of = |ms: &[&String]| {
+        let listed: Vec<String> = ms
+            .iter()
+            .map(|m| {
+                let (d, n) = (sha(m.as_bytes()), m.len());
+                format!(r#"{{"mediaType":"{OCI_M}","digest":"{d}","size":{n}}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"schemaVersion":2,"mediaType":"{oci_index}","manifests":[{}]}}"#,
+            listed.join(",")
+        )
+    };
+    let warned = || audited_rows(&s, "img", "upload warned");
+    let a = foreign("a layer kept elsewhere");
+    let da = sha(a.as_bytes());
+    assert_eq!(reg.manifest("img/app", &da, OCI_M, &a).0, 201);
+    assert_eq!(warned().len(), 1);
+    cli_ok(&s, "repo set img scan_secrets=false");
+    let c = foreign("another layer kept elsewhere");
+    let dc = sha(c.as_bytes());
+    assert_eq!(reg.manifest("img/app", &dc, OCI_M, &c).0, 201);
+    cli_ok(&s, "repo set img scan_secrets=true");
+    assert_eq!(warned().len(), 1);
+
+    let dir = s.dir.path().join("leaky");
+    std::fs::create_dir_all(dir.join("etc/acme")).unwrap();
+    std::fs::write(dir.join("etc/acme/settings.yml"), secret_text()).unwrap();
+    let leaky = crate::formats::tar_gz(&dir, &["etc"]);
+    let l = reg.blob("img/app", &leaky);
+    let bad = image_manifest(&cfg, &[(&l, leaky.len())], None)
+        .replace("layer.v1.tar\"", "layer.v1.tar+gzip\"");
+    let db = sha(bad.as_bytes());
+    assert_eq!(reg.manifest("img/app", &db, OCI_M, &bad).0, 409);
+    let (st, body) = reg.manifest("img/app", "bad", oci_index, &index_of(&[&a, &bad]));
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("MANIFEST_UNKNOWN"), "{body}");
+
+    // The index of the two: the child no gate saw is read with it.
+    let multi = index_of(&[&a, &c]);
+    assert_eq!(reg.manifest("img/app", "multi", oci_index, &multi).0, 201);
+    let all = warned();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all.iter().filter(|w| w.contains(&da)).count(), 1, "{all:?}");
+    assert!(all.iter().any(|w| w.contains(&dc)), "{all:?}");
+    assert_eq!(reg.status(M::GET, "/v2/img/app/manifests/multi"), 200);
+
+    // Held by its digest, then listed by an index: held with it.
+    cli_ok(&s, "repo set img scan_verdict=quarantine");
+    assert_eq!(reg.manifest("img/app", &db, OCI_M, &bad).0, 201);
+    let held = index_of(&[&bad]);
+    assert_eq!(reg.manifest("img/app", "held", oci_index, &held).0, 201);
+    let at = format!("app/_manifests/{db}!{l}!etc/acme/settings.yml");
+    let list = s.json(&["held", "list", "img"]);
+    let all = list.as_array().unwrap();
+    assert_eq!(all.len(), 2, "{list}");
+    let index = all
+        .iter()
+        .find(|h| h["summary"].as_str().unwrap().contains("app:held"))
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(index["message"].as_str().unwrap().contains(&at), "{index}");
+    assert_eq!(reg.status(M::GET, "/v2/img/app/manifests/held"), 404);
+}

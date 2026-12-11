@@ -119,11 +119,15 @@ encrypted one are warned of. A manifest pushed by its digest alone (as
 docker pushes an index's children before the index, or oras and cosign
 a signature or an SBOM of an image) is checked the same way, as itself
 with its config and layers, since it is pulled by its digest (or
-listed as a referrer) once it is taken. A push the checks hold for review is answered
+listed as a referrer) once it is taken. Under an index's push, a
+child the checks let through (or warned of) at its own push by its
+digest, within a day, is not read again with its config and layers;
+one pushed while the repository checked nothing is. A push the checks
+hold for review is answered
 as a push is (201, the held change's id in `X-Pkgpod-Held`), so docker
 and helm end well, and again if pushed again meanwhile. Each push is
 held on its own: a child held by its digest is taken into the push of
-its index, which is checked and held with it. Its tag does
+its index, which is held with it, for what was found in it. Its tag does
 not move until a repository admin releases it: a pull by the tag gets
 what the tag named before (or 404 for a new tag), and one by the digest
 of a manifest only held changes name is refused (403, `held for

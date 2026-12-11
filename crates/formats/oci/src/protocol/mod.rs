@@ -315,7 +315,8 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<Refs> {
 /// The registry's state of repository `r`, which the server keeps: the
 /// blobs uploaded to it (it may serve them before a manifest names
 /// them), each at [`upload_key`]; what held changes that ended
-/// unreleased brought alone, each at [`rejected_key`].
+/// unreleased brought alone, each at [`rejected_key`]; the manifests a
+/// gate let be published lately, each at [`judged_key`].
 fn uploaded<'a>(app: &'a dyn Host, r: &RepoInfo) -> Box<dyn pkgpod_proto::host::Kv + 'a> {
     app.kv(r)
 }
@@ -357,6 +358,20 @@ async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
 pub fn rejected_key(d: &Digest) -> String {
     format!("rejected/{}", d.hex())
 }
+
+/// Where the registry's state records that a gate judged manifest `d`
+/// and let it be published (passed it, or warned of it): the server
+/// writes it as its gate judges a push, for [`JUDGED_KEPT`], and leaves
+/// such a manifest out of the checks of an index's push that lists it
+/// ([`crate::gate_apart`]). Not there, the manifest is read again.
+pub fn judged_key(d: &Digest) -> String {
+    format!("judged/{}", d.hex())
+}
+
+/// How long a [`judged_key`] is kept, in seconds: a day, as an upload
+/// is, more than a client takes from pushing an index's children by
+/// their digest to pushing the index.
+pub const JUDGED_KEPT: i64 = UPLOAD_KEPT;
 
 /// The digest at whose [`rejected_key`] `key` is, if it is one.
 pub fn rejected_of(key: &str) -> Option<Digest> {

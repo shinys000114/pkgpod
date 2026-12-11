@@ -22,7 +22,9 @@
 //! as the manifest it puts ([`Format::gate_input`]): pulled by its
 //! digest, or listed as a referrer, it is published as a tag's image
 //! is. The checks read its manifests, and the configs and layers they
-//! name ([`named_blobs`]).
+//! name ([`named_blobs`]); of an index's push, not a child a gate judged
+//! already, nor one held for review, which the push is held with
+//! ([`gate_apart`]).
 
 pub mod protocol;
 
@@ -50,6 +52,18 @@ pub const GATE_ALONE: &str = "alone";
 /// In the meta of a file the gate is given: why it is not read (a
 /// foreign layer, an encrypted one). No hook is given it.
 pub const GATE_UNREAD: &str = "unread";
+/// In the meta of a manifest the gate is given: an index's child (one a
+/// manifest of the push lists), not a manifest the push names itself.
+/// [`CHILD_HELD`] where the push puts it, as it takes a child pushed by
+/// its digest and held for review from that held change (one the tree
+/// has is not put again); else [`CHILD_NAMED`]. The server leaves out a
+/// child a gate judged already, or one held, with what is given under
+/// it ([`gate_apart`]).
+pub const GATE_CHILD: &str = "child";
+/// An index's child the push takes from a held change ([`GATE_CHILD`]).
+pub const CHILD_HELD: &str = "held";
+/// An index's child the tree has ([`GATE_CHILD`]).
+pub const CHILD_NAMED: &str = "named";
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -408,6 +422,33 @@ pub fn blob_label(manifest_path: &str, d: &Digest) -> String {
     format!("{manifest_path}!sha256:{}", d.hex())
 }
 
+/// Of a push's gate input `files` ([`Format::gate_input`]), those the
+/// checks read. Each index's child ([`GATE_CHILD`]) that `leave` (given
+/// its path, its digest, and whether the push takes it from a held
+/// change) says to leave out goes, with the configs and layers given
+/// under it ([`blob_label`]): judged with it, or held with it. The
+/// manifests the push names itself stay.
+pub fn gate_apart(
+    files: &[Change],
+    mut leave: impl FnMut(&str, &Digest, bool) -> bool,
+) -> Vec<Change> {
+    let mut gone = BTreeSet::new();
+    for c in files {
+        if let Some(Entry::Blob { sha256, meta, .. }) = &c.new
+            && let Some(child) = meta.get(GATE_CHILD).and_then(Value::as_str)
+            && leave(&c.path, sha256, child == CHILD_HELD)
+        {
+            gone.insert(c.path.as_str());
+        }
+    }
+    // A config's or a layer's label is its manifest's path, then `!`.
+    files
+        .iter()
+        .filter(|c| !gone.contains(c.path.split('!').next().unwrap_or_default()))
+        .cloned()
+        .collect()
+}
+
 /// Images of a tree and, for each, its manifests (digest -> parsed) and
 /// tags (tag -> digest named).
 #[derive(Default)]
@@ -712,7 +753,9 @@ impl Format for Oci {
     /// first ([`blob_label`]; no path of the tree). A push by digest
     /// alone (an index's child, a signature or an SBOM of a subject) is
     /// checked so as the manifest it puts, which is pulled by its digest
-    /// once it is there. A layer is read within limits of its own
+    /// once it is there. An index's child is marked so ([`GATE_CHILD`]),
+    /// for the server to leave out one a gate judged already, or one held
+    /// ([`gate_apart`]). A layer is read within limits of its own
     /// ([`GATE_ALONE`]); one not read ([`Named::unread`], or not in the
     /// store) is told with why ([`GATE_UNREAD`]). Held, it keeps the
     /// manifests of that image no other tag reaches, which a digest push
@@ -729,6 +772,8 @@ impl Format for Oci {
         let mut seen = BTreeSet::new();
         let mut blobs_seen = BTreeSet::new();
         let mut served: BTreeMap<&str, BTreeSet<Digest>> = BTreeMap::new();
+        // The manifests an index lists: its children.
+        let mut listed = BTreeSet::new();
         // The manifests the tags name first, then those put by digest
         // alone (one a tag's image reaches is read with it, once).
         let tagged = changes
@@ -761,6 +806,7 @@ impl Format for Oci {
                 };
                 let p = Parsed::from_meta(meta);
                 todo.extend(p.children.iter().rev().map(|d| manifest_path(image, d)));
+                listed.extend(p.children.iter().map(|d| manifest_path(image, d)));
                 let d = split_path(&path).and_then(|(_, _, n)| parse_digest(n).ok());
                 let named = named_by(store, &e);
                 let put = Change {
@@ -797,6 +843,17 @@ impl Format for Oci {
                 }
             }
         }
+        // The children, whichever manifest of the push was walked first;
+        // what is kept of them when held is not marked.
+        for f in &mut input.files {
+            let held = own.contains(f.path.as_str());
+            if let (true, Some(Entry::Blob { meta, .. })) = (listed.contains(&f.path), &mut f.new)
+                && let Some(m) = meta.as_object_mut()
+            {
+                let child = if held { CHILD_HELD } else { CHILD_NAMED };
+                m.insert(GATE_CHILD.into(), json!(child));
+            }
+        }
         Ok(Some(input))
     }
 }
@@ -827,6 +884,142 @@ mod tests {
             let e = check(json!([bad])).unwrap_err().to_string();
             assert!(e.contains("image name components"), "{bad}: {e}");
         }
+    }
+
+    /// The gate input of an index's push marks its children: one the
+    /// tree has as named, one the push puts (taken from a held change)
+    /// as held, whichever manifest of the push is walked first; the
+    /// index itself and what is kept when held are not marked. Left out
+    /// ([`gate_apart`]), a child goes with the config and layers given
+    /// under it; the index stays.
+    #[test]
+    fn an_index_s_children_are_marked_and_left_out() {
+        use pkgpod_engine::{Engine, NewRepo, Origin};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!(
+            "pkgpod-oci-children-{}-{}",
+            std::process::id(),
+            pkgpod_base::random_hex(8)
+        ));
+        let db = Arc::new(pkgpod_base::db::Db::open(&dir.join("pkgpod.db")).unwrap());
+        let e = Engine::open(
+            db,
+            &dir.join("main"),
+            vec![Arc::new(Oci)],
+            Arc::new(pkgpod_engine::format::NoSigner),
+        )
+        .unwrap();
+        let n = NewRepo {
+            name: "img".into(),
+            format: "oci".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = e.create_repo(n, "test").unwrap();
+        let store = r.store();
+        let put = |b: &[u8]| store.put_bytes(b).unwrap().0;
+        let hex = |d: &Digest| format!("sha256:{}", d.hex());
+        let cfg = put(b"{}");
+        // A manifest of one layer, stored: its path and entry.
+        let image = |layer: &[u8]| {
+            let l = put(layer);
+            let body = json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+                "config": {"digest": hex(&cfg), "size": 2},
+                "layers": [{"digest": hex(&l), "size": layer.len()}]})
+            .to_string();
+            let (d, size) = store.put_bytes(body.as_bytes()).unwrap();
+            let p = parse_manifest(body.as_bytes(), None).unwrap();
+            (d, Entry::blob(d, size, p.meta()))
+        };
+        let index = |children: &[Digest]| {
+            let ms: Vec<Value> = children
+                .iter()
+                .map(|c| json!({"mediaType": OCI_MANIFEST, "digest": hex(c), "size": 1}))
+                .collect();
+            let body =
+                json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": ms}).to_string();
+            let (d, size) = store.put_bytes(body.as_bytes()).unwrap();
+            let p = parse_manifest(body.as_bytes(), None).unwrap();
+            (d, Entry::blob(d, size, p.meta()))
+        };
+        let push = |puts: Vec<(String, Entry)>| {
+            let o = e
+                .change(&r, "alice", |_, ed| {
+                    ed.set_origin(Origin::Upload);
+                    for (p, x) in puts {
+                        ed.put(&p, x)?;
+                    }
+                    Ok("push".into())
+                })
+                .unwrap();
+            let now = e.repo("img").unwrap();
+            let root = e.current(&now).unwrap().unwrap().root;
+            Oci.gate_input(&store, e.objects(), &root, &o.changes)
+                .unwrap()
+                .unwrap()
+        };
+        let child = |path: &str, input: &pkgpod_engine::gate::GateInput| -> Option<String> {
+            let f = input.files.iter().find(|f| f.path == path)?;
+            match &f.new {
+                Some(Entry::Blob { meta, .. }) => meta[GATE_CHILD].as_str().map(String::from),
+                _ => None,
+            }
+        };
+        let (a, ea) = image(b"amd64 layer");
+        let (b, eb) = image(b"arm64 layer");
+        let (pa, pb) = (manifest_path("app", &a), manifest_path("app", &b));
+        push(vec![(pa.clone(), ea)]);
+
+        // By its tag, with a child it takes from a held change.
+        let (x, ex) = index(&[a, b]);
+        let px = manifest_path("app", &x);
+        let tag = Entry::Ref { target: px.clone() };
+        let input = push(vec![
+            (pb.clone(), eb),
+            (px.clone(), ex),
+            (tag_path("app", "multi"), tag),
+        ]);
+        assert_eq!(child(&px, &input), None);
+        assert_eq!(child(&pa, &input).as_deref(), Some(CHILD_NAMED));
+        assert_eq!(child(&pb, &input).as_deref(), Some(CHILD_HELD));
+        let kept: Vec<&str> = input.keep.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(kept, [pa.as_str()]);
+        assert!(input.keep.iter().all(|c| match &c.new {
+            Some(Entry::Blob { meta, .. }) => meta.get(GATE_CHILD).is_none(),
+            _ => false,
+        }));
+        let paths =
+            |files: Vec<Change>| -> Vec<String> { files.into_iter().map(|c| c.path).collect() };
+        let all = paths(input.files.clone());
+        assert_eq!(paths(gate_apart(&input.files, |_, _, _| false)), all);
+        let mut asked = Vec::new();
+        let left = gate_apart(&input.files, |p, d, held| {
+            asked.push((p.to_string(), *d, held));
+            true
+        });
+        assert_eq!(paths(left), std::slice::from_ref(&px));
+        asked.sort();
+        let mut want = vec![(pa.clone(), a, false), (pb.clone(), b, true)];
+        want.sort();
+        assert_eq!(asked, want);
+        // The held one left out alone: the other child, its config and
+        // its layer stay.
+        let left = paths(gate_apart(&input.files, |_, _, held| held));
+        assert!(left.contains(&pa) && !left.contains(&pb), "{left:?}");
+        assert!(left.iter().any(|p| p.starts_with(&format!("{pa}!"))));
+        assert!(!left.iter().any(|p| p.starts_with(&format!("{pb}!"))));
+
+        // By its digest alone, with a child it takes: held, whichever
+        // the push walks first.
+        let (c, ec) = image(b"riscv layer");
+        let pc = manifest_path("app", &c);
+        let (y, ey) = index(&[c]);
+        let py = manifest_path("app", &y);
+        let input = push(vec![(pc.clone(), ec), (py.clone(), ey)]);
+        assert_eq!(child(&py, &input), None);
+        assert_eq!(child(&pc, &input).as_deref(), Some(CHILD_HELD));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

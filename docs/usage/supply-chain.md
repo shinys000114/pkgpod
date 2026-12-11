@@ -108,7 +108,9 @@ said.
 An OCI push by tag is checked as the image the tag names: its
 manifest, an index's children, and their configs and layers. A
 manifest pushed by its digest alone (an index's child, a signature or
-an SBOM) is checked as itself, with its config and layers.
+an SBOM) is checked as itself, with its config and layers; the push of
+its index, a day at most later, does not read that child again, and
+one held for review holds the index with it.
 
 ### Held uploads
 
