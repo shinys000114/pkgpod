@@ -700,9 +700,16 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, dir: &str, what: &str) -> Response
         dir.to_string(),
         what.to_string(),
     );
+    let who = a.caller.clone();
     let res = tokio::task::spawn_blocking(move || {
+        // As its upload's: whether it administers the repository.
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .change(&r, &actor, |_cx, e| {
+            .change(&r, by, |_cx, e| {
                 if !e.remove(&dir2)? {
                     return Err(pkgpod_engine::Error::NotFound(format!("{what2} not found")));
                 }

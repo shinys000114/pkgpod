@@ -2036,8 +2036,14 @@ impl Engine {
         Ok(f())
     }
 
-    /// Applies a plan, if the repository has not changed since.
-    pub fn apply(&self, plan: &Plan, actor: &str) -> Result<Outcome> {
+    /// Applies a plan, if the repository has not changed since, as
+    /// `actor`: its checks, and the rules of what it puts (`replace`,
+    /// `publish_rules`), read whether the applier administers the
+    /// repository, not who made the plan (a rollback's immutable tags
+    /// are ruled on as it is made).
+    pub fn apply<'a>(&self, plan: &Plan, actor: impl Into<Actor<'a>>) -> Result<Outcome> {
+        let by = actor.into();
+        let actor = by.name;
         let r = self.repo(&plan.repo)?;
         if made_in(&r) != plan.made_in {
             return Err(Error::Conflict(format!(
@@ -2046,7 +2052,8 @@ impl Engine {
             )));
         }
         let mut warnings = plan.warnings.clone();
-        let mut warned = None;
+        let mut made = plan.made.clone();
+        made.admin = by.admin;
         // Its blobs, kept while it is checked, until it is committed.
         let mut _named = None;
         // A client's upload (a hotfix of uploaded files), checked with
@@ -2061,46 +2068,36 @@ impl Engine {
             };
             let items = crate::gate::items_of(f.as_ref(), &plan.changes);
             let files = GateInput::files(input.as_ref(), &plan.changes);
-            let judged = gate.check(&r, &items, files, Actor::from(actor))?;
+            let judged = gate.check(&r, &items, files, by)?;
             match judged.verdict {
                 Verdict::Reject => return Err(crate::gate::refusal(&judged.message)),
                 // Its label is made with it: it cannot wait for a review.
-                Verdict::Quarantine if plan.made.detach.is_some() => {
+                Verdict::Quarantine if made.detach.is_some() => {
                     return Err(Error::Conflict(format!(
                         "a hotfix is not held for review, so it is refused: {}",
                         judged.message
                     )));
                 }
                 Verdict::Quarantine => {
-                    self.protected(&r, &plan.made, &plan.changes)?;
+                    self.protected(&r, &made, &plan.changes)?;
                     let held = GateInput::held(input.as_ref(), &plan.changes);
                     return self.held_back(
                         &r,
                         (plan.base, &held, &items),
-                        (actor, &plan.made, None, None),
+                        (actor, &made, None, None),
                         &plan.summary,
                         &plan.warnings,
                         (gate.as_ref(), &judged),
                     );
                 }
                 Verdict::Warn => {
-                    let mut made = plan.made.clone();
                     warn_checks(&mut made.checks, &judged);
                     warnings.extend(judged.warnings.iter().cloned());
-                    warned = Some(made);
                 }
                 Verdict::Pass => {}
             }
         }
-        let v = self.commit(
-            &r,
-            plan.base,
-            plan.root,
-            &plan.summary,
-            actor,
-            false,
-            warned.as_ref().unwrap_or(&plan.made),
-        )?;
+        let v = self.commit(&r, plan.base, plan.root, &plan.summary, actor, false, &made)?;
         Ok(Outcome {
             version: v,
             summary: plan.summary.clone(),
@@ -2288,10 +2285,13 @@ impl Engine {
                 e.add_version(&path, entry);
             }
             let mut rest = Vec::with_capacity(p.changes.len());
+            let mut said = summary;
             for c in &p.changes {
                 if if_none.contains(&c.path)
                     && e.get(&c.path)?.is_some_and(|x| Some(&x) != c.new.as_ref())
                 {
+                    // Left as another change put it: not said done.
+                    said = f.summary_without(&said, &c.path);
                     continue;
                 }
                 if pointer(&c.path) {
@@ -2319,7 +2319,7 @@ impl Engine {
                 )),
                 e => e,
             })?;
-            Ok(summary)
+            Ok(said)
         };
         self.plan_on(r, cur, actor, edit, None)
     }

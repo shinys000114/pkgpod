@@ -138,11 +138,17 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     } else {
         format!("{version}-{platform}")
     };
-    let (app2, r) = (app.clone(), a.repo.clone());
+    let (app2, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
     let (g, f) = (gem.clone(), full.clone());
     let res = tokio::task::spawn_blocking(move || {
+        // As its push's: whether it administers the repository.
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
         app2.engine()
-            .change(&r, &actor, |_, e| crate::Gems::yank(e, &g, &f, true))
+            .change(&r, by, |_, e| crate::Gems::yank(e, &g, &f, true))
             // A version yanked before changes nothing: no row.
             .inspect(|o| {
                 if o.version.is_some() {

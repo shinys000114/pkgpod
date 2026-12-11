@@ -177,9 +177,16 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (&Method::DELETE, [name, version]) => {
             let path = format!("{name}/{name}-{version}.tgz");
             let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
+            let who = caller.clone();
             let res = tokio::task::spawn_blocking(move || {
+                // As its upload's: whether it administers the repository.
+                let by = pkgpod_engine::Actor {
+                    name: &actor,
+                    reads: None,
+                    admin: who.admin(&r),
+                };
                 app2.engine()
-                    .change(&r, &actor, |_, e| {
+                    .change(&r, by, |_, e| {
                         if e.remove(&path)? {
                             Ok(format!("removed {path}"))
                         } else {

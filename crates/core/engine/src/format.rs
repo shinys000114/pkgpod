@@ -697,6 +697,15 @@ pub trait Format: Send + Sync {
         let _ = path;
         false
     }
+    /// `summary`, said of a change whose pointer at `path` was left as
+    /// another change set it ([`Format::pointer_path`]; a leaf put only
+    /// where none was, [`crate::Edit::put_if_none`]): npm's publish
+    /// names the dist-tags it sets, so it names that one no more. The
+    /// same by default.
+    fn summary_without(&self, summary: &str, path: &str) -> String {
+        let _ = path;
+        summary.to_string()
+    }
     /// Whether the change of the leaf at `path` from blob `old` to blob
     /// `new` (of other content) replaces a package version's file: by
     /// default where both are the same catalog row's (name, version).

@@ -641,6 +641,32 @@ mod tests {
         upload(&e, &n, "p/hello_1", Some(two), true).unwrap();
     }
 
+    /// A plan is applied as who applies it is now: a change of a file's
+    /// content, which replace=admin leaves to admins, planned by an
+    /// admin, is refused as applied by one who administers the
+    /// repository no more, and applied by one who does.
+    #[test]
+    fn a_plan_replaces_as_its_applier_may() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = hosted(&e, "acme", json!({})).unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        upload(&e, &r, "p/hello_1", Some(one), false).unwrap();
+        let dev = |admin| Actor {
+            name: "dev",
+            reads: None,
+            admin,
+        };
+        let plan = e
+            .preview("acme", dev(true), |_, ed| {
+                ed.put("p/hello_1", two)?;
+                Ok("put p/hello_1".into())
+            })
+            .unwrap();
+        conflict(e.apply(&plan, dev(false)).map(drop), "replace=admin");
+        assert!(e.apply(&plan, dev(true)).unwrap().version.is_some());
+    }
+
     /// A new name matching a publish rule is published first by an
     /// admin; then anyone who writes publishes its versions. Rules that
     /// do not read are refused.

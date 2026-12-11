@@ -494,8 +494,15 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         cx.caller.name().to_string(),
         re.to_string(),
     );
+    let who = cx.caller.clone();
     let res = blocking(move || {
-        let out = app.engine().change(&r, &actor, |_, e| {
+        // As its push's: whether it administers the repository.
+        let by = pkgpod_engine::Actor {
+            name: &actor,
+            reads: None,
+            admin: who.admin(&r),
+        };
+        let out = app.engine().change(&r, by, |_, e| {
             if re2.starts_with("sha256:") {
                 let d = parse_digest(&re2)?;
                 let path = manifest_path(&image, &d);

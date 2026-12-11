@@ -153,10 +153,16 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (["api", "v2", "symbolpackage"], &Method::PUT) => push(&app, &a, req, true).await,
         (["api", "v2", "package", id, ver], &Method::DELETE) => {
             let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
-            let (id, ver) = (id.to_string(), ver.to_string());
+            let (id, ver, who) = (id.to_string(), ver.to_string(), a.caller.clone());
             let res = tokio::task::spawn_blocking(move || {
+                // As its push's: whether it administers the repository.
+                let by = pkgpod_engine::Actor {
+                    name: &actor,
+                    reads: None,
+                    admin: who.admin(&r),
+                };
                 app2.engine()
-                    .change(&r, &actor, |_, e| crate::Nuget::list(e, &id, &ver, false))
+                    .change(&r, by, |_, e| crate::Nuget::list(e, &id, &ver, false))
                     // A version unlisted before changes nothing: no row.
                     .inspect(|o| {
                         if o.version.is_some() {

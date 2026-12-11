@@ -718,6 +718,29 @@ impl Format for Npm {
         split_path(path).is_some_and(|(_, kind, _)| kind == TAGS)
     }
 
+    /// A publish's summary (`publish <pkg>@<version> (<tags>)`) without
+    /// the dist-tag at `path`, left where another publish set it.
+    fn summary_without(&self, summary: &str, path: &str) -> String {
+        let Some((pkg, TAGS, tag)) = split_path(path) else {
+            return summary.to_string();
+        };
+        let Some(rest) = summary.strip_prefix(&format!("publish {pkg}@")) else {
+            return summary.to_string();
+        };
+        let Some((head, tail)) = rest.split_once(" (") else {
+            return summary.to_string();
+        };
+        let Some((tags, after)) = tail.split_once(')') else {
+            return summary.to_string();
+        };
+        let kept: Vec<&str> = tags.split(", ").filter(|t| *t != tag).collect();
+        if kept.is_empty() {
+            format!("publish {pkg}@{head}{after}")
+        } else {
+            format!("publish {pkg}@{head} ({}){after}", kept.join(", "))
+        }
+    }
+
     /// A version's tarball: `<name without scope>-<version>.tgz`.
     fn download_name(&self, path: &str, _: &Entry) -> Option<String> {
         let (pkg, kind, v) = split_path(path)?;
@@ -813,6 +836,47 @@ mod tests {
             ("hello", false),
         ] {
             assert_eq!(Npm.pointer_path(path), pointer, "{path}");
+        }
+    }
+
+    /// A publish's summary names the dist-tags it sets: one left where
+    /// another publish set it is said no more; another path, package
+    /// or summary is left as it is.
+    #[test]
+    fn a_publish_says_the_tags_it_sets() {
+        for (summary, path, said) in [
+            (
+                "publish hello@2.0.0-beta.1 (beta, latest)",
+                "hello/_dist-tags/latest",
+                "publish hello@2.0.0-beta.1 (beta)",
+            ),
+            (
+                "publish @team/lib@1.0.0 (latest) (held change 3, released by alice)",
+                "@team/lib/_dist-tags/latest",
+                "publish @team/lib@1.0.0 (held change 3, released by alice)",
+            ),
+            (
+                "publish hello@1.0.0 (beta, latest)",
+                "hello/_dist-tags/next",
+                "publish hello@1.0.0 (beta, latest)",
+            ),
+            (
+                "publish hello@1.0.0 (latest)",
+                "acme/_dist-tags/latest",
+                "publish hello@1.0.0 (latest)",
+            ),
+            (
+                "deprecate hello@1.0.0 (latest)",
+                "hello/_dist-tags/latest",
+                "deprecate hello@1.0.0 (latest)",
+            ),
+            (
+                "publish hello@1.0.0 (latest)",
+                "hello/_versions/1.0.0",
+                "publish hello@1.0.0 (latest)",
+            ),
+        ] {
+            assert_eq!(Npm.summary_without(summary, path), said, "{path}");
         }
     }
 

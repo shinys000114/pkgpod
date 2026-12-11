@@ -171,9 +171,10 @@ fn holdable(r: &RepoInfo, origin: &Origin) -> Result<()> {
 /// already as a change leaves it needs nothing; a path as the change
 /// found it (its `old` entry, or none) takes it. A path that `pointer`
 /// says is a pointer (a tag), changed, removed or added since, is left
-/// as it is, said in the lines returned; any other path changed since,
-/// or one a change adds that holds something else now, is a conflict,
-/// which refuses them all (none is put) and names each.
+/// as it is, named in the paths returned ([`left_line`] says each); any
+/// other path changed since, or one a change adds that holds something
+/// else now, is a conflict, which refuses them all (none is put) and
+/// names each.
 pub fn reapply(
     edit: &mut Edit,
     changes: &[Change],
@@ -190,10 +191,7 @@ pub fn reapply(
         if now == c.old {
             put.push(c);
         } else if pointer(&c.path) {
-            left.push(format!(
-                "{} changed since the change was held: left as it is now",
-                c.path
-            ));
+            left.push(c.path.clone());
         } else {
             conflicts.push(c.path.as_str());
         }
@@ -220,6 +218,11 @@ pub fn reapply(
         }
     }
     Ok(left)
+}
+
+/// The line that says pointer `path` was left by [`reapply`].
+pub fn left_line(path: &str) -> String {
+    format!("{path} changed since the change was held: left as it is now")
 }
 
 /// Which paths of `changes` are pointers to [`reapply`]: those format
@@ -480,13 +483,13 @@ impl Engine {
         pointer: &dyn Fn(&str) -> bool,
     ) -> Result<Reapplied> {
         let mut e = Edit::new(self.objects(), base_root);
-        let warnings = reapply(&mut e, changes, pointer).map_err(|e| match e {
+        let left = reapply(&mut e, changes, pointer).map_err(|e| match e {
             Error::Conflict(why) => Error::Conflict(format!("{repo}: {why}")),
             e => e,
         })?;
         Ok(Reapplied {
             root: e.finish()?,
-            warnings,
+            warnings: left.iter().map(|p| left_line(p)).collect(),
         })
     }
 
@@ -532,12 +535,20 @@ impl Engine {
             reads: by.reads,
             admin: h.admin,
         };
+        let f = self.format(&r.format)?.clone();
         let mut left = Vec::new();
-        let summary = format!("{} (held change {id}, released by {})", h.summary, by.name);
         let p = self.preview_of(r, actor, |_, e| {
             e.set_origin(h.origin.clone());
-            left = reapply(e, &h.changes, &pointer)?;
-            Ok(summary)
+            let paths = reapply(e, &h.changes, &pointer)?;
+            // It says what it does: not the pointers it leaves.
+            let said = paths
+                .iter()
+                .fold(h.summary.clone(), |s, p| f.summary_without(&s, p));
+            left = paths.iter().map(|p| left_line(p)).collect();
+            Ok(format!(
+                "{said} (held change {id}, released by {})",
+                by.name
+            ))
         })?;
         let ended = Cell::new(false);
         let ends = |tx: &Transaction| -> Result<()> {

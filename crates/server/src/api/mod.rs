@@ -331,7 +331,10 @@ impl App {
     /// A plan as the API shows it: kept unless applied.
     pub fn plan_reply(&self, c: &Caller, plan: Plan, apply: bool) -> Result<Value> {
         if apply {
-            let out = self.engine.apply(&plan, c.name())?;
+            let reads = deps_reads(self, c, &plan.repo);
+            let out = self
+                .engine
+                .apply(&plan, actor_of(self, c, &plan.repo, &reads))?;
             // A plan that changed nothing is no change to record.
             if out.version.is_some() {
                 self.auth
@@ -2698,7 +2701,10 @@ pub(crate) async fn plan_apply(
         // made by another credential of the same user.
         let (_, fence) = app.repo_to_write(&c, &plan.repo)?;
         fenced(fence.as_ref(), &plan)?;
-        let out = app.engine.apply(&plan, c.name())?;
+        let reads = deps_reads(app, &c, &plan.repo);
+        let out = app
+            .engine
+            .apply(&plan, actor_of(app, &c, &plan.repo, &reads))?;
         if out.version.is_some() {
             app.auth.audit(c.name(), "change", &plan.repo, &out.summary);
         }

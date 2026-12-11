@@ -738,7 +738,7 @@ async fn create_of(app: &Arc<App>, v: &Viewer, form: &[(String, String)]) -> Res
     let (_, Json(r)) = api::repo_create(State(app.clone()), v.who(), Json(req)).await?;
     let name = s(&r["name"]);
     if !dists.is_empty() {
-        add_dists(app, &name, v.caller.name(), dists)
+        add_dists(app, &name, &v.caller, dists)
             .await
             .map_err(|e| Error::Invalid(format!("created {name}, but not its dists: {e}")))?;
     }
@@ -835,18 +835,21 @@ async fn members_of(
         .collect())
 }
 
-/// A hosted Debian repository's first dists, in one version.
+/// A hosted Debian repository's first dists, in one version, made by
+/// `caller` as a request's change is ([`api::actor_of`]).
 async fn add_dists(
     app: &Arc<App>,
     name: &str,
-    actor: &str,
+    caller: &Caller,
     dists: Vec<(String, Vec<String>)>,
 ) -> Result<(), String> {
-    let (app2, name2, actor) = (app.clone(), name.to_string(), actor.to_string());
+    let (app2, name2, c) = (app.clone(), name.to_string(), caller.clone());
     let made = tokio::task::spawn_blocking(move || {
         let r = app2.engine.repo(&name2)?;
         let f = app2.engine.format(&r.format)?.clone();
-        app2.engine.change(&r, &actor, |cx, e| {
+        let reads = api::deps_reads(&app2, &c, &r.name);
+        let by = api::actor_of(&app2, &c, &r.name, &reads);
+        app2.engine.change(&r, by, |cx, e| {
             let mut done = Vec::new();
             for (d, comps) in &dists {
                 let p = json!({"name": d, "components": comps});
@@ -1016,11 +1019,15 @@ pub(crate) async fn repo_copy(
         return err_part(e);
     }
     if !dists.is_empty() {
-        let (app2, name2, actor) = (app.clone(), name.clone(), v.caller.name().to_string());
+        let (app2, name2, c) = (app.clone(), name.clone(), v.caller.clone());
         let made = tokio::task::spawn_blocking(move || {
             let f = app2.engine.format("deb")?.clone();
             let r = app2.engine.repo(&name2)?;
-            app2.engine.change(&r, &actor, |cx, e| {
+            // As a request's change: what its checks read, and whether
+            // it administers the repository.
+            let reads = api::deps_reads(&app2, &c, &r.name);
+            let by = api::actor_of(&app2, &c, &r.name, &reads);
+            app2.engine.change(&r, by, |cx, e| {
                 let mut done = Vec::new();
                 for (d, def) in &dists {
                     let mut p = serde_json::to_value(def).expect("dist encodes");

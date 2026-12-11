@@ -1392,7 +1392,7 @@ fn npm_publish_rejected_by_checks_is_forbidden_in_their_words() {
 /// Two first publishes of a package checked at once: 2.0.0-beta.1
 /// tagged beta, whose check waits, and 1.0.0 published meanwhile. The
 /// beta's first version would be latest only where none is: latest
-/// stays 1.0.0.
+/// stays 1.0.0, and the beta's answer and version say beta alone.
 #[test]
 fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
     let s = Server::start();
@@ -1439,12 +1439,86 @@ fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
     assert_eq!(st, 201, "{body}");
     let (st, body) = first.join().unwrap();
     assert_eq!(st, 201, "{body}");
+    let said: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(said["summary"], "publish hello@2.0.0-beta.1 (beta)");
     let r = reqwest::blocking::Client::new()
         .get(s.url("/js/hello"))
         .bearer_auth(&tok)
         .send()
         .unwrap();
     let doc: Value = r.json().unwrap();
+    assert_eq!(
+        doc["dist-tags"],
+        json!({"latest": "1.0.0", "beta": "2.0.0-beta.1"}),
+        "{doc}"
+    );
+    let vs = s.json(&["versions", "js"]);
+    let said: Vec<&str> = vs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["summary"].as_str())
+        .collect();
+    assert!(
+        said.contains(&"publish hello@2.0.0-beta.1 (beta)"),
+        "{said:?}"
+    );
+}
+
+/// A first publish tagged beta held for review, released after a
+/// release of the package took latest: its version says the tags it
+/// has, beta alone. A lone first publish tagged beta is latest too, and
+/// says so.
+#[test]
+fn npm_held_first_publish_tagged_beta_says_the_tags_it_has() {
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    let put = |name: &str, version: &str, tag: &str| {
+        let tgz = format!("{name} {version}").into_bytes();
+        let file = format!("{name}-{version}.tgz");
+        let doc = json!({
+            "name": name,
+            "versions": {version: {"name": name, "version": version}},
+            "dist-tags": {tag: version},
+            "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let r = reqwest::blocking::Client::new()
+            .put(s.url(&format!("/js/{name}")))
+            .bearer_auth(&tok)
+            .json(&doc)
+            .send()
+            .unwrap();
+        let st = r.status().as_u16();
+        let v: Value = r.json().unwrap();
+        (st, v)
+    };
+    let (st, v) = put("acme", "1.0.0-beta.1", "beta");
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["summary"], "publish acme@1.0.0-beta.1 (beta, latest)");
+
+    crate::held::hold_uploads(&s, "js");
+    let (st, v) = put("hello", "2.0.0-beta.1", "beta");
+    assert_eq!(st, 202, "{v}");
+    let beta = v["held"].to_string();
+    let (st, v) = put("hello", "1.0.0", "latest");
+    assert_eq!(st, 202, "{v}");
+    let one = v["held"].to_string();
+    for id in [one, beta] {
+        s.cli(&["held", "release", "js", &id]).unwrap();
+    }
+    let vs = s.json(&["versions", "js"]);
+    let said = vs[0]["summary"].as_str().unwrap_or_default();
+    assert!(
+        said.starts_with("publish hello@2.0.0-beta.1 (beta) (held change "),
+        "{vs}"
+    );
+    let doc: Value = reqwest::blocking::Client::new()
+        .get(s.url("/js/hello"))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
     assert_eq!(
         doc["dist-tags"],
         json!({"latest": "1.0.0", "beta": "2.0.0-beta.1"}),

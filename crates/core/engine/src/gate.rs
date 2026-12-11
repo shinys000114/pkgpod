@@ -365,6 +365,9 @@ mod tests {
         during: Mutex<Option<During>>,
         /// What it was asked: items, paths, actor.
         asked: Mutex<Vec<Asked>>,
+        /// Whether each actor it was asked of administers the
+        /// repository.
+        admins: Mutex<Vec<bool>>,
         held: Mutex<Vec<(i64, String)>>,
     }
 
@@ -383,6 +386,7 @@ mod tests {
             let paths = changes.iter().map(|c| c.path.clone()).collect();
             let asked = (items.to_vec(), paths, actor.name.to_string());
             self.asked.lock().unwrap().push(asked);
+            self.admins.lock().unwrap().push(actor.admin);
             let verdict = *self.verdict.lock().unwrap();
             Ok(Judged {
                 verdict,
@@ -735,9 +739,9 @@ mod tests {
         assert_eq!(s.asked(), 2);
     }
 
-    /// A hotfix of uploaded files is asked of too: a pass applies it; a
-    /// quarantine refuses it, a hotfix being made with its label at
-    /// once.
+    /// A hotfix of uploaded files is asked of too, as who applies it (an
+    /// admin of the repository or not): a pass applies it; a quarantine
+    /// refuses it, a hotfix being made with its label at once.
     #[test]
     fn a_hotfix_of_uploaded_files_is_refused_where_held() {
         let s = Setup::new(json!({}));
@@ -760,7 +764,13 @@ mod tests {
         );
         assert!(s.e.held_changes(s.r.id).unwrap().is_empty());
         s.says(Verdict::Pass);
-        assert!(s.e.apply(&plan("fix2"), "alice").unwrap().version.is_some());
+        let admin = Actor {
+            name: "alice",
+            reads: None,
+            admin: true,
+        };
+        assert!(s.e.apply(&plan("fix2"), admin).unwrap().version.is_some());
         assert_eq!(s.asked(), 3);
+        assert_eq!(*s.gate.admins.lock().unwrap(), [false, false, true]);
     }
 }
