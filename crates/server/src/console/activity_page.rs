@@ -129,7 +129,9 @@ pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static
             None
         }
         "login" | "login failed" | "logout" | "login lock" | "login unlock" => Some(SIGNINS),
-        "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" => Some(SYNCS),
+        "sync cancel" | "scrub" | "gc" | "jobs pruned" | "audit pruned" | "admin import" => {
+            Some(SYNCS)
+        }
         "repo create" | "repo settings" | "repo delete" | "grant" | "revoke" | "label"
         | "unlabel" | "badge token" | "upstream secret" | "name claim" | "name release"
         | "repo token create" | "repo token revoke" => Some(SETTINGS),
@@ -185,6 +187,7 @@ fn verb(action: &str) -> (&str, bool) {
         "gc" => return ("collected unused files", false),
         "jobs pruned" => return ("let old jobs go", false),
         "audit pruned" => return ("let old audit rows go", false),
+        "admin import" => return ("imported a dump", false),
         "key import" => "imported the signing key",
         "key generate" => "made the signing key",
         "key default" => "made the default signing key",
@@ -242,9 +245,24 @@ fn tag_of(action: &str, what: &str) -> String {
         (SIGNINS, _) => "sign-in".into(),
         (SYNCS, "scrub") => "check".into(),
         (SYNCS, "gc" | "jobs pruned" | "audit pruned") => "upkeep".into(),
+        (SYNCS, "admin import") => "import".into(),
         (SYNCS, _) => "sync".into(),
         (_, "share" | "share revoke") => "share".into(),
         _ => "settings".into(),
+    }
+}
+
+/// What an `admin import` row's actor did, its detail the counts of
+/// what it took in ([`crate::jobs::dump::ImportReport::counts`]):
+/// a dump imported, of how many repositories where they are said.
+fn imported(detail: &str) -> String {
+    let n = detail
+        .split_once(" repositories taken in")
+        .and_then(|(n, _)| n.parse::<u64>().ok());
+    match n {
+        Some(1) => "imported a dump of 1 repository".into(),
+        Some(n) => format!("imported a dump of {n} repositories"),
+        None => "imported a dump".into(),
     }
 }
 
@@ -281,7 +299,13 @@ pub(crate) fn events(seen: &Seen, clock: &dyn Fn(i64) -> (String, String)) -> Ve
             continue;
         };
         let time = a["time"].as_i64().unwrap_or_default();
-        let (before, target) = verb(&action);
+        let (before, target) = match action.as_str() {
+            "admin import" => (imported(&detail), false),
+            a => {
+                let (v, t) = verb(a);
+                (v.to_string(), t)
+            }
+        };
         // A share link's row names its repository too.
         let (repo, after) = match (kind.as_str(), a["repo"].as_str()) {
             ("repo" | "share", Some(r)) => (r.to_string(), String::new()),
@@ -295,7 +319,7 @@ pub(crate) fn events(seen: &Seen, clock: &dyn Fn(i64) -> (String, String)) -> Ve
             t: clock(time).1,
             actor: s(&a["actor"]),
             by: s(&a["actor"]),
-            before: before.to_string(),
+            before,
             repo,
             after,
             what,
@@ -877,6 +901,38 @@ mod tests {
             assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
             assert_eq!(tag_of(action, w), "share", "{action}");
         }
+    }
+
+    /// An `admin import`'s row says that the host imported a dump, of
+    /// how many repositories, with the counts of all it took in when
+    /// opened, among syncs and jobs.
+    #[test]
+    fn activity_says_an_admin_import_with_its_counts() {
+        let (_d, app) = app();
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        let rep = |n: usize| crate::jobs::dump::ImportReport {
+            repos: (0..n)
+                .map(|_| crate::jobs::dump::RepoReport::default())
+                .collect(),
+            users: 2,
+            ..Default::default()
+        };
+        let clock = |t: i64| (String::new(), t.to_string());
+        for (n, said) in [
+            (3, "host imported a dump of 3 repositories"),
+            (1, "host imported a dump of 1 repository"),
+        ] {
+            app.auth.audit("host", "admin import", "", &rep(n).counts());
+            let all = events(&seen(&app, &admin).unwrap(), &clock);
+            let e = all.iter().find(|e| e.more == rep(n).counts()).unwrap();
+            assert_eq!(
+                (line(e).as_str(), e.what, e.tag.as_str()),
+                (said, SYNCS, "import")
+            );
+            assert!(e.more.contains("; 2 users, "), "{}", e.more);
+        }
+        assert_eq!(imported("what"), "imported a dump");
     }
 
     /// A share link's rows name its repository, whose page they link
