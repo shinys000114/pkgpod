@@ -922,8 +922,9 @@ names): `create` (the first, empty version), `upload` (the API, the
 console, a package client), `change` (an operation, a removal),
 `cleanup`, `rollback` to a version (`version`), `promote` from another
 repository (`repo`, and `version` unless it came from a mirror's dist),
-`republish`, `import` (an import job's; a dump's names the `version` it
-was and where that came from, `was`), `hotfix` (on a label, `label`, and
+`republish`, `import` (an import job's; a dump's is marked `dump` and
+names the `version` it was and where that came from, `was`), `hotfix`
+(on a label, `label`, and
 the version it named, `version`; from another repository's version,
 `repo` and `from`, where its files came from one), `sync` (a mirror's
 that keeps its syncs, with the upstream's archive `serial` where it has

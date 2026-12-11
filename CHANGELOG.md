@@ -121,8 +121,9 @@ scripts see (each is described below):
   digest), so a hosted repository claims it before its first upload.
 - Imports (`pkgpod import`, the console's Import) follow `replace` and
   `publish_rules` as the user who starts them: a writer's import that
-  replaces a package file only admins may replace, or brings in a name
-  `publish_rules` give to admins, fails naming it.
+  replaces a package file only admins may replace, brings in a name
+  `publish_rules` give to admins, or moves an OCI immutable tag, fails
+  naming it.
 
 Formats:
 
@@ -925,7 +926,8 @@ Supply chain:
   is kept with the version's checks under `hooks`, shown (as the
   gate's warnings are) to repository admins only. `pkgpod hooks
   deliveries NAME` (`GET /api/v1/hooks/{name}/deliveries`, and the
-  console's Server → Hooks) lists a hook's last deliveries; those
+  console's Server → Hooks) lists a hook's last deliveries, and
+  `pkgpod hooks retry NAME ID` (Send again) sends one again; those
   queued before its URL changes fail unsent, as webhooks' do.
 - A package version can be hidden (left out of the indexes clients
   pick from, still downloadable, as a yank), quarantined (left out and
@@ -947,9 +949,9 @@ Supply chain:
   admins (formats with package names: npm, PyPI, Cargo, Go, Maven and
   OCI); OCI `immutable_tags` keep matching tags from being moved or
   deleted by uploads and promotes, and cleanup keeps them (a rollback
-  by an admin of the repository, checked again as whoever applies its
-  plan, and an import may move them and say so). `pkgpod names
-  release REPO
+  or an import by an admin of the repository may move them, checked
+  again as whoever applies a plan, and says which as it is applied).
+  `pkgpod names release REPO
   NAME` (`DELETE /api/v1/repos/{repo}/names/{name}`) frees a hosted
   name no version of which is left, for proxies to fetch again.
 - `pkgpod explain REPO NAME[@VERSION]` (`GET
@@ -1075,7 +1077,10 @@ Supply chain:
   its digest to who may write, as it was pushed, and an index's push
   takes in a child held on its own. A push released after another
   moved its tag is summarized by its digest; an npm publish names the
-  dist-tags it set.
+  dist-tags it set. A referrer held for review is listed to who may
+  write. An index's push leaves out of its checks the children they
+  passed or warned of at their own push within a day, and is held
+  with a child held for review.
 - Redacting a file also withholds what is beside its beside files (a
   Maven jar's signature's checksums); unredacting it brings back those
   redacted with it, not one redacted on its own. The redactions list
@@ -1089,9 +1094,13 @@ Supply chain:
   later, which is still refused at download.
 - Imports follow the repository's `replace` and `publish_rules` as the
   user who starts them (the checks still skip them; `pkgpod repo scan`
-  reads what came in). `admin import` of a dump is not judged, and
-  writes an audit row with what it took in, shown in Activity. A
-  galaxy task id the server did not give answers 404.
+  reads what came in), with the caller's admin role read again as
+  the change is committed; an import job's log has its change's
+  warnings (only how many where the repository reads `deps_from`).
+  `admin import` of a dump is not judged, its versions' origin is
+  marked `"dump": true`, and it writes an audit row with what it took
+  in, shown in Activity. A galaxy task id the server did not give
+  answers 404.
 - The console: a repository's Held for review tab (shown while any
   upload is held) and a page for each held upload, with what the
   checks found, each check's answer and the files, and Release… and
