@@ -209,6 +209,14 @@ fn galaxy_import_of_a_held_upload_says_held() {
     assert!(said.ends_with(&format!("/r/ans/held/{id}")), "{t}");
     assert_eq!(crate::held::release_all(&s, "ans"), 1);
     assert_eq!(read()["state"], "completed");
+    // A task it did not give is not known: 404, in Galaxy's words.
+    for made_up in ["0123456789abcdef", "0123456789abcdef-1", "hello"] {
+        let path = format!("/ans/api/v3/imports/collections/{made_up}/");
+        let (st, body) = get_as(&s, &path, &tok);
+        assert_eq!(st, 404, "{made_up}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["errors"][0]["code"], "not_found", "{made_up}: {v}");
+    }
 }
 
 /// An upload held for review and then rejected ends its import task
@@ -274,16 +282,14 @@ fn galaxy_import_of_a_rejected_upload_fails() {
         format!("held change {id} was rejected"),
         "{t}"
     );
-    // Its id with other digits than its artifact's: nothing told of it.
+    // Its id with other digits than its artifact's: nothing told of
+    // it, a task not known.
     let digits = task.trim_end_matches('/').rsplit('/').next().unwrap();
     let digits = digits.split_once('-').unwrap().0;
     let guessed = task.replace(digits, "0123456789abcdef");
-    let t = read(&guessed, Who::User("dev"));
-    assert_eq!(
-        (&t["state"], &t["error"]),
-        (&"completed".into(), &Value::Null),
-        "{t}"
-    );
+    let r = send_as(reqwest::Method::GET, &guessed, Who::User("dev"), "");
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(!r.body.contains("reject"), "{}", r.body);
 }
 
 /// The task of an import held for review goes with its held change

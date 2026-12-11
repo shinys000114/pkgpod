@@ -3,7 +3,8 @@
 A Galaxy repository serves Ansible collections to `ansible-galaxy`
 through the Galaxy API v3: a collection, its versions and each version
 with its download URL, and publishing as `ansible-galaxy collection
-publish` does it (the import is done by the time the upload answers).
+publish` does it (the import is done by the time the upload answers;
+a task it did not give answers 404).
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository

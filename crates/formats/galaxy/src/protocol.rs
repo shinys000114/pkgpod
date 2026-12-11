@@ -262,7 +262,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             // or held for review, which ends the import as ansible-galaxy
             // waits for it, with a warning saying so; once its held
             // change is rejected (`<sha>-<held id>`, the artifact's digits
-            // those of the change's), failed, saying so.
+            // those of the change's), failed, saying so. A task whose
+            // artifact is none of these, nor in the repository, is not
+            // known: 404, as Galaxy answers.
             let now = crate::time(pkgpod_base::now());
             let (sha, held) = match id.split_once('-') {
                 Some((sha, n)) => (sha, n.parse::<i64>().ok()),
@@ -283,6 +285,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                            "started_at": now, "finished_at": now, "messages": [],
                            "error": {"code": "rejected", "description": why}}),
                 );
+            }
+            if !published(&app, &a, sha).await {
+                return error(StatusCode::NOT_FOUND, "not found");
             }
             reply(
                 StatusCode::OK,
@@ -327,6 +332,27 @@ async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, 
     .await
     .ok()
     .flatten()
+}
+
+/// Whether the artifact of import task `id` (its sha256's first 16 hex
+/// digits) is in the version of `a`'s repository the request reads:
+/// published by its upload, or by the release of the change it was
+/// held with.
+async fn published(app: &Arc<dyn Host>, a: &Ask, id: &str) -> bool {
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(v) = a.version.clone() else {
+        return false;
+    };
+    let (app, id) = (app.clone(), id.to_ascii_lowercase());
+    tokio::task::spawn_blocking(move || {
+        let all = app.engine().objects().walk(&v.root, "").unwrap_or_default();
+        all.iter()
+            .any(|(_, e)| matches!(e, Entry::Blob { sha256, .. } if sha256.hex().starts_with(&id)))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Where the registry's state keeps the artifact of held change `id`
