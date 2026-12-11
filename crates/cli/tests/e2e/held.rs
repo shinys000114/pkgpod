@@ -873,3 +873,100 @@ fn oci_layers_are_scanned() {
     );
     assert!(warned.iter().any(|w| w.contains(&why)), "{warned:?}");
 }
+
+/// A manifest pushed by its digest alone is checked as one pushed by a
+/// tag, with its config and layers: one whose layer holds a secret is
+/// refused, as the repository says (`scan_verdict=reject`), the finding
+/// named as a tag push's is; a reader pulls neither it nor that layer
+/// by its digest (a layer no manifest names is a writer's alone, as
+/// docker asks whether it is there). An index's children pushed by
+/// their digest, then the index by its tag, are taken and pulled. A
+/// signature pushed by its digest is taken and listed as a referrer;
+/// one whose layer leaks is refused and not listed.
+#[test]
+fn oci_a_push_by_digest_alone_is_checked() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    let w = s.mktoken("w --repos img --write");
+    let reg = Reg::of(&s, Some(&w));
+    let anon = Reg::of(&s, None);
+    let sha = |b: &[u8]| format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b).sha256);
+    let gz_layers = |m: String| m.replace("layer.v1.tar\"", "layer.v1.tar+gzip\"");
+    let cfg = reg.blob("img/app", b"{}");
+
+    let dir = s.dir.path().join("leaky");
+    std::fs::create_dir_all(dir.join("etc/acme")).unwrap();
+    std::fs::write(dir.join("etc/acme/settings.yml"), secret_text()).unwrap();
+    let leaky = crate::formats::tar_gz(&dir, &["etc"]);
+    let l = reg.blob("img/app", &leaky);
+    let m = gz_layers(image_manifest(&cfg, &[(&l, leaky.len())], None));
+    let dm = sha(m.as_bytes());
+    let (st, body) = reg.manifest("img/app", &dm, OCI_M, &m);
+    assert_eq!(st, 409, "{body}");
+    let at = format!("app/_manifests/{dm}!{l}!etc/acme/settings.yml, line 2");
+    assert!(
+        body.contains("rejected by the checks: secrets refused it: Found a gitlab-token in ")
+            && body.contains(&at),
+        "{body}"
+    );
+    let manifest = format!("/v2/img/app/manifests/{dm}");
+    let layer = format!("/v2/img/app/blobs/{l}");
+    for r in [&anon, &reg] {
+        assert_eq!(r.status(M::GET, &manifest), 404);
+        assert_eq!(r.status(M::HEAD, &manifest), 404);
+    }
+    assert_eq!(anon.status(M::GET, &layer), 404);
+    assert_eq!(anon.status(M::HEAD, &layer), 404);
+    assert_eq!(reg.status(M::HEAD, &layer), 200);
+
+    // As docker pushes an index: its children by their digest first.
+    let mut children = Vec::new();
+    for data in [&b"hello amd64"[..], b"hello arm64"] {
+        let l = reg.blob("img/app", data);
+        let m = image_manifest(&cfg, &[(&l, data.len())], None);
+        let d = sha(m.as_bytes());
+        assert_eq!(reg.manifest("img/app", &d, OCI_M, &m).0, 201);
+        children.push((d, m.len(), l));
+    }
+    let listed: Vec<String> = children
+        .iter()
+        .map(|(d, n, _)| format!(r#"{{"mediaType":"{OCI_M}","digest":"{d}","size":{n}}}"#))
+        .collect();
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{}]}}"#,
+        listed.join(",")
+    );
+    let oci_index = "application/vnd.oci.image.index.v1+json";
+    assert_eq!(reg.manifest("img/app", "multi", oci_index, &index).0, 201);
+    assert_eq!(anon.status(M::GET, "/v2/img/app/manifests/multi"), 200);
+    for (d, _, l) in &children {
+        let child = format!("/v2/img/app/manifests/{d}");
+        assert_eq!(anon.status(M::GET, &child), 200, "{d}");
+        assert_eq!(anon.status(M::GET, &format!("/v2/img/app/blobs/{l}")), 200);
+    }
+
+    // A signature of the index by its digest; another whose layer leaks.
+    let subject = sha(index.as_bytes());
+    let note = reg.blob("img/app", b"signed by acme");
+    let sig = image_manifest(&cfg, &[(&note, 14)], Some(&subject));
+    assert_eq!(
+        reg.manifest("img/app", &sha(sig.as_bytes()), OCI_M, &sig).0,
+        201
+    );
+    let bad = gz_layers(image_manifest(&cfg, &[(&l, leaky.len())], Some(&subject)));
+    let (st, body) = reg.manifest("img/app", &sha(bad.as_bytes()), OCI_M, &bad);
+    assert_eq!(st, 409, "{body}");
+    let got = anon
+        .req(M::GET, &format!("/v2/img/app/referrers/{subject}"))
+        .send()
+        .unwrap();
+    assert_eq!(got.status().as_u16(), 200);
+    let v: Value = got.json().unwrap();
+    let digests: Vec<&str> = v["manifests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["digest"].as_str().unwrap())
+        .collect();
+    assert_eq!(digests, [sha(sig.as_bytes())]);
+}

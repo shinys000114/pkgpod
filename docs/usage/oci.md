@@ -14,7 +14,9 @@ There are no snapshot addresses (`@<label>/`): image names cannot carry
 them. A repository serves a blob only when one of its manifests
 references it or it was uploaded (or mounted) to it in the last day,
 as long as garbage collection keeps a blob nothing names: push the
-manifest within the day, or upload its blobs again. An upload the
+manifest within the day, or upload its blobs again. A blob uploaded
+that no manifest names yet is served only to who may write the
+repository (a reader gets 404): it is not published, nor checked. An upload the
 server could not record is answered 500 (`UNKNOWN`; 507 when its disk
 is full), not 201, and the blob is not served. An upload in progress is kept in the server's
 memory for a day, for the repository it began in: a restart, or the
@@ -113,15 +115,21 @@ first manifest that names it (`app/_manifests/sha256:<hex>!sha256:<hex>`,
 as findings name them, followed by the file in the layer). The secret
 scanner reads each layer within the limits of a file uploaded alone;
 one it does not read whole, a foreign layer (kept elsewhere) and an
-encrypted one are warned of. A manifest pushed by its digest alone, as
-docker pushes an index's children before the index, is not checked. A push the checks hold for review is answered
+encrypted one are warned of. A manifest pushed by its digest alone (as
+docker pushes an index's children before the index, or oras and cosign
+a signature or an SBOM of an image) is checked the same way, as itself
+with its config and layers, since it is pulled by its digest (or
+listed as a referrer) once it is taken. A push the checks hold for review is answered
 as a push is (201, the held change's id in `X-Pkgpod-Held`), so docker
-and helm end well, and again if pushed again meanwhile. Its tag does
+and helm end well, and again if pushed again meanwhile. Each push is
+held on its own: a child held by its digest is taken into the push of
+its index, which is checked and held with it. Its tag does
 not move until a repository admin releases it: a pull by the tag gets
 what the tag named before (or 404 for a new tag), and one by the digest
 of a manifest only held changes name is refused (403, `held for
 review` and the id; a HEAD answers 404) to whoever may not write the
-repository. Rejected, or past its `held_days`, what it alone brought
+repository; a writer gets it (helm reads back by its digest what it
+pushed, to tag it). Rejected, or past its `held_days`, what it alone brought
 (its manifests, a child pushed by its digest before it, their configs
 and layers) is answered 404 by its digest to everyone, as if it was
 never pushed, until it is pushed again; a config or a layer that an

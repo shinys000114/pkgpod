@@ -19,9 +19,10 @@
 //!
 //! Where a repository checks uploads ([`pkgpod_engine::gate`]), a push
 //! by tag is checked as the image the tag names, and one by digest alone
-//! is not ([`Format::gate_input`]): a client pushes an index's children
-//! by digest before the index by its tag. The checks read its manifests,
-//! and the configs and layers they name ([`named_blobs`]).
+//! as the manifest it puts ([`Format::gate_input`]): pulled by its
+//! digest, or listed as a referrer, it is published as a tag's image
+//! is. The checks read its manifests, and the configs and layers they
+//! name ([`named_blobs`]).
 
 pub mod protocol;
 
@@ -678,12 +679,13 @@ impl Format for Oci {
         Ok(None)
     }
 
-    /// A push by digest alone is not checked: it names nothing a client
-    /// pulls by a tag (an index's children go first, so). A push by tag
-    /// is, as the image the tag names in `root`: its manifest, an index's
-    /// children, and the configs and layers they name, each once, as a
-    /// file in the manifest that names it first ([`blob_label`]; no path
-    /// of the tree). A layer is read within limits of its own
+    /// A push by tag is checked as the image the tag names in `root`:
+    /// its manifest, an index's children, and the configs and layers
+    /// they name, each once, as a file in the manifest that names it
+    /// first ([`blob_label`]; no path of the tree). A push by digest
+    /// alone (an index's child, a signature or an SBOM of a subject) is
+    /// checked so as the manifest it puts, which is pulled by its digest
+    /// once it is there. A layer is read within limits of its own
     /// ([`GATE_ALONE`]); one not read ([`Named::unread`], or not in the
     /// store) is told with why ([`GATE_UNREAD`]). Held, it keeps the
     /// manifests of that image no other tag reaches, which a digest push
@@ -700,12 +702,21 @@ impl Format for Oci {
         let mut seen = BTreeSet::new();
         let mut blobs_seen = BTreeSet::new();
         let mut served: BTreeMap<&str, BTreeSet<Digest>> = BTreeMap::new();
-        for c in changes {
-            let (Some(Entry::Ref { target }), Some((image, TAGS, _))) =
-                (&c.new, split_path(&c.path))
-            else {
-                continue;
-            };
+        // The manifests the tags name first, then those put by digest
+        // alone (one a tag's image reaches is read with it, once).
+        let tagged = changes
+            .iter()
+            .filter_map(|c| match (&c.new, split_path(&c.path)) {
+                (Some(Entry::Ref { target }), Some((image, TAGS, _))) => Some((image, target)),
+                _ => None,
+            });
+        let put = changes
+            .iter()
+            .filter_map(|c| match (&c.new, split_path(&c.path)) {
+                (Some(Entry::Blob { .. }), Some((image, MANIFESTS, _))) => Some((image, &c.path)),
+                _ => None,
+            });
+        for (image, target) in tagged.chain(put) {
             if !served.contains_key(image) {
                 let s = Images::served(objects, root, image, &own)?;
                 served.insert(image, s);

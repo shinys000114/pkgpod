@@ -9,8 +9,8 @@
 //! checks before publishing ([`checks_before`]): one or more of its
 //! `hooks_before`, or `scan_secrets` on. Its format may say it reads
 //! other files of the change, or none ([`Format::gate_input`]: an OCI
-//! push by tag is the image the tag names; one by digest alone is not
-//! checked). A change of any other
+//! push by tag is the image the tag names; one by digest alone, the
+//! manifest it puts). A change of any other
 //! repository runs as it always did, holding the repository's lock
 //! once. A gated one is previewed under the locks, checked with no lock
 //! held (a hook may take minutes: the repository's other writes and

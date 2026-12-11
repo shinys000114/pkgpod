@@ -49,14 +49,15 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
     };
     let (app, r) = (cx.app.clone(), cx.r.clone());
     // There; the held change that alone reaches it, if one does; not
-    // redacted (refused at every address); and not of a quarantined
-    // tag's image alone.
+    // redacted (refused at every address); not of a quarantined tag's
+    // image alone; and named by a manifest, not uploaded alone.
     let found = blocking(move || {
         has_blob(&*app, &r, &dg).then(|| {
             (
                 blob_held_for(&*app, &r, &dg),
                 app.withheld(&r, Some(&dg), None),
                 hosted_blob(&*app, &r, &dg),
+                named(&*app, &r, &dg),
             )
         })
     })
@@ -69,7 +70,7 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
             format!("{d} is not here"),
         )
     };
-    let Some((held, withheld, quarantined)) = found else {
+    let Some((held, withheld, quarantined, named)) = found else {
         return not_here();
     };
     let held = match held {
@@ -90,6 +91,16 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
                     format!("{}@{d} is held for review; id {id}", cx.name),
                 ),
             };
+        }
+    }
+    // Uploaded, but named by no manifest of the repository (none pushed
+    // yet, or one the checks refused): not here to who may not write, as
+    // it was never published (docker asks a writer whether each layer
+    // is here before it pushes it).
+    if !named {
+        let vis = visibility(&*cx.app, &cx.r);
+        if role_of(&cx.caller, &cx.r.name, vis).await < Some(Role::Write) {
+            return not_here();
         }
     }
     if let Some(no) = withheld {
@@ -246,14 +257,17 @@ pub(super) async fn mount(cx: &Ctx, d: &Digest, from: &str) -> Option<Response> 
     let src_r = cx.app.engine().repo(&src).ok()?;
     let role = role_of(&cx.caller, &src, super::visibility(&*cx.app, &src_r)).await?;
     // Not one `src` does not serve the caller: redacted there, of a
-    // quarantined tag's image alone, or one a held change alone reaches,
-    // to who may not write it (a mount would serve it from here).
+    // quarantined tag's image alone, or, to who may not write it, one a
+    // held change alone reaches or one no manifest names (a mount would
+    // serve it from here).
     let (app, d2, src_r2) = (cx.app.clone(), *d, src_r.clone());
     let served = move || {
         has_blob(&*app, &src_r2, &d2)
             && app.withheld(&src_r2, Some(&d2), None).is_none()
             && hosted_blob(&*app, &src_r2, &d2).is_none()
-            && (role >= Role::Write || matches!(blob_held_for(&*app, &src_r2, &d2), Ok(None)))
+            && (role >= Role::Write
+                || (matches!(blob_held_for(&*app, &src_r2, &d2), Ok(None))
+                    && named(&*app, &src_r2, &d2)))
     };
     if blocking(served).await != Some(true) {
         return None;

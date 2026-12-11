@@ -14,7 +14,9 @@
 //! it or it was uploaded to it within garbage collection's grace (the
 //! registry's state of the repository, keys `uploads/<hex>`, which the
 //! server keeps in `format_state`, drops once expired and with the
-//! repository), never another repository's by digest. What a held
+//! repository), never another repository's by digest; one uploaded that
+//! no manifest names, to who may write it alone (it is not published,
+//! nor checked: a manifest naming it is). What a held
 //! change that ended unreleased (rejected, or past its time) brought
 //! alone, its manifests (an index's children pushed by digest too),
 //! configs and layers, is served by its digest to no one until it is
@@ -467,6 +469,14 @@ fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
         return false;
     }
     refs.all.contains(d) || uploaded(app, r).has(&upload_key(d))
+}
+
+/// Whether a manifest of `r`'s current version names blob `d` (or is
+/// it): one only uploaded is not published, and is served to who may
+/// write alone ([`get_blob`]).
+fn named(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
+    let refs = referenced(app, r);
+    refs.tagged.contains(d) || refs.all.contains(d)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {

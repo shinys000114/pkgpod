@@ -106,8 +106,9 @@ and why a hook failed are for admins (the held change, the audit log).
 said.
 
 An OCI push by tag is checked as the image the tag names: its
-manifest, an index's children and their configs, not the layers. A
-manifest pushed by its digest alone is not checked.
+manifest, an index's children, and their configs and layers. A
+manifest pushed by its digest alone (an index's child, a signature or
+an SBOM) is checked as itself, with its config and layers.
 
 ### Held uploads
 

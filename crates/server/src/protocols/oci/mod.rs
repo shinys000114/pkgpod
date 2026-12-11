@@ -1131,17 +1131,19 @@ mod tests {
     /// A push by tag that the repository's checks hold for review (here
     /// the scanner, which reads the image's config) is answered 201 as a
     /// push is, with the held change's id, and audited; its tag is not
-    /// moved until it is released. A push by digest alone is not
-    /// checked. A manifest held changes alone name is refused by its
-    /// digest to who may only read, 403 with the id (a HEAD 404),
-    /// whether only the held change has it or a digest push put it in
-    /// the tree (an index's child, which the held change keeps); a
-    /// writer is answered as if it were not held; one a served tag
-    /// reaches is served. Released, the tag names the image. Rejected,
-    /// what it alone brought is not here by its digest, to anyone (the
-    /// children a digest push put and their configs, a GET and a HEAD
-    /// alike), until it is pushed again; a config a served tag reaches
-    /// is served.
+    /// moved until it is released. A push by digest alone is checked as
+    /// itself: a clean one is served at once, one whose config holds the
+    /// token is held on its own, and taken into the held push of the
+    /// index that names it. A manifest held changes alone name is
+    /// refused by its digest to who may only read, 403 with the id (a
+    /// HEAD 404), whether only held changes have it or a digest push put
+    /// it in the tree (an index's child, which the held change keeps); a
+    /// writer is answered as if it were not held, as it was pushed; one
+    /// a served tag reaches is served. Released, the tag names the
+    /// image. Rejected, what it alone brought is not here by its digest,
+    /// to anyone (the children a digest push put and their configs, a
+    /// GET and a HEAD alike), until it is pushed again; a config a served
+    /// tag reaches is served.
     #[tokio::test]
     async fn oci_held_push_by_tag_is_201_and_waits_for_its_release() {
         use crate::serving::proxy::tests::app;
@@ -1231,8 +1233,8 @@ mod tests {
             "{audit:?}"
         );
 
-        // By digest alone: not checked, served at once, its config's
-        // token not read.
+        // By digest alone: checked as itself. A clean one is served at
+        // once; one whose config holds the token is held on its own.
         let put = imgs(
             &app,
             who,
@@ -1258,11 +1260,14 @@ mod tests {
         )
         .await;
         assert_eq!(put.0, 201, "{put:?}");
-        assert!(put.1.get("x-pkgpod-held").is_none());
-        assert_eq!(get(format!("app/manifests/{child}")).await.0, 200);
+        let id_c: i64 = put.1["x-pkgpod-held"].to_str().unwrap().parse().unwrap();
+        let (st, _, msg) = get(format!("app/manifests/{child}")).await;
+        assert_eq!(st, 403, "{msg}");
+        assert!(msg.ends_with(&held_at(id_c)), "{msg}");
 
-        // An index by tag: its child's config read, held; the child, in
-        // the tree, refused by its digest until then.
+        // An index by tag: its child, held, taken into it and its config
+        // read, held; the clean one, in the tree, kept and refused by its
+        // digest until then.
         let index = format!(
             r#"{{"schemaVersion":2,"mediaType":"{}","manifests":[{{"mediaType":"{}","digest":"{child}","size":1}},{{"mediaType":"{}","digest":"{dc}","size":1}}]}}"#,
             mt.1, mt.0, mt.0
@@ -1287,10 +1292,10 @@ mod tests {
         want.sort();
         assert_eq!(paths, want);
         assert_eq!(h.items, [("app".to_string(), "multi".to_string())]);
-        for d in [&di, &child, &dc] {
+        for (d, id) in [(&di, id2), (&child, id_c), (&dc, id2)] {
             let (st, _, msg) = get(format!("app/manifests/{d}")).await;
             assert_eq!(st, 403, "{d}: {msg}");
-            assert!(msg.ends_with(&held_at(id2)), "{msg}");
+            assert!(msg.ends_with(&held_at(id)), "{msg}");
             let rest = format!("app/manifests/{d}");
             // A HEAD, which docker asks before it pushes (with no
             // credentials, of a public repository), is told it is not
@@ -1300,13 +1305,13 @@ mod tests {
         }
         assert_eq!(get("app/manifests/multi".into()).await.0, 404);
         // Who may write is answered as if it were not held (a push reads
-        // back what it sent): what a digest push put is there, the index
-        // only the held change has is not.
-        for (d, st) in [(&child, 200), (&dc, 200), (&di, 404)] {
+        // back what it sent): what a digest push put is there, and what
+        // held changes alone have, as it was pushed.
+        for d in [&child, &dc, &di] {
             let rest = format!("app/manifests/{d}");
             for m in [http::Method::GET, http::Method::HEAD] {
                 let got = imgs(&app, who, m.clone(), &rest, (b"", "")).await;
-                assert_eq!(got.0, st, "{m} {d}");
+                assert_eq!(got.0, 200, "{m} {d}");
             }
         }
 
@@ -1337,17 +1342,19 @@ mod tests {
         assert_eq!(get(format!("app/manifests/{ds}")).await.0, 200);
         assert_eq!(get("app/manifests/latest".into()).await.0, 404);
 
-        // Rejected, as an admin does: the index goes, and the children
-        // a digest push put and the clean config are not here, to a
-        // reader or a writer; the secret config, which the released tag
-        // reaches, is served.
-        let at = axum::extract::Path(("imgs".to_string(), id2));
-        let (st, me) = (
-            axum::extract::State(app.clone()),
-            crate::api::Who(admin.clone()),
-        );
-        let said = crate::api::held::held_reject(st, me, at, Default::default()).await;
-        assert_eq!(said.unwrap().0["rejected"], id2);
+        // Rejected, as an admin does, with the child's own: the index
+        // goes, and the children a digest push put and the clean config
+        // are not here, to a reader or a writer; the secret config,
+        // which the released tag reaches, is served.
+        for id in [id2, id_c] {
+            let at = axum::extract::Path(("imgs".to_string(), id));
+            let (st, me) = (
+                axum::extract::State(app.clone()),
+                crate::api::Who(admin.clone()),
+            );
+            let said = crate::api::held::held_reject(st, me, at, Default::default()).await;
+            assert_eq!(said.unwrap().0["rejected"], id);
+        }
         let blob = |d: &str| format!("app/blobs/{d}");
         let gone = [
             (format!("app/manifests/{di}"), "MANIFEST_UNKNOWN"),

@@ -96,18 +96,18 @@ pub(super) async fn get_manifest(
     );
     // One a held change that ended unreleased brought alone is not
     // here, to anyone, until it is pushed again ([`rejected`]).
-    let found = blocking(move || {
+    let mut found = blocking(move || {
         find_manifest(&*app, &r, &image, &re2).filter(|(d, ..)| !rejected(&*app, &r, d))
     })
     .await;
     // Of an upload held for review, by its digest: not pulled until it
     // is released (403, and the held change's id). A push again while
     // it is held ends well, as the first did: who may write is answered
-    // as if it were not held (helm reads back by its digest what it
-    // pushed, to tag it), and a HEAD is told it is not here (docker
-    // asks whether each manifest is there before it sends it, on a
-    // public repository with no credentials, and takes a 403 there as a
-    // failed push).
+    // as if it were not held, the manifest as it was pushed (helm reads
+    // back by its digest what it pushed by its digest, to tag it), and
+    // a HEAD is told it is not here (docker asks whether each manifest
+    // is there before it sends it, on a public repository with no
+    // credentials, and takes a 403 there as a failed push).
     if let Some(Ok(d)) = re.starts_with("sha256:").then(|| parse_digest(re)) {
         let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
         let held = blocking(move || held_for(&*app, &r, &image, &d)).await;
@@ -116,7 +116,7 @@ pub(super) async fn get_manifest(
             Some(Err(no)) => return no,
             None => return oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
         };
-        if let Some(id) = held {
+        if let Some((id, put)) = held {
             let vis = visibility(&*cx.app, &cx.r);
             if role_of(&cx.caller, &cx.r.name, vis).await < Some(Role::Write) {
                 return match head {
@@ -131,6 +131,9 @@ pub(super) async fn get_manifest(
                         format!("{}@{re} is held for review; id {id}", cx.name),
                     ),
                 };
+            }
+            if let (Some(None), Entry::Blob { sha256, size, meta }) = (&found, put) {
+                found = Some(Some((sha256, size, Parsed::from_meta(&meta).media_type)));
             }
         }
     }
@@ -188,20 +191,20 @@ fn held_unread(app: &dyn Host, e: &pkgpod_engine::Error) -> Response {
 }
 
 /// The held change that alone names manifest `d` of `image` in hosted
-/// repository `r`: one that puts it, or keeps it for the tag it moves
-/// ([`crate::Oci`]'s gate input), where no tag of the current version
-/// reaches it. Such a manifest is not pulled by its digest until the
-/// change is released (once rejected, one a digest push put is not
-/// here until it is pushed again: [`brought_alone`]). What a tag
-/// reaches is known without a query (as the version's root is); the
-/// rest reads the held changes, and where they cannot be read, is
-/// refused (the answer). Blocks.
+/// repository `r`, and what it puts there: one that puts it (a push by
+/// its digest held), or keeps it for the tag it moves ([`crate::Oci`]'s
+/// gate input), where no tag of the current version reaches it. Such a
+/// manifest is not pulled by its digest until the change is released
+/// (once rejected, one a digest push put is not here until it is pushed
+/// again: [`brought_alone`]). What a tag reaches is known without a
+/// query (as the version's root is); the rest reads the held changes,
+/// and where they cannot be read, is refused (the answer). Blocks.
 pub(super) fn held_for(
     app: &dyn Host,
     r: &RepoInfo,
     image: &str,
     d: &Digest,
-) -> Result<Option<i64>, Response> {
+) -> Result<Option<(i64, Entry)>, Response> {
     if referenced(app, r)
         .reached
         .get(image)
@@ -214,14 +217,12 @@ pub(super) fn held_for(
         .engine()
         .held_changes(r.id)
         .map_err(|e| held_unread(app, &e))?;
-    Ok(held
-        .iter()
-        .find(|h| {
-            h.changes
-                .iter()
-                .any(|c| c.path == want && matches!(c.new, Some(Entry::Blob { .. })))
+    Ok(held.iter().find_map(|h| {
+        h.changes.iter().find_map(|c| match &c.new {
+            Some(e @ Entry::Blob { .. }) if c.path == want => Some((h.id, e.clone())),
+            _ => None,
         })
-        .map(|h| h.id))
+    }))
 }
 
 /// The manifests of `image` that held changes alone name in a version
@@ -359,7 +360,10 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
     let res = blocking(
         move || -> Result<Option<pkgpod_engine::Outcome>, Response> {
             // What it names must be here: blobs uploaded or referenced, an
-            // index's children in the image.
+            // index's children in the image, or pushed by digest and held
+            // for review (taken into this push, which the checks judge
+            // with them, so an index of children held is held as one).
+            let held = held_children(&*app, &r, &image, &parsed.children)?;
             for b in &parsed.blobs {
                 // keep(): the blob stays young until this manifest names it.
                 if !has_blob(&*app, &r, b) || !r.store().keep(b) {
@@ -391,11 +395,18 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
             let out = app.engine().change(&r, by, |_, e| {
                 e.set_origin(pkgpod_engine::Origin::Upload);
                 for c in &parsed.children {
-                    if e.get(&manifest_path(&image, c))?.is_none() {
-                        return Err(pkgpod_engine::Error::NotFound(format!(
-                            "MANIFEST_UNKNOWN: the index lists sha256:{}, which is not pushed",
-                            c.hex()
-                        )));
+                    let at = manifest_path(&image, c);
+                    if e.get(&at)?.is_some() {
+                        continue;
+                    }
+                    match held.get(&at) {
+                        Some(x) => e.put(&at, x.clone())?,
+                        None => {
+                            return Err(pkgpod_engine::Error::NotFound(format!(
+                                "MANIFEST_UNKNOWN: the index lists sha256:{}, which is not pushed",
+                                c.hex()
+                            )));
+                        }
                     }
                 }
                 e.put(
@@ -450,9 +461,10 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
     )
     .await;
     match res {
-        // Held for review (a push by tag): answered as a push is, as
-        // docker and helm take no other answer for one, with the held
-        // change's id. The tag is not moved until it is released.
+        // Held for review: answered as a push is, as docker and helm take
+        // no other answer for one, with the held change's id. The tag is
+        // not moved, nor the manifest pulled by its digest, until it is
+        // released.
         Some(Ok(held)) => {
             let digest = format!("sha256:{}", digest.hex());
             let mut resp = reply(StatusCode::CREATED);
@@ -473,6 +485,35 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
         Some(Err(r)) => r,
         None => oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
     }
+}
+
+/// The manifests among `children` of `image` (an index's) that held
+/// changes of hosted repository `r` put, by their path: pushed by their
+/// digest and held for review. Where the held changes cannot be read,
+/// refused (the answer). Blocks.
+fn held_children(
+    app: &dyn Host,
+    r: &RepoInfo,
+    image: &str,
+    children: &[Digest],
+) -> Result<HashMap<String, Entry>, Response> {
+    let mut out = HashMap::new();
+    if children.is_empty() {
+        return Ok(out);
+    }
+    let want: HashSet<String> = children.iter().map(|c| manifest_path(image, c)).collect();
+    let held = app
+        .engine()
+        .held_changes(r.id)
+        .map_err(|e| held_unread(app, &e))?;
+    for c in held.iter().flat_map(|h| &h.changes) {
+        if let Some(e @ Entry::Blob { .. }) = &c.new
+            && want.contains(&c.path)
+        {
+            out.entry(c.path.clone()).or_insert_with(|| e.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// The subject of a stored manifest, for the OCI-Subject header.

@@ -737,6 +737,21 @@ fn oci_held_image_blobs_and_referrers() {
     let ask = |r: &Reg, m: Method, p: &str| seen(r.req(m, p).send().unwrap());
     let shared = b"shared layer";
     reg.push_image("src/app", "base", shared);
+    // Pushed by digest before uploads are held (each would be held on
+    // its own after): an image whose layer is redacted below, and a
+    // referrer of an untagged image.
+    let empty = reg.blob("src/app", b"{}");
+    let gone = reg.blob("src/app", b"redacted layer");
+    let gm = image_manifest(&empty, &[(&gone, 14)], None);
+    let gd = format!("sha256:{}", sha_of(gm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &gd, OCI_M, &gm).0, 201);
+    let subject_cfg = reg.blob("src/app", b"{}");
+    let sm = image_manifest(&subject_cfg, &[], None);
+    let subject = format!("sha256:{}", sha_of(sm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &subject, OCI_M, &sm).0, 201);
+    let rm = image_manifest(&subject_cfg, &[], Some(&subject));
+    let referrer = format!("sha256:{}", sha_of(rm.as_bytes()));
+    assert_eq!(reg.manifest("src/app", &referrer, OCI_M, &rm).0, 201);
     crate::held::hold_uploads(&s, "src");
 
     let cfg = reg.blob("src/app", br#"{"held":1}"#);
@@ -773,11 +788,6 @@ fn oci_held_image_blobs_and_referrers() {
     assert_eq!(mount(&cfg), 202);
     assert_eq!(mount(&sl), 201);
     // Nor one redacted there.
-    let empty = reg.blob("src/app", b"{}");
-    let gone = reg.blob("src/app", b"redacted layer");
-    let gm = image_manifest(&empty, &[(&gone, 14)], None);
-    let gd = format!("sha256:{}", sha_of(gm.as_bytes()));
-    assert_eq!(reg.manifest("src/app", &gd, OCI_M, &gm).0, 201);
     cli_ok(&s, &format!("redact src {gone}"));
     assert_eq!(mount(&gone), 202);
     cli_ok(&s, &format!("unredact src {gone}"));
@@ -785,13 +795,6 @@ fn oci_held_image_blobs_and_referrers() {
 
     // A referrer pushed by digest, then kept by a held index: listed to
     // a writer alone.
-    let subject_cfg = reg.blob("src/app", b"{}");
-    let sm = image_manifest(&subject_cfg, &[], None);
-    let subject = format!("sha256:{}", sha_of(sm.as_bytes()));
-    assert_eq!(reg.manifest("src/app", &subject, OCI_M, &sm).0, 201);
-    let rm = image_manifest(&subject_cfg, &[], Some(&subject));
-    let referrer = format!("sha256:{}", sha_of(rm.as_bytes()));
-    assert_eq!(reg.manifest("src/app", &referrer, OCI_M, &rm).0, 201);
     let listed = |r: &Reg| -> Vec<String> {
         let got = ask(r, Method::GET, &format!("/v2/src/app/referrers/{subject}"));
         assert_eq!(got.status, 200, "{}", got.body);
@@ -821,11 +824,19 @@ fn oci_held_image_blobs_and_referrers() {
     assert_eq!(listed(&anon_reg), [referrer]);
 }
 
+/// Rejects every change held in `repo`.
+fn reject_all(s: &Server, repo: &str) {
+    for h in s.json(&["held", "list", repo]).as_array().unwrap() {
+        cli_ok(s, &format!("held reject {repo} {}", h["id"]));
+    }
+}
+
 /// A held image rejected: what it alone brought is not here by its
 /// digest, to a reader or a writer (404, as a blob never pushed): its
 /// config, the layer only it has, the platform manifest pushed by its
 /// digest before the index, and the index. A layer an image a tag names
-/// shares is served. Pushed again, a layer is served again.
+/// shares is served. Pushed again, a layer is served again, to a writer
+/// (no manifest names it).
 #[test]
 fn oci_rejected_image_is_not_here_by_its_digests() {
     let s = Server::start();
@@ -840,7 +851,8 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
     crate::held::hold_uploads(&s, "src");
 
     // As docker pushes an index: its platform manifest by its digest
-    // (not checked), then the index by its tag (held).
+    // (held on its own), then the index by its tag (held, the platform
+    // manifest with it).
     let cfg = reg.blob("src/app", br#"{"held":1}"#);
     let own = reg.blob("src/app", b"held layer");
     let m = image_manifest(&cfg, &[(&sl, shared.len()), (&own, 10)], None);
@@ -854,13 +866,16 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
     let index = index_of(&dm, m.len());
     let di = format!("sha256:{}", sha_of(index.as_bytes()));
     assert_eq!(reg.manifest("src/app", "1.0", OCI_INDEX, &index).0, 201);
-    let id = crate::held::held_id(&s, "src");
+    assert_eq!(
+        s.json(&["held", "list", "src"]).as_array().unwrap().len(),
+        2
+    );
     let blob = |d: &str| format!("/v2/src/app/blobs/{d}");
     let manifest = |d: &str| format!("/v2/src/app/manifests/{d}");
     assert_eq!(ask(&anon_reg, Method::GET, &blob(&cfg)).status, 403);
     assert_eq!(ask(&anon_reg, Method::GET, &manifest(&dm)).status, 403);
 
-    cli_ok(&s, &format!("held reject src {id}"));
+    reject_all(&s, "src");
     for (path, code) in [
         (blob(&cfg), "BLOB_UNKNOWN"),
         (blob(&own), "BLOB_UNKNOWN"),
@@ -878,10 +893,12 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
         assert_eq!(ask(&anon_reg, Method::GET, &path).status, 200, "{path}");
     }
 
-    // Pushed again by a writer: served again; the rest is not.
+    // Pushed again by a writer: served again, to who may write it (no
+    // manifest names it); the rest is not.
     assert_eq!(reg.blob("src/app", b"held layer"), own);
-    assert_eq!(ask(&anon_reg, Method::GET, &blob(&own)).status, 200);
-    assert_eq!(ask(&anon_reg, Method::GET, &blob(&cfg)).status, 404);
+    assert_eq!(ask(&reg, Method::GET, &blob(&own)).status, 200);
+    assert_eq!(ask(&anon_reg, Method::GET, &blob(&own)).status, 404);
+    assert_eq!(ask(&reg, Method::GET, &blob(&cfg)).status, 404);
 
     // Pushed again in an image of another config, held and rejected
     // again: the layer is not here again, though the first image's
@@ -892,8 +909,7 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
     assert_eq!(reg.manifest("src/app", &dm2, OCI_M, &m2).0, 201);
     let index2 = index_of(&dm2, m2.len());
     assert_eq!(reg.manifest("src/app", "1.1", OCI_INDEX, &index2).0, 201);
-    let id2 = crate::held::held_id(&s, "src");
-    cli_ok(&s, &format!("held reject src {id2}"));
+    reject_all(&s, "src");
     for path in [blob(&own), blob(&cfg2), manifest(&dm2), manifest(&dm)] {
         let got = ask(&anon_reg, Method::GET, &path);
         assert_eq!(got.status, 404, "{path}: {}", got.body);
@@ -947,15 +963,18 @@ fn oci_rejected_push_lists_no_referrers() {
     by_digest(&untagged);
     crate::held::hold_uploads(&s, "src");
 
-    // A held image, and a signature of it pushed by its digest.
+    // A held image, and a signature of it pushed by its digest, which
+    // the checks pass (they hold images alone: turned off for it).
     let held = image(2);
     assert_eq!(reg.manifest("src/app", "1.0", OCI_M, &held).0, 201);
+    cli_ok(&s, "repo set src hooks_before=");
     let sig = signed(&digest(&held), 1);
     by_digest(&sig);
     // A signature of the untagged image pushed by its digest, then
     // named by a held index: listed to a writer alone.
     let theirs = signed(&digest(&untagged), 2);
     by_digest(&theirs);
+    cli_ok(&s, "repo set src hooks_before=q");
     let index = format!(
         r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"mediaType":"{OCI_M}","digest":"{}","size":{}}}]}}"#,
         digest(&theirs),
@@ -965,9 +984,7 @@ fn oci_rejected_push_lists_no_referrers() {
     assert_eq!(listed(&reg, &digest(&untagged)), [digest(&theirs)]);
     assert_eq!(listed(&reg, &digest(&held)), [digest(&sig)]);
 
-    for h in s.json(&["held", "list", "src"]).as_array().unwrap() {
-        cli_ok(&s, &format!("held reject src {}", h["id"]));
-    }
+    reject_all(&s, "src");
     let at = |d: String| format!("/v2/src/app/manifests/{d}");
     assert_eq!(anon_reg.status(Method::GET, &at(digest(&theirs))), 404);
     assert_eq!(anon_reg.status(Method::GET, &at(digest(&untagged))), 200);
@@ -980,8 +997,8 @@ fn oci_rejected_push_lists_no_referrers() {
 
 /// A dump carries what a rejected push alone brought: taken in by a
 /// new server on new data, its config, its layer and the platform
-/// manifest pushed by its digest, which the tree names still, answer
-/// 404 by their digest there too; what the tag names is served.
+/// manifest pushed by its digest (held on its own, and rejected too)
+/// answer 404 by their digest there too; what the tag names is served.
 #[test]
 fn oci_rejected_image_stays_refused_across_a_dump() {
     let mut s = Server::start();
@@ -1002,8 +1019,7 @@ fn oci_rejected_image_stays_refused_across_a_dump() {
         m.len()
     );
     assert_eq!(reg.manifest("src/app", "1.0", OCI_INDEX, &index).0, 201);
-    let id = crate::held::held_id(&s, "src");
-    cli_ok(&s, &format!("held reject src {id}"));
+    reject_all(&s, "src");
     let refused = [
         format!("/v2/src/app/blobs/{cfg}"),
         format!("/v2/src/app/blobs/{own}"),
