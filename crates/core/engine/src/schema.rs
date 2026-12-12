@@ -329,6 +329,26 @@ CREATE TABLE upstream_secrets (
     actor TEXT NOT NULL,
     PRIMARY KEY (repo, origin)
 ) WITHOUT ROWID;
+-- What a hosted repository holds, as its last measure found it, at
+-- `measured` (crate::usage): `bytes`, the logical bytes of every blob
+-- its versions' trees name (state and served, and the blobs their
+-- formats say those reference: an OCI manifest's layers), its held
+-- changes put and its files' versions name, each blob once (one that
+-- another repository holds too counts in both); `blobs`, how many;
+-- `versions`, the versions it keeps. Of `bytes`, `history_bytes` are
+-- those of blobs only files' versions name (no version), `held_bytes`
+-- those of blobs only held changes put (no version, no file's
+-- version). Written by each measure; not in a dump (measured again
+-- after an import).
+CREATE TABLE repo_usage (
+    repo INTEGER PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+    bytes INTEGER NOT NULL,
+    blobs INTEGER NOT NULL,
+    versions INTEGER NOT NULL,
+    held_bytes INTEGER NOT NULL,
+    history_bytes INTEGER NOT NULL,
+    measured INTEGER NOT NULL
+);
 "];
 
 pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {
@@ -492,9 +512,9 @@ mod tests {
     }
 
     /// A package version is hidden or quarantined, nothing else; a
-    /// name's first sight, a version's state, a redaction and a held
-    /// change go with their repository, and a held change's id is not
-    /// given again.
+    /// name's first sight, a version's state, a redaction, a held change
+    /// and what a measure found (one row) go with their repository, and
+    /// a held change's id is not given again.
     #[test]
     fn schema_states_sights_redactions_and_holds_go_with_their_repository() {
         let d = tempfile::tempdir().unwrap();
@@ -528,15 +548,25 @@ mod tests {
             "INSERT INTO first_seen (repo, name, version, at, since) VALUES (1, 'hello', '1.0.0', 2, 0);
              INSERT INTO redactions (repo, sha256, actor, at) VALUES (1, x'00', 'admin', 3);
              INSERT INTO names (repo, name, first) VALUES (1, 'hello', 1);
+             INSERT INTO repo_usage (repo, bytes, blobs, versions, held_bytes, history_bytes, measured)
+               VALUES (1, 10, 2, 1, 0, 0, 4);
              UPDATE repos SET state_gen = state_gen + 1;",
         )
         .unwrap();
         assert_eq!(count("SELECT state_gen FROM repos"), 1);
         assert_eq!(count("SELECT count(*) FROM names WHERE via = ''"), 1);
+        let twice = run("INSERT INTO repo_usage VALUES (1, 1, 1, 1, 0, 0, 5)");
+        assert!(twice.is_err(), "one measure of a repository");
         run("DELETE FROM held WHERE id = 1").unwrap();
         assert!(held() > first, "held change {first}'s id again");
         run("DELETE FROM repos WHERE id = 1").unwrap();
-        for t in ["first_seen", "pkg_state", "redactions", "held"] {
+        for t in [
+            "first_seen",
+            "pkg_state",
+            "redactions",
+            "held",
+            "repo_usage",
+        ] {
             assert_eq!(count(&format!("SELECT count(*) FROM {t}")), 0, "{t}");
         }
         let none = run(

@@ -418,6 +418,8 @@ pub const LEFT_OUT: &[&str] = &[
     // The server's own markers: the new data makes its own.
     "state",
     "upstream_secrets",
+    // What a hosted repository holds: measured again after an import.
+    "repo_usage",
     // SQLite's last ids given (of repositories, versions, labels, jobs,
     // webhook deliveries); a new database gives its own.
     "sqlite_sequence",

@@ -20,6 +20,7 @@ pub mod secrets;
 pub mod settings;
 pub mod state;
 pub mod tree;
+pub mod usage;
 pub mod version;
 
 mod engine;

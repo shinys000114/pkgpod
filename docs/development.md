@@ -407,7 +407,7 @@ end-to-end tests with its real client. See
 | CLI commands and flags | `crates/cli/src/main.rs`, `cmd.rs`; the API client and saved login: `client.rs` |
 | The configuration file | `crates/server/src/config.rs` |
 | Starting, stopping | `crates/server/src/lib.rs` (`App::open`, `run`) |
-| The daily run: cleanup and GC | `crates/server/src/ops/daily.rs` |
+| The daily run: cleanup, GC, measures | `crates/server/src/ops/daily.rs` |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
 | The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`; labels' protection: `labels.rs`; storages adopted: `storages.rs`) |
@@ -424,6 +424,7 @@ end-to-end tests with its real client. See
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |
 | State trees | `crates/core/engine/src/tree.rs` |
 | Retention, GC, the consistency check | `crates/core/engine/src/gc.rs`, `check.rs` |
+| What a hosted repository holds, measured | `crates/core/engine/src/usage.rs` |
 | Repository settings common to all formats | `crates/core/engine/src/settings.rs` |
 | Proxies' caches; their upstream secrets | `crates/core/engine/src/cache.rs`; `secrets.rs` |
 | The database and migrations | `crates/core/base/src/db.rs`; `schema.rs` of the engine and the server |

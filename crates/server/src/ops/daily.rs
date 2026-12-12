@@ -6,7 +6,8 @@
 //! state past its expiry (`kv::sweep`), a garbage collection with a
 //! grace of a day ([`runs::gc`]), hosted repositories' first sights of
 //! the package versions no version they keep holds forgotten
-//! ([`forget_first_seen`]), then the scrub ([`scrub`]). The
+//! ([`forget_first_seen`]), what each hosted repository holds measured
+//! ([`measure_usage`]), then the scrub ([`scrub`]). The
 //! audit check's run, the collection's and the scrub's are kept, a
 //! failed one too ([`runs`]).
 //!
@@ -87,6 +88,7 @@ pub fn once(app: &App) {
     let _ = runs::gc(app, ACTOR, pkgpod_engine::GRACE, false);
     // Once retention has let versions go.
     forget_first_seen(app);
+    measure_usage(app);
     // Whatever the collection did: a version it could not read, the
     // scrub names too.
     scrub(app);
@@ -116,6 +118,44 @@ pub fn forget_first_seen(app: &App) {
             Err(e) => tracing::error!("{}: first sights: {e}", r.name),
         }
     }
+}
+
+/// Measures what each hosted repository holds
+/// ([`pkgpod_engine::Engine::measure`]), logging one whose bytes changed
+/// by more than 1 % since it was measured last ([`moved`]); one on a
+/// storage found offline keeps what was measured before. Blocking.
+pub fn measure_usage(app: &App) {
+    let repos = match app.engine.repos() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("usage: the repositories could not be read: {e}");
+            return;
+        }
+    };
+    for r in repos.iter().filter(|r| {
+        r.kind == pkgpod_engine::Kind::Hosted && app.engine.offline(&r.storage).is_none()
+    }) {
+        let before = app.engine.usage(r).ok().flatten().map(|u| u.bytes);
+        match app.engine.measure(r) {
+            Ok(u) if moved(before, u.bytes) => tracing::info!(
+                "{}: holds {} in {} blob(s) and {} version(s), was {}",
+                r.name,
+                crate::serving::human(u.bytes),
+                u.blobs,
+                u.versions,
+                before.map_or("not measured".into(), crate::serving::human)
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::error!("{}: usage not measured: {e}", r.name),
+        }
+    }
+}
+
+/// Whether `now` bytes differ from `before` (none: not measured) by
+/// more than 1 % of it; from none or nothing, any bytes do.
+fn moved(before: Option<u64>, now: u64) -> bool {
+    let before = before.unwrap_or(0);
+    u128::from(before.abs_diff(now)) * 100 > u128::from(before)
 }
 
 /// The scrub, now, of today's share ([`Hash::of_day`]): what it found
@@ -464,6 +504,61 @@ mod tests {
                 Ok("hello.txt".into())
             })
             .unwrap();
+    }
+
+    /// The daily run measures each hosted repository, an image's config
+    /// and layers by their sizes too, and no proxy; a measure is news
+    /// when it moves by more than 1 %.
+    #[test]
+    fn daily_measures_hosted_repositories_and_their_layers() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello(&app);
+        let up =
+            crate::serving::proxy::tests::proxy_repo(&app, "up", "files", "http://127.0.0.1:9/");
+        let n = pkgpod_engine::NewRepo {
+            name: "img".into(),
+            format: "oci".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let img = app.engine.create_repo(n, "test").unwrap();
+        let mut manifest = 0;
+        app.engine
+            .change(&img, "test", |cx, e| {
+                let hex = |d: &pkgpod_base::Digest| format!("sha256:{}", d.hex());
+                let (cfg, _) = cx.store.put_bytes(b"{}")?;
+                let (layer, _) = cx.store.put_bytes(b"layer of acme")?;
+                let body = json!({"schemaVersion": 2, "mediaType": pkgpod_oci::OCI_MANIFEST,
+                    "config": {"digest": hex(&cfg), "size": 2},
+                    "layers": [{"digest": hex(&layer), "size": 13}]})
+                .to_string();
+                let p = pkgpod_oci::parse_manifest(body.as_bytes(), None)?;
+                let (d, size) = cx.store.put_bytes(body.as_bytes())?;
+                manifest = size;
+                e.put(
+                    &pkgpod_oci::manifest_path("acme", &d),
+                    Entry::blob(d, size, p.meta()),
+                )?;
+                Ok("push".into())
+            })
+            .unwrap();
+        once(&app);
+        let hello = app.engine.repo("hello").unwrap();
+        let u = app.engine.usage(&hello).unwrap().unwrap();
+        assert_eq!((u.bytes, u.blobs), (11, 1), "{u:?}");
+        let u = app.engine.usage(&img).unwrap().unwrap();
+        assert_eq!((u.bytes, u.blobs), (manifest + 2 + 13, 3), "{u:?}");
+        assert_eq!(
+            app.engine.usage(&up).unwrap(),
+            None,
+            "a proxy is not measured"
+        );
+
+        assert!(moved(None, 1) && !moved(None, 0));
+        assert!(!moved(Some(1000), 1010) && !moved(Some(1000), 990));
+        assert!(moved(Some(1000), 1011) && moved(Some(1000), 989));
+        assert!(moved(Some(0), 1) && !moved(Some(0), 0));
     }
 
     /// The daily run keeps the audit check's run, the collection's and

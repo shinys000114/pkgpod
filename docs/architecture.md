@@ -1136,8 +1136,16 @@ start, prunes ended jobs past `jobs_days`, checks the audit log's hash
 chain and, while it holds, prunes its rows past `audit_days`
 (`auth::audit::daily`), applies the cleanup rules (these three are
 `jobs::cleanup::daily`), drops formats' state past its expiry
-(`protocols::kv::sweep`), runs GC with a grace of a day, and then
-the scrub (`ops::daily::scrub`).
+(`protocols::kv::sweep`), runs GC with a grace of a day, measures
+each hosted repository (`ops::daily::measure_usage`), and then the
+scrub (`ops::daily::scrub`).
+A measure (`Engine::measure`, engine `usage.rs`) is GC's mark of one
+repository: the logical bytes of every blob its versions' trees name,
+what their formats say those reference (an OCI manifest's layers,
+sized by their files in the store), its held changes' blobs and its
+files' versions', each blob once in the repository (one shared with
+another repository counts in both). It is kept in `repo_usage`, which
+a dump leaves out; a line is logged where it moved by more than 1 %.
 `pkgpod cleanup` (`POST /api/v1/cleanup`) runs the jobs', the audit
 log's and the rules' part now, and `pkgpod gc` (server admin,
 `--dry-run`, `--grace-hours`) the GC and the sweep of expired state. A
