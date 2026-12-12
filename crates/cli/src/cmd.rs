@@ -3112,13 +3112,26 @@ pub fn run(
             let v = if a.0.is_empty() {
                 c.get("/api/v1/settings")?
             } else {
-                // Lane d (P10b): fewer days kept, shown and asked first.
+                // Who a two_factor value would ask to turn two-step
+                // sign-in on, and the tokens token_idle_days would
+                // revoke, said first (not with --json: stdout is the
+                // answer's).
                 let yes = a.1;
+                let body = a.body();
+                if !x.json {
+                    if let Some(v) = body["two_factor"].as_str() {
+                        crate::two_factor::print_two_factor_preview(c, v).ok();
+                    }
+                    if let Some(d) = body["token_idle_days"].as_i64().filter(|d| *d > 0) {
+                        tokens::idle_preview(c, d).ok();
+                    }
+                }
+                // Lane d (P10b): fewer days kept, shown and asked first.
                 crate::confirm::send(
                     c,
                     Method::PATCH,
                     "/api/v1/settings",
-                    &a.body(),
+                    &body,
                     yes,
                     "Keep fewer days?",
                     "not changed",

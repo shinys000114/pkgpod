@@ -305,9 +305,8 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
 }
 
 /// What `token_idle_days` at `days` would revoke, printed: for
-/// `pkgpod settings set token_idle_days N` to show before it sets it
-/// (the integrator calls it there, as for two_factor).
-#[allow(dead_code)]
+/// `pkgpod settings --token-idle-days N` to show before it sets it
+/// (as for two_factor).
 pub(crate) fn idle_preview(c: &Client, days: i64) -> Result<usize, CliError> {
     let v = c.get(&format!("/api/v1/settings/token-idle-preview?days={days}"))?;
     let list = v["tokens"].as_array().cloned().unwrap_or_default();

@@ -9,8 +9,6 @@ use crate::client::{CliError, Client, enc};
 /// Prints, on stderr (stdout keeps the command's own answer), the
 /// users `two_factor` set to `value` would ask to turn two-step sign-in
 /// on: enabled, with a password, without a second step yet.
-// Called from `settings set` when it sets two_factor (P10b integration).
-#[allow(dead_code)]
 pub(crate) fn print_two_factor_preview(c: &Client, value: &str) -> Result<(), CliError> {
     let v = c.get(&format!(
         "/api/v1/settings/two-factor-preview?value={}",
