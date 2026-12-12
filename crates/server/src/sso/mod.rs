@@ -2,7 +2,8 @@
 
 //! Sign-in through another service: an identity provider a server
 //! admin sets up (Google, GitHub, Gitea or Forgejo, or any OpenID
-//! Connect provider).
+//! Connect provider), or an LDAP directory, which takes a password
+//! ([`ldap`]).
 //!
 //! These take the authorization code flow with PKCE (S256), a state
 //! and a nonce: [`start`] makes the address the browser is sent to and
@@ -40,6 +41,7 @@
 //! keys here; [`start_with`] and [`finish_with`] take the server's
 //! ([`crate::App::egress`]) and a [`Verifier`] of the caller's.
 
+pub mod ldap;
 mod oauth;
 
 use std::collections::BTreeMap;
@@ -69,6 +71,9 @@ pub struct IdpConfig {
     /// Any OpenID provider: the claim its groups are in (empty: none
     /// are read).
     pub groups_claim: String,
+    /// An LDAP directory's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<ldap::LdapConfig>,
 }
 
 /// The kinds of sign-in (as kept: google, github, gitea, oidc, ldap).
@@ -257,6 +262,15 @@ mod tests {
         let back: IdpConfig = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         assert!(serde_json::from_str::<IdpConfig>(r#"{"client_secret": "x"}"#).is_err());
+        // An LDAP sign-in's settings are in their own object, left out
+        // of the others'.
+        assert!(serde_json::to_value(&c).unwrap().get("ldap").is_none());
+        let l: IdpConfig = serde_json::from_str(
+            r#"{"ldap": {"url": "ldaps://ldap.example.org", "user_dn": "uid={user},dc=example,dc=org"}}"#,
+        )
+        .unwrap();
+        assert_eq!(l.ldap.unwrap().url, "ldaps://ldap.example.org");
+        assert!(serde_json::from_str::<IdpConfig>(r#"{"ldap": {"password": "x"}}"#).is_err());
     }
 
     /// A team comes once, with the higher role of the rules matching
