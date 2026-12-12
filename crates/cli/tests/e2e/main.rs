@@ -69,3 +69,5 @@ mod withheld;
 // Lane e (P10c).
 mod password_table;
 mod quota_clients;
+mod signin_more;
+mod twostep_dump;
