@@ -1160,6 +1160,9 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/repos/{repo}/usage/measure",
             post(quota::repo_usage_measure),
         )
+        // Lane a (P10c): a challenge for one's security key to answer
+        // before a change of one's second steps.
+        .route("/api/v1/me/keys/challenge", post(two_step::key_challenge))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

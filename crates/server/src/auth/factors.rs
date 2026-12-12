@@ -411,10 +411,11 @@ impl Auth {
         k.ok_or_else(|| Error::NotFound(format!("you have no security key {id}")))
     }
 
-    /// Removes key `id` of `user`: its name. With the last second step,
-    /// the recovery codes go too; refused for the last while the
-    /// server's `two_factor` asks one of the user.
-    pub fn delete_key(&self, user: &User, id: i64) -> Result<String> {
+    /// Key `id` of `user`, as [`Auth::delete_key`] would remove it: its
+    /// name, and whether another second step stays; refused as that
+    /// is (not there, or the last while the server's `two_factor` asks
+    /// one of the user).
+    pub fn key_to_delete(&self, user: &User, id: i64) -> Result<(String, bool)> {
         let (name, others): (Option<String>, bool) = self.db.read(|c| {
             let name = c
                 .query_row(
@@ -433,6 +434,14 @@ impl Auth {
         })?;
         let name = name.ok_or_else(|| Error::NotFound(format!("you have no security key {id}")))?;
         self.keep_a_step(user, others, "your last security key")?;
+        Ok((name, others))
+    }
+
+    /// Removes key `id` of `user`: its name. With the last second step,
+    /// the recovery codes go too; refused for the last while the
+    /// server's `two_factor` asks one of the user.
+    pub fn delete_key(&self, user: &User, id: i64) -> Result<String> {
+        let (name, others) = self.key_to_delete(user, id)?;
         self.db.write(|tx| {
             tx.execute(
                 "DELETE FROM webauthn_keys WHERE id = ?1 AND user = ?2",

@@ -187,11 +187,19 @@ pub fn unlink(app: &App, actor: &str, user: &User, id: i64, own: bool) -> Result
             })
         })?;
         if password.is_none() && mine.len() < 2 {
-            return Err(Error::Conflict(format!(
-                "Your {} account is your only way to sign in. Set a password under My account, \
-                 or link another account, first.",
-                it.integration
-            )));
+            // A directory's user (LDAP) sets no password here.
+            return Err(Error::Conflict(if it.kind == "ldap" {
+                format!(
+                    "Your {} account is how you sign in: link another account first.",
+                    it.integration
+                )
+            } else {
+                format!(
+                    "Your {} account is your only way to sign in. Set a password under My \
+                     account, or link another account, first.",
+                    it.integration
+                )
+            }));
         }
     }
     app.db

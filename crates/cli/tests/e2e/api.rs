@@ -1255,7 +1255,11 @@ fn openapi_describes_what_the_api_sends() {
     let named = json!({"name": "Red key"});
     let (st, v) = a.check(own("patch", &k).json(&named));
     assert_eq!((st, &v["name"]), (200, &json!("Red key")), "{v}");
-    let (st, _) = a.check(own("delete", &k));
+    // Lane a (P10c): removed with a touch of the key.
+    let (st, o) = a.check(own("post", "/api/v1/me/keys/challenge"));
+    assert_eq!(st, 200, "{o}");
+    let touch = json!({"key": key.assert(&o, &s.api)});
+    let (st, _) = a.check(own("delete", &k).json(&touch));
     assert_eq!(st, 204);
     a.ok(
         "patch",

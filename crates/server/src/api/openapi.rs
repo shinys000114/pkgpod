@@ -2477,6 +2477,10 @@ fn schemas() -> Value {
         ("TokenIdlePreview", lane_c_idle_preview()),
         ("AccessReview", lane_c_access_review()),
         ("Offboard", lane_c_offboard()),
+        // Lane a (P10c): one current second step, asked before a change
+        // of one's second steps.
+        ("Step", lane_a_step()),
+        ("KeyAssertion", lane_a_key_assertion()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -3110,11 +3114,11 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/me/totp/confirm", "totp_confirm", "Turn the authenticator app set up on by its first code {code}. The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one (its cookie set again). A code that does not match is 400 with field code.")
             .body("Code")
             .reply(200, "The recovery codes made (none when another second step was on already).", sref("RecoveryCodes")),
-        op("delete", "/api/v1/me/totp", "totp_delete", "Turn the authenticator app off {code}, with a current code or a recovery code (a wrong one is 401 second_factor, counted as at sign-in). With the last second step the recovery codes go too; refused (403) while the server's two_factor asks one of the user and nothing else is on.")
-            .body("Code")
+        op("delete", "/api/v1/me/totp", "totp_delete", "Turn the authenticator app off {code or key}, with one current step: a code of the app or a recovery code (a wrong one is 401 second_factor, counted as at sign-in), or a security key's answer to POST /api/v1/me/keys/challenge. With the last second step the recovery codes go too; refused (403) first while the server's two_factor asks one of the user and nothing else is on.")
+            .body("Step")
             .empty(204, "Turned off."),
-        op("post", "/api/v1/me/recovery-codes", "recovery_codes_new", "New recovery codes {code}, with a current code or a recovery code: the old ones stop working. Only while two-step sign-in is on (409 otherwise).")
-            .body("Code")
+        op("post", "/api/v1/me/recovery-codes", "recovery_codes_new", "New recovery codes {code or key}, with one current step (as DELETE /api/v1/me/totp takes it): the old ones stop working. Only while two-step sign-in is on (409 otherwise).")
+            .body("Step")
             .reply(200, "The new codes, shown once.", sref("RecoveryCodes")),
         op("post", "/api/v1/me/keys/options", "keys_options", "Options for navigator.credentials.create() to register a security key (binary values in base64url, as PublicKeyCredential.parseCreationOptionsFromJSON takes them); the challenge is kept on the session. Refused (409) without console_url, the keys' relying party. From a console session, or one that may only turn two-step sign-in on.")
             .reply(200, "The options.", any("PublicKeyCredentialCreationOptions in JSON.")),
@@ -3124,7 +3128,8 @@ fn ops() -> Vec<Op> {
         op("patch", "/api/v1/me/keys/{id}", "key_rename", "Rename one's own security key {name}.")
             .body("KeyName")
             .reply(200, "The key.", sref("SecurityKey")),
-        op("delete", "/api/v1/me/keys/{id}", "key_delete", "Remove one's own security key. With the last second step the recovery codes go too; refused (403) while the server's two_factor asks one of the user and nothing else is on.")
+        op("delete", "/api/v1/me/keys/{id}", "key_delete", "Remove one's own security key {code or key}, with one current step (as DELETE /api/v1/me/totp takes it; the key removed may answer). With the last second step the recovery codes go too; refused (403) first while the server's two_factor asks one of the user and nothing else is on.")
+            .body("Step")
             .empty(204, "Removed."),
         // Lane a (P10b): one's sessions; a server admin's resets; who a
         // two_factor value would ask.
@@ -3198,7 +3203,48 @@ fn ops() -> Vec<Op> {
             .reply(200, "What it holds.", lane_d_usage()),
         op("post", "/api/v1/repos/{repo}/usage/measure", "repo_usage_measure", "Measure what the hosted repository holds now (its admins), and answer it as GET usage does. Run after removing packages from a repository past its quota: what is refused is judged by the last measure.")
             .reply(200, "What it holds now.", lane_d_usage()),
+        // Lane a (P10c): a challenge for one's security key to answer
+        // before a change of one's second steps.
+        op("post", "/api/v1/me/keys/challenge", "key_challenge", "Options for navigator.credentials.get() with one's own security keys (binary values in base64url, as PublicKeyCredential.parseRequestOptionsFromJSON takes them), the challenge kept on the session: the answer goes in key of the body of DELETE /api/v1/me/totp, POST /api/v1/me/recovery-codes or DELETE /api/v1/me/keys/{id}. From a full console session; refused (409) without console_url or a key.")
+            .reply(200, "The options.", any("PublicKeyCredentialRequestOptions in JSON.")),
     ]
+}
+
+/// One current second step (lane a, P10c): a code, or a security key's
+/// answer.
+fn lane_a_step() -> Value {
+    object(
+        "One of: code, or key.",
+        vec![
+            (
+                "code",
+                text(
+                    "A code from the authenticator app (spaces and dashes are left out), or a recovery code.",
+                ),
+            ),
+            ("key", sref("KeyAssertion")),
+        ],
+        &[],
+    )
+}
+
+/// A security key's answer to the session's challenge (lane a, P10c).
+fn lane_a_key_assertion() -> Value {
+    object(
+        "What navigator.credentials.get() answered, base64url.",
+        vec![
+            ("credential_id", text("rawId.")),
+            ("client_data_json", text("response.clientDataJSON.")),
+            ("authenticator_data", text("response.authenticatorData.")),
+            ("signature", text("response.signature.")),
+        ],
+        &[
+            "credential_id",
+            "client_data_json",
+            "authenticator_data",
+            "signature",
+        ],
+    )
 }
 
 /// A linked account (lane b).
@@ -4488,6 +4534,8 @@ mod tests {
                                 // Lane a (P10b).
                                 | "totp_begin"
                                 | "keys_options"
+                                // Lane a (P10c).
+                                | "key_challenge"
                                 // Lane c (P10b).
                                 | "offboard_post"
                                 // Lane d (P10b).

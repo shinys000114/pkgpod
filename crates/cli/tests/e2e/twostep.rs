@@ -678,17 +678,193 @@ fn two_step_security_keys_register_and_sign_in() {
     assert_eq!(st, 201, "{v}");
     let (st, _) = b.get("/account");
     assert_eq!(st, 200, "a full session");
-    // The last key stays while the policy asks for one.
+    // The last key stays while the policy asks for one: refused before
+    // any step is asked.
     let (st, v) = me.call(Method::DELETE, &path, Value::Null);
     assert_eq!(st, 403, "{v}");
     s.pkgpod("settings --two-factor off");
+    // Removed with a touch of the key itself (lane a, P10c).
     let (st, v) = me.call(Method::DELETE, &path, Value::Null);
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let (st, o) = me.call(Method::POST, "/api/v1/me/keys/challenge", Value::Null);
+    assert_eq!(st, 200, "{o}");
+    let touch = json!({"key": key.assert(&o, &origin)});
+    let (st, v) = me.call(Method::DELETE, &path, touch);
     assert_eq!(st, 204, "{v}");
     let (_, v) = me.call(Method::GET, "/api/v1/me/two-step", Value::Null);
     assert_eq!((&v["keys"], &v["recovery_codes"]), (&json!([]), &json!(0)));
     assert_eq!(
         audited_rows(&s, "kim", "two-step off"),
         ["security key Red key"]
+    );
+}
+
+/// Lane a (P10c): a change of one's second steps asks one current
+/// step: an app's code, a recovery code, or a touch of a security key
+/// (to the session's challenge, once). The policy's refusal of the last
+/// one comes first. A key-only user makes new codes with the key, and
+/// adds an app from a full session.
+#[test]
+fn two_step_changes_ask_one_current_step() {
+    use pkgpod_server::mfa::soft_key::SoftKey;
+    use reqwest::Method;
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let origin = s.api.trim_end_matches('/').to_string();
+    s.add_user("rho", &[]);
+    let me = Session::of(&s, "rho", "rho-password");
+    me.turn_on_app();
+    let challenge = "/api/v1/me/keys/challenge";
+    let (st, v) = me.call(Method::POST, challenge, Value::Null);
+    assert_eq!(st, 409, "no key yet: {v}");
+    let key = SoftKey::new(7);
+    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+    let mut body = key.register(&o, &origin);
+    body["name"] = json!("Green key");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["recovery_codes"], json!([]), "not the first step");
+    let id = v["key"]["id"].as_i64().unwrap();
+    let touch = || {
+        let (st, o) = me.call(Method::POST, challenge, Value::Null);
+        assert_eq!(st, 200, "{o}");
+        json!({"key": key.assert(&o, &origin)})
+    };
+
+    // The app turned off: nothing, a wrong code, then a touch of the
+    // key; the touch is taken once.
+    let (st, v) = me.call(Method::DELETE, "/api/v1/me/totp", json!({}));
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let (st, v) = me.call(Method::DELETE, "/api/v1/me/totp", json!({"code": "000000"}));
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+    let t = touch();
+    let (st, v) = me.call(Method::DELETE, "/api/v1/me/totp", t.clone());
+    assert_eq!(st, 204, "{v}");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/recovery-codes", t);
+    assert_eq!(st, 400, "spent: {v}");
+    // Another site's answer is refused.
+    let (_, o) = me.call(Method::POST, challenge, Value::Null);
+    let away = json!({"key": key.assert(&o, "https://elsewhere.example")});
+    let (st, v) = me.call(Method::POST, "/api/v1/me/recovery-codes", away);
+    assert_eq!(st, 400, "{v}");
+
+    // Key only: new codes with the key, and an app added.
+    let (st, v) = me.call(Method::POST, "/api/v1/me/recovery-codes", touch());
+    assert_eq!(st, 200, "{v}");
+    let codes: Vec<String> = v["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(codes.len(), 10);
+    let (st, v) = me.call(Method::POST, "/api/v1/me/totp", Value::Null);
+    assert_eq!(st, 201, "{v}");
+    let phone = Phone::of(v["secret"].as_str().unwrap());
+    let (st, v) = me.call(
+        Method::POST,
+        "/api/v1/me/totp/confirm",
+        json!({"code": phone.code()}),
+    );
+    assert_eq!((st, &v["recovery_codes"]), (200, &json!([])), "{v}");
+
+    // The key removed: a wrong code, then a recovery code.
+    let path = format!("/api/v1/me/keys/{id}");
+    let (st, v) = me.call(Method::DELETE, &path, json!({"code": "000000"}));
+    assert_eq!(st, 401, "{v}");
+    let (st, v) = me.call(Method::DELETE, &path, json!({"code": codes[0]}));
+    assert_eq!(st, 204, "{v}");
+    let (_, v) = me.call(Method::GET, "/api/v1/me/two-step", Value::Null);
+    assert_eq!((&v["app"], &v["keys"]), (&json!(true), &json!([])), "{v}");
+    assert_eq!(v["recovery_codes"], json!(9), "{v}");
+
+    // The last step while the policy asks for one: refused first, the
+    // code not taken.
+    s.pkgpod("settings --two-factor everyone");
+    let code = phone.code();
+    let (st, v) = me.call(Method::DELETE, "/api/v1/me/totp", json!({"code": code}));
+    assert_eq!(st, 403, "{v}");
+    let (st, v) = me.call(
+        Method::POST,
+        "/api/v1/me/recovery-codes",
+        json!({"code": code}),
+    );
+    assert_eq!(st, 200, "the code was not taken: {v}");
+    assert_eq!(
+        audited_rows(&s, "rho", "two-step off"),
+        ["security key Green key", "authenticator app"]
+    );
+}
+
+/// Links `user` (signed in already, or not) to an account at sign-in
+/// integration `idp` and takes their password away: a directory's user
+/// for an LDAP integration, an external sign-in's alone for another.
+pub(crate) fn passwordless(s: &Server, user: &str, idp: &str) {
+    sql(
+        s,
+        &format!(
+            "INSERT INTO identities (user, idp, subject, username, created)
+             SELECT u.id, d.id, 'sub-{user}', '{user}', 1 FROM users u, idps d
+             WHERE u.name = '{user}' AND d.name = '{idp}';
+             UPDATE users SET password = NULL WHERE name = '{user}';"
+        ),
+    );
+}
+
+/// An LDAP integration `name`, of a directory nobody reaches.
+pub(crate) fn ldap_integration(s: &Server, name: &str) {
+    s.cli(&[
+        "signin",
+        "add",
+        name,
+        "--kind",
+        "ldap",
+        "--config",
+        "ldap.url=ldaps://ldap.example.org",
+        "--config",
+        "ldap.user_dn=uid={user},ou=people,dc=example,dc=org",
+    ])
+    .unwrap();
+}
+
+/// Lane a (P10c): the two_factor preview counts a directory's users
+/// (whom an enabled LDAP integration signs in with its password, and
+/// the policy sends to enrol); such a user is told to link another
+/// account before unlinking their only one, not to set a password.
+#[test]
+fn two_step_the_preview_counts_directory_users() {
+    use reqwest::Method;
+    let s = Server::start();
+    ldap_integration(&s, "corp-ldap");
+    s.add_user("carol", &[]);
+    let me = Session::of(&s, "carol", "carol-password");
+    passwordless(&s, "carol", "corp-ldap");
+    let pw = admin_password(&s);
+    let preview = |v: &str| {
+        let path = format!("/api/v1/settings/two-factor-preview?value={v}");
+        let (st, v, _) = call(&s, Method::GET, &path, As::User("admin", &pw), Value::Null);
+        assert_eq!(st, 200, "{v}");
+        v["users"].clone()
+    };
+    assert_eq!(preview("everyone"), json!(["admin", "carol"]));
+    assert_eq!(preview("admins"), json!(["admin"]));
+    s.cli(&["signin", "set", "corp-ldap", "--enabled", "false"])
+        .unwrap();
+    assert_eq!(preview("everyone"), json!(["admin"]), "not signing in");
+    s.cli(&["signin", "set", "corp-ldap", "--enabled", "true"])
+        .unwrap();
+
+    let (_, v) = me.call(Method::GET, "/api/v1/me/identities", Value::Null);
+    let id = v[0]["id"].as_i64().unwrap();
+    let (st, v) = me.call(
+        Method::DELETE,
+        &format!("/api/v1/me/identities/{id}"),
+        Value::Null,
+    );
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(
+        v["error"], "Your corp-ldap account is how you sign in: link another account first.",
+        "{v}"
     );
 }
 

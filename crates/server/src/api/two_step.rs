@@ -173,21 +173,48 @@ impl App {
         Ok(codes)
     }
 
-    /// Checks `code`, a current code or a recovery code of `user`, before
-    /// a change of its second steps (counted as at sign-in when wrong).
-    pub fn code_for_change(&self, user: &User, code: &str, addr: &str) -> Result<()> {
-        if code.trim().is_empty() {
+    /// Checks `step`, one current second step of `user` asked before a
+    /// change of its second steps (on session `sid`): a security key's
+    /// answer to the challenge kept on the session ([`App::key_assert`],
+    /// POST /api/v1/me/keys/challenge), or a current code of the
+    /// authenticator app or a recovery code (counted as at sign-in when
+    /// wrong).
+    pub fn step_for_change(
+        &self,
+        user: &User,
+        sid: &str,
+        step: &StepReq,
+        addr: &str,
+    ) -> Result<()> {
+        if let Some(key) = &step.key {
+            return self.key_assert(user, sid, key);
+        }
+        if step.code.trim().is_empty() {
             return Err(Error::field(
                 "code",
-                "a code from your authenticator app or a recovery code is needed",
+                "one of your current steps is needed: a code from your authenticator app, a \
+                 recovery code, or a touch of your security key",
             ));
         }
-        match self.second_step(user, code, "api", addr) {
+        match self.second_step(user, &step.code, "api", addr) {
             Ok(_) => Ok(()),
             Err(Refused::Wrong(d)) => Err(Error::SecondFactor(d)),
             Err(r) => Err(r.into()),
         }
     }
+}
+
+/// One current second step, asked before a change of one's second
+/// steps ([`App::step_for_change`]): a code, or a security key's answer.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StepReq {
+    /// A code from the authenticator app, or a recovery code.
+    #[serde(default)]
+    pub code: String,
+    /// A security key's answer to the session's challenge.
+    #[serde(default)]
+    pub key: Option<Assertion>,
 }
 
 /// A session just made full answers with its cookie again, for 12
@@ -259,7 +286,7 @@ pub(crate) async fn totp_delete(
     State(app): St,
     own: Own,
     ClientAddr(addr): ClientAddr,
-    Json(req): Json<CodeReq>,
+    Json(req): Json<StepReq>,
 ) -> Result<StatusCode> {
     own.full()?;
     let r = blocking(&app, move |app| {
@@ -270,7 +297,7 @@ pub(crate) async fn totp_delete(
         let t = app.auth.two_step(&own.user)?;
         app.auth
             .keep_a_step(&own.user, !t.keys.is_empty(), "the authenticator app")?;
-        app.code_for_change(&own.user, &req.code, &addr)?;
+        app.step_for_change(&own.user, &own.sid, &req, &addr)?;
         app.auth.totp_off(&own.user)?;
         app.auth.audit(
             &own.user.name,
@@ -291,7 +318,7 @@ pub(crate) async fn recovery_codes_new(
     State(app): St,
     own: Own,
     ClientAddr(addr): ClientAddr,
-    Json(req): Json<CodeReq>,
+    Json(req): Json<StepReq>,
 ) -> Result<Json<Value>> {
     own.full()?;
     let r = blocking(&app, move |app| {
@@ -300,7 +327,7 @@ pub(crate) async fn recovery_codes_new(
                 "turn two-step sign-in on first: recovery codes go with it".into(),
             ));
         }
-        app.code_for_change(&own.user, &req.code, &addr)?;
+        app.step_for_change(&own.user, &own.sid, &req, &addr)?;
         let codes = app.auth.make_recovery_codes(own.user.id)?;
         let n = codes.len();
         app.auth.audit(
@@ -513,13 +540,36 @@ pub(crate) async fn key_rename(
     .await
 }
 
+pub(crate) async fn key_challenge(State(app): St, own: Own) -> Result<Json<Value>> {
+    own.full()?;
+    blocking(&app, move |app| {
+        app.relying_party()?;
+        let o = app.key_request(&own.user, &own.sid)?.ok_or_else(|| {
+            Error::Conflict(
+                "you have no security key: give a code from your authenticator app or a \
+                 recovery code"
+                    .into(),
+            )
+        })?;
+        Ok(Json(o))
+    })
+    .await
+}
+
 pub(crate) async fn key_delete(
     State(app): St,
     own: Own,
+    ClientAddr(addr): ClientAddr,
     Path(id): Path<i64>,
+    req: Option<Json<StepReq>>,
 ) -> Result<StatusCode> {
     own.full()?;
-    blocking(&app, move |app| {
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let r = blocking(&app, move |app| {
+        // The key and the policy's refusal first: no step is taken for
+        // nothing.
+        app.auth.key_to_delete(&own.user, id)?;
+        app.step_for_change(&own.user, &own.sid, &req, &addr)?;
         let name = app.auth.delete_key(&own.user, id)?;
         app.auth.audit(
             &own.user.name,
@@ -529,7 +579,11 @@ pub(crate) async fn key_delete(
         );
         Ok(StatusCode::NO_CONTENT)
     })
-    .await
+    .await;
+    match r {
+        Err(e) => Err(crate::auth::lockout::after_delay(e).await),
+        ok => ok,
+    }
 }
 
 // A server admin's: a user's two-step sign-in turned off (a lost phone
@@ -565,13 +619,24 @@ pub(crate) struct PreviewQ {
 
 impl App {
     /// The users `two_factor` set to `value` would ask to turn two-step
-    /// sign-in on: enabled, with a password, and no second step yet.
+    /// sign-in on: enabled, who sign in with a password (their own, or
+    /// a directory's: an account linked at an enabled LDAP integration,
+    /// whom [`crate::auth::ldap`] sends to turn it on too), and no
+    /// second step yet.
     pub fn two_factor_preview(&self, value: &str) -> Result<Vec<String>> {
+        let ldap: Vec<i64> = self.db.read(|c| {
+            c.prepare(
+                "SELECT DISTINCT i.user FROM identities i JOIN idps d ON d.id = i.idp
+                 WHERE d.kind = 'ldap' AND d.enabled",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+        })?;
         let mut out = Vec::new();
         for u in self.auth.users()? {
             if !u.disabled
                 && steps::policy_covers(Some(value), u.admin)
-                && self.auth.has_password(u.id)?
+                && (ldap.contains(&u.id) || self.auth.has_password(u.id)?)
                 && !self.auth.two_step_on(u.id)?
             {
                 out.push(u.name);
