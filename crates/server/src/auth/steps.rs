@@ -10,8 +10,11 @@
 //! by it.
 //!
 //! Wrong codes are counted as wrong passwords are ([`super::lockout`]),
-//! under the user's name with [`lockout::CODE_SUFFIX`]: a password
-//! known does not open the way to guessing codes.
+//! apart from them, under the user's name with [`lockout::CODE_SUFFIX`]:
+//! by client address, and (lane x, P10d) from every address, so that
+//! more than ten lock the user's codes wherever they come from. A
+//! password known does not open the way to guessing codes, whatever
+//! addresses the guesser has.
 
 use pkgpod_base::now;
 use rusqlite::{OptionalExtension, params};
@@ -126,7 +129,9 @@ impl Auth {
     /// an authenticator app's code (its seed opened by `open`), taken
     /// once, or an unused recovery code, used then. How it signed in
     /// (`totp` or `recovery`); a wrong one is logged and counted toward
-    /// a lock of its own.
+    /// a lock of its own, from `addr` and from every address
+    /// ([`lockout::code_keys`]): the answer waits as the larger count
+    /// says, and either lock refuses.
     pub(crate) fn second_step_at(
         &self,
         user: &User,
@@ -136,43 +141,62 @@ impl Auth {
         now: i64,
         open: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<&'static str, Refused> {
-        let key = lockout::code_key(&user.name, addr);
-        let held = self.counts.held(&key, now);
-        if let Some((until, false)) = held {
-            return Err(Refused::Locked(left(until, now)));
+        let keys = lockout::code_keys(&user.name, addr);
+        let counts = self.counts.codes();
+        let mut held = false;
+        for key in &keys {
+            match counts.held(key, now) {
+                // A lock no row says is the memory's alone.
+                Some((until, false)) => return Err(Refused::Locked(left(until, now))),
+                Some(_) => held = true,
+                None => {}
+            }
         }
         let row: Option<i64> = self
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3",
-                    params![key.0, key.1, now],
+                    "SELECT max(until) FROM login_locks
+                     WHERE user = ?1 AND addr IN (?2, '') AND until > ?3",
+                    params![keys[0].0, addr, now],
                     |r| r.get(0),
                 )
-                .optional()
             })
             .ok()
             .flatten();
         if let Some(until) = row {
             return Err(Refused::Locked(left(until, now)));
         }
-        if held.is_some() {
-            // Its row is gone: the lock was lifted.
-            self.counts.clear(&key);
+        if held {
+            // Its row is gone: the lock was lifted (pkgpod admin unlock).
+            keys.iter().for_each(|k| counts.clear(k));
         }
         if let Some(how) = self.code_matches(user, code, now, open) {
-            self.counts.clear(&key);
+            keys.iter().for_each(|k| counts.clear(k));
             return Ok(how);
         }
         self.login_failed(&user.name, "", surface);
-        match self.counts.failed(&key, now, true) {
-            (n, None) => Err(Refused::Wrong(lockout::delay(n))),
-            (n, Some((until, started))) => {
-                if started {
-                    self.lock(&key, true, n, until, surface, now);
+        let (mut most, mut until) = (0, None);
+        let mut started = Vec::new();
+        for key in &keys {
+            let (n, lock) = counts.failed(key, now, true);
+            most = most.max(n);
+            if let Some((u, new)) = lock {
+                until = until.max(Some(u));
+                if new {
+                    started.push((key, n, u));
                 }
-                Err(Refused::Locked(left(until, now)))
             }
+        }
+        // The lock of every address (the first key) covers the one of
+        // this address that started with it: one row, one audit line.
+        if let Some(&(key, n, u)) = started.first() {
+            self.lock(key, true, n, u, surface, now);
+            started.iter().skip(1).for_each(|(k, ..)| counts.clear(k));
+        }
+        match until {
+            Some(u) => Err(Refused::Locked(left(u, now))),
+            None => Err(Refused::Wrong(lockout::delay(most))),
         }
     }
 
@@ -476,6 +500,104 @@ mod tests {
         // An empty code is wrong.
         assert!(matches!(step(&a, " ", t), Err(Refused::Wrong(_))));
         assert_eq!(recovery_hash("ABCDE-fghij"), recovery_hash("abcde fghij"));
+    }
+
+    /// Lane x (P10d): wrong codes count for the user from every address
+    /// as well as from each: more than ten, from as many addresses, lock
+    /// the user's codes wherever they come from, in one row, which
+    /// `pkgpod admin unlock` on the host (another process: the rows
+    /// alone) lifts here too. From one address, one lock and one row.
+    #[test]
+    fn two_step_wrong_codes_lock_the_user_from_every_address() {
+        let (_d, mut a) = auth();
+        a.totp_check = double;
+        let u = a.create_user("dev", "password2", false).unwrap();
+        totp(&a, "dev", "1");
+        let t = now();
+        let step = |a: &Auth, code: &str, addr: &str, at: i64| {
+            a.second_step_at(&u, code, "api", addr, at, &open)
+        };
+        let said: Vec<_> = (0..10)
+            .map(|i| step(&a, "000000", &format!("192.0.2.{i}"), t).err())
+            .collect();
+        let secs = |s| Some(Refused::Wrong(Duration::from_secs(s)));
+        assert_eq!(&said[..4], [secs(0), secs(0), secs(1), secs(2)]);
+        assert_eq!(said[9], secs(8));
+        assert_eq!(
+            step(&a, "000000", "192.0.2.10", t),
+            Err(Refused::Locked(900))
+        );
+        assert_eq!(
+            step(&a, CODE, "198.51.100.1", t + 60),
+            Err(Refused::Locked(840))
+        );
+        type Lock = (String, String, i64);
+        let locks = |a: &Auth| -> Vec<Lock> {
+            a.db.read(|c| {
+                c.prepare("SELECT user, addr, failures FROM login_locks ORDER BY addr")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(locks(&a), [("dev#2fa".to_string(), String::new(), 11)]);
+        let host = Auth::new(a.db.clone());
+        assert_eq!(host.unlock("dev").unwrap(), 1);
+        assert_eq!(step(&a, CODE, "198.51.100.1", t + 60), Ok("totp"));
+        // Eleven from one address: one lock, of every address.
+        for _ in 0..10 {
+            assert!(matches!(
+                step(&a, "000000", "203.0.113.5", t),
+                Err(Refused::Wrong(_))
+            ));
+        }
+        assert_eq!(
+            step(&a, "000000", "203.0.113.5", t),
+            Err(Refused::Locked(900))
+        );
+        assert_eq!(locks(&a), [("dev#2fa".to_string(), String::new(), 11)]);
+        assert_eq!(a.unlock("dev").unwrap(), 1);
+        assert_eq!(step(&a, CODE, "203.0.113.5", t + 90), Ok("totp"));
+    }
+
+    /// Lane x (P10d): a typed name no user may have (`dev#2fa`, a space)
+    /// is counted under one name for them all, never as a user's codes:
+    /// eleven wrong passwords as `dev#2fa` leave dev's code step open,
+    /// and while dev's codes are locked that name is told nothing of it.
+    #[test]
+    fn two_step_a_typed_name_never_reaches_a_user_s_codes() {
+        let (_d, mut a) = auth();
+        a.totp_check = double;
+        let u = a.create_user("dev", "password2", false).unwrap();
+        totp(&a, "dev", "1");
+        let t = now();
+        for _ in 0..11 {
+            assert!(
+                a.login_at("dev#2fa", "wrong-password", "api", "", t)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            a.login_at("dev 2fa", "wrong-password", "api", "", t).err(),
+            Some(Refused::Locked(900)),
+            "one count for such names"
+        );
+        assert!(matches!(
+            a.login_at("nobody", "wrong-password", "api", "", t),
+            Err(Refused::Wrong(_))
+        ));
+        let step = |a: &Auth, code: &str| a.second_step_at(&u, code, "api", "", t, &open);
+        assert_eq!(step(&a, CODE), Ok("totp"));
+        a.unlock("dev").unwrap();
+        let names = Auth::new(a.db.clone());
+        for _ in 0..11 {
+            assert!(step(&a, "000000").is_err());
+        }
+        assert_eq!(step(&a, "000000"), Err(Refused::Locked(900)));
+        assert!(matches!(
+            names.login_at("dev#2fa", "wrong-password", "api", "", t),
+            Err(Refused::Wrong(_))
+        ));
     }
 
     /// A session made at sign-in: one whose second step is to come (or

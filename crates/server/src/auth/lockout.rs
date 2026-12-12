@@ -26,7 +26,19 @@
 //! then a quarter: names that are no user's first, locked or not, then
 //! users' (whose locks are rows too), each oldest first, locks last. A
 //! guesser who floods new names takes out its own kind's counts, not an
-//! existing user's; an unknown name's lock may go early then.
+//! existing user's; an unknown name's lock may go early then. A typed
+//! name that no user may have (`#`, a space, too long:
+//! [`crate::auth::check_user_name`]) is counted under one name for them
+//! all ([`NOT_A_NAME`]), never its own.
+//!
+//! Lane x (P10d): wrong second-step codes are counted apart from
+//! passwords, by the same rules, in counts of their own that no typed
+//! name reaches: by user and client address, and by user from every
+//! address, so that more than ten for a user lock that user's code step
+//! wherever it is asked from (a code's six digits leave no room for a
+//! budget per address). The count of every address is never pushed out
+//! by others: there is one per user at most, and only a right password
+//! reaches it.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -55,8 +67,9 @@ const IDLE_SECS: i64 = LOCK_SECS;
 /// names that are no user's first, then users', each oldest first,
 /// locks last.
 const MAX_COUNTS: usize = 16384;
-/// The longest user name a count keeps: longer is no user's.
-const MAX_NAME: usize = 65;
+/// The name a count keeps of a typed name no user may have: one for
+/// them all (no user's name holds a space or parentheses).
+pub(crate) const NOT_A_NAME: &str = "(not a user name)";
 
 /// Why a login was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +304,11 @@ pub fn client_of(app: &App, peer: Option<IpAddr>, h: &HeaderMap) -> String {
             peer: peer.map(|p| p.to_canonical()),
             time: pkgpod_base::now(),
         };
-        *app.auth.counts.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+        *app.auth
+            .counts
+            .fwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(seen);
     }
     client_addr(&trusted, peer, h)
 }
@@ -299,7 +316,11 @@ pub fn client_of(app: &App, peer: Option<IpAddr>, h: &HeaderMap) -> String {
 /// The last request with a password whose `X-Forwarded-For` was not
 /// taken ([`client_of`]), since the server started.
 pub fn forwarded(app: &App) -> Option<Forwarded> {
-    *app.auth.counts.1.lock().unwrap_or_else(|e| e.into_inner())
+    *app.auth
+        .counts
+        .fwd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// The client address of a request ([`client_of`]), for a handler that
@@ -321,16 +342,34 @@ impl FromRequestParts<Arc<App>> for ClientAddr {
 /// Whose failed logins a count is: a user name and a client address.
 pub(crate) type Key = (String, String);
 
-/// The key of `name`'s logins from `addr`.
+/// The key of `name`'s logins from `addr`: a name that no user may
+/// have is [`NOT_A_NAME`], so that none is a user's code key or says
+/// whose codes fail.
 pub(crate) fn key(name: &str, addr: &str) -> Key {
-    (name.chars().take(MAX_NAME).collect(), addr.to_string())
+    let name = if super::check_user_name(name).is_ok() {
+        name
+    } else {
+        NOT_A_NAME
+    };
+    (name.to_string(), addr.to_string())
 }
 
-/// What a user's second steps (codes) are counted by: apart from their
-/// passwords, by the same rules.
+/// What a user's second steps (codes) are counted by from `addr`: apart
+/// from their passwords ([`Counts::codes`]), by the same rules.
 pub(crate) fn code_key(name: &str, addr: &str) -> Key {
     let (name, addr) = key(name, addr);
     (format!("{name}{CODE_SUFFIX}"), addr)
+}
+
+/// The keys a user's wrong code from `addr` is counted under: the
+/// user's from every address first, then from `addr` (one key without
+/// an address: they are the same).
+pub(crate) fn code_keys(name: &str, addr: &str) -> Vec<Key> {
+    let mut keys = vec![code_key(name, "")];
+    if !addr.is_empty() {
+        keys.push(code_key(name, addr));
+    }
+    keys
 }
 
 /// What [`code_key`] adds to a user's name (no user's name holds '#').
@@ -351,14 +390,80 @@ struct Count {
     user: bool,
 }
 
-/// Failed logins counted, by key; and the last request whose
-/// `X-Forwarded-For` was not taken ([`client_of`]).
-#[derive(Default)]
-pub(crate) struct Counts(Mutex<HashMap<Key, Count>>, Mutex<Option<Forwarded>>);
+/// Failed logins counted: passwords' and second steps' apart; and the
+/// last request whose `X-Forwarded-For` was not taken ([`client_of`]).
+pub(crate) struct Counts {
+    pw: Tally,
+    codes: Tally,
+    fwd: Mutex<Option<Forwarded>>,
+}
+
+impl Default for Counts {
+    fn default() -> Counts {
+        Counts {
+            pw: Tally::default(),
+            codes: Tally {
+                keep_every: true,
+                ..Tally::default()
+            },
+            fwd: Mutex::new(None),
+        }
+    }
+}
 
 impl Counts {
+    /// Wrong second-step codes' counts ([`code_keys`]).
+    pub(crate) fn codes(&self) -> &Tally {
+        &self.codes
+    }
+
+    /// Passwords' lock on `key` ([`Tally::held`]).
+    pub(crate) fn held(&self, key: &Key, now: i64) -> Option<(i64, bool)> {
+        self.pw.held(key, now)
+    }
+
+    /// A password's failure counted ([`Tally::failed`]).
+    pub(crate) fn failed(&self, key: &Key, now: i64, user: bool) -> (u32, Option<(i64, bool)>) {
+        self.pw.failed(key, now, user)
+    }
+
+    /// Notes that a row says `key`'s lock until `until`: a code key's
+    /// (only they end with [`CODE_SUFFIX`]: a typed name with `#` is
+    /// [`NOT_A_NAME`]) or a password's.
+    pub(crate) fn written(&self, key: &Key, until: i64) {
+        if key.0.ends_with(CODE_SUFFIX) {
+            self.codes.written(key, until)
+        } else {
+            self.pw.written(key, until)
+        }
+    }
+
+    /// Clears a password's count of `key`.
+    pub(crate) fn clear(&self, key: &Key) {
+        self.pw.clear(key)
+    }
+
+    /// Clears every count of `user`, its codes' too; returns the
+    /// addresses of the locks it held at `now`.
+    pub(crate) fn clear_user(&self, user: &str, now: i64) -> Vec<String> {
+        let mut locked = self.pw.clear_user(user, now);
+        locked.extend(self.codes.clear_user(user, now));
+        locked
+    }
+}
+
+/// Failed logins of one kind counted, by key.
+#[derive(Default)]
+pub(crate) struct Tally {
+    map: Mutex<HashMap<Key, Count>>,
+    /// Counts of every address (an empty one) are never pushed out by
+    /// others: second steps', one per user.
+    keep_every: bool,
+}
+
+impl Tally {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Count>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The lock on `key` at `now`: until when, and whether a row says
@@ -388,8 +493,10 @@ impl Counts {
                 // or not (a flood may lock each), then users', each the
                 // oldest first, locks last. As many go whatever their
                 // times (a flood within one second has them all alike).
+                let keep_every = self.keep_every;
                 let mut order: Vec<((bool, bool, i64), Key)> = m
                     .iter()
+                    .filter(|(k, _)| !(keep_every && k.1.is_empty()))
                     .map(|(k, c)| ((c.user, c.until > now, c.last), k.clone()))
                     .collect();
                 order.sort_unstable();
@@ -595,7 +702,7 @@ mod tests {
             c.failed(&locked, t, true);
         }
         c.failed(&key("one-more", ""), t + 20, true);
-        let left = c.map().len();
+        let left = c.pw.map().len();
         assert!(left <= MAX_COUNTS * 3 / 4 + 1, "{left}");
         assert!(c.held(&locked, t + 20).is_some(), "a lock stays");
     }
@@ -608,7 +715,7 @@ mod tests {
         let t = 1_000_000;
         for i in 0..MAX_COUNTS + MAX_COUNTS / 2 {
             c.failed(&key(&format!("x{i}"), "192.0.2.1"), t, false);
-            assert!(c.map().len() <= MAX_COUNTS, "{i}");
+            assert!(c.pw.map().len() <= MAX_COUNTS, "{i}");
         }
     }
 
@@ -626,11 +733,58 @@ mod tests {
         for i in 0..2 * MAX_COUNTS {
             let k = key(&format!("x{i}"), "192.0.2.1");
             c.failed(&k, t + 1 + (i % 7) as i64, false);
-            assert!(c.map().len() <= MAX_COUNTS, "{i}");
+            assert!(c.pw.map().len() <= MAX_COUNTS, "{i}");
         }
         assert_eq!(c.failed(&dev, t + 10, true), (10, None));
         let until = t + 11 + LOCK_SECS;
         assert_eq!(c.failed(&dev, t + 11, true), (11, Some((until, true))));
+    }
+
+    /// Lane x (P10d): a user's count of wrong codes from every address
+    /// is never pushed out by counts of addresses, however many come
+    /// after it: its eleventh failure locks.
+    #[test]
+    fn login_lock_a_user_s_codes_of_every_address_stay() {
+        let c = Counts::default();
+        let codes = c.codes();
+        let t = 1_000_000;
+        let every = code_key("dev", "");
+        assert_eq!(code_keys("dev", ""), std::slice::from_ref(&every));
+        for n in 1..=10 {
+            assert_eq!(codes.failed(&every, t, true), (n, None));
+        }
+        for i in 0..2 * MAX_COUNTS {
+            let k = code_key("dev", &format!("2001:db8:{i:x}::/64"));
+            for _ in 0..2 {
+                codes.failed(&k, t + 1, true);
+            }
+            assert!(codes.map().len() <= MAX_COUNTS + 1, "{i}");
+        }
+        let until = t + 2 + LOCK_SECS;
+        assert_eq!(codes.failed(&every, t + 2, true), (11, Some((until, true))));
+        // Apart from passwords': a password's count of dev is not it.
+        assert!(c.held(&key("dev", ""), t + 2).is_none());
+        c.written(&every, until);
+        assert_eq!(codes.held(&every, t + 3), Some((until, true)));
+        assert_eq!(c.clear_user("dev", t + 3), [""]);
+    }
+
+    /// Lane x (P10d): a typed name no user may have is one key for them
+    /// all; a user's name is its own.
+    #[test]
+    fn login_lock_names_no_user_may_have_share_one_key() {
+        for odd in ["dev#2fa", "dev 2fa", "", "-dev", &"x".repeat(65)] {
+            assert_eq!(
+                key(odd, "192.0.2.1"),
+                (NOT_A_NAME.into(), "192.0.2.1".into())
+            );
+        }
+        assert_eq!(key("Dev.Ops@x", ""), ("Dev.Ops@x".into(), String::new()));
+        assert_eq!(
+            code_keys("dev", "192.0.2.1"),
+            [code_key("dev", ""), code_key("dev", "192.0.2.1")]
+        );
+        assert!(!NOT_A_NAME.ends_with(CODE_SUFFIX));
     }
 
     /// Names that are no user's, each locked by eleven failures, go
@@ -651,7 +805,7 @@ mod tests {
         }
         assert!(c.held(&key("x0", "192.0.2.1"), t + 1).is_some());
         c.failed(&key("one-more", "192.0.2.1"), t + 2, false);
-        assert!(c.map().len() <= MAX_COUNTS * 3 / 4 + 1);
+        assert!(c.pw.map().len() <= MAX_COUNTS * 3 / 4 + 1);
         assert_eq!(c.failed(&dev, t + 3, true), (10, None));
     }
 }

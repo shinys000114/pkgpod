@@ -908,6 +908,45 @@ fn two_step_a_setup_is_its_session_s_and_adding_asks_a_step() {
     assert_eq!(st, 200, "the code was not taken: {v}");
 }
 
+/// Lane x (P10d): wrong codes count for the user from every client
+/// address. Behind trusted_proxies, more than ten from as many
+/// addresses lock the code step from all of them, the right code too,
+/// in one lock that `pkgpod admin unlock` on the host lifts in the
+/// running server.
+#[test]
+fn two_step_wrong_codes_from_many_addresses_lock_the_user() {
+    let s = Server::start();
+    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    s.add_user("eve", &[]);
+    let me = Session::of(&s, "eve", "eve-password");
+    let (_, codes) = me.turn_on_app();
+    let from = |xff: &str, code: &str| {
+        Client::new()
+            .post(format!("{}/api/v1/login", s.api))
+            .header("x-forwarded-for", xff)
+            .json(&json!({"user": "eve", "password": "eve-password", "code": code}))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let mut st: Vec<u16> = std::thread::scope(|sc| {
+        let all: Vec<_> = (0..11)
+            .map(|i| {
+                let from = &from;
+                sc.spawn(move || from(&format!("198.51.100.{i}"), "000000"))
+            })
+            .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    st.sort();
+    assert_eq!(st, [401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 429]);
+    assert_eq!(from("203.0.113.7", &codes[0]), 429);
+    let (ok, out) = s.admin(&["unlock", "eve"]);
+    assert!(ok && out.contains("eve unlocked (1 lock lifted)"), "{out}");
+    assert_eq!(from("203.0.113.7", &codes[0]), 201);
+}
+
 /// Links `user` (signed in already, or not) to an account at sign-in
 /// integration `idp` and takes their password away: a directory's user
 /// for an LDAP integration, an external sign-in's alone for another.

@@ -858,7 +858,7 @@ every server admin out. Each is audited, its actor `host`:
 ```sh
 sudo -u pkgpod pkgpod admin reset-2fa alice        # lost phone and key: two-step sign-in off
 sudo -u pkgpod pkgpod admin reset-password alice   # a new password; locks lifted, tokens deleted
-sudo -u pkgpod pkgpod admin unlock alice           # locked by wrong passwords
+sudo -u pkgpod pkgpod admin unlock alice           # locked by wrong passwords or codes
 sudo -u pkgpod pkgpod admin token --user alice --admin --expires 1 > alice.token
 sudo -u pkgpod pkgpod admin token --user alice --admin --destroy > alice.token
 ```
@@ -870,8 +870,9 @@ sudo -u pkgpod pkgpod admin token --user alice --admin --destroy > alice.token
   `--password-stdin`), lifts the user's login locks and deletes its
   tokens unless `--keep-tokens`; it makes the user, as a server admin,
   if there is none of that name.
-- `admin unlock` lifts the locks of more than ten wrong passwords
-  ([Security notes](#security-notes)).
+- `admin unlock` lifts the locks of more than ten wrong passwords, or
+  of second-step codes, in the running server too ([Security
+  notes](#security-notes)).
 - `admin token` makes a token of the user's for an operator who has
   the host but not the password ([The configuration file and the
   database](#the-configuration-file-and-the-database)); with
@@ -2918,7 +2919,9 @@ locked the user's password logins for 15 minutes: from that client
 where `trusted_proxies` is set, else from every address ([Behind a
 reverse proxy](#behind-a-reverse-proxy)). The answer's `Retry-After`
 says how long is left, and the log has `logins locked for 15 minutes:
-user "<user>" from <address>`. Tokens still work. `sudo -u pkgpod
+user "<user>" from <address>`. More than ten wrong second-step codes
+lock the user's code step the same way, from every address (the log
+names the user `<user>#2fa`). Tokens still work. `sudo -u pkgpod
 pkgpod admin unlock <user>` lifts it at once, the running server
 too.
 
@@ -3047,7 +3050,8 @@ admin token`).
   waits a second, doubling up to 8; after more than ten that user's
   password logins from that address are locked for 15 minutes, answered
   429 with `Retry-After`, the right password too. A name that is no
-  user's gets the same answers. A success clears the count; tokens are
+  user's gets the same answers; names no user may have (with `#`, a
+  space, ...) share one count. A success clears the count; tokens are
   never counted or locked, so a user's CI and clients with tokens go on
   working. The client address is the peer's, or behind a proxy that
   `trusted_proxies` lists the one it passes in `X-Forwarded-For` (see
@@ -3060,6 +3064,16 @@ admin token`).
   (`login lock`) and kept across a restart; `pkgpod admin unlock
   <user>` on the server's machine, or a server admin's `DELETE
   /api/v1/users/<user>/locks`, lifts it.
+- Wrong second-step codes (an authenticator app's or a recovery code)
+  are counted the same way, apart from passwords, and also for the user
+  from every address: more than ten in a row lock that user's code
+  step for 15 minutes, from wherever it is asked, the right code too.
+  A code has a million values, so a budget per client address would
+  let a guesser with many addresses (an IPv6 /48 has 65,536 /64s) try
+  enough of them; only someone who has the password reaches the step,
+  so only they can lock it. The user's count is kept apart from the
+  others and never pushed out by them; the lock is a `login_locks` row
+  (`<user>#2fa`, every address), lifted as a password's.
 - A badge token shows an internal or private repository's badges and
   nothing else.
 - On the API and the serving listeners, writes a browser sends from

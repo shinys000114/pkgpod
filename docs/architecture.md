@@ -1106,7 +1106,11 @@ third in a row, and past ten the logins are locked for 15 minutes. A
 lock is checked before the password, a cached one's too; an existing
 user's is also a `login_locks` row (none for a name that is no user's,
 so the table stays bounded), which a restart keeps and `pkgpod admin
-unlock` deletes: a lock in memory whose row is gone is lifted.
+unlock` deletes: a lock in memory whose row is gone is lifted. A typed
+name no user may have is counted under one name for them all. Wrong
+second-step codes are counted in counts of their own, by user and
+address and by user from every address (one per user, never pushed
+out), so that more than ten lock the user's codes from everywhere.
 
 ## Garbage collection and check
 

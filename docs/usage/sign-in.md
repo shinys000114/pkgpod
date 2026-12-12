@@ -104,7 +104,12 @@ npm and pip need a token.
 Signing in, the page after the password asks for one of: Use a
 security key; Code from your authenticator app; or, under "Use a
 recovery code", one of your codes. It waits 5 minutes. Wrong codes are
-counted and locked as wrong passwords are, apart from them.
+counted and locked as wrong passwords are, apart from them, and for you
+from every address as well as from each: more than ten wrong codes in
+a row lock your code step for 15 minutes wherever it is asked from
+(the six digits of a code leave no room for a try budget per address).
+Only someone who has your password reaches it; a server admin lifts the
+lock as a password's.
 
 Changing it asks for a step you have now (a code from the app, a
 recovery code, or a touch of a key) before it turns the app off,
