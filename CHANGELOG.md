@@ -507,6 +507,15 @@ does neither more nor lasts longer (one a trust rule gave makes none);
 with `--admin`, and lasts 90 days (only with a password: a token makes
 no login token), so an admin of the server or of a repository logs in
 again with `--admin` (console sessions are unchanged);
+`POST /api/v1/login` takes a user's password and, for a user who signs
+in in two steps, a code from an authenticator app or a one-time
+recovery code (401 `second_factor` without or with a wrong one, wrong
+codes locking apart from passwords; 403 `second_factor_setup` while
+the server's `two_factor` setting, `off`, `admins` or `everyone`, asks
+the user to turn two-step sign-in on first), and gives a login token;
+such a user's password sent with HTTP Basic, to the API or to a
+client's repository, is refused (401 `token_required`): clients use a
+token;
 a password a server admin sets (`user set --password`, `admin
 password`) deletes the user's tokens unless `--keep-tokens`, one the
 user changes only with `--revoke-tokens`; only a
@@ -1188,7 +1197,13 @@ Operations:
   those trust rules gave, which CI jobs get again): those it
   carries are taken in, each working with its secret as before (an
   entry of a repository not taken in dropped, a token left with none
-  of its entries left out, each said). A dump carries the package
+  of its entries left out, each said). The secrets the server keeps
+  sealed (authenticator apps' seeds, sign-in integrations' secrets,
+  proxies' upstream secrets) are in a dump only with `--secrets`,
+  unsealed, and the import seals them with its own key; without it
+  the import counts what it left out and says what to set again (an
+  authenticator app is turned on again; recovery codes and security
+  keys come either way). A dump carries the package
   names each repository has held
   (`names.jsonl`), so that a group still keeps them from its proxies
   after the import; one an older build made has none, and is taken
