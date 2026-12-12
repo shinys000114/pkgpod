@@ -298,8 +298,43 @@ impl Engine {
         Ok(added)
     }
 
+    /// Lane s (P10c): [`Engine::quota_gate`] of change `changes` about to
+    /// be held for review: held, its blobs are the repository's (a
+    /// measure counts them, [`Usage::held_bytes`]), so they count now,
+    /// as a commit's do, and its release adds nothing. A blob a change
+    /// held there already puts (a push again while it waits) adds
+    /// nothing either.
+    pub(crate) fn quota_hold(
+        &self,
+        r: &RepoInfo,
+        origin: &Origin,
+        changes: &[Change],
+        warnings: &mut Vec<String>,
+    ) -> Result<u64> {
+        if quota_of(r).is_none() || !gated(origin) {
+            return Ok(0);
+        }
+        let mut held: std::collections::HashSet<Digest> = std::collections::HashSet::new();
+        for h in self.held_changes(r.id)? {
+            for e in h.changes.iter().filter_map(|c| c.new.as_ref()) {
+                if let Entry::Blob { sha256, .. } = e {
+                    held.insert(*sha256);
+                }
+            }
+        }
+        let fresh: Vec<Change> = changes
+            .iter()
+            .filter(
+                |c| !matches!(&c.new, Some(Entry::Blob { sha256, .. }) if held.contains(sha256)),
+            )
+            .cloned()
+            .collect();
+        self.quota_gate(r, origin, &fresh, warnings)
+    }
+
     /// Counts `added` bytes a version of `r` just committed (with its
-    /// lock held) against its quota, and tells the watch.
+    /// lock held), or a change just held, against its quota, and tells
+    /// the watch.
     pub(crate) fn quota_committed(&self, r: &RepoInfo, added: u64) {
         if added == 0 || quota_of(r).is_none() {
             return;

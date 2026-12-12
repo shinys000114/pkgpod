@@ -549,6 +549,39 @@ mod tests {
         assert!(s.at("hello_1").is_some());
     }
 
+    /// Lane s (P10c): a change held for review counts against its
+    /// repository's quota as it is held, refused past one that refuses
+    /// as a commit is; pushed again while it waits, or released, it
+    /// adds nothing more.
+    #[test]
+    fn a_held_change_counts_against_the_quota_as_it_is_held() {
+        let s = Setup::new(json!({"quota_mib": 1, "quota_refuse": true}));
+        s.e.measure(&s.r).unwrap();
+        assert_eq!(s.e.quota_used(&s.r).unwrap(), Some(0));
+        s.says(Verdict::Quarantine);
+        let big = "x".repeat(600 * 1024);
+        let id = s.upload("hello_1", &big).unwrap().held.expect("held");
+        assert_eq!(s.e.quota_used(&s.r).unwrap(), Some(600 * 1024));
+        let again = s.upload("hello_1", &big).unwrap();
+        assert_eq!(again.held, Some(id));
+        assert_eq!(s.e.quota_used(&s.r).unwrap(), Some(600 * 1024));
+        let err = s.upload("hello_2", &"y".repeat(600 * 1024)).unwrap_err();
+        assert!(matches!(err, Error::Quota(_)), "{err}");
+        assert_eq!(s.e.held_changes(s.r.id).unwrap().len(), 1);
+        let h = s.e.held_one(id).unwrap();
+        s.e.release(
+            id,
+            "admin",
+            crate::held::pointers(&Toy, &h.changes),
+            None,
+            &crate::held::unrecorded,
+        )
+        .unwrap();
+        assert_eq!(s.e.quota_used(&s.r).unwrap(), Some(600 * 1024));
+        s.e.measure(&s.r).unwrap();
+        assert_eq!(s.e.quota_used(&s.r).unwrap(), Some(600 * 1024));
+    }
+
     /// An upload its repository's settings refuse is refused as it
     /// would be unheld, though the gate would hold it: a writer's new
     /// name that publish_rules give to admins is never held. An admin's

@@ -2405,6 +2405,10 @@ impl Engine {
             reads: None,
             admin: made.admin,
         };
+        // Lane s (P10c): its bytes count as it is held, refused past a
+        // quota that refuses as a commit's are, not at the next measure.
+        let mut more = Vec::new();
+        let bytes = self.quota_hold(r, &made.origin, changes, &mut more)?;
         let (id, added) = self.hold_once(
             r.id,
             base,
@@ -2418,10 +2422,12 @@ impl Engine {
             Some(expires),
         )?;
         if added {
+            self.quota_committed(r, bytes);
             gate.held(r, id, actor, judged);
         }
         let mut said = vec![format!("{HELD_FOR_REVIEW}{}", judged.message)];
         said.extend(warnings.iter().cloned());
+        said.extend(more);
         Ok(Outcome {
             version: None,
             summary: summary.to_string(),
