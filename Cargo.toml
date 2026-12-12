@@ -89,6 +89,11 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 tracing = "0.1"
+# LDAP sign-in: bind and search over LDAPS or StartTLS, with the same
+# rustls provider as the rest of the server.
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+# QR codes of a TOTP enrolment, drawn as SVG.
+qrcodegen = "1.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 argon2 = "0.6"
 # System zoneinfo first; the bundled copy covers hosts without tzdata.
