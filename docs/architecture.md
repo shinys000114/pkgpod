@@ -25,7 +25,9 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
   the management listener with the API (`api/mod.rs`, `openapi.rs`,
   `secrets.rs`, `logins.rs`, `teams.rs`, `labels.rs`, `storages.rs`,
-  `trust.rs`; its errors' envelope, `envelope.rs`) and
+  `trust.rs`; its errors' envelope, `envelope.rs`; what each of its
+  routes and each change of the console does, read, change or
+  destroy, `classes.rs`) and
   the console (`console/`, askama templates, htmx), rights, login
   locks, trusted publishing, signing keys and proxies' sealed upstream
   secrets, the audit log's hash chain (`auth/`: `mod.rs`, `lockout.rs`,

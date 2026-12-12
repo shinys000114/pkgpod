@@ -411,6 +411,7 @@ end-to-end tests with its real client. See
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
 | The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`; labels' protection: `labels.rs`; storages adopted: `storages.rs`) |
+| What each API route and each console change does: read, change or destroy (a test holds the table to the routers) | `crates/server/src/classes.rs` |
 | The API's and the console's error envelope, its id and log line | `crates/server/src/envelope.rs`; `Error` in `crates/server/src/lib.rs` |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
 | Users, teams, rights, tokens, sessions; login locks; trusted publishing; signing keys; sealing upstream secrets; the audit log's hash chain | `crates/server/src/auth/` (`mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`, `audit.rs`) |

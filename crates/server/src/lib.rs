@@ -7,6 +7,7 @@
 pub mod api;
 pub mod auth;
 pub mod checks;
+pub mod classes;
 pub mod config;
 pub mod fetch;
 pub mod hooks;
