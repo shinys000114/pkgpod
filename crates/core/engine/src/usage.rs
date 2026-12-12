@@ -11,8 +11,8 @@
 //! counts in each, though their storage keeps one copy of it (what a
 //! delete frees on disk may be less). A leaf's size is its entry's; a
 //! referenced blob's is its file's in the store (an OCI layer's is the
-//! size its manifest gives, which its push checked), and one not there
-//! counts nothing.
+//! bytes its push uploaded, not the size its manifest states), and one
+//! not there counts nothing.
 //!
 //! The walk is the garbage collection's mark ([`crate::Objects::reach`])
 //! of one repository: each tree object is read once, so versions that
@@ -137,8 +137,9 @@ impl<'a> Blobs<'a> {
 }
 
 impl Engine {
-    /// Measures hosted repository `r` ([`Engine::walk_usage`]) and keeps
-    /// what it found as its usage, unless it was deleted meanwhile.
+    /// Measures hosted repository `r` by the walk the module describes
+    /// and keeps what it found as its usage, unless it was deleted
+    /// meanwhile.
     pub fn measure(&self, r: &RepoInfo) -> Result<Usage> {
         let u = self.walk_usage(r)?;
         self.db().write(|tx| {

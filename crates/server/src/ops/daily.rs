@@ -122,7 +122,7 @@ pub fn forget_first_seen(app: &App) {
 
 /// Measures what each hosted repository holds
 /// ([`pkgpod_engine::Engine::measure`]), logging one whose bytes changed
-/// by more than 1 % since it was measured last ([`moved`]); one on a
+/// by more than 1 % since it was measured last; one on a
 /// storage found offline keeps what was measured before. Blocking.
 pub fn measure_usage(app: &App) {
     let repos = match app.engine.repos() {
