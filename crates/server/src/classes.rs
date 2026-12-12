@@ -193,6 +193,12 @@ pub const API: &[(&str, &str, Class)] = &[
     ("PUT", "/api/v1/teams/{team}/admins/{user}", Change),
     ("DELETE", "/api/v1/teams/{team}/admins/{user}", Change),
     ("GET", "/api/v1/doctor", Read),
+    // Lane a (P10b): one's own two-step sign-in.
+    ("GET", "/api/v1/me/two-step", Read),
+    ("POST", "/api/v1/me/totp", Change),
+    ("DELETE", "/api/v1/me/totp", Change),
+    ("POST", "/api/v1/me/totp/confirm", Change),
+    ("POST", "/api/v1/me/recovery-codes", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's
@@ -278,6 +284,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/settings/ci", Change),
     ("/c/check", Change),
     ("/c/backup", Change),
+    // Lane a (P10b): the second step of signing in; a session made full.
+    ("/login/second", Change),
 ];
 
 /// What makes a repository's settings destroy.

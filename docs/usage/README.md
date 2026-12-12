@@ -1334,6 +1334,24 @@ anything else: the login answers them 403 with the code
 `second_factor_setup`, and Basic 401 `token_required`. The setting is
 of passwords alone: tokens pass by it.
 
+At the console the password is followed by a second page,
+`/login/second`, that asks for the authenticator app's code (or a
+recovery code under "Use a recovery code"), then goes on to the page
+asked for. A user `two_factor` names who has no second step is shown a
+QR code there to scan with an authenticator app (and the key to type
+in), reaches nothing else until its first code turns the app on, and
+is then shown ten recovery codes, once: each signs in once in place of
+a code. A signed-in user turns an app on on the same page. Through the
+API, two-step sign-in is one's own and only a console session's (never
+a token's, nor a password's sent with Basic: a token that leaks cannot
+turn it off): `GET /api/v1/me/two-step` says what is on, `POST
+/api/v1/me/totp` and `POST /api/v1/me/totp/confirm {code}` set an app
+up and turn it on (the first second step makes the recovery codes),
+`DELETE /api/v1/me/totp {code}` turns it off and `POST
+/api/v1/me/recovery-codes {code}` makes new recovery codes in place of
+the old, each with a current code or a recovery code. While
+`two_factor` names the user, its last second step is not turned off.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -2103,6 +2121,7 @@ The main routes:
 | `GET, PUT, DELETE /api/v1/repos/<repo>/secrets` | A proxy's upstream secrets (repository admins): listed without their values; set (`{kind: basic\|bearer, user, secret, origin}`, the origin its upstream's unless given); removed (`?origin=`). |
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first). |
+| `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes` | One's own two-step sign-in, from a console session only ([Users, tokens and rights](#users-tokens-and-rights)). |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
@@ -2141,7 +2160,12 @@ settings), a repository admin's the settings and grants of its
 repositories; without it the token writes at most. Either lasts 90 days
 (`pkgpod token list` shows it, of kind `login`); log in again then.
 A login token is made only with your password (the API's `login`
-field, which a token may not send).
+field, which a token may not send). For an account that signs in in two
+steps, `login` then asks for the code from its authenticator app (or a
+recovery code); with `--password-stdin` the code comes from
+`PKGPOD_OTP`. The token is named `cli <host name>`. Without `-u`,
+`login` asks for a token made in the console (My account, Tokens),
+checks it with the server and saves it.
 `pkgpod status` shows the server's version and who you are.
 `pkgpod doctor` says what is wrong between you and the server (it
 answers, its TLS, the CLI's version and the server's, your token's

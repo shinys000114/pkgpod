@@ -534,7 +534,9 @@ fn console_changes_need_their_rights() {
     ];
     // The table has every change the router takes (the login form has a
     // CSRF cookie of its own and no session: console_login_pages_and_csrf
-    // sends it).
+    // sends it; lane a (P10b): the second step's forms take a session
+    // not signed in yet, its CSRF token in a field: twostep.rs sends
+    // them).
     let src = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../server/src/console/mod.rs"),
     )
@@ -546,7 +548,7 @@ fn console_changes_need_their_rights() {
         .skip(1)
         .filter(|r| r.contains("post("))
         .filter_map(|r| r.trim_start().strip_prefix('"')?.split('"').next())
-        .filter(|p| *p != "/login")
+        .filter(|p| *p != "/login" && !p.starts_with("/login/"))
         .collect();
     posts.sort();
     posts.dedup();

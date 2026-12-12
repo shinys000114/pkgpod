@@ -30,12 +30,12 @@ pub(crate) struct LoginPage {
 #[derive(Deserialize, Default)]
 pub(crate) struct NextQ {
     #[serde(default)]
-    next: String,
+    pub(crate) next: String,
 }
 
 /// `next` if it is a page of the console's own ([`local_path`]), else
 /// empty: a link to log in leads nowhere else.
-fn next_of(next: &str) -> String {
+pub(crate) fn next_of(next: &str) -> String {
     local_path(next).unwrap_or_default()
 }
 
@@ -43,6 +43,16 @@ fn next_of(next: &str) -> String {
 /// on the login page no longer tells anyone where the first admin's
 /// password is kept.
 const LOGGED_IN: &str = "console_logged_in";
+
+/// Notes the console's first login ([`LOGGED_IN`]), once.
+pub(crate) fn mark_logged_in(app: &App) {
+    if matches!(crate::auth::keys::get_state(&app.db, LOGGED_IN), Ok(None))
+        && let Err(e) =
+            crate::auth::keys::set_state(&app.db, LOGGED_IN, Some(&pkgpod_base::now().to_string()))
+    {
+        tracing::warn!("{LOGGED_IN}: {e}");
+    }
+}
 
 /// Does the login page say where the first admin's password is? While
 /// its file is there and nobody has logged in here yet.
@@ -226,7 +236,12 @@ pub(crate) async fn login(
             &u.name,
             &format!("console, {}", state.as_str()),
         );
-        let mut r = Redirect::to(SECOND_STEP_PAGE).into_response();
+        // Where the user was going, carried through the second step.
+        let to = match next_of(&f.next) {
+            n if n.is_empty() => SECOND_STEP_PAGE.to_string(),
+            n => format!("{SECOND_STEP_PAGE}?next={}", super::second::enc(&n)),
+        };
+        let mut r = Redirect::to(&to).into_response();
         let secs = crate::auth::steps::STEP_SECS;
         r.headers_mut().append(
             header::SET_COOKIE,
@@ -237,12 +252,7 @@ pub(crate) async fn login(
         return r;
     }
     app.auth.audit(&u.name, "login", &u.name, "console");
-    if matches!(crate::auth::keys::get_state(&app.db, LOGGED_IN), Ok(None))
-        && let Err(e) =
-            crate::auth::keys::set_state(&app.db, LOGGED_IN, Some(&pkgpod_base::now().to_string()))
-    {
-        tracing::warn!("{LOGGED_IN}: {e}");
-    }
+    mark_logged_in(&app);
     let to = match next_of(&f.next) {
         n if n.is_empty() => "/".to_string(),
         n => n,
@@ -250,7 +260,12 @@ pub(crate) async fn login(
     let mut r = Redirect::to(&to).into_response();
     r.headers_mut().append(
         header::SET_COOKIE,
-        cookie_header(api::session_cookie(&app, &h), &sid, 12 * 3600, sec),
+        cookie_header(
+            api::session_cookie(&app, &h),
+            &sid,
+            crate::auth::SESSION_SECS,
+            sec,
+        ),
     );
     r.headers_mut()
         .append(header::SET_COOKIE, cookie_header(LOGIN_CSRF, "", 0, sec));

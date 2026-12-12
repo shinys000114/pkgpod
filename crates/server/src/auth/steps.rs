@@ -26,10 +26,12 @@ use crate::auth::seal::Bound;
 /// matched, which is taken then; none when it does not.
 pub type TotpCheck = fn(seed: &[u8], code: &str, now: i64, last_step: Option<i64>) -> Option<i64>;
 
-/// A [`TotpCheck`] that matches nothing: no authenticator app's code
-/// is taken.
-pub fn no_totp(_: &[u8], _: &str, _: i64, _: Option<i64>) -> Option<i64> {
-    None
+/// A code as typed, as an authenticator app's check takes it: without
+/// the spaces and dashes people put in to read it (`123 456`).
+pub fn typed_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
 }
 
 /// How long a session waits for its second step (or for one to be
@@ -200,7 +202,7 @@ impl Auth {
             .flatten();
         if let Some((sealed, last)) = app
             && let Some(seed) = open(&sealed)
-            && let Some(step) = (self.totp_check)(&seed, code, now, last)
+            && let Some(step) = (self.totp_check)(&seed, &typed_code(code), now, last)
         {
             // Taken once: by the first of two requests with it.
             let taken = self

@@ -2324,6 +2324,11 @@ fn schemas() -> Value {
         ("ShareLink", lane_x_share_link()),
         ("RepoTokenCreate", lane_x_repo_token_create()),
         ("RepoToken", lane_x_repo_token()),
+        // Lane a (P10b): two-step sign-in.
+        ("TwoStep", lane_a_two_step()),
+        ("TotpEnrolment", lane_a_totp_enrolment()),
+        ("Code", lane_a_code()),
+        ("RecoveryCodes", lane_a_recovery_codes()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2948,6 +2953,21 @@ fn ops() -> Vec<Op> {
         // Lane h (P9h): one of them sent again.
         op("post", "/api/v1/hooks/{name}/deliveries/{id}/retry", "hook_retry", "Send a hook's delivery after publishing again, now, whatever its state, as a webhook's is (server admin): a command run again, an HTTP hook posted where its URL is now. A delivery of another hook, or none, is 404.")
             .empty(202, "Queued."),
+        // Lane a (P10b): one's own two-step sign-in, from a console
+        // session only.
+        op("get", "/api/v1/me/two-step", "two_step_get", "One's own two-step sign-in: whether an authenticator app is on, the security keys, how many recovery codes are left, whether the server's two_factor asks it of one. From a console session only (never a token or a password: 403).")
+            .reply(200, "What is on.", sref("TwoStep")),
+        op("post", "/api/v1/me/totp", "totp_begin", "Set up an authenticator app: a new seed, kept unconfirmed (in place of one not confirmed) until POST /api/v1/me/totp/confirm; refused (409) while one is on. From a console session, or one that may only turn two-step sign-in on.")
+            .reply(201, "The seed to scan or type in.", sref("TotpEnrolment")),
+        op("post", "/api/v1/me/totp/confirm", "totp_confirm", "Turn the authenticator app set up on by its first code {code}. The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one (its cookie set again). A code that does not match is 400 with field code.")
+            .body("Code")
+            .reply(200, "The recovery codes made (none when another second step was on already).", sref("RecoveryCodes")),
+        op("delete", "/api/v1/me/totp", "totp_delete", "Turn the authenticator app off {code}, with a current code or a recovery code (a wrong one is 401 second_factor, counted as at sign-in). With the last second step the recovery codes go too; refused (403) while the server's two_factor asks one of the user and nothing else is on.")
+            .body("Code")
+            .empty(204, "Turned off."),
+        op("post", "/api/v1/me/recovery-codes", "recovery_codes_new", "New recovery codes {code}, with a current code or a recovery code: the old ones stop working. Only while two-step sign-in is on (409 otherwise).")
+            .body("Code")
+            .reply(200, "The new codes, shown once.", sref("RecoveryCodes")),
     ]
 }
 
@@ -3326,6 +3346,74 @@ pub fn document() -> Value {
     })
 }
 
+/// One's own two-step sign-in (lane a, P10b).
+fn lane_a_two_step() -> Value {
+    object(
+        "",
+        vec![
+            ("app", text_bool("An authenticator app is on.")),
+            (
+                "keys",
+                array(object(
+                    "A security key.",
+                    vec![
+                        ("id", integer()),
+                        ("name", string()),
+                        ("created", integer()),
+                        ("used", nullable("integer", "When it last signed in.")),
+                    ],
+                    &["id", "name", "created", "used"],
+                )),
+            ),
+            ("recovery_codes", text_int("Recovery codes not used yet.")),
+            (
+                "required",
+                text_bool("The server's two_factor asks two-step sign-in of the user."),
+            ),
+        ],
+        &["app", "keys", "recovery_codes", "required"],
+    )
+}
+
+/// An authenticator app being set up (lane a, P10b).
+fn lane_a_totp_enrolment() -> Value {
+    object(
+        "",
+        vec![
+            ("secret", text("The seed in base32, to type into the app.")),
+            ("uri", text("The otpauth:// URI the QR code holds.")),
+            ("qr", text("The URI as a QR code, an SVG document.")),
+        ],
+        &["secret", "uri", "qr"],
+    )
+}
+
+/// A code of a second step (lane a, P10b).
+fn lane_a_code() -> Value {
+    object(
+        "",
+        vec![(
+            "code",
+            text(
+                "A code from the authenticator app (spaces and dashes are left out), or a recovery code where one is taken.",
+            ),
+        )],
+        &["code"],
+    )
+}
+
+/// Recovery codes, shown once (lane a, P10b).
+fn lane_a_recovery_codes() -> Value {
+    object(
+        "",
+        vec![(
+            "recovery_codes",
+            text_strings("Each signs in once in place of a code; only their hashes are kept."),
+        )],
+        &["recovery_codes"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -3531,6 +3619,8 @@ mod tests {
                                 | "held_release"
                                 | "storage_adopt"
                                 | "hook_retry"
+                                // Lane a (P10b).
+                                | "totp_begin"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

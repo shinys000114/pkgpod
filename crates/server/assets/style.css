@@ -1437,3 +1437,15 @@ ul.plain-list a { overflow-wrap: anywhere; }
 /* Browse: a withheld file's state in place of Download, the size of
    the row's links. */
 .table.tree-t td.acts .state { font-size: 13px; margin-right: 4px; }
+/* == lane a (P10b): two-step sign-in == */
+/* The second step's page: its forms laid out as the login form is, the
+   QR code on a light ground whatever the theme (apps read dark on
+   light), the recovery codes in two columns. */
+.two-step form { display: flex; flex-direction: column; gap: .9rem; }
+.two-step form button { width: 100%; padding: .6rem; margin-top: .3rem; }
+.two-step .qr { align-self: center; background: #fff; padding: 8px; border-radius: 8px; line-height: 0; }
+.two-step .qr svg { width: 200px; height: 200px; }
+.two-step .secret { overflow-wrap: anywhere; text-align: center; font-size: 13px; margin: 0; }
+.two-step .recovery-codes { columns: 2; list-style: none; padding: 0; margin: 0; line-height: 1.8; }
+.two-step .other-way summary { cursor: pointer; color: var(--muted); }
+.two-step .other-way form { margin-top: .6rem; }

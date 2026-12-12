@@ -36,6 +36,7 @@ pub(crate) mod states;
 pub(crate) mod storages;
 pub mod teams;
 pub(crate) mod trust;
+pub(crate) mod two_step;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -1058,6 +1059,17 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/hooks/{name}/deliveries/{id}/retry",
             post(hooks::hook_retry),
+        )
+        // Lane a (P10b): one's own two-step sign-in.
+        .route("/api/v1/me/two-step", get(two_step::two_step_get))
+        .route(
+            "/api/v1/me/totp",
+            post(two_step::totp_begin).delete(two_step::totp_delete),
+        )
+        .route("/api/v1/me/totp/confirm", post(two_step::totp_confirm))
+        .route(
+            "/api/v1/me/recovery-codes",
+            post(two_step::recovery_codes_new),
         )
 }
 

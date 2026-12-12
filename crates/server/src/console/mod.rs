@@ -53,6 +53,7 @@ mod repos;
 mod scan;
 mod schedules;
 mod search;
+mod second;
 mod server;
 mod server_hooks;
 mod server_jobs;
@@ -88,6 +89,7 @@ pub(crate) use repos::*;
 pub(crate) use scan::*;
 pub(crate) use schedules::*;
 pub(crate) use search::*;
+pub(crate) use second::*;
 pub(crate) use server::*;
 pub(crate) use server_hooks::*;
 pub(crate) use server_jobs::*;
@@ -266,6 +268,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/people/rights", get(rights_part))
         .route("/c/check", post(server_check))
         .route("/c/backup", post(server_backup))
+        // Lane a (P10b): the second step of signing in.
+        .route("/login/second", get(second_page).post(second))
 }
 
 /// The management listener's headers, on every answer (the router's,

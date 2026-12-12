@@ -50,6 +50,13 @@ pub fn verify(seed: &[u8], code: &str, now: i64, last_step: Option<i64>) -> Opti
     found
 }
 
+/// The code an authenticator app with `seed` shows at time `now`, as a
+/// phone would: what a test types in.
+pub fn code(seed: &[u8], now: i64) -> String {
+    let step = u64::try_from(now.div_euclid(STEP)).unwrap_or(0);
+    format!("{:0w$}", hotp(seed, step, DIGITS as u32), w = DIGITS)
+}
+
 /// A new seed: 20 random bytes, the size RFC 4226 recommends.
 pub fn new_seed() -> [u8; 20] {
     rand::random()
@@ -126,6 +133,7 @@ mod tests {
                 Some(time / 30),
                 "time {time}"
             );
+            assert_eq!(super::code(SEED, time), six, "time {time}");
         }
     }
 

@@ -950,12 +950,10 @@ pub fn run(
         if *oidc {
             return login_oidc(&url, audience.as_deref(), rule.as_deref());
         }
-        return login(
-            &url,
-            user.as_deref().unwrap_or_default(),
-            *password_stdin,
-            *admin,
-        );
+        return match user {
+            Some(user) => login(&url, user, *password_stdin, *admin),
+            None => login_with_token(&url, *password_stdin),
+        };
     }
     // The saved token goes only to the server it was made by: another
     // --url or PKGPOD_URL may be anyone's.
@@ -4324,6 +4322,10 @@ fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Logs in with a user's password (and the code of its second step,
+/// asked for when the server says the account uses two-step sign-in:
+/// from $PKGPOD_OTP with --password-stdin), and saves the login token
+/// the server makes.
 fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
@@ -4334,13 +4336,35 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         )
     }
     .map_err(|e| CliError::other(format!("reading the password: {e}")))?;
-    let c = Client::new(url, Some((user.to_string(), Some(pw))))?;
-    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-    let role = if admin { "admin" } else { "write" };
-    let v = c.post(
-        "/api/v1/tokens",
-        &json!({"name": format!("cli {}", host.trim()), "role": role, "login": true}),
-    )?;
+    let c = Client::new(url, None)?;
+    let mut body = json!({
+        "user": user,
+        "password": pw,
+        "name": token_name(),
+        "admin": admin,
+    });
+    let (mut st, mut v) = c.post_status("/api/v1/login", &body)?;
+    if st == 401 && v["code"] == "second_factor" {
+        let code = match std::env::var("PKGPOD_OTP") {
+            Ok(code) if !code.trim().is_empty() => code,
+            _ if stdin => {
+                return Err(CliError::usage(
+                    "this account uses two-step sign-in: put the code from its authenticator \
+                     app (or a recovery code) in PKGPOD_OTP",
+                ));
+            }
+            _ => term::read_password(
+                "Code from your authenticator app (or a recovery code): ",
+                "--password-stdin and PKGPOD_OTP",
+            )
+            .map_err(|e| CliError::other(format!("reading the code: {e}")))?,
+        };
+        body["code"] = json!(code.trim());
+        (st, v) = c.post_status("/api/v1/login", &body)?;
+    }
+    if st != 201 {
+        return Err(c.refusal(st, &v));
+    }
     let token = v["token"]
         .as_str()
         .ok_or_else(|| CliError::other("no token in the reply"))?;
@@ -4352,6 +4376,48 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         "logged in as {user}{} until {}; token saved in {}",
         if admin { " (role admin)" } else { "" },
         when(v["info"]["expires"].as_i64()),
+        p.display()
+    );
+    Ok(())
+}
+
+/// The name of the login token `pkgpod login` makes: `cli` and the
+/// machine's host name, so a token list says where each was made.
+fn token_name() -> String {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    match host.trim() {
+        "" => "cli".to_string(),
+        h => format!("cli {h}"),
+    }
+}
+
+/// Logs in with a token made in the console, pasted (from stdin with
+/// --password-stdin): checked with the server, then saved.
+fn login_with_token(url: &str, stdin: bool) -> Result<(), CliError> {
+    let base = Client::new(url, None)?.base;
+    let token = if stdin {
+        term::read_stdin_line()
+    } else {
+        eprintln!("Make a token in the console, under My account: {base}/account#tokens");
+        term::read_password("Paste the token: ", "--password-stdin")
+    }
+    .map_err(|e| CliError::other(format!("reading the token: {e}")))?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(CliError::usage("no token given"));
+    }
+    let c = Client::new(url, Some((token.clone(), None)))?;
+    let me = c.get("/api/v1/me")?;
+    let p = save(&Saved {
+        url: c.base.clone(),
+        token,
+    })?;
+    println!(
+        "logged in as {} with a token; saved in {}",
+        s(&me["user"]["name"]),
         p.display()
     );
     Ok(())

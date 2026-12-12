@@ -1190,6 +1190,28 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(len(&a.get("/api/v1/hooks/web/deliveries")), 0);
     // Lane h (P9h): so none of them is sent again.
     a.ok("post", "/api/v1/hooks/web/deliveries/1/retry", None, 404);
+    // Lane a (P10b): one's own two-step sign-in, from a console session.
+    s.add_user("tess", &[]);
+    let (_, sid, csrf) = console_login(&s, "tess", "tess-password");
+    let own = |m: &str, p: &str| {
+        a.anon(m, p)
+            .header("cookie", format!("pkgpod_session={sid}"))
+            .header("x-csrf-token", &csrf)
+    };
+    let (st, v) = a.check(own("get", "/api/v1/me/two-step"));
+    assert_eq!((st, &v["app"]), (200, &json!(false)), "{v}");
+    let (st, v) = a.check(own("post", "/api/v1/me/totp"));
+    assert_eq!(st, 201, "{v}");
+    let phone = crate::twostep::Phone::of(v["secret"].as_str().unwrap());
+    let code = json!({"code": phone.code()});
+    let (st, v) = a.check(own("post", "/api/v1/me/totp/confirm").json(&code));
+    assert_eq!((st, len(&v["recovery_codes"])), (200, 10), "{v}");
+    let code = json!({"code": phone.code()});
+    let (st, v) = a.check(own("post", "/api/v1/me/recovery-codes").json(&code));
+    assert_eq!((st, len(&v["recovery_codes"])), (200, 10), "{v}");
+    let code = json!({"code": phone.code()});
+    let (st, v) = a.check(own("delete", "/api/v1/me/totp").json(&code));
+    assert_eq!(st, 204, "{v}");
 
     // Every route was called.
     if tools {

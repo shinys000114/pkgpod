@@ -60,25 +60,32 @@ pub(crate) enum Cmd {
     },
     /// Log in and save a token for later commands.
     ///
-    /// The token writes at most and lasts 90 days; with `--admin` it is
-    /// of role admin, as long: a repository's admin changes its
-    /// settings and grants with it, a server admin acts as one (users,
-    /// keys, listeners, settings).
+    /// Without --user, paste a token made in the console (My account,
+    /// Tokens): it is checked, then saved.
+    ///
+    /// With --user, the password is asked for (and, where the account
+    /// uses two-step sign-in, the code from its authenticator app or a
+    /// recovery code); the token made writes at most and lasts 90 days.
+    /// With `--admin` it is of role admin, as long: a repository's admin
+    /// changes its settings and grants with it, a server admin acts as
+    /// one (users, keys, listeners, settings).
     ///
     /// In a CI job, `--oidc` logs in with the CI's OIDC token instead of
     /// a password (GitHub Actions: `permissions: id-token: write`), as a
     /// trust rule on the server allows; the token saved lasts minutes.
     Login {
-        /// The user to log in as (the password is asked for).
-        #[arg(long, short, required_unless_present = "oidc")]
+        /// The user to log in as (the password is asked for); left out,
+        /// a token made in the console is asked for instead.
+        #[arg(long, short)]
         user: Option<String>,
-        /// Read the password from stdin.
+        /// Read the password from stdin (without --user, the token);
+        /// the code of a two-step sign-in then comes from $PKGPOD_OTP.
         #[arg(long)]
         password_stdin: bool,
         /// A token of role admin: you as you are, an admin of the
         /// repositories you administer (a server admin: of the server).
         /// Without it the token writes at most. Either lasts 90 days.
-        #[arg(long)]
+        #[arg(long, requires = "user")]
         admin: bool,
         /// Exchange the CI's OIDC token (GitHub Actions', or the one in
         /// $PKGPOD_OIDC_TOKEN) for a short-lived token.

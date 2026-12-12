@@ -15,6 +15,7 @@
 //! ([`Fence`]).
 
 pub mod audit;
+pub mod factors;
 pub mod keys;
 pub mod lockout;
 pub mod oidc;
@@ -598,6 +599,9 @@ pub struct NewSession<'a> {
 /// The most of a user agent a session keeps.
 pub const MAX_UA: usize = 200;
 
+/// How long a full console session lasts, in seconds.
+pub const SESSION_SECS: i64 = 12 * 3600;
+
 /// What a password check found.
 enum Checked {
     /// Right, and nothing more to ask: no second step, none to turn on.
@@ -725,7 +729,7 @@ impl Auth {
             held_said: Mutex::new(HeldSaid::default()),
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
-            totp_check: steps::no_totp,
+            totp_check: crate::mfa::totp::verify,
         }
     }
 
@@ -1644,7 +1648,7 @@ impl Auth {
         let csrf = random_hex(16);
         let t = now();
         let lasts = match s.state {
-            SessionState::Full => 12 * 3600,
+            SessionState::Full => SESSION_SECS,
             SessionState::Pending | SessionState::Enroll => steps::STEP_SECS,
         };
         let ua: String = s.ua.chars().take(MAX_UA).collect();
@@ -1711,6 +1715,22 @@ impl Auth {
             });
         }
         Some((user, csrf, SessionState::parse(&state)?))
+    }
+
+    /// Makes the session of cookie value `id` a full one (its second
+    /// step taken, or one just turned on), made by `method`, for
+    /// [`SESSION_SECS`] from now: whether it was one still to finish.
+    pub fn finish_session(&self, id: &str, method: &'static str) -> Result<bool> {
+        let t = now();
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET state = 'full', method = ?2, expires = ?3, used = ?4,
+                     challenge = NULL
+                 WHERE hash = ?1 AND state != 'full' AND expires > ?4",
+                params![sha(id), method, t + SESSION_SECS, t],
+            )
+        })?;
+        Ok(n == 1)
     }
 
     pub fn end_session(&self, id: &str) {
@@ -2275,6 +2295,8 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "user create" | "user change" | "user delete" | "password" | "login" | "login failed"
         | "login password" | "login lock" | "login unlock" | "logout" | "token create"
         | "token delete" => "user",
+        // Lane a (P10b): two-step sign-in turned on and off, reset.
+        "two-step on" | "two-step off" | "two-step reset" | "recovery codes" => "user",
         "team create" | "team delete" | "team member" => "team",
         "host page" | "host page remove" => "host",
         "webhook" | "webhook remove" => "webhook",

@@ -273,6 +273,26 @@ impl Client {
         self.send(Method::POST, path, body)
     }
 
+    /// A POST of `body` whatever it is answered: the status and the JSON
+    /// (the error envelope too, its `code` with it); only a request that
+    /// gets no answer is an error.
+    pub fn post_status(&self, path: &str, body: &Value) -> Result<(u16, Value), CliError> {
+        let r = self.sent(|| Ok(self.req(Method::POST, path).json(body)))?;
+        let r = r.map_err(|e| CliError::other(format!("{}: {}", self.base, chain(&e))))?;
+        let status = r.status().as_u16();
+        let text = r.text().map_err(|e| CliError::other(chain(&e)))?;
+        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+    }
+
+    /// What an error envelope `v` of `status` says, as [`Client::send`]
+    /// says it.
+    pub fn refusal(&self, status: u16, v: &Value) -> CliError {
+        CliError {
+            code: code_for(status),
+            message: told(v).unwrap_or_else(|| format!("{} answered {status}", self.base)),
+        }
+    }
+
     /// That `repo` is there and may be uploaded to, asked before an
     /// upload: a server that refuses one answers before it reads the
     /// body and closes the connection, and its answer is then mostly lost
