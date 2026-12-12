@@ -1352,6 +1352,17 @@ up and turn it on (the first second step makes the recovery codes),
 the old, each with a current code or a recovery code. While
 `two_factor` names the user, its last second step is not turned off.
 
+Security keys (and passkeys) need the server setting `console_url`:
+the keys are bound to the console's host, and none is registered or
+asked for without it. Where a user has one, the second page offers
+"Use a security key"; the enrolment page offers one in place of an
+app. Through the API, from a console session: `POST
+/api/v1/me/keys/options` gives what the browser's
+`navigator.credentials.create()` takes, `POST /api/v1/me/keys {name,
+client_data_json, attestation_object}` registers the key it made (one
+registered already is refused), `PATCH /api/v1/me/keys/<id> {name}`
+renames it and `DELETE /api/v1/me/keys/<id>` removes it.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -2121,7 +2132,7 @@ The main routes:
 | `GET, PUT, DELETE /api/v1/repos/<repo>/secrets` | A proxy's upstream secrets (repository admins): listed without their values; set (`{kind: basic\|bearer, user, secret, origin}`, the origin its upstream's unless given); removed (`?origin=`). |
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first). |
-| `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes` | One's own two-step sign-in, from a console session only ([Users, tokens and rights](#users-tokens-and-rights)). |
+| `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes`, `POST .../me/keys/options`, `POST .../me/keys`, `PATCH, DELETE .../me/keys/<id>` | One's own two-step sign-in, from a console session only ([Users, tokens and rights](#users-tokens-and-rights)). |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |

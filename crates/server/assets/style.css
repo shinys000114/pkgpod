@@ -1449,3 +1449,5 @@ ul.plain-list a { overflow-wrap: anywhere; }
 .two-step .recovery-codes { columns: 2; list-style: none; padding: 0; margin: 0; line-height: 1.8; }
 .two-step .other-way summary { cursor: pointer; color: var(--muted); }
 .two-step .other-way form { margin-top: .6rem; }
+.two-step .key-way { display: flex; flex-direction: column; gap: .6rem; }
+.two-step .key-way button { width: 100%; padding: .6rem; }

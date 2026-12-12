@@ -11,6 +11,8 @@ pub mod base32;
 pub mod cbor;
 pub mod hmac;
 pub mod qr;
+#[cfg(any(test, feature = "testutil"))]
+pub mod soft_key;
 pub mod totp;
 pub mod webauthn;
 

@@ -270,6 +270,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/backup", post(server_backup))
         // Lane a (P10b): the second step of signing in.
         .route("/login/second", get(second_page).post(second))
+        .route("/login/second/key", post(second_key))
 }
 
 /// The management listener's headers, on every answer (the router's,

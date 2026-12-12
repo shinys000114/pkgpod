@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ use super::{blocking, cookie, cross_site_write, session_cookie};
 use crate::auth::lockout::{ClientAddr, Refused};
 use crate::auth::seal::Bound;
 use crate::auth::{SESSION_SECS, SessionState, User, steps};
+use crate::mfa::webauthn::{self, Rp};
 use crate::mfa::{base32, qr, totp};
 use crate::{App, Error, Result};
 
@@ -314,4 +315,218 @@ pub(crate) async fn recovery_codes_new(
         Err(e) => Err(crate::auth::lockout::after_delay(e).await),
         ok => ok,
     }
+}
+
+// Security keys (lane a, P10b): registered from a console session (one
+// that may only turn a second step on too) against a challenge kept on
+// the session; their relying party is the console's address alone.
+
+/// The server as security keys know it: its RP ID (the console's host)
+/// and origin (`console_url`).
+pub struct RelyingParty {
+    pub id: String,
+    pub origin: String,
+}
+
+impl RelyingParty {
+    pub fn rp(&self) -> Rp<'_> {
+        Rp {
+            id: &self.id,
+            origin: &self.origin,
+        }
+    }
+}
+
+/// `text`, base64url (padded or not), or a 400 naming `field`.
+pub(crate) fn unb64(field: &str, text: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text.trim().trim_end_matches('='))
+        .map_err(|_| Error::field(field, format!("{field} is not base64url")))
+}
+
+impl App {
+    /// The relying party of security keys: from `console_url`, without
+    /// which none is registered or asked for.
+    pub fn relying_party(&self) -> Result<RelyingParty> {
+        let origin = crate::ops::cli_dl::console_url(self).ok_or_else(|| {
+            Error::Conflict(
+                "security keys need the console's address: a server admin sets console_url \
+                 (pkgpod settings --console-url https://...)"
+                    .into(),
+            )
+        })?;
+        let host = origin.split_once("://").map_or(origin.as_str(), |x| x.1);
+        let id = match host.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host,
+        };
+        Ok(RelyingParty {
+            id: id.to_string(),
+            origin: origin.clone(),
+        })
+    }
+
+    /// The options of `navigator.credentials.get()` for `user`'s keys,
+    /// their challenge kept on session `sid`; none when the user has no
+    /// key or no relying party is set.
+    pub fn key_request(&self, user: &User, sid: &str) -> Result<Option<Value>> {
+        let creds = self.auth.key_credentials(user.id)?;
+        let Ok(rp) = self.relying_party() else {
+            return Ok(None);
+        };
+        if creds.is_empty() {
+            return Ok(None);
+        }
+        let ch = webauthn::challenge();
+        self.auth.set_challenge(sid, &ch)?;
+        Ok(Some(webauthn::request_options(&rp.id, &ch, &creds)))
+    }
+
+    /// Checks an assertion of one of `user`'s keys against the challenge
+    /// kept on session `sid` (taken, matched or not): its counter is
+    /// stored.
+    pub fn key_assert(&self, user: &User, sid: &str, a: &Assertion) -> Result<()> {
+        let rp = self.relying_party()?;
+        let ch = self.auth.take_challenge(sid)?.unwrap_or_default();
+        let credential = unb64("credential_id", &a.credential_id)?;
+        let key = self
+            .auth
+            .key_of(user.id, &credential)?
+            .ok_or_else(|| Error::Invalid("this security key is not one of yours".into()))?;
+        let stored = webauthn::StoredKey {
+            public_key: &key.public_key,
+            alg: key.alg,
+            sign_count: key.sign_count,
+        };
+        let count = webauthn::assert(
+            &rp.rp(),
+            &ch,
+            &stored,
+            &unb64("client_data_json", &a.client_data_json)?,
+            &unb64("authenticator_data", &a.authenticator_data)?,
+            &unb64("signature", &a.signature)?,
+        )
+        .map_err(|e| Error::Invalid(format!("{e}: try again")))?;
+        self.auth.key_used(key.id, count)
+    }
+}
+
+/// What the browser sends of `navigator.credentials.get()`, base64url.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assertion {
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    /// The console's: where the user was going.
+    #[serde(default)]
+    pub next: String,
+}
+
+pub(crate) async fn keys_options(State(app): St, own: Own) -> Result<Json<Value>> {
+    blocking(&app, move |app| {
+        let rp = app.relying_party()?;
+        let ch = webauthn::challenge();
+        app.auth.set_challenge(&own.sid, &ch)?;
+        let creds = app.auth.key_credentials(own.user.id)?;
+        Ok(Json(webauthn::creation_options(
+            "pkgpod",
+            &rp.id,
+            &own.user.id.to_be_bytes(),
+            &own.user.name,
+            &ch,
+            &creds,
+        )))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyReq {
+    #[serde(default)]
+    name: String,
+    client_data_json: String,
+    attestation_object: String,
+}
+
+pub(crate) async fn key_add(
+    State(app): St,
+    own: Own,
+    h: HeaderMap,
+    Json(req): Json<KeyReq>,
+) -> Result<Response> {
+    blocking(&app, move |app| {
+        let name = crate::auth::factors::key_name(&req.name)?;
+        let rp = app.relying_party()?;
+        let ch = app.auth.take_challenge(&own.sid)?.unwrap_or_default();
+        let new = webauthn::register(
+            &rp.rp(),
+            &ch,
+            &unb64("client_data_json", &req.client_data_json)?,
+            &unb64("attestation_object", &req.attestation_object)?,
+        )
+        .map_err(|e| Error::Invalid(format!("{e}: try again")))?;
+        let (key, first) = app.auth.add_key(own.user.id, &name, &new)?;
+        let codes = if first {
+            app.auth.make_recovery_codes(own.user.id)?
+        } else {
+            Vec::new()
+        };
+        app.auth.audit(
+            &own.user.name,
+            "two-step on",
+            &own.user.name,
+            &format!("security key {name}"),
+        );
+        let mut r = (
+            StatusCode::CREATED,
+            Json(json!({"key": key, "recovery_codes": codes})),
+        )
+            .into_response();
+        enrolled(app, &own, &h, "webauthn", &mut r);
+        Ok(r)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyName {
+    name: String,
+}
+
+pub(crate) async fn key_rename(
+    State(app): St,
+    own: Own,
+    Path(id): Path<i64>,
+    Json(req): Json<KeyName>,
+) -> Result<Json<Value>> {
+    own.full()?;
+    blocking(&app, move |app| {
+        let name = crate::auth::factors::key_name(&req.name)?;
+        Ok(Json(json!(app.auth.rename_key(own.user.id, id, &name)?)))
+    })
+    .await
+}
+
+pub(crate) async fn key_delete(
+    State(app): St,
+    own: Own,
+    Path(id): Path<i64>,
+) -> Result<StatusCode> {
+    own.full()?;
+    blocking(&app, move |app| {
+        let name = app.auth.delete_key(&own.user, id)?;
+        app.auth.audit(
+            &own.user.name,
+            "two-step off",
+            &own.user.name,
+            &format!("security key {name}"),
+        );
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }

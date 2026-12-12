@@ -546,3 +546,148 @@ fn two_step_the_cli_logs_in_with_a_code_or_a_token() {
     let (ok, out) = run(&["status"], "", None);
     assert!(ok && out.contains("admin"), "{out}");
 }
+
+/// A data attribute of a page, its HTML escapes undone.
+fn attr(page: &str, name: &str) -> String {
+    page.split(&format!("{name}=\""))
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap_or_else(|| panic!("no {name}: {page}"))
+        .replace("&#34;", "\"")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
+}
+
+impl Signing<'_> {
+    /// A security key's answer posted as the page's script does: the
+    /// answer.
+    fn key(&self, csrf: &str, body: &Value) -> Response {
+        self.c
+            .post(format!("{}/login/second/key", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .header("x-csrf-token", csrf)
+            .json(body)
+            .send()
+            .unwrap()
+    }
+}
+
+/// Security keys, with a key in software: none without console_url (the
+/// keys' relying party); registered from a console session (the first
+/// second step makes the recovery codes), renamed, the same key not
+/// twice; at the console the second step takes the key's answer to the
+/// page's challenge, once and from the console's origin alone; a user
+/// the policy asks registers one at the enrolment; the policy keeps the
+/// last one; removed, the recovery codes go with it.
+#[test]
+fn two_step_security_keys_register_and_sign_in() {
+    use pkgpod_server::mfa::soft_key::SoftKey;
+    use reqwest::Method;
+    let s = Server::start();
+    s.add_user("kim", &[]);
+    let me = Session::of(&s, "kim", "kim-password");
+    let options = "/api/v1/me/keys/options";
+    let (st, v) = me.call(Method::POST, options, Value::Null);
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("console_url"), "{v}");
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let origin = s.api.trim_end_matches('/').to_string();
+    let key = SoftKey::new(5);
+    let (st, o) = me.call(Method::POST, options, Value::Null);
+    assert_eq!((st, &o["rp"]["id"]), (200, &json!("127.0.0.1")), "{o}");
+    let mut body = key.register(&o, &origin);
+    body["name"] = json!("Blue key");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body.clone());
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["recovery_codes"].as_array().unwrap().len(), 10, "{v}");
+    let id = v["key"]["id"].as_i64().unwrap();
+    // The challenge is spent; the key is registered once.
+    let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
+    assert_eq!(st, 400, "{v}");
+    let (_, o) = me.call(Method::POST, options, Value::Null);
+    assert_eq!(o["excludeCredentials"][0]["id"], key.id(), "{o}");
+    let mut again = key.register(&o, &origin);
+    again["name"] = json!("Again");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/keys", again);
+    assert_eq!(st, 409, "{v}");
+    let path = format!("/api/v1/me/keys/{id}");
+    let (st, v) = me.call(Method::PATCH, &path, json!({"name": "Red key"}));
+    assert_eq!((st, &v["name"]), (200, &json!("Red key")), "{v}");
+    let (_, v) = me.call(Method::GET, "/api/v1/me/two-step", Value::Null);
+    assert_eq!(
+        (&v["app"], &v["keys"][0]["name"]),
+        (&json!(false), &json!("Red key"))
+    );
+    assert!(v["keys"][0]["used"].is_null(), "{v}");
+
+    // The console asks for the key, not for an app's code.
+    let (b, to, _) = Signing::start(&s, "kim", "kim-password", "/account");
+    let (st, page) = b.get(&to);
+    assert_eq!(st, 200);
+    assert!(page.contains("Use a security key"), "{page}");
+    assert!(!page.contains("Code from your authenticator app"), "{page}");
+    let opts: Value = serde_json::from_str(&attr(&page, "data-key-sign-in")).unwrap();
+    let csrf = attr(&page, "data-csrf");
+    let mut answer = key.assert(&opts, &origin);
+    answer["next"] = json!("/account");
+    let r = b.key("not-the-token", &answer);
+    assert_eq!(r.status().as_u16(), 403);
+    let r = b.key(&csrf, &answer);
+    assert_eq!(r.status().as_u16(), 200);
+    let (_, attrs) = set_cookie(&r, "pkgpod_session").expect("the cookie again");
+    assert!(attrs.contains("Max-Age=43200"), "{attrs}");
+    assert_eq!(r.json::<Value>().unwrap()["go"], "/account");
+    let (st, _) = b.get("/account");
+    assert_eq!(st, 200, "a full session");
+    let logins = audited_rows(&s, "kim", "login");
+    assert!(
+        logins.iter().any(|d| d == "console, webauthn"),
+        "{logins:?}"
+    );
+    let (_, v) = me.call(Method::GET, "/api/v1/me/two-step", Value::Null);
+    assert!(v["keys"][0]["used"].is_i64(), "{v}");
+    // Another site's answer is refused, and spends the challenge.
+    let (b, to, _) = Signing::start(&s, "kim", "kim-password", "");
+    let (_, page) = b.get(&to);
+    let opts: Value = serde_json::from_str(&attr(&page, "data-key-sign-in")).unwrap();
+    let csrf = attr(&page, "data-csrf");
+    let r = b.key(&csrf, &key.assert(&opts, "https://elsewhere.example"));
+    assert_eq!(r.status().as_u16(), 400);
+    let r = b.key(&csrf, &key.assert(&opts, &origin));
+    assert_eq!(r.status().as_u16(), 400, "spent");
+    let (st, _) = b.get("/account");
+    assert_eq!(st, 303, "not signed in");
+
+    // The policy: one with no second step registers a key at the
+    // enrolment, which then is a full session.
+    s.add_user("lee", &[]);
+    s.pkgpod("settings --two-factor everyone");
+    let (b, to, _) = Signing::start(&s, "lee", "lee-password", "");
+    let (_, page) = b.get(&to);
+    assert!(page.contains("Use a security key instead"), "{page}");
+    let csrf = attr(&page, "data-csrf");
+    let (st, o) = b.api(Method::POST, options, &csrf, json!({}));
+    assert_eq!(st, 200, "{o}");
+    let mut body = SoftKey::new(6).register(&o, &origin);
+    body["name"] = json!("Green key");
+    let (st, v) = b.api(Method::POST, "/api/v1/me/keys", &csrf, body);
+    assert_eq!(st, 201, "{v}");
+    let (st, _) = b.get("/account");
+    assert_eq!(st, 200, "a full session");
+    // The last key stays while the policy asks for one.
+    let (st, v) = me.call(Method::DELETE, &path, Value::Null);
+    assert_eq!(st, 403, "{v}");
+    s.pkgpod("settings --two-factor off");
+    let (st, v) = me.call(Method::DELETE, &path, Value::Null);
+    assert_eq!(st, 204, "{v}");
+    let (_, v) = me.call(Method::GET, "/api/v1/me/two-step", Value::Null);
+    assert_eq!((&v["keys"], &v["recovery_codes"]), (&json!([]), &json!(0)));
+    assert_eq!(
+        audited_rows(&s, "kim", "two-step off"),
+        ["security key Red key"]
+    );
+}

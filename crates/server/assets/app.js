@@ -1568,3 +1568,142 @@
     });
   });
 })();
+
+// == lane a (P10b): security keys at the second step of signing in and
+// at its enrolment (navigator.credentials). The server's options come
+// in a data attribute or from the API, binary values in base64url; the
+// browser's answer goes back the same way, with the session's CSRF
+// token. A challenge answered is spent: after a refusal the button
+// reloads the page for a new one.
+(function () {
+  function b64u(buf) {
+    var s = "";
+    new Uint8Array(buf).forEach(function (b) { s += String.fromCharCode(b); });
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function unb64u(s) {
+    var t = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+    var out = new Uint8Array(t.length);
+    for (var i = 0; i < t.length; i++) out[i] = t.charCodeAt(i);
+    return out.buffer;
+  }
+  function ids(list) {
+    return (list || []).map(function (d) { return Object.assign({}, d, { id: unb64u(d.id) }); });
+  }
+  function creation(o) {
+    var P = window.PublicKeyCredential;
+    if (P && P.parseCreationOptionsFromJSON) return P.parseCreationOptionsFromJSON(o);
+    return Object.assign({}, o, {
+      challenge: unb64u(o.challenge),
+      user: Object.assign({}, o.user, { id: unb64u(o.user.id) }),
+      excludeCredentials: ids(o.excludeCredentials),
+    });
+  }
+  function request(o) {
+    var P = window.PublicKeyCredential;
+    if (P && P.parseRequestOptionsFromJSON) return P.parseRequestOptionsFromJSON(o);
+    return Object.assign({}, o, {
+      challenge: unb64u(o.challenge),
+      allowCredentials: ids(o.allowCredentials),
+    });
+  }
+  function send(url, csrf, body) {
+    return fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      body: JSON.stringify(body),
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (v) {
+        if (!r.ok) {
+          var e = new Error(v.error || "The server refused the security key.");
+          e.sent = true;
+          throw e;
+        }
+        return v;
+      });
+    });
+  }
+  function refused(btn, e) {
+    var p = btn.parentElement.querySelector(".key-error");
+    if (e && e.name === "NotAllowedError") {
+      p.textContent = "The security key was not used. Try again.";
+    } else {
+      p.textContent = (e && e.message) || "The security key did not answer.";
+    }
+    p.hidden = false;
+    btn.disabled = false;
+    if (e && e.sent) {
+      btn.textContent = "Try again";
+      btn.setAttribute("data-reload", "");
+    }
+  }
+  function codes(box, list, go) {
+    var h = document.createElement("h1");
+    h.textContent = "Save your recovery codes";
+    var p = document.createElement("p");
+    p.className = "sentence";
+    p.textContent = "Two-step sign-in is on. If you lose your authenticator app or security key, each of these codes signs you in once. Keep them somewhere safe: they are not shown again.";
+    var ul = document.createElement("ul");
+    ul.className = "recovery-codes mono";
+    list.forEach(function (c) {
+      var li = document.createElement("li");
+      li.textContent = c;
+      ul.appendChild(li);
+    });
+    var a = document.createElement("a");
+    a.className = "btn primary";
+    a.href = go;
+    a.textContent = "Continue";
+    var brand = box.querySelector(".brand");
+    box.replaceChildren(brand, h, p, ul, a);
+  }
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target.closest && ev.target.closest("[data-key-sign-in], [data-key-enrol]");
+    if (!btn) return;
+    if (btn.hasAttribute("data-reload")) {
+      location.reload();
+      return;
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      refused(btn, new Error("This browser cannot use security keys."));
+      return;
+    }
+    var csrf = btn.getAttribute("data-csrf");
+    var next = btn.getAttribute("data-next") || "";
+    btn.disabled = true;
+    if (btn.hasAttribute("data-key-sign-in")) {
+      var o = JSON.parse(btn.getAttribute("data-key-sign-in"));
+      navigator.credentials.get({ publicKey: request(o) }).then(function (c) {
+        return send("/login/second/key", csrf, {
+          credential_id: b64u(c.rawId),
+          client_data_json: b64u(c.response.clientDataJSON),
+          authenticator_data: b64u(c.response.authenticatorData),
+          signature: b64u(c.response.signature),
+          next: next,
+        });
+      }).then(function (v) {
+        location.assign(v.go || "/");
+      }).catch(function (e) { refused(btn, e); });
+      return;
+    }
+    var box = btn.closest(".two-step");
+    var name = box.querySelector(".key-name");
+    send("/api/v1/me/keys/options", csrf, {}).then(function (o) {
+      return navigator.credentials.create({ publicKey: creation(o) });
+    }).then(function (c) {
+      return send("/api/v1/me/keys", csrf, {
+        name: (name && name.value) || "Security key",
+        client_data_json: b64u(c.response.clientDataJSON),
+        attestation_object: b64u(c.response.attestationObject),
+      });
+    }).then(function (v) {
+      if (v.recovery_codes && v.recovery_codes.length) codes(box, v.recovery_codes, next || "/");
+      else location.assign(next || "/");
+    }).catch(function (e) {
+      // A key not registered spent no challenge the next one needs.
+      if (e) e.sent = false;
+      refused(btn, e);
+    });
+  });
+})();

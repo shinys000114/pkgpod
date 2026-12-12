@@ -1071,6 +1071,12 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/me/recovery-codes",
             post(two_step::recovery_codes_new),
         )
+        .route("/api/v1/me/keys/options", post(two_step::keys_options))
+        .route("/api/v1/me/keys", post(two_step::key_add))
+        .route(
+            "/api/v1/me/keys/{id}",
+            axum::routing::patch(two_step::key_rename).delete(two_step::key_delete),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

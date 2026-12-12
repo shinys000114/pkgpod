@@ -2329,6 +2329,10 @@ fn schemas() -> Value {
         ("TotpEnrolment", lane_a_totp_enrolment()),
         ("Code", lane_a_code()),
         ("RecoveryCodes", lane_a_recovery_codes()),
+        ("SecurityKey", lane_a_key()),
+        ("KeyAdd", lane_a_key_add()),
+        ("KeyName", lane_a_key_name()),
+        ("KeyAdded", lane_a_key_added()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2968,6 +2972,16 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/me/recovery-codes", "recovery_codes_new", "New recovery codes {code}, with a current code or a recovery code: the old ones stop working. Only while two-step sign-in is on (409 otherwise).")
             .body("Code")
             .reply(200, "The new codes, shown once.", sref("RecoveryCodes")),
+        op("post", "/api/v1/me/keys/options", "keys_options", "Options for navigator.credentials.create() to register a security key (binary values in base64url, as PublicKeyCredential.parseCreationOptionsFromJSON takes them); the challenge is kept on the session. Refused (409) without console_url, the keys' relying party. From a console session, or one that may only turn two-step sign-in on.")
+            .reply(200, "The options.", any("PublicKeyCredentialCreationOptions in JSON.")),
+        op("post", "/api/v1/me/keys", "key_add", "Register a security key {name, client_data_json, attestation_object} (base64url) answering the session's challenge (taken, matched or not); a key registered already is refused (409). The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one.")
+            .body("KeyAdd")
+            .reply(201, "The key, and the recovery codes made (none when another second step was on already).", sref("KeyAdded")),
+        op("patch", "/api/v1/me/keys/{id}", "key_rename", "Rename one's own security key {name}.")
+            .body("KeyName")
+            .reply(200, "The key.", sref("SecurityKey")),
+        op("delete", "/api/v1/me/keys/{id}", "key_delete", "Remove one's own security key. With the last second step the recovery codes go too; refused (403) while the server's two_factor asks one of the user and nothing else is on.")
+            .empty(204, "Removed."),
     ]
 }
 
@@ -3352,19 +3366,7 @@ fn lane_a_two_step() -> Value {
         "",
         vec![
             ("app", text_bool("An authenticator app is on.")),
-            (
-                "keys",
-                array(object(
-                    "A security key.",
-                    vec![
-                        ("id", integer()),
-                        ("name", string()),
-                        ("created", integer()),
-                        ("used", nullable("integer", "When it last signed in.")),
-                    ],
-                    &["id", "name", "created", "used"],
-                )),
-            ),
+            ("keys", array(sref("SecurityKey"))),
             ("recovery_codes", text_int("Recovery codes not used yet.")),
             (
                 "required",
@@ -3411,6 +3413,62 @@ fn lane_a_recovery_codes() -> Value {
             text_strings("Each signs in once in place of a code; only their hashes are kept."),
         )],
         &["recovery_codes"],
+    )
+}
+
+/// A security key (lane a, P10b).
+fn lane_a_key() -> Value {
+    object(
+        "A security key.",
+        vec![
+            ("id", integer()),
+            ("name", string()),
+            ("created", integer()),
+            ("used", nullable("integer", "When it last signed in.")),
+        ],
+        &["id", "name", "created", "used"],
+    )
+}
+
+/// A security key registered (lane a, P10b).
+fn lane_a_key_add() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "name",
+                text("What to call it (one line, 64 characters at most)."),
+            ),
+            (
+                "client_data_json",
+                text("response.clientDataJSON, base64url."),
+            ),
+            (
+                "attestation_object",
+                text("response.attestationObject, base64url."),
+            ),
+        ],
+        &["name", "client_data_json", "attestation_object"],
+    )
+}
+
+/// A security key's new name (lane a, P10b).
+fn lane_a_key_name() -> Value {
+    object("", vec![("name", string())], &["name"])
+}
+
+/// A security key just registered (lane a, P10b).
+fn lane_a_key_added() -> Value {
+    object(
+        "",
+        vec![
+            ("key", sref("SecurityKey")),
+            (
+                "recovery_codes",
+                text_strings("Made with the first second step, shown once; else none."),
+            ),
+        ],
+        &["key", "recovery_codes"],
     )
 }
 
@@ -3621,6 +3679,7 @@ mod tests {
                                 | "hook_retry"
                                 // Lane a (P10b).
                                 | "totp_begin"
+                                | "keys_options"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

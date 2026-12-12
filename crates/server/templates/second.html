@@ -6,7 +6,7 @@
   <span class="brand"><span class="logo">p</span>pkgpod</span>
 {% if mode == "codes" %}
   <h1>Save your recovery codes</h1>
-  <p class="sentence">Two-step sign-in is on. If you lose your authenticator app, each of these codes signs you in once. Keep them somewhere safe: they are not shown again.</p>
+  <p class="sentence">Two-step sign-in is on. If you lose your authenticator app or security key, each of these codes signs you in once. Keep them somewhere safe: they are not shown again.</p>
   <ul class="recovery-codes mono">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
   <a class="btn primary" href="{{ go }}">Continue</a>
 {% else if mode == "enrol" %}
@@ -22,15 +22,33 @@
     <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
     <button type="submit">Turn on</button>
   </form>
+  {% if key_enrol %}
+  <details class="other-way">
+    <summary>Use a security key instead</summary>
+    <div class="key-way">
+      <label class="field"><span>Name of the security key</span><input class="key-name" value="Security key" maxlength="64"></label>
+      <button type="button" data-key-enrol data-csrf="{{ csrf }}" data-next="{{ go }}">Register a security key</button>
+      <p class="error key-error" hidden></p>
+    </div>
+  </details>
+  {% endif %}
 {% else %}
   <h1>Two-step sign-in</h1>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+  {% if !key_options.is_empty() %}
+  <div class="key-way">
+    <button type="button" data-key-sign-in="{{ key_options }}" data-csrf="{{ csrf }}" data-next="{{ next }}">Use a security key</button>
+    <p class="error key-error" hidden></p>
+  </div>
+  {% endif %}
+  {% if app %}
   <form method="post" action="/login/second">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
     <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
     <button type="submit">Sign in</button>
   </form>
+  {% endif %}
   <details class="other-way">
     <summary>Use a recovery code</summary>
     <form method="post" action="/login/second">

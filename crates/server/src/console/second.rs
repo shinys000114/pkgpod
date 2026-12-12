@@ -40,6 +40,14 @@ pub(crate) struct SecondPage {
     pub(crate) go: String,
     /// The session is signing in (not a full one).
     pub(crate) signing_in: bool,
+    /// The second step: the options of `navigator.credentials.get()`
+    /// (JSON) for the user's security keys; empty without one.
+    pub(crate) key_options: String,
+    /// The enrolment: a security key may be registered (`console_url`
+    /// is set).
+    pub(crate) key_enrol: bool,
+    /// The second step: an authenticator app is on (its code is asked).
+    pub(crate) app: bool,
 }
 
 impl SecondPage {
@@ -57,6 +65,9 @@ impl SecondPage {
             codes: Vec::new(),
             go: onward(next),
             signing_in: true,
+            key_options: String::new(),
+            key_enrol: false,
+            app: true,
         }
     }
 }
@@ -103,17 +114,16 @@ async fn session_of(app: &Arc<App>, h: &HeaderMap) -> Option<(String, User, Stri
     Some((sid, u, csrf, state))
 }
 
-/// The page for a session in `state` of `u`: the code asked for, or
-/// an authenticator app to set up; `error` said on it.
+/// The page for a session (`sid`) in `state` of `u`: the code asked
+/// for (or a security key, a new challenge kept for it), or an
+/// authenticator app (or a security key) to set up; `error` said on it.
 async fn page_for(
     app: &Arc<App>,
-    u: &User,
-    csrf: &str,
-    state: SessionState,
+    (sid, u, csrf, state): (&str, &User, &str, SessionState),
     next: &str,
     error: Option<String>,
 ) -> Response {
-    let (app2, u2) = (app.clone(), u.clone());
+    let (app2, u2, sid2) = (app.clone(), u.clone(), sid.to_string());
     let read = tokio::task::spawn_blocking(move || -> Result<_> {
         let on = app2.auth.two_step_on(u2.id)?;
         let required = app2.auth.policy_covers(&u2)?;
@@ -121,10 +131,19 @@ async fn page_for(
             (SessionState::Pending, _) | (SessionState::Full, true) => None,
             _ => Some(app2.totp_enrolment(&u2, false)?),
         };
-        Ok((on, required, enrol))
+        let keys = match enrol {
+            None if state == SessionState::Pending => app2
+                .key_request(&u2, &sid2)?
+                .map(|o| o.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let key_enrol = enrol.is_some() && app2.relying_party().is_ok();
+        let app = app2.auth.two_step(&u2)?.app;
+        Ok((on, required, enrol, keys, key_enrol, app))
     })
     .await;
-    let (on, required, enrol) = match read {
+    let (on, required, enrol, keys, key_enrol, app) = match read {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return page_err(shell(csrf), e),
         Err(e) => return page_err(shell(csrf), e.into()),
@@ -145,13 +164,16 @@ async fn page_for(
     p.required = required;
     p.error = error;
     p.signing_in = state != SessionState::Full;
+    p.key_options = keys;
+    p.key_enrol = key_enrol;
+    p.app = app;
     render(&p)
 }
 
 pub(crate) async fn second_page(State(app): St, h: HeaderMap, Query(q): Query<NextQ>) -> Response {
     let next = next_of(&q.next);
     match session_of(&app, &h).await {
-        Some((_, u, csrf, state)) => page_for(&app, &u, &csrf, state, &next, None).await,
+        Some((sid, u, csrf, state)) => page_for(&app, (&sid, &u, &csrf, state), &next, None).await,
         None => to_login(&next),
     }
 }
@@ -222,7 +244,7 @@ pub(crate) async fn second(
         Err(e) => return e.into_response(),
     };
     let next = next_of(&f.next);
-    let again = |e: String| page_for(&app, &u, &csrf, state, &next, Some(e));
+    let again = |e: String| page_for(&app, (&sid, &u, &csrf, state), &next, Some(e));
     if f.csrf != csrf {
         return again("The form expired; try again.".into()).await;
     }
@@ -291,5 +313,46 @@ pub(crate) async fn second(
                 to
             }
         }
+    }
+}
+
+/// A security key's answer at the second step (sent by the page's
+/// script, JSON, with the session's CSRF token in X-CSRF-Token): checked
+/// against the challenge the page was given (taken, matched or not) and
+/// the user's keys; the session is then a full one, and the answer says
+/// where to go (`{go}`). A refusal is the API's error envelope.
+pub(crate) async fn second_key(
+    State(app): St,
+    h: HeaderMap,
+    Json(a): Json<api::two_step::Assertion>,
+) -> Response {
+    let Some((sid, u, csrf, state)) = session_of(&app, &h).await else {
+        return Error::Unauthorized.into_response();
+    };
+    let sent = h.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    if sent != Some(csrf.as_str()) {
+        return Error::Forbidden("missing or wrong X-CSRF-Token; reload the page".into())
+            .into_response();
+    }
+    if state != SessionState::Pending {
+        return Error::Conflict("this session asks for no security key: reload the page".into())
+            .into_response();
+    }
+    let next = next_of(&a.next);
+    let (app2, u2, s2) = (app.clone(), u.clone(), sid.clone());
+    let r = tokio::task::spawn_blocking(move || -> Result<bool> {
+        app2.key_assert(&u2, &s2, &a)?;
+        app2.auth.finish_session(&s2, "webauthn")
+    })
+    .await
+    .map_err(Error::from)
+    .and_then(|r| r);
+    match r {
+        Ok(true) => {
+            let to = Json(serde_json::json!({"go": onward(&next)})).into_response();
+            signed_in(&app, &h, &sid, &u, "webauthn", to)
+        }
+        Ok(false) => Error::Unauthorized.into_response(),
+        Err(e) => e.into_response(),
     }
 }

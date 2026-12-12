@@ -1212,6 +1212,28 @@ fn openapi_describes_what_the_api_sends() {
     let code = json!({"code": phone.code()});
     let (st, v) = a.check(own("delete", "/api/v1/me/totp").json(&code));
     assert_eq!(st, 204, "{v}");
+    // Security keys, with a key in software, for the console's address.
+    let api = json!({"console_url": s.api});
+    a.ok("patch", "/api/v1/settings", Some(api), 200);
+    let (st, o) = a.check(own("post", "/api/v1/me/keys/options"));
+    assert_eq!(st, 200, "{o}");
+    let key = pkgpod_server::mfa::soft_key::SoftKey::new(1);
+    let mut body = key.register(&o, &s.api);
+    body["name"] = json!("Blue key");
+    let (st, v) = a.check(own("post", "/api/v1/me/keys").json(&body));
+    assert_eq!((st, &v["key"]["name"]), (201, &json!("Blue key")), "{v}");
+    let k = format!("/api/v1/me/keys/{}", v["key"]["id"]);
+    let named = json!({"name": "Red key"});
+    let (st, v) = a.check(own("patch", &k).json(&named));
+    assert_eq!((st, &v["name"]), (200, &json!("Red key")), "{v}");
+    let (st, _) = a.check(own("delete", &k));
+    assert_eq!(st, 204);
+    a.ok(
+        "patch",
+        "/api/v1/settings",
+        Some(json!({"console_url": ""})),
+        200,
+    );
 
     // Every route was called.
     if tools {

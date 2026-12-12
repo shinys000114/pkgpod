@@ -199,6 +199,10 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/me/totp", Change),
     ("POST", "/api/v1/me/totp/confirm", Change),
     ("POST", "/api/v1/me/recovery-codes", Change),
+    ("POST", "/api/v1/me/keys/options", Change),
+    ("POST", "/api/v1/me/keys", Change),
+    ("PATCH", "/api/v1/me/keys/{id}", Change),
+    ("DELETE", "/api/v1/me/keys/{id}", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's
@@ -286,6 +290,7 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/backup", Change),
     // Lane a (P10b): the second step of signing in; a session made full.
     ("/login/second", Change),
+    ("/login/second/key", Change),
 ];
 
 /// What makes a repository's settings destroy.

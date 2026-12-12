@@ -236,6 +236,217 @@ impl Auth {
     }
 }
 
+/// The longest name of a security key.
+const KEY_NAME_MAX: usize = 64;
+
+/// A security key's name as given: trimmed, not empty, not too long.
+pub fn key_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err(Error::field("name", "give the security key a name"));
+    }
+    if n.chars().count() > KEY_NAME_MAX || n.chars().any(char::is_control) {
+        return Err(Error::field(
+            "name",
+            format!("a security key's name is one line of at most {KEY_NAME_MAX} characters"),
+        ));
+    }
+    Ok(n.to_string())
+}
+
+/// A security key of a user as stored, to check an assertion with.
+pub struct StoredKey {
+    pub id: i64,
+    pub public_key: Vec<u8>,
+    pub alg: i64,
+    pub sign_count: u32,
+}
+
+impl Auth {
+    /// Keeps `challenge` on session `sid` (its cookie value): the one a
+    /// security key answers next there.
+    pub fn set_challenge(&self, sid: &str, challenge: &str) -> Result<()> {
+        self.db.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET challenge = ?1 WHERE hash = ?2",
+                params![challenge, super::sha(sid)],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The challenge kept on session `sid`, taken: checked once, whether
+    /// the answer matches or not.
+    pub fn take_challenge(&self, sid: &str) -> Result<Option<String>> {
+        let h = super::sha(sid);
+        Ok(self.db.write(|tx| {
+            let ch: Option<String> = tx
+                .query_row(
+                    "SELECT challenge FROM sessions WHERE hash = ?1",
+                    [&h],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            tx.execute("UPDATE sessions SET challenge = NULL WHERE hash = ?1", [&h])?;
+            Ok::<_, rusqlite::Error>(ch)
+        })?)
+    }
+
+    /// The credential IDs of the security keys of user `user` (its id).
+    pub fn key_credentials(&self, user: i64) -> Result<Vec<Vec<u8>>> {
+        Ok(self.db.read(|c| {
+            let mut st =
+                c.prepare("SELECT credential FROM webauthn_keys WHERE user = ?1 ORDER BY id")?;
+            st.query_map([user], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
+    }
+
+    /// Keeps a security key just registered for user `user` (its id),
+    /// named `name`; refused when the key is registered already (by
+    /// anyone). The key, and whether it is the user's first second step
+    /// (its recovery codes are then to be made).
+    pub fn add_key(
+        &self,
+        user: i64,
+        name: &str,
+        key: &crate::mfa::webauthn::NewKey,
+    ) -> Result<(KeyInfo, bool)> {
+        let t = now();
+        let r = self.db.write(|tx| {
+            let there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM webauthn_keys WHERE credential = ?1)",
+                [&key.credential],
+                |r| r.get(0),
+            )?;
+            if there {
+                return Ok(None);
+            }
+            let first: bool = tx.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM user_totp WHERE user = ?1 AND confirmed IS NOT NULL)
+                     AND NOT EXISTS (SELECT 1 FROM webauthn_keys WHERE user = ?1)",
+                [user],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO webauthn_keys (user, name, credential, public_key, alg, sign_count, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    user,
+                    name,
+                    key.credential,
+                    key.public_key,
+                    key.alg,
+                    key.sign_count,
+                    t
+                ],
+            )?;
+            Ok::<_, rusqlite::Error>(Some((tx.last_insert_rowid(), first)))
+        })?;
+        let Some((id, first)) = r else {
+            return Err(Error::Conflict(
+                "this security key is registered already".into(),
+            ));
+        };
+        let info = KeyInfo {
+            id,
+            name: name.to_string(),
+            created: t,
+            used: None,
+        };
+        Ok((info, first))
+    }
+
+    /// The security key of user `user` (its id) with credential ID
+    /// `credential`, if it is the user's.
+    pub fn key_of(&self, user: i64, credential: &[u8]) -> Result<Option<StoredKey>> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT id, public_key, alg, sign_count FROM webauthn_keys
+                 WHERE user = ?1 AND credential = ?2",
+                params![user, credential],
+                |r| {
+                    Ok(StoredKey {
+                        id: r.get(0)?,
+                        public_key: r.get(1)?,
+                        alg: r.get(2)?,
+                        sign_count: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+        })?)
+    }
+
+    /// Notes that key `id` signed in, its counter now `count`.
+    pub fn key_used(&self, id: i64, count: u32) -> Result<()> {
+        self.db.write(|tx| {
+            tx.execute(
+                "UPDATE webauthn_keys SET sign_count = ?1, used = ?2 WHERE id = ?3",
+                params![count, now(), id],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Names key `id` of user `user` (its id) `name`.
+    pub fn rename_key(&self, user: i64, id: i64, name: &str) -> Result<KeyInfo> {
+        let k = self.db.write(|tx| {
+            tx.query_row(
+                "UPDATE webauthn_keys SET name = ?1 WHERE id = ?2 AND user = ?3
+                 RETURNING id, name, created, used",
+                params![name, id, user],
+                |r| {
+                    Ok(KeyInfo {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        created: r.get(2)?,
+                        used: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+        })?;
+        k.ok_or_else(|| Error::NotFound(format!("you have no security key {id}")))
+    }
+
+    /// Removes key `id` of `user`: its name. With the last second step,
+    /// the recovery codes go too; refused for the last while the
+    /// server's `two_factor` asks one of the user.
+    pub fn delete_key(&self, user: &User, id: i64) -> Result<String> {
+        let (name, others): (Option<String>, bool) = self.db.read(|c| {
+            let name = c
+                .query_row(
+                    "SELECT name FROM webauthn_keys WHERE id = ?1 AND user = ?2",
+                    params![id, user.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let others: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user = ?1 AND confirmed IS NOT NULL)
+                     OR EXISTS (SELECT 1 FROM webauthn_keys WHERE user = ?1 AND id != ?2)",
+                params![user.id, id],
+                |r| r.get(0),
+            )?;
+            Ok::<_, rusqlite::Error>((name, others))
+        })?;
+        let name = name.ok_or_else(|| Error::NotFound(format!("you have no security key {id}")))?;
+        self.keep_a_step(user, others, "your last security key")?;
+        self.db.write(|tx| {
+            tx.execute(
+                "DELETE FROM webauthn_keys WHERE id = ?1 AND user = ?2",
+                params![id, user.id],
+            )?;
+            if !others {
+                tx.execute("DELETE FROM recovery_codes WHERE user = ?1", [user.id])?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })?;
+        Ok(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
