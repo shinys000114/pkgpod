@@ -122,6 +122,11 @@ fn console_signin_tab() {
     assert!(!asked.contains("data-typed"), "{asked}");
     let said = boss.send("/c/signin/corp/delete", &[("confirm_id", &id)]);
     assert!(said.contains("Removed corp."), "{said}");
+    // A person's delete offers the Lock out plan instead.
+    let asked = boss.send("/c/users/carol/delete", &[]);
+    assert!(console_confirm_id(&asked).is_some(), "{asked}");
+    let lock = "<a class=\"btn\" href=\"/people/carol/offboard\">Lock out instead</a>";
+    assert!(asked.contains(lock), "{asked}");
 
     // An LDAP directory: by a name pattern, then by a service account's
     // search (its password the secret).

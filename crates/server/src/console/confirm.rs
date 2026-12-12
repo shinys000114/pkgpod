@@ -35,6 +35,8 @@ pub struct Instead {
     pub label: String,
     pub post: String,
     pub vals: String,
+    /// A page to go to instead of a change to post (empty: post).
+    pub href: String,
 }
 
 #[derive(Template)]
@@ -168,15 +170,20 @@ fn words(path: &str, label: &str) -> (String, String, String, Option<Instead>) {
         ["c", "users", user, "delete"] => {
             title = format!("Delete {user}?");
             never = ". What they did stays in the audit log.".into();
-            // 10b's Lock out (the account turned off), which Let back in
-            // undoes; the People screen may name its own.
+            // Lock out is the offboard plan (answer 5 of 10c): its page
+            // says what goes and applies it.
             instead = Some(Instead {
                 line: format!(
-                    "To stop {user} signing in and keep the rest, lock them out instead."
+                    "To stop {user} signing in and keep that they had an account, lock them \
+                     out instead."
                 ),
                 label: "Lock out instead".into(),
-                post: path.trim_end_matches("/delete").to_string(),
-                vals: json!({"disabled": "true"}).to_string(),
+                post: String::new(),
+                vals: String::new(),
+                href: format!(
+                    "/people/{}/offboard",
+                    pkgpod_base::percent::percent_encode(user)
+                ),
             });
         }
         ["c", "teams", team, "delete"] => title = format!("Delete {team}?"),
@@ -190,6 +197,7 @@ fn words(path: &str, label: &str) -> (String, String, String, Option<Instead>) {
                 label: "Turn off instead".into(),
                 post: path.trim_end_matches("/delete").to_string(),
                 vals: json!({"enabled": "false"}).to_string(),
+                href: String::new(),
             });
         }
         _ => {}
