@@ -304,42 +304,37 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// What `token_idle_days` at `days` would revoke, printed: for
-/// `pkgpod settings --token-idle-days N` to show before it sets it
-/// (as for two_factor).
+/// What `token_idle_days` at `days` would revoke, printed on stderr
+/// (stdout keeps the command's own answer): for `pkgpod settings
+/// --token-idle-days N` to show before it sets it (as for two_factor).
 pub(crate) fn idle_preview(c: &Client, days: i64) -> Result<usize, CliError> {
     let v = c.get(&format!("/api/v1/settings/token-idle-preview?days={days}"))?;
     let list = v["tokens"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
-        println!("token_idle_days {days} would revoke no token now");
+        eprintln!("token_idle_days {days} would revoke no token now");
         return Ok(0);
     }
-    println!(
+    eprintln!(
         "token_idle_days {days} would have the daily cleanup revoke {} token(s) unused for {days} days:",
         list.len()
     );
-    let mut rows = vec![vec![
-        "ID".into(),
-        "USER".into(),
-        "NAME".into(),
-        "KIND".into(),
-        "LAST USED".into(),
-        "FROM".into(),
-    ]];
     for t in &list {
-        rows.push(vec![
+        let used = match t["used"].as_i64() {
+            Some(u) => format!("last used {}", when(Some(u))),
+            None => format!("never used (made {})", when(t["created"].as_i64())),
+        };
+        let from = match s(&t["used_addr"]) {
+            a if a.is_empty() => String::new(),
+            a => format!(" from {a}"),
+        };
+        eprintln!(
+            "  {} {} {} ({}), {used}{from}",
             s(&t["id"]),
             s(&t["user"]),
             s(&t["name"]),
-            s(&t["kind"]),
-            match t["used"].as_i64() {
-                Some(u) => when(Some(u)),
-                None => format!("never (made {})", when(t["created"].as_i64())),
-            },
-            s(&t["used_addr"]),
-        ]);
+            s(&t["kind"])
+        );
     }
-    table(rows);
     Ok(list.len())
 }
 
