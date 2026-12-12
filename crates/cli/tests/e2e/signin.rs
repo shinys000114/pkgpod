@@ -802,7 +802,8 @@ fn console_form(s: &Server, user: &str, pw: &str) -> (u16, String, Option<String
 /// POST /api/v1/login, made at their first sign-in with auto_signup and
 /// put in teams by the groups; the two_factor policy asks a second
 /// step. A password sent with Basic (API, serving listener) never
-/// reaches the directory: an LDAP user is asked for a token.
+/// reaches the directory: an LDAP user is refused as a name no user
+/// has is.
 #[test]
 fn signin_ldap_passwords() {
     let s = Server::start();
@@ -867,17 +868,19 @@ fn signin_ldap_passwords() {
         "{ids}"
     );
 
-    // Basic of an LDAP user: a token is asked for, the directory not.
+    // Basic of an LDAP user: answered as Basic of a name no user has
+    // (lane s, P10c: it does not tell the one from the other), the
+    // directory not asked.
     let n = binds();
-    let said = "This account signs in in two steps or at a directory: use a token instead of the password.";
+    let fields = |body: &str| {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        (v["code"].clone(), v["error"].clone(), v["class"].clone())
+    };
     for at in [me.clone(), s.url("/web/a.txt")] {
         let (st, body) = basic(&at, "alice", "hello123");
-        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        assert_eq!(
-            (st, &v["code"], &v["error"]),
-            (401, &json!("token_required"), &json!(said)),
-            "{at}: {body}"
-        );
+        let (st2, nobody) = basic(&at, "nobody", "hello123");
+        assert_eq!((st, fields(&body)), (st2, fields(&nobody)), "{at}: {body}");
+        assert_eq!(st, 401, "{at}: {body}");
     }
     assert_eq!(binds(), n, "Basic reached the directory");
 

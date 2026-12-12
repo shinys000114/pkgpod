@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -52,25 +52,15 @@ pub fn ending(app: &App, user: &str, now: i64, until: i64) -> Vec<(String, Strin
         .unwrap_or_default()
 }
 
-/// When token `id` ends, for the CLI to warn of: its end, if it comes
-/// within [`SOON_DAYS`] of `now` and the token was made to last longer
-/// than that (one made for a day, as `pkgpod login --destroy` makes,
-/// is not warned of on every command).
-pub fn ends_soon(app: &App, id: i64, now: i64) -> Option<i64> {
+/// When a token made at `made` that `expires` ends, for the CLI to warn
+/// of: its end, if it comes within [`SOON_DAYS`] of `now` and the token
+/// was made to last longer than that (one made for a day, as `pkgpod
+/// login --destroy` makes, is not warned of on every command). Lane s
+/// (P10c): of what the request's token lookup read
+/// ([`crate::auth::Scope::made`]), with no read of its own.
+pub fn ends_soon(made: i64, expires: Option<i64>, now: i64) -> Option<i64> {
     let soon = SOON_DAYS * 86400;
-    let (created, expires): (i64, Option<i64>) = app
-        .db
-        .read(|c| {
-            c.query_row(
-                "SELECT created, expires FROM tokens
-                 WHERE id = ?1 AND kind IN ('user', 'login', 'master', 'host')",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-        })
-        .ok()??;
-    expires.filter(|e| *e > now && *e - now <= soon && *e - created > soon)
+    expires.filter(|e| *e > now && *e - now <= soon && *e - made > soon)
 }
 
 /// A token unused for a while, as `token_idle_days` revokes it.
@@ -302,6 +292,49 @@ mod tests {
         })
         .unwrap();
         (d, app)
+    }
+
+    /// Lane s (P10c): a token's end is told from what its lookup read:
+    /// within 7 days of it, of one made to last longer, not of one made
+    /// for a day, nor of a token past its end or ending later.
+    #[test]
+    fn a_tokens_end_is_told_from_its_lookup() {
+        let (_d, app) = app();
+        app.auth
+            .create_user("dev", "dev-password-1", false)
+            .unwrap();
+        let now = pkgpod_base::now();
+        let day = 86400;
+        let (token, info) = app
+            .auth
+            .create_token(
+                "dev",
+                "ci",
+                &[],
+                Role::Read,
+                Some(now + 3 * day),
+                TokenKind::User,
+            )
+            .unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE tokens SET created = ?1 WHERE id = ?2",
+                    params![now - 27 * day, info.id],
+                )
+            })
+            .unwrap();
+        let s = app.auth.token(&token).unwrap().scope.unwrap();
+        assert_eq!(s.made, Some(now - 27 * day));
+        assert_eq!(
+            ends_soon(s.made.unwrap(), s.expires, now),
+            Some(now + 3 * day)
+        );
+        // Made for a day; ending in 8 days; ended; never.
+        assert_eq!(ends_soon(now, Some(now + day), now), None);
+        assert_eq!(ends_soon(now - 30 * day, Some(now + 8 * day), now), None);
+        assert_eq!(ends_soon(now - 30 * day, Some(now - 1), now), None);
+        assert_eq!(ends_soon(now - 30 * day, None, now), None);
     }
 
     /// A token unused for the days set is revoked (never used: since

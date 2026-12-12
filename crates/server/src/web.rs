@@ -36,8 +36,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::console::router())
         .fallback(crate::console::not_found)
         // Lane c (P10b): a token ending soon, told to its client.
-        .layer(axum::middleware::from_fn_with_state(
-            app.clone(),
+        .layer(axum::middleware::from_fn(
             crate::api::token_kinds::token_ends,
         ))
         // An API path's refusals not made by the API's handlers (an

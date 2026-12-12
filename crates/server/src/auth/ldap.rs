@@ -10,8 +10,10 @@
 //! Only a sign-in binds ([`Auth::sign_in`]: the console's login,
 //! `POST /api/v1/login`, a password change): a password sent with
 //! Basic to the API or a serving listener never reaches the directory.
-//! Basic of an LDAP user is refused as a two-step user's is (use a
-//! token), and Basic of an unknown name is refused as before.
+//! Lane s (P10c): Basic of an LDAP user is refused as Basic of a name
+//! no user has is, a wrong password after a check of the same length,
+//! counted toward a lock the same: what it answers never tells the
+//! one from the other (a token is what such a user sends there).
 //!
 //! [`Auth::check_password`] runs on the blocking pool (every caller
 //! spawns it there), so the directory is asked by blocking on the
@@ -137,10 +139,10 @@ fn after(
     }
 }
 
-/// The check of `user`, who has no password of their own: none when no
-/// enabled LDAP integration has an account of theirs (a wrong password,
-/// as before); a token asked for under Basic; else the directory's
-/// answer.
+/// The check of `user`, who has no password of their own: none (a
+/// wrong password, as of a name no user has) under Basic, which never
+/// asks a directory, or when no enabled LDAP integration has an account
+/// of theirs; else the directory's answer.
 pub(super) fn user(
     auth: &Auth,
     user: &User,
@@ -150,6 +152,9 @@ pub(super) fn user(
     two_step: bool,
     policy: Option<&str>,
 ) -> Option<Checked> {
+    if !allowed() {
+        return None;
+    }
     let linked: Vec<(i64, String, Option<String>)> = auth
         .db
         .read(|c| {
@@ -163,9 +168,6 @@ pub(super) fn user(
         .ok()?;
     if linked.is_empty() {
         return None;
-    }
-    if !allowed() {
-        return Some(Checked::TokenOnly);
     }
     let all = integrations(&auth.db);
     for (idp, subject, username) in linked {

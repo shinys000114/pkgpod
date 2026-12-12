@@ -211,44 +211,31 @@ pub const ENDS_HEADER: &str = "pkgpod-token-ends";
 
 /// Where a request's token's end is put for [`token_ends`] to answer.
 #[derive(Clone, Default)]
-pub(crate) struct Ends(std::sync::Arc<std::sync::OnceLock<Option<i64>>>);
+pub(crate) struct Ends(std::sync::Arc<std::sync::OnceLock<i64>>);
 
 /// Notes in the request's [`Ends`] when caller `c`'s token ends, as the
-/// API reads its credentials.
+/// API reads its credentials: of a person's token (not a trust rule's),
+/// from what its lookup read ([`crate::auth::Scope::made`]).
 pub(crate) fn ends_seen(ext: &axum::http::Extensions, c: &Caller) {
-    let soon = pkgpod_base::now() + crate::ops::token_care::SOON_DAYS * 86400;
     if let (Some(at), Some(s)) = (ext.get::<Ends>(), &c.scope)
-        && let (Some(id), Some(e), false) = (s.id, s.expires, s.exchanged)
-        && e <= soon
+        && let (Some(made), false) = (s.made, s.exchanged)
+        && let Some(e) = crate::ops::token_care::ends_soon(made, s.expires, pkgpod_base::now())
     {
-        let _ = at.0.set(Some(id));
+        let _ = at.0.set(e);
     }
 }
 
 /// Answers with [`ENDS_HEADER`] where the request's token (of a person:
 /// not a trust rule's) ends within 7 days and was made to last longer.
-pub(crate) async fn token_ends(
-    State(app): St,
-    mut req: Request,
-    next: axum::middleware::Next,
-) -> Response {
+/// Lane s (P10c): no read of its own, per request.
+pub(crate) async fn token_ends(mut req: Request, next: axum::middleware::Next) -> Response {
     let ends = Ends::default();
     req.extensions_mut().insert(ends.clone());
     let mut r = next.run(req).await;
-    if let Some(Some(id)) = ends.0.get().copied() {
-        let at = blocking(&app, move |app| {
-            Ok(crate::ops::token_care::ends_soon(
-                app,
-                id,
-                pkgpod_base::now(),
-            ))
-        })
-        .await;
-        if let Ok(Some(t)) = at
-            && let Ok(v) = axum::http::HeaderValue::from_str(&t.to_string())
-        {
-            r.headers_mut().insert(ENDS_HEADER, v);
-        }
+    if let Some(t) = ends.0.get().copied()
+        && let Ok(v) = axum::http::HeaderValue::from_str(&t.to_string())
+    {
+        r.headers_mut().insert(ENDS_HEADER, v);
     }
     r
 }

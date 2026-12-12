@@ -3,7 +3,8 @@
 //! The server's daily run, the first an hour after it starts: the
 //! cleanup ([`cleanup::daily`]: ended jobs past `jobs_days`, the audit
 //! log checked and pruned, the repositories' cleanup rules), formats'
-//! state past its expiry (`kv::sweep`), a garbage collection with a
+//! state past its expiry (`kv::sweep`), sign-in flows past their end
+//! ([`prune_login_flows`]), a garbage collection with a
 //! grace of a day ([`runs::gc`]), hosted repositories' first sights of
 //! the package versions no version they keep holds forgotten
 //! ([`forget_first_seen`]), what each hosted repository holds measured
@@ -84,6 +85,8 @@ pub fn once(app: &App) {
     // retention lets go.
     cleanup::daily(app);
     kv::sweep(app);
+    // Lane s (P10c): sign-in flows past their end.
+    prune_login_flows(app, pkgpod_base::now());
     // Logged and kept, however it went.
     let _ = runs::gc(app, ACTOR, pkgpod_engine::GRACE, false);
     // Once retention has let versions go.
@@ -92,6 +95,28 @@ pub fn once(app: &App) {
     // Whatever the collection did: a version it could not read, the
     // scrub names too.
     scrub(app);
+}
+
+/// Lane s (P10c): removes the sign-in flows (`login_flows`: an external
+/// sign-in or a link of an account begun, 10 minutes) ended by `now`,
+/// which a flow begun later removes too: none is left for long where
+/// no one signs in that way again. How many, logged. Blocking.
+pub fn prune_login_flows(app: &App, now: i64) -> usize {
+    match app
+        .db
+        .write(|tx| tx.execute("DELETE FROM login_flows WHERE expires <= ?1", [now]))
+    {
+        Ok(n) => {
+            if n > 0 {
+                tracing::info!("sign-in flows: {n} ended one(s) removed");
+            }
+            n
+        }
+        Err(e) => {
+            tracing::warn!("sign-in flows: the ended ones not removed: {e}");
+            0
+        }
+    }
 }
 
 /// Forgets each hosted repository's first sights of the package
@@ -476,6 +501,39 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Lane s (P10c): the daily run removes the sign-in flows ended, and
+    /// keeps those under way.
+    #[test]
+    fn ended_sign_in_flows_go() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let t = pkgpod_base::now();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO idps (name, kind, config, created) VALUES ('corp', 'oidc', '{}', 0)",
+                    [],
+                )?;
+                for (state, expires) in [("old", t - 1), ("now", t), ("on", t + 600)] {
+                    tx.execute(
+                        "INSERT INTO login_flows (state, idp, nonce, verifier, purpose, created, expires)
+                         VALUES (?1, 1, 'n', 'v', 'login', ?2, ?3)",
+                        rusqlite::params![state, t - 600, expires],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        assert_eq!(prune_login_flows(&app, t), 2);
+        let left: Vec<String> = app
+            .db
+            .read(|c| {
+                let mut st = c.prepare("SELECT state FROM login_flows")?;
+                st.query_map([], |r| r.get(0))?.collect()
+            })
+            .unwrap();
+        assert_eq!(left, ["on"]);
+    }
 
     /// The next daily run: an hour after the start, then each day.
     #[test]

@@ -237,6 +237,11 @@ pub struct Scope {
     /// It may do what cannot be undone, as its user may
     /// ([`Auth::may_destroy`]).
     pub destroy: bool,
+    /// Lane s (P10c): when it was made, of a row of `tokens` (none for
+    /// a repository's or a publisher token), read with the rest: what
+    /// tells whether its end is told to its client
+    /// ([`crate::ops::token_care::ends_soon`]) with no read of its own.
+    pub made: Option<i64>,
 }
 
 /// Who makes a request.
@@ -636,10 +641,6 @@ enum Checked {
     /// Wrong: who `name` is for the audit ("" a user, or "unknown
     /// users"), and whether it is a user's.
     Wrong { who: &'static str, user: bool },
-    /// Lane b (P10b): a user an LDAP directory checks, under Basic,
-    /// which never asks it: a token is asked for, as of a two-step
-    /// user ([`ldap`]).
-    TokenOnly,
 }
 
 /// The seconds left of a lock until `until` at `now` (one at least).
@@ -684,6 +685,11 @@ const FAILED_ROW_SECS: i64 = 3600;
 /// a token or a disabled user is refused without a password check, so
 /// failures can come as fast as requests do.
 const FAILED_WRITE_SECS: i64 = 10;
+
+/// Lane s (P10c): while the database refuses failed-login rows, the
+/// warning that says so is logged at most this often, for all of them
+/// together: a flood of failures logs one line a minute, not one each.
+const HELD_SAID_SECS: i64 = 60;
 
 /// What a failed-login audit row says: where, how many times, and who
 /// unless it names the user.
@@ -1021,7 +1027,6 @@ impl Auth {
             Checked::Second(c) => return Ok((c, Step::Second)),
             Checked::Enroll(c) => return Ok((c, Step::Enroll)),
             Checked::Locked(until) => return Err(Refused::Locked(left(until, now))),
-            Checked::TokenOnly => return Err(Refused::SecondFactor),
             Checked::Wrong { who, user } => (who, user),
         };
         self.login_failed(name, who, surface);
@@ -1356,7 +1361,7 @@ impl Auth {
     /// Logs a failed-login row (`key`, its count `n`) the database does
     /// not take (`e`) yet, at `now`: it is held, and tried again now and
     /// then. While the database refuses every row, one line every
-    /// [`FAILED_WRITE_SECS`] at most for all of them together, which says
+    /// [`HELD_SAID_SECS`] at most for all of them together, which says
     /// how many refusals went unsaid since the last (a row never taken
     /// is in the log whole when it is let go): failures at many users
     /// or places do not flood the log.
@@ -1364,7 +1369,7 @@ impl Auth {
         let mut said = self.held_said.lock().unwrap_or_else(|e| e.into_inner());
         if said
             .at
-            .is_some_and(|at| (at..at + FAILED_WRITE_SECS).contains(&now))
+            .is_some_and(|at| (at..at + HELD_SAID_SECS).contains(&now))
         {
             said.more += 1;
             return;
@@ -1516,6 +1521,7 @@ impl Auth {
             bool,
             Option<String>,
             bool,
+            i64,
         );
         // One statement, kept prepared: it runs for every request a
         // token makes. A master token makes host tokens and reads
@@ -1525,7 +1531,7 @@ impl Auth {
             .read(|c| {
                 c.prepare_cached(
                     "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
-                            t.kind = 'trust', t.claims, t.destroy
+                            t.kind = 'trust', t.claims, t.destroy, t.created
                      FROM tokens t JOIN users u ON u.id = t.user
                      WHERE t.hash = ?1 AND t.kind != 'master'",
                 )?
@@ -1541,13 +1547,15 @@ impl Auth {
                         r.get(10)?,
                         r.get(11)?,
                         r.get(12)?,
+                        r.get(13)?,
                     ))
                 })
                 .optional()
             })
             .ok()?;
         // `exchanged`: a trust rule gave it, for a CI's OIDC token.
-        let Some((user, repos, role, expires, id, used, exchanged, claims, destroy)) = found else {
+        let Some((user, repos, role, expires, id, used, exchanged, claims, destroy, made)) = found
+        else {
             return self
                 .repo_token(&h, t)
                 .or_else(|| self.publisher_token(&h, t));
@@ -1582,6 +1590,7 @@ impl Auth {
                 provenance: provenance(claims),
                 id: Some(id),
                 destroy,
+                made: Some(made),
             }),
         })
     }
@@ -1615,6 +1624,7 @@ impl Auth {
                 provenance: provenance(claims),
                 id: None,
                 destroy: false,
+                made: None,
             }),
         })
     }
@@ -2178,20 +2188,27 @@ impl Auth {
 
     /// [`Auth::grant`], an admin grant that may destroy or not, in the
     /// same write (the flag means nothing on another role's: kept at
-    /// its default).
+    /// its default). A grant the subject has there is changed in place,
+    /// its row kept with whatever else it holds; else one is made.
     pub fn grant_with(&self, repo: &str, subject: &str, role: Role, destroy: bool) -> Result<()> {
         let (u, t) = self.subject_ids(subject)?;
         let destroy = role != Role::Admin || destroy;
         self.db.write(|tx| {
             let id = grant_repo(tx, repo)?;
-            tx.execute(
-                "DELETE FROM grants WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
-                params![id, u, t],
-            )?;
-            tx.execute(
-                "INSERT INTO grants (repo, user, team, role, destroy) VALUES (?1, ?2, ?3, ?4, ?5)",
+            // Lane s (P10c): an UPDATE, then an INSERT where none was
+            // there: the table's four partial unique indexes give an
+            // upsert no one conflict target (`*` is a NULL repository).
+            let changed = tx.execute(
+                "UPDATE grants SET role = ?4, destroy = ?5
+                 WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
                 params![id, u, t, role.as_str(), destroy],
             )?;
+            if changed == 0 {
+                tx.execute(
+                    "INSERT INTO grants (repo, user, team, role, destroy) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, u, t, role.as_str(), destroy],
+                )?;
+            }
             Ok::<_, Error>(())
         })
     }
@@ -2992,6 +3009,58 @@ mod tests {
         assert_eq!(a.grants(None).unwrap().len(), 1);
     }
 
+    /// Lane s (P10c): a grant given again is changed in place, on a
+    /// repository and on `*`, of a user and of a team: its row stays
+    /// (its rowid), and its destroy follows only an admin grant's ask,
+    /// back at the default on another role.
+    #[test]
+    fn a_grant_given_again_keeps_its_row() {
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        a.create_team("ci", None).unwrap();
+        repo(&a, "hello");
+        let row = |repo: &str, subject: &str| -> (i64, String, bool) {
+            let (kind, name) = subject.split_once(':').unwrap();
+            a.db.read(|c| {
+                c.query_row(
+                    "SELECT g.rowid, g.role, g.destroy FROM grants g
+                     LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
+                     WHERE (CASE WHEN ?1 = '*' THEN g.repo IS NULL
+                            ELSE g.repo = (SELECT id FROM repos WHERE name = ?1) END)
+                       AND ((?2 = 'user' AND u.name = ?3) OR (?2 = 'team' AND t.name = ?3))",
+                    params![repo, kind, name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap()
+        };
+        for (repo, subject) in [
+            ("hello", "user:dev"),
+            ("hello", "team:ci"),
+            ("*", "user:dev"),
+            ("*", "team:ci"),
+        ] {
+            a.grant_with(repo, subject, Role::Admin, false).unwrap();
+            let (id, role, destroy) = row(repo, subject);
+            assert_eq!(
+                (role.as_str(), destroy),
+                ("admin", false),
+                "{repo} {subject}"
+            );
+            a.grant_with(repo, subject, Role::Write, false).unwrap();
+            assert_eq!(
+                row(repo, subject),
+                (id, "write".into(), true),
+                "{repo} {subject}"
+            );
+            a.grant_with(repo, subject, Role::Admin, true).unwrap();
+            assert_eq!(row(repo, subject), (id, "admin".into(), true));
+            a.grant_with(repo, subject, Role::Admin, false).unwrap();
+            assert_eq!(row(repo, subject), (id, "admin".into(), false));
+        }
+        assert_eq!(a.grants(None).unwrap().len(), 4);
+    }
+
     /// A token's `repo:prefix/` entry is kept with its prefix ending in
     /// `/`; a token names a repository by it (it reads it), writes it
     /// only under its prefixes where a write checks them (the fence),
@@ -3609,7 +3678,7 @@ mod tests {
     /// on each failure, the count of a row past its hour, those of the
     /// rows let go when they are 1024, those left when the server stops.
     /// None is dropped unsaid. While rows are refused, one warning every
-    /// [`FAILED_WRITE_SECS`] at most says so for all of them.
+    /// [`HELD_SAID_SECS`] at most says so for all of them.
     #[test]
     fn login_rows_kept() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -3646,7 +3715,7 @@ mod tests {
         refuse("INSERT", true);
         // Tracing keeps a callsite's interest from its first use: used
         // once, then its interest made again here, it is logged.
-        a.count_failed("ops".into(), "", "api", t - FAILED_WRITE_SECS);
+        a.count_failed("ops".into(), "", "api", t - HELD_SAID_SECS);
         a.end_failed();
         tracing::callsite::rebuild_interest_cache();
         logged();
@@ -3663,22 +3732,17 @@ mod tests {
         assert_eq!(logged(), [yet(" dev: api, 1 time")]);
         a.count_failed("dev".into(), "", "api", t + 1);
         assert_eq!(logged(), Vec::<String>::new(), "held, not tried again");
-        // Tried again together: the first by its key, with the count of
-        // those not logged since.
+        // Tried again together a while after: within HELD_SAID_SECS of
+        // that warning, none, however many rows are refused.
         a.count_failed("dev".into(), "", "api", t + FAILED_WRITE_SECS);
+        a.count_failed("ann".into(), "", "api", t + FAILED_WRITE_SECS + 1);
+        assert_eq!(logged(), Vec::<String>::new(), "one warning a minute");
+        // A flush a minute after tries them all again: the first by its
+        // key warned of, with the count of those not logged since.
+        a.write_held(&mut a.failed.lock().unwrap(), t + HELD_SAID_SECS, true);
         let more = |n| format!("; {n} more held back since, not logged");
         let again = yet(": api, 1 time, unknown users");
-        assert_eq!(logged(), [format!("{again}{}", more(1))]);
-        // Within FAILED_WRITE_SECS of that warning, none, however many
-        // rows are refused; a flush after tries them all again.
-        a.count_failed("ann".into(), "", "api", t + FAILED_WRITE_SECS + 1);
-        assert_eq!(logged(), Vec::<String>::new(), "one warning in 10 s");
-        a.write_held(
-            &mut a.failed.lock().unwrap(),
-            t + 2 * FAILED_WRITE_SECS,
-            true,
-        );
-        assert_eq!(logged(), [format!("{again}{}", more(2))]);
+        assert_eq!(logged(), [format!("{again}{}", more(4))]);
         assert!(rows().is_empty());
         // Taken, each row says all it held.
         refuse("INSERT", false);

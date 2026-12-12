@@ -89,6 +89,7 @@ impl Auth {
                 provenance: None,
                 id: None,
                 destroy: false,
+                made: None,
             }),
         })
     }
