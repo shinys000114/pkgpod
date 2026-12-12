@@ -1216,9 +1216,39 @@ fn schemas() -> Value {
                     ("expires", nullable("integer", "Unix time; null: never.")),
                     ("created", integer()),
                     ("used", nullable("integer", "Last use.")),
+                    // Lane c (P10b): destroy, where it was last used,
+                    // a master's hosts.
+                    (
+                        "destroy",
+                        text_bool(
+                            "It may do what cannot be undone (delete a repository, a file's version, keep fewer versions), as its user may; only a token made by token create or pkgpod login with destroy.",
+                        ),
+                    ),
+                    (
+                        "used_addr",
+                        nullable(
+                            "string",
+                            "The client address of its last use, as login locks count it (null where the server did not know it: trusted_proxies unset).",
+                        ),
+                    ),
+                    ("host", text("A host token's host.")),
+                    (
+                        "hosts",
+                        json!({"type": "array", "items": {"$ref": "#/components/schemas/Token"}, "description": "A master token's host tokens, by host, each with its last use and address."}),
+                    ),
                 ],
                 &[
-                    "id", "user", "name", "kind", "repos", "role", "expires", "created", "used",
+                    "id",
+                    "user",
+                    "name",
+                    "kind",
+                    "repos",
+                    "role",
+                    "expires",
+                    "created",
+                    "used",
+                    "destroy",
+                    "used_addr",
                 ],
             ),
         ),
@@ -2104,6 +2134,11 @@ fn schemas() -> Value {
                         "admin",
                         json!({"type": "boolean", "description": "A token of role admin (it does no more than the user may); left out: write."}),
                     ),
+                    // Lane c (P10b).
+                    (
+                        "destroy",
+                        json!({"type": "boolean", "description": "A token that may do what cannot be undone, as the user may, for 1 day (left out: not, for 90 days)."}),
+                    ),
                 ],
                 &["user", "password"],
             ),
@@ -2166,7 +2201,16 @@ fn schemas() -> Value {
                     ),
                     (
                         "login",
-                        json!({"type": "boolean", "description": "Made by pkgpod login: only with a password or a console session (never by a token), for the caller itself; it lasts 1 to 90 days (expires_days left out: 90) and is told apart in the list by its kind."}),
+                        json!({"type": "boolean", "description": "Made by pkgpod login: only with a password or a console session (never by a token), for the caller itself; it lasts 1 to 90 days (expires_days left out: 90; with destroy: 1 day) and is told apart in the list by its kind."}),
+                    ),
+                    // Lane c (P10b): a master token, destroy.
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["user", "master"], "description": "user (left out), or master: one of role read that only makes host tokens (POST /api/v1/tokens/host), never a login token, never with destroy; every other route refuses it as an unknown token."}),
+                    ),
+                    (
+                        "destroy",
+                        json!({"type": "boolean", "description": "It may do what cannot be undone, as its user may (left out: not). A token makes one only if it has destroy itself."}),
                     ),
                     (
                         "expires_days",
@@ -2345,6 +2389,8 @@ fn schemas() -> Value {
         ("SigninRule", lane_b_signin_rule()),
         ("SigninRules", array(sref("SigninRule"))),
         ("Identity", lane_b_identity()),
+        // Lane c (P10b).
+        ("HostTokenCreate", lane_c_host_token_create()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2651,7 +2697,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens. The current password is checked alone (no second step); one who has none sets one from a console session without it. A user who signs in in two steps changes it from a session, not with a token (403).")
             .body("PasswordChange")
             .empty(204, "Changed."),
-        op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes) for a user's password {user, password, code?, name?, admin?}; no other credential. A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
+        op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes; with destroy, one that may do what cannot be undone, for 1 day) for a user's password {user, password, code?, name?, admin?, destroy?}; no other credential. A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
             .body("Login")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("get", "/api/v1/users", "users", "Users (server admin).")
@@ -2686,7 +2732,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, of role read, or given by a trust rule.")
             .query("all", string(), "Everyone's tokens (server admin); any value counts.")
             .reply(200, "The tokens.", array(sref("Token"))),
-        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, role?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; any user may ask for role admin, which does no more than the user may.")
+        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, role?, expires_days?, login?, kind?, destroy?}; the token is shown once. A token makes none that does more or lasts longer than itself, none with destroy unless it has it, and one a trust rule gave or a host token makes none; any user may ask for role admin, which does no more than the user may. kind master makes a master token, which makes host tokens and nothing else.")
             .body("TokenCreate")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("delete", "/api/v1/tokens/{id}", "token_delete", "Delete a token (not with a limited token, as for the list).")
@@ -3035,6 +3081,14 @@ fn ops() -> Vec<Op> {
             .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
         op("delete", "/api/v1/users/{user}/identities/{id}", "user_identity_delete", "Unlink a user's linked account (server admin), even their only way to sign in. Audited (identity unlink).")
             .empty(204, "Unlinked."),
+        // Lane c (P10b): a master token's token for a host.
+        op("post", "/api/v1/tokens/host", "host_token_create", "A host's token {host, expires_days?}, sent with a master token alone (Bearer): role read, the master's repositories, until the master expires at the latest (or expires_days, if sooner). The same host again replaces its token: the one made before is refused from then on. Deleting the master deletes its hosts' tokens. Any other credential is refused as a wrong token (401). Its body, read before anyone is known, is at most 64 KiB (413) and comes whole within 10 seconds (408). Audited.")
+            .body("HostTokenCreate")
+            .reply(201, "The token and its description.", object("", vec![
+                ("token", text("The secret, shown only now.")),
+                ("info", sref("Token")),
+                ("replaced", text_bool("The host's token made before was revoked.")),
+            ], &["token", "info", "replaced"])),
     ]
 }
 
@@ -3270,6 +3324,27 @@ fn lane_b_signin_rule() -> Value {
             ),
         ],
         &["pattern", "team"],
+    )
+}
+
+/// A host's token asked for (lane c, P10b).
+fn lane_c_host_token_create() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "host",
+                text("The host's name: letters, digits, '.', '-' and '_' (kept in lower case)."),
+            ),
+            (
+                "expires_days",
+                nullable(
+                    "integer",
+                    "Days it works, if fewer than the master token has left; null: as long as the master.",
+                ),
+            ),
+        ],
+        &["host"],
     )
 }
 

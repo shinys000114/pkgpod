@@ -1270,6 +1270,24 @@ fn openapi_describes_what_the_api_sends() {
     a.ok("delete", "/api/v1/me/identities/1", None, 404);
     assert_eq!(len(&a.get("/api/v1/users/admin/identities")), 0);
     a.ok("delete", "/api/v1/users/admin/identities/1", None, 404);
+    // Lane c (P10b): a master token's token for a host, listed under
+    // its master; one that may destroy.
+    let ask = json!({"name": "fleet", "kind": "master"});
+    let m = a.ok("post", "/api/v1/tokens", Some(ask), 201);
+    let ask = json!({"host": "web1"});
+    let host = a.anon("post", "/api/v1/tokens/host");
+    let (st, v) = a.check(host.bearer_auth(m["token"].as_str().unwrap()).json(&ask));
+    assert_eq!((st, &v["replaced"]), (201, &json!(false)), "{v}");
+    let ask = json!({"name": "rm", "destroy": true});
+    let d = a.ok("post", "/api/v1/tokens", Some(ask), 201);
+    assert_eq!(d["info"]["destroy"], true, "{d}");
+    let listed = a.get("/api/v1/tokens");
+    let hosts = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == m["info"]["id"]);
+    assert_eq!(hosts.unwrap()["hosts"][0]["host"], "web1", "{listed}");
 
     // Every route was called.
     if tools {

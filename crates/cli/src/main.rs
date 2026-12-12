@@ -100,6 +100,12 @@ pub(crate) enum Cmd {
         /// The trust rule to use when several match.
         #[arg(long, requires = "oidc")]
         rule: Option<String>,
+        // Lane c (P10b): a login token that may destroy.
+        /// A token that may also do what cannot be undone (delete a
+        /// repository or a file's version, keep fewer versions), as you
+        /// may; it lasts 1 day.
+        #[arg(long, conflicts_with = "oidc")]
+        destroy: bool,
     },
     /// Server version and who you are; with a repository, its state.
     Status {

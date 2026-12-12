@@ -16,6 +16,7 @@
 
 pub mod audit;
 pub mod factors;
+pub mod hosts;
 pub mod keys;
 // Lane b (P10b): passwords an LDAP directory checks.
 pub mod ldap;
@@ -136,22 +137,34 @@ pub struct Grant {
     pub role: Role,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TokenInfo {
     pub id: i64,
     pub user: String,
     pub name: String,
-    /// How it was made: user (token create), login (pkgpod login) or
-    /// trust (a trust rule's, for a CI's OIDC token).
+    /// How it was made: user (token create), login (pkgpod login),
+    /// trust (a trust rule's, for a CI's OIDC token), master (one that
+    /// makes host tokens) or host (one a master token made).
     pub kind: String,
     /// Repositories it may be used for, each whole (`repo`) or by path
     /// prefixes (`repo:prefix/`, see [`Fence`]); empty: all the user's.
     pub repos: Vec<String>,
     /// The most it may do, whatever its user may.
     pub role: Role,
+    /// It may do what cannot be undone, as its user may.
+    pub destroy: bool,
     pub expires: Option<i64>,
     pub created: i64,
     pub used: Option<i64>,
+    /// The client address of its last use, where the server knew it
+    /// (as login locks count it, [`lockout::client_addr`]).
+    pub used_addr: Option<String>,
+    /// A host token's host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// A master token's host tokens, by host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<TokenInfo>>,
 }
 
 /// How a token was made (its row's `kind` and `rule`).
@@ -993,7 +1006,7 @@ impl Auth {
     ) -> Result<(Caller, Step), Refused> {
         if password.starts_with(TOKEN_PREFIX) {
             // A token is not guessed: not counted toward a lock.
-            return match self.token_login(name, password) {
+            return match self.token_login(name, password, addr) {
                 Some(c) => Ok((c, Step::Done)),
                 None => {
                     self.login_failed(name, "tokens", surface);
@@ -1285,7 +1298,14 @@ impl Auth {
     /// at `surface`: the caller it stands for. A refusal is a failed
     /// login, as one of a token sent as a password is.
     pub fn token_at(&self, token: &str, surface: &'static str) -> Option<Caller> {
-        let c = self.token(token);
+        self.token_seen(token, surface, "")
+    }
+
+    /// [`Auth::token_at`] from client address `addr` (as login locks
+    /// count it, [`lockout::client_addr`]; "" where it is not known),
+    /// which its row keeps as its last use's.
+    pub fn token_seen(&self, token: &str, surface: &'static str, addr: &str) -> Option<Caller> {
+        let c = self.token_from(token, addr);
         if c.is_none() {
             self.login_failed("", "tokens", surface);
         }
@@ -1462,8 +1482,8 @@ impl Auth {
     }
 
     /// A token given as a password, with the user name its client sent.
-    fn token_login(&self, name: &str, password: &str) -> Option<Caller> {
-        let c = self.token(password)?;
+    fn token_login(&self, name: &str, password: &str, addr: &str) -> Option<Caller> {
+        let c = self.token_from(password, addr)?;
         // "__token__" as PyPI clients (twine, uv) send it; a publisher
         // token by its name (trust:<rule>) too.
         if name.is_empty() || name == c.name() || name == "token" || name == "__token__" {
@@ -1475,6 +1495,11 @@ impl Auth {
     /// The caller a token stands for. One not of a token's shape is
     /// refused before the database is read.
     pub fn token(&self, token: &str) -> Option<Caller> {
+        self.token_from(token, "")
+    }
+
+    /// [`Auth::token`], sent from client address `addr` ("": not known).
+    fn token_from(&self, token: &str, addr: &str) -> Option<Caller> {
         if !well_formed(token) {
             return None;
         }
@@ -1493,8 +1518,7 @@ impl Auth {
         );
         // One statement, kept prepared: it runs for every request a
         // token makes. A master token makes host tokens and reads
-        // nothing itself; a host token is not taken yet: both are
-        // refused as unknown ones are.
+        // nothing itself ([`hosts`]): refused as an unknown one is.
         let found: Option<Row> = self
             .db
             .read(|c| {
@@ -1502,7 +1526,7 @@ impl Auth {
                     "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
                             t.kind = 'trust', t.claims, t.destroy
                      FROM tokens t JOIN users u ON u.id = t.user
-                     WHERE t.hash = ?1 AND t.kind NOT IN ('master', 'host')",
+                     WHERE t.hash = ?1 AND t.kind != 'master'",
                 )?
                 .query_row([&h], |r| {
                     let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
@@ -1534,12 +1558,16 @@ impl Auth {
         // ([`Auth::role`]), and a server admin only of a server admin's
         // ([`Caller::is_admin`]).
         let role = Role::parse(&role).ok()?;
-        // "Last used" to the minute: no write on every request apt makes,
-        // and none while another write holds the database (the request
-        // would wait for it).
+        // "Last used" to the minute, and from where: no write on every
+        // request apt makes, and none while another write holds the
+        // database (the request would wait for it).
         if used.is_none_or(|u| u < t - 60) {
+            let addr = (!addr.is_empty()).then_some(addr);
             let _ = self.db.try_write(|tx| {
-                tx.execute("UPDATE tokens SET used = ?1 WHERE id = ?2", params![t, id])
+                tx.execute(
+                    "UPDATE tokens SET used = ?1, used_addr = ?2 WHERE id = ?3",
+                    params![t, addr, id],
+                )
             });
         }
         Some(Caller {
@@ -1594,6 +1622,7 @@ impl Auth {
 
     /// Makes a token of role `role`, made as `kind` says (a trust rule's
     /// are given by [`oidc`]); returns it (shown once) and its record.
+    /// It does nothing that cannot be undone ([`Auth::create_token_with`]).
     pub fn create_token(
         &self,
         user: &str,
@@ -1603,51 +1632,131 @@ impl Auth {
         expires: Option<i64>,
         kind: TokenKind,
     ) -> Result<(String, TokenInfo)> {
+        self.create_token_with(user, name, repos, role, expires, kind, false)
+    }
+
+    /// [`Auth::create_token`], of a token that may do what cannot be
+    /// undone, as its user may, with `destroy` ([`Auth::may_destroy`]):
+    /// only one made by token create or pkgpod login. A master token
+    /// reads at most, and destroys nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_token_with(
+        &self,
+        user: &str,
+        name: &str,
+        repos: &[String],
+        role: Role,
+        expires: Option<i64>,
+        kind: TokenKind,
+        destroy: bool,
+    ) -> Result<(String, TokenInfo)> {
         let u = self.user(user)?;
         if name.trim().is_empty() {
             return Err(Error::Invalid("a token needs a name".into()));
         }
-        let (token, id) = self
-            .db
-            .write(|tx| insert_token(tx, u.id, name, repos, role, expires, kind, None))?;
+        if destroy && !matches!(kind, TokenKind::User | TokenKind::Login) {
+            return Err(Error::Invalid(format!(
+                "a {} token never destroys: only one made by token create or pkgpod login may",
+                kind.as_str()
+            )));
+        }
+        if kind == TokenKind::Master && role != Role::Read {
+            return Err(Error::Invalid(
+                "a master token reads at most: it makes host tokens of role read".into(),
+            ));
+        }
+        if matches!(kind, TokenKind::Host | TokenKind::Repo) {
+            return Err(Error::Invalid(format!(
+                "a {} token is not made so",
+                kind.as_str()
+            )));
+        }
+        let (token, id) = self.db.write(|tx| {
+            let (token, id) = insert_token(tx, u.id, name, repos, role, expires, kind, None)?;
+            if destroy {
+                tx.execute("UPDATE tokens SET destroy = 1 WHERE id = ?1", [id])?;
+            }
+            Ok::<_, rusqlite::Error>((token, id))
+        })?;
         let info = self
-            .tokens(Some(user))?
-            .into_iter()
-            .find(|t| t.id == id)
+            .token_info(id)?
             .ok_or_else(|| Error::Invalid("token vanished".into()))?;
         Ok((token, info))
     }
 
-    /// Tokens of a user (or everyone's).
+    /// Tokens of a user (or everyone's), a master token's host tokens
+    /// with it ([`TokenInfo::hosts`]), not on their own.
     pub fn tokens(&self, user: Option<&str>) -> Result<Vec<TokenInfo>> {
-        const COLS: &str =
-            "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used, t.kind
-             FROM tokens t JOIN users u ON u.id = t.user";
-        // A statement each, which SQLite plans with its index.
-        let (q, p): (String, Vec<&str>) = match user {
-            Some(u) => (
-                format!("{COLS} WHERE u.name = ?1 ORDER BY u.name, t.created"),
-                vec![u],
-            ),
-            None => (format!("{COLS} ORDER BY u.name, t.created"), vec![]),
+        let all = match user {
+            Some(u) => self.token_rows("WHERE u.name = ?1", &[u])?,
+            None => self.token_rows("", &[])?,
         };
+        let mut hosts: HashMap<i64, Vec<TokenInfo>> = HashMap::new();
+        let mut out = Vec::new();
+        for (t, parent) in all {
+            match parent {
+                Some(p) => hosts.entry(p).or_default().push(t),
+                None => out.push(t),
+            }
+        }
+        for t in &mut out {
+            if t.kind == "master" {
+                let mut h = hosts.remove(&t.id).unwrap_or_default();
+                h.sort_by(|a, b| a.host.cmp(&b.host));
+                t.hosts = Some(h);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Token `id`'s record (a host token's too), if there is one of a
+    /// user.
+    pub fn token_info(&self, id: i64) -> Result<Option<TokenInfo>> {
+        let id = id.to_string();
+        let mut v = self.token_rows("WHERE t.id = ?1", &[&id])?;
+        Ok(v.pop().map(|(mut t, _)| {
+            if t.kind == "master" {
+                t.hosts = self
+                    .tokens(Some(&t.user))
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|m| m.id == t.id))
+                    .and_then(|m| m.hosts);
+            }
+            t
+        }))
+    }
+
+    /// The user tokens `filter` (a WHERE clause of `t`, the tokens, and
+    /// `u`, their users) finds, each with its master token's id if it
+    /// has one, by user and age.
+    fn token_rows(&self, filter: &str, p: &[&str]) -> Result<Vec<(TokenInfo, Option<i64>)>> {
+        let q = format!(
+            "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used, t.kind,
+                    t.destroy, t.used_addr, t.host, t.parent
+             FROM tokens t JOIN users u ON u.id = t.user {filter} ORDER BY u.name, t.created, t.id"
+        );
         Ok(self.db.read(|c| {
             let mut st = c.prepare_cached(&q)?;
             let v = st
                 .query_map(rusqlite::params_from_iter(p), |r| {
                     let repos: String = r.get(3)?;
                     let role: String = r.get(4)?;
-                    Ok(TokenInfo {
+                    let t = TokenInfo {
                         id: r.get(0)?,
                         user: r.get(1)?,
                         name: r.get(2)?,
                         kind: r.get(8)?,
                         repos: serde_json::from_str(&repos).unwrap_or_default(),
                         role: Role::parse(&role).unwrap_or(Role::Read),
+                        destroy: r.get(9)?,
                         expires: r.get(5)?,
                         created: r.get(6)?,
                         used: r.get(7)?,
-                    })
+                        used_addr: r.get(10)?,
+                        host: r.get(11)?,
+                        hosts: None,
+                    };
+                    Ok((t, r.get(12)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, rusqlite::Error>(v)

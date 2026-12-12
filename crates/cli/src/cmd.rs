@@ -14,6 +14,8 @@ use crate::term;
 
 // Lane b (P10b): sign-in integrations.
 pub(crate) mod signin;
+// Lane c (P10b): host tokens, device login, token hygiene.
+mod tokens;
 
 #[derive(Args)]
 pub struct Yes {
@@ -327,9 +329,36 @@ pub enum TokenCmd {
         /// Days until it stops working (default: never).
         #[arg(long)]
         expires_days: Option<i64>,
+        // Lane c (P10b): a master token, destroy.
+        /// A master token: it makes host tokens (pkgpod token host) and
+        /// nothing else, of role read.
+        #[arg(long, conflicts_with_all = ["write", "admin"])]
+        master: bool,
+        /// It may do what cannot be undone (delete a repository or a
+        /// file's version, keep fewer versions), as you may. Only a
+        /// token with it makes one with it.
+        #[arg(long, conflicts_with = "master")]
+        destroy: bool,
     },
     /// Delete a token (by the id list shows).
     Delete { id: i64 },
+    // Lane c (P10b): a host's token.
+    /// A host's token, made by the master token in PKGPOD_TOKEN (or
+    /// --token): it reads what the master names, as long as the master
+    /// lasts; made again for the host, the one before stops working.
+    ///
+    /// PKGPOD_TOKEN=<master> pkgpod token host web1 --apt-auth https://pkg.example.org/ppa/
+    Host {
+        host: String,
+        /// Print an apt auth.conf.d file for the repository at this
+        /// address (for /etc/apt/auth.conf.d/pkgpod-<repo>.conf, mode
+        /// 0600) instead of the token alone.
+        #[arg(long, value_name = "REPO_URL")]
+        apt_auth: Option<String>,
+        /// Days it works, if fewer than the master token has left.
+        #[arg(long)]
+        expires_days: Option<i64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -963,13 +992,14 @@ pub fn run(
         oidc,
         audience,
         rule,
+        destroy,
     } = &cmd
     {
         if *oidc {
             return login_oidc(&url, audience.as_deref(), rule.as_deref());
         }
         return match user {
-            Some(user) => login(&url, user, *password_stdin, *admin),
+            Some(user) => login(&url, user, *password_stdin, *admin, *destroy),
             None => login_with_token(&url, *password_stdin),
         };
     }
@@ -1602,37 +1632,7 @@ pub fn run(
                 } else {
                     "/api/v1/tokens"
                 })?;
-                x.print(&v, |v| {
-                    let mut rows = vec![vec![
-                        "ID".into(),
-                        "USER".into(),
-                        "NAME".into(),
-                        "KIND".into(),
-                        "REPOS".into(),
-                        "ROLE".into(),
-                        "EXPIRES".into(),
-                        "USED".into(),
-                    ]];
-                    for t in v.as_array().into_iter().flatten() {
-                        let repos: Vec<String> =
-                            t["repos"].as_array().into_iter().flatten().map(s).collect();
-                        rows.push(vec![
-                            s(&t["id"]),
-                            s(&t["user"]),
-                            s(&t["name"]),
-                            s(&t["kind"]),
-                            if repos.is_empty() {
-                                "*".into()
-                            } else {
-                                repos.join(",")
-                            },
-                            s(&t["role"]),
-                            when(t["expires"].as_i64()),
-                            when(t["used"].as_i64()),
-                        ]);
-                    }
-                    table(rows);
-                });
+                x.print(&v, tokens::list);
             }
             TokenCmd::Create {
                 name,
@@ -1640,18 +1640,26 @@ pub fn run(
                 write,
                 admin,
                 expires_days,
+                master,
+                destroy,
             } => {
                 let role = match (admin, write) {
                     (true, _) => "admin",
                     (false, true) => "write",
                     _ => "read",
                 };
-                let v = c.post(
-                    "/api/v1/tokens",
-                    &json!({"name": name, "repos": repos, "role": role, "expires_days": expires_days}),
-                )?;
+                let mut body = json!({"name": name, "repos": repos, "role": role, "expires_days": expires_days});
+                // Lane c (P10b): a master token, destroy.
+                tokens::create_body(&mut body, master, destroy);
+                let v = c.post("/api/v1/tokens", &body)?;
                 x.print(&v, |v| println!("{}", s(&v["token"])));
             }
+            // Lane c (P10b): a host's token.
+            TokenCmd::Host {
+                host,
+                apt_auth,
+                expires_days,
+            } => tokens::host(&x, &host, apt_auth.as_deref(), expires_days)?,
             TokenCmd::Delete { id } => {
                 c.send(
                     Method::DELETE,
@@ -4355,8 +4363,8 @@ fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(
 /// Logs in with a user's password (and the code of its second step,
 /// asked for when the server says the account uses two-step sign-in:
 /// from $PKGPOD_OTP with --password-stdin), and saves the login token
-/// the server makes.
-fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError> {
+/// the server makes (with destroy, for a day, with --destroy).
+fn login(url: &str, user: &str, stdin: bool, admin: bool, destroy: bool) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
     } else {
@@ -4372,6 +4380,8 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         "password": pw,
         "name": token_name(),
         "admin": admin,
+        // Lane c (P10b): destroy, for a day.
+        "destroy": destroy,
     });
     let (mut st, mut v) = c.post_status("/api/v1/login", &body)?;
     if st == 401 && v["code"] == "second_factor" {
@@ -4403,8 +4413,9 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         token: token.to_string(),
     })?;
     println!(
-        "logged in as {user}{} until {}; token saved in {}",
+        "logged in as {user}{}{} until {}; token saved in {}",
         if admin { " (role admin)" } else { "" },
+        if destroy { " (may destroy)" } else { "" },
         when(v["info"]["expires"].as_i64()),
         p.display()
     );

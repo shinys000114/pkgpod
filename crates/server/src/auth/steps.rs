@@ -613,11 +613,11 @@ mod tests {
         assert!(!a.may_destroy(&publisher, "hello"));
     }
 
-    /// A master token makes host tokens and reads nothing; a host token
-    /// is not taken yet: both are refused as unknown tokens are, though
-    /// their rows read.
+    /// A master token makes host tokens and reads nothing: refused as an
+    /// unknown token is, as a password too; a host token reads as its
+    /// master's, listed with it.
     #[test]
-    fn two_step_master_and_host_tokens_are_refused() {
+    fn two_step_master_tokens_are_refused_and_host_tokens_read() {
         let (_d, a) = auth();
         a.create_user("dev", "password2", false).unwrap();
         let (t, _) = a
@@ -633,14 +633,12 @@ mod tests {
                parent = (SELECT id FROM tokens WHERE name = 'fleet')
              WHERE name = 'web1'",
         );
-        assert!(a.token(&h).is_none());
-        let kinds: Vec<String> = a
-            .tokens(Some("dev"))
-            .unwrap()
-            .into_iter()
-            .map(|t| t.kind)
-            .collect();
-        assert_eq!(kinds, ["master", "host"]);
+        assert!(a.token(&h).is_some());
+        let listed = a.tokens(Some("dev")).unwrap();
+        let kinds: Vec<&str> = listed.iter().map(|t| t.kind.as_str()).collect();
+        assert_eq!(kinds, ["master"]);
+        let hosts = listed[0].hosts.as_ref().unwrap();
+        assert_eq!(hosts[0].host.as_deref(), Some("web1"));
         assert!(a.login_at("dev", &t, "api", "", now()).is_err());
     }
 

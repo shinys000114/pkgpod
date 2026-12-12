@@ -1271,6 +1271,28 @@ pkgpod token delete <id>
 `--repos` names repositories you may read: another name is answered
 404, as one that is not there.
 
+<!-- Lane c (P10b): destroy, master and host tokens. -->
+What cannot be undone (deleting a repository or a file's version,
+keeping fewer versions) needs a token made for it: `pkgpod token
+create <name> --destroy`, or `pkgpod login --destroy`, whose login
+token lasts a day. Only a password, a console session or a token that
+has it makes one (`pkgpod token list` shows its role as
+`write+destroy`); a trust rule's, a repository's, a master and a host
+token never have it.
+
+A **master token** gives each of many hosts a token of its own, to
+read the same repositories: `pkgpod token create fleet --master
+--repos ppa --expires-days 90` makes one, of role read, that is
+refused everywhere as a wrong token except where it makes a host's
+token. On each host, `PKGPOD_TOKEN=<master> pkgpod token host
+$(hostname)` prints that host's token, or with `--apt-auth
+https://pkg.example.org/ppa/` an apt `auth.conf.d` file for it
+(`/etc/apt/auth.conf.d/pkgpod-ppa.conf`, mode 0600). A host's token
+reads what its master names until the master expires at the latest;
+made again for the same host, the one before stops working. `pkgpod
+token list` shows each master's hosts under it, with when and from
+where each was last used; deleting the master deletes them.
+
 The token is printed once: `pkgpod_` and 36 letters and digits, the
 last six a checksum of the others (a mistyped token is refused as no
 token; [Security notes](../operations.md#security-notes) give the

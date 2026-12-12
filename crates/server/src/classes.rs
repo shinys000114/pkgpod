@@ -225,6 +225,8 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/me/identities/{id}", Change),
     ("GET", "/api/v1/users/{user}/identities", Read),
     ("DELETE", "/api/v1/users/{user}/identities/{id}", Change),
+    // Lane c (P10b): host tokens.
+    ("POST", "/api/v1/tokens/host", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

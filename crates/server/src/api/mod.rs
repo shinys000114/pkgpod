@@ -38,6 +38,7 @@ pub(crate) mod signin;
 pub(crate) mod states;
 pub(crate) mod storages;
 pub mod teams;
+pub(crate) mod token_kinds;
 pub(crate) mod trust;
 pub(crate) mod two_step;
 
@@ -915,7 +916,10 @@ pub fn router() -> Router<Arc<App>> {
             axum::routing::patch(user_patch).delete(user_delete),
         )
         .route("/api/v1/users/{user}/locks", delete(logins::user_unlock))
-        .route("/api/v1/tokens", get(tokens).post(token_create))
+        .route(
+            "/api/v1/tokens",
+            get(tokens).post(token_kinds::token_create),
+        )
         .route("/api/v1/tokens/{id}", delete(token_delete))
         .route("/api/v1/trust", get(trust_rules).post(trust_put))
         .route("/api/v1/trust/{name}", delete(trust_delete))
@@ -1128,6 +1132,8 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/users/{user}/identities/{id}",
             delete(signin::user_identity_delete),
         )
+        // Lane c (P10b): a master token's token for a host.
+        .route("/api/v1/tokens/host", post(token_kinds::host_token_create))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -3427,9 +3433,22 @@ impl App {
         &self,
         c: &Caller,
         actor: &str,
+        req: TokenReq,
+    ) -> Result<(String, crate::auth::TokenInfo)> {
+        self.make_token_with(c, actor, req, token_kinds::Extra::default())
+    }
+
+    /// [`App::make_token`], of a master token or of one that may
+    /// destroy if `extra` says so ([`token_kinds`]).
+    pub(crate) fn make_token_with(
+        &self,
+        c: &Caller,
+        actor: &str,
         mut req: TokenReq,
+        extra: token_kinds::Extra,
     ) -> Result<(String, crate::auth::TokenInfo)> {
         let u = self.require_user(c)?.clone();
+        extra.check(self, c, &req)?;
         // Each entry as it is kept, once: `repo`, or `repo:prefix/`. A
         // blank one is a mistake, not "every repository".
         let mut repos: Vec<String> = Vec::new();
@@ -3484,8 +3503,14 @@ impl App {
                 "a login token is made with a password or a session, not with a token".into(),
             ));
         }
-        let most = if req.login {
+        // A login token that may destroy lasts a day ([`token_kinds`]).
+        let login_days = if extra.destroy {
+            token_kinds::DESTROY_LOGIN_DAYS
+        } else {
             crate::auth::LOGIN_DAYS
+        };
+        let most = if req.login {
+            login_days
         } else {
             pkgpod_engine::settings::DAYS
         };
@@ -3495,15 +3520,17 @@ impl App {
         if let Some(d) = req.expires_days
             && !(1..=most).contains(&d)
         {
-            let left_out = if req.login { "90" } else { "never" };
+            let left_out = if req.login {
+                login_days.to_string()
+            } else {
+                "never".into()
+            };
             return Err(Error::field(
                 "expires_days",
                 format!("expires_days {d}: 1 to {most} (left out: {left_out})"),
             ));
         }
-        let expires_days = req
-            .expires_days
-            .or(req.login.then_some(crate::auth::LOGIN_DAYS));
+        let expires_days = req.expires_days.or(req.login.then_some(login_days));
         // A repository there is not would make a token for nothing; one
         // the user may not read is answered alike.
         for r in &req.repos {
@@ -3515,13 +3542,22 @@ impl App {
         }
         let kind = if req.login {
             TokenKind::Login
+        } else if extra.master {
+            TokenKind::Master
         } else {
             TokenKind::User
         };
-        let (token, info) = self
-            .auth
-            .create_token(&u.name, &req.name, &req.repos, req.role, expires, kind)?;
-        self.auth.audit(actor, "token create", &u.name, &req.name);
+        let (token, info) = self.auth.create_token_with(
+            &u.name,
+            &req.name,
+            &req.repos,
+            req.role,
+            expires,
+            kind,
+            extra.destroy,
+        )?;
+        self.auth
+            .audit(actor, "token create", &u.name, &extra.detail(&req.name));
         Ok((token, info))
     }
 
@@ -3946,6 +3982,9 @@ pub(crate) struct LoginReq {
     name: Option<String>,
     #[serde(default)]
     admin: bool,
+    // Lane c (P10b): a login token that may destroy, for a day.
+    #[serde(default)]
+    destroy: bool,
 }
 
 /// A login token for a user's password, and its second step's code if
@@ -4010,10 +4049,15 @@ async fn login_with(app: &Arc<App>, req: LoginReq, addr: String) -> Result<Value
         expires_days: None,
         login: true,
     };
+    // Lane c (P10b): a login token that may destroy, for a day.
+    let extra = token_kinds::Extra {
+        destroy: req.destroy,
+        ..Default::default()
+    };
     let (token, info) = blocking(app, move |app| {
         app.auth
             .audit(&user.name, "login", &user.name, &format!("api, {method}"));
-        app.make_token(&c, &user.name, treq)
+        app.make_token_with(&c, &user.name, treq, extra)
     })
     .await?;
     Ok(json!({"token": token, "info": info}))

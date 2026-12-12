@@ -111,6 +111,9 @@ pub fn basic_caller(
     let Some(v) = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return Ok(Caller::anonymous());
     };
+    // A token's last use keeps its client's address, as login locks
+    // count it.
+    let seen = || crate::auth::lockout::client_addr(&app.auth.trusted_proxies(), peer, h);
     // Bearer, or Token as ansible-galaxy sends it.
     if let Some(t) = v
         .strip_prefix("Bearer ")
@@ -118,14 +121,14 @@ pub fn basic_caller(
     {
         return app
             .auth
-            .token_at(t.trim(), surface)
+            .token_seen(t.trim(), surface, &seen())
             .ok_or(Error::Unauthorized);
     }
     // A token alone, as cargo sends it.
     if v.starts_with(crate::auth::TOKEN_PREFIX) {
         return app
             .auth
-            .token_at(v.trim(), surface)
+            .token_seen(v.trim(), surface, &seen())
             .ok_or(Error::Unauthorized);
     }
     let (user, pw) = v
@@ -1365,8 +1368,11 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     {
         let (app2, key) = (app.clone(), key.trim().to_string());
         let r = at.served.repo.clone();
+        let peer = crate::auth::lockout::peer_of(req.extensions());
+        let seen =
+            crate::auth::lockout::client_addr(&app.auth.trusted_proxies(), peer, req.headers());
         let keyed = tokio::task::spawn_blocking(move || {
-            let c = app2.auth.token_at(&key, "serving")?;
+            let c = app2.auth.token_seen(&key, "serving", &seen)?;
             let role = role(&app2, &c, &r);
             Some((c, role))
         })

@@ -502,6 +502,10 @@ fn token_row(
         kind_words: match t.kind.as_str() {
             "login" => "Token, from pkgpod login".into(),
             "trust" => "Token, given to a CI job".into(),
+            "master" => match t.hosts.as_ref().map_or(0, Vec::len) {
+                1 => "Master token, of 1 host".into(),
+                n => format!("Master token, of {n} hosts"),
+            },
             _ => "Token".into(),
         },
         can,
@@ -1040,6 +1044,7 @@ mod tests {
             expires: None,
             created: 0,
             used: None,
+            ..Default::default()
         };
         let tok = rows(&Subject::Token(token(&["acme"], Role::Read), dev.clone()));
         assert_eq!(
@@ -1150,6 +1155,7 @@ mod tests {
             expires: None,
             created: 0,
             used: None,
+            ..Default::default()
         };
         let ops = Caller {
             user: Some(app.auth.create_user("ops", "ops-password", true).unwrap()),
@@ -1245,6 +1251,7 @@ mod tests {
             expires: None,
             created: 0,
             used: None,
+            ..Default::default()
         };
         let ops = Caller {
             user: Some(app.auth.create_user("ops", "ops-password", true).unwrap()),
