@@ -120,7 +120,7 @@ fn schemas() -> Value {
                     (
                         "code",
                         text(
-                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; quota_exceeded (507, class permanent): new bytes past a repository's quota that refuses them, which removing what it no longer needs and measuring it again (POST usage/measure) makes room for; confirm_required (428): a call that cannot be undone, answered with what it would lose (loss) and an id (confirm) the same call takes as ?confirm= within 10 minutes; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
+                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; quota_exceeded (507, class permanent): new bytes past a repository's quota that refuses them, which removing what it no longer needs and measuring it again (POST usage/measure) makes room for; confirm_required (428): a call that cannot be undone, answered with what it would lose (loss) and an id (confirm) the same call takes as ?confirm= within 10 minutes; destroy_required (403): what cannot be undone, by a caller without the right to it (to a repository: a server admin, or an admin grant that may destroy; a token made with destroy); token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
                         ),
                     ),
                     (
@@ -1197,6 +1197,13 @@ fn schemas() -> Value {
                     ("repo", text("Repository; * for all.")),
                     ("subject", text("user:<name> or team:<name>.")),
                     ("role", sref("Role")),
+                    // Lane d (P10b).
+                    (
+                        "destroy",
+                        text_bool(
+                            "Of an admin grant: it may do what cannot be undone (delete the repository, a file's version, keep fewer versions).",
+                        ),
+                    ),
                 ],
                 &["repo", "subject", "role"],
             ),
@@ -2051,6 +2058,13 @@ fn schemas() -> Value {
                 vec![
                     ("subject", text("user:<name> or team:<name>.")),
                     ("role", sref("Role")),
+                    // Lane d (P10b).
+                    (
+                        "destroy",
+                        text_bool(
+                            "Of an admin grant (default true): false gives it all but what cannot be undone. One who may not destroy there gives an admin grant without it (true then refused, 403 destroy_required).",
+                        ),
+                    ),
                 ],
                 &["subject", "role"],
             ),
@@ -2595,7 +2609,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/repos/{repo}/history", "history", "The versions of a file of a hosted files repository, newest first (its path's file_history rule keeps them); a removed file's too, none current, while they are kept.")
             .query_required("path", "The file.")
             .reply(200, "Its versions; empty for a file that keeps none.", object("", vec![("path", string()), ("versions", array(sref("FileVersion")))], &["path", "versions"])),
-        op("delete", "/api/v1/repos/{repo}/history", "history_delete", "Delete one version of a file (S3's DeleteObjectVersion; write role, a token that writes only under some paths under them): not the file at the path now (409: remove or replace it first). Its number is not given again; its blob is left to garbage collection.")
+        op("delete", "/api/v1/repos/{repo}/history", "history_delete", "Delete one version of a file (S3's DeleteObjectVersion; a repository admin who may destroy there, lane d): not the file at the path now (409: remove or replace it first). Its number is not given again; its blob is left to garbage collection.")
             .query_required("path", "The file.")
             .query_required("version", "The version's number.")
             .reply(200, "The version deleted.", object("", vec![("path", string()), ("deleted", sref("FileVersion"))], &["path", "deleted"])),
@@ -3623,7 +3637,7 @@ fn lane_d_confirm(method: &str, path: &str, v: &mut Value) {
         None => "The first call".to_string(),
     };
     let desc = format!(
-        "{first} answers 428 (code confirm_required) with what it would lose and an id: the same call with ?confirm=<id>, by the same caller within 10 minutes, does it."
+        "{first} answers 428 (code confirm_required) with what it would lose and an id: the same call with ?confirm=<id>, by the same caller within 10 minutes, does it. A caller without the right to destroy is refused first (403, code destroy_required): in a repository, a server admin or an admin grant that may destroy; a token, only one made with destroy."
     );
     if !v["parameters"].is_array() {
         v["parameters"] = json!([]);

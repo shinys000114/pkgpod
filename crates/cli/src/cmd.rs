@@ -341,6 +341,12 @@ pub enum GrantCmd {
         repo: String,
         subject: String,
         role: String,
+        // Lane d (P10b).
+        /// Of role admin: all but what cannot be undone (deleting the
+        /// repository, a file's version, keeping fewer versions). An
+        /// admin grant may destroy only where its maker may.
+        #[arg(long)]
+        no_destroy: bool,
     },
     /// Take `user:<name>`'s or `team:<name>`'s role on a repository away.
     Revoke { repo: String, subject: String },
@@ -1680,7 +1686,12 @@ pub fn run(
                 x.print(&v, |v| {
                     let mut rows = vec![vec!["SUBJECT".into(), "ROLE".into()]];
                     for g in v.as_array().into_iter().flatten() {
-                        rows.push(vec![s(&g["subject"]), s(&g["role"])]);
+                        // Lane d (P10b): an admin grant that may not destroy.
+                        let role = match g["destroy"].as_bool() {
+                            Some(false) => format!("{} (no destroy)", s(&g["role"])),
+                            _ => s(&g["role"]),
+                        };
+                        rows.push(vec![s(&g["subject"]), role]);
                     }
                     table(rows);
                 });
@@ -1689,11 +1700,16 @@ pub fn run(
                 repo,
                 subject,
                 role,
+                no_destroy,
             } => {
+                let mut body = json!({"subject": subject, "role": role});
+                if no_destroy {
+                    body["destroy"] = json!(false);
+                }
                 c.send(
                     Method::PUT,
                     &format!("/api/v1/repos/{}/grants", enc(&repo)),
-                    &json!({"subject": subject, "role": role}),
+                    &body,
                 )?;
             }
             GrantCmd::Revoke { repo, subject } => {

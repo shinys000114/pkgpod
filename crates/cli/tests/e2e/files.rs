@@ -1679,7 +1679,8 @@ fn history_delete_takes_one_version_never_the_current_file() {
         assert!(e.contains(says), "{n}: {e}");
     }
 
-    // By the API: a reader may not; a number it must be.
+    // By the API: a reader may not, nor (lane d, P10b) a writer: its
+    // admins who may destroy do; a number it must be.
     let api = |q: &str| format!("{}/api/v1/repos/storage/history?path={path}{q}", s.api);
     let reader = s.mktoken("reader --repos storage");
     let r = send_as(
@@ -1690,8 +1691,16 @@ fn history_delete_takes_one_version_never_the_current_file() {
     );
     assert_eq!(r.status, 403, "{}", r.body);
     let writer = s.mktoken("ci --repos storage --write");
+    let r = send_as(
+        reqwest::Method::DELETE,
+        &api("&version=1"),
+        Who::Bearer(&writer),
+        "",
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    let pw = admin_password(&s);
     for q in ["&version=x", "&version=0", ""] {
-        let r = send_as(reqwest::Method::DELETE, &api(q), Who::Bearer(&writer), "");
+        let r = send_as(reqwest::Method::DELETE, &api(q), Who::Pw("admin", &pw), "");
         assert_eq!(r.status, 400, "{q}: {}", r.body);
     }
     assert_eq!(seqs(), [3, 1]);

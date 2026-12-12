@@ -351,6 +351,8 @@ fn galaxy_task_of_a_held_import_survives_a_dump() {
         &pw,
     )
     .unwrap();
+    // Lane d (P10b): a login that may reject.
+    logins_may_destroy(&s.dir.path().join("new"));
 
     let read = || {
         let r = send_as(reqwest::Method::GET, &task, Who::Pw("admin", &pw), "");

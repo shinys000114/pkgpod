@@ -95,6 +95,10 @@ pub enum Error {
         loss: Box<serde_json::Value>,
         confirm: String,
     },
+    /// Lane d (P10b): what cannot be undone, by a caller without the
+    /// right to it: a 403, code `destroy_required` ([`destroy`]).
+    #[error("{0}")]
+    DestroyRequired(String),
     #[error(transparent)]
     Engine(#[from] pkgpod_engine::Error),
     #[error(transparent)]
@@ -132,7 +136,9 @@ impl Error {
             }
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
             Error::Engine(E::Precondition(_)) => StatusCode::PRECONDITION_FAILED,
-            Error::Forbidden(_) | Error::SecondFactorSetup => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::SecondFactorSetup | Error::DestroyRequired(_) => {
+                StatusCode::FORBIDDEN
+            }
             Error::Unauthorized
             | Error::LoginFailed(_)
             | Error::TokenRequired
@@ -191,6 +197,7 @@ impl Error {
             Error::SecondFactor(_) => envelope::SECOND_FACTOR,
             Error::SecondFactorSetup => envelope::SECOND_FACTOR_SETUP,
             Error::ConfirmRequired { .. } => envelope::CONFIRM_REQUIRED,
+            Error::DestroyRequired(_) => envelope::DESTROY_REQUIRED,
             _ => envelope::code_of(self.status()),
         }
     }
@@ -1912,6 +1919,7 @@ mod tests {
         let req = api::GrantReq {
             subject: "user:dev".into(),
             role: "admin".into(),
+            destroy: None,
         };
         let write = api::grant(
             State(app.clone()),

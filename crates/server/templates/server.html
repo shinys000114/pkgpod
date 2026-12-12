@@ -143,11 +143,11 @@
   <p class="muted small">To move clients to a new key without a day apt refuses: <span class="mono">pkgpod key rotate &lt;key&gt; --to &lt;next&gt; --days 30</span>; both sign until the end, then the next key takes its place.</p></div>
   {% endif %}
   <div class="card-body">
-  <form class="inline" hx-post="/c/keys/generate" hx-target="#server-result">
+  <form class="inline" id="key-gen" hx-post="/c/keys/generate" hx-target="#server-result">
     New key <input name="name" required placeholder="main" size="10" autocomplete="off" autocapitalize="off" spellcheck="false"> for <input name="uid" required placeholder="Team packages &lt;packages@example.org&gt;" size="36" autocomplete="off"> <label class="check"><input type="checkbox" name="replace" autocomplete="off"> Replace the existing key</label> <button type="submit">Generate</button>
   </form>
   <details class="more"><summary>Import a key</summary>
-  <form hx-post="/c/keys" hx-target="#server-result">
+  <form id="key-import" hx-post="/c/keys" hx-target="#server-result">
     <div class="fields">
       <label class="field"><span>Import a key as</span><input name="name" required placeholder="name" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field"><span>Its passphrase</span><input name="passphrase" type="password" autocomplete="new-password" placeholder="if it has one"></label>

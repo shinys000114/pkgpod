@@ -247,7 +247,8 @@ pub(crate) async fn held_reject(
         let (_, h) = held_of(app, &c2, &repo2, id)?;
         let at = format!("/api/v1/repos/{repo2}/held/{id}/reject");
         let call = crate::destroy::call("POST", &at, &json!(String::from_utf8_lossy(&body2)));
-        crate::destroy::confirmed(app, &c2, &call, q.id(), || {
+        let right = || crate::destroy::may_repo(app, &c2, &repo2);
+        crate::destroy::confirmed_if(app, &c2, &call, q.id(), || {
             let mut names: Vec<String> = h.items.iter().map(|(n, v)| format!("{n} {v}")).collect();
             if names.is_empty() {
                 names = h.changes.iter().map(|x| x.path.clone()).collect();
@@ -257,7 +258,7 @@ pub(crate) async fn held_reject(
                 h.actor, h.summary
             );
             Ok(Some((said, json!({"held": 1, "names": names}))))
-        })
+        }, right)
     })
     .await?;
     held_reject_confirmed(State(app), Who(c), Path((repo, id)), body).await

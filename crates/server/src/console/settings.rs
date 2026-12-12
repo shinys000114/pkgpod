@@ -1528,6 +1528,12 @@ pub(crate) async fn grant(
     let req = api::GrantReq {
         subject: form_get(&form, "subject").to_string(),
         role: form_get(&form, "role").to_string(),
+        // Lane d (P10b): as its maker may, unless the form says.
+        destroy: match form_get(&form, "destroy") {
+            "false" => Some(false),
+            "true" => Some(true),
+            _ => None,
+        },
     };
     let said = role_said(&req.subject, &req.role);
     match api::grant(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {

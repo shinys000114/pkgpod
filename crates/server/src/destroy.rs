@@ -11,12 +11,21 @@
 //!
 //! Who may call a route is checked first, as the call itself is: one
 //! that may not is refused as before, told nothing of what it holds.
+//! Then the right to destroy: to a repository, [`Auth::may_destroy`]
+//! (a server admin, or an admin grant that may destroy; through a
+//! token, one made to); to the server's own (users, teams, keys, days
+//! of records), its callers as before, a token made to destroy. One
+//! without it is refused 403, code `destroy_required`, before anything
+//! is said of what would be lost.
+//!
+//! [`Auth::may_destroy`]: crate::auth::Auth::may_destroy
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 use crate::auth::Caller;
 use crate::{App, Error, Result};
@@ -68,6 +77,20 @@ pub fn confirmed(
     confirm: Option<&str>,
     loss: impl FnOnce() -> Result<Option<(String, Value)>>,
 ) -> Result<()> {
+    confirmed_if(app, c, call, confirm, loss, || Ok(()))
+}
+
+/// [`confirmed`] of a call that needs the right `right` checks where it
+/// destroys: before its loss is told, and again when its id comes back
+/// (a right may go meanwhile).
+pub fn confirmed_if(
+    app: &App,
+    c: &Caller,
+    call: &str,
+    confirm: Option<&str>,
+    loss: impl FnOnce() -> Result<Option<(String, Value)>>,
+    right: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let now = pkgpod_base::now();
     let me = who(c);
     let mut stale = false;
@@ -78,7 +101,8 @@ pub fn confirmed(
             match m.get(id) {
                 Some(p) if p.who == me && p.call == call => {
                     m.remove(id);
-                    return Ok(());
+                    drop(m);
+                    return right();
                 }
                 _ => stale = true,
             }
@@ -87,6 +111,7 @@ pub fn confirmed(
     let Some((said, loss)) = loss()? else {
         return Ok(());
     };
+    right()?;
     let id = pkgpod_base::random_hex(16);
     app.confirms
         .0
@@ -115,9 +140,87 @@ pub fn confirmed(
     })
 }
 
-/// The call key of `method` at `path` with `body`.
+/// The call key of `method` at `path` with `body`: its body hashed, so
+/// that what an id is kept for holds no secret a body sends (a key's).
 pub fn call(method: &str, path: &str, body: &Value) -> String {
-    format!("{method} {path}\n{body}")
+    let h = sha2::Sha256::digest(body.to_string().as_bytes());
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{method} {path} {hex}")
+}
+
+/// Lane d (P10b): that `c` may destroy in repository `repo`
+/// ([`crate::auth::Auth::may_destroy`]).
+pub fn may_repo(app: &App, c: &Caller, repo: &str) -> Result<()> {
+    if app.auth.may_destroy(c, repo) {
+        return Ok(());
+    }
+    Err(refused(c, Some(repo)))
+}
+
+/// Lane d (P10b): that `c`, who may call a route of the server's own
+/// that destroys, may destroy: a token only if made to.
+pub fn may_server(c: &Caller) -> Result<()> {
+    match &c.scope {
+        Some(s) if !s.destroy || s.publisher.is_some() => Err(refused(c, None)),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal of what cannot be undone to `c` (in `repo`).
+pub fn refused(c: &Caller, repo: Option<&str>) -> Error {
+    let token = c.scope.as_ref();
+    let msg = match (token, repo) {
+        (Some(s), _) if s.publisher.is_some() => {
+            "a trusted publishing token may not do what cannot be undone".to_string()
+        }
+        (Some(s), _) if !s.destroy => "this token may not do what cannot be undone: log in \
+             with pkgpod login --destroy (a login token for a day), or make one with \
+             pkgpod token create --destroy"
+            .to_string(),
+        (_, Some(r)) => format!(
+            "{} may not do what cannot be undone to {r}: a server admin may, or one whose \
+             admin grant on it may destroy (pkgpod grant set {r} user:{} admin)",
+            c.name(),
+            c.name()
+        ),
+        (_, None) => format!("{} may not do what cannot be undone", c.name()),
+    };
+    Error::DestroyRequired(msg)
+}
+
+/// Lane d (P10b): whether grant `subject` (`user:<name>` or
+/// `team:<name>`) on `repo` (`*`: every repository) may destroy.
+pub fn grant_destroys(app: &App, repo: &str, subject: &str) -> Result<bool> {
+    let (kind, name) = subject.split_once(':').unwrap_or(("", subject));
+    Ok(app.db.read(|c| {
+        c.query_row(
+            "SELECT ifnull(max(g.destroy), 0) FROM grants g
+             LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
+             WHERE g.role = 'admin'
+               AND (CASE WHEN ?1 = '*' THEN g.repo IS NULL
+                    ELSE g.repo = (SELECT id FROM repos WHERE name = ?1) END)
+               AND ((?2 = 'user' AND u.name = ?3) OR (?2 = 'team' AND t.name = ?3))",
+            rusqlite::params![repo, kind, name],
+            |r| r.get::<_, i64>(0),
+        )
+    })? != 0)
+}
+
+/// Lane d (P10b): makes grant `subject` on `repo` (as [`grant_destroys`]
+/// names it) destroy or not.
+pub fn set_grant_destroys(app: &App, repo: &str, subject: &str, destroy: bool) -> Result<()> {
+    let (kind, name) = subject.split_once(':').unwrap_or(("", subject));
+    app.db.write(|tx| {
+        tx.execute(
+            "UPDATE grants SET destroy = ?4
+             WHERE (CASE WHEN ?1 = '*' THEN repo IS NULL
+                    ELSE repo = (SELECT id FROM repos WHERE name = ?1) END)
+               AND ((?2 = 'user' AND user = (SELECT id FROM users WHERE name = ?3))
+                 OR (?2 = 'team' AND team = (SELECT id FROM teams WHERE name = ?3)))",
+            rusqlite::params![repo, kind, name, destroy],
+        )
+    })?;
+    Ok(())
 }
 
 /// `n` things in words: "1 version", "3 versions".
@@ -299,4 +402,59 @@ pub fn days_loss(set: &[(&str, i64, i64)]) -> Option<(String, Value)> {
         .collect();
     let said = format!("This removes {}.", names.join("; "));
     Some((said, json!({"settings": settings, "names": names})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{Scope, User};
+
+    fn boss(scope: Option<Scope>) -> Caller {
+        Caller {
+            user: Some(User {
+                id: 1,
+                name: "boss".into(),
+                admin: true,
+                disabled: false,
+                created: 0,
+            }),
+            scope,
+        }
+    }
+
+    /// The server's own destroys: a session may, a token only if made
+    /// to (and never a publisher's); the refusal says how to get one.
+    #[test]
+    fn a_token_destroys_only_if_made_to() {
+        assert!(may_server(&boss(None)).is_ok());
+        let made = Scope {
+            destroy: true,
+            ..Default::default()
+        };
+        assert!(may_server(&boss(Some(made))).is_ok());
+        let e = may_server(&boss(Some(Scope::default()))).unwrap_err();
+        assert_eq!(e.code(), "destroy_required");
+        assert_eq!(e.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(e.to_string().contains("pkgpod login --destroy"), "{e}");
+        let publisher = Scope {
+            destroy: true,
+            publisher: Some("trust:ci".into()),
+            ..Default::default()
+        };
+        assert!(may_server(&boss(Some(publisher))).is_err());
+    }
+
+    /// A call's key holds no body it was sent, only its hash; another
+    /// body is another call.
+    #[test]
+    fn a_calls_key_hashes_its_body() {
+        let secret = json!({"secret_key": "made-up-secret"});
+        let k = call("PUT", "/api/v1/keys/k", &secret);
+        assert!(!k.contains("made-up-secret"), "{k}");
+        assert_ne!(
+            k,
+            call("PUT", "/api/v1/keys/k", &json!({"secret_key": "other"}))
+        );
+        assert_eq!(k, call("PUT", "/api/v1/keys/k", &secret));
+    }
 }

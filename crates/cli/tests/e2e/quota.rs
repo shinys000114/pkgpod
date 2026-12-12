@@ -592,8 +592,29 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     );
     let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/acme", admin, fewer.clone());
     let id = confirm_id(st, &v).unwrap();
+    // A token not made to destroy is refused, before any loss is told.
     let other = s.mktoken("other --admin");
     let at = with_confirm("/api/v1/repos/acme", &id);
+    let (st, v, _) = call(&s, M::PATCH, &at, As::Token(&other), fewer.clone());
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("pkgpod login --destroy"),
+        "{v}"
+    );
+    assert!(v.get("loss").is_none(), "{v}");
+    let (st, v, _) = call(
+        &s,
+        M::DELETE,
+        "/api/v1/users/admin",
+        As::Token(&other),
+        Value::Null,
+    );
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    // One that is (as login --destroy makes one): not the id's caller.
+    sql(&s, "UPDATE tokens SET destroy = 1 WHERE name = 'other'");
     let (st, v, _) = call(&s, M::PATCH, &at, As::Token(&other), fewer.clone());
     assert!(confirm_id(st, &v).is_some(), "{st} {v}");
     assert_eq!(
@@ -617,6 +638,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     repo(&s, "storage -f files -s file_history=monthly/=3");
     upload_text(&s, "storage", "monthly/hello.img", "one");
     upload_text(&s, "storage", "monthly/hello.img", "two");
+    upload_text(&s, "storage", "monthly/hello.img", "three");
     let del = "/api/v1/repos/storage/history?path=monthly/hello.img&version=1";
     let (st, v, _) = call(&s, M::DELETE, del, admin, Value::Null);
     assert!(confirm_id(st, &v).is_some(), "{st} {v}");
@@ -624,6 +646,38 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     assert!(names.contains("monthly/hello.img version 1"), "{v}");
     let (st, v, _) = call_confirmed(&s, M::DELETE, del, admin, Value::Null);
     assert_eq!((st, &v["deleted"]["seq"]), (200, &json!(1)), "{v}");
+
+    // An admin grant made not to destroy: all else, not that, refused
+    // before any loss is told. Its holder may not give itself the right
+    // back.
+    user(&s, "alice");
+    cli_ok(&s, "grant set storage user:alice admin --no-destroy");
+    let listed = cli_ok(&s, "grant list storage");
+    assert!(listed.contains("admin (no destroy)"), "{listed}");
+    let alice = As::User("alice", "alice-password");
+    let grants = "/api/v1/repos/storage/grants";
+    let (st, v, _) = call(&s, M::GET, grants, alice, Value::Null);
+    assert_eq!((st, &v[0]["destroy"]), (200, &json!(false)), "{v}");
+    let del = "/api/v1/repos/storage/history?path=monthly/hello.img&version=2";
+    let (st, v, _) = call(&s, M::DELETE, del, alice, Value::Null);
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    assert!(v.get("loss").is_none(), "{v}");
+    let keep = json!({"settings": {"description": "kept"}});
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/storage", alice, keep);
+    assert_eq!(st, 200, "{v}");
+    let again = json!({"subject": "user:alice", "role": "admin", "destroy": true});
+    let (st, v, _) = call(&s, M::PUT, grants, alice, again);
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    let plain = json!({"subject": "user:alice", "role": "admin"});
+    let (st, v, _) = call(&s, M::PUT, grants, alice, plain);
+    assert_eq!(st, 204, "{v}");
+    assert!(cli_ok(&s, "grant list storage").contains("admin (no destroy)"));
+    // Given by the admin, it may: asked, then done.
+    cli_ok(&s, "grant set storage user:alice admin");
+    let (st, v, _) = call(&s, M::DELETE, del, alice, Value::Null);
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    let (st, v, _) = call_confirmed(&s, M::DELETE, del, alice, Value::Null);
+    assert_eq!((st, &v["deleted"]["seq"]), (200, &json!(2)), "{v}");
 
     // Fewer days of ended jobs: asked; more: at once.
     let jobs = json!({"jobs_days": 30});

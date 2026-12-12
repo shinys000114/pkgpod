@@ -165,9 +165,14 @@ pub(crate) async fn team_delete(
             &format!("/api/v1/teams/{team}"),
             &serde_json::Value::Null,
         );
-        crate::destroy::confirmed(app, &c, &call, q.id(), || {
-            crate::destroy::team_loss(app, &team).map(Some)
-        })?;
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.id(),
+            || crate::destroy::team_loss(app, &team).map(Some),
+            || crate::destroy::may_server(&c),
+        )?;
         app.auth.delete_team(&team)?;
         app.auth.audit(c.name(), "team delete", &team, "");
         Ok(StatusCode::NO_CONTENT)

@@ -255,17 +255,17 @@ pub fn below_usage(app: &App, r0: &RepoInfo, r: &RepoInfo) -> Option<String> {
     })
 }
 
-/// Lane d (P10b): what changing `r0`'s settings by `patch` (to those of
-/// `after`) loses or starts refusing, as [`crate::destroy`] asks it:
+/// Lane d (P10b): what changing `r0`'s settings to those of `after`
+/// loses (`l`, as the engine reads it) or starts refusing, as
+/// [`crate::destroy`] asks it:
 /// versions and files' versions kept no more, and a quota that starts
 /// refusing (or refuses at less) though the repository holds more.
 pub fn patch_loss(
     app: &App,
     r0: &RepoInfo,
     after: &RepoInfo,
-    patch: &Value,
+    l: pkgpod_engine::loss::Loss,
 ) -> Result<Option<(String, Value)>> {
-    let l = app.engine.loss_of_settings(r0, patch)?;
     let refused = rollout(app, r0, after);
     if l == pkgpod_engine::loss::Loss::default() && refused.is_none() {
         return Ok(None);

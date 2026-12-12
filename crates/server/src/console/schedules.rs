@@ -558,7 +558,7 @@ pub(crate) async fn key_generate(
         // Lane d (P10b): what replacing it loses, asked first.
         Err(e @ Error::ConfirmRequired { .. }) => {
             let label = format!("Replace {}", form_get(&form, "name").trim());
-            super::confirm::or_err(e, "/c/keys/generate", &form, &label)
+            super::confirm::or_err_form(e, "key-gen", &label)
         }
         Err(e) => key_refused(e),
     }
@@ -585,8 +585,10 @@ pub(crate) async fn key_add(
         Ok(_) => refresh(),
         // Lane d (P10b): what replacing it loses, asked first.
         Err(e @ Error::ConfirmRequired { .. }) => {
+            // The form's own button: the secret key is not written back
+            // into the page.
             let label = format!("Replace {}", form_get(&form, "name").trim());
-            super::confirm::or_err(e, "/c/keys", &form, &label)
+            super::confirm::or_err_form(e, "key-import", &label)
         }
         Err(e) => key_refused(e),
     }

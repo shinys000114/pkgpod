@@ -82,8 +82,9 @@ pub(crate) struct DeleteQ {
 }
 
 /// Deletes version `?version=` (its number) of the file at `?path=`, as
-/// S3's DeleteObjectVersion: a writer's, as a removal is (a token that
-/// writes only under some paths, under them). The file there now is
+/// S3's DeleteObjectVersion: lane d (P10b), a repository admin's who may
+/// destroy there ([`crate::destroy::may_repo`]; a token that writes
+/// only under some paths, under them). The file there now is
 /// not deleted so (409: remove or replace it first). Its number is not
 /// given again; its blob is left to garbage collection. The version it
 /// deleted.
@@ -96,6 +97,8 @@ pub(crate) async fn history_delete(
     blocking(&app, move |app| {
         let _held = app.hold_names();
         let (r, fence) = app.repo_to_write(&c, &repo)?;
+        // Lane d (P10b): its admins, who may destroy there (below).
+        app.repo_for(&c, &repo, Role::Admin)?;
         let path = file_of(app, &r, &q.path)?;
         if let Some(f) = &fence {
             f.check([path])?;
@@ -118,13 +121,20 @@ pub(crate) async fn history_delete(
             &format!("/api/v1/repos/{repo}/history"),
             &json!({"path": path, "version": seq}),
         );
-        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
-            let l = app.engine.loss_of_file_version(&r, path, seq)?;
-            Ok(Some(crate::destroy::engine_loss(
-                &format!("Deleting {path} version {seq}"),
-                &l,
-            )))
-        })?;
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.confirm.as_deref(),
+            || {
+                let l = app.engine.loss_of_file_version(&r, path, seq)?;
+                Ok(Some(crate::destroy::engine_loss(
+                    &format!("Deleting {path} version {seq}"),
+                    &l,
+                )))
+            },
+            || crate::destroy::may_repo(app, &c, &repo),
+        )?;
         let v = app.engine.delete_file_version(&r, path, seq)?;
         app.auth.audit(
             c.name(),

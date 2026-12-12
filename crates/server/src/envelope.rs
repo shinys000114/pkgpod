@@ -65,6 +65,10 @@ pub const DISK_FULL: &str = "disk_full";
 /// [`crate::destroy`]).
 pub const CONFIRM_REQUIRED: &str = "confirm_required";
 
+/// Lane d (P10b): the code of what cannot be undone, refused to a
+/// caller without the right to it (a 403, [`crate::destroy`]).
+pub const DESTROY_REQUIRED: &str = "destroy_required";
+
 /// The code of new bytes refused as they would take a repository past
 /// its quota (`quota_refuse`, [`crate::ops::quota`]): a 507 of class
 /// permanent, logged at warn as [`DISK_FULL`] is.

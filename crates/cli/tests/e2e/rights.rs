@@ -3655,8 +3655,9 @@ fn token_prefix_operations_and_removals_change_only_paths_under_them() {
 
 /// A token that writes only under some paths folds dated files there
 /// (fold-dates of its directory), and is refused one whose changes
-/// reach elsewhere (another directory, the whole tree); it deletes a
-/// file's version only under them too.
+/// reach elsewhere (another directory, the whole tree); a file's
+/// version it deletes nowhere (lane d, P10b: its repository's admins
+/// who may destroy do).
 #[test]
 fn token_prefix_fold_dates_and_version_deletes_only_under_its_prefixes() {
     let (s, tok) = token_prefix_server();
@@ -3685,18 +3686,12 @@ fn token_prefix_fold_dates_and_version_deletes_only_under_its_prefixes() {
     assert_eq!(st, 404);
     cli_ok(&s, "op storage fold-dates path=other -y");
 
-    // A version: under its prefixes alone.
-    with(&[
-        "history",
-        "storage",
-        "monthly/acme/hello.img",
-        "--rm",
-        "1",
-        "-y",
-    ])
-    .unwrap();
-    let e = with(&["history", "storage", "other/hello.img", "--rm", "1", "-y"]).unwrap_err();
-    assert!(e.contains(TOKEN_PREFIX_SAID), "{e}");
+    // A version: not under its prefixes either; the admin deletes it.
+    for p in ["monthly/acme/hello.img", "other/hello.img"] {
+        let e = with(&["history", "storage", p, "--rm", "1", "-y"]).unwrap_err();
+        assert!(e.contains(TOKEN_PREFIX_SAID), "{p}: {e}");
+    }
+    cli_ok(&s, "history storage monthly/acme/hello.img --rm 1 -y");
     let n = |p: &str| {
         s.json(&["history", "storage", p])["versions"]
             .as_array()

@@ -230,6 +230,9 @@ impl Server {
             pw.trim(),
         )
         .unwrap();
+        // Lane d (P10b): and may do what cannot be undone, as a login
+        // with --destroy (lane c's) makes it; set so here until then.
+        sql(&s, "UPDATE tokens SET destroy = 1 WHERE kind = 'login'");
         let mut set = vec![
             "settings",
             "--disk-warn-percent",
@@ -2120,4 +2123,14 @@ impl Console<'_> {
         again.push(("confirm_id", &id));
         self.send(path, &again)
     }
+}
+
+/// The login tokens of the server whose data is `data` made to destroy,
+/// as a login with --destroy (lane c's) makes one: for a test that logs
+/// in again (a server made from a dump).
+pub(crate) fn logins_may_destroy(data: &Path) {
+    let c = rusqlite::Connection::open(data.join("pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    c.execute_batch("UPDATE tokens SET destroy = 1 WHERE kind = 'login'")
+        .unwrap();
 }

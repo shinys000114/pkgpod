@@ -1645,9 +1645,19 @@ pub(crate) async fn settings_patch(
             .map(|(s, v)| (s.name.to_string(), json!(v)))
             .collect();
         let call = crate::destroy::call("PATCH", "/api/v1/settings", &Value::Object(body));
-        crate::destroy::confirmed(app, &c, &call, q.id(), || {
-            Ok(crate::destroy::days_loss(&days))
-        })?;
+        let fewer = crate::destroy::days_loss(&days);
+        let destroys = fewer.is_some();
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.id(),
+            || Ok(fewer),
+            || match destroys {
+                true => crate::destroy::may_server(&c),
+                false => Ok(()),
+            },
+        )?;
         let old_days = crate::serving::stats::days_kept(app);
         app.db.write(|tx| {
             for (s, v) in &set {
@@ -2008,9 +2018,21 @@ pub(crate) fn patch_held(
         settings: next.clone(),
         ..r0.clone()
     };
-    crate::destroy::confirmed(app, c, &call, confirm, || {
-        crate::ops::quota::patch_loss(app, &r0, &after, &req.settings)
-    })?;
+    // Versions lost need the right to destroy; a quota that starts
+    // refusing is asked, as a server admin's change.
+    let lost = app.engine.loss_of_settings(&r0, &req.settings)?;
+    let destroys = lost != pkgpod_engine::loss::Loss::default();
+    crate::destroy::confirmed_if(
+        app,
+        c,
+        &call,
+        confirm,
+        || crate::ops::quota::patch_loss(app, &r0, &after, lost),
+        || match destroys {
+            true => crate::destroy::may_repo(app, c, repo),
+            false => Ok(()),
+        },
+    )?;
     #[cfg(test)]
     app.before_settings_write(repo);
     let leave = if req.release {
@@ -2116,13 +2138,20 @@ pub(crate) async fn repo_delete(
             &format!("/api/v1/repos/{repo}"),
             &json!({"remove_tree": remove_tree, "release": release}),
         );
-        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
-            let l = app.engine.loss_of_delete(&r)?;
-            Ok(Some(crate::destroy::engine_loss(
-                &format!("Deleting {repo}"),
-                &l,
-            )))
-        })?;
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.confirm.as_deref(),
+            || {
+                let l = app.engine.loss_of_delete(&r)?;
+                Ok(Some(crate::destroy::engine_loss(
+                    &format!("Deleting {repo}"),
+                    &l,
+                )))
+            },
+            || crate::destroy::may_repo(app, &c, &repo),
+        )?;
         app.delete_repo_leaving(&repo, c.name(), remove_tree, leave)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -3213,7 +3242,15 @@ pub(crate) async fn grants(
         } else {
             app.repo_for(&c, &repo, Role::Admin)?;
         }
-        Ok(Json(json!(app.auth.grants(Some(&repo))?)))
+        let mut v = json!(app.auth.grants(Some(&repo))?);
+        // Lane d (P10b): whether each admin grant may destroy.
+        for g in v.as_array_mut().into_iter().flatten() {
+            if g["role"] == "admin" {
+                let subject = g["subject"].as_str().unwrap_or_default().to_string();
+                g["destroy"] = json!(crate::destroy::grant_destroys(app, &repo, &subject)?);
+            }
+        }
+        Ok(Json(v))
     })
     .await
 }
@@ -3223,6 +3260,10 @@ pub(crate) async fn grants(
 pub(crate) struct GrantReq {
     pub(crate) subject: String,
     pub(crate) role: String,
+    /// Lane d (P10b): of an admin grant, whether it may destroy
+    /// (default: as its maker may).
+    #[serde(default)]
+    pub(crate) destroy: Option<bool>,
 }
 
 pub(crate) async fn grant(
@@ -3238,13 +3279,30 @@ pub(crate) async fn grant(
         } else {
             app.repo_for(&c, &repo, Role::Admin)?;
         }
-        app.auth
-            .grant(&repo, &req.subject, Role::parse(&req.role)?)?;
+        let role = Role::parse(&req.role)?;
+        // Lane d (P10b): an admin grant may destroy where its maker may
+        // (asked for by one who may not: refused).
+        let may = match repo.as_str() {
+            "*" => c.is_admin() && crate::destroy::may_server(&c).is_ok(),
+            r => app.auth.may_destroy(&c, r),
+        };
+        if role == Role::Admin && req.destroy == Some(true) && !may {
+            let r = (repo != "*").then_some(repo.as_str());
+            return Err(crate::destroy::refused(&c, r));
+        }
+        let destroy = role == Role::Admin && req.destroy.unwrap_or(true) && may;
+        app.auth.grant(&repo, &req.subject, role)?;
+        crate::destroy::set_grant_destroys(app, &repo, &req.subject, destroy)?;
+        let without = if role == Role::Admin && !destroy {
+            " (may not destroy)"
+        } else {
+            ""
+        };
         app.auth.audit(
             c.name(),
             "grant",
             &repo,
-            &format!("{} {}", req.subject, req.role),
+            &format!("{} {}{without}", req.subject, req.role),
         );
         Ok(StatusCode::NO_CONTENT)
     })
@@ -3472,9 +3530,14 @@ pub(crate) async fn user_delete(
     app.require_admin(&c)?;
     // Lane d (P10b): what goes with the user, asked first.
     let call = crate::destroy::call("DELETE", &format!("/api/v1/users/{user}"), &Value::Null);
-    crate::destroy::confirmed(&app, &c, &call, q.id(), || {
-        crate::destroy::user_loss(&app, &user).map(Some)
-    })?;
+    crate::destroy::confirmed_if(
+        &app,
+        &c,
+        &call,
+        q.id(),
+        || crate::destroy::user_loss(&app, &user).map(Some),
+        || crate::destroy::may_server(&c),
+    )?;
     app.auth.delete_user(&user)?;
     app.auth.audit(c.name(), "user delete", &user, "");
     Ok(StatusCode::NO_CONTENT)
@@ -4380,10 +4443,17 @@ fn key_replaced(
         path,
         body,
     );
-    crate::destroy::confirmed(app, c, &call, q.confirm.as_deref(), || {
-        let users = signing_with(app, name)?;
-        Ok(Some(crate::destroy::key_loss("Replacing", name, &users)))
-    })
+    crate::destroy::confirmed_if(
+        app,
+        c,
+        &call,
+        q.confirm.as_deref(),
+        || {
+            let users = signing_with(app, name)?;
+            Ok(Some(crate::destroy::key_loss("Replacing", name, &users)))
+        },
+        || crate::destroy::may_server(c),
+    )
 }
 
 fn yes_to(v: &Option<String>) -> bool {
@@ -4463,9 +4533,14 @@ pub(crate) async fn key_delete(
             &json!({"force": yes_to(&q.force)}),
         );
         let rotating = in_rotation(app, &name)?;
-        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
-            Ok((!rotating).then(|| crate::destroy::key_loss("Deleting", &name, &users)))
-        })?;
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.confirm.as_deref(),
+            || Ok((!rotating).then(|| crate::destroy::key_loss("Deleting", &name, &users))),
+            || crate::destroy::may_server(&c),
+        )?;
         app.keys.remove(&name)?;
         app.auth
             .audit(c.name(), "key delete", &name, &users.join(" "));
