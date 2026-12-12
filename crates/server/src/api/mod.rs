@@ -16,6 +16,7 @@
 
 pub(crate) mod blobs;
 pub(crate) mod contents;
+pub(crate) mod device;
 pub mod doctor;
 pub(crate) mod explain;
 pub mod export;
@@ -1132,8 +1133,11 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/users/{user}/identities/{id}",
             delete(signin::user_identity_delete),
         )
-        // Lane c (P10b): a master token's token for a host.
+        // Lane c (P10b): a master token's token for a host; a device's
+        // login.
         .route("/api/v1/tokens/host", post(token_kinds::host_token_create))
+        .route("/api/v1/device", post(device::device_start))
+        .route("/api/v1/device/token", post(device::device_token))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

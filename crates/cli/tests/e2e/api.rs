@@ -1288,6 +1288,23 @@ fn openapi_describes_what_the_api_sends() {
         .iter()
         .find(|t| t["id"] == m["info"]["id"]);
     assert_eq!(hosts.unwrap()["hosts"][0]["host"], "web1", "{listed}");
+    // Lane c (P10b): a device's login, off, then asked and pending.
+    let ask = json!({"name": "box"});
+    let (st, _) = a.check(a.anon("post", "/api/v1/device").json(&ask));
+    assert_eq!(st, 403);
+    let on = json!({"device_login": true, "console_url": s.api});
+    a.ok("patch", "/api/v1/settings", Some(on), 200);
+    let (st, v) = a.check(a.anon("post", "/api/v1/device").json(&ask));
+    assert_eq!(st, 200, "{v}");
+    let poll = json!({"device_code": v["device_code"]});
+    let (st, v) = a.check(a.anon("post", "/api/v1/device/token").json(&poll));
+    assert_eq!(
+        (st, &v["code"]),
+        (400, &json!("authorization_pending")),
+        "{v}"
+    );
+    let off = json!({"device_login": false, "console_url": ""});
+    a.ok("patch", "/api/v1/settings", Some(off), 200);
 
     // Every route was called.
     if tools {

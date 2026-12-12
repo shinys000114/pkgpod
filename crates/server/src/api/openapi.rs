@@ -2391,6 +2391,67 @@ fn schemas() -> Value {
         ("Identity", lane_b_identity()),
         // Lane c (P10b).
         ("HostTokenCreate", lane_c_host_token_create()),
+        (
+            "DeviceStart",
+            object(
+                "",
+                vec![(
+                    "name",
+                    text(
+                        "The device's name, 1 to 100 characters: its token is named device <name>.",
+                    ),
+                )],
+                &["name"],
+            ),
+        ),
+        (
+            "DeviceCodes",
+            object(
+                "",
+                vec![
+                    (
+                        "device_code",
+                        text("The device's secret, sent to POST /api/v1/device/token."),
+                    ),
+                    (
+                        "user_code",
+                        text("What a person types at verification_uri: eight letters, ABCD-EFGH."),
+                    ),
+                    (
+                        "verification_uri",
+                        text("The console's page to type it at: <console_url>/device."),
+                    ),
+                    (
+                        "verification_uri_complete",
+                        text("That page with the code filled in."),
+                    ),
+                    (
+                        "expires_in",
+                        json!({"type": "integer", "description": "Seconds the codes work (600)."}),
+                    ),
+                    (
+                        "interval",
+                        json!({"type": "integer", "description": "Seconds to wait between asks (5)."}),
+                    ),
+                ],
+                &[
+                    "device_code",
+                    "user_code",
+                    "verification_uri",
+                    "verification_uri_complete",
+                    "expires_in",
+                    "interval",
+                ],
+            ),
+        ),
+        (
+            "DeviceToken",
+            object(
+                "",
+                vec![("device_code", text("As POST /api/v1/device gave it."))],
+                &["device_code"],
+            ),
+        ),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -3089,6 +3150,13 @@ fn ops() -> Vec<Op> {
                 ("info", sref("Token")),
                 ("replaced", text_bool("The host's token made before was revoked.")),
             ], &["token", "info", "replaced"])),
+        // Lane c (P10b): a device's login (RFC 8628).
+        op("post", "/api/v1/device", "device_start", "A device's login asked for {name}; no credential: the device shows user_code and verification_uri, where someone signed in to the console approves or denies it, and asks POST /api/v1/device/token every interval seconds meanwhile. Only where the server setting device_login is on (else 403) and console_url is set (else 404). Its body, read before anyone is known, is at most 64 KiB (413) and comes whole within 10 seconds (408).")
+            .body("DeviceStart")
+            .reply(200, "The device's codes.", sref("DeviceCodes")),
+        op("post", "/api/v1/device/token", "device_token", "A device's ask for its token {device_code}; no credential. Until someone decides, 400 with code authorization_pending (slow_down: asked again within interval seconds); denied, access_denied; expired or used already, expired_token. Approved, the approver's login token (role write, 90 days, named device <name>), once. As POST /api/v1/device, only where device logins are on.")
+            .body("DeviceToken")
+            .reply(200, "The token and its description.", sref("TokenCreated")),
     ]
 }
 

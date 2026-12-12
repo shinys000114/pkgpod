@@ -28,6 +28,11 @@ enum Anon {
     /// Lane b (P10b): a sign-in through a sign-in integration, of none
     /// here (or none begun): a page that says so, 4xx, and no cookie.
     NoSignin,
+    // P10b lane c.
+    /// A page of what is off unless a server admin turns it on (device
+    /// logins): 403, saying so, to anyone; on, as [`Anon::Login`], back
+    /// to it after (e2e logins.rs).
+    Off,
 }
 
 use Anon::*;
@@ -96,6 +101,8 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/login/sso/{name}", NoSignin),
     ("/login/sso/{name}/callback", NoSignin),
     ("/account/linked", Login),
+    // P10b lane c: a device's login, approved by who signed in.
+    ("/device", Off),
 ];
 
 /// The console's GET routes as its router names them, and how many
@@ -231,6 +238,8 @@ fn console_anon_every_get_route_is_decided() {
                 }
                 // Lane b (P10b).
                 (NoSignin, _) => assert!((400..500).contains(&st), "{path}: {st}"),
+                // P10b lane c.
+                (Off, _) => assert_eq!(st, 403, "{path}: {to}"),
                 (Open, _) => {
                     assert_eq!(st, 303, "{path}");
                     assert_eq!(to, next_of(&path), "{path}");

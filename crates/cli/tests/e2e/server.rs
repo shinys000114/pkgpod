@@ -1090,6 +1090,8 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
             "main=/srv/cache//acme/:5",
             "main=/srv/cache/acme:5",
         ),
+        // Lane c (P10b).
+        ("device_login", "true", "true"),
     ];
     let names: Vec<&str> = set.iter().map(|x| x.0).collect();
     assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());

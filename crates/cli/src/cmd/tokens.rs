@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 use super::{Ctx, s, table, when};
-use crate::client::CliError;
+use crate::client::{CliError, Client, Saved, save};
 
 /// The token list (the API's answer `v`): a master token's host tokens
 /// under it, each with its last use and where from.
@@ -128,6 +128,81 @@ fn apt_auth_text(name: &str, machine: &str, token: &str) -> String {
         "# /etc/apt/auth.conf.d/{name} (owned by root, mode 0600)\n\
          machine {machine}\nlogin token\npassword {token}\n"
     )
+}
+
+/// `pkgpod login --device`: codes asked of the server at `url`, the
+/// address and code to approve them at printed, then asks until someone
+/// approves (the token saved) or denies, or the code expires.
+pub(super) fn login_device(url: &str) -> Result<(), CliError> {
+    use std::io::Write;
+    let c = Client::new(url, None)?;
+    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let host = match host.trim() {
+        "" => "cli",
+        h => h,
+    };
+    let v = c.post("/api/v1/device", &json!({ "name": host }))?;
+    let (Some(code), Some(device)) = (v["user_code"].as_str(), v["device_code"].as_str()) else {
+        return Err(CliError::other("no device code in the reply"));
+    };
+    println!(
+        "To log in, open {} and approve code {code} (signed in to the console),
+         or open {} and type it. Waiting for {} minutes ...",
+        s(&v["verification_uri_complete"]),
+        s(&v["verification_uri"]),
+        v["expires_in"].as_i64().unwrap_or(600) / 60
+    );
+    let _ = std::io::stdout().flush();
+    let http = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent(concat!("pkgpod/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| CliError::other(e.to_string()))?;
+    let mut wait = v["interval"].as_u64().unwrap_or(5).max(1);
+    let ends = std::time::Instant::now()
+        + std::time::Duration::from_secs(v["expires_in"].as_u64().unwrap_or(600));
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        let r = http
+            .post(format!("{}/api/v1/device/token", c.base))
+            .json(&json!({ "device_code": device }))
+            .send()
+            .map_err(|e| CliError::other(format!("{}: {e}", c.base)))?;
+        let ok = r.status().is_success();
+        let v: Value = r.json().unwrap_or(Value::Null);
+        if ok {
+            let token = v["token"]
+                .as_str()
+                .ok_or_else(|| CliError::other("no token in the reply"))?;
+            let p = save(&Saved {
+                url: c.base.clone(),
+                token: token.to_string(),
+            })?;
+            println!(
+                "logged in as {} until {}; token saved in {}",
+                s(&v["info"]["user"]),
+                when(v["info"]["expires"].as_i64()),
+                p.display()
+            );
+            return Ok(());
+        }
+        match v["code"].as_str() {
+            Some("authorization_pending") if std::time::Instant::now() < ends => {}
+            Some("slow_down") => wait += 5,
+            Some("access_denied") => return Err(CliError::other("the device's login was denied")),
+            Some("expired_token") | Some("authorization_pending") => {
+                return Err(CliError::other(
+                    "the code expired before anyone approved it: run pkgpod login --device again",
+                ));
+            }
+            _ => {
+                return Err(CliError::other(format!(
+                    "the server refused: {}",
+                    v["error"].as_str().unwrap_or("no reason given")
+                )));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

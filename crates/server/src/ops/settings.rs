@@ -298,6 +298,16 @@ pub static KEY_ROTATIONS: Setting = Setting {
     about: "Signing keys being rotated, one item each: <key>:<next key>:<end, unix seconds> (pkgpod key rotate).",
 };
 
+// Lane c (P10b): device logins.
+pub static DEVICE_LOGIN: Setting = Setting {
+    name: "device_login",
+    kind: Kind::Flag,
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "Devices log in by a code someone signed in to the console approves at <console_url>/device (pkgpod login --device; default false). Needs console_url.",
+};
+
 /// Every setting of this build, in the order they are shown.
 pub static LIST: &[&Setting] = &[
     &DOWNLOADS_DAYS,
@@ -320,6 +330,8 @@ pub static LIST: &[&Setting] = &[
     &STORAGE_CACHE,
     &DEFAULT_KEY,
     &KEY_ROTATIONS,
+    // Lane c (P10b).
+    &DEVICE_LOGIN,
 ];
 
 fn as_is(v: &str) -> Result<String> {

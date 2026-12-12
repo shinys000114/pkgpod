@@ -1258,6 +1258,16 @@ again then. A token makes no login token: only a password does. The
 token a plain `pkgpod login` saves does no admin's work: an admin logs
 in with `--admin` ([The CLI](#the-cli)).
 
+<!-- Lane c (P10b): device logins. -->
+On a host with no browser, `pkgpod login --device` logs in without
+typing a password there: it prints an address of the console
+(`<console_url>/device`) and a code such as `BCDF-GHJK`; whoever opens
+it, signed in, sees the device's name and where and when it asked, and
+approves or denies it. Approved, the device saves a login token of
+theirs that writes, for 90 days, named `device <host>`. The code works
+once and for 10 minutes. A server admin turns this on with `pkgpod
+settings --device-login true`; it needs `console_url`.
+
 ```sh
 pkgpod token create apt --repos ppa                    # read ppa only
 pkgpod token create ci --repos ppa,files --write       # upload to those two

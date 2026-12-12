@@ -3083,6 +3083,8 @@ mod tests {
             "scrub_days": 7,
             "backup_dir": "/srv/backups",
             "storage_cache": ["main=/srv/cache/acme:5"],
+            // Lane c (P10b).
+            "device_login": true,
         });
         let mut named: Vec<&str> = set
             .as_object()

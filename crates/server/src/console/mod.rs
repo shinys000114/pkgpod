@@ -32,6 +32,8 @@ type St = State<Arc<App>>;
 mod account;
 mod activity_page;
 mod attention;
+// Lane c (P10b): a device's login approved.
+mod device;
 mod forms;
 mod held;
 mod home;
@@ -279,6 +281,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/login/sso/{name}", get(sso::sso_start))
         .route("/login/sso/{name}/callback", get(sso::sso_callback))
         .route("/account/linked", get(sso::linked_part))
+        // lane c (P10b): a device's login approved or denied
+        .route(
+            "/device",
+            get(device::device_page).post(device::device_decide),
+        )
 }
 
 /// The management listener's headers, on every answer (the router's,

@@ -993,10 +993,15 @@ pub fn run(
         audience,
         rule,
         destroy,
+        device,
     } = &cmd
     {
         if *oidc {
             return login_oidc(&url, audience.as_deref(), rule.as_deref());
+        }
+        // Lane c (P10b): a device's login.
+        if *device {
+            return tokens::login_device(&url);
         }
         return match user {
             Some(user) => login(&url, user, *password_stdin, *admin, *destroy),

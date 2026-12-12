@@ -353,6 +353,14 @@ fn console_changes_need_their_rights() {
         std::thread::sleep(Duration::from_millis(50));
     };
     jobs_done(&s, admin);
+    // P10b lane c: a device waiting for its login to be approved.
+    s.pkgpod(&format!(
+        "settings --device-login true --console-url {}",
+        s.api
+    ));
+    let ask = json!({"name": "box"});
+    let (_, v, _) = call(&s, Method::POST, "/api/v1/device", admin, ask);
+    let device = format!("code={} decision=approve", v["user_code"].as_str().unwrap());
 
     // In the order a server admin sends them: what a change needs made
     // first, then the change.
@@ -528,6 +536,8 @@ fn console_changes_need_their_rights() {
             &format!("/c/hooks/:name=told/retry/:id={told}"),
             "Sending the delivery to told again",
         ),
+        // P10b lane c: a device's login approved, by anyone signed in.
+        ch(Anyone, "/device", "Approved").form(&device),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         ch(Anyone, "/logout", ""),

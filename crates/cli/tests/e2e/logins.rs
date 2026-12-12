@@ -455,3 +455,221 @@ fn logins_two_step_basic_and_the_login_api() {
     assert_eq!(api_login(&s, hello).0, 201);
     assert_eq!(get_as(&me, "hello", "hello-password", None).0, 200);
 }
+
+// ---- device logins (lane c, P10b)
+
+/// `POST /api/v1/device{path}` with `body`, no credential: its status
+/// and answer.
+fn device_post(s: &Server, path: &str, body: Value) -> (u16, Value) {
+    let r = Client::new()
+        .post(format!("{}/api/v1/device{path}", s.api))
+        .json(&body)
+        .send()
+        .unwrap();
+    (r.status().as_u16(), r.json().unwrap_or(Value::Null))
+}
+
+/// A device asks for codes, then for its token: pending while nobody
+/// decides (too soon: slow down), the approver's login token once
+/// approved at the console (which a session needs: else to log in and
+/// back), and never again; denied, refused; expired, refused. Off, or
+/// with no console address, it says why.
+#[test]
+fn login_device_codes_approved_denied_and_expired() {
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    let (st, v) = device_post(&s, "", json!({"name": "box"}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("--device-login true"),
+        "{v}"
+    );
+    s.pkgpod("settings --device-login true");
+    let (st, v) = device_post(&s, "", json!({"name": "box"}));
+    assert_eq!(st, 404, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("console_url"), "{v}");
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+
+    let (st, v) = device_post(&s, "", json!({"name": "box"}));
+    assert_eq!(st, 200, "{v}");
+    let (code, secret) = (
+        v["user_code"].as_str().unwrap().to_string(),
+        v["device_code"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(v["verification_uri"], format!("{}/device", s.api), "{v}");
+    assert_eq!(
+        (&v["expires_in"], &v["interval"]),
+        (&json!(600), &json!(5)),
+        "{v}"
+    );
+    let ok = code.len() == 9
+        && code.chars().enumerate().all(|(i, c)| {
+            if i == 4 {
+                c == '-'
+            } else {
+                c.is_ascii_uppercase()
+            }
+        });
+    assert!(ok, "{code}");
+    let poll = json!({ "device_code": secret });
+    let (st, v) = device_post(&s, "/token", poll.clone());
+    assert_eq!(
+        (st, &v["code"]),
+        (400, &json!("authorization_pending")),
+        "{v}"
+    );
+    let (st, v) = device_post(&s, "/token", poll.clone());
+    assert_eq!((st, &v["code"]), (400, &json!("slow_down")), "{v}");
+
+    // The console: to log in first, then back with the code.
+    let anon = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = anon
+        .get(format!("{}/device?code={code}", s.api))
+        .send()
+        .unwrap();
+    let to = r.headers()["location"].to_str().unwrap().to_string();
+    assert!(to.starts_with("/login?next=%2Fdevice%3Fcode%3D"), "{to}");
+    let dev = ConsoleUser::login(&s, "dev", "dev-password");
+    let page = dev.page("/device");
+    assert!(page.contains("name=\"code\""), "{page}");
+    let page = dev.page(&format!(
+        "/device?code={}",
+        code.to_lowercase().replace('-', "")
+    ));
+    // Where it asked from is known behind trusted_proxies alone.
+    let known = page.contains("box") && page.contains("Approve") && page.contains("not known");
+    assert!(known, "{page}");
+    let page = dev.page("/device?code=BBBB-BBBB");
+    assert!(
+        page.contains("No device waits for code BBBB-BBBB"),
+        "{page}"
+    );
+    let r = dev.post(
+        "/device",
+        &[("code", code.as_str()), ("decision", "approve")],
+    );
+    assert!(r.body.contains("Approved"), "{}", r.body);
+    let r = dev.post(
+        "/device",
+        &[("code", code.as_str()), ("decision", "approve")],
+    );
+    assert!(r.body.contains("device waits for code"), "{}", r.body);
+
+    // The token, once: the approver's login token, role write.
+    let (st, v) = device_post(&s, "/token", poll.clone());
+    assert_eq!(st, 200, "{v}");
+    let info = &v["info"];
+    assert_eq!(
+        (&info["user"], &info["kind"], &info["role"], &info["name"]),
+        (
+            &json!("dev"),
+            &json!("login"),
+            &json!("write"),
+            &json!("device box")
+        ),
+        "{v}"
+    );
+    let token = v["token"].as_str().unwrap();
+    let me = format!("{}/api/v1/me", s.api);
+    let r = Client::new().get(&me).bearer_auth(token).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let (st, v) = device_post(&s, "/token", poll);
+    assert_eq!((st, &v["code"]), (400, &json!("expired_token")), "{v}");
+    let rows = audited_rows(&s, "dev", "device approve");
+    assert!(
+        rows.iter().any(|r| r.contains(&format!("box ({code})"))),
+        "{rows:?}"
+    );
+    let rows = audited_rows(&s, "dev", "login");
+    assert!(rows.iter().any(|r| r == "api, device"), "{rows:?}");
+
+    // Denied.
+    let (_, v) = device_post(&s, "", json!({"name": "other"}));
+    let code = v["user_code"].as_str().unwrap().to_string();
+    let poll = json!({ "device_code": v["device_code"] });
+    let r = dev.post("/device", &[("code", code.as_str()), ("decision", "deny")]);
+    assert!(r.body.contains("Denied"), "{}", r.body);
+    let (st, v) = device_post(&s, "/token", poll);
+    assert_eq!((st, &v["code"]), (400, &json!("access_denied")), "{v}");
+    let rows = audited_rows(&s, "dev", "device deny");
+    assert!(rows.iter().any(|r| r.contains(&code)), "{rows:?}");
+
+    // Expired: neither shown nor taken.
+    let (_, v) = device_post(&s, "", json!({"name": "late"}));
+    let code = v["user_code"].as_str().unwrap().to_string();
+    let poll = json!({ "device_code": v["device_code"] });
+    sql(
+        &s,
+        &format!("UPDATE device_codes SET expires = 1 WHERE user_code = '{code}'"),
+    );
+    let page = dev.page(&format!("/device?code={code}"));
+    assert!(page.contains("device waits for code"), "{page}");
+    let r = dev.post(
+        "/device",
+        &[("code", code.as_str()), ("decision", "approve")],
+    );
+    assert!(r.body.contains("device waits for code"), "{}", r.body);
+    let (st, v) = device_post(&s, "/token", poll);
+    assert_eq!((st, &v["code"]), (400, &json!("expired_token")), "{v}");
+
+    // Off again: the page says so too.
+    s.pkgpod("settings --device-login false");
+    let (st, body) = dev.get("/device");
+    assert_eq!(st, 403, "{body}");
+    assert!(body.contains("device login is off"), "{body}");
+}
+
+/// `pkgpod login --device` prints where to approve its code, waits, and
+/// saves the token once someone approves it.
+#[test]
+fn login_device_with_the_cli() {
+    use std::io::{BufRead, BufReader};
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    s.pkgpod(&format!(
+        "settings --device-login true --console-url {}",
+        s.api
+    ));
+    let cfg = s.dir.path().join("device-cfg");
+    let mut child = s
+        .cmd()
+        .env("XDG_CONFIG_HOME", &cfg)
+        .args(["login", "--device"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    let code = first
+        .split("approve code ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_string();
+    assert!(
+        first.contains(&format!("{}/device?code={code}", s.api)),
+        "{first}"
+    );
+    let dev = ConsoleUser::login(&s, "dev", "dev-password");
+    let r = dev.post(
+        "/device",
+        &[("code", code.as_str()), ("decision", "approve")],
+    );
+    assert!(r.body.contains("Approved"), "{}", r.body);
+    let o = child.wait_with_output().unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+    assert!(
+        o.status.success(),
+        "{rest} {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(rest.contains("logged in as dev"), "{rest}");
+    let saved = std::fs::read_to_string(cfg.join("pkgpod/client.json")).unwrap();
+    assert!(saved.contains("pkgpod_"), "{saved}");
+}

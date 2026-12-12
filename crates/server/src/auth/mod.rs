@@ -15,6 +15,7 @@
 //! ([`Fence`]).
 
 pub mod audit;
+pub mod device;
 pub mod factors;
 pub mod hosts;
 pub mod keys;
@@ -2471,6 +2472,8 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "storage" | "storage delete" | "storage adopt" => "storage",
         "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" | "check" | "backup"
         | "admin import" => "server",
+        // Lane c (P10b): a device's login approved or denied.
+        "device approve" | "device deny" => "user",
         _ => "repo",
     }
 }

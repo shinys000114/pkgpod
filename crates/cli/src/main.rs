@@ -77,7 +77,8 @@ pub(crate) enum Cmd {
     /// trust rule on the server allows; the token saved lasts minutes.
     Login {
         /// The user to log in as (the password is asked for); left out,
-        /// a token made in the console is asked for instead.
+        /// a token made in the console is asked for instead (or, with
+        /// --device, a code is shown for someone to approve).
         #[arg(long, short)]
         user: Option<String>,
         /// Read the password from stdin (without --user, the token);
@@ -104,8 +105,15 @@ pub(crate) enum Cmd {
         /// A token that may also do what cannot be undone (delete a
         /// repository or a file's version, keep fewer versions), as you
         /// may; it lasts 1 day.
-        #[arg(long, conflicts_with = "oidc")]
+        #[arg(long, requires = "user")]
         destroy: bool,
+        // Lane c (P10b): a device's login.
+        /// Log in by a code that you (or someone) approve in the
+        /// console, signed in there (its /device page): for a host with
+        /// no browser, without typing a password on it. The token writes
+        /// and lasts 90 days. The server's device_login is to be on.
+        #[arg(long, conflicts_with_all = ["oidc", "user", "password_stdin", "admin", "destroy"])]
+        device: bool,
     },
     /// Server version and who you are; with a repository, its state.
     Status {

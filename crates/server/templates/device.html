@@ -1,0 +1,33 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% extends "base.html" %}
+{% block title %}Log in a device · pkgpod{% endblock %}
+{% block main %}
+<div class="head"><div><h1>Log in a device</h1><p class="what">A device that runs pkgpod login --device shows a code: type it here to give it a login token of yours.</p></div></div>
+{% match asked %}{% when Some with (a) %}
+<div class="card narrow">
+  <div class="card-head"><h2>Code {{ a.code }}</h2></div>
+  <div class="card-body">
+  <dl class="kv"><dt>Device</dt><dd>{{ a.name }}</dd><dt>Asked from</dt><dd>{{ a.addr }}</dd><dt>Asked at</dt><dd>{{ a.asked }}</dd><dt>Code ends</dt><dd>{{ a.ends }}</dd></dl>
+  <p class="empty-hint">Approve only a device you started this on yourself: it gets a login token of yours that writes (90 days).</p>
+  <div class="form-foot">
+    <form hx-post="/device" hx-target="#device-result"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve</button></form>
+    <form hx-post="/device" hx-target="#device-result"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="deny"><button type="submit" class="danger">Deny</button></form>
+  </div>
+  <div class="result" id="device-result"></div>
+  </div>
+</div>
+{% when None %}
+<div class="card narrow">
+  <div class="card-head"><h2>Code</h2></div>
+  <div class="card-body">
+  {% if !code.is_empty() %}<p class="empty-hint">No device waits for code {{ code }}: it may have expired, or been used. Start again on the device.</p>{% endif %}
+  <form method="get" action="/device">
+    <div class="fields">
+      <label class="field"><span>Code the device shows</span><input name="code" required placeholder="ABCD-EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20"></label>
+    </div>
+    <div class="form-foot"><button type="submit">Continue</button></div>
+  </form>
+  </div>
+</div>
+{% endmatch %}
+{% endblock %}
