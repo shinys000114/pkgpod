@@ -2,9 +2,81 @@
 {% extends "base.html" %}
 {% block title %}Account · pkgpod{% endblock %}
 {% block main %}
-<div class="head"><div><h1>{{ s.user }}</h1><p class="what">Your password and the tokens programs use (apt, CI, the pkgpod command).</p></div></div>
-<h2 class="sec" id="tokens">Tokens</h2>
-<p class="empty-hint">A token is a password for programs: give it only the repositories and rights it needs.</p>
+<div class="head"><div><h1>{{ s.user }}</h1><p class="what">How you sign in, where you are signed in, and the tokens programs use (apt, CI, the pkgpod command).</p></div></div>
+{# Lane a (P10c): the sections of My account, down the side. #}
+<div class="set-page acct">
+<div class="set">
+<nav class="toc" aria-label="Account sections"><a href="#a-2fa" class="on">Two-step sign-in</a><a href="#a-pw">Password</a><a href="#a-linked">Linked accounts</a><a href="#a-sess">Where you are signed in</a><a href="#tokens">Tokens</a></nav>
+<div>
+
+<section class="group" id="a-2fa">
+  <h2>Two-step sign-in</h2>
+  {% if me.on() %}<p class="why"><span class="state ok">On.</span> After your password, you {% if me.app && !me.keys.is_empty() %}give a code from your authenticator app or touch a security key{% else if me.app %}give a code from your authenticator app{% else %}touch your security key{% endif %}.</p>
+  {% else if !me.ldap.is_empty() %}<p class="why"><span class="state">Off.</span> You sign in with your {{ me.ldap }} password alone. Add a second step so that a stolen password is not enough.</p>
+  {% else if !me.password %}<p class="why"><span class="state">Off.</span> You sign in with {% if me.sso.is_empty() %}a linked account{% else %}{{ me.sso }}{% endif %}, which asks its own second step if it has one. A second step here is for signing in with a password, and you have none yet.</p>
+  {% else %}<p class="why"><span class="state">Off.</span> You sign in with your password alone. Add a second step so that a stolen password is not enough.</p>{% endif %}
+  <ul class="checks">
+    <li><span>Authenticator app</span>
+      <span class="d">{% if me.app %}On{% if !me.app_since.is_empty() %} since {{ me.app_since }}{% endif %}.{% else %}Not set up. A phone app that shows a new six-digit code every 30 seconds.{% endif %}</span>
+      <span class="rowmenu">{% if me.app %}<button class="btn small" type="button" data-modal="m-appoff">Turn off…</button>{% else %}<button class="btn small" type="button" data-drawer="d-totp">Set up…</button>{% endif %}</span></li>
+    {% if me.keys.is_empty() %}<li><span>Security keys</span><span class="d">None. A USB or NFC key, or a phone or laptop that keeps a passkey.</span><span></span></li>{% endif %}
+    {% for k in me.keys %}<li><span>{% if loop.first %}Security keys{% endif %}</span>
+      <span class="d">{{ k.name }}: added {{ k.added }}, used {{ k.used }}.</span>
+      <span class="rowmenu"><button class="btn small" type="button" data-modal="m-key-{{ k.id }}-name">Rename…</button> <button class="btn small" type="button" data-modal="m-key-{{ k.id }}-rm">Remove…</button></span></li>{% endfor %}
+    <li><span>Recovery codes</span>
+      <span class="d">{% if me.on() %}{{ me.codes }} of 10 left.{% if !me.app %} You have no authenticator app: making new ones asks for one of these, or a touch of your key.{% endif %}{% else %}Made with your first second step, and shown once.{% endif %}</span>
+      <span class="rowmenu">{% if me.on() %}<button class="btn small" type="button" data-modal="m-newcodes">Make new codes…</button>{% endif %}</span></li>
+  </ul>
+  <p class="acct-acts">{% if me.keys_ok %}<button class="btn" type="button" data-modal="m-keyadd">Add a security key</button>{% else %}<button class="btn" type="button" disabled>Add a security key</button><span class="why-off">Security keys need the console's address, which a server admin sets (console_url).</span>{% endif %}</p>
+  <p class="empty-hint">{% if !me.policy.is_empty() %}This server asks it of {{ me.policy }}. {% endif %}Lost both your phone and your key? A server admin can turn your two-step sign-in off.</p>
+</section>
+
+<section class="group" id="a-pw">
+  <h2>Password</h2>
+  {% if !me.ldap.is_empty() %}
+  <div class="greyline">Your password is the {{ me.ldap }} directory's. Change it there; it works here at once.</div>
+  {% else if me.password %}
+  <form hx-post="/c/password" hx-target="next .result">
+    <label class="field acct-field"><span>Current</span><input class="in" type="password" name="old" required autocomplete="current-password"></label>
+    <div class="row2">
+      <label class="field acct-field"><span>New</span><input class="in" type="password" name="new" required minlength="8" autocomplete="new-password"></label>
+      <label class="field acct-field"><span>Again</span><input class="in" type="password" name="again" required minlength="8" autocomplete="new-password"></label>
+    </div>
+    <label class="tick acct-tick"><input type="checkbox" name="revoke_tokens"> Delete my tokens too <span class="kind">(otherwise they keep working)</span></label>
+    <p class="acct-acts"><button class="btn primary" type="submit">Change password</button></p>
+  </form>
+  <div class="result"></div>
+  {% else %}
+  <p class="why">You have no password here: you sign in with {% if me.sso.is_empty() %}a linked account{% else %}{{ me.sso }}{% endif %}. Set one to sign in without it too.</p>
+  <form hx-post="/c/password" hx-target="next .result">
+    <div class="row2">
+      <label class="field acct-field"><span>New</span><input class="in" type="password" name="new" required minlength="8" autocomplete="new-password"></label>
+      <label class="field acct-field"><span>Again</span><input class="in" type="password" name="again" required minlength="8" autocomplete="new-password"></label>
+    </div>
+    <p class="acct-acts"><button class="btn primary" type="submit">Set password</button></p>
+  </form>
+  <div class="result"></div>
+  {% endif %}
+</section>
+
+<section class="group" id="a-linked">
+{{ me.linked|safe }}
+</section>
+
+<section class="group" id="a-sess">
+  <h2>Where you are signed in</h2>
+  <p class="why">Each browser signed in to this console. A token is not one: tokens are below.</p>
+  <table class="table">
+    <thead><tr><th>Browser</th><th>From</th><th class="hide-s">Signed in</th><th>Last used</th><th></th></tr></thead>
+    <tbody>{% for x in me.sessions %}<tr><td>{{ x.browser }}{% if x.current %}<span class="sub">This browser</span>{% endif %}</td><td>{{ x.addr }}</td><td class="hide-s nowrap">{{ x.signed_in }}<span class="sub">{{ x.how }}</span></td><td class="nowrap">{{ x.used }}</td>
+      <td class="rowmenu">{% if !x.current %}<button class="btn small" type="button" hx-post="/c/me/sessions/{{ x.id }}/delete" hx-target="closest tr" hx-swap="outerHTML">Log out</button>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% if me.others() > 0 %}<p class="acct-acts"><button class="btn" type="button" hx-post="/c/me/sessions/delete" hx-target="#sess-result">Log out everywhere else</button></p><div class="result" id="sess-result"></div>{% endif %}
+</section>
+
+<section class="group" id="tokens">
+<h2>Tokens</h2>
+<p class="why">A token is a password for programs: give it only the repositories and rights it needs.</p>
 {% if tokens.is_empty() %}<p class="empty-hint">No tokens yet.</p>{% else %}
 <table class="table tokens">
   <thead><tr><th>Name</th><th>For</th><th>It can</th><th class="hide-s">Expires</th><th class="hide-s">Last used</th><th></th></tr></thead>
@@ -26,21 +98,90 @@
   <div class="result" id="tokens-result"></div>
   </div>
 </div>
-<div class="card narrow">
-  <div class="card-head"><h2>Password</h2></div>
-  <div class="card-body">
-  <form hx-post="/c/password" hx-target="next .result">
-    <div class="fields">
-      <label class="field"><span>Current</span><input type="password" name="old" required autocomplete="current-password"></label>
-      <label class="field"><span>New</span><input type="password" name="new" required minlength="8" autocomplete="new-password"></label>
-      <label class="field"><span>Again</span><input type="password" name="again" required minlength="8" autocomplete="new-password"></label>
-      <label class="check field"><span class="check-line"><input type="checkbox" name="revoke_tokens"> <span>Delete my tokens</span></span><small>Every token of yours stops working; otherwise they are kept.</small></label>
-    </div>
-    <div class="form-foot"><button type="submit">Change</button></div>
+</section>
+
+</div>
+</div>
+</div>
+
+{# Lane a (P10c): the drawer and modals of one's second steps. Each
+   change asks one current step: a code, or a key's touch (the page's
+   script puts its answer in the hidden fields and sends the form). #}
+<aside class="drawer" id="d-totp" role="dialog" aria-modal="true" aria-label="Set up an authenticator app" data-src="/account/app">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <div id="totp-body"><h2>Set up an authenticator app</h2>
+  <p class="lead">Scan this with an app on your phone that makes sign-in codes, or type the key under it into the app.</p>
+  <div data-body><p class="empty-hint">Loading…</p></div></div>
+</aside>
+{% if me.app %}
+<div class="modal" id="m-appoff" role="dialog" aria-modal="true" aria-labelledby="m-appoff-h">
+  <h2 id="m-appoff-h">Turn off your authenticator app?</h2>
+  {% if me.kept() %}<p>This server asks you for a second step: add a security key first.</p>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="button" disabled>Turn off</button></div>
+  {% else %}
+  <p>{% if me.keys.is_empty() %}Two-step sign-in goes off, and {{ me.codes_words() }} stop working.{% else if me.keys.len() == 1 %}Your security key still signs you in.{% else %}Your {{ me.keys.len() }} security keys still sign you in.{% endif %}</p>
+  <form hx-post="/c/me/totp/delete" hx-target="#m-appoff-result" data-step-form>
+    {% include "account_step.html" %}
+    <div class="result" id="m-appoff-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Turn off</button></div>
   </form>
-  <div class="result"></div>
+  {% endif %}
+</div>
+{% endif %}
+{% if me.on() %}
+<div class="modal" id="m-newcodes" role="dialog" aria-modal="true" aria-labelledby="m-newcodes-h">
+  <div id="newcodes-body">
+  <h2 id="m-newcodes-h">Make new recovery codes?</h2>
+  <p>{% if me.codes == 0 %}Ten{% else %}Your {{ me.codes }} left stop working, and 10{% endif %} new ones are shown once.</p>
+  <form hx-post="/c/me/recovery-codes" hx-target="#m-newcodes-result" data-step-form>
+    {% include "account_step.html" %}
+    <div class="result" id="m-newcodes-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Make new codes</button></div>
+  </form>
   </div>
 </div>
-{# Lane b (P10b): linked accounts. #}
-<div hx-get="/account/linked" hx-trigger="load" hx-swap="outerHTML"></div>
+{% endif %}
+{% for k in me.keys %}
+<div class="modal" id="m-key-{{ k.id }}-name" role="dialog" aria-modal="true" aria-labelledby="m-key-{{ k.id }}-name-h">
+  <h2 id="m-key-{{ k.id }}-name-h">Rename the security key</h2>
+  <form hx-post="/c/me/keys/{{ k.id }}/rename" hx-target="#m-key-{{ k.id }}-name-result">
+    <label class="field"><span>Name</span><input class="in" name="name" value="{{ k.name }}" maxlength="64" required><small>Shown here only, to tell your keys apart.</small></label>
+    <div class="result" id="m-key-{{ k.id }}-name-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Rename</button></div>
+  </form>
+</div>
+<div class="modal" id="m-key-{{ k.id }}-rm" role="dialog" aria-modal="true" aria-labelledby="m-key-{{ k.id }}-rm-h">
+  <h2 id="m-key-{{ k.id }}-rm-h">Remove {{ k.name }}?</h2>
+  {% if me.kept() %}<p>It is your last second step, and this server asks you for one: set up an authenticator app or add another key first.</p>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="button" disabled>Remove</button></div>
+  {% else %}
+  {% if me.last() %}<p class="never">It is your last second step.</p><p>Two-step sign-in goes off, and {{ me.codes_words() }} stop working. You sign in with your password alone until you set one up again.</p>
+  {% else if me.app && me.keys.len() == 1 %}<p>Your authenticator app still signs you in.</p>
+  {% else if me.app %}<p>Your authenticator app and your other keys still sign you in.</p>
+  {% else %}<p>Your other keys still sign you in.</p>{% endif %}
+  <form hx-post="/c/me/keys/{{ k.id }}/delete" hx-target="#m-key-{{ k.id }}-rm-result" data-step-form>
+    {% include "account_step.html" %}
+    <div class="result" id="m-key-{{ k.id }}-rm-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Remove</button></div>
+  </form>
+  {% endif %}
+</div>
+{% endfor %}
+{% if me.keys_ok %}
+<div class="modal" id="m-keyadd" role="dialog" aria-modal="true" aria-labelledby="m-keyadd-h">
+  <div data-key-scope>
+  <div class="step-part" data-step>
+  <h2 id="m-keyadd-h">Add a security key</h2>
+  <div class="key-way">
+    <label class="field"><span>Name</span><input class="in key-name" value="Security key" maxlength="64"><small>To tell your keys apart, as “YubiKey (spare)”.</small></label>
+    <p class="waiting" hidden>Touch the key, or choose it in the window your browser opened.</p>
+    <p class="error key-error" hidden></p>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="button" data-key-add data-next="/account">Register</button></div>
+  </div>
+  </div>
+  {% let codes = me.no_codes() %}{% let page = false %}{% let fresh = false %}{% let go = "/account" %}
+  {% include "codes.html" %}
+  </div>
+</div>
+{% endif %}
 {% endblock %}

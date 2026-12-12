@@ -552,6 +552,45 @@ fn console_changes_need_their_rights() {
         ch(Anyone, "/device", "Approved").form(&device),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
+        // Lane a (P10c): one's own second steps, linked accounts and
+        // sessions, by anyone signed in (boss has none of the first
+        // two: the answer says so; e2e twostep.rs makes them).
+        ch(
+            Anyone,
+            "/c/me/totp/confirm",
+            "no authenticator app is being set up",
+        )
+        .form("code=123456"),
+        ch(Anyone, "/c/me/totp/delete", "no authenticator app is on").form("code=123456"),
+        ch(
+            Anyone,
+            "/c/me/recovery-codes",
+            "turn two-step sign-in on first",
+        )
+        .form("code=123456"),
+        ch(
+            Anyone,
+            "/c/me/keys/:id=1/rename",
+            "you have no security key 1",
+        )
+        .form("name=Blue"),
+        ch(
+            Anyone,
+            "/c/me/keys/:id=1/delete",
+            "you have no security key 1",
+        )
+        .form("code=123456"),
+        ch(
+            Anyone,
+            "/c/me/identities/:id=1/delete",
+            "has no linked account 1",
+        ),
+        ch(
+            Anyone,
+            "/c/me/sessions/:id=0123abcd/delete",
+            "signed in no more",
+        ),
+        ch(Anyone, "/c/me/sessions/delete", ""),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a

@@ -1,10 +1,21 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# Lane b (P10b): My account's linked accounts. #}
-<h2 class="sec" id="linked">Linked accounts</h2>
-<p class="empty-hint">Accounts at other services you sign in with, from the login page's "Continue with" buttons.</p>
+{# Lane b (P10b), lane a (P10c): My account's linked accounts; Unlink of
+   the last way in off, with why. #}
+<h2>Linked accounts</h2>
+<p class="why">Accounts elsewhere you sign in with, from the login page's “Continue with” buttons.</p>
 {% if rows.is_empty() %}<p class="empty-hint">No linked accounts.</p>{% else %}
 <table class="table">
-  <thead><tr><th>Sign-in integration</th><th>Account there</th><th class="hide-s">Linked</th><th class="hide-s">Last used</th></tr></thead>
-  <tbody>{% for r in rows %}<tr><td class="name">{{ r.integration }}</td><td>{{ r.username }}</td><td class="hide-s nowrap">{{ r.created }}</td><td class="hide-s nowrap">{{ r.used }}</td></tr>{% endfor %}</tbody>
+  <thead><tr><th>Through</th><th>Account there</th><th class="hide-s">Linked</th><th class="hide-s">Last used</th><th></th></tr></thead>
+  <tbody>{% for r in rows %}<tr><td class="name">{{ r.integration }}</td><td>{{ r.username }}</td><td class="hide-s nowrap">{{ r.created }}</td><td class="hide-s nowrap">{% if r.used.is_empty() %}never{% else %}{{ r.used }}{% endif %}</td>
+    <td class="rowmenu">{% if why_off.is_empty() %}<button class="btn small" type="button" data-modal="m-unlink-{{ r.id }}">Unlink…</button>{% else %}<button class="btn small" type="button" disabled>Unlink…</button><span class="why-off">{{ why_off }}</span>{% endif %}</td></tr>{% endfor %}</tbody>
 </table>{% endif %}
-{% if !offers.is_empty() %}<p class="sso-links">{% for (name, href) in offers %}<a class="btn small" href="{{ href }}">Link {{ name }}</a>{% endfor %}</p>{% endif %}
+{% if !offers.is_empty() %}<p class="acct-acts">{% for (name, href) in offers %}<a class="btn small" href="{{ href }}">Link {{ name }}</a>{% endfor %}</p>{% endif %}
+{% if why_off.is_empty() %}{% for r in rows %}
+<div class="modal" id="m-unlink-{{ r.id }}" role="dialog" aria-modal="true" aria-labelledby="m-unlink-{{ r.id }}-h">
+  <h2 id="m-unlink-{{ r.id }}-h">Unlink your {{ r.integration }} account?</h2>
+  <p>You can no longer sign in with {{ r.integration }}. You can link it again.</p>
+  <form hx-post="/c/me/identities/{{ r.id }}/delete" hx-target="#m-unlink-{{ r.id }}-result">
+    <div class="result" id="m-unlink-{{ r.id }}-result"></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="submit">Unlink</button></div>
+  </form>
+</div>{% endfor %}{% endif %}

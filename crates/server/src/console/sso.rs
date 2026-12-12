@@ -585,50 +585,84 @@ async fn sign_in(
 
 /// A linked account on My account.
 struct LinkedRow {
+    id: i64,
     integration: String,
     username: String,
     created: String,
     used: String,
 }
 
+/// My account's linked accounts (lane b, P10b; lane a, P10c: unlinked
+/// there, but not the last way in, whose Unlink is off with why).
 #[derive(Template)]
 #[template(path = "sso_linked.html")]
 struct LinkedPart {
     rows: Vec<LinkedRow>,
     /// The integrations the user may link an account at: name, link.
     offers: Vec<(String, String)>,
+    /// Why Unlink is off (empty: it is not): the only way in of one
+    /// who has no password.
+    why_off: String,
 }
 
-/// My account's linked accounts (the page loads them).
+/// My account's linked accounts of a user who has a `password` (or
+/// not) and the accounts `mine`, drawn.
+pub(crate) fn linked_html(
+    app: &App,
+    password: bool,
+    mine: &[accounts::Identity],
+) -> Result<String> {
+    let offers = offered(app)?
+        .into_iter()
+        .filter(|i| !mine.iter().any(|m| m.integration == i.name))
+        .map(|i| {
+            let href = format!("/login/sso/{}?link=1", i.name);
+            (i.name, href)
+        })
+        .collect();
+    let why_off = match mine {
+        [only] if !password => {
+            if only.kind == "ldap" {
+                "How you sign in: link another account first.".to_string()
+            } else {
+                "Your only way to sign in: set a password, or link another account, first."
+                    .to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    let part = LinkedPart {
+        rows: mine
+            .iter()
+            .map(|m| LinkedRow {
+                id: m.id,
+                integration: m.integration.clone(),
+                username: m.username.clone().unwrap_or_default(),
+                created: when(Some(m.created)),
+                used: when(m.used),
+            })
+            .collect(),
+        offers,
+        why_off,
+    };
+    Ok(part.render().unwrap_or_else(|e| {
+        tracing::error!("template: {e}");
+        String::new()
+    }))
+}
+
+/// My account's linked accounts (the section of the page, alone).
 pub(crate) async fn linked_part(State(app): St, v: Viewer) -> Response {
     let Who(c) = v.who();
     let got = api::blocking(&app, move |app| {
         let user = app.require_user(&c)?;
         let mine = accounts::of_user(app, user.id)?;
-        let offers = offered(app)?
-            .into_iter()
-            .filter(|i| !mine.iter().any(|m| m.integration == i.name))
-            .map(|i| {
-                let href = format!("/login/sso/{}?link=1", i.name);
-                (i.name, href)
-            })
-            .collect();
-        Ok((mine, offers))
+        let password = app.auth.has_password(user.id)?;
+        linked_html(app, password, &mine)
     })
     .await;
     match got {
-        Ok((mine, offers)) => render(&LinkedPart {
-            rows: mine
-                .into_iter()
-                .map(|m| LinkedRow {
-                    integration: m.integration,
-                    username: m.username.unwrap_or_default(),
-                    created: when(Some(m.created)),
-                    used: when(m.used),
-                })
-                .collect(),
-            offers,
-        }),
+        Ok(h) => Html(h).into_response(),
         Err(e) => err_part(e),
     }
 }

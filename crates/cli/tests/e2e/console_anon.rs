@@ -103,6 +103,9 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/account/linked", Login),
     // P10b lane c: a device's login, approved by who signed in.
     ("/device", Off),
+    // Lane a (P10c): My account's drawer that sets up an authenticator
+    // app.
+    ("/account/app", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

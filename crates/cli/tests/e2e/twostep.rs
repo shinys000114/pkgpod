@@ -1022,6 +1022,276 @@ impl Signing<'_> {
     }
 }
 
+impl Session<'_> {
+    /// The console's page (or part) at `path`: status and body.
+    fn page(&self, path: &str) -> (u16, String) {
+        let r = self
+            .c
+            .get(format!("{}{path}", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    }
+
+    /// A console form posted to `path` with `form`, as htmx sends it:
+    /// its headers and body.
+    fn form(&self, path: &str, form: &[(&str, &str)]) -> (reqwest::header::HeaderMap, String) {
+        let r = self
+            .c
+            .post(format!("{}{path}", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .header("x-csrf-token", &self.csrf)
+            .header("hx-request", "true")
+            .form(form)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{path}");
+        let h = r.headers().clone();
+        (h, r.text().unwrap())
+    }
+
+    /// A security key added through the API (its name `name`): its id,
+    /// and its recovery codes if it was the first second step.
+    fn add_key(&self, key: &pkgpod_server::mfa::soft_key::SoftKey, name: &str) -> (i64, usize) {
+        use reqwest::Method;
+        let origin = self.s.api.trim_end_matches('/').to_string();
+        let (_, o) = self.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+        let mut body = key.register(&o, &origin);
+        body["name"] = json!(name);
+        let (st, v) = self.call(Method::POST, "/api/v1/me/keys", body);
+        assert_eq!(st, 201, "{v}");
+        let n = v["recovery_codes"].as_array().map_or(0, Vec::len);
+        (v["key"]["id"].as_i64().unwrap_or_else(|| panic!("{v}")), n)
+    }
+}
+
+/// The text between `from` and the next `to` of `page`.
+fn between<'p>(page: &'p str, from: &str, to: &str) -> &'p str {
+    page.split(from)
+        .nth(1)
+        .and_then(|r| r.split(to).next())
+        .unwrap_or_else(|| panic!("no {from}: {page}"))
+}
+
+/// Lane a (P10c): My account's two-step sign-in, from a full session.
+/// An app set up in its drawer (the recovery codes' screen with the
+/// first step), new codes for a current step, a key renamed and
+/// removed by its own touch, the app turned off; other browsers logged
+/// out. A key-only user sets up an app; the policy keeps the last step.
+#[test]
+fn two_step_my_account_in_the_console() {
+    use pkgpod_server::mfa::soft_key::SoftKey;
+    use reqwest::Method;
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let origin = s.api.trim_end_matches('/').to_string();
+    s.add_user("dev", &[]);
+    let me = Session::of(&s, "dev", "dev-password");
+    let (st, page) = me.page("/account");
+    assert_eq!(st, 200, "{page}");
+    for want in [
+        "<a href=\"#a-2fa\" class=\"on\">Two-step sign-in</a>",
+        "Off.</span> You sign in with your password alone.",
+        "data-drawer=\"d-totp\">Set up…</button>",
+        "data-src=\"/account/app\"",
+        "<span>Current</span>",
+        "Change password</button>",
+        "<span class=\"sub\">This browser</span>",
+        "data-modal=\"m-keyadd\">Add a security key</button>",
+        "id=\"tokens\"",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("style="), "{page}");
+
+    // The app set up in its drawer: the first step's codes, once.
+    let (st, part) = me.page("/account/app");
+    assert_eq!(st, 200, "{part}");
+    assert!(part.contains("<svg"), "{part}");
+    let phone = Phone::of(between(&part, "<p class=\"mono secret\">", "<"));
+    let (_, said) = me.form("/c/me/totp/confirm", &[("code", "000000")]);
+    assert!(said.contains("the code does not match"), "{said}");
+    let (h, said) = me.form("/c/me/totp/confirm", &[("code", &phone.code())]);
+    assert_eq!(h["hx-retarget"], "#totp-body");
+    assert!(said.contains("<h2>Save your recovery codes</h2>"), "{said}");
+    assert_eq!(said.matches("<li>").count(), 10, "{said}");
+    assert!(said.contains(">Continue</a>"), "{said}");
+    let (_, page) = me.page("/account");
+    for want in [
+        "On.</span> After your password, you give a code from your authenticator app.",
+        "10 of 10 left.",
+        "data-modal=\"m-appoff\">Turn off…</button>",
+        "Two-step sign-in goes off, and your 10 recovery codes stop working.",
+        "<span>A code from your authenticator app, or a recovery code</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+
+    // New codes for a current step, shown once in the modal.
+    let (_, said) = me.form("/c/me/recovery-codes", &[("code", "")]);
+    assert!(
+        said.contains("one of your current steps is needed"),
+        "{said}"
+    );
+    let (h, said) = me.form("/c/me/recovery-codes", &[("code", &phone.code())]);
+    assert_eq!(h["hx-retarget"], "#newcodes-body");
+    assert!(
+        said.contains("Any codes you had before no longer work."),
+        "{said}"
+    );
+    assert!(said.contains(">Done</a>"), "{said}");
+
+    // A key: renamed; removed by its own touch.
+    let key = SoftKey::new(21);
+    let (id, codes) = me.add_key(&key, "Blue key");
+    assert_eq!(codes, 0, "not the first step");
+    let (_, page) = me.page("/account");
+    for want in [
+        "you give a code from your authenticator app or touch a security key.",
+        "Blue key: added ",
+        ", used never.",
+        &format!("data-modal=\"m-key-{id}-rm\">Remove…</button>"),
+        "<p>Your authenticator app still signs you in.</p>",
+        "<button class=\"btn\" type=\"button\" data-key-step>Touch your security key</button>",
+        "<span>or a code from your authenticator app, or a recovery code</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let (h, said) = me.form(&format!("/c/me/keys/{id}/rename"), &[("name", "Green key")]);
+    assert!(
+        said.contains("Renamed the security key Green key."),
+        "{said}"
+    );
+    assert_eq!(h["hx-refresh"], "true");
+    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/challenge", Value::Null);
+    let a = key.assert(&o, &origin);
+    let field = |k: &str| a[k].as_str().unwrap().to_string();
+    let (cred, cd, ad, sig) = (
+        field("credential_id"),
+        field("client_data_json"),
+        field("authenticator_data"),
+        field("signature"),
+    );
+    let (_, said) = me.form(
+        &format!("/c/me/keys/{id}/delete"),
+        &[
+            ("code", ""),
+            ("credential_id", &cred),
+            ("client_data_json", &cd),
+            ("authenticator_data", &ad),
+            ("signature", &sig),
+        ],
+    );
+    assert!(said.contains("Removed the security key."), "{said}");
+    let (_, said) = me.form("/c/me/totp/delete", &[("code", &phone.code())]);
+    assert!(
+        said.contains("Turned off your authenticator app."),
+        "{said}"
+    );
+    let audited = audited_rows(&s, "dev", "two-step off");
+    assert_eq!(audited, ["authenticator app", "security key Green key"]);
+
+    // Other browsers: one logged out, then the rest.
+    let other = Session::of(&s, "dev", "dev-password");
+    let (_, page) = me.page("/account");
+    let sid = between(&page, "hx-post=\"/c/me/sessions/", "/delete\"").to_string();
+    let (h, said) = me.form(&format!("/c/me/sessions/{sid}/delete"), &[]);
+    assert_eq!(said, "");
+    let told = h["hx-trigger"].to_str().unwrap();
+    assert!(told.contains("Logged out "), "{told}");
+    assert_eq!(other.page("/account").0, 303, "logged out");
+    let _third = Session::of(&s, "dev", "dev-password");
+    let (_, said) = me.form("/c/me/sessions/delete", &[]);
+    assert!(said.contains("Logged out 1 other browser."), "{said}");
+    assert_eq!(me.page("/account").0, 200, "this one stays");
+
+    // A key-only user: the last step, which the policy keeps; an app
+    // set up beside it.
+    s.add_user("dave", &[]);
+    let dave = Session::of(&s, "dave", "dave-password");
+    let (id, codes) = dave.add_key(&SoftKey::new(22), "Yellow key");
+    assert_eq!(codes, 10, "the first step");
+    let (_, page) = dave.page("/account");
+    for want in [
+        "On.</span> After your password, you touch your security key.",
+        "You have no authenticator app: making new ones asks for one of these, or a touch of \
+         your key.",
+        "data-drawer=\"d-totp\">Set up…</button>",
+        "<p class=\"never\">It is your last second step.</p>",
+        "<span>or one of your recovery codes</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    s.pkgpod("settings --two-factor everyone");
+    let (_, page) = dave.page("/account");
+    assert!(page.contains("This server asks it of everyone."), "{page}");
+    assert!(
+        page.contains("It is your last second step, and this server asks you for one"),
+        "{page}"
+    );
+    let (_, said) = dave.form(&format!("/c/me/keys/{id}/delete"), &[("code", "x")]);
+    assert!(
+        said.contains("this server asks you for two-step sign-in"),
+        "{said}"
+    );
+    let (_, part) = dave.page("/account/app");
+    let phone = Phone::of(between(&part, "<p class=\"mono secret\">", "<"));
+    let (h, said) = dave.form("/c/me/totp/confirm", &[("code", &phone.code())]);
+    assert!(said.contains("Turned on your authenticator app."), "{said}");
+    assert_eq!(h["hx-refresh"], "true");
+}
+
+/// Lane a (P10c): My account of who has no password. A directory's
+/// user changes it there and cannot unlink the directory; one who signs
+/// in elsewhere sets a password with no current one, then logs in with
+/// it.
+#[test]
+fn two_step_my_account_without_a_password() {
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    ldap_integration(&s, "corp-ldap");
+    gitea_integration(&s, "corp-sso");
+    s.add_user("carol", &[]);
+    let carol = Session::of(&s, "carol", "carol-password");
+    passwordless(&s, "carol", "corp-ldap");
+    let (_, page) = carol.page("/account");
+    for want in [
+        "Off.</span> You sign in with your corp-ldap password alone.",
+        "Your password is the corp-ldap directory's. Change it there; it works here at once.",
+        "<button class=\"btn small\" type=\"button\" disabled>Unlink…</button><span \
+         class=\"why-off\">How you sign in: link another account first.</span>",
+        "href=\"/login/sso/corp-sso?link=1\">Link corp-sso</a>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("name=\"old\""), "{page}");
+
+    s.add_user("erin", &[]);
+    let erin = Session::of(&s, "erin", "erin-password");
+    passwordless(&s, "erin", "corp-sso");
+    let (_, page) = erin.page("/account");
+    for want in [
+        "Off.</span> You sign in with corp-sso, which asks its own second step if it has one.",
+        "You have no password here: you sign in with corp-sso.",
+        "Set password</button>",
+        "Your only way to sign in: set a password, or link another account, first.",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("name=\"old\""), "{page}");
+    let (h, said) = erin.form(
+        "/c/password",
+        &[("new", "erin-new-password"), ("again", "erin-new-password")],
+    );
+    assert!(said.contains("Password set. Log in again"), "{said}");
+    assert_eq!(h["hx-redirect"], "/login");
+    let again = Session::of(&s, "erin", "erin-new-password");
+    let (_, page) = again.page("/account");
+    assert!(page.contains("Change password</button>"), "{page}");
+    assert!(page.contains("data-modal=\"m-unlink-"), "{page}");
+}
+
 /// `pkgpod admin <args>` on `s`'s data with `stdin`: (ok, output).
 fn admin_in(s: &Server, args: &[&str], stdin: &str) -> (bool, String) {
     use std::io::Write;

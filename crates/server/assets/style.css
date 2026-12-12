@@ -1487,6 +1487,27 @@ ul.plain-list a { overflow-wrap: anywhere; }
 .device-page .field .in { max-width: 220px; }
 .device-acts { display: flex; gap: 8px; margin: 14px 0 0; }
 .device-acts form { margin: 0; }
+/* My account (.acct, in .set-page's frame): its forms' widths, a line
+   of buttons (.acct-acts), the tick; the app's QR code in its drawer;
+   a current step asked in a modal (a key's touch, or a code). */
+.acct .acct-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 0; }
+.acct .acct-acts .why-off { text-align: left; margin: 0; }
+.acct .acct-field { max-width: 283px; margin-bottom: 12px; }
+.acct .row2 .acct-field { max-width: none; }
+.acct .acct-tick { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; }
+.acct .group .table { margin-top: 4px; }
+.acct .greyline { margin: 0; }
+.acct-qr { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 14px; }
+.acct-qr .qr { background: #fff; padding: 8px; border-radius: 8px; line-height: 0; }
+.acct-qr .qr svg { width: 200px; height: 200px; }
+.acct-qr .secret { overflow-wrap: anywhere; text-align: center; font-size: 13px; margin: 0; color: var(--muted); letter-spacing: .04em; }
+#d-totp .acct-code { max-width: 160px; }
+#d-totp .acct-acts { margin: 12px 0 0; }
+.modal .key-way { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 4px; align-items: flex-start; }
+.modal .key-way .field { align-self: stretch; }
+.modal .acct-step { margin-top: 10px; }
+.modal .never { color: var(--bad); font-weight: 600; margin: 0 0 8px; }
+.step-part[hidden] { display: none; }
 @media (max-width: 820px) {
   .codes-box .codes { grid-template-columns: 1fr; }
 }

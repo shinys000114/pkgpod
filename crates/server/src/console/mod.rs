@@ -288,6 +288,17 @@ pub fn router() -> Router<Arc<App>> {
             "/device",
             get(device::device_page).post(device::device_decide),
         )
+        // Lane a (P10c): My account's second steps, linked accounts and
+        // sessions.
+        .route("/account/app", get(me_app_part))
+        .route("/c/me/totp/confirm", post(me_totp_confirm))
+        .route("/c/me/totp/delete", post(me_totp_delete))
+        .route("/c/me/recovery-codes", post(me_codes_new))
+        .route("/c/me/keys/{id}/rename", post(me_key_rename))
+        .route("/c/me/keys/{id}/delete", post(me_key_delete))
+        .route("/c/me/identities/{id}/delete", post(me_identity_delete))
+        .route("/c/me/sessions/{id}/delete", post(me_session_end))
+        .route("/c/me/sessions/delete", post(me_sessions_end))
 }
 
 /// The management listener's headers, on every answer (the router's,

@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane a (P10c): one current step, asked before a change of one's
+   second steps: a key's touch (its answer in the hidden fields), or a
+   code. #}
+{% if !me.keys.is_empty() && me.keys_ok %}<div class="key-way">
+  <button class="btn" type="button" data-key-step>Touch your security key</button>
+  <p class="waiting" hidden>Touch the key, or choose it in the window your browser opened.</p>
+  <p class="error key-error" hidden></p>
+  <input type="hidden" name="credential_id" data-key-field><input type="hidden" name="client_data_json" data-key-field><input type="hidden" name="authenticator_data" data-key-field><input type="hidden" name="signature" data-key-field>
+</div>{% endif %}
+<label class="field acct-step"><span>{% if !me.keys.is_empty() && me.keys_ok %}{% if me.app %}or a code from your authenticator app, or a recovery code{% else %}or one of your recovery codes{% endif %}{% else if me.app %}A code from your authenticator app, or a recovery code{% else %}One of your recovery codes{% endif %}</span><input class="in" name="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false"></label>

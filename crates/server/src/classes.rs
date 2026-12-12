@@ -329,6 +329,16 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/login/second/key", Change),
     // Lane c (P10b): a device's login approved or denied.
     ("/device", Change),
+    // Lane a (P10c): My account's second steps, linked accounts and
+    // sessions.
+    ("/c/me/totp/confirm", Change),
+    ("/c/me/totp/delete", Change),
+    ("/c/me/recovery-codes", Change),
+    ("/c/me/keys/{id}/rename", Change),
+    ("/c/me/keys/{id}/delete", Change),
+    ("/c/me/identities/{id}/delete", Change),
+    ("/c/me/sessions/{id}/delete", Change),
+    ("/c/me/sessions/delete", Change),
 ];
 
 /// What makes a repository's settings destroy.

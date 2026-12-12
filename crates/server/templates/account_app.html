@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane a (P10c): an authenticator app to set up, in My account's
+   drawer. #}
+<div class="acct-qr"><div class="qr">{{ qr|safe }}</div><p class="mono secret">{{ secret }}</p></div>
+<form hx-post="/c/me/totp/confirm" hx-target="#totp-result">
+  <label class="field"><span>Code the app shows now</span><input class="in acct-code" name="code" inputmode="numeric" placeholder="6 digits" autocomplete="one-time-code" required></label>
+  <p class="acct-acts"><button class="btn primary" type="submit">Turn on</button></p>
+  <div class="result" id="totp-result"></div>
+</form>
+<p class="empty-hint">With your first second step you get recovery codes, shown once. Moving to a new phone: turn the app off here, then set it up again.</p>
