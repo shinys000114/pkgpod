@@ -11,6 +11,7 @@ pub mod config;
 pub mod fetch;
 pub mod hooks;
 pub mod jobs;
+pub mod mfa;
 pub mod ops;
 pub mod protocols;
 pub mod registry;

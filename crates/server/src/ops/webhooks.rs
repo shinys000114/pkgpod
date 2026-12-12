@@ -71,7 +71,6 @@ use pkgpod_net::{Client, Options, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Digest as _;
 
 use crate::fetch::SourceChange;
 use crate::hooks::after::NewVersion;
@@ -160,23 +159,8 @@ fn yes() -> bool {
     true
 }
 
-/// HMAC-SHA256 (RFC 2104).
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&sha2::Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let pad = |b: u8| k.iter().map(|x| x ^ b).collect::<Vec<u8>>();
-    let mut inner = sha2::Sha256::new();
-    inner.update(pad(0x36));
-    inner.update(msg);
-    let mut outer = sha2::Sha256::new();
-    outer.update(pad(0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
+/// HMAC-SHA256 (RFC 2104), kept under its old name for its callers.
+pub use crate::mfa::hmac::sha256 as hmac_sha256;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -1693,23 +1677,6 @@ mod tests {
         assert_ne!(
             signature("s3cret", 1700000001, r#"{"event":"ping"}"#),
             signature("s3cret", 1700000000, r#"{"event":"ping"}"#)
-        );
-    }
-
-    #[test]
-    fn hmac_matches_rfc_4231() {
-        // Test case 2 of RFC 4231.
-        assert_eq!(
-            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // A key longer than a block (test case 6).
-        assert_eq!(
-            hex(&hmac_sha256(
-                &[0xaa; 131],
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 
