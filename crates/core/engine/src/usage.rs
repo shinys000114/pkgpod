@@ -64,8 +64,10 @@ pub(crate) enum Holder {
 /// A version of a repository, as a walk reads it.
 pub(crate) struct VersionRow {
     pub id: i64,
+    pub seq: i64,
     pub root: Digest,
     pub view: Option<Digest>,
+    pub summary: String,
 }
 
 /// The blobs a walk of a repository found, each once, with its size
@@ -119,6 +121,10 @@ impl<'a> Blobs<'a> {
             }
             size.is_some()
         });
+    }
+
+    pub(crate) fn has(&self, d: &Digest) -> bool {
+        self.found.contains_key(d)
     }
 
     /// Each blob found, its size (0 for one only referenced, before
@@ -248,13 +254,15 @@ impl Engine {
     pub(crate) fn version_rows(&self, repo: i64) -> Result<Vec<VersionRow>> {
         Ok(self.db().read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT id, root, view FROM versions WHERE repo = ?1 ORDER BY seq",
+                "SELECT id, seq, root, view, summary FROM versions WHERE repo = ?1 ORDER BY seq",
             )?;
             st.query_map([repo], |x| {
                 Ok(VersionRow {
                     id: x.get(0)?,
-                    root: x.get(1)?,
-                    view: x.get(2)?,
+                    seq: x.get(1)?,
+                    root: x.get(2)?,
+                    view: x.get(3)?,
+                    summary: x.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -339,11 +347,14 @@ pub(crate) mod tests {
         fn kinds(&self) -> &'static [Kind] {
             &[Kind::Hosted, Kind::Mirror]
         }
-        fn settings(&self, _: Kind) -> Vec<crate::settings::Field> {
-            vec![crate::settings::Field::list(
-                crate::history::SETTING,
-                "Files kept as versions.",
-            )]
+        fn settings(&self, kind: Kind) -> Vec<crate::settings::Field> {
+            match kind {
+                Kind::Mirror => crate::settings::mirror_kept(),
+                _ => vec![crate::settings::Field::list(
+                    crate::history::SETTING,
+                    "Files kept as versions.",
+                )],
+            }
         }
         fn catalog(&self, path: &str, _: &Entry) -> Option<Item> {
             let (name, version) = path.rsplit('/').next()?.split_once('_')?;

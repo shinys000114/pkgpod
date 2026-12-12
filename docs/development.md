@@ -424,7 +424,7 @@ end-to-end tests with its real client. See
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |
 | State trees | `crates/core/engine/src/tree.rs` |
 | Retention, GC, the consistency check | `crates/core/engine/src/gc.rs`, `check.rs` |
-| What a hosted repository holds, measured | `crates/core/engine/src/usage.rs` |
+| What a hosted repository holds, measured; what a delete or lower retention would lose | `crates/core/engine/src/usage.rs`, `loss.rs` |
 | Repository settings common to all formats | `crates/core/engine/src/settings.rs` |
 | Proxies' caches; their upstream secrets | `crates/core/engine/src/cache.rs`; `secrets.rs` |
 | The database and migrations | `crates/core/base/src/db.rs`; `schema.rs` of the engine and the server |

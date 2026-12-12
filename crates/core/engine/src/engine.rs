@@ -3721,7 +3721,7 @@ const PRUNABLE: &str = "repo = ?1
 /// What retention keeps of a repository: how many newest versions (the
 /// current one and `keep_versions` more; a mirror that keeps its syncs
 /// no more has no current one), and since when (`keep_days`).
-fn retention(r: &RepoInfo) -> (i64, i64) {
+pub(crate) fn retention(r: &RepoInfo) -> (i64, i64) {
     let int = |name: &str, default: i64| {
         r.settings
             .get(name)

@@ -15,6 +15,7 @@ pub mod gate;
 pub mod group;
 pub mod held;
 pub mod history;
+pub mod loss;
 pub mod schema;
 pub mod secrets;
 pub mod settings;

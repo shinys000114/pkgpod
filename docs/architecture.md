@@ -1146,6 +1146,11 @@ sized by their files in the store), its held changes' blobs and its
 files' versions', each blob once in the repository (one shared with
 another repository counts in both). It is kept in `repo_usage`, which
 a dump leaves out; a line is logged where it moved by more than 1 %.
+The same walk says what an operation that cannot be undone would lose
+(engine `loss.rs`), read before it is done: a repository's delete (its
+versions, held changes and measured bytes), settings that keep fewer
+versions (the versions retention would let go at once and the blobs
+only those name), a file's version deleted.
 `pkgpod cleanup` (`POST /api/v1/cleanup`) runs the jobs', the audit
 log's and the rules' part now, and `pkgpod gc` (server admin,
 `--dry-run`, `--grace-hours`) the GC and the sweep of expired state. A
