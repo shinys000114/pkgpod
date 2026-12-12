@@ -518,7 +518,7 @@ pub fn combine(results: Vec<HookResult>, on_failure: Verdict) -> Judged {
 fn mac(app: &App, repo: i64, sha256: &Digest, exp: i64) -> Option<String> {
     let secret = app.keys.url_secret().ok()?;
     let msg = format!("hook-file\n{repo}\n{}\n{exp}", sha256.hex());
-    let m = crate::ops::webhooks::hmac_sha256(&secret, msg.as_bytes());
+    let m = crate::mfa::hmac::sha256(&secret, msg.as_bytes());
     Some(m.iter().map(|b| format!("{b:02x}")).collect())
 }
 

@@ -159,9 +159,6 @@ fn yes() -> bool {
     true
 }
 
-/// HMAC-SHA256 (RFC 2104), kept under its old name for its callers.
-pub use crate::mfa::hmac::sha256 as hmac_sha256;
-
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -173,7 +170,10 @@ pub fn signature(secret: &str, time: i64, body: &str) -> String {
     let signed = format!("{time}.{body}");
     format!(
         "sha256={}",
-        hex(&hmac_sha256(secret.as_bytes(), signed.as_bytes()))
+        hex(&crate::mfa::hmac::sha256(
+            secret.as_bytes(),
+            signed.as_bytes()
+        ))
     )
 }
 

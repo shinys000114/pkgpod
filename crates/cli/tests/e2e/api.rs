@@ -1746,7 +1746,7 @@ fn webhooks_send_what_happens() {
     let sent: i64 = time.parse().unwrap();
     assert!((pkgpod_base_now() - sent).abs() <= 300, "{time}");
     let signed = format!("{time}.{body}");
-    let mac = pkgpod_server::ops::webhooks::hmac_sha256(b"s3cret", signed.as_bytes());
+    let mac = pkgpod_server::mfa::hmac::sha256(b"s3cret", signed.as_bytes());
     let hexmac: String = mac.iter().map(|b| format!("{b:02x}")).collect();
     let signature = header(&h, "x-pkgpod-signature-256");
     assert_eq!(signature, format!("sha256={hexmac}"));
