@@ -10,14 +10,15 @@
   <input class="filter" type="search" placeholder="Filter by name" aria-label="Filter by name">
 </div>
 <table class="table people">
-  <thead><tr><th>Name</th><th>Kind</th><th>Can</th>{% if s.admin %}<th class="hide-s">Last seen</th>{% endif %}</tr></thead>
+  <thead><tr><th>Name</th><th>Kind</th><th>Signs in with</th><th>Can</th>{% if s.admin %}<th class="hide-s">Last seen</th>{% endif %}</tr></thead>
   <tbody>
   {% for r in rows %}<tr data-kind="{{ r.kind }}" data-name="{{ r.name }}">
     <td>{% if r.subject.is_empty() %}<span class="name">{{ r.name }}</span>{% else %}<button type="button" class="name" data-drawer="who" hx-get="/people/rights?subject={{ r.subject|urlencode }}" hx-target="#who-body">{{ r.name }}</button>{% endif %}{% if !r.sub.is_empty() %}<span class="sub">{{ r.sub }}</span>{% endif %}</td>
-    <td>{{ r.kind_words }}</td><td>{{ r.can }}</td>{% if s.admin %}<td class="hide-s">{{ r.seen }}{% if !r.note.is_empty() %} <span class="kind">{{ r.note }}</span>{% endif %}</td>{% endif %}</tr>
+    <td>{{ r.kind_words }}</td><td>{{ r.signs }}{% if r.no_password %} <span class="kind">(no password)</span>{% endif %}{% if !r.signs_pill.is_empty() %} <span class="pill warn">{{ r.signs_pill }}</span>{% endif %}</td><td>{{ r.can }}</td>{% if s.admin %}<td class="hide-s">{{ r.seen }}{% for p in r.pills %}<span class="pill warn">{{ p }}</span>{% endfor %}{% if !r.note.is_empty() %} <span class="kind">{{ r.note }}</span>{% endif %}{% if !r.seen_sub.is_empty() %}<span class="sub">{{ r.seen_sub }}</span>{% endif %}</td>{% endif %}</tr>
   {% endfor %}
   </tbody>
 </table>
+<p class="empty-hint">Signs in with: the ways in each has, and the second step after a password; a pill where this server asks a second step they have not set up.{% if s.admin %} Last seen: their latest sign-in, browser or token use, and where it came from.{% endif %}</p>
 {% if rows.len() == 1 && !s.admin %}<p class="empty-hint">You are in no team. A server admin puts people in teams.</p>{% endif %}
 {% if s.admin %}
 <h2 class="sec">Rights on every repository</h2>

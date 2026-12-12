@@ -199,3 +199,256 @@ fn people_access_review_and_home_lines() {
             .contains("the repositories you administer: none")
     );
 }
+
+/// The toast an answer of the console carries, if one.
+fn toast(r: &reqwest::blocking::Response) -> String {
+    r.headers()
+        .get("hx-trigger")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+/// People to a server admin: how each signs in (a password, a
+/// directory's, an integration alone) and where they were last seen;
+/// the person's drawer: their second step turned off, an account
+/// unlinked (said first when it is the only way in, not refused), their
+/// browsers logged out, their tokens with a master's host tokens under
+/// it and what may delete for good, what they manage but may not delete
+/// for good, the teams a group rule put them in; Lock out by the
+/// offboard plan, applied once and refused for the last server admin;
+/// Let back in gives back signing in alone. A team's admin is told why
+/// they may not delete the team.
+#[test]
+fn people_sign_in_drawer_and_lock_out() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.add_repo("acme files");
+    s.add_user("bob", &[("hello", "write")]);
+    s.add_user("lead", &[("hello", "admin"), ("acme", "admin")]);
+    s.add_user("carol", &[("acme", "write")]);
+    s.add_user("erin", &[("acme", "read")]);
+    s.pkgpod("team add devs --admin lead");
+    s.pkgpod("team join devs erin");
+    // bob signed in before he had a second step.
+    let _bob = Console::login(&s, "bob", "bob-password");
+    // carol signs in with a directory's password, erin with an
+    // integration alone (neither has one here); bob has an
+    // authenticator app; a group rule put erin in devs.
+    sql(
+        &s,
+        "INSERT INTO idps (name, kind, config, created) VALUES ('corp', 'ldap', '{}', 0);
+         INSERT INTO idps (name, kind, config, created) VALUES ('hub', 'github', '{}', 0);
+         UPDATE users SET password = NULL WHERE name IN ('carol', 'erin');
+         INSERT INTO identities (user, idp, subject, username, created)
+           SELECT u.id, i.id, 'c1', 'carol', 0 FROM users u, idps i
+           WHERE u.name = 'carol' AND i.name = 'corp';
+         INSERT INTO identities (user, idp, subject, username, created)
+           SELECT u.id, i.id, 'e1', 'erin-gh', 0 FROM users u, idps i
+           WHERE u.name = 'erin' AND i.name = 'hub';
+         INSERT INTO user_totp (user, seed, confirmed, created)
+           SELECT id, x'00', 1, 0 FROM users WHERE name = 'bob';
+         UPDATE team_members SET source = (SELECT id FROM idps WHERE name = 'hub')
+           WHERE user = (SELECT id FROM users WHERE name = 'erin');",
+    );
+    // lead's tokens: one that may delete for good, a master with a host.
+    let lead_as = As::User("lead", "lead-password");
+    let ask = json!({"name": "prune", "role": "admin", "repos": ["hello"], "destroy": true, "expires_days": 5});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", lead_as, ask);
+    assert_eq!(st, 201, "{v}");
+    let ask = json!({"name": "lab-hosts", "kind": "master", "repos": ["acme"]});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", lead_as, ask);
+    assert_eq!(st, 201, "{v}");
+    host_token(&s, v["token"].as_str().unwrap(), "lab-01");
+    // lead manages acme but may not delete there for good.
+    sql(
+        &s,
+        "UPDATE grants SET destroy = 0 WHERE user = (SELECT id FROM users WHERE name = 'lead')
+           AND repo = (SELECT id FROM repos WHERE name = 'acme');",
+    );
+
+    // Where bob's browser was last seen from.
+    sql(
+        &s,
+        "UPDATE sessions SET addr = '192.0.2.7'
+           WHERE user = (SELECT id FROM users WHERE name = 'bob');",
+    );
+    let boss = Console::admin(&s, "boss");
+    let people = boss.text("/people");
+    for want in [
+        "<th>Signs in with</th>",
+        "<td>Person</td><td>Password, then app</td>",
+        "<td>Person</td><td>corp password</td>",
+        "<td>Person, in devs</td><td>hub <span class=\"kind\">(no password)</span></td>",
+        "<td>Master token, of 1 host</td><td></td>",
+        "<span class=\"pill warn\">Never used</span>",
+    ] {
+        assert!(people.contains(want), "{want}: {people}");
+    }
+    assert!(
+        people.contains("just now<span class=\"sub\">192.0.2.7</span>"),
+        "{people}"
+    );
+
+    // carol's drawer: the directory's password, a local one folded;
+    // her one link is her only way in.
+    let carol = boss.text("/people/rights?subject=user:carol");
+    for want in [
+        "corp's: they change it in the directory.",
+        "<summary>Give them a password here instead…</summary>",
+        "leaving corp no longer locks them out.",
+        "corp carol: their only way in, not used yet.",
+        "This person can no longer sign in: it is their only way in.",
+        "Off. This server does not ask it.",
+        "Signed in nowhere.",
+        "href=\"/people/carol/offboard\">Lock out…</a>",
+        "lock them out instead</a>",
+    ] {
+        assert!(carol.contains(want), "{want}: {carol}");
+    }
+    let erin = boss.text("/people/rights?subject=user:erin");
+    for want in [
+        "Off. Not asked: hub asks its own.",
+        "Put there by hub's group rules",
+        "<summary>Give one…</summary>",
+    ] {
+        assert!(erin.contains(want), "{want}: {erin}");
+    }
+    // Unlinked though it was carol's only way in.
+    let id = carol
+        .split("/c/users/carol/identities/")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let r = boss
+        .post(&format!("/c/users/carol/identities/{id}/delete"))
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-retarget"], "#who-body");
+    assert!(
+        toast(&r).contains("Unlinked an account of carol."),
+        "{}",
+        toast(&r)
+    );
+    let after = r.text().unwrap();
+    assert!(!after.contains("corp carol"), "{after}");
+    assert!(after.contains("None."), "{after}");
+
+    // bob's second step turned off, his browsers logged out.
+    let bob = boss.text("/people/rights?subject=user:bob");
+    for want in [
+        "On: authenticator app, 0 recovery codes left.",
+        "Turn off…</button>",
+        "Signed in on 1.",
+        "Log out everywhere</button>",
+    ] {
+        assert!(bob.contains(want), "{want}: {bob}");
+    }
+    let r = boss.post("/c/users/bob/two-step/delete").send().unwrap();
+    let said = toast(&r);
+    assert!(
+        said.contains("Turned off two-step sign-in for bob: the authenticator app."),
+        "{said}"
+    );
+    assert!(
+        r.text()
+            .unwrap()
+            .contains("Off. This server does not ask it.")
+    );
+    let r = boss.post("/c/users/bob/sessions/delete").send().unwrap();
+    assert!(toast(&r).contains("Logged bob out of 1 browser."));
+    assert!(r.text().unwrap().contains("Signed in nowhere."));
+    assert_eq!(_bob.get("/").send().unwrap().status().as_u16(), 303);
+
+    // lead's tokens, a master's host under it; what lead manages but
+    // may not delete for good.
+    let lead = boss.text("/people/rights?subject=user:lead");
+    for want in [
+        "Manage hello <span class=\"pill bad\">Deletes for good</span><span class=\"sub\">expires in 5 days</span>",
+        "lab-hosts <span class=\"pill\">Master</span>",
+        "Hands out tokens that read acme",
+        "<tr class=\"host\">",
+        "<td class=\"name\">lab-01</td>",
+        "Delete lab-hosts and its 1 host token? Those hosts are refused from now on.",
+        "<td>Manage, not delete for good</td>",
+    ] {
+        assert!(lead.contains(want), "{want}: {lead}");
+    }
+
+    // A team's admin is told why the team's Delete is off.
+    let lc = Console::login(&s, "lead", "lead-password");
+    let team = lc.text("/people/rights?subject=team:devs");
+    assert!(
+        team.contains("disabled>Delete the team…</button><span class=\"why-off\">Only server admins delete a team. You can take everyone out.</span>"),
+        "{team}"
+    );
+    // Lock out is a server admin's.
+    assert_eq!(
+        lc.get("/people/bob/offboard")
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
+    // Lock out: the plan, applied once.
+    let plan = boss.text("/people/lead/offboard");
+    for want in [
+        "<h1>Lock lead out</h1>",
+        "<b>Locks lead out</b>",
+        "<b>Deletes 3 tokens</b>",
+        "lab-hosts (a master token, and its host token lab-01)",
+        "prune (may delete for good)",
+        "<b>Tokens go for good.</b>",
+        "hx-post=\"/c/users/lead/offboard\"",
+        "pkgpod user offboard lead",
+    ] {
+        assert!(plan.contains(want), "{want}: {plan}");
+    }
+    let done = boss.send("/c/users/lead/offboard", &[]);
+    assert!(
+        done.contains("Locked lead out: logged out 1 browser and deleted 3 tokens."),
+        "{done}"
+    );
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/users",
+        As::User("admin", &admin_password(&s)),
+        Value::Null,
+    );
+    let lead = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "lead")
+        .unwrap();
+    assert_eq!(lead["disabled"], true, "{v}");
+    assert!(token_ids(&s, "prune").is_empty() && token_ids(&s, "lab-hosts").is_empty());
+    let lead = boss.text("/people/rights?subject=user:lead");
+    assert!(
+        lead.contains("tokens and links deleted when they were locked out do not come back."),
+        "{lead}"
+    );
+    assert!(lead.contains(">Let back in</button>"), "{lead}");
+
+    // The last server admin who can sign in is not locked out.
+    sql(&s, "UPDATE users SET disabled = 1 WHERE name = 'admin';");
+    let me = boss.text("/people/boss/offboard");
+    assert!(
+        me.contains(
+            "<b>Not possible now</b>: boss is the last admin; make another user admin first."
+        ),
+        "{me}"
+    );
+    assert!(
+        me.contains("type=\"button\" disabled>Lock boss out</button>"),
+        "{me}"
+    );
+    let r = boss.post("/c/users/boss/offboard").send().unwrap();
+    assert_eq!(r.headers()["hx-retarget"], "#offboard-result");
+    assert!(r.text().unwrap().contains("class=\"error\""));
+}

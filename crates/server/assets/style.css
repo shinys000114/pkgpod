@@ -1530,3 +1530,11 @@ p.sso-links { flex-direction: row; flex-wrap: wrap; }
 .table .pill + .pill { margin-left: 4px; }
 .review-bar.js .review-go { display: none; }
 .table.review form { display: inline; margin: 0; }
+/* The person's drawer: tokens with their pills; Delete with its other
+   way; the Lock out plan's buttons. */
+.who-tokens .pill, .people .pill { margin-left: 4px; }
+.who-delete { margin-top: 16px; }
+.who-delete .empty-hint { margin-top: 6px; }
+.row-acts { display: flex; gap: 8px; margin-top: 16px; }
+.off-row { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.checks .d details.more { margin-top: 4px; }

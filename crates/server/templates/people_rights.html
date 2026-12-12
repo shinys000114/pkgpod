@@ -4,17 +4,33 @@
 <p class="lead">{{ lead }}</p>
 <div id="who-result"></div>
 {% if is_me %}<p class="empty-hint">Change your password and your tokens in <a href="/account">My account</a>.</p>{% endif %}
-{% if manage_user %}<ul class="checks who-acts">
-  <li><span>Password</span><span class="d"><details><summary>Reset password…</summary>
-    <form class="bar" hx-post="/c/users/{{ name|urlencode }}" hx-target="#who-result" hx-confirm="Reset the password of {{ name }}? They are signed out, and their tokens are deleted.">
-      <input class="in" type="password" name="password" required minlength="8" placeholder="new password" aria-label="New password" autocomplete="new-password"><button class="btn small" type="submit">Reset password</button></form></details></span><span></span></li>
-  <li><span>Signing in</span><span class="d">{% if disabled %}Locked out.{% else %}Can sign in.{% endif %}</span>{% if disabled %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"disabled": "false"}' hx-target="#who-result">Let back in</button>{% else %}<button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"disabled": "true"}' hx-target="#who-result" hx-confirm="Lock {{ name }} out? They are signed out and cannot sign in, nor use their tokens, until let back in.">Lock out…</button>{% endif %}</li>
+{% if manage_user %}{% if let Some(si) = signin %}<h3 class="sec">Signing in</h3>
+<ul class="checks who-acts">
+  <li><span>Password</span><span class="d">{% if si.password %}Set.{% else if !si.ldap.is_empty() %}{{ si.ldap }}'s: they change it in the directory.{% else %}None.{% endif %}<details class="more"><summary>{% if si.password %}Reset password…{% else if !si.ldap.is_empty() %}Give them a password here instead…{% else %}Give one…{% endif %}</summary>
+    {% if !si.password && !si.ldap.is_empty() %}<p class="kind">They would then sign in with it, without the directory: leaving {{ si.ldap }} no longer locks them out.</p>{% endif %}
+    <form class="bar" hx-post="/c/users/{{ name|urlencode }}" hx-target="#who-result" hx-confirm="{% if si.password %}Reset the password of {{ name }}? They are signed out, and their tokens are deleted.{% else %}Give {{ name }} a password here? They are signed out, and their tokens are deleted.{% endif %}">
+      <input class="in" type="password" name="password" required minlength="8" placeholder="new password" aria-label="New password" autocomplete="new-password"><button class="btn small" type="submit">{% if si.password %}Reset password{% else %}Give the password{% endif %}</button></form></details></span><span></span></li>
+  <li><span>Two-step</span><span class="d">{{ si.two_step }}</span>{% if si.two_step_on %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}/two-step/delete" hx-target="#who-result" hx-confirm="Turn off two-step sign-in for {{ name }}? Their authenticator app, security keys and recovery codes are removed. They sign in with their password alone until they set it up again.">Turn off…</button>{% else %}<span></span>{% endif %}</li>
+  {% for l in si.linked %}<li><span>Linked</span><span class="d">{{ l.words }}{% if l.only_way %}: their only way in{% else if l.ldap %}: how they sign in{% endif %}, {{ l.used }}.</span><button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}/identities/{{ l.id }}/delete" hx-target="#who-result" hx-confirm="Unlink {{ name }}'s {{ l.idp }} account?{% if l.only_way %} This person can no longer sign in: it is their only way in. Give them a password first to keep them.{% else %} Signing in there no longer signs them in here until it is linked again.{% endif %}">Unlink…</button></li>{% endfor %}
+  <li><span>Browsers</span><span class="d">{% if si.browsers == 0 %}Signed in nowhere.{% else if si.browsers == 1 %}Signed in on 1.{% else %}Signed in on {{ si.browsers }}.{% endif %}</span>{% if si.browsers > 0 %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}/sessions/delete" hx-target="#who-result">Log out everywhere</button>{% else %}<span></span>{% endif %}</li>
+  <li><span>Access</span><span class="d">{% if disabled %}Locked out: they cannot sign in. Letting them back in gives back signing in alone: tokens and links deleted when they were locked out do not come back.{% else %}Can sign in.{% endif %}</span>{% if disabled %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"disabled": "false"}' hx-target="#who-result">Let back in</button>{% else %}<a class="btn small danger" href="/people/{{ name|urlencode }}/offboard">Lock out…</a>{% endif %}</li>
   <li><span>Server admin</span><span class="d">{% if user_admin %}Can do everything.{% else %}No.{% endif %}</span>{% if user_admin %}<button class="link quiet" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"admin": "false"}' hx-target="#who-result" hx-confirm="Remove server admin from {{ name }}? They keep what they are given on each repository.">Remove…</button>{% else %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"admin": "true"}' hx-target="#who-result" hx-confirm="Make {{ name }} a server admin? They can then do everything.">Make server admin</button>{% endif %}</li>
-  <li><span>Delete</span><span class="d">Their tokens go too. What they did stays in the audit log.</span><button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}/delete" hx-target="#who-result">Delete…</button></li>
 </ul>{% endif %}
+<h3 class="sec">Tokens</h3>
+<div id="tokens-result"></div>
+{% if tokens.is_empty() %}<p class="empty-hint">No tokens.</p>{% else %}<table class="table who-tokens">
+  <thead><tr><th>Name</th><th>Can</th><th>Last used</th><th></th></tr></thead>
+  {% for g in tokens %}<tbody>{% for t in g.rows %}<tr{% if t.host %} class="host"{% endif %}>
+    <td class="name">{{ t.name }}{% if t.master %} <span class="pill">Master</span>{% endif %}</td>
+    <td>{{ t.can }}{% if t.destroy %} <span class="pill bad">Deletes for good</span>{% endif %}{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</td>
+    <td>{{ t.last }}{% for p in t.pills %}<span class="pill warn">{{ p }}</span>{% endfor %}{% if !t.last_sub.is_empty() %}<span class="sub">{{ t.last_sub }}</span>{% endif %}</td>
+    <td class="num"><button class="btn small" type="button" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest {% if t.master %}tbody{% else %}tr{% endif %}" hx-swap="outerHTML" hx-confirm="{% if t.master %}Delete {{ t.name }} and its {{ t.hosts }} host token{% if t.hosts != 1 %}s{% endif %}? Those hosts are refused from now on.{% else if t.host %}Delete the host token of {{ t.name }}? That host is refused from now on.{% else %}Delete the token {{ t.name }}? Programs that use it are refused from now on.{% endif %}">Delete…</button></td>
+  </tr>{% endfor %}</tbody>{% endfor %}
+</table>{% endif %}
+{% endif %}
 {% if kind == "user" && (!in_teams.is_empty() || !other_teams.is_empty()) %}<h3 class="sec">Teams</h3>
 <ul class="checks">
-  {% for t in in_teams %}<li><span>{{ t.name }}</span><span class="d">{% if t.admin %}An admin of it.{% else %}A member.{% endif %}</span><button class="btn small" type="button" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-vals='{"user": "{{ name }}", "remove": "1"}' hx-target="#who-result">Take out</button></li>{% endfor %}
+  {% for t in in_teams %}<li><span>{{ t.name }}</span><span class="d">{% if t.admin %}An admin of it.{% else %}A member.{% endif %}{% if !t.source.is_empty() %} Put there by {{ t.source }}'s group rules: their next sign-in there puts them back while a rule says so.{% endif %}</span><button class="btn small" type="button" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-vals='{"user": "{{ name }}", "remove": "1"}' hx-target="#who-result">Take out</button></li>{% endfor %}
   {% for t in other_teams %}<li><span>{{ t }}</span><span class="d">Not in it.</span><button class="btn small" type="button" hx-post="/c/teams/{{ t|urlencode }}/members" hx-vals='{"user": "{{ name }}"}' hx-target="#who-result">Put in</button></li>{% endfor %}
 </ul>{% endif %}
 {% if kind == "team" %}<h3 class="sec">Members</h3>
@@ -23,7 +39,7 @@
   {% else %}<li><span>No one yet</span><span class="d"></span><span></span></li>{% endfor %}
 </ul>
 <form class="bar" hx-post="/c/teams/{{ name|urlencode }}/members" hx-target="#who-result">{% if pick.is_empty() %}<input class="filter" name="user" placeholder="user name" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="User name">{% else %}<select class="filter" name="user" aria-label="Who">{% for u in pick %}<option>{{ u }}</option>{% endfor %}</select>{% endif %}<button class="btn small" type="submit">Add to {{ name }}</button></form>
-{% if admin %}<p><button class="btn small danger" type="button" hx-post="/c/teams/{{ name|urlencode }}/delete" hx-target="#who-result">Delete the team…</button></p>{% endif %}
+{% if admin %}<p><button class="btn small danger" type="button" hx-post="/c/teams/{{ name|urlencode }}/delete" hx-target="#who-result">Delete the team…</button></p>{% else %}<p class="off-row"><button class="btn small danger" type="button" disabled>Delete the team…</button><span class="why-off">Only server admins delete a team. You can take everyone out.</span></p>{% endif %}
 {% endif %}
 {% if kind == "token" %}<p><button class="btn small danger" type="button" hx-post="/c/tokens/{{ token_id }}/delete" hx-target="#who-result" hx-confirm="Delete the token {{ name }}? Programs that use it are refused from now on.">Delete the token…</button></p>{% endif %}
 <h3 class="sec">In each repository</h3>
@@ -33,3 +49,5 @@
   <tbody>{% for r in rows %}<tr><td><a href="/r/{{ r.repo }}">{{ r.repo }}</a></td><td>{% if r.can == "Nothing" %}<span class="kind">Nothing</span>{% else %}{{ r.can }}{% endif %}{% if !r.only.is_empty() %} <span class="sub">to {{ r.only }}</span>{% endif %}</td><td class="kind">{{ r.because }}</td></tr>{% endfor %}</tbody>
 </table>{% endif %}
 {% if hidden %}<p class="empty-hint">Only the repositories you can read are listed.</p>{% endif %}
+{% if manage_user %}<div class="who-delete"><button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}/delete" hx-target="#who-result">Delete {{ name }}…</button>
+  <p class="empty-hint">Their tokens go too. What they did stays in the audit log.{% if !disabled %} To keep that they had an account, <a href="/people/{{ name|urlencode }}/offboard">lock them out instead</a>.{% endif %}</p></div>{% endif %}

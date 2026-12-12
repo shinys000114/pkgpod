@@ -239,7 +239,7 @@ fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
     for want in [
         "href=\"/people\" aria-current=\"page\">People</a>",
         "hx-get=\"/people/rights?subject=team%3Aacme\"",
-        "<td>Team of 2, yours</td><td>Read web</td>",
+        "<td>Team of 2, yours</td><td></td><td>Read web</td>",
         "<span class=\"sub\">run by hello</span>",
     ] {
         assert!(page.contains(want), "{want}: {page}");

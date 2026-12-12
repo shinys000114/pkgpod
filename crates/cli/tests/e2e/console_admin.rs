@@ -159,7 +159,7 @@ fn people_rights_a_token_once_and_a_team_admin() {
         "data-kind=\"person\" data-name=\"dev\"",
         "data-kind=\"team\" data-name=\"web\"",
         "hx-get=\"/people/rights?subject=user%3Adev\"",
-        "<td>Person, in web</td><td>Upload to hello; read 1 more</td>",
+        "<td>Person, in web</td><td>Password</td><td>Upload to hello; read 1 more</td>",
         "data-modal=\"invite\"",
     ] {
         assert!(people.contains(want), "{want}: {people}");
@@ -333,8 +333,8 @@ fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
     s.pkgpod("team join green ann");
     let page = ann.text("/people");
     for want in [
-        "<td>Person, in green</td><td></td>",
-        "<td>Person, in green</td><td>Read hello</td>",
+        "<td>Person, in green</td><td></td><td></td>",
+        "<td>Person, in green</td><td>Password</td><td>Read hello</td>",
     ] {
         assert!(page.contains(want), "{want}: {page}");
     }

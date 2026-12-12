@@ -54,7 +54,8 @@ mod repo_mirror;
 mod repo_page;
 mod repo_proxy;
 mod repos;
-// Lane b (P10c): the access review.
+// Lane b (P10c): the access review; how people sign in, locking out.
+mod person;
 mod review;
 mod scan;
 mod schedules;
@@ -306,6 +307,22 @@ pub fn router() -> Router<Arc<App>> {
         .route("/people/review", get(review::review_page))
         .route("/people/review.csv", get(review::review_csv))
         .route("/c/people/review/revoke", post(review::review_revoke))
+        // Lane b (P10c): a person's second step turned off, their
+        // browsers logged out, an account unlinked; locking them out.
+        .route(
+            "/c/users/{user}/two-step/delete",
+            post(person::two_step_off),
+        )
+        .route(
+            "/c/users/{user}/sessions/delete",
+            post(person::sessions_end),
+        )
+        .route(
+            "/c/users/{user}/identities/{id}/delete",
+            post(person::identity_unlink),
+        )
+        .route("/people/{user}/offboard", get(person::offboard_page))
+        .route("/c/users/{user}/offboard", post(person::offboard_apply))
 }
 
 /// The management listener's headers, on every answer (the router's,

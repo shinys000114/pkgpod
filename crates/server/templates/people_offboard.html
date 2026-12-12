@@ -1,0 +1,36 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10c): Lock out (OffboardPage): what locking a person out
+   does and what it leaves as it is, applied once; refused for the last
+   server admin who can sign in. #}
+{% extends "base.html" %}
+{% block title %}Lock {{ plan.user }} out · pkgpod{% endblock %}
+{% block main %}
+<div class="crumb"><a href="/people">People</a> / {{ plan.user }} / Lock out</div>
+<div id="offboard">
+<div class="head"><div><h1>Lock {{ plan.user }} out</h1><p class="what">{{ plan.user }} can no longer sign in, nor can any program with a token of theirs.{% if plan.refused.is_none() %} Check what goes, then lock out.{% endif %}</p></div></div>
+{% if let Some(why) = plan.refused %}<div class="notice bad"><p><b>Not possible now</b>: {{ why }}.</p></div>
+<p class="row-acts"><a class="btn" href="/people">Back to People</a><button class="btn danger solid" type="button" disabled>Lock {{ plan.user }} out</button></p>
+{% else %}
+<h2 class="sec">This does</h2>
+<ul class="checks plan">
+  <li><span><b>{% if plan.disable %}Locks {{ plan.user }} out{% else %}{{ plan.user }} is locked out already{% endif %}</b></span><span class="d">Signing in is refused, at the console and with a password anywhere.</span><span class="pill ok">Let back in undoes it</span></li>
+  {% if plan.sessions > 0 %}<li><span><b>Logs out {{ plan.sessions }} browser{% if plan.sessions != 1 %}s{% endif %}</b></span><span class="d">Signed in now, or on the way.</span><span></span></li>{% endif %}
+  {% if !plan.tokens.is_empty() %}<li><span><b>Deletes {{ plan.tokens.len() }} token{% if plan.tokens.len() != 1 %}s{% endif %}</b></span><span class="d">{{ tokens|join(", ") }}.</span><span class="pill bad">For good</span></li>{% endif %}
+  {% if !plan.identities.is_empty() %}<li><span><b>Unlinks {{ plan.identities.len() }} account{% if plan.identities.len() != 1 %}s{% endif %}</b></span><span class="d">{{ plan.identities|join(", ") }}.</span><span class="pill bad">For good</span></li>{% endif %}
+  {% if !plan.teams.is_empty() %}<li><span><b>Takes {{ plan.user }} out of {{ plan.teams.len() }} team{% if plan.teams.len() != 1 %}s{% endif %}</b></span><span class="d">{{ plan.teams|join(", ") }}, where a sign-in integration's group rules put them.{% if !teams_kept.is_empty() %} Teams they were put in by hand stay: {{ teams_kept|join(", ") }}.{% endif %}</span><span></span></li>{% endif %}
+</ul>
+{% if !plan.trust_rules.is_empty() || !plan.only_admin_of.is_empty() %}<h2 class="sec">Left as it is: look at these</h2>
+<ul class="checks">
+  {% for t in plan.trust_rules %}<li><span>Trust rule {{ t }}</span><span class="d">CI jobs it trusts publish as {{ plan.user }}. They are refused while {{ plan.user }} is locked out.</span><a href="/admin/server/publishing">Open it</a></li>{% endfor %}
+  {% for r in plan.only_admin_of %}<li><span>{{ r }}</span><span class="d">{{ plan.user }} is its only admin. After this only server admins can manage it.</span><a href="/r/{{ r }}?tab=access">Give someone access</a></li>{% endfor %}
+</ul>{% endif %}
+{% if !plan.tokens.is_empty() || !plan.identities.is_empty() %}<div class="notice warn"><p><b>{% if !plan.tokens.is_empty() && !plan.identities.is_empty() %}Tokens and links go for good.{% else if !plan.tokens.is_empty() %}Tokens go for good.{% else %}Links go for good.{% endif %}</b> Letting {{ plan.user }} back in gives back signing in alone: they make new tokens and link their accounts again.</p></div>{% endif %}
+<div id="offboard-result"></div>
+<form class="row-acts" hx-post="/c/users/{{ plan.user|urlencode }}/offboard" hx-target="#offboard" hx-swap="innerHTML"><a class="btn" href="/people">Cancel</a><button class="btn danger solid" type="submit">Lock {{ plan.user }} out</button></form>
+<details class="more"><summary>From a terminal instead</summary>
+  <div class="cmd"><span class="copy-src">pkgpod user offboard {{ plan.user }}</span><button type="button" class="copy">Copy</button></div>
+  <p class="empty-hint">It shows the same plan and asks before it does it.</p>
+</details>
+{% endif %}
+</div>
+{% endblock %}

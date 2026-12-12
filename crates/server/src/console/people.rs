@@ -389,6 +389,17 @@ pub struct PersonRow {
     /// What opens its drawer (`user:ann`); none when the viewer may
     /// not open it.
     pub subject: String,
+    /// Lane b (P10c): how they sign in ("Password, then app"), whether
+    /// with no password (an integration alone), the pill when this
+    /// server asks a second step they have not set up; told where the
+    /// row opens.
+    pub signs: String,
+    pub no_password: bool,
+    pub signs_pill: &'static str,
+    /// Where they were last seen from (a server admin's), and pills in
+    /// place of the words (idle, never used, never expires).
+    pub seen_sub: String,
+    pub pills: Vec<String>,
 }
 
 #[derive(Template)]
@@ -476,6 +487,11 @@ fn person_row(
         } else {
             String::new()
         },
+        signs: String::new(),
+        no_password: false,
+        signs_pill: "",
+        seen_sub: String::new(),
+        pills: Vec::new(),
     })
 }
 
@@ -487,6 +503,7 @@ fn token_row(
     now: i64,
 ) -> Result<PersonRow> {
     let u = app.auth.user(&t.user)?;
+    let (seen, seen_sub, pills) = super::person::token_seen(&t, now);
     let all = u.admin && t.repos.is_empty() && t.role == Role::Admin;
     let can = if all {
         "Everything".into()
@@ -512,16 +529,18 @@ fn token_row(
             _ => "Token".into(),
         },
         can,
-        seen: t
-            .used
-            .map(|u| super::since(u, now))
-            .unwrap_or_else(|| "never used".into()),
+        seen,
         note: match t.expires {
             Some(e) if e <= now => "expired".into(),
             Some(e) => format!("expires in {} days", (e - now + 86399) / 86400),
             None => String::new(),
         },
         subject: format!("token:{}", t.id),
+        signs: String::new(),
+        no_password: false,
+        signs_pill: "",
+        seen_sub,
+        pills: pills.into_iter().map(str::to_string).collect(),
     })
 }
 
@@ -535,10 +554,17 @@ fn repo_token_row(t: crate::auth::repo_token::RepoToken, now: i64) -> PersonRow 
         sub: format!("of {}", t.repo),
         kind_words: "Repository token".into(),
         can: format!("Read {}", t.repo),
-        seen: t
-            .used
-            .map(|u| super::since(u, now))
-            .unwrap_or_else(|| "never used".into()),
+        seen: t.used.map(|u| super::since(u, now)).unwrap_or_default(),
+        signs: String::new(),
+        no_password: false,
+        signs_pill: "",
+        seen_sub: String::new(),
+        pills: match (t.used, t.expires) {
+            (None, None) => vec!["Never used".into(), "Never expires".into()],
+            (None, _) => vec!["Never used".into()],
+            (_, None) => vec!["Never expires".into()],
+            _ => Vec::new(),
+        },
         note: match t.expires {
             Some(e) if e <= now => "expired".into(),
             Some(e) => format!("expires in {} days", (e - now + 86399) / 86400),
@@ -574,20 +600,36 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
             .filter(|u| admin || u.name == me || teams.iter().any(|t| t.members.contains(&u.name)))
             .collect();
         let names: Vec<&str> = users.iter().map(|u| u.name.as_str()).collect();
-        let seen = if admin {
-            app.auth.last_logins(&names)?
+        let (seen, act) = if admin {
+            (
+                app.auth.last_logins(&names)?,
+                super::person::last_seen(app)?,
+            )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
+        // Lane b (P10c): how each signs in, told where the row opens.
+        let ways = super::person::ways(app)?;
+        let policy = super::person::two_factor(app);
         let mut rows = Vec::new();
         for u in &users {
-            let last = match seen.get(&u.name) {
-                Some(t) => super::since(*t, now),
-                None if admin => "never".into(),
-                None => String::new(),
-            };
             let open = admin || u.name == me || leads(&u.name);
-            rows.push(person_row(app, u, &teams, &repos, last, &me, open)?);
+            let mut row = person_row(app, u, &teams, &repos, String::new(), &me, open)?;
+            if admin {
+                let (words, sub, pill) =
+                    super::person::seen_words(seen.get(&u.name).copied(), act.get(&u.name), now);
+                row.seen = words;
+                row.seen_sub = sub;
+                row.pills = Some(pill).filter(|p| !p.is_empty()).into_iter().collect();
+            }
+            if open && let Some(w) = ways.get(&u.name) {
+                let covered = super::person::covers(policy.as_deref(), u.admin);
+                let (signs, no_password, pill) = super::person::signs_with(w, covered);
+                row.signs = signs;
+                row.no_password = no_password;
+                row.signs_pill = pill;
+            }
+            rows.push(row);
         }
         for t in &teams {
             let lead = admin || t.admins.contains(&me);
@@ -621,6 +663,11 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
                 } else {
                     String::new()
                 },
+                signs: String::new(),
+                no_password: false,
+                signs_pill: "",
+                seen_sub: String::new(),
+                pills: Vec::new(),
             });
         }
         let (mut global, mut grantable, mut pick) = (Vec::new(), Vec::new(), Vec::new());
@@ -681,6 +728,9 @@ pub(crate) struct RightsQ {
 pub struct MemberRow {
     pub name: String,
     pub admin: bool,
+    /// Lane b (P10c): the integration whose group rules put them there,
+    /// if one did.
+    pub source: String,
 }
 
 #[derive(Template)]
@@ -712,6 +762,10 @@ pub(crate) struct RightsPart {
     /// team's admin names them).
     pub(crate) pick: Vec<String>,
     pub(crate) token_id: i64,
+    /// Lane b (P10c): to a server admin, of someone else: how they sign
+    /// in, and their tokens (a master's host tokens under it).
+    pub(crate) signin: Option<super::person::SigningIn>,
+    pub(crate) tokens: Vec<super::person::TokGroup>,
 }
 
 /// What a user, a team or a token can do, for People's drawer: to a
@@ -719,6 +773,7 @@ pub(crate) struct RightsPart {
 /// tokens, and the teams they lead and the people in them. Anyone
 /// else, and anyone not there, is answered alike ([`NOT_SHOWN`]).
 pub(crate) async fn rights_part(State(app): St, v: Viewer, Query(q): Query<RightsQ>) -> Response {
+    // Lane b (P10c): the person's drawer, as its changes answer it too.
     let c = v.caller.clone();
     let me = v.s.user.clone();
     let part = api::blocking(&app, move |app| rights_part_of(app, &c, &me, &q.subject)).await;
@@ -728,7 +783,7 @@ pub(crate) async fn rights_part(State(app): St, v: Viewer, Query(q): Query<Right
     }
 }
 
-fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<RightsPart> {
+pub(crate) fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<RightsPart> {
     let admin = c.is_admin();
     // Who is not a server admin is told of no one they are not shown,
     // as of one not there: their own tokens alone are looked up, and
@@ -782,6 +837,8 @@ fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<Righ
         admin,
         pick: Vec::new(),
         token_id: 0,
+        signin: None,
+        tokens: Vec::new(),
     };
     match &who {
         Subject::User(u) => {
@@ -794,12 +851,43 @@ fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<Righ
             part.is_me = u.name == me;
             part.disabled = u.disabled;
             part.user_admin = u.admin;
+            // Lane b (P10c): where they were last seen, how they sign
+            // in, their tokens; what they manage but may not delete for
+            // good.
+            let now = pkgpod_base::now();
+            if admin {
+                let login = app.auth.last_logins(&[u.name.as_str()])?;
+                let act = super::person::last_seen(app)?;
+                let (words, from, idle) =
+                    super::person::seen_words(login.get(&u.name).copied(), act.get(&u.name), now);
+                part.lead.push_str(&match (words.as_str(), from.as_str()) {
+                    ("never", _) => " Never signed in.".to_string(),
+                    ("", _) => format!(" {idle} now."),
+                    (w, "") => format!(" Last seen {w}."),
+                    (w, f) => format!(" Last seen {w} from {f}."),
+                });
+            }
+            if part.manage_user {
+                part.signin = Some(super::person::signing_in(app, u, now)?);
+                part.tokens = super::person::token_groups(app, &u.name, now)?;
+            }
+            let me_too = Caller {
+                user: Some(u.clone()),
+                scope: None,
+            };
+            for r in part.rows.iter_mut() {
+                if r.can == "Manage" && !app.auth.may_destroy(&me_too, &r.repo) {
+                    r.can = "Manage, not delete for good";
+                }
+            }
+            let ruled = super::person::rule_teams(app, u.id)?;
             for t in &teams {
                 if t.members.contains(&u.name) {
                     if leads(t) {
                         part.in_teams.push(MemberRow {
                             name: t.name.clone(),
                             admin: t.admins.contains(&u.name),
+                            source: ruled.get(&t.name).cloned().unwrap_or_default(),
                         });
                     }
                 } else if admin {
@@ -819,6 +907,7 @@ fn rights_part_of(app: &App, c: &Caller, me: &str, subject: &str) -> Result<Righ
                 .map(|m| MemberRow {
                     name: m.clone(),
                     admin: t.admins.contains(m),
+                    source: String::new(),
                 })
                 .collect();
             if admin {

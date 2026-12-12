@@ -550,7 +550,7 @@ pub struct Offboard {
 }
 
 /// The offboarding of user `name`.
-fn offboard_plan(app: &App, name: &str) -> Result<Offboard> {
+pub(crate) fn offboard_plan(app: &App, name: &str) -> Result<Offboard> {
     let u = app.auth.user(name)?;
     let refused = if u.admin && !u.disabled {
         app.auth.keep_an_admin(&u).err().map(|e| e.told())

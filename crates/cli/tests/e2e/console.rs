@@ -373,8 +373,16 @@ fn console_changes_need_their_rights() {
     let ask = json!({"name": "box"});
     let (_, v, _) = call(&s, Method::POST, "/api/v1/device", admin, ask);
     let device = format!("code={} decision=approve", v["user_code"].as_str().unwrap());
-    // Lane b (P10c): a grant the access review removes.
+    // Lane b (P10c): a grant the access review removes; an account of
+    // writer's that a server admin unlinks (the first linked).
     s.pkgpod("grant set dst user:writer read");
+    sql(
+        &s,
+        "INSERT INTO idps (name, kind, config, created) VALUES ('hub', 'github', '{}', 0);
+         INSERT INTO identities (user, idp, subject, username, created)
+           SELECT u.id, i.id, 'w1', 'writer-gh', 0 FROM users u, idps i
+           WHERE u.name = 'writer' AND i.name = 'hub';",
+    );
 
     // In the order a server admin sends them: what a change needs made
     // first, then the change.
@@ -555,6 +563,28 @@ fn console_changes_need_their_rights() {
         // Lane b (P10c): a grant removed from the access review, by the
         // repository's admins.
         ch(RepoAdmin, "/c/people/review/revoke", "").form("repo=dst subject=user:writer"),
+        // Lane b (P10c): of a person, by a server admin; writer locked
+        // out last.
+        ch(
+            ServerAdmin,
+            "/c/users/:user=writer/two-step/delete",
+            "What writer can do",
+        ),
+        ch(
+            ServerAdmin,
+            "/c/users/:user=writer/sessions/delete",
+            "What writer can do",
+        ),
+        ch(
+            ServerAdmin,
+            "/c/users/:user=writer/identities/:id=1/delete",
+            "What writer can do",
+        ),
+        ch(
+            ServerAdmin,
+            "/c/users/:user=writer/offboard",
+            "Locked writer out",
+        ),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         // Lane a (P10c): one's own second steps, linked accounts and
@@ -1925,7 +1955,7 @@ fn console_copy_access_usage_and_glance() {
         "{st}"
     );
     let people = adm.text("/people");
-    let row = "<td>Person, in boards</td><td>Upload to bsp</td>";
+    let row = "<td>Person, in boards</td><td>Password</td><td>Upload to bsp</td>";
     assert!(people.contains(row), "{people}");
     let drawer = adm.text("/people/rights?subject=user:dev");
     let row = "<td><a href=\"/r/bsp\">bsp</a></td><td>Upload</td><td class=\"kind\">given to team boards here</td>";

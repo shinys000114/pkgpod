@@ -341,6 +341,13 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/me/sessions/delete", Change),
     // Lane b (P10c): a grant removed from the access review.
     ("/c/people/review/revoke", Change),
+    // Lane b (P10c): of a person, by a server admin: their second step
+    // turned off, their browsers logged out, an account unlinked, the
+    // offboard plan applied (not a destroy, as 10b decided).
+    ("/c/users/{user}/two-step/delete", Change),
+    ("/c/users/{user}/sessions/delete", Change),
+    ("/c/users/{user}/identities/{id}/delete", Change),
+    ("/c/users/{user}/offboard", Change),
 ];
 
 /// What makes a repository's settings destroy.
