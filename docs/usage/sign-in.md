@@ -199,6 +199,13 @@ A directory's password never works with Basic authentication: pkgpod
 does not ask the directory for each request apt or docker makes. Such
 a password sent with Basic is refused, and package clients use a token.
 
+A directory takes a name in any case, and many take it with spaces
+around it, so pkgpod counts wrong passwords of `Alice` or `alice ` as
+`alice`'s and locks them with hers ([Passwords](#passwords)), and the
+lock of the user the directory signs in holds whatever name was typed.
+A name no user may have (with a space inside, say) is refused without
+asking the directory.
+
 A server admin may give a directory's user a password here (People,
 "Give her a password here instead…"). They then sign in with it,
 without the directory, and leaving the directory no longer locks them

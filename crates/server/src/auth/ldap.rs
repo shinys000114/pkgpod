@@ -15,6 +15,13 @@
 //! counted toward a lock the same: what it answers never tells the
 //! one from the other (a token is what such a user sends there).
 //!
+//! Lane y (P10d): a directory takes a name whatever its case and the
+//! spaces around it, so a name no user has is counted and locked as
+//! its [`canonical`] form, the user of that name's count and lock when
+//! there is one; once the directory says whose entry it is, that
+//! user's lock holds too. A refusal takes as long as a password's
+//! check, whoever it is of.
+//!
 //! [`Auth::check_password`] runs on the blocking pool (every caller
 //! spawns it there), so the directory is asked by blocking on the
 //! runtime's handle.
@@ -22,7 +29,7 @@
 use std::cell::Cell;
 
 use pkgpod_base::db::Db;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::seal::{Bound, KEY_FILE, Seal};
 use super::{Auth, Caller, Checked, User, lockout, steps};
@@ -191,10 +198,50 @@ pub(super) fn user(
         }
         return Some(after(auth, user.clone(), key, now, two_step, policy));
     }
-    Some(Checked::Wrong {
-        who: "",
-        user: true,
-    })
+    // Review 1 #5: as long as a name no user has takes.
+    Some(refused(password, "", true))
+}
+
+/// A wrong password, answered after a check as long as a password's
+/// (`who` and `user` as [`Checked::Wrong`] says them), so that time
+/// tells a directory's user from no one.
+fn refused(password: &str, who: &'static str, user: bool) -> Checked {
+    #[cfg(test)]
+    tests::REFUSED.with(|n| n.set(n.get() + 1));
+    super::verify_password(password, super::dummy_hash());
+    Checked::Wrong { who, user }
+}
+
+/// The name logins of `name`, which no user has, are counted by: as a
+/// directory matches it, without the spaces around it, in lower case.
+pub(super) fn canonical(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// The lock on `key`'s logins at `now`, as [`Auth::check_password`]
+/// reads a user's: a count's in memory that no row says, or a row of
+/// `login_locks`. A count whose row is gone (lifted) goes with it.
+fn locked(auth: &Auth, key: &lockout::Key, now: i64) -> Option<i64> {
+    let held = auth.counts.held(key, now);
+    if let Some((until, false)) = held {
+        return Some(until);
+    }
+    let row: Option<i64> = auth
+        .db
+        .read(|c| {
+            c.query_row(
+                "SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3",
+                params![key.0, key.1, now],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten();
+    if row.is_none() && held.is_some() {
+        auth.counts.clear(key);
+    }
+    row
 }
 
 /// What a sign-in through `i` of `user` notes: when, the name there,
@@ -204,55 +251,71 @@ fn signed_in(db: &Db, i: &Integration, user: &User, ext: &ExternalUser) -> crate
     accounts::sync_groups(db, i, user, ext.groups.as_deref())
 }
 
-/// The check of `name`, which no user has: none unless an enabled LDAP
-/// integration with `auto_signup` takes the password (then the user
-/// its account is linked to, or a new one of its name), and never under
-/// Basic.
+/// The check of `name`, which no user has, from the client of `key`.
+/// Lane y (P10d): counted and locked as its [`canonical`] form, which
+/// `key` becomes: a user's of that name (`Alice` and `alice ` are
+/// `alice`'s guesses), or a name no user has. Refused (a wrong
+/// password, after a check of a password's length) unless an enabled
+/// LDAP integration with `auto_signup` takes the password, never under
+/// Basic nor for a name no user may have; then the user its account is
+/// linked to (when that user's logins are not locked), or a new one of
+/// its name.
 pub(super) fn unknown(
     auth: &Auth,
     name: &str,
     password: &str,
-    key: &lockout::Key,
+    key: &mut lockout::Key,
     now: i64,
-) -> Option<Checked> {
-    if !allowed() {
-        return None;
+) -> Checked {
+    let canon = canonical(name);
+    let of_user = canon != name && auth.user(&canon).is_ok();
+    *key = lockout::key(&canon, &key.1);
+    if let Some(until) = locked(auth, key, now) {
+        return Checked::Locked(until);
+    }
+    let wrong = || refused(password, "unknown users", of_user);
+    if !allowed() || super::check_user_name(name).is_err() {
+        return wrong();
     }
     for i in integrations(&auth.db).iter().filter(|i| i.auto_signup) {
         let Some(ext) = bind(&auth.db, i, name, password) else {
             continue;
         };
         let user = match accounts::user_of(&auth.db, auth, i, &ext.subject) {
-            Ok(Some(u)) if u.disabled => return Some(wrong()),
+            Ok(Some(u)) if u.disabled => return wrong(),
             Ok(Some(u)) => u,
             Ok(None) => match accounts::sign_up(&auth.db, auth, i, &ext) {
                 Ok(u) => u,
                 Err(e) => {
                     tracing::info!("LDAP sign-in {}: no user made for {name}: {e}", i.name);
-                    return Some(wrong());
+                    return wrong();
                 }
             },
             Err(e) => {
                 tracing::warn!("LDAP sign-in {}: {e}", i.name);
-                return Some(wrong());
+                return wrong();
             }
         };
+        // The user the directory says it is: its own lock holds.
+        let own = lockout::key(&user.name, &key.1);
+        if own != *key
+            && let Some(until) = locked(auth, &own, now)
+        {
+            return Checked::Locked(until);
+        }
         if let Err(e) = signed_in(&auth.db, i, &user, &ext) {
             tracing::warn!("LDAP sign-in {}: {e}", i.name);
         }
         let two_step = two_step(&auth.db, user.id);
         let policy = policy(&auth.db);
-        return Some(after(auth, user, key, now, two_step, policy.as_deref()));
+        let c = after(auth, user, key, now, two_step, policy.as_deref());
+        if !matches!(c, Checked::Locked(_)) {
+            // A right password clears its user's count too.
+            auth.counts.clear(&own);
+        }
+        return c;
     }
-    None
-}
-
-/// A name no user has, refused (counted as one unknown is).
-fn wrong() -> Checked {
-    Checked::Wrong {
-        who: "unknown users",
-        user: false,
-    }
+    wrong()
 }
 
 /// The server's `two_factor`, as [`Auth::check_password`] reads it.
@@ -298,4 +361,143 @@ pub fn method(auth: &Auth, user: &User) -> &'static str {
         })
         .unwrap_or(false);
     if ldap { "ldap" } else { "password" }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::lockout::Refused;
+    use super::*;
+    use crate::sso::ldap::testutil::{Mode, fake};
+
+    thread_local! {
+        /// The refusals this thread answered after a password's check.
+        pub(super) static REFUSED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// An Auth with an enabled LDAP integration `dir` of the fake
+    /// directory at `url`, which lets new people in.
+    fn auth(url: &str) -> (tempfile::TempDir, Arc<Auth>) {
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("t.db")).unwrap());
+        crate::schema::migrate(&db).unwrap();
+        pkgpod_engine::schema::migrate(&db).unwrap();
+        let config = serde_json::json!({"ldap": {
+            "url": url, "plain": true, "timeout": 5,
+            "user_dn": "uid={user},ou=people,dc=example,dc=org",
+        }})
+        .to_string();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO idps (name, kind, config, auto_signup, enabled, created)
+                 VALUES ('dir', 'ldap', ?1, 1, 1, 0)",
+                [config],
+            )
+        })
+        .unwrap();
+        (d, Arc::new(Auth::new(db)))
+    }
+
+    /// `f` run as a sign-in runs: on the blocking pool, binds allowed.
+    fn signing(f: impl FnOnce() + Send + 'static) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { tokio::task::spawn_blocking(move || binding(f)).await })
+            .unwrap();
+    }
+
+    /// Wrong passwords under the case and space variants of a
+    /// directory user's name are that user's: they lock its logins from
+    /// that client, as a row, and nobody's elsewhere. A name no user may
+    /// have never reaches the directory. A user whose name is not the
+    /// lower case one (Bob) is locked under any name the directory takes
+    /// for its entry (bob).
+    #[test]
+    fn ldap_name_variants_count_as_the_user_they_reach() {
+        let (url, seen) = fake(Mode::Answer);
+        let (_d, a) = auth(&url);
+        let binds = move || seen.lock().unwrap().binds.len();
+        let t = pkgpod_base::now();
+        let b = a.clone();
+        signing(move || {
+            let a = &b;
+            let si = |n: &str, pw: &str, addr: &str| a.sign_in_at(n, pw, "console", addr, t).err();
+            assert_eq!(si("alice", "hello123", ""), None, "made");
+            let variants = ["Alice", "ALICE", "alice ", " alice", "aLiCe"];
+            for i in 0..11 {
+                let _ = si(variants[i % variants.len()], "wrong-password", "");
+            }
+            assert!(matches!(
+                si("alice", "hello123", ""),
+                Some(Refused::Locked(_))
+            ));
+            assert!(matches!(
+                si("ALICE", "hello123", ""),
+                Some(Refused::Locked(_))
+            ));
+            let rows: Vec<String> =
+                a.db.read(|c| {
+                    c.prepare("SELECT user FROM login_locks")?
+                        .query_map([], |r| r.get(0))?
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(rows, ["alice"]);
+            assert_eq!(si("alice", "hello123", "192.0.2.1"), None);
+            let n = binds();
+            assert!(matches!(
+                si(" alice", "hello123", "192.0.2.2"),
+                Some(Refused::Wrong(_))
+            ));
+            assert_eq!(binds(), n, "no bind for a name no user may have");
+
+            // Bob, linked to bob's entry, locked by wrong passwords.
+            a.create_user("Bob", "bob-password-1", false).unwrap();
+            a.db.write(|tx| {
+                tx.execute("UPDATE users SET password = NULL WHERE name = 'Bob'", [])?;
+                tx.execute(
+                    "INSERT INTO identities (user, idp, subject, username, created)
+                     SELECT id, 1, 'uid=bob,ou=people,dc=example,dc=org', 'bob', 0
+                     FROM users WHERE name = 'Bob'",
+                    [],
+                )
+            })
+            .unwrap();
+            for _ in 0..11 {
+                let _ = si("Bob", "wrong-password", "192.0.2.3");
+            }
+            assert!(matches!(
+                si("bob", "bob12345", "192.0.2.3"),
+                Some(Refused::Locked(_))
+            ));
+            assert_eq!(si("bob", "bob12345", "192.0.2.4"), None);
+        });
+    }
+
+    /// Review 1 #5: a directory user's wrong password is refused after
+    /// a password's check, as a name no user has is, so time tells
+    /// neither from the other; a right one takes none.
+    #[test]
+    fn ldap_refusals_take_a_password_check() {
+        let (url, _) = fake(Mode::Answer);
+        let (_d, a) = auth(&url);
+        let t = pkgpod_base::now();
+        let b = a.clone();
+        signing(move || {
+            let a = &b;
+            let checks = |n: &str, pw: &str| {
+                REFUSED.with(|r| r.set(0));
+                let _ = a.sign_in_at(n, pw, "console", "192.0.2.5", t);
+                REFUSED.with(|r| r.get())
+            };
+            assert_eq!(checks("alice", "hello123"), 0, "made");
+            assert_eq!(checks("alice", "wrong-password"), 1, "a directory user's");
+            assert_eq!(checks("nobody", "wrong-password"), 1, "no user's");
+            assert_eq!(checks("alice", "hello123"), 0);
+        });
+    }
 }

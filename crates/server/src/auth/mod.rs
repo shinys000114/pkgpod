@@ -1036,8 +1036,8 @@ impl Auth {
                 }
             };
         }
-        let key = lockout::key(name, addr);
-        let (who, user) = match self.check_password(name, password, &key, now) {
+        let mut key = lockout::key(name, addr);
+        let (who, user) = match self.check_password(name, password, &mut key, now) {
             Checked::Ok(c) => return Ok((c, Step::Done)),
             Checked::Second(c) => return Ok((c, Step::Second)),
             Checked::Enroll(c) => return Ok((c, Step::Enroll)),
@@ -1058,8 +1058,16 @@ impl Auth {
 
     /// A password check of `name` from the client of `key`, at `now`.
     /// A lock is checked before the password, a cached one's too, and
-    /// again after it: a failure meanwhile may have started one.
-    fn check_password(&self, name: &str, password: &str, key: &lockout::Key, now: i64) -> Checked {
+    /// again after it: a failure meanwhile may have started one. A name
+    /// no user has is counted by the name it stands for, which `key`
+    /// becomes ([`ldap::unknown`]).
+    fn check_password(
+        &self,
+        name: &str,
+        password: &str,
+        key: &mut lockout::Key,
+        now: i64,
+    ) -> Checked {
         let held = self.counts.held(key, now);
         // A lock no row says is the memory's alone: an unknown user's, or
         // one whose row was not written.
@@ -1101,15 +1109,9 @@ impl Auth {
             if let Some((until, _)) = held {
                 return Checked::Locked(until);
             }
-            // Lane b (P10b): an LDAP integration's user to be.
-            if let Some(c) = ldap::unknown(self, name, password, key, now) {
-                return c;
-            }
-            verify_password(password, dummy_hash());
-            return Checked::Wrong {
-                who: "unknown users",
-                user: false,
-            };
+            // Lane b (P10b): an LDAP integration's user to be; lane y
+            // (P10d): counted and locked by the name it stands for.
+            return ldap::unknown(self, name, password, key, now);
         };
         if let Some(until) = locked {
             return Checked::Locked(until);
