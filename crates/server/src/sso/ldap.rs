@@ -471,6 +471,13 @@ async fn steps(
     })
 }
 
+/// Refused when a sign-in could not work with directory settings `l`,
+/// as [`login`] checks them before anything is sent;
+/// `service_password`: whether its service account's password is set.
+pub fn check(l: &LdapConfig, service_password: bool) -> Result<(), String> {
+    Plan::of(l, service_password.then_some("set")).map(|_| ())
+}
+
 /// Signs `user` in with `password` at the sign-in's directory;
 /// `service_password`: its service account's, when it has one.
 pub async fn login(

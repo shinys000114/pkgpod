@@ -12,6 +12,9 @@ use crate::Cmd;
 use crate::client::{CliError, Client, Saved, enc, load_saved, same_server, save};
 use crate::term;
 
+// Lane b (P10b): sign-in integrations.
+pub(crate) mod signin;
+
 #[derive(Args)]
 pub struct Yes {
     /// Apply without asking.
@@ -3204,6 +3207,8 @@ pub fn run(
             x.print(&v, |v| print_explained(v, 0));
         }
         Cmd::Share(a) => share_cmd(c, &x, a)?,
+        // Lane b (P10b): sign-in integrations.
+        Cmd::Signin(a) => signin::run(&x, a)?,
     }
     Ok(())
 }

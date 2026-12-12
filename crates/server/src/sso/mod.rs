@@ -43,6 +43,7 @@
 
 pub mod ldap;
 mod oauth;
+pub mod store;
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;

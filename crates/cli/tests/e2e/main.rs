@@ -52,6 +52,7 @@ mod rights;
 mod server;
 mod serving;
 mod share;
+mod signin;
 mod supply;
 mod supply_clients;
 mod swift;

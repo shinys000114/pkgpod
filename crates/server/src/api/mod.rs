@@ -33,6 +33,8 @@ pub(crate) mod rotation;
 pub mod secrets;
 pub(crate) mod sessions;
 pub(crate) mod share;
+// Lane b (P10b): sign-in integrations, linked accounts.
+pub(crate) mod signin;
 pub(crate) mod states;
 pub(crate) mod storages;
 pub mod teams;
@@ -1096,6 +1098,21 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/settings/two-factor-preview",
             get(two_step::two_factor_preview),
+        )
+        // Lane b (P10b): sign-in integrations and their group rules.
+        .route(
+            "/api/v1/signin",
+            get(signin::signins).post(signin::signin_create),
+        )
+        .route(
+            "/api/v1/signin/{name}",
+            get(signin::signin_get)
+                .patch(signin::signin_patch)
+                .delete(signin::signin_delete),
+        )
+        .route(
+            "/api/v1/signin/{name}/groups",
+            get(signin::signin_groups).put(signin::signin_groups_put),
         )
 }
 

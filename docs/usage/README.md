@@ -1379,6 +1379,37 @@ asking marked); `DELETE /api/v1/me/sessions/<id>` ends one and `DELETE
 A server admin ends all of a user's with `DELETE
 /api/v1/users/<user>/sessions`.
 
+### Sign-in integrations
+
+A server admin can let people sign in to the console through another
+service: Google, GitHub (or a GitHub Enterprise Server), Gitea or
+Forgejo, or any OpenID Connect provider. Set the server's
+`console_url` first: the provider sends people back to
+`<console_url>/login/sso/<name>/callback`, made of that setting alone,
+and that is the address to register with the provider. Google and
+GitHub need the client id and secret the provider gave; Gitea and
+Forgejo (`gitea`) their address (the issuer) too; any other provider
+(`oidc`) its issuer, and its secret if it gave one.
+
+```sh
+pkgpod settings --console-url https://pkg.example.org
+pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+pkgpod signin list
+pkgpod signin show corp
+pkgpod signin set corp --auto-signup true
+pkgpod signin rm corp
+```
+
+The secret is asked for (or read with `--secret-stdin`), kept sealed
+with the server's key and never shown again: `show` says only whether
+it is set. A provider's addresses must be https, or http on the
+loopback; plain http elsewhere is refused unless the integration has
+`--allow-http true`, which is warned of, as its client secret and the
+codes it trades then cross the network unencrypted. Nothing is fetched
+from the provider as an integration is set. Its changes are in the
+audit log (kind `signin`); the API is `/api/v1/signin` (server
+admins).
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -2154,6 +2185,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
+| `GET, POST /api/v1/signin`, `GET, PATCH, DELETE .../signin/<name>`, `GET, PUT .../signin/<name>/groups` | Sign-in integrations (server admins): listed, added (`{name, kind, config, secret, auto_signup, allow_http, enabled}`), changed (`config` merged into its own), removed; never their secret, only `secret_set`. Their group rules, a list of `{pattern, team, role}`. |
 | `/api/v1/users`, `/keys`, `/listeners`, `/storages`, `/settings`, `/gc`, `/cleanup`, `/audit` | Server administration. |
 
 Uploads through the API go to the management listener; package

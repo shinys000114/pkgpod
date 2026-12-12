@@ -2337,6 +2337,13 @@ fn schemas() -> Value {
         ("Ended", lane_a_ended()),
         ("TwoStepReset", lane_a_reset()),
         ("TwoFactorPreview", lane_a_preview()),
+        // Lane b (P10b): sign-in integrations.
+        ("Signin", lane_b_signin()),
+        ("SigninCreate", lane_b_signin_create()),
+        ("SigninPatch", lane_b_signin_patch()),
+        ("SigninConfig", lane_b_signin_config()),
+        ("SigninRule", lane_b_signin_rule()),
+        ("SigninRules", array(sref("SigninRule"))),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -3000,7 +3007,226 @@ fn ops() -> Vec<Op> {
             .reply(200, "What was turned off.", sref("TwoStepReset")),
         op("get", "/api/v1/settings/two-factor-preview", "two_factor_preview", "The users two_factor set to ?value= (off, admins or everyone) would ask to turn two-step sign-in on before their password does anything else: enabled, with a password, without a second step (server admins).")
             .reply(200, "Who.", sref("TwoFactorPreview")),
+        // Lane b (P10b): sign-in integrations and their group rules.
+        op("get", "/api/v1/signin", "signins", "The sign-in integrations (server admin), by name; none's secret, only whether it is set.")
+            .reply(200, "The integrations.", array(sref("Signin"))),
+        op("post", "/api/v1/signin", "signin_create", "Add a sign-in integration (server admin): an outside provider people sign in at (google, github, gitea for Gitea and Forgejo, oidc for any OpenID provider), or an LDAP directory that checks passwords (ldap). A provider's needs console_url set first: it sends people back to <console_url>/login/sso/<name>/callback, made of that alone; Google and GitHub need only the client id and secret, Gitea and Forgejo their issuer too, any OpenID provider its issuer (a secret if it gave one). Its addresses are https, or http on the loopback; plain http elsewhere only with allow_http (warned of: its client secret then crosses the network unencrypted). Nothing is fetched as it is set. The secret is kept sealed and never answered. Audited (kind signin).")
+            .body("SigninCreate")
+            .reply(201, "The integration, with warnings when it has any.", sref("Signin")),
+        op("get", "/api/v1/signin/{name}", "signin_get", "A sign-in integration (server admin).")
+            .reply(200, "The integration.", sref("Signin")),
+        op("patch", "/api/v1/signin/{name}", "signin_patch", "Change a sign-in integration (server admin): config merged into its own (null takes a member out), a new secret (empty: none), auto_signup, allow_http, enabled; what is left out stays. Its kind stays. Checked as when it is added. Audited (kind signin).")
+            .body("SigninPatch")
+            .reply(200, "The integration, with warnings when it has any.", sref("Signin")),
+        op("delete", "/api/v1/signin/{name}", "signin_delete", "Remove a sign-in integration (server admin): its linked accounts and group rules go, and the team members its rules put in teams. Audited (kind signin).")
+            .empty(204, "Removed."),
+        op("get", "/api/v1/signin/{name}/groups", "signin_groups", "A sign-in integration's group rules (server admin), in order: the outside groups whose members its sign-ins put in a team.")
+            .reply(200, "The rules.", array(sref("SigninRule"))),
+        op("put", "/api/v1/signin/{name}/groups", "signin_groups_put", "Set a sign-in integration's group rules, in place of those it had (server admin): a list of {pattern, team, role}. At each sign-in through it, a user in an outside group a pattern matches (* any run of characters, letters as written; Gitea, Forgejo and GitHub name groups org and org:team) is put in the team with the higher role of the rules that match, and taken out of the teams it put them in that no rule gives any more; members added by hand are never changed. A sign-in whose provider gives no group list leaves them as they are. Audited (kind signin).")
+            .body("SigninRules")
+            .reply(200, "The rules as kept.", array(sref("SigninRule"))),
     ]
+}
+
+/// A sign-in integration as answered (lane b).
+fn lane_b_signin() -> Value {
+    object(
+        "A sign-in integration; never its secret.",
+        vec![
+            (
+                "name",
+                text("Its name: in its sign-in page's address, and its users' linked accounts."),
+            ),
+            (
+                "kind",
+                json!({"type": "string", "enum": ["google", "github", "gitea", "oidc", "ldap"], "description": "google, github, gitea (Gitea and Forgejo), oidc (any OpenID provider) or ldap."}),
+            ),
+            ("config", sref("SigninConfig")),
+            (
+                "secret_set",
+                text_bool("Whether its client secret (or LDAP service password) is set."),
+            ),
+            (
+                "auto_signup",
+                text_bool(
+                    "One who signs in there first, with no account linked, is made a user of that name with no role (refused when the name is taken: an admin links it).",
+                ),
+            ),
+            (
+                "allow_http",
+                text_bool(
+                    "Its addresses may be plain http (its secret then crosses the network unencrypted).",
+                ),
+            ),
+            (
+                "enabled",
+                text_bool("Offered at the login page, and taken."),
+            ),
+            ("created", integer()),
+            (
+                "redirect_uri",
+                nullable(
+                    "string",
+                    "Where a provider sends people back to (register it with the provider): of console_url; null for LDAP or without console_url.",
+                ),
+            ),
+            ("rules", text_int("How many group rules it has.")),
+            (
+                "warnings",
+                text_strings("What to know of it as it was set (plain http)."),
+            ),
+        ],
+        &[
+            "name",
+            "kind",
+            "config",
+            "secret_set",
+            "auto_signup",
+            "allow_http",
+            "enabled",
+            "created",
+            "redirect_uri",
+            "rules",
+        ],
+    )
+}
+
+/// A sign-in integration's settings (lane b).
+fn lane_b_signin_config() -> Value {
+    let ldap = object(
+        "An LDAP directory's settings: ldaps://, or ldap:// with StartTLS (plain only on the loopback).",
+        vec![
+            ("url", text("ldaps://host[:port] or ldap://host[:port].")),
+            (
+                "plain",
+                text_bool("Plain LDAP without StartTLS: a directory on the loopback alone."),
+            ),
+            (
+                "user_dn",
+                text("A user's DN, {user} for the name: bound to directly."),
+            ),
+            (
+                "bind_dn",
+                text(
+                    "A service account's DN, which searches for users (its password is the secret).",
+                ),
+            ),
+            ("base", text("Where users are searched.")),
+            (
+                "filter",
+                text("What users are searched with, {user} for the name; default (uid={user})."),
+            ),
+            ("username_attr", text("Default uid.")),
+            ("email_attr", text("Default mail.")),
+            (
+                "subject_attr",
+                text(
+                    "An attribute that stays when the entry moves (entryUUID, objectGUID); default the DN.",
+                ),
+            ),
+            (
+                "group_attr",
+                text("The attribute naming groups by DN; default memberOf."),
+            ),
+            ("group_base", text("A group search's base.")),
+            (
+                "group_filter",
+                text("A group search's filter, {dn} and {user} for the user's."),
+            ),
+            ("group_name_attr", text("A group's name; default cn.")),
+            (
+                "timeout",
+                text_int("Seconds for connecting and each operation; default 10, at most 300."),
+            ),
+        ],
+        &[],
+    );
+    object(
+        "How a sign-in reaches its provider.",
+        vec![
+            ("client_id", text("The client id the provider gave.")),
+            (
+                "issuer",
+                text("Gitea, Forgejo and any OpenID provider: its issuer."),
+            ),
+            (
+                "enterprise_url",
+                text("GitHub Enterprise Server's address; empty: github.com."),
+            ),
+            (
+                "scopes",
+                text_strings("Scopes asked for besides the kind's."),
+            ),
+            (
+                "groups_claim",
+                text("Any OpenID provider: the claim its groups are in (GitLab: groups_direct)."),
+            ),
+            ("ldap", ldap),
+        ],
+        &[],
+    )
+}
+
+/// A sign-in integration asked for (lane b).
+fn lane_b_signin_create() -> Value {
+    object(
+        "",
+        vec![
+            ("name", text("Letters, digits, '-', '_', '.', '@'.")),
+            (
+                "kind",
+                json!({"type": "string", "enum": ["google", "github", "gitea", "oidc", "ldap"]}),
+            ),
+            ("config", sref("SigninConfig")),
+            (
+                "secret",
+                text("Written only: the client secret, or an LDAP service account's password."),
+            ),
+            ("auto_signup", json!({"type": "boolean", "default": false})),
+            ("allow_http", json!({"type": "boolean", "default": false})),
+            ("enabled", json!({"type": "boolean", "default": true})),
+        ],
+        &["name", "kind"],
+    )
+}
+
+/// A change of a sign-in integration (lane b).
+fn lane_b_signin_patch() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "config",
+                json!({"type": "object", "description": "Merged into its config (RFC 7396: null takes a member out)."}),
+            ),
+            ("secret", text("Written only: a new secret; empty: none.")),
+            ("auto_signup", boolean()),
+            ("allow_http", boolean()),
+            ("enabled", boolean()),
+        ],
+        &[],
+    )
+}
+
+/// A group rule (lane b).
+fn lane_b_signin_rule() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "pattern",
+                text(
+                    "Outside groups (* any run of characters): org, org:team, a directory's group.",
+                ),
+            ),
+            ("team", text("The team they are put in.")),
+            (
+                "role",
+                json!({"type": "string", "enum": ["member", "admin"], "default": "member"}),
+            ),
+        ],
+        &["pattern", "team"],
+    )
 }
 
 /// A repository token asked for (lane x).
@@ -3309,6 +3535,8 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
             "The file's path in the change, its slashes as %2F.",
         ),
         "name" if path.starts_with("/api/v1/hooks/") => (string(), "Hook name."),
+        // Lane b (P10b).
+        "name" if path.starts_with("/api/v1/signin/") => (string(), "Sign-in integration name."),
         "id" => (integer(), "Job id."),
         "user" => (string(), "User name."),
         "host" => (

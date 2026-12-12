@@ -656,6 +656,15 @@ pub(crate) enum Cmd {
     /// pkgpod share create docs manual/install.pdf --expires 2d --uses 5
     #[command(subcommand)]
     Share(ShareCmd),
+    // Lane b (P10b): sign-in integrations.
+    /// Sign-in integrations (server admins): outside providers people
+    /// sign in at from the console's login page (Google, GitHub, Gitea
+    /// and Forgejo, any OpenID provider), LDAP directories that check
+    /// passwords, and the teams their groups put people in.
+    ///
+    /// pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+    #[command(subcommand)]
+    Signin(cmd::signin::SigninCmd),
 }
 
 /// `pkgpod share create|list|revoke`.

@@ -1190,6 +1190,23 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(len(&a.get("/api/v1/hooks/web/deliveries")), 0);
     // Lane h (P9h): so none of them is sent again.
     a.ok("post", "/api/v1/hooks/web/deliveries/1/retry", None, 404);
+    // Lane b (P10b): a sign-in integration (console_url is set above)
+    // and its group rules.
+    let si = "/api/v1/signin";
+    let corp = json!({"name": "corp", "kind": "oidc",
+                      "config": {"client_id": "pkgpod", "issuer": "https://id.example.org"}});
+    let v = a.ok("post", si, Some(corp), 201);
+    assert_eq!(v["secret_set"], false, "{v}");
+    assert_eq!(len(&a.get(si)), 1);
+    a.get("/api/v1/signin/corp");
+    let p = json!({"secret": "hello", "auto_signup": true});
+    let v = a.ok("patch", "/api/v1/signin/corp", Some(p), 200);
+    assert_eq!(v["secret_set"], true, "{v}");
+    a.ok("post", "/api/v1/teams", Some(json!({"name": "sso"})), 201);
+    let rules = json!([{"pattern": "acme:*", "team": "sso", "role": "admin"}]);
+    a.ok("put", "/api/v1/signin/corp/groups", Some(rules), 200);
+    assert_eq!(len(&a.get("/api/v1/signin/corp/groups")), 1);
+    a.ok("delete", "/api/v1/signin/corp", None, 204);
     // Lane a (P10b): one's own two-step sign-in, from a console session.
     s.add_user("tess", &[]);
     let (_, sid, csrf) = console_login(&s, "tess", "tess-password");
