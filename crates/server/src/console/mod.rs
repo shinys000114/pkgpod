@@ -299,6 +299,9 @@ pub fn router() -> Router<Arc<App>> {
         // Lane a (P10c): My account's second steps, linked accounts and
         // sessions.
         .route("/account/app", get(me_app_part))
+        // Lane x (P10d): an app set up by one who has a second step,
+        // one of them given first.
+        .route("/c/me/totp/begin", post(me_totp_begin))
         .route("/c/me/totp/confirm", post(me_totp_confirm))
         .route("/c/me/totp/delete", post(me_totp_delete))
         .route("/c/me/recovery-codes", post(me_codes_new))

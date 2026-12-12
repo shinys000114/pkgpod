@@ -7,7 +7,10 @@
 //! leaks cannot turn the second step off or set up its own. A session
 //! that may only turn a second step on (the server's `two_factor`
 //! asks it) reaches the routes that set one up; once one is on it is a
-//! full session.
+//! full session. P10d: one who has a second step gives one of them
+//! before another is set up (a stolen session adds none of its own to
+//! stand for one), and an authenticator app being set up is its
+//! session's alone.
 
 use std::sync::Arc;
 
@@ -21,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{blocking, cookie, cross_site_write, session_cookie};
+use crate::auth::factors::NOT_BEING_SET_UP;
 use crate::auth::lockout::{ClientAddr, Refused};
 use crate::auth::seal::Bound;
 use crate::auth::{SESSION_SECS, SessionState, User, steps};
@@ -116,15 +120,19 @@ impl App {
             .unwrap_or_else(|| "pkgpod".into())
     }
 
-    /// The authenticator app `user` sets up: a new seed (in place of one
-    /// not confirmed) when `fresh` or none is being set up, else the one
-    /// being set up (a page shown again shows the same code to scan).
-    pub fn totp_enrolment(&self, user: &User, fresh: bool) -> Result<Enrolment> {
+    /// The authenticator app `user` sets up from session `sid`: a new
+    /// seed (in place of one not confirmed) when `fresh` or none is
+    /// being set up there, else the one that session set up (a page
+    /// shown again shows the same code to scan). Never one another
+    /// session began, nor one older than [`SETUP_SECS`].
+    ///
+    /// [`SETUP_SECS`]: crate::auth::factors::SETUP_SECS
+    pub fn totp_enrolment(&self, user: &User, sid: &str, fresh: bool) -> Result<Enrolment> {
         let kept = if fresh {
             None
         } else {
             self.auth
-                .unconfirmed_totp(user.id)?
+                .unconfirmed_totp(user.id, sid)?
                 .and_then(|s| self.open_for(Bound::Seed(user.id), &s).ok())
         };
         let seed = match kept {
@@ -132,7 +140,7 @@ impl App {
             None => {
                 let seed = totp::new_seed().to_vec();
                 let sealed = self.seal_for(Bound::Seed(user.id), &seed)?;
-                self.auth.begin_totp(user.id, &sealed)?;
+                self.auth.begin_totp(user.id, sid, &sealed)?;
                 seed
             }
         };
@@ -144,16 +152,15 @@ impl App {
         })
     }
 
-    /// Confirms the authenticator app `user` set up by its first `code`
-    /// (as typed): it is on, and the code taken. The recovery codes made
-    /// with it when it is the user's first second step (shown once),
-    /// else none. Audited.
-    pub fn totp_confirm(&self, user: &User, code: &str) -> Result<Vec<String>> {
-        let sealed = self.auth.unconfirmed_totp(user.id)?.ok_or_else(|| {
-            Error::Conflict(
-                "no authenticator app is being set up: start again (POST /api/v1/me/totp)".into(),
-            )
-        })?;
+    /// Confirms the authenticator app `user` set up from session `sid`
+    /// by its first `code` (as typed): it is on, and the code taken. The
+    /// recovery codes made with it when it is the user's first second
+    /// step (shown once), else none. Audited.
+    pub fn totp_confirm(&self, user: &User, sid: &str, code: &str) -> Result<Vec<String>> {
+        let sealed = self
+            .auth
+            .unconfirmed_totp(user.id, sid)?
+            .ok_or_else(|| Error::Conflict(NOT_BEING_SET_UP.into()))?;
         let seed = self.open_for(Bound::Seed(user.id), &sealed)?;
         let Some(step) = (self.auth.totp_check)(&seed, &steps::typed_code(code), now(), None)
         else {
@@ -162,7 +169,7 @@ impl App {
                 "the code does not match: type the six digits your authenticator app shows now",
             ));
         };
-        let first = self.auth.confirm_totp(user.id, step)?;
+        let first = self.auth.confirm_totp(user.id, sid, &sealed, step)?;
         let codes = if first {
             self.auth.make_recovery_codes(user.id)?
         } else {
@@ -201,6 +208,38 @@ impl App {
             Err(Refused::Wrong(d)) => Err(Error::SecondFactor(d)),
             Err(r) => Err(r.into()),
         }
+    }
+
+    /// Checks `step` as [`App::step_for_change`] does before another
+    /// second step of `user` is set up, when one is on: a session (one
+    /// stolen too) adds none of its own to stand for a step of the
+    /// user's. The first one asks none.
+    pub fn step_for_new(&self, user: &User, sid: &str, step: &StepReq, addr: &str) -> Result<()> {
+        if self.auth.two_step_on(user.id)? {
+            self.step_for_change(user, sid, step, addr)?;
+        }
+        Ok(())
+    }
+
+    /// An authenticator app set up by `user` from session `sid`, one
+    /// current step given when another is on ([`App::step_for_new`]); a
+    /// new seed when `fresh`. Refused first while an app is on, so that
+    /// no step is taken for nothing.
+    pub fn totp_setup(
+        &self,
+        user: &User,
+        sid: &str,
+        step: &StepReq,
+        addr: &str,
+        fresh: bool,
+    ) -> Result<Enrolment> {
+        if self.auth.two_step(user)?.app {
+            return Err(Error::Conflict(
+                "an authenticator app is on already: turn it off first to set up another".into(),
+            ));
+        }
+        self.step_for_new(user, sid, step, addr)?;
+        self.totp_enrolment(user, sid, fresh)
     }
 }
 
@@ -252,12 +291,22 @@ pub(crate) async fn two_step_get(State(app): St, own: Own) -> Result<Json<Value>
     .await
 }
 
-pub(crate) async fn totp_begin(State(app): St, own: Own) -> Result<Response> {
-    blocking(&app, move |app| {
-        let e = app.totp_enrolment(&own.user, true)?;
+pub(crate) async fn totp_begin(
+    State(app): St,
+    own: Own,
+    ClientAddr(addr): ClientAddr,
+    req: Option<Json<StepReq>>,
+) -> Result<Response> {
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let r = blocking(&app, move |app| {
+        let e = app.totp_setup(&own.user, &own.sid, &req, &addr, true)?;
         Ok((StatusCode::CREATED, Json(e.json())).into_response())
     })
-    .await
+    .await;
+    match r {
+        Err(e) => Err(crate::auth::lockout::after_delay(e).await),
+        ok => ok,
+    }
 }
 
 #[derive(Deserialize)]
@@ -274,7 +323,7 @@ pub(crate) async fn totp_confirm(
     Json(req): Json<CodeReq>,
 ) -> Result<Response> {
     blocking(&app, move |app| {
-        let codes = app.totp_confirm(&own.user, &req.code)?;
+        let codes = app.totp_confirm(&own.user, &own.sid, &req.code)?;
         let mut r = Json(json!({"recovery_codes": codes})).into_response();
         enrolled(app, &own, &h, "totp", &mut r);
         Ok(r)
@@ -290,11 +339,12 @@ pub(crate) async fn totp_delete(
 ) -> Result<StatusCode> {
     own.full()?;
     let r = blocking(&app, move |app| {
-        // The policy's refusal first: no code is taken for nothing.
-        if !app.auth.two_step_on(own.user.id)? {
+        // No app, then the policy's refusal, first: no step is taken for
+        // nothing.
+        let t = app.auth.two_step(&own.user)?;
+        if !t.app {
             return Err(Error::NotFound("no authenticator app is on".into()));
         }
-        let t = app.auth.two_step(&own.user)?;
         app.auth
             .keep_a_step(&own.user, !t.keys.is_empty(), "the authenticator app")?;
         app.step_for_change(&own.user, &own.sid, &req, &addr)?;
@@ -365,6 +415,13 @@ impl RelyingParty {
     }
 }
 
+/// What a challenge kept on a session for a new key to answer begins
+/// with ([`keys_options`]): only [`key_add`] takes it, and no key of the
+/// user's answers it as a current step. Without it, a challenge asked
+/// for a step (POST /api/v1/me/keys/challenge, no step given) could be
+/// answered by a key registered then, which needs a step.
+const FOR_NEW_KEY: &str = "create:";
+
 /// `text`, base64url (padded or not), or a 400 naming `field`.
 pub(crate) fn unb64(field: &str, text: &str) -> Result<Vec<u8>> {
     use base64::Engine as _;
@@ -416,7 +473,11 @@ impl App {
     /// stored.
     pub fn key_assert(&self, user: &User, sid: &str, a: &Assertion) -> Result<()> {
         let rp = self.relying_party()?;
-        let ch = self.auth.take_challenge(sid)?.unwrap_or_default();
+        let ch = self
+            .auth
+            .take_challenge(sid)?
+            .filter(|c| !c.starts_with(FOR_NEW_KEY))
+            .unwrap_or_default();
         let credential = unb64("credential_id", &a.credential_id)?;
         let key = self
             .auth
@@ -453,11 +514,23 @@ pub struct Assertion {
     pub next: String,
 }
 
-pub(crate) async fn keys_options(State(app): St, own: Own) -> Result<Json<Value>> {
-    blocking(&app, move |app| {
+/// The options of a security key's registration, one current step
+/// given when another is on ([`App::step_for_new`]: checked here, as the
+/// session keeps one challenge, which the key's touch takes); refused
+/// first without `console_url`.
+pub(crate) async fn keys_options(
+    State(app): St,
+    own: Own,
+    ClientAddr(addr): ClientAddr,
+    req: Option<Json<StepReq>>,
+) -> Result<Json<Value>> {
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let r = blocking(&app, move |app| {
         let rp = app.relying_party()?;
+        app.step_for_new(&own.user, &own.sid, &req, &addr)?;
         let ch = webauthn::challenge();
-        app.auth.set_challenge(&own.sid, &ch)?;
+        app.auth
+            .set_challenge(&own.sid, &format!("{FOR_NEW_KEY}{ch}"))?;
         let creds = app.auth.key_credentials(own.user.id)?;
         Ok(Json(webauthn::creation_options(
             "pkgpod",
@@ -468,7 +541,11 @@ pub(crate) async fn keys_options(State(app): St, own: Own) -> Result<Json<Value>
             &creds,
         )))
     })
-    .await
+    .await;
+    match r {
+        Err(e) => Err(crate::auth::lockout::after_delay(e).await),
+        ok => ok,
+    }
 }
 
 #[derive(Deserialize)]
@@ -489,7 +566,11 @@ pub(crate) async fn key_add(
     blocking(&app, move |app| {
         let name = crate::auth::factors::key_name(&req.name)?;
         let rp = app.relying_party()?;
-        let ch = app.auth.take_challenge(&own.sid)?.unwrap_or_default();
+        let ch = app
+            .auth
+            .take_challenge(&own.sid)?
+            .and_then(|c| c.strip_prefix(FOR_NEW_KEY).map(String::from))
+            .unwrap_or_default();
         let new = webauthn::register(
             &rp.rp(),
             &ch,

@@ -459,7 +459,8 @@ fn codes_part(codes: Vec<String>, fresh: bool, target: &'static str) -> Response
 }
 
 /// An authenticator app to set up, in its drawer: its QR code and key
-/// (the one being set up, if one is), and the form for its first code.
+/// (the one this session is setting up, if it is), and the form for its
+/// first code.
 #[derive(Template)]
 #[template(path = "account_app.html")]
 struct AppPart {
@@ -467,16 +468,78 @@ struct AppPart {
     secret: String,
 }
 
-pub(crate) async fn me_app_part(State(app): St, v: Viewer) -> Response {
-    let Some(user) = v.caller.user.clone() else {
-        return err_part(Error::Unauthorized);
-    };
-    match api::blocking(&app, move |app| app.totp_enrolment(&user, false)).await {
-        Ok(e) => render(&AppPart {
+impl AppPart {
+    fn of(e: two_step::Enrolment) -> AppPart {
+        AppPart {
             qr: e.qr,
             secret: e.secret,
-        }),
+        }
+    }
+}
+
+/// P10d (lane x): the drawer of Set up… of one who has a security key:
+/// one current step first ([`me_totp_begin`]), the app to set up then
+/// in its place.
+#[derive(Template)]
+#[template(path = "account_app_step.html")]
+struct AppStepPart {
+    me: StepWays,
+}
+
+/// The ways a current step may be given, as `account_step.html` asks
+/// for one: the user's security keys (where they can be used here) and
+/// authenticator app.
+struct StepWays {
+    keys: Vec<i64>,
+    keys_ok: bool,
+    app: bool,
+}
+
+pub(crate) async fn me_app_part(State(app): St, v: Viewer, h: HeaderMap) -> Response {
+    let own = match own_of(&app, &v, &h) {
+        Ok(o) => o,
+        Err(e) => return err_part(e),
+    };
+    let part = api::blocking(&app, move |app| {
+        let t = app.auth.two_step(&own.user)?;
+        if !t.app && !t.keys.is_empty() {
+            return Ok(Err(StepWays {
+                keys: t.keys.iter().map(|k| k.id).collect(),
+                keys_ok: app.relying_party().is_ok(),
+                app: false,
+            }));
+        }
+        Ok(Ok(app.totp_enrolment(&own.user, &own.sid, false)?))
+    })
+    .await;
+    match part {
+        Ok(Ok(e)) => render(&AppPart::of(e)),
+        Ok(Err(me)) => render(&AppStepPart { me }),
         Err(e) => err_part(e),
+    }
+}
+
+/// P10d (lane x): Set up… of one who has a second step on, one of them
+/// given: the app to set up, in place of the form that asked.
+pub(crate) async fn me_totp_begin(
+    State(app): St,
+    v: Viewer,
+    h: HeaderMap,
+    ClientAddr(addr): ClientAddr,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let own = match own_of(&app, &v, &h) {
+        Ok(o) => o,
+        Err(e) => return err_part(e),
+    };
+    let step = step_of(&form);
+    let made = api::blocking(&app, move |app| {
+        app.totp_setup(&own.user, &own.sid, &step, &addr, false)
+    })
+    .await;
+    match made {
+        Ok(e) => into(render(&AppPart::of(e)), "#totp-app"),
+        Err(e) => err_part(crate::auth::lockout::after_delay(e).await),
     }
 }
 
@@ -485,13 +548,19 @@ pub(crate) async fn me_app_part(State(app): St, v: Viewer) -> Response {
 pub(crate) async fn me_totp_confirm(
     State(app): St,
     v: Viewer,
+    h: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let Some(user) = v.caller.user.clone() else {
-        return err_part(Error::Unauthorized);
+    let own = match own_of(&app, &v, &h) {
+        Ok(o) => o,
+        Err(e) => return err_part(e),
     };
     let code = form_get(&form, "code").to_string();
-    match api::blocking(&app, move |app| app.totp_confirm(&user, &code)).await {
+    let confirmed = api::blocking(&app, move |app| {
+        app.totp_confirm(&own.user, &own.sid, &code)
+    })
+    .await;
+    match confirmed {
         Ok(codes) if codes.is_empty() => {
             super::states::done_again("Turned on your authenticator app.")
         }

@@ -153,7 +153,8 @@ CREATE INDEX login_locks_until ON login_locks(until);
 -- two_factor policy asks of its user). `method`: how it was made.
 -- `addr` and `ua` are its client's address (as login locks count it)
 -- and user agent, `used` its last request (to the minute), `challenge`
--- a security key's challenge in flight.
+-- a security key's challenge in flight (`create:` before one a new key
+-- is to answer, never taken as one a key of the user's answers).
 CREATE TABLE sessions (
     hash BLOB PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -173,12 +174,16 @@ CREATE INDEX sessions_user ON sessions(user);
 -- (secrets.key, bound to the user), `confirmed` when a first code
 -- matched (NULL: its enrolment is not finished), `last_step` the
 -- 30-second step of the last code taken (none is taken twice).
+-- `session`: while it is not confirmed, the sha256 of the cookie of the
+-- console session that began it, the only one that shows or confirms
+-- it, for 10 minutes from `created`.
 CREATE TABLE user_totp (
     user INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     seed BLOB NOT NULL,
     confirmed INTEGER,
     last_step INTEGER,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    session BLOB
 );
 -- A user's recovery codes, by their sha256 (hex); `used` when one was.
 CREATE TABLE recovery_codes (

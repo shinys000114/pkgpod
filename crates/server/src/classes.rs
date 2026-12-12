@@ -331,6 +331,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/device", Change),
     // Lane a (P10c): My account's second steps, linked accounts and
     // sessions.
+    // Lane x (P10d): an app set up after one current step.
+    ("/c/me/totp/begin", Change),
     ("/c/me/totp/confirm", Change),
     ("/c/me/totp/delete", Change),
     ("/c/me/recovery-codes", Change),

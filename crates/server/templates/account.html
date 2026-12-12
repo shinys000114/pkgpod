@@ -110,7 +110,6 @@
 <aside class="drawer" id="d-totp" role="dialog" aria-modal="true" aria-label="Set up an authenticator app" data-src="/account/app">
   <button class="btn small x" type="button" data-close>Close</button>
   <div id="totp-body"><h2>Set up an authenticator app</h2>
-  <p class="lead">Scan this with an app on your phone that makes sign-in codes, or type the key under it into the app.</p>
   <div data-body><p class="empty-hint">Loading…</p></div></div>
 </aside>
 {% if me.app %}
@@ -172,12 +171,17 @@
   <div data-key-scope>
   <div class="step-part" data-step>
   <h2 id="m-keyadd-h">Add a security key</h2>
+  {# Lane x (P10d): one who has a second step gives one of them first. #}
+  <form method="post" data-key-add-form>
+  {% if me.on() %}<p>First show it is you, with a step you have now.</p>
+  {% include "account_step.html" %}{% endif %}
   <div class="key-way">
     <label class="field"><span>Name</span><input class="in key-name" value="Security key" maxlength="64"><small>To tell your keys apart, as “YubiKey (spare)”.</small></label>
-    <p class="waiting" hidden>Touch the key, or choose it in the window your browser opened.</p>
+    <p class="waiting" hidden>Touch the {% if me.keys.is_empty() %}key{% else %}new key{% endif %}, or choose it in the window your browser opened.</p>
     <p class="error key-error" hidden></p>
-    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="button" data-key-add data-next="/account">Register</button></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit" data-key-add data-next="/account">Register</button></div>
   </div>
+  </form>
   </div>
   {% let codes = me.no_codes() %}{% let page = false %}{% let fresh = false %}{% let go = "/account" %}
   {% include "codes.html" %}

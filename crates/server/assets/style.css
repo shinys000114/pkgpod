@@ -1572,3 +1572,6 @@ progress.usebar.bad { accent-color: var(--bad); }
 .si-page .lookup { margin-top: 12px; }
 .si-page .lookup .in { width: auto; max-width: 200px; }
 .si-page #si-came { margin-top: 4px; }
+/* == lane x (P10d): a current step asked in the drawer of Set up == */
+#d-totp .key-way { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 4px; align-items: flex-start; }
+#d-totp .acct-step { margin-top: 10px; }

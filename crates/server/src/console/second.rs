@@ -147,7 +147,7 @@ async fn page_for(
     let read = tokio::task::spawn_blocking(move || -> Result<_> {
         let on = app2.auth.two_step_on(u2.id)?;
         let enrol = match state {
-            SessionState::Enroll if !on => Some(app2.totp_enrolment(&u2, false)?),
+            SessionState::Enroll if !on => Some(app2.totp_enrolment(&u2, &sid2, false)?),
             _ => None,
         };
         let keys = match enrol {
@@ -310,8 +310,8 @@ pub(crate) async fn second(
         // Signed in: a second step is set up under My account.
         SessionState::Full => Redirect::to(&onward(&next)).into_response(),
         SessionState::Enroll => {
-            let (app2, u2, code) = (app.clone(), u.clone(), f.code.clone());
-            let r = tokio::task::spawn_blocking(move || app2.totp_confirm(&u2, &code)).await;
+            let (app2, u2, s2, code) = (app.clone(), u.clone(), sid.clone(), f.code.clone());
+            let r = tokio::task::spawn_blocking(move || app2.totp_confirm(&u2, &s2, &code)).await;
             let codes = match r {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => return again(told(e)).await,

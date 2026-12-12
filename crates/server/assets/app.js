@@ -1579,7 +1579,10 @@
 // reloads the page (or asks for a new one). The recovery codes' screen
 // (codes.html): copy, download as a file, Continue once "I have put
 // them somewhere safe" is ticked; filled here with the codes a key's
-// registration answers.
+// registration answers. Lane x (P10d): Add a security key, of one who
+// has a second step, sends one of them with the options asked for (a
+// code typed, or a touch of a key they have, on a click of its own
+// before Register: two touches on one click may be refused).
 (function () {
   function b64u(buf) {
     var s = "";
@@ -1641,6 +1644,37 @@
   }
   function around(btn) {
     return btn.closest(".key-way") || btn.parentElement;
+  }
+  // The current step a form holds: a key's answer put in its hidden
+  // fields, and the code typed (none: {}).
+  function stepOf(form) {
+    var step = {};
+    if (!form) return step;
+    var val = function (n) {
+      var i = form.querySelector('input[name="' + n + '"]');
+      return i ? i.value : "";
+    };
+    if (val("credential_id")) {
+      step.key = {
+        credential_id: val("credential_id"),
+        client_data_json: val("client_data_json"),
+        authenticator_data: val("authenticator_data"),
+        signature: val("signature"),
+      };
+    }
+    if (val("code").trim()) step.code = val("code");
+    return step;
+  }
+  // A key's answer spent: its fields emptied, its button as it was.
+  function stepSpent(form) {
+    if (!form) return;
+    form.querySelectorAll("input[data-key-field]").forEach(function (i) { i.value = ""; });
+    var b = form.querySelector("[data-key-step]");
+    if (b && b.hasAttribute("data-was")) {
+      b.textContent = b.getAttribute("data-was");
+      b.removeAttribute("data-was");
+      b.disabled = false;
+    }
   }
   function waiting(btn, on) {
     var w = around(btn).querySelector(".waiting");
@@ -1814,6 +1848,12 @@
         put("authenticator_data", b64u(c.response.authenticatorData));
         put("signature", b64u(c.response.signature));
         waiting(btn, false);
+        if (form.hasAttribute("data-key-add-form")) {
+          // Kept for Register, which touches the new key.
+          btn.setAttribute("data-was", btn.textContent);
+          btn.textContent = "Your key answered";
+          return;
+        }
         btn.disabled = false;
         if (form.requestSubmit) form.requestSubmit();
         else form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -1825,7 +1865,10 @@
     var scope = btn.closest("[data-key-scope]") || btn.closest(".two-step") || document.body;
     var name = scope.querySelector(".key-name");
     var add = btn.hasAttribute("data-key-add");
-    send("/api/v1/me/keys/options", csrf, {}).then(function (o) {
+    var stepForm = add ? btn.closest("form[data-key-add-form]") : null;
+    var step = stepOf(stepForm);
+    send("/api/v1/me/keys/options", csrf, step).then(function (o) {
+      stepSpent(stepForm);
       return navigator.credentials.create({ publicKey: creation(o) });
     }).then(function (c) {
       return send("/api/v1/me/keys", csrf, {
@@ -1846,8 +1889,14 @@
     }).catch(function (e) {
       // A key not registered spent no challenge the next one needs.
       if (e) e.sent = false;
+      stepSpent(stepForm);
       refused(btn, e);
     });
+  });
+  // Lane x (P10d): Add a security key's form is the script's to send.
+  document.addEventListener("submit", function (ev) {
+    var f = ev.target;
+    if (f && f.matches && f.matches("form[data-key-add-form]")) ev.preventDefault();
   });
 })();
 // == lane b (P10c): people, tokens, lock out, access review ==

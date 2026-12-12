@@ -78,7 +78,8 @@ Turn it on under My account, Two-step sign-in:
 
 - **Authenticator app**, Set up…: scan the QR code with the app (or
   type the key under it into the app), type the code it shows, and
-  Turn on.
+  Turn on. The code to scan is this browser's alone, for 10 minutes;
+  after that, or from another browser, Set up… shows a new one.
 - **Security keys**, Add a security key: give it a name that tells your
   keys apart, press Register, and touch the key (or choose it in the
   window your browser opens). Security keys need the server's
@@ -107,7 +108,10 @@ counted and locked as wrong passwords are, apart from them.
 
 Changing it asks for a step you have now (a code from the app, a
 recovery code, or a touch of a key) before it turns the app off,
-removes a security key, or makes new recovery codes. New recovery
+removes a security key, makes new recovery codes, or adds another
+step: Set up… and Add a security key ask it first once you have one,
+so that someone who got hold of your signed-in browser cannot add a
+step of their own and use it in place of yours. New recovery
 codes replace all the old ones, and are shown once on the same "Save
 your recovery codes" page. Removing your last second step turns
 two-step sign-in off, and your recovery codes stop working; while the
@@ -137,15 +141,18 @@ Through the API, two-step sign-in is one's own and only a console
 session's: never a token's, nor a password's sent with Basic, so a
 token that leaks cannot turn it off. `GET /api/v1/me/two-step` says
 what is on; `POST /api/v1/me/totp` and `POST /api/v1/me/totp/confirm
-{code}` set an app up and turn it on; `POST /api/v1/me/keys/options`
-gives what the browser's `navigator.credentials.create()` takes, and
-`POST /api/v1/me/keys {name, client_data_json, attestation_object}`
-registers the key it made; `PATCH /api/v1/me/keys/<id> {name}` renames
-one. `DELETE /api/v1/me/totp`, `DELETE /api/v1/me/keys/<id>` and `POST
+{code}` set an app up and turn it on (from the same session, within 10
+minutes); `POST /api/v1/me/keys/options` gives what the browser's
+`navigator.credentials.create()` takes, and `POST /api/v1/me/keys
+{name, client_data_json, attestation_object}` registers the key it
+made; `PATCH /api/v1/me/keys/<id> {name}` renames one. `DELETE
+/api/v1/me/totp`, `DELETE /api/v1/me/keys/<id>` and `POST
 /api/v1/me/recovery-codes` each take a current step: an app's or a
-recovery `code`, or a security key's answer (`GET
-/api/v1/openapi.json` describes the fields). The first second step
-makes the recovery codes.
+recovery `code`, or a security key's answer to `POST
+/api/v1/me/keys/challenge` (`GET /api/v1/openapi.json` describes the
+fields); so do `POST /api/v1/me/totp` and `POST /api/v1/me/keys/options`
+once a second step is on. The first second step makes the recovery
+codes.
 
 ## Linked accounts
 

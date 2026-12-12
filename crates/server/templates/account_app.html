@@ -1,6 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Lane a (P10c): an authenticator app to set up, in My account's
-   drawer. #}
+   drawer (lane x, P10d: in place of the step it asked first). #}
+<p class="lead">Scan this with an app on your phone that makes sign-in codes, or type the key under it into the app.</p>
 <div class="acct-qr"><div class="qr">{{ qr|safe }}</div><p class="mono secret">{{ secret }}</p></div>
 <form hx-post="/c/me/totp/confirm" hx-target="#totp-result">
   <label class="field"><span>Code the app shows now</span><input class="in acct-code" name="code" inputmode="numeric" placeholder="6 digits" autocomplete="one-time-code" required></label>

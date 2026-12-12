@@ -804,7 +804,8 @@ impl Auth {
         self.user(name)
     }
 
-    /// Sets `name`'s password. Its console sessions end with it, and
+    /// Sets `name`'s password. Its console sessions end with it, and an
+    /// authenticator app not confirmed yet, and
     /// its tokens too (every one: logins', token create's, trust rules')
     /// when `drop_tokens` says, at once. Returns how many tokens went.
     pub fn set_password(&self, name: &str, password: &str, drop_tokens: bool) -> Result<usize> {
@@ -824,6 +825,12 @@ impl Auth {
                 params![hash, id],
             )?;
             tx.execute("DELETE FROM sessions WHERE user = ?1", [id])?;
+            // An authenticator app being set up goes too: one begun by
+            // whoever knew the old password is not turned on later.
+            tx.execute(
+                "DELETE FROM user_totp WHERE user = ?1 AND confirmed IS NULL",
+                [id],
+            )?;
             let n = if drop_tokens {
                 tx.execute("DELETE FROM tokens WHERE user = ?1", [id])?
             } else {

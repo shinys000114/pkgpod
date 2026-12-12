@@ -70,6 +70,15 @@ impl Reset {
     }
 }
 
+/// How long an authenticator app being set up waits for its first
+/// code, in seconds: then it is set up again.
+pub const SETUP_SECS: i64 = 10 * 60;
+
+/// What a first code is told when no authenticator app is being set up
+/// by its session (or it waited too long).
+pub(crate) const NOT_BEING_SET_UP: &str = "no authenticator app is being set up in this browser, \
+     or it was begun more than 10 minutes ago: start again";
+
 impl Auth {
     /// Whether the server's `two_factor` asks a second step of `user`.
     pub fn policy_covers(&self, user: &User) -> Result<bool> {
@@ -114,16 +123,18 @@ impl Auth {
     }
 
     /// Keeps `sealed` as the authenticator seed of user `user` (its id),
-    /// not confirmed, in place of one not confirmed yet; refused while
-    /// an authenticator app is on.
-    pub fn begin_totp(&self, user: i64, sealed: &[u8]) -> Result<()> {
+    /// not confirmed, set up from console session `sid` (its cookie
+    /// value), in place of one not confirmed yet; refused while an
+    /// authenticator app is on.
+    pub fn begin_totp(&self, user: i64, sid: &str, sealed: &[u8]) -> Result<()> {
         let kept = self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO user_totp (user, seed, created) VALUES (?1, ?2, ?3)
+                "INSERT INTO user_totp (user, seed, created, session) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (user) DO UPDATE SET seed = excluded.seed,
-                     created = excluded.created, last_step = NULL
+                     created = excluded.created, last_step = NULL,
+                     session = excluded.session
                  WHERE user_totp.confirmed IS NULL",
-                params![user, sealed, now()],
+                params![user, sealed, now(), super::sha(sid)],
             )
         })?;
         if kept == 0 {
@@ -135,28 +146,39 @@ impl Auth {
     }
 
     /// The sealed seed of the authenticator app of user `user` (its id)
-    /// not confirmed yet, if one is being set up.
-    pub fn unconfirmed_totp(&self, user: i64) -> Result<Option<Vec<u8>>> {
+    /// not confirmed yet, if session `sid` set it up in the last
+    /// [`SETUP_SECS`]: none that another session began, nor one older.
+    pub fn unconfirmed_totp(&self, user: i64, sid: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.db.read(|c| {
             c.query_row(
-                "SELECT seed FROM user_totp WHERE user = ?1 AND confirmed IS NULL",
-                [user],
+                "SELECT seed FROM user_totp
+                 WHERE user = ?1 AND confirmed IS NULL AND session = ?2 AND created > ?3",
+                params![user, super::sha(sid), now() - SETUP_SECS],
                 |r| r.get(0),
             )
             .optional()
         })?)
     }
 
-    /// Turns on the authenticator app of user `user` (its id) set up
-    /// before, its first code matched at `step` (taken: the code works
-    /// no more). Whether it is the user's first second step (no security
-    /// key either): its recovery codes are then to be made.
-    pub fn confirm_totp(&self, user: i64, step: i64) -> Result<bool> {
+    /// Turns on the authenticator app of user `user` (its id) that
+    /// session `sid` set up, `sealed` its seed (as its first code was
+    /// checked against), that code matched at `step` (taken: the code
+    /// works no more). Whether it is the user's first second step (no
+    /// security key either): its recovery codes are then to be made.
+    pub fn confirm_totp(&self, user: i64, sid: &str, sealed: &[u8], step: i64) -> Result<bool> {
         let first = self.db.write(|tx| {
             let n = tx.execute(
-                "UPDATE user_totp SET confirmed = ?1, last_step = ?2
-                 WHERE user = ?3 AND confirmed IS NULL",
-                params![now(), step, user],
+                "UPDATE user_totp SET confirmed = ?1, last_step = ?2, session = NULL
+                 WHERE user = ?3 AND confirmed IS NULL AND session = ?4 AND seed = ?5
+                     AND created > ?6",
+                params![
+                    now(),
+                    step,
+                    user,
+                    super::sha(sid),
+                    sealed,
+                    now() - SETUP_SECS
+                ],
             )?;
             if n == 0 {
                 return Ok(None);
@@ -168,11 +190,7 @@ impl Auth {
             )?;
             Ok::<_, rusqlite::Error>(Some(!keys))
         })?;
-        first.ok_or_else(|| {
-            Error::Conflict(
-                "no authenticator app is being set up: start again (POST /api/v1/me/totp)".into(),
-            )
-        })
+        first.ok_or_else(|| Error::Conflict(NOT_BEING_SET_UP.into()))
     }
 
     /// Refuses to take away the last second step of `user` while the
@@ -481,16 +499,22 @@ mod tests {
         let (_d, a) = auth();
         let u = a.create_user("dev", "password2", false).unwrap();
         assert!(!a.two_step(&u).unwrap().app);
-        a.begin_totp(u.id, b"seed-1").unwrap();
-        a.begin_totp(u.id, b"seed-2").unwrap();
-        assert_eq!(a.unconfirmed_totp(u.id).unwrap().unwrap(), b"seed-2");
+        a.begin_totp(u.id, "s1", b"seed-1").unwrap();
+        a.begin_totp(u.id, "s1", b"seed-2").unwrap();
+        assert_eq!(a.unconfirmed_totp(u.id, "s1").unwrap().unwrap(), b"seed-2");
         assert!(!a.two_step_on(u.id).unwrap());
-        assert!(a.confirm_totp(u.id, 7).unwrap(), "the first");
-        assert!(matches!(a.confirm_totp(u.id, 8), Err(Error::Conflict(_))));
-        assert!(a.two_step_on(u.id).unwrap());
-        assert!(a.unconfirmed_totp(u.id).unwrap().is_none());
+        assert!(
+            a.confirm_totp(u.id, "s1", b"seed-2", 7).unwrap(),
+            "the first"
+        );
         assert!(matches!(
-            a.begin_totp(u.id, b"seed-3"),
+            a.confirm_totp(u.id, "s1", b"seed-2", 8),
+            Err(Error::Conflict(_))
+        ));
+        assert!(a.two_step_on(u.id).unwrap());
+        assert!(a.unconfirmed_totp(u.id, "s1").unwrap().is_none());
+        assert!(matches!(
+            a.begin_totp(u.id, "s1", b"seed-3"),
             Err(Error::Conflict(_))
         ));
         a.make_recovery_codes(u.id).unwrap();
@@ -509,11 +533,65 @@ mod tests {
             )
         })
         .unwrap();
-        a.begin_totp(u.id, b"seed-4").unwrap();
-        assert!(!a.confirm_totp(u.id, 9).unwrap());
+        a.begin_totp(u.id, "s1", b"seed-4").unwrap();
+        assert!(!a.confirm_totp(u.id, "s1", b"seed-4", 9).unwrap());
         a.make_recovery_codes(u.id).unwrap();
         a.totp_off(&u).unwrap();
         assert_eq!(a.two_step(&u).unwrap().recovery_codes, 10, "a key stays");
+    }
+
+    /// P10d: an authenticator app being set up is its session's alone:
+    /// another session neither sees nor confirms it (and begins its
+    /// own, in its place), one confirmed seed is the one checked, and
+    /// it waits 10 minutes, or until the password changes.
+    #[test]
+    fn two_step_an_app_being_set_up_is_its_session_s_for_ten_minutes() {
+        let (_d, a) = auth();
+        let u = a.create_user("dev", "password2", false).unwrap();
+        a.begin_totp(u.id, "mallory", b"planted").unwrap();
+        assert!(a.unconfirmed_totp(u.id, "alice").unwrap().is_none());
+        assert!(matches!(
+            a.confirm_totp(u.id, "alice", b"planted", 1),
+            Err(Error::Conflict(_))
+        ));
+        a.begin_totp(u.id, "alice", b"hers").unwrap();
+        assert!(a.unconfirmed_totp(u.id, "mallory").unwrap().is_none());
+        assert_eq!(a.unconfirmed_totp(u.id, "alice").unwrap().unwrap(), b"hers");
+        // A seed begun since the code was checked is not turned on.
+        assert!(matches!(
+            a.confirm_totp(u.id, "alice", b"planted", 1),
+            Err(Error::Conflict(_))
+        ));
+        // Ten minutes on, it is set up again.
+        let aged = |a: &Auth, secs: i64| {
+            a.db.write(|tx| {
+                tx.execute(
+                    "UPDATE user_totp SET created = ?1 WHERE user = ?2",
+                    params![now() - secs, u.id],
+                )
+            })
+            .unwrap();
+        };
+        aged(&a, SETUP_SECS - 5);
+        assert!(a.unconfirmed_totp(u.id, "alice").unwrap().is_some());
+        aged(&a, SETUP_SECS);
+        assert!(a.unconfirmed_totp(u.id, "alice").unwrap().is_none());
+        assert!(matches!(
+            a.confirm_totp(u.id, "alice", b"hers", 1),
+            Err(Error::Conflict(_))
+        ));
+        // A new password takes it away; an app on stays.
+        a.begin_totp(u.id, "alice", b"hers").unwrap();
+        a.set_password("dev", "password3", false).unwrap();
+        let rows = |a: &Auth| -> i64 {
+            a.db.read(|c| c.query_row("SELECT count(*) FROM user_totp", [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(rows(&a), 0);
+        a.begin_totp(u.id, "alice", b"hers").unwrap();
+        a.confirm_totp(u.id, "alice", b"hers", 1).unwrap();
+        a.set_password("dev", "password4", false).unwrap();
+        assert!(a.two_step(&u).unwrap().app);
     }
 
     /// The server's policy keeps the last second step of one it covers;
@@ -522,8 +600,8 @@ mod tests {
     fn two_step_the_policy_keeps_the_last_step_and_a_reset_takes_all() {
         let (_d, a) = auth();
         let u = a.create_user("boss", "password2", true).unwrap();
-        a.begin_totp(u.id, b"seed").unwrap();
-        a.confirm_totp(u.id, 1).unwrap();
+        a.begin_totp(u.id, "s1", b"seed").unwrap();
+        a.confirm_totp(u.id, "s1", b"seed", 1).unwrap();
         a.make_recovery_codes(u.id).unwrap();
         keys::set_setting(&a.db, "two_factor", Some("admins")).unwrap();
         assert!(a.two_step(&u).unwrap().required);

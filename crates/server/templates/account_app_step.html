@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane x (P10d): Set up… of one who has a security key asks one of
+   their steps first; the app to set up comes in its place. #}
+<div id="totp-app">
+<p class="lead">First show it is you, with a step you have now.</p>
+<form hx-post="/c/me/totp/begin" hx-target="#totp-step-result" data-step-form>
+  {% include "account_step.html" %}
+  <div class="result" id="totp-step-result"></div>
+  <p class="acct-acts"><button class="btn primary" type="submit">Continue</button></p>
+</form>
+</div>

@@ -605,10 +605,12 @@ fn two_step_security_keys_register_and_sign_in() {
     assert_eq!(st, 201, "{v}");
     assert_eq!(v["recovery_codes"].as_array().unwrap().len(), 10, "{v}");
     let id = v["key"]["id"].as_i64().unwrap();
+    let code = v["recovery_codes"][0].clone();
     // The challenge is spent; the key is registered once.
     let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
     assert_eq!(st, 400, "{v}");
-    let (_, o) = me.call(Method::POST, options, Value::Null);
+    // Lane x (P10d): another key asks a current step.
+    let (_, o) = me.call(Method::POST, options, json!({"code": code}));
     assert_eq!(o["excludeCredentials"][0]["id"], key.id(), "{o}");
     let mut again = key.register(&o, &origin);
     again["name"] = json!("Again");
@@ -713,12 +715,16 @@ fn two_step_changes_ask_one_current_step() {
     let origin = s.api.trim_end_matches('/').to_string();
     s.add_user("rho", &[]);
     let me = Session::of(&s, "rho", "rho-password");
-    me.turn_on_app();
+    let (phone, _) = me.turn_on_app();
     let challenge = "/api/v1/me/keys/challenge";
     let (st, v) = me.call(Method::POST, challenge, Value::Null);
     assert_eq!(st, 409, "no key yet: {v}");
     let key = SoftKey::new(7);
-    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+    // Lane x (P10d): a key added asks a current step too.
+    let options = "/api/v1/me/keys/options";
+    let (st, v) = me.call(Method::POST, options, Value::Null);
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let (_, o) = me.call(Method::POST, options, json!({"code": phone.code()}));
     let mut body = key.register(&o, &origin);
     body["name"] = json!("Green key");
     let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
@@ -758,7 +764,10 @@ fn two_step_changes_ask_one_current_step() {
         .map(|c| c.as_str().unwrap().to_string())
         .collect();
     assert_eq!(codes.len(), 10);
+    // Lane x (P10d): so does an app added; a touch of the key does.
     let (st, v) = me.call(Method::POST, "/api/v1/me/totp", Value::Null);
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/totp", touch());
     assert_eq!(st, 201, "{v}");
     let phone = Phone::of(v["secret"].as_str().unwrap());
     let (st, v) = me.call(
@@ -794,6 +803,109 @@ fn two_step_changes_ask_one_current_step() {
         audited_rows(&s, "rho", "two-step off"),
         ["security key Green key", "authenticator app"]
     );
+}
+
+/// Lane x (P10d): an authenticator app being set up is the session's
+/// that began it: another session of the user (one that knew the
+/// password before) neither sees its seed nor confirms it, and the one
+/// the user then confirms is their own. One who has a second step adds
+/// another only with one of them; a challenge asked for a step is not
+/// one a new key answers, nor the other way round. Turning off an app
+/// one does not have takes no step.
+#[test]
+fn two_step_a_setup_is_its_session_s_and_adding_asks_a_step() {
+    use pkgpod_server::mfa::soft_key::SoftKey;
+    use reqwest::Method;
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let origin = s.api.trim_end_matches('/').to_string();
+    s.add_user("ana", &[]);
+    let mallory = Session::of(&s, "ana", "ana-password");
+    let (st, v) = mallory.call(Method::POST, "/api/v1/me/totp", Value::Null);
+    assert_eq!(st, 201, "{v}");
+    let planted = Phone::of(v["secret"].as_str().unwrap());
+    let planted_secret = v["secret"].as_str().unwrap().to_string();
+    // Ana sets up her app in her own browser: a seed of her own.
+    let ana = Session::of(&s, "ana", "ana-password");
+    let (st, part) = ana.page("/account/app");
+    assert_eq!(st, 200, "{part}");
+    let secret = between(&part, "<p class=\"mono secret\">", "<").to_string();
+    assert_ne!(secret, planted_secret);
+    let (st, again) = ana.page("/account/app");
+    assert_eq!(st, 200);
+    assert!(again.contains(&secret), "the same page again: {again}");
+    // The other session's seed is gone, and its code turns nothing on.
+    let (st, v) = mallory.call(
+        Method::POST,
+        "/api/v1/me/totp/confirm",
+        json!({"code": planted.code()}),
+    );
+    assert_eq!(st, 409, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("no authenticator app is being set up in this browser"),
+        "{v}"
+    );
+    let phone = Phone::of(&secret);
+    let (_, said) = ana.form("/c/me/totp/confirm", &[("code", &phone.code())]);
+    assert!(said.contains("Save your recovery codes"), "{said}");
+    let (st, v) = login(
+        &s,
+        json!({"user": "ana", "password": "ana-password", "code": planted.code()}),
+    );
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+
+    // The stolen session adds no key of its own without a step.
+    let options = "/api/v1/me/keys/options";
+    let (st, v) = mallory.call(Method::POST, options, Value::Null);
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let (st, v) = mallory.call(Method::POST, options, json!({"code": "000000"}));
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+    let (st, v) = mallory.call(Method::POST, "/api/v1/me/totp", Value::Null);
+    assert_eq!(st, 409, "an app is on: {v}");
+    // A key added with a step; then the challenge of a step is not one a
+    // new key answers.
+    let blue = SoftKey::new(31);
+    ana.add_key(&blue, "Blue key", json!({"code": phone.code()}));
+    let (st, o) = mallory.call(Method::POST, "/api/v1/me/keys/challenge", Value::Null);
+    assert_eq!(st, 200, "{o}");
+    let forged = json!({"rp": {"id": o["rpId"]}, "challenge": o["challenge"]});
+    let mut body = SoftKey::new(32).register(&forged, &origin);
+    body["name"] = json!("Not ana's");
+    let (st, v) = mallory.call(Method::POST, "/api/v1/me/keys", body);
+    assert_eq!(st, 400, "{v}");
+    // Nor is a new key's challenge a step's.
+    let (st, o) = ana.call(Method::POST, options, json!({"code": phone.code()}));
+    assert_eq!(st, 200, "{o}");
+    let as_step = json!({"rpId": o["rp"]["id"], "challenge": o["challenge"]});
+    let touch = json!({"key": blue.assert(&as_step, &origin)});
+    let (st, v) = ana.call(Method::POST, "/api/v1/me/recovery-codes", touch);
+    assert_eq!(st, 400, "{v}");
+    let (_, v) = ana.call(Method::GET, "/api/v1/me/two-step", Value::Null);
+    assert_eq!(v["keys"].as_array().unwrap().len(), 1, "{v}");
+
+    // A key-only user: no app to turn off, and the code given is kept.
+    let (st, o) = ana.call(Method::POST, "/api/v1/me/keys/challenge", Value::Null);
+    assert_eq!(st, 200, "{o}");
+    let touch = json!({"key": blue.assert(&o, &origin)});
+    let (st, v) = ana.call(Method::DELETE, "/api/v1/me/totp", touch);
+    assert_eq!(st, 204, "{v}");
+    let (st, v) = ana.call(Method::POST, "/api/v1/me/keys/challenge", Value::Null);
+    assert_eq!(st, 200, "{v}");
+    let touch = json!({"key": blue.assert(&v, &origin)});
+    let (st, v) = ana.call(Method::POST, "/api/v1/me/recovery-codes", touch);
+    assert_eq!(st, 200, "{v}");
+    let code = v["recovery_codes"][0].as_str().unwrap().to_string();
+    let (st, v) = ana.call(Method::DELETE, "/api/v1/me/totp", json!({"code": code}));
+    assert_eq!(st, 404, "{v}");
+    let (st, v) = ana.call(
+        Method::POST,
+        "/api/v1/me/recovery-codes",
+        json!({"code": code}),
+    );
+    assert_eq!(st, 200, "the code was not taken: {v}");
 }
 
 /// Links `user` (signed in already, or not) to an account at sign-in
@@ -932,8 +1044,9 @@ fn two_step_console_pages_of_signing_in() {
     // An app and a key: one of these ways.
     s.add_user("dev", &[]);
     let me = Session::of(&s, "dev", "dev-password");
-    me.turn_on_app();
-    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+    let (phone, _) = me.turn_on_app();
+    let step = json!({"code": phone.code()});
+    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/options", step);
     let mut body = SoftKey::new(8).register(&o, &origin);
     body["name"] = json!("Blue key");
     let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
@@ -1051,18 +1164,30 @@ impl Session<'_> {
         (h, r.text().unwrap())
     }
 
-    /// A security key added through the API (its name `name`): its id,
+    /// A security key added through the API (its name `name`), `step`
+    /// one of the user's steps if they have one (lane x, P10d): its id,
     /// and its recovery codes if it was the first second step.
-    fn add_key(&self, key: &pkgpod_server::mfa::soft_key::SoftKey, name: &str) -> (i64, usize) {
+    fn add_key(
+        &self,
+        key: &pkgpod_server::mfa::soft_key::SoftKey,
+        name: &str,
+        step: Value,
+    ) -> (i64, Vec<String>) {
         use reqwest::Method;
         let origin = self.s.api.trim_end_matches('/').to_string();
-        let (_, o) = self.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+        let (st, o) = self.call(Method::POST, "/api/v1/me/keys/options", step);
+        assert_eq!(st, 200, "{o}");
         let mut body = key.register(&o, &origin);
         body["name"] = json!(name);
         let (st, v) = self.call(Method::POST, "/api/v1/me/keys", body);
         assert_eq!(st, 201, "{v}");
-        let n = v["recovery_codes"].as_array().map_or(0, Vec::len);
-        (v["key"]["id"].as_i64().unwrap_or_else(|| panic!("{v}")), n)
+        let codes = v["recovery_codes"].as_array().map_or_else(Vec::new, |a| {
+            a.iter().map(|c| c.as_str().unwrap().to_string()).collect()
+        });
+        (
+            v["key"]["id"].as_i64().unwrap_or_else(|| panic!("{v}")),
+            codes,
+        )
     }
 }
 
@@ -1144,8 +1269,8 @@ fn two_step_my_account_in_the_console() {
 
     // A key: renamed; removed by its own touch.
     let key = SoftKey::new(21);
-    let (id, codes) = me.add_key(&key, "Blue key");
-    assert_eq!(codes, 0, "not the first step");
+    let (id, codes) = me.add_key(&key, "Blue key", json!({"code": phone.code()}));
+    assert_eq!(codes.len(), 0, "not the first step");
     let (_, page) = me.page("/account");
     for want in [
         "you give a code from your authenticator app or touch a security key.",
@@ -1210,8 +1335,8 @@ fn two_step_my_account_in_the_console() {
     // set up beside it.
     s.add_user("dave", &[]);
     let dave = Session::of(&s, "dave", "dave-password");
-    let (id, codes) = dave.add_key(&SoftKey::new(22), "Yellow key");
-    assert_eq!(codes, 10, "the first step");
+    let (id, codes) = dave.add_key(&SoftKey::new(22), "Yellow key", Value::Null);
+    assert_eq!(codes.len(), 10, "the first step");
     let (_, page) = dave.page("/account");
     for want in [
         "On.</span> After your password, you touch your security key.",
@@ -1235,7 +1360,25 @@ fn two_step_my_account_in_the_console() {
         said.contains("this server asks you for two-step sign-in"),
         "{said}"
     );
+    // Lane x (P10d): Set up… asks one of dave's steps first, and shows
+    // no app to set up until then.
     let (_, part) = dave.page("/account/app");
+    for want in [
+        "<p class=\"lead\">First show it is you, with a step you have now.</p>",
+        "hx-post=\"/c/me/totp/begin\"",
+        "data-key-step>Touch your security key</button>",
+        "<span>or one of your recovery codes</span>",
+    ] {
+        assert!(part.contains(want), "{want}: {part}");
+    }
+    assert!(!part.contains("secret"), "{part}");
+    let (_, said) = dave.form("/c/me/totp/begin", &[("code", "")]);
+    assert!(
+        said.contains("one of your current steps is needed"),
+        "{said}"
+    );
+    let (h, part) = dave.form("/c/me/totp/begin", &[("code", &codes[0])]);
+    assert_eq!(h["hx-retarget"], "#totp-app");
     let phone = Phone::of(between(&part, "<p class=\"mono secret\">", "<"));
     let (h, said) = dave.form("/c/me/totp/confirm", &[("code", &phone.code())]);
     assert!(said.contains("Turned on your authenticator app."), "{said}");

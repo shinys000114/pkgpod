@@ -3124,9 +3124,10 @@ fn ops() -> Vec<Op> {
         // session only.
         op("get", "/api/v1/me/two-step", "two_step_get", "One's own two-step sign-in: whether an authenticator app is on, the security keys, how many recovery codes are left, whether the server's two_factor asks it of one. From a console session only (never a token or a password: 403).")
             .reply(200, "What is on.", sref("TwoStep")),
-        op("post", "/api/v1/me/totp", "totp_begin", "Set up an authenticator app: a new seed, kept unconfirmed (in place of one not confirmed) until POST /api/v1/me/totp/confirm; refused (409) while one is on. From a console session, or one that may only turn two-step sign-in on.")
+        op("post", "/api/v1/me/totp", "totp_begin", "Set up an authenticator app: a new seed, kept unconfirmed (in place of one not confirmed) for 10 minutes, for this session alone to confirm (POST /api/v1/me/totp/confirm); refused (409) while one is on. One who has a second step on gives one of them {code or key}, as DELETE /api/v1/me/totp takes it; the first needs none. From a console session, or one that may only turn two-step sign-in on.")
+            .body("Step")
             .reply(201, "The seed to scan or type in.", sref("TotpEnrolment")),
-        op("post", "/api/v1/me/totp/confirm", "totp_confirm", "Turn the authenticator app set up on by its first code {code}. The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one (its cookie set again). A code that does not match is 400 with field code.")
+        op("post", "/api/v1/me/totp/confirm", "totp_confirm", "Turn the authenticator app this session set up (in the last 10 minutes; 409 otherwise) on by its first code {code}. The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one (its cookie set again). A code that does not match is 400 with field code.")
             .body("Code")
             .reply(200, "The recovery codes made (none when another second step was on already).", sref("RecoveryCodes")),
         op("delete", "/api/v1/me/totp", "totp_delete", "Turn the authenticator app off {code or key}, with one current step: a code of the app or a recovery code (a wrong one is 401 second_factor, counted as at sign-in), or a security key's answer to POST /api/v1/me/keys/challenge. With the last second step the recovery codes go too; refused (403) first while the server's two_factor asks one of the user and nothing else is on.")
@@ -3135,7 +3136,8 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/me/recovery-codes", "recovery_codes_new", "New recovery codes {code or key}, with one current step (as DELETE /api/v1/me/totp takes it): the old ones stop working. Only while two-step sign-in is on (409 otherwise).")
             .body("Step")
             .reply(200, "The new codes, shown once.", sref("RecoveryCodes")),
-        op("post", "/api/v1/me/keys/options", "keys_options", "Options for navigator.credentials.create() to register a security key (binary values in base64url, as PublicKeyCredential.parseCreationOptionsFromJSON takes them); the challenge is kept on the session. Refused (409) without console_url, the keys' relying party. From a console session, or one that may only turn two-step sign-in on.")
+        op("post", "/api/v1/me/keys/options", "keys_options", "Options for navigator.credentials.create() to register a security key (binary values in base64url, as PublicKeyCredential.parseCreationOptionsFromJSON takes them); the challenge is kept on the session, for POST /api/v1/me/keys alone. One who has a second step on gives one of them {code or key}, as DELETE /api/v1/me/totp takes it; the first needs none. Refused (409) first without console_url, the keys' relying party. From a console session, or one that may only turn two-step sign-in on.")
+            .body("Step")
             .reply(200, "The options.", any("PublicKeyCredentialCreationOptions in JSON.")),
         op("post", "/api/v1/me/keys", "key_add", "Register a security key {name, client_data_json, attestation_object} (base64url) answering the session's challenge (taken, matched or not); a key registered already is refused (409). The first second step turned on also makes 10 recovery codes, answered once; a session that could only turn two-step sign-in on is then a full one.")
             .body("KeyAdd")
@@ -4548,10 +4550,9 @@ mod tests {
                                 | "held_release"
                                 | "storage_adopt"
                                 | "hook_retry"
-                                // Lane a (P10b).
-                                | "totp_begin"
-                                | "keys_options"
-                                // Lane a (P10c).
+                                // Lane a (P10c). (Lane x, P10d: no more
+                                // totp_begin and keys_options, which take
+                                // a current step.)
                                 | "key_challenge"
                                 // Lane c (P10b).
                                 | "offboard_post"

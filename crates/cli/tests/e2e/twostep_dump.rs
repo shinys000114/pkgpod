@@ -111,7 +111,8 @@ fn twostep_a_dump_carries_apps_keys_and_secrets() {
     let me = Session::of(&s, "kim", "kim-password");
     let (phone, codes) = me.turn_on_app();
     let key = SoftKey::new(9);
-    let (st, o) = me.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+    let step = json!({"code": phone.code()});
+    let (st, o) = me.call(Method::POST, "/api/v1/me/keys/options", step);
     assert_eq!(st, 200, "{o}");
     let mut body = key.register(&o, &s.api);
     body["name"] = json!("Blue key");
