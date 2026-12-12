@@ -48,6 +48,13 @@ scripts see (each is described below):
   from a dump keeps the audience it had, so give the job `--audience`
   (the action's `audience`) as the rule names it, or make the rule
   again without one, which then takes `console_url` (set it first).
+- What cannot be undone is asked first and needs the right to destroy: a
+  script that deletes a repository, a user, a team, a key or a file's
+  version, rejects a held upload or keeps fewer versions sends the call
+  again with `?confirm=<id>` (the CLI takes `-y`), with a token made
+  with `--destroy`; deleting a file's version is its repository's
+  admins', no longer its writers'. `pkgpod admin password` is `pkgpod
+  admin reset-password`.
 - Behind a reverse proxy, set `trusted_proxies`: password logins lock
   for 15 minutes after more than ten failures in a row, by user alone
   where the setting does not say who the client is.
@@ -517,8 +524,8 @@ such a user's password sent with HTTP Basic, to the API or to a
 client's repository, is refused (401 `token_required`): clients use a
 token;
 a password a server admin sets (`user set --password`, `admin
-password`) deletes the user's tokens unless `--keep-tokens`, one the
-user changes only with `--revoke-tokens`; only a
+reset-password`) deletes the user's tokens unless `--keep-tokens`, one
+the user changes only with `--revoke-tokens`; only a
 token without limits manages its user's tokens; `token create` names
 only repositories its user may read (another name is a 404, as one
 that is not there) and takes `--expires-days` from 1 to 36500 (left
@@ -565,6 +572,65 @@ for each of the first ten, then with its count at most every ten
 seconds. The API refuses writes
 a browser sends from another site (by `Origin` and `Sec-Fetch-Site`),
 as the serving listeners do.
+
+Sign-in: two-step sign-in, with an authenticator app (a QR code at the
+console, or through the API) or a security key (which needs
+`console_url`), and ten recovery codes shown once; after the password
+the console asks for it at `/login/second`, and `pkgpod login -u` for
+the app's code (`PKGPOD_OTP` with `--password-stdin`), while `pkgpod
+login` without `-u` saves a token pasted from the console. `two_factor`
+(`off`, `admins` or `everyone`) makes those it names turn it on before
+their password does anything else; `GET
+/api/v1/settings/two-factor-preview` and `pkgpod settings --two-factor`
+say whom. A server admin turns a user's off (`pkgpod user reset-2fa`, or
+on the server's machine `pkgpod admin reset-2fa`). Console sessions are
+listed and ended (`/api/v1/me/sessions`; a server admin ends all of a
+user's). Sign-in integrations: OIDC, Google, GitHub, Gitea or Forgejo,
+and LDAP (`/api/v1/signin`, `pkgpod signin`, server admins), each secret
+sealed and never answered; the console's login page offers each, the
+flow bound to the browser by a cookie of its own, the account found by
+its link (never by e-mail) or made (`auto_signup`), its teams set by the
+integration's group rules. Linked accounts are listed and unlinked (My
+account, `/api/v1/me/identities`, `pkgpod user identities`). An LDAP
+integration checks passwords at the directory for the console and `POST
+/api/v1/login`, never for HTTP Basic (a token is asked for,
+`token_required`), and its users' passwords stay the directory's.
+`pkgpod admin reset-password` lifts the user's login locks too, and the
+first admin's `admin-password` file goes when that password changes.
+
+Tokens: a master token (`token create --master`) hands out read tokens
+for hosts (`token host HOST`, `--apt-auth REPO_URL`), listed under it
+with each host's last use and address, and deleted with it; a device
+logs in by a code someone approves at `<console_url>/device` (`pkgpod
+login --device`; setting `device_login`, off by default); a token
+records the address it was last used from; ending tokens are warned of
+on the console's home page, in `GET /api/v1/me`, by the CLI and by
+webhook event `token`, 14, 7 and 1 days before; `token_idle_days` has
+the daily cleanup revoke tokens unused that long (`pkgpod settings
+--token-idle-days` says which first). `pkgpod access review [REPO]`
+lists grants, team members, tokens, trust rules and hooks with their
+last use, flagged when never used, unused for 90 days, without expiry or
+an admin without two-step sign-in; `pkgpod user offboard USER` disables
+a leaver, ends their sessions, revokes their tokens, unlinks their
+accounts and takes the team places sign-in integrations gave, and names
+the trust rules acting as them and the repositories they alone
+administer.
+
+Quotas and what cannot be undone: a repository's `quota_mib` and
+`quota_refuse` (server admins), and `quota_default_mib` for new hosted
+ones; what a repository holds is measured after commits (at most every
+ten minutes), warned of at 90% and past it (webhook event `quota`), and
+refused past it with 507 `quota_exceeded`, before the body (`pkgpod repo
+usage`, `GET /api/v1/repos/{repo}/usage`, metric `pkgpod_repo_bytes`).
+Deleting a repository, a user, a team, a key, a file's version or a
+sign-in integration with linked accounts, rejecting a held upload, and a
+change that loses something answer 428 `confirm_required` with what goes
+and an id, done by the same call with `?confirm=<id>` within ten minutes
+(the CLI shows it and asks unless `-y`; the console's dialog lists it).
+Doing it needs the right to destroy: a server admin, or one whose admin
+grant may (`grant set ... --no-destroy` gives one that may not, and one
+who may not destroy is refused a grant that may); through a token, one
+made with it (`login --destroy`, a day; `token create --destroy`).
 
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
