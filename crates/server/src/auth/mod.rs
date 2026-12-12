@@ -2176,11 +2176,12 @@ impl Auth {
         self.grant_with(repo, subject, role, true)
     }
 
-    /// [`Auth::grant`], an admin grant that may destroy or not (other
-    /// roles never do), in the same write.
+    /// [`Auth::grant`], an admin grant that may destroy or not, in the
+    /// same write (the flag means nothing on another role's: kept at
+    /// its default).
     pub fn grant_with(&self, repo: &str, subject: &str, role: Role, destroy: bool) -> Result<()> {
         let (u, t) = self.subject_ids(subject)?;
-        let destroy = role == Role::Admin && destroy;
+        let destroy = role != Role::Admin || destroy;
         self.db.write(|tx| {
             let id = grant_repo(tx, repo)?;
             tx.execute(
