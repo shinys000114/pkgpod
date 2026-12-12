@@ -87,7 +87,10 @@ fn badges_view(
         let mut q: Vec<String> = Vec::new();
         if *kind == "version" {
             match &package {
-                Some(p) => q.push(format!("package={}", crate::serving::percent_encode(p))),
+                Some(p) => q.push(format!(
+                    "package={}",
+                    crate::serving::percent_encode(p).replace('+', "%2B")
+                )),
                 None => continue,
             }
         }
