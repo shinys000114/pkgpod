@@ -73,7 +73,9 @@ pub enum Error {
     /// A right password of a user who signs in in two steps (or must
     /// turn that on first), given where only one is asked (HTTP Basic):
     /// a 401, code `token_required`.
-    #[error("This account uses two-step sign-in: use a token instead of the password.")]
+    #[error(
+        "This account signs in in two steps or at a directory: use a token instead of the password."
+    )]
     TokenRequired,
     /// A second step missing or wrong: a 401, code `second_factor`,
     /// answered as a wrong password is ([`auth::lockout::after_delay`]).

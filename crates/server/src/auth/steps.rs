@@ -822,7 +822,7 @@ mod tests {
             );
             assert_eq!(
                 v["error"],
-                "This account uses two-step sign-in: use a token instead of the password."
+                "This account signs in in two steps or at a directory: use a token instead of the password."
             );
             assert!(h.contains_key(header::WWW_AUTHENTICATE));
             let (st, _, me) = send(&r, "GET", "/api/v1/me", Value::Null, None, Some(&token)).await;

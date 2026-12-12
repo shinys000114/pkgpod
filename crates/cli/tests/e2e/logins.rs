@@ -350,7 +350,7 @@ fn logins_two_step_basic_and_the_login_api() {
         ),
     );
     let me = format!("{}/api/v1/me", s.api);
-    let said = "This account uses two-step sign-in: use a token instead of the password.";
+    let said = "This account signs in in two steps or at a directory: use a token instead of the password.";
     for url in [me.clone(), s.url("/f/a.txt")] {
         let (st, _, body) = get_as(&url, "dev", "dev-password", None);
         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);

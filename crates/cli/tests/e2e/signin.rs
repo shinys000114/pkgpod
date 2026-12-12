@@ -869,7 +869,7 @@ fn signin_ldap_passwords() {
 
     // Basic of an LDAP user: a token is asked for, the directory not.
     let n = binds();
-    let said = "This account uses two-step sign-in: use a token instead of the password.";
+    let said = "This account signs in in two steps or at a directory: use a token instead of the password.";
     for at in [me.clone(), s.url("/web/a.txt")] {
         let (st, body) = basic(&at, "alice", "hello123");
         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -898,6 +898,22 @@ fn signin_ldap_passwords() {
     assert!(v["token"].is_string(), "{v}");
     assert_eq!(binds(), n + 1);
     assert_eq!(login("alice", "bob12345").0, 401);
+
+    // Its password stays the directory's: none is set here.
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/me/password", s.api))
+        .bearer_auth(v["token"].as_str().unwrap())
+        .json(&json!({"old": "hello123", "new": "a-local-password"}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    assert_eq!(
+        rows(
+            &s,
+            "SELECT password IS NULL FROM users WHERE name = 'alice'"
+        ),
+        ["1"]
+    );
 
     // The policy asks a second step of whom it covers.
     s.cli(&["settings", "--two-factor", "everyone"]).unwrap();

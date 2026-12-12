@@ -1411,8 +1411,9 @@ across a restart; a server admin lifts it with `pkgpod admin unlock
 A user who signs in in two steps (an authenticator app or a security
 key turned on) gives the password and then the second step: a password
 sent with Basic to the API or a serving listener is refused, 401 with
-the code `token_required` (`This account uses two-step sign-in: use a
-token instead of the password.`), even a right one, and the user's
+the code `token_required` (`This account signs in in two steps or at a
+directory: use a token instead of the password.`), even a right one,
+and the user's
 tokens go on working. `POST /api/v1/login` with `{user, password,
 code}` gives a login token as `pkgpod login` does: `code` is the
 authenticator app's code or one of the user's recovery codes (each
@@ -1572,7 +1573,8 @@ name (`uid`), and its groups (`memberOf`, or a group search) go through
 the group rules as above. A password sent with Basic to the API or a
 serving listener never reaches the directory: an LDAP user's is refused
 with `token_required`, as a two-step user's is, and package clients use
-a token.
+a token. Its password stays the directory's: changing it here (`POST
+/api/v1/me/password`, My account, `pkgpod user passwd`) is refused.
 
 ### What cannot be undone
 

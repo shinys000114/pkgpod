@@ -3383,13 +3383,21 @@ pub(crate) async fn my_password(
     use crate::auth::lockout::Refused;
     let user = app.require_user(&c)?.clone();
     let name = user.name.clone();
-    let (has, two_step) = blocking(&app, move |app| {
+    let (has, two_step, ldap) = blocking(&app, move |app| {
         Ok((
             app.auth.has_password(user.id)?,
             app.auth.two_step_on(user.id)?,
+            crate::auth::ldap::method(&app.auth, &user) == "ldap",
         ))
     })
     .await?;
+    // A directory's user keeps its password there: one set here would
+    // sign in without the directory from then on.
+    if ldap {
+        return Err(Error::Forbidden(
+            "this account's password is its directory's (LDAP): change it there".into(),
+        ));
+    }
     // A token and the password are not the second step: a user who
     // signs in in two steps changes it from a session that took both.
     if two_step && c.scope.is_some() {
