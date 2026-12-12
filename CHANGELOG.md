@@ -618,9 +618,11 @@ the daily cleanup revoke tokens unused that long (`pkgpod settings
 lists grants, team members, tokens, trust rules and hooks with their
 last use, flagged when never used, unused for 90 days, without expiry or
 an admin without two-step sign-in; `pkgpod user offboard USER` disables
-a leaver, ends their sessions, revokes their tokens, unlinks their
-accounts and takes the team places sign-in integrations gave, and names
-the trust rules acting as them and the repositories they alone
+a leaver, ends their sessions, device logins and sign-ins under way,
+revokes their tokens, keeps their linked accounts while they are locked
+out (so no sign-in service makes a new account of one; letting them back
+in unlinks them) and takes the team places sign-in integrations gave,
+and names the trust rules acting as them and the repositories they alone
 administer.
 
 Quotas and what cannot be undone: a repository's `quota_mib` and
@@ -666,6 +668,28 @@ repository shows its usage against its quota, warned of on the home page
 from 90%. The sign-in and tokens guide is docs/usage/sign-in.md; the
 operator's sign-in setup, Cloudflare in front included, is in
 docs/operations.md.
+
+Sign-in held against guessing and misuse: the code an authenticator app
+shows while it is set up belongs to the browser session that began it,
+for ten minutes, and a new password drops it; adding another step (an
+app or a key) asks for one you have now (`POST /api/v1/me/totp` and
+`/api/v1/me/keys/options` take it); wrong codes count per user from
+every address as well as per address, so more than ten lock that user's
+code step wherever it is asked (`pkgpod admin unlock` lifts it in the
+running server), and a typed name no user may have touches no one's
+counts; `POST /api/v1/me/password` with a token is refused for a user
+the policy asks to turn two-step on first. A directory name typed in
+another case or with spaces counts against the user it reaches, and a
+refused directory sign-in takes as long as any wrong password. An
+integration with no group rules left takes people out of the places its
+rules gave at their next sign-in; changing its issuer, GitHub Enterprise
+address or directory url takes its secret again (its linked accounts
+stay linked); its flow cookie is `__Host-pkgpod_sso`; sign-ins under way
+are capped at 50 and device logins at 20 per client address where the
+address is known. Deleting a user names the trust rules acting as them,
+and deleting a team the group rules that put people in it. The access
+review shows where tokens were last used from to server admins only, and
+unlinking an account through a token needs an admin token.
 
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
