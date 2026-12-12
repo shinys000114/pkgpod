@@ -8,6 +8,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod client;
 mod cmd;
+// Lane d (P10b).
+mod confirm;
 mod doctor;
 mod settings;
 mod term;
@@ -188,6 +190,9 @@ pub(crate) enum Cmd {
         /// DeleteObjectVersion. Its blob goes at the next gc.
         #[arg(long, value_name = "N")]
         rm: Option<u64>,
+        // Lane d (P10b): --rm without asking.
+        #[command(flatten)]
+        yes: cmd::Yes,
     },
     /// What changed between two versions (to: the current one).
     Diff {

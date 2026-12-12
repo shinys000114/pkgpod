@@ -1439,8 +1439,12 @@ pub(crate) async fn settings_save(
     // group's order), send only what they change, marked `_sparse`: what
     // they do not send is kept, a switch not sent too.
     let sparse = form_get(&form, "_sparse") == "1";
+    // Lane d (P10b): the form as sent, to send again confirmed.
+    let confirm = super::confirm::id_of(&form);
+    let sent = super::confirm::without(form);
     // publish_rules is typed as patterns.
-    let form: Vec<(String, String)> = form
+    let form: Vec<(String, String)> = sent
+        .clone()
         .into_iter()
         .map(|(k, v)| match k.as_str() {
             "publish_rules" => {
@@ -1467,6 +1471,7 @@ pub(crate) async fn settings_save(
         State(app.clone()),
         v.who(),
         Path(repo.clone()),
+        Query(crate::destroy::ConfirmQ { confirm }),
         Json(api::PatchReq {
             settings,
             trust_address: false,
@@ -1475,6 +1480,15 @@ pub(crate) async fn settings_save(
     )
     .await
     {
+        // Lane d (P10b): what keeping fewer loses, and the button that
+        // saves it so.
+        Err(e @ Error::ConfirmRequired { .. }) if form_get(&sent, "_sparse") == "1" => {
+            super::confirm::or_err_form(e, "set-form", "Save changes")
+        }
+        Err(e @ Error::ConfirmRequired { .. }) => {
+            let at = format!("/c/r/{}/settings", crate::serving::percent_encode(&repo));
+            super::confirm::or_err(e, &at, &sent, "Save")
+        }
         // A new version only when what is published changed. Saved: the
         // form's changes are sent no more, and the page's head (its
         // description, who can read it) is drawn again.
@@ -1576,7 +1590,10 @@ pub(crate) async fn repo_delete(
     let q = api::DeleteQ {
         remove_tree: (form_get(&form, "remove_tree") == "on").then(|| "1".into()),
         release: None,
+        confirm: super::confirm::id_of(&form),
     };
+    let at = format!("/c/r/{}/delete", crate::serving::percent_encode(&repo));
+    let label = format!("Delete {repo}");
     match api::repo_delete(State(app), v.who(), Path(repo), Query(q)).await {
         Ok(_) => {
             let mut r = msg(true, "deleted");
@@ -1584,7 +1601,8 @@ pub(crate) async fn repo_delete(
                 .insert("HX-Redirect", HeaderValue::from_static("/repos"));
             r
         }
-        Err(e) => err_part(e),
+        // Lane d (P10b): what it loses, and the button that deletes it.
+        Err(e) => super::confirm::or_err(e, &at, &form, &label),
     }
 }
 
@@ -1651,6 +1669,7 @@ mod tests {
                 State(app.clone()),
                 Who(caller),
                 Path(repo.to_string()),
+                Query(Default::default()),
                 Json(api::PatchReq {
                     settings: json!({"layout": {}}),
                     trust_address: false,

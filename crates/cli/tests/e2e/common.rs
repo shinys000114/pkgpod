@@ -2069,3 +2069,55 @@ pub(crate) fn without_id(body: &str) -> String {
         _ => body.to_string(),
     }
 }
+
+// == lane d (P10b): calls that cannot be undone ==
+
+/// The confirm id a 428 (code confirm_required) answer `v` gives, if it
+/// is one.
+pub(crate) fn confirm_id(st: u16, v: &Value) -> Option<String> {
+    (st == 428 && v["code"] == "confirm_required")
+        .then(|| v["confirm"].as_str().expect("a confirm id").to_string())
+}
+
+/// `path` with `?confirm=<id>` (or `&confirm=`).
+pub(crate) fn with_confirm(path: &str, id: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}confirm={id}")
+}
+
+/// [`call`] of a route that destroys: asked first (428), then the same
+/// call with its confirm id; the second answer.
+pub(crate) fn call_confirmed(
+    s: &Server,
+    m: reqwest::Method,
+    path: &str,
+    who: As,
+    body: Value,
+) -> (u16, Value, reqwest::header::HeaderMap) {
+    let (st, v, h) = call(s, m.clone(), path, who, body.clone());
+    match confirm_id(st, &v) {
+        Some(id) => call(s, m, &with_confirm(path, &id), who, body),
+        None => (st, v, h),
+    }
+}
+
+/// The confirm id a console form's answer `body` offers (the panel of
+/// what a change that cannot be undone loses), if it does.
+pub(crate) fn console_confirm_id(body: &str) -> Option<String> {
+    let id = body.split("data-confirm=\"").nth(1)?.split('"').next()?;
+    Some(id.to_string())
+}
+
+impl Console<'_> {
+    /// [`Console::send`] of a change that cannot be undone: where the
+    /// answer asks first, the form again with its confirm id.
+    pub(crate) fn send_confirmed(&self, path: &str, form: &[(&str, &str)]) -> String {
+        let said = self.send(path, form);
+        let Some(id) = console_confirm_id(&said) else {
+            return said;
+        };
+        let mut again = form.to_vec();
+        again.push(("confirm_id", &id));
+        self.send(path, &again)
+    }
+}

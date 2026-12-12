@@ -295,6 +295,32 @@ impl Client {
         }
     }
 
+    // == lane d (P10b): a call that cannot be undone ==
+    /// [`Client::send`], where the server asks first (428, code
+    /// confirm_required): Ok(Err(its answer)), with what the call would
+    /// lose and the id that does it ([`crate::confirm`]).
+    pub fn send_or_ask(
+        &self,
+        m: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Result<Value, Value>, CliError> {
+        let r = self.sent(|| {
+            let b = self.req(m.clone(), path);
+            Ok(if body.is_null() { b } else { b.json(body) })
+        })?;
+        match r {
+            Ok(r) if r.status().as_u16() == 428 => {
+                let text = r.text().map_err(|e| CliError::other(chain(&e)))?;
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(v) if v["code"] == "confirm_required" => Ok(Err(v)),
+                    _ => Err(CliError::other(format!("{}: 428 {text}", self.base))),
+                }
+            }
+            r => self.finish(r).map(Ok),
+        }
+    }
+
     /// That `repo` is there and may be uploaded to, asked before an
     /// upload: a server that refuses one answers before it reads the
     /// body and closes the connection, and its answer is then mostly lost

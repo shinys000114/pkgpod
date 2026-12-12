@@ -574,7 +574,7 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     // The label's version still lists the old key, which signed it,
     // after the rotation and once that key is deleted.
     assert_eq!(tf_label(), labelled);
-    s.cli(&["key", "delete", "main"]).unwrap();
+    s.cli(&["key", "delete", "main", "-y"]).unwrap();
     assert_eq!(tf_label(), labelled);
     assert_eq!(tf(), alone);
 }

@@ -1,0 +1,8 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane d (P10b): what a change that cannot be undone loses, and the button that does it. #}
+<div class="callout warn confirm-loss" role="alert" data-confirm="{{ id }}">
+<p><b>{{ said }}</b></p>
+{% if !names.is_empty() %}<ul>{% for n in names %}<li>{{ n }}</li>{% endfor %}{% if more > 0 %}<li>and {{ more }} more</li>{% endif %}</ul>{% endif %}
+<p>This cannot be undone.</p>
+<p>{% if form.is_empty() %}<button class="btn small danger" type="button" hx-post="{{ path }}" hx-vals="{{ vals }}" hx-target="closest .confirm-loss" hx-swap="outerHTML">{{ label }}</button>{% else %}<button class="btn small danger" type="submit" form="{{ form }}" name="confirm_id" value="{{ id }}" data-dirty="1">{{ label }}</button>{% endif %}</p>
+</div>

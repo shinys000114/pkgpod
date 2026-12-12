@@ -224,7 +224,7 @@ fn cleanup_rules_with_apt() {
     removed(&s.json(&["cleanup", "ppa", "-y"]), "2.0", "not downloaded");
     assert_eq!(packages("noble"), ["3.0"]);
     // Counting kept for fewer days than the rule: it waits.
-    s.pkgpod("settings --downloads-days 20");
+    s.pkgpod("settings --downloads-days 20 -y");
     let p = s.json(&["cleanup", "ppa"]);
     let note = p["notes"][0].as_str().unwrap();
     assert!(note.contains("kept 20 days"), "{p}");
@@ -803,7 +803,7 @@ fn jobs_d9_keyasc_follows_a_key_imported_again() {
         .arg(home.path())
         .args(["--kill", "all"])
         .status();
-    s.cli(&["key", "import", "main", secret, "--replace"])
+    s.cli(&["key", "import", "main", secret, "--replace", "-y"])
         .unwrap();
     let new = s.cli(&["key", "public", "main"]).unwrap();
     assert_ne!(new.trim(), old.trim());
@@ -2401,7 +2401,7 @@ fn job_logs_are_pruned_and_backed_up() {
     assert_eq!(count(), 13, "only the orphan went");
     // Old: all but the newest ten go, logs too.
     sql(&s, "UPDATE jobs SET finished = finished - 100 * 86400");
-    let out = s.pkgpod("settings --jobs-days 30");
+    let out = s.pkgpod("settings --jobs-days 30 -y");
     assert!(out.contains("jobs_days = 30"), "{out}");
     let out = s.pkgpod("cleanup");
     let ok = out.contains("(job logs): applied 3 jobs older than 30 days");

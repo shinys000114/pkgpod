@@ -171,7 +171,10 @@ fn a_secret_holds_an_upload_for_review() {
         .parse()
         .unwrap();
     // Rejected: gone, never published; why kept in the audit log.
-    let out = cli_ok(&s, &format!("held reject acme {id2} --reason looked-bad"));
+    let out = cli_ok(
+        &s,
+        &format!("held reject acme {id2} --reason looked-bad -y"),
+    );
     assert!(out.contains("rejected"), "{out}");
     let rows = audited_rows(&s, "acme", "held reject");
     assert!(rows[0].contains("because: looked-bad"), "{rows:?}");
@@ -458,7 +461,7 @@ fn hooks_decide_what_is_published() {
         .map(|r| r["hook"].as_str().unwrap())
         .collect();
     assert!(hooks.contains(&"q") && hooks.contains(&"web"), "{h}");
-    cli_ok(&s, &format!("held reject acme {id}"));
+    cli_ok(&s, &format!("held reject acme {id} -y"));
     assert_eq!(get(&at, None).0, 404);
     // Without a console_url an HTTP hook fails, and says why; it is not
     // tested either.
@@ -487,7 +490,7 @@ fn hooks_decide_what_is_published() {
     assert_eq!(got.lock().unwrap().len(), 1, "not posted");
     let e = cli_fails(&s, "hooks test web");
     assert!(e.contains("console_url"), "{e}");
-    cli_ok(&s, &format!("held reject acme {id}"));
+    cli_ok(&s, &format!("held reject acme {id} -y"));
 
     let out = cli_ok(&s, "hooks list");
     assert!(out.contains("web") && out.contains("acme"), "{out}");
@@ -652,7 +655,7 @@ fn held_release_through_a_group_is_guarded_again() {
     let why = "group xg has this name from another of its members";
     assert!(v.to_string().contains(why), "{v}");
     assert_eq!(held_id(&s, "xd"), id);
-    cli_ok(&s, &format!("held reject xd {id}"));
+    cli_ok(&s, &format!("held reject xd {id} -y"));
     // A name no other member has: released through the group's guard.
     let (st, body) = publish("xg", "acme");
     assert_eq!(st, 202, "{body}");
@@ -747,12 +750,11 @@ fn held_uploads_are_checked_as_their_uploaders() {
     );
     assert_eq!(held_id(&s, "js"), id);
     assert!(audited_rows(&s, "js", "held release").is_empty());
-    let (st, v) = api(
-        &s,
-        M::POST,
-        &format!("/api/v1/repos/js/held/{id}/reject"),
-        None,
-    );
+    let at = format!("/api/v1/repos/js/held/{id}/reject");
+    let (st, v) = api(&s, M::POST, &at, None);
+    // Lane d (P10b): asked first; the same call with its id does it.
+    let asked = confirm_id(st, &v).unwrap_or_else(|| panic!("{st} {v}"));
+    let (st, v) = api(&s, M::POST, &with_confirm(&at, &asked), None);
     assert_eq!(st, 200, "{v}");
     let rejected = audited_rows(&s, "js", "held reject");
     let said = format!("held change {id} of admin: publish hello@1.0.0 (latest)");

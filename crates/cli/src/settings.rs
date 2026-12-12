@@ -9,7 +9,11 @@ use serde_json::{Map, Value, json};
 
 /// The settings named on the command line, each with its value as the
 /// API takes it.
-pub(crate) struct SettingsArgs(pub(crate) Vec<(&'static Setting, Value)>);
+pub(crate) struct SettingsArgs(
+    pub(crate) Vec<(&'static Setting, Value)>,
+    /// Lane d (P10b): --yes, fewer days kept without asking.
+    pub(crate) bool,
+);
 
 impl SettingsArgs {
     /// The API's body that sets them.
@@ -31,6 +35,14 @@ fn flag(name: &str) -> &'static str {
 
 impl Args for SettingsArgs {
     fn augment_args(cmd: Command) -> Command {
+        // Lane d (P10b).
+        let cmd = cmd.arg(
+            Arg::new("yes")
+                .long("yes")
+                .short('y')
+                .action(clap::ArgAction::SetTrue)
+                .help("Keep fewer days of records without asking (what goes is shown)."),
+        );
         api().fold(cmd, |cmd, s| {
             let a = Arg::new(s.name).long(flag(s.name));
             let a = match s.kind {
@@ -79,7 +91,7 @@ impl FromArgMatches for SettingsArgs {
                 out.push((s, v));
             }
         }
-        Ok(SettingsArgs(out))
+        Ok(SettingsArgs(out, m.get_flag("yes")))
     }
 
     fn update_from_arg_matches(&mut self, m: &ArgMatches) -> Result<(), clap::Error> {

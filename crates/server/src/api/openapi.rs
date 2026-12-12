@@ -120,7 +120,7 @@ fn schemas() -> Value {
                     (
                         "code",
                         text(
-                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; quota_exceeded (507, class permanent): new bytes past a repository's quota that refuses them, which removing what it no longer needs and measuring it again (POST usage/measure) makes room for; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
+                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; quota_exceeded (507, class permanent): new bytes past a repository's quota that refuses them, which removing what it no longer needs and measuring it again (POST usage/measure) makes room for; confirm_required (428): a call that cannot be undone, answered with what it would lose (loss) and an id (confirm) the same call takes as ?confirm= within 10 minutes; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
                         ),
                     ),
                     (
@@ -3603,6 +3603,56 @@ fn lane_c_host_token_create() -> Value {
     )
 }
 
+/// Lane d (P10b): a route that destroys ([`crate::classes`]: of class
+/// Destroy, or in `DESTROYS_WHEN` where its body would) takes `confirm`
+/// and first answers 428.
+fn lane_d_confirm(method: &str, path: &str, v: &mut Value) {
+    let m = method.to_ascii_uppercase();
+    let when = crate::classes::DESTROYS_WHEN
+        .iter()
+        .find(|(dm, dp, _)| *dm == m && *dp == path)
+        .map(|(_, _, when)| *when);
+    let destroys = crate::classes::API
+        .iter()
+        .any(|(am, ap, c)| *am == m && *ap == path && *c == crate::classes::Class::Destroy);
+    if !destroys && when.is_none() {
+        return;
+    }
+    let first = match when {
+        Some(w) => format!("Where it destroys ({w}), the first call"),
+        None => "The first call".to_string(),
+    };
+    let desc = format!(
+        "{first} answers 428 (code confirm_required) with what it would lose and an id: the same call with ?confirm=<id>, by the same caller within 10 minutes, does it."
+    );
+    if !v["parameters"].is_array() {
+        v["parameters"] = json!([]);
+    }
+    v["parameters"]
+        .as_array_mut()
+        .expect("parameters")
+        .push(json!({
+            "name": "confirm", "in": "query", "description": desc, "schema": string()
+        }));
+    let loss = object(
+        "The Error envelope, with what the call would lose.",
+        vec![
+            ("error", text("What it would lose, and how to do it.")),
+            ("code", text("confirm_required")),
+            ("class", text("validation")),
+            ("id", text("This answer's id.")),
+            (
+                "loss",
+                json!({"type": "object", "description": "What it would lose: names, its parts in words; and what each kind counts (versions, files, bytes, held; grants, tokens, teams, members; repos that sign with a key; settings with fewer days; quota: what a quota that starts refusing refuses)."}),
+            ),
+            ("confirm", text("The id the same call takes as ?confirm=.")),
+        ],
+        &["error", "code", "loss", "confirm"],
+    );
+    v["responses"]["428"] =
+        json!({"description": desc, "content": {"application/json": {"schema": loss}}});
+}
+
 /// What a repository holds and its quota (lane d).
 fn lane_d_usage() -> Value {
     object(
@@ -3997,6 +4047,8 @@ pub fn document() -> Value {
             v["parameters"] = json!(params);
         }
         v["responses"]["default"] = json!({"$ref": "#/components/responses/Error"});
+        // Lane d (P10b).
+        lane_d_confirm(o.method, o.path, &mut v);
         let e = paths.entry(o.path.to_string()).or_insert_with(|| json!({}));
         e[o.method] = v;
     }
@@ -4015,7 +4067,7 @@ pub fn document() -> Value {
             },
             "responses": {
                 "Error": {
-                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate; a change without credentials before its body is read), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 408 a body read before the caller is known not sent whole within 10 seconds (code timeout), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 503 unavailable (code unavailable: the server is busy, past its limit of requests at once, with Retry-After: 1, or a repository's storage is offline), 507 no room. Every one is the Error envelope.",
+                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate; a change without credentials before its body is read), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 408 a body read before the caller is known not sent whole within 10 seconds (code timeout), 409 conflict, 413 a body too large, 415 a body that is not JSON, 428 a call that cannot be undone sent without its confirm id (code confirm_required), 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 503 unavailable (code unavailable: the server is busy, past its limit of requests at once, with Retry-After: 1, or a repository's storage is offline), 507 no room. Every one is the Error envelope.",
                     "content": {
                         "application/json": {"schema": sref("Error")}
                     }

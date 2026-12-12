@@ -263,8 +263,16 @@ fn galaxy_import_of_a_rejected_upload_fails() {
     let id = crate::held::held_id(&s, "ans");
     assert!(task.ends_with(&format!("-{id}/")), "{task}");
     assert_eq!(read(&task, Who::Bearer(&tok))["state"], "held");
-    s.cli(&["held", "reject", "ans", &id, "--reason", "holds a key"])
-        .unwrap();
+    s.cli(&[
+        "held",
+        "reject",
+        "ans",
+        &id,
+        "--reason",
+        "holds a key",
+        "-y",
+    ])
+    .unwrap();
     let t = read(&task, Who::Bearer(&tok));
     assert_eq!(
         (&t["state"], &t["error"]["code"]),
@@ -350,8 +358,16 @@ fn galaxy_task_of_a_held_import_survives_a_dump() {
         serde_json::from_str::<Value>(&r.body).unwrap()
     };
     assert_eq!(read()["state"], "held");
-    s.cli(&["held", "reject", "ans", &id, "--reason", "holds a key"])
-        .unwrap();
+    s.cli(&[
+        "held",
+        "reject",
+        "ans",
+        &id,
+        "--reason",
+        "holds a key",
+        "-y",
+    ])
+    .unwrap();
     let t = read();
     assert_eq!(
         (&t["state"], &t["error"]["code"]),

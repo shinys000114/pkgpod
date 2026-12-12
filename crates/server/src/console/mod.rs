@@ -34,6 +34,8 @@ mod activity_page;
 mod attention;
 // Lane c (P10b): a device's login approved.
 mod device;
+// Lane d (P10b).
+mod confirm;
 mod forms;
 mod held;
 mod home;

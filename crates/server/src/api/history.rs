@@ -76,6 +76,9 @@ pub(crate) struct DeleteQ {
     pub(crate) path: String,
     #[serde(default)]
     pub(crate) version: String,
+    /// Lane d (P10b): the id the first call answered ([`crate::destroy`]).
+    #[serde(default)]
+    pub(crate) confirm: Option<String>,
 }
 
 /// Deletes version `?version=` (its number) of the file at `?path=`, as
@@ -109,6 +112,19 @@ pub(crate) async fn history_delete(
                     q.version
                 ))
             })?;
+        // Lane d (P10b): what it loses, asked first.
+        let call = crate::destroy::call(
+            "DELETE",
+            &format!("/api/v1/repos/{repo}/history"),
+            &json!({"path": path, "version": seq}),
+        );
+        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
+            let l = app.engine.loss_of_file_version(&r, path, seq)?;
+            Ok(Some(crate::destroy::engine_loss(
+                &format!("Deleting {path} version {seq}"),
+                &l,
+            )))
+        })?;
         let v = app.engine.delete_file_version(&r, path, seq)?;
         app.auth.audit(
             c.name(),

@@ -121,11 +121,18 @@ fn console_held_uploads_are_reviewed_by_admins() {
     assert_eq!(get(&s.url("/acme/hello/1.0.0/hello.txt"), None).0, 200);
 
     // Reject…, with why.
-    let r = lead
-        .post(&format!("/c/r/acme/held/{}/reject", ids[1]))
-        .form(&[("reason", "not ours")])
-        .send()
-        .unwrap();
+    let reject = |form: &[(&str, &str)]| {
+        lead.post(&format!("/c/r/acme/held/{}/reject", ids[1]))
+            .form(form)
+            .send()
+            .unwrap()
+    };
+    // Lane d (P10b): what goes, asked first in the dialog; the same form
+    // with its confirm id rejects it.
+    let asked = reject(&[("reason", "not ours")]).text().unwrap();
+    assert!(asked.contains("hello.txt 2.0.0"), "{asked}");
+    let id = console_confirm_id(&asked).unwrap_or_else(|| panic!("{asked}"));
+    let r = reject(&[("reason", "not ours"), ("confirm_id", &id)]);
     assert_eq!(r.headers()["hx-redirect"], "/r/acme?tab=held");
     let toast = r.headers()["hx-trigger"].to_str().unwrap().to_string();
     assert!(toast.contains("Rejected hello.txt 2.0.0."), "{toast}");

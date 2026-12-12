@@ -255,6 +255,56 @@ pub fn below_usage(app: &App, r0: &RepoInfo, r: &RepoInfo) -> Option<String> {
     })
 }
 
+/// Lane d (P10b): what changing `r0`'s settings by `patch` (to those of
+/// `after`) loses or starts refusing, as [`crate::destroy`] asks it:
+/// versions and files' versions kept no more, and a quota that starts
+/// refusing (or refuses at less) though the repository holds more.
+pub fn patch_loss(
+    app: &App,
+    r0: &RepoInfo,
+    after: &RepoInfo,
+    patch: &Value,
+) -> Result<Option<(String, Value)>> {
+    let l = app.engine.loss_of_settings(r0, patch)?;
+    let refused = rollout(app, r0, after);
+    if l == pkgpod_engine::loss::Loss::default() && refused.is_none() {
+        return Ok(None);
+    }
+    let mut v = json!(l);
+    let mut said = Vec::new();
+    if l != pkgpod_engine::loss::Loss::default() {
+        said.push(crate::destroy::engine_loss("This change", &l).0);
+    }
+    if let Some(r) = &refused {
+        said.push(format!("{r}."));
+        v["quota"] = json!(r);
+        if let Some(n) = v["names"].as_array_mut() {
+            n.insert(0, json!(r));
+        }
+    }
+    Ok(Some((said.join(" "), v)))
+}
+
+/// What a quota of `after` that refuses, where `r0`'s did not or
+/// allowed more, refuses at once: every upload that adds bytes, the
+/// repository holding more than it.
+fn rollout(app: &App, r0: &RepoInfo, after: &RepoInfo) -> Option<String> {
+    let quota = quota_of(after).filter(|_| refuses(after))?;
+    let before = quota_of(r0).filter(|_| refuses(r0));
+    if before.is_some_and(|b| b <= quota) {
+        return None;
+    }
+    let used = app.engine.quota_used(r0).ok().flatten()?;
+    (used > quota).then(|| {
+        format!(
+            "{} holds {}, past a {} quota: every upload that adds bytes is refused until it holds less",
+            r0.name,
+            human(used),
+            human(quota)
+        )
+    })
+}
+
 /// Whether hosted repository `r` has a quota that refuses.
 pub fn refuses_any(r: &RepoInfo) -> bool {
     r.kind == Kind::Hosted && refuses(r)

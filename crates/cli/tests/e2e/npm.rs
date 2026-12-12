@@ -1330,7 +1330,7 @@ fn npm_publish_held_for_review() {
         &["publish"],
     ));
     let id = crate::held::held_id(&s, "js");
-    s.cli(&["held", "reject", "js", &id]).unwrap();
+    s.cli(&["held", "reject", "js", &id, "-y"]).unwrap();
     let app = fresh(&s, "app3");
     let install = ["install", "--no-audit", "--no-fund", "hello-pkg@1.1.0"];
     assert!(!npm(&home, &app, &install).0);

@@ -10,7 +10,7 @@
       <input class="in" type="password" name="password" required minlength="8" placeholder="new password" aria-label="New password" autocomplete="new-password"><button class="btn small" type="submit">Reset password</button></form></details></span><span></span></li>
   <li><span>Signing in</span><span class="d">{% if disabled %}Locked out.{% else %}Can sign in.{% endif %}</span>{% if disabled %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"disabled": "false"}' hx-target="#who-result">Let back in</button>{% else %}<button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"disabled": "true"}' hx-target="#who-result" hx-confirm="Lock {{ name }} out? They are signed out and cannot sign in, nor use their tokens, until let back in.">Lock out…</button>{% endif %}</li>
   <li><span>Server admin</span><span class="d">{% if user_admin %}Can do everything.{% else %}No.{% endif %}</span>{% if user_admin %}<button class="link quiet" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"admin": "false"}' hx-target="#who-result" hx-confirm="Remove server admin from {{ name }}? They keep what they are given on each repository.">Remove…</button>{% else %}<button class="btn small" type="button" hx-post="/c/users/{{ name|urlencode }}" hx-vals='{"admin": "true"}' hx-target="#who-result" hx-confirm="Make {{ name }} a server admin? They can then do everything.">Make server admin</button>{% endif %}</li>
-  <li><span>Delete</span><span class="d">Their tokens go too. What they did stays in the audit log.</span><button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}/delete" hx-target="#who-result" hx-confirm="Delete {{ name }} and their tokens?">Delete…</button></li>
+  <li><span>Delete</span><span class="d">Their tokens go too. What they did stays in the audit log.</span><button class="btn small danger" type="button" hx-post="/c/users/{{ name|urlencode }}/delete" hx-target="#who-result">Delete…</button></li>
 </ul>{% endif %}
 {% if kind == "user" && (!in_teams.is_empty() || !other_teams.is_empty()) %}<h3 class="sec">Teams</h3>
 <ul class="checks">
@@ -23,7 +23,7 @@
   {% else %}<li><span>No one yet</span><span class="d"></span><span></span></li>{% endfor %}
 </ul>
 <form class="bar" hx-post="/c/teams/{{ name|urlencode }}/members" hx-target="#who-result">{% if pick.is_empty() %}<input class="filter" name="user" placeholder="user name" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="User name">{% else %}<select class="filter" name="user" aria-label="Who">{% for u in pick %}<option>{{ u }}</option>{% endfor %}</select>{% endif %}<button class="btn small" type="submit">Add to {{ name }}</button></form>
-{% if admin %}<p><button class="btn small danger" type="button" hx-post="/c/teams/{{ name|urlencode }}/delete" hx-target="#who-result" hx-confirm="Delete the team {{ name }} and what it is given?">Delete the team…</button></p>{% endif %}
+{% if admin %}<p><button class="btn small danger" type="button" hx-post="/c/teams/{{ name|urlencode }}/delete" hx-target="#who-result">Delete the team…</button></p>{% endif %}
 {% endif %}
 {% if kind == "token" %}<p><button class="btn small danger" type="button" hx-post="/c/tokens/{{ token_id }}/delete" hx-target="#who-result" hx-confirm="Delete the token {{ name }}? Programs that use it are refused from now on.">Delete the token…</button></p>{% endif %}
 <h3 class="sec">In each repository</h3>

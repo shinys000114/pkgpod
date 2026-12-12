@@ -60,6 +60,11 @@ pub fn class_of(status: StatusCode) -> &'static str {
 /// logged at warn, not as the server's failure.
 pub const DISK_FULL: &str = "disk_full";
 
+/// Lane d (P10b): the code of a call that cannot be undone, made
+/// without its confirm id (a 428 with `loss` and `confirm`,
+/// [`crate::destroy`]).
+pub const CONFIRM_REQUIRED: &str = "confirm_required";
+
 /// The code of new bytes refused as they would take a repository past
 /// its quota (`quota_refuse`, [`crate::ops::quota`]): a 507 of class
 /// permanent, logged at warn as [`DISK_FULL`] is.
@@ -116,6 +121,36 @@ pub(crate) fn answer(
         tracing::info!("answered {} {code}, id {id}: {line}", status.as_u16());
     }
     made(status, code, error, field, &id)
+}
+
+/// [`answer`] with the fields of `extra` added to its envelope (a 428's
+/// `loss` and `confirm`).
+pub(crate) fn answer_with(
+    status: StatusCode,
+    code: &str,
+    error: &str,
+    logged: &str,
+    extra: serde_json::Value,
+) -> Response {
+    let id = pkgpod_base::random_hex(6);
+    tracing::info!(
+        "answered {} {code}, id {id}: {}",
+        status.as_u16(),
+        one_line(logged)
+    );
+    let mut body = json!({
+        "error": error,
+        "code": code,
+        "class": class_of_code(status, code),
+        "id": id,
+    });
+    if let (Some(b), serde_json::Value::Object(x)) = (body.as_object_mut(), extra) {
+        b.extend(x);
+    }
+    let mut r = (status, axum::Json(body)).into_response();
+    cache::set(r.headers_mut(), Class::Error, status);
+    r.extensions_mut().insert(Enveloped);
+    r
 }
 
 /// [`answer`] for a request shed under load (a 503 past the limit of

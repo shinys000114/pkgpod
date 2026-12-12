@@ -660,7 +660,7 @@ fn deb_key_rotation_signs_with_both_then_the_next() {
         let (ok, said) = apt_with(&s, &rings[0].0);
         assert!(!ok || said.contains("NO_PUBKEY"), "{said}");
     }
-    s.cli(&["key", "delete", "main"]).unwrap();
+    s.cli(&["key", "delete", "main", "-y"]).unwrap();
 }
 
 /// The version numbers of `repo`, newest first.

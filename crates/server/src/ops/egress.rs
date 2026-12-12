@@ -64,7 +64,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::Json;
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use pkgpod_base::addr::Host;
     use pkgpod_net::{Checked, Reach, Refused};
     use serde_json::{Value, json};
@@ -113,7 +113,13 @@ mod tests {
     }
 
     async fn patch(app: &Arc<App>, c: &Caller, req: Change) -> crate::Result<Json<Value>> {
-        api::settings_patch(State(app.clone()), Who(c.clone()), Json(req)).await
+        api::settings_patch(
+            State(app.clone()),
+            Who(c.clone()),
+            Query(Default::default()),
+            Json(req),
+        )
+        .await
     }
 
     /// New data fetches by no list and no proxy; what is stored is read
@@ -216,9 +222,9 @@ mod tests {
         assert!(Arc::ptr_eq(&app.egress_now().1, &e1));
 
         // Another setting leaves the Egress as it is.
-        let req = Change::of(json!({"jobs_days": 30})).unwrap();
+        let req = Change::of(json!({"jobs_days": 120})).unwrap();
         let Json(v) = patch(&app, &c, req).await.unwrap();
-        assert_eq!(v["jobs_days"], 30);
+        assert_eq!(v["jobs_days"], 120);
         assert_eq!(app.egress_now().0, g1);
 
         // Others may not.

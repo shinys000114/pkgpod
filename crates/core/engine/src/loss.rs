@@ -127,7 +127,8 @@ impl Engine {
     /// [`Engine::update_settings`] takes it) loses at once: the versions
     /// retention would let go with them and not now (lower `keep_versions`
     /// or `keep_days`; a mirror's `versions` turned off, which leaves it
-    /// without a current version), and the blobs only those name. The
+    /// without a current version), the files' versions a `file_history`
+    /// rule keeping fewer lets go, and the blobs only those name. The
     /// versions retention lets go now already are not counted: they go
     /// at the next commit or collection whatever is set. A patch the
     /// settings refuse is refused here too.
@@ -151,7 +152,9 @@ impl Engine {
             then.insert(c);
         }
         let lost: HashSet<i64> = then.difference(&before).copied().collect();
-        if lost.is_empty() {
+        // Lane d (P10b): the files' versions a rule keeping fewer lets go.
+        let trimmed = self.history_trimmed(r, &after)?;
+        if lost.is_empty() && trimmed.is_empty() {
             return Ok(Loss::default());
         }
         let (gone, kept): (Vec<_>, Vec<_>) = self
@@ -159,17 +162,29 @@ impl Engine {
             .into_iter()
             .filter(|v| lost.contains(&v.id) || !then.contains(&v.id))
             .partition(|v| lost.contains(&v.id));
-        let (mut keep, _) = self.blobs_held(r, &kept, None)?;
+        let dropped: HashSet<(&str, i64)> = trimmed
+            .iter()
+            .map(|(p, s, _, _)| (p.as_str(), *s))
+            .collect();
+        let (mut keep, _) = self.blobs_held_but(r, &kept, &|p, s| dropped.contains(&(p, s)))?;
         keep.sized();
         let mut go = Blobs::new(self.format(&r.format)?.as_ref(), r);
         self.walk_versions(&gone, &mut go, Holder::Version)?;
+        for (_, _, sha, size) in &trimmed {
+            go.blob(*sha, *size, Holder::History);
+        }
         go.sized();
         let mut l = Loss {
             versions: gone.len() as u64,
             names: gone
                 .iter()
-                .take(NAMES)
                 .map(|v| format!("version {}: {}", v.seq, v.summary))
+                .chain(
+                    trimmed
+                        .iter()
+                        .map(|(p, s, _, _)| format!("{p} version {s}")),
+                )
+                .take(NAMES)
                 .collect(),
             ..Loss::default()
         };
@@ -178,6 +193,38 @@ impl Engine {
             l.bytes += size;
         }
         Ok(l)
+    }
+
+    /// The versions of `r`'s files (path, number, blob, size) that rules
+    /// of settings `after` keeping fewer than `r`'s let go: those beyond
+    /// the newest a path's rule keeps then (0 keeps all; a path no rule
+    /// matches keeps what it has).
+    fn history_trimmed(
+        &self,
+        r: &RepoInfo,
+        after: &RepoInfo,
+    ) -> Result<Vec<(String, i64, pkgpod_base::Digest, u64)>> {
+        let (was, rules) = (
+            crate::history::Rules::of(r),
+            crate::history::Rules::of(after),
+        );
+        if rules.is_empty() || rules == was {
+            return Ok(Vec::new());
+        }
+        let mut by_path: std::collections::BTreeMap<String, Vec<_>> = Default::default();
+        for row in self.history_of(r.id)? {
+            by_path.entry(row.0.clone()).or_default().push(row);
+        }
+        let mut out = Vec::new();
+        for (path, mut rows) in by_path {
+            let Some(keep) = rules.keep(&path).filter(|k| *k > 0) else {
+                continue;
+            };
+            // Newest first: those past `keep` go.
+            rows.sort_by_key(|x| std::cmp::Reverse(x.1));
+            out.extend(rows.into_iter().skip(keep as usize));
+        }
+        Ok(out)
     }
 
     /// Whether version `c` of `r` (its current one) would be let go by
@@ -445,5 +492,44 @@ mod tests {
             e.loss_of_file_version(&r, "docs/x_1", 9),
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// Lane d (P10b): a file_history rule that keeps fewer loses the
+    /// files' versions past its count, and the bytes only those name; a
+    /// rule keeping as many or more, or none, loses nothing.
+    #[test]
+    fn a_rule_keeping_fewer_loses_the_files_versions_past_it() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = repo(
+            &e,
+            "hello",
+            Kind::Hosted,
+            json!({"file_history": ["docs/=0"], "keep_versions": 0, "keep_days": 0}),
+        );
+        for body in ["x1", "x22", "x333"] {
+            commit(&e, &r, &[("docs/x_1", Some(&blob(&r, body, json!({}))))]);
+        }
+        let r = e.repo("hello").unwrap();
+        let l = e
+            .loss_of_settings(&r, &json!({"file_history": ["docs/=2"]}))
+            .unwrap();
+        let want = Loss {
+            files: 1,
+            bytes: 2,
+            names: vec!["docs/x_1 version 1".into()],
+            ..Loss::default()
+        };
+        assert_eq!(l, want);
+        let l = e
+            .loss_of_settings(&r, &json!({"file_history": ["docs/=1"]}))
+            .unwrap();
+        assert_eq!((l.files, l.bytes, l.names.len()), (2, 5, 2), "{l:?}");
+        for same in [json!(["docs/=0"]), json!(["docs/=3"]), json!([])] {
+            let l = e
+                .loss_of_settings(&r, &json!({"file_history": same}))
+                .unwrap();
+            assert_eq!(l, Loss::default(), "{same}");
+        }
     }
 }

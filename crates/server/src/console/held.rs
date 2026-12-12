@@ -593,12 +593,20 @@ pub(crate) async fn held_reject_c(
             .into(),
     };
     let held = Path((repo.clone(), id));
-    match api::held::held_reject(State(app), v.who(), held, body).await {
+    // Lane d (P10b): what goes, asked first.
+    let q = crate::destroy::ConfirmQ {
+        confirm: super::confirm::id_of(&form),
+    };
+    let at = format!(
+        "/c/r/{}/held/{id}/reject",
+        crate::serving::percent_encode(&repo)
+    );
+    match api::held::held_reject(State(app), v.who(), held, Query(q), body).await {
         Ok(_) => done_then(
             &format!("Rejected {what}."),
             &format!("/r/{}?tab=held", crate::serving::percent_encode(&repo)),
         ),
-        Err(e) => err_part(e),
+        Err(e) => super::confirm::or_err(e, &at, &form, "Reject"),
     }
 }
 

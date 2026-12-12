@@ -827,7 +827,9 @@ packages frees room once the versions that held them are let go
 `quota_refuse`, an upload past 90% or past the quota passes, and its
 answer and the server's log warn. Each crossing (`warn` at 90%, `over`,
 and back `under`) is sent once to webhooks of the event `quota` and
-audited.
+audited. Turning `quota_refuse` on, or a refusing quota lowered, while
+the repository holds more says first what would be refused, and is
+asked for ([What cannot be undone](#what-cannot-be-undone)).
 
 ### Host pages
 
@@ -1571,6 +1573,22 @@ the group rules as above. A password sent with Basic to the API or a
 serving listener never reaches the directory: an LDAP user's is refused
 with `token_required`, as a two-step user's is, and package clients use
 a token.
+
+### What cannot be undone
+
+Deleting a repository, a user, a team or a key, deleting a file's
+version, rejecting a held upload, and a change that loses something
+(fewer `keep_versions` or `keep_days`, a mirror's versions turned off,
+a `file_history` rule that keeps fewer, fewer `audit_days`,
+`jobs_days` or `downloads_days`, a key replaced, a quota that starts
+refusing uploads the repository already holds too much for) are asked
+for first. The API answers 428, code `confirm_required`, with what
+would be lost (`loss`: its `names`, and what each kind counts) and an
+id (`confirm`); the same call with `?confirm=<id>`, by the same caller
+within 10 minutes, does it, once. The CLI shows what goes and asks;
+`-y` does it without asking (no terminal and no `-y`: nothing is
+done). The console's dialog lists what goes under the button that
+does it.
 
 ## Trusted publishing (CI)
 

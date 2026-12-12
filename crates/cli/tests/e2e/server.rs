@@ -1105,6 +1105,9 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         assert!(help.contains(&format!("{flag} <")), "{flag}: {help}");
         args.extend([flag, given.to_string()]);
     }
+    // Lane d (P10b): fewer days kept (jobs_days, audit_days) without
+    // asking.
+    args.push("-y".to_string());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = s.cli(&args).unwrap();
     let want: String = set
@@ -1517,7 +1520,7 @@ fn audit_chain_check_names_a_changed_row() {
     assert!(!ok && out.contains(&said), "{out}");
     // Rows written meanwhile go on from it.
     s.add_user("ops", &[]);
-    let out = s.pkgpod("settings --audit-days 1");
+    let out = s.pkgpod("settings --audit-days 1 -y");
     assert!(out.contains("audit_days = 1"), "{out}");
     let rows = || -> i64 {
         db().query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))

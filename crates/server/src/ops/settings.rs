@@ -442,6 +442,12 @@ impl Setting {
     }
 
     /// A count's value, `stored` as it is.
+    /// Lane d (P10b): the count a value as [`Setting::input`] gives it
+    /// stands for (none: the default).
+    pub fn count_given(&self, v: Option<&str>) -> i64 {
+        self.count_of(v.map(String::from))
+    }
+
     fn count_of(&self, stored: Option<String>) -> i64 {
         match self.kind {
             Kind::Count { default, max, .. } => stored

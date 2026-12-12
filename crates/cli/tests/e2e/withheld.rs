@@ -779,7 +779,7 @@ fn withheld_follows_states_and_versions_kept() {
     assert_eq!(pool(tar).status, 200, "1.0-2 has it too");
     cli_ok(&s, "rm src dists/noble/main/hello_1.0-2_source -y");
     assert_eq!(pool(tar).status, 200, "a version kept has 1.0-2 still");
-    cli_ok(&s, "repo set src -s keep_versions=0 -s keep_days=0");
+    cli_ok(&s, "repo set src -s keep_versions=0 -s keep_days=0 -y");
     cli_ok(&s, "gc");
     let r = pool(tar);
     assert_eq!(r.status, 403, "{}", r.body);

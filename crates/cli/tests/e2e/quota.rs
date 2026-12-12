@@ -221,8 +221,15 @@ fn quota_warns_once_per_crossing_then_refuses() {
     assert_eq!(e[1]["state"], "over", "{e:?}");
     assert_eq!(usage(&s, "acme")["level"], "over");
 
-    // Refusing now (a server admin's setting).
-    cli_ok(&s, "repo set acme quota_refuse=true");
+    // Refusing now (a server admin's setting): what it would refuse is
+    // said first, and asked.
+    let e = cli_fails(&s, "repo set acme quota_refuse=true");
+    assert!(
+        e.contains("every upload that adds bytes is refused") && e.contains("not changed"),
+        "{e}"
+    );
+    assert_eq!(usage(&s, "acme")["refuse"], false);
+    cli_ok(&s, "repo set acme quota_refuse=true -y");
     let r = api_put(&s, &tok, "acme", "d.bin", noise(KIB, 4));
     assert_eq!(r.status, 507, "{}", r.body);
     let v: Value = serde_json::from_str(&r.body).unwrap();
@@ -548,4 +555,141 @@ fn quota_refusal_stops_real_clients() {
         // helm asks again 5 times for each of its two blobs.
         assert!(*n >= 1 && *n <= 12, "{client} asked {n} times");
     }
+}
+
+/// What cannot be undone is asked for first (428, code
+/// confirm_required, what it loses and an id), and done by the same
+/// call with the id: by the same caller, once, within 10 minutes. A
+/// change that loses nothing is done at once. The CLI shows what goes
+/// and asks unless -y; the console's dialog lists it, its button sends
+/// the form again with the id.
+#[test]
+fn destroy_previews_ask_first_then_do_it_once_confirmed() {
+    let s = Server::start();
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    repo(&s, "acme -f files -s keep_versions=10 -s keep_days=0");
+    for (i, f) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
+        upload_text(&s, "acme", f, &format!("hello {i}"));
+    }
+
+    // Keeping fewer versions: asked, what goes named; another body is
+    // not the id's call, nor another caller.
+    let fewer = json!({"settings": {"keep_versions": 1}});
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/acme", admin, fewer.clone());
+    let id = confirm_id(st, &v).unwrap_or_else(|| panic!("{st} {v}"));
+    assert_eq!(v["class"], "validation", "{v}");
+    assert!(v["loss"]["versions"].as_u64().unwrap() >= 1, "{v}");
+    assert!(!v["loss"]["names"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("?confirm="), "{v}");
+    let at = with_confirm("/api/v1/repos/acme", &id);
+    let two = json!({"settings": {"keep_versions": 2}});
+    let (st, v, _) = call(&s, M::PATCH, &at, admin, two);
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("is not this call's"),
+        "{v}"
+    );
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/acme", admin, fewer.clone());
+    let id = confirm_id(st, &v).unwrap();
+    let other = s.mktoken("other --admin");
+    let at = with_confirm("/api/v1/repos/acme", &id);
+    let (st, v, _) = call(&s, M::PATCH, &at, As::Token(&other), fewer.clone());
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    assert_eq!(
+        s.json(&["repo", "show", "acme"])["settings"]["keep_versions"],
+        10
+    );
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/acme", admin, fewer.clone());
+    let id = confirm_id(st, &v).unwrap();
+    let at = with_confirm("/api/v1/repos/acme", &id);
+    let (st, v, _) = call(&s, M::PATCH, &at, admin, fewer.clone());
+    assert_eq!(st, 200, "{v}");
+    // Once.
+    let (st, v, _) = call(&s, M::PATCH, &at, admin, fewer);
+    assert_eq!(st, 200, "{v}: kept as many, nothing lost now");
+    // More kept: at once.
+    let more = json!({"settings": {"keep_versions": 20}});
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/repos/acme", admin, more);
+    assert_eq!(st, 200, "{v}");
+
+    // A file's version: asked, named.
+    repo(&s, "storage -f files -s file_history=monthly/=3");
+    upload_text(&s, "storage", "monthly/hello.img", "one");
+    upload_text(&s, "storage", "monthly/hello.img", "two");
+    let del = "/api/v1/repos/storage/history?path=monthly/hello.img&version=1";
+    let (st, v, _) = call(&s, M::DELETE, del, admin, Value::Null);
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    let names = v["loss"]["names"].to_string();
+    assert!(names.contains("monthly/hello.img version 1"), "{v}");
+    let (st, v, _) = call_confirmed(&s, M::DELETE, del, admin, Value::Null);
+    assert_eq!((st, &v["deleted"]["seq"]), (200, &json!(1)), "{v}");
+
+    // Fewer days of ended jobs: asked; more: at once.
+    let jobs = json!({"jobs_days": 30});
+    let (st, v, _) = call(&s, M::PATCH, "/api/v1/settings", admin, jobs.clone());
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    assert!(
+        v["loss"]["names"]
+            .to_string()
+            .contains("ended jobs older than 30 days"),
+        "{v}"
+    );
+    let (st, v, _) = call_confirmed(&s, M::PATCH, "/api/v1/settings", admin, jobs);
+    assert_eq!((st, &v["jobs_days"]), (200, &json!(30)), "{v}");
+    let (st, v, _) = call(
+        &s,
+        M::PATCH,
+        "/api/v1/settings",
+        admin,
+        json!({"jobs_days": 60}),
+    );
+    assert_eq!(st, 200, "{v}");
+
+    // A repository: the CLI shows what goes and, without a terminal or
+    // -y, does not delete it.
+    let e = cli_fails(&s, "repo delete acme");
+    assert!(
+        e.contains("Deleting acme loses") && e.contains("not deleted"),
+        "{e}"
+    );
+    assert_eq!(s.json(&["repo", "show", "acme"])["name"], "acme");
+    cli_ok(&s, "repo delete acme -y");
+    assert!(s.cli(&["repo", "show", "acme"]).is_err());
+
+    // The console's dialog: the typed name, then what goes, then its
+    // button (the form again with the id).
+    repo(&s, "gone -f files");
+    upload_text(&s, "gone", "x.txt", "x");
+    let c = Console::admin(&s, "boss");
+    let said = c.send("/c/r/gone/delete", &[("confirm", "gone")]);
+    let id = console_confirm_id(&said).unwrap_or_else(|| panic!("{said}"));
+    assert!(
+        said.contains("Deleting gone loses") && said.contains("Delete gone"),
+        "{said}"
+    );
+    assert!(!said.contains("style="), "{said}");
+    assert_eq!(s.json(&["repo", "show", "gone"])["name"], "gone");
+    let done = c.send(
+        "/c/r/gone/delete",
+        &[("confirm", "gone"), ("confirm_id", &id)],
+    );
+    assert!(done.contains("deleted"), "{done}");
+    assert!(s.cli(&["repo", "show", "gone"]).is_err());
+    // A user: their grants and tokens named.
+    user(&s, "carol");
+    repo(&s, "web -f files");
+    cli_ok(&s, "grant set web user:carol write");
+    let said = c.send("/c/users/carol/delete", &[]);
+    assert!(
+        said.contains("write on web") && console_confirm_id(&said).is_some(),
+        "{said}"
+    );
+    c.send_confirmed("/c/users/carol/delete", &[]);
+    assert!(
+        s.cli(&["user", "list"])
+            .unwrap()
+            .lines()
+            .all(|l| !l.starts_with("carol"))
+    );
 }

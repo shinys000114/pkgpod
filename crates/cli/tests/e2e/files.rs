@@ -1647,7 +1647,7 @@ fn history_delete_takes_one_version_never_the_current_file() {
             .map(|v| v["seq"].as_i64().unwrap())
             .collect()
     };
-    let rm = |n: &str| s.cli(&["history", "storage", path, "--rm", n]);
+    let rm = |n: &str| s.cli(&["history", "storage", path, "--rm", n, "-y"]);
     let e = rm("3").unwrap_err();
     assert!(e.contains("remove or replace the file first"), "{e}");
     let out = rm("2").unwrap();

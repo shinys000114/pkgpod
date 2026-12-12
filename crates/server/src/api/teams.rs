@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
 use serde::Deserialize;
@@ -155,9 +155,19 @@ pub(crate) async fn team_delete(
     State(app): St,
     Who(c): Who,
     Path(team): Path<String>,
+    Query(q): Query<crate::destroy::ConfirmQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
     blocking(&app, move |app| {
+        // Lane d (P10b): what goes with the team, asked first.
+        let call = crate::destroy::call(
+            "DELETE",
+            &format!("/api/v1/teams/{team}"),
+            &serde_json::Value::Null,
+        );
+        crate::destroy::confirmed(app, &c, &call, q.id(), || {
+            crate::destroy::team_loss(app, &team).map(Some)
+        })?;
         app.auth.delete_team(&team)?;
         app.auth.audit(c.name(), "team delete", &team, "");
         Ok(StatusCode::NO_CONTENT)

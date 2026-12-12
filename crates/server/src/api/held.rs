@@ -229,8 +229,42 @@ pub(crate) struct RejectReq {
 }
 
 /// Rejects a held change, with a reason or none (an empty body, of any
-/// type): it goes, never published (repository admin).
+/// type): it goes, never published (repository admin). Lane d (P10b):
+/// asked first, what it brings named ([`crate::destroy`]).
 pub(crate) async fn held_reject(
+    State(app): St,
+    Who(c): Who,
+    Path((repo, id)): Path<(String, i64)>,
+    axum::extract::Query(q): axum::extract::Query<crate::destroy::ConfirmQ>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    if !body.trim_ascii().is_empty() {
+        serde_json::from_slice::<RejectReq>(&body)
+            .map_err(|e| Error::Invalid(format!("not a rejection {{\"reason\": ...}}: {e}")))?;
+    }
+    let (c2, repo2, body2) = (c.clone(), repo.clone(), body.clone());
+    blocking(&app, move |app| {
+        let (_, h) = held_of(app, &c2, &repo2, id)?;
+        let at = format!("/api/v1/repos/{repo2}/held/{id}/reject");
+        let call = crate::destroy::call("POST", &at, &json!(String::from_utf8_lossy(&body2)));
+        crate::destroy::confirmed(app, &c2, &call, q.id(), || {
+            let mut names: Vec<String> = h.items.iter().map(|(n, v)| format!("{n} {v}")).collect();
+            if names.is_empty() {
+                names = h.changes.iter().map(|x| x.path.clone()).collect();
+            }
+            let said = format!(
+                "Rejecting held change {id} of {} ({}) deletes what it brings: it is never published.",
+                h.actor, h.summary
+            );
+            Ok(Some((said, json!({"held": 1, "names": names}))))
+        })
+    })
+    .await?;
+    held_reject_confirmed(State(app), Who(c), Path((repo, id)), body).await
+}
+
+/// [`held_reject`], confirmed (or by the server itself).
+pub(crate) async fn held_reject_confirmed(
     State(app): St,
     Who(c): Who,
     Path((repo, id)): Path<(String, i64)>,
@@ -358,15 +392,15 @@ pub(crate) mod tests {
             .unwrap();
         assert!(out.0["version"].is_i64(), "{}", out.0);
         let why = axum::body::Bytes::from_static(br#"{"reason": " looked bad "}"#);
-        let said = held_reject(State(app.clone()), Who(admin()), at(ids[1]), why)
+        let said = held_reject_confirmed(State(app.clone()), Who(admin()), at(ids[1]), why)
             .await
             .unwrap();
         assert_eq!(said.0["reason"], "looked bad");
         let bad = axum::body::Bytes::from_static(b"looked bad");
-        let e = held_reject(State(app.clone()), Who(admin()), at(ids[2]), bad).await;
+        let e = held_reject_confirmed(State(app.clone()), Who(admin()), at(ids[2]), bad).await;
         assert!(matches!(e, Err(Error::Invalid(_))));
         let none = axum::body::Bytes::from_static(b" ");
-        let said = held_reject(State(app.clone()), Who(admin()), at(ids[2]), none)
+        let said = held_reject_confirmed(State(app.clone()), Who(admin()), at(ids[2]), none)
             .await
             .unwrap();
         assert_eq!(said.0["reason"], "");
@@ -399,6 +433,65 @@ pub(crate) mod tests {
             (&json!(ids[1]), &json!("looked bad"))
         );
         assert_eq!((&q[5]["id"], &q[5]["reason"]), (&json!(ids[2]), &json!("")));
+    }
+
+    /// Lane d (P10b): a rejection is asked first, what goes named; the id
+    /// it answers does it once, for that caller and that call alone.
+    #[tokio::test]
+    async fn a_rejection_is_asked_first_and_its_id_serves_once() {
+        let (_d, app) = app();
+        let r = holding(&app);
+        let ids = [
+            held_upload(&app, &r, "a.txt"),
+            held_upload(&app, &r, "b.txt"),
+        ];
+        let at = |id: i64| Path(("acme".to_string(), id));
+        let q = |id: Option<&str>| {
+            axum::extract::Query(crate::destroy::ConfirmQ {
+                confirm: id.map(String::from),
+            })
+        };
+        let why = || axum::body::Bytes::from_static(br#"{"reason": "no"}"#);
+        let reject = |id: i64, c: Option<String>, body: axum::body::Bytes| {
+            held_reject(
+                State(app.clone()),
+                Who(admin()),
+                at(id),
+                q(c.as_deref()),
+                body,
+            )
+        };
+        let asked = |e: Result<Json<Value>>| match e {
+            Err(Error::ConfirmRequired { loss, confirm, .. }) => (*loss, confirm),
+            other => panic!("{:?}", other.map(|j| j.0)),
+        };
+        let (loss, id) = asked(reject(ids[0], None, why()).await);
+        assert_eq!(loss["held"], 1, "{loss}");
+        assert!(loss["names"].to_string().contains("a.txt"), "{loss}");
+        // Another call (another reason, another change) is not this id's.
+        asked(reject(ids[0], Some(id.clone()), axum::body::Bytes::new()).await);
+        let (_, id) = asked(reject(ids[0], None, why()).await);
+        asked(reject(ids[1], Some(id.clone()), why()).await);
+        let (_, id) = asked(reject(ids[0], None, why()).await);
+        // Nor another caller's.
+        let mut other = admin();
+        other.user.as_mut().unwrap().name = "other".into();
+        let e = held_reject(
+            State(app.clone()),
+            Who(other),
+            at(ids[0]),
+            q(Some(&id)),
+            why(),
+        )
+        .await;
+        asked(e);
+        let done = reject(ids[0], Some(id.clone()), why()).await.unwrap();
+        assert_eq!(done.0["reason"], "no");
+        assert!(app.engine.held_one(ids[0]).is_err(), "rejected");
+        // Used: not again.
+        let e = reject(ids[1], Some(id), why()).await;
+        assert!(matches!(e, Err(Error::ConfirmRequired { .. })));
+        assert!(app.engine.held_one(ids[1]).is_ok(), "kept");
     }
 
     /// What a format keeps of a held change ([`pkgpod_proto::host::held_key`])
@@ -441,11 +534,13 @@ pub(crate) mod tests {
         let out = held_release(State(app.clone()), Who(admin()), at(ids[0])).await;
         assert!(out.unwrap().0["version"].is_i64());
         assert_eq!(expires(ids[0]), None);
-        let said = held_reject(State(app.clone()), Who(admin()), at(ids[1]), none()).await;
+        let said =
+            held_reject_confirmed(State(app.clone()), Who(admin()), at(ids[1]), none()).await;
         assert_eq!(said.unwrap().0["rejected"], ids[1]);
         about(expires(ids[1]), 14 * 86_400);
         crate::auth::keys::set_setting(&app.db, "audit_days", Some("3")).unwrap();
-        let said = held_reject(State(app.clone()), Who(admin()), at(ids[2]), none()).await;
+        let said =
+            held_reject_confirmed(State(app.clone()), Who(admin()), at(ids[2]), none()).await;
         assert_eq!(said.unwrap().0["rejected"], ids[2]);
         about(expires(ids[2]), 3 * 86_400);
         let gone = crate::ops::held_expiry::expire(&app, pkgpod_base::now() + 15 * 86_400);

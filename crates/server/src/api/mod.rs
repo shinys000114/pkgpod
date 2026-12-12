@@ -1615,6 +1615,7 @@ fn at_field(field: &'static str) -> impl Fn(Error) -> Error {
 pub(crate) async fn settings_patch(
     State(app): St,
     Who(c): Who,
+    Query(q): Query<crate::destroy::ConfirmQ>,
     Json(req): Json<settings::Change>,
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
@@ -1625,6 +1626,28 @@ pub(crate) async fn settings_patch(
         for (s, v) in &req.0 {
             set.push((*s, s.input(v).map_err(at_field(s.name))?));
         }
+        // Lane d (P10b): days that keep fewer rows, asked first.
+        let days: Vec<(&str, i64, i64)> = set
+            .iter()
+            .filter(|(s, _)| {
+                [
+                    &settings::DOWNLOADS_DAYS,
+                    &settings::JOBS_DAYS,
+                    &settings::AUDIT_DAYS,
+                ]
+                .iter()
+                .any(|d| d.name == s.name)
+            })
+            .map(|(s, v)| (s.name, s.count(&app.db), s.count_given(v.as_deref())))
+            .collect();
+        let body: serde_json::Map<String, Value> = set
+            .iter()
+            .map(|(s, v)| (s.name.to_string(), json!(v)))
+            .collect();
+        let call = crate::destroy::call("PATCH", "/api/v1/settings", &Value::Object(body));
+        crate::destroy::confirmed(app, &c, &call, q.id(), || {
+            Ok(crate::destroy::days_loss(&days))
+        })?;
         let old_days = crate::serving::stats::days_kept(app);
         app.db.write(|tx| {
             for (s, v) in &set {
@@ -1678,6 +1701,7 @@ pub(crate) async fn repo_patch(
     State(app): St,
     Who(c): Who,
     Path(repo): Path<String>,
+    Query(q): Query<crate::destroy::ConfirmQ>,
     Json(req): Json<PatchReq>,
 ) -> Result<Json<Value>> {
     // The address one not a server admin sets, checked before anything
@@ -1689,7 +1713,7 @@ pub(crate) async fn repo_patch(
         let _held = app.hold_names();
         // Before anything the change is computed from is read.
         let _settings = app.hold_settings(&repo);
-        patch_held(app, &c, &repo, req, &reached)
+        patch_held(app, &c, &repo, req, &reached, q.id())
     })
     .await
 }
@@ -1825,6 +1849,7 @@ pub(crate) fn patch_held(
     repo: &str,
     req: PatchReq,
     reached: &[String],
+    confirm: Option<&str>,
 ) -> Result<Json<Value>> {
     // A member's admin may take it out of a group whose admin it is
     // not (group::leaving); any other change by one who is not the
@@ -1972,6 +1997,20 @@ pub(crate) fn patch_held(
         (false, false) => Trust::Other,
     };
     let was_trusted = app.engine.addr_trusted(r0.id)?;
+    // Lane d (P10b): what keeping fewer versions loses, and what a quota
+    // that starts refusing refuses, asked first.
+    let call = crate::destroy::call(
+        "PATCH",
+        &format!("/api/v1/repos/{repo}"),
+        &json!({"settings": req.settings, "trust_address": req.trust_address, "release": req.release}),
+    );
+    let after = RepoInfo {
+        settings: next.clone(),
+        ..r0.clone()
+    };
+    crate::destroy::confirmed(app, c, &call, confirm, || {
+        crate::ops::quota::patch_loss(app, &r0, &after, &req.settings)
+    })?;
     #[cfg(test)]
     app.before_settings_write(repo);
     let leave = if req.release {
@@ -2049,6 +2088,9 @@ pub(crate) struct DeleteQ {
     /// ([`Leave::Release`]).
     #[serde(default)]
     pub(crate) release: Option<String>,
+    /// Lane d (P10b): the id the first call answered ([`crate::destroy`]).
+    #[serde(default)]
+    pub(crate) confirm: Option<String>,
 }
 
 pub(crate) async fn repo_delete(
@@ -2066,6 +2108,21 @@ pub(crate) async fn repo_delete(
         Leave::Keep
     };
     blocking(&app, move |app| {
+        // Lane d (P10b): what it loses, asked first.
+        let r = app.engine.repo(&repo)?;
+        let release = leave == Leave::Release;
+        let call = crate::destroy::call(
+            "DELETE",
+            &format!("/api/v1/repos/{repo}"),
+            &json!({"remove_tree": remove_tree, "release": release}),
+        );
+        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
+            let l = app.engine.loss_of_delete(&r)?;
+            Ok(Some(crate::destroy::engine_loss(
+                &format!("Deleting {repo}"),
+                &l,
+            )))
+        })?;
         app.delete_repo_leaving(&repo, c.name(), remove_tree, leave)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -3410,8 +3467,14 @@ pub(crate) async fn user_delete(
     State(app): St,
     Who(c): Who,
     Path(user): Path<String>,
+    Query(q): Query<crate::destroy::ConfirmQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
+    // Lane d (P10b): what goes with the user, asked first.
+    let call = crate::destroy::call("DELETE", &format!("/api/v1/users/{user}"), &Value::Null);
+    crate::destroy::confirmed(&app, &c, &call, q.id(), || {
+        crate::destroy::user_loss(&app, &user).map(Some)
+    })?;
     app.auth.delete_user(&user)?;
     app.auth.audit(c.name(), "user delete", &user, "");
     Ok(StatusCode::NO_CONTENT)
@@ -4269,6 +4332,9 @@ pub(crate) struct ReplaceQ {
     /// Replace a key of that name.
     #[serde(default)]
     pub(crate) replace: Option<String>,
+    /// Lane d (P10b): the id the first call answered ([`crate::destroy`]).
+    #[serde(default)]
+    pub(crate) confirm: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -4276,6 +4342,48 @@ pub(crate) struct ForceQ {
     /// Delete it although repositories sign with it.
     #[serde(default)]
     pub(crate) force: Option<String>,
+    /// Lane d (P10b): the id the first call answered ([`crate::destroy`]).
+    #[serde(default)]
+    pub(crate) confirm: Option<String>,
+}
+
+/// Lane d (P10b): whether a rotation names key `name`.
+fn in_rotation(app: &App, name: &str) -> Result<bool> {
+    Ok(app
+        .keys
+        .rotations()?
+        .iter()
+        .any(|r| r.from == name || r.to == name))
+}
+
+/// Lane d (P10b): asks first where a key `name` there is would be
+/// replaced (`replace`) by `c`'s call at `path` with `body`: the
+/// repositories that sign with it.
+fn key_replaced(
+    app: &App,
+    c: &Caller,
+    name: &str,
+    q: &ReplaceQ,
+    path: &str,
+    body: &Value,
+) -> Result<()> {
+    // None there, or one a rotation names (refused as it is).
+    if !yes_to(&q.replace) || app.keys.get(name).is_err() || in_rotation(app, name)? {
+        return Ok(());
+    }
+    let call = crate::destroy::call(
+        if path.ends_with("/generate") {
+            "POST"
+        } else {
+            "PUT"
+        },
+        path,
+        body,
+    );
+    crate::destroy::confirmed(app, c, &call, q.confirm.as_deref(), || {
+        let users = signing_with(app, name)?;
+        Ok(Some(crate::destroy::key_loss("Replacing", name, &users)))
+    })
 }
 
 fn yes_to(v: &Option<String>) -> bool {
@@ -4291,6 +4399,10 @@ pub(crate) async fn key_set(
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     let k = blocking(&app, move |app| {
+        // Lane d (P10b).
+        let at = format!("/api/v1/keys/{name}");
+        let body = json!({"secret_key": req.secret_key, "replace": yes_to(&q.replace)});
+        key_replaced(app, &c, &name, &q, &at, &body)?;
         let k = app.keys.import(
             &name,
             req.secret_key.as_bytes(),
@@ -4342,6 +4454,18 @@ pub(crate) async fn key_delete(
                 users.join(", ")
             )));
         }
+        // Lane d (P10b): what goes with it, asked first (one a rotation
+        // names is refused as it is).
+        app.keys.get(&name)?;
+        let call = crate::destroy::call(
+            "DELETE",
+            &format!("/api/v1/keys/{name}"),
+            &json!({"force": yes_to(&q.force)}),
+        );
+        let rotating = in_rotation(app, &name)?;
+        crate::destroy::confirmed(app, &c, &call, q.confirm.as_deref(), || {
+            Ok((!rotating).then(|| crate::destroy::key_loss("Deleting", &name, &users)))
+        })?;
         app.keys.remove(&name)?;
         app.auth
             .audit(c.name(), "key delete", &name, &users.join(" "));
@@ -4365,6 +4489,10 @@ pub(crate) async fn key_generate(
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     let k = blocking(&app, move |app| {
+        // Lane d (P10b).
+        let at = format!("/api/v1/keys/{name}/generate");
+        let body = json!({"uid": req.uid, "replace": yes_to(&q.replace)});
+        key_replaced(app, &c, &name, &q, &at, &body)?;
         let k = app.keys.generate(&name, &req.uid, yes_to(&q.replace))?;
         app.auth
             .audit(c.name(), "key generate", &name, &k.fingerprint);

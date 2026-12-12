@@ -576,12 +576,14 @@ fn held_one(s: &Server, repo: &str, inside: &str) -> i64 {
 /// Releases (`release`) or rejects (`reject`) held change `id` of
 /// `repo` by the API: what it answered.
 fn held_do(s: &Server, repo: &str, id: i64, what: &str) -> Value {
-    let (st, v) = api(
-        s,
-        reqwest::Method::POST,
-        &format!("/api/v1/repos/{repo}/held/{id}/{what}"),
-        Some(json!({})),
-    );
+    let at = format!("/api/v1/repos/{repo}/held/{id}/{what}");
+    let (mut st, mut v) = api(s, reqwest::Method::POST, &at, Some(json!({})));
+    // Lane d (P10b): a rejection is asked first; the same call with its
+    // confirm id does it.
+    if let Some(asked) = confirm_id(st, &v) {
+        let again = with_confirm(&at, &asked);
+        (st, v) = api(s, reqwest::Method::POST, &again, Some(json!({})));
+    }
     assert_eq!(st, 200, "{what}: {v}");
     v
 }

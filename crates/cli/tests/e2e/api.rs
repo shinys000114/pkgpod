@@ -131,13 +131,13 @@ fn changes_that_would_break_something() {
     let file = file.to_str().unwrap();
     assert!(s.cli(&["key", "import", "main", file]).is_err());
     assert_eq!(fpr("main"), first);
-    s.cli(&["key", "import", "main", file, "--replace"])
+    s.cli(&["key", "import", "main", file, "--replace", "-y"])
         .unwrap();
     assert_eq!(fpr("main").as_deref(), Some(other.fpr.as_str()));
     std::fs::remove_file(s.dir.path().join("data/keys/main.asc")).unwrap();
     s.cli(&["key", "import", "main", file]).unwrap();
     let uid = "C <c@example.invalid>";
-    s.cli(&["key", "generate", "main", uid, "--replace"])
+    s.cli(&["key", "generate", "main", uid, "--replace", "-y"])
         .unwrap();
     assert_ne!(fpr("main").as_deref(), Some(other.fpr.as_str()));
 
@@ -149,7 +149,8 @@ fn changes_that_would_break_something() {
     let e = s.cli(&["key", "delete", "second"]).unwrap_err();
     let refused = e.starts_with("exit status: 3") && e.contains("named");
     assert!(refused, "{e}");
-    s.cli(&["key", "delete", "second", "--force"]).unwrap();
+    s.cli(&["key", "delete", "second", "--force", "-y"])
+        .unwrap();
     s.mkrepo("signs");
     let e = s.cli(&["key", "delete", "main"]).unwrap_err();
     let named = e.contains("signs") && !e.contains("unsigned") && !e.contains("named");
@@ -443,11 +444,22 @@ impl Checked<'_> {
 
     /// As admin, with a JSON body if given; the status must be `want`.
     fn ok(&self, m: &str, path: &str, body: Option<Value>, want: u16) -> Value {
-        let mut r = self.req(m, path);
-        if let Some(b) = body {
-            r = r.json(&b);
+        let send = |path: &str| {
+            let mut r = self.req(m, path);
+            if let Some(b) = &body {
+                r = r.json(b);
+            }
+            self.check(r)
+        };
+        let (mut st, mut v) = send(path);
+        // Lane d (P10b): a call that destroys is asked first (its 428
+        // checked against the document too); the same call with its id
+        // does it.
+        if want != 428
+            && let Some(id) = confirm_id(st, &v)
+        {
+            (st, v) = send(&with_confirm(path, &id));
         }
-        let (st, v) = self.check(r);
         assert_eq!(st, want, "{m} {path}: {v}");
         v
     }
@@ -1467,7 +1479,7 @@ fn download_counts() {
     assert_eq!(d["total"], 6, "{d}");
 
     // Kept 0 days: nothing counted.
-    let out = s.cli(&["settings", "--downloads-days", "0"]).unwrap();
+    let out = s.cli(&["settings", "--downloads-days", "0", "-y"]).unwrap();
     assert!(out.contains("downloads_days = 0"), "{out}");
     assert!(s.cli(&["settings", "--downloads-days", "9999"]).is_err());
     assert_eq!(get("/f/docs/readme.txt", &[]).0, 200);

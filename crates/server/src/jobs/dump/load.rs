@@ -3063,7 +3063,7 @@ mod tests {
         use crate::api::{Who, settings_get, settings_patch};
         use crate::ops::settings::{Change, Kind, LIST, api};
         use axum::Json;
-        use axum::extract::State;
+        use axum::extract::{Query, State};
         let set = json!({
             "downloads_days": 400,
             "syncs_per_storage": 3,
@@ -3124,9 +3124,17 @@ mod tests {
         old.keys.rotate("main", "next", 30).unwrap();
         // The import blocks on a runtime of its own.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let req = Change::of(set.clone()).unwrap();
-        let patch = settings_patch(State(old.clone()), admin(&old), Json(req));
-        let Json(v) = rt.block_on(patch).unwrap();
+        // Fewer days kept are asked first (lane d, P10b).
+        let patch = |confirm| {
+            let req = Change::of(set.clone()).unwrap();
+            let q = crate::destroy::ConfirmQ { confirm };
+            settings_patch(State(old.clone()), admin(&old), Query(q), Json(req))
+        };
+        let id = match rt.block_on(patch(None)) {
+            Err(crate::Error::ConfirmRequired { confirm, .. }) => confirm,
+            other => panic!("{:?}", other.map(|j| j.0)),
+        };
+        let Json(v) = rt.block_on(patch(Some(id))).unwrap();
         assert_eq!(v, set);
 
         let dump = d.path().join("dump");

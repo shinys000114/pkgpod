@@ -3686,8 +3686,16 @@ fn token_prefix_fold_dates_and_version_deletes_only_under_its_prefixes() {
     cli_ok(&s, "op storage fold-dates path=other -y");
 
     // A version: under its prefixes alone.
-    with(&["history", "storage", "monthly/acme/hello.img", "--rm", "1"]).unwrap();
-    let e = with(&["history", "storage", "other/hello.img", "--rm", "1"]).unwrap_err();
+    with(&[
+        "history",
+        "storage",
+        "monthly/acme/hello.img",
+        "--rm",
+        "1",
+        "-y",
+    ])
+    .unwrap();
+    let e = with(&["history", "storage", "other/hello.img", "--rm", "1", "-y"]).unwrap_err();
     assert!(e.contains(TOKEN_PREFIX_SAID), "{e}");
     let n = |p: &str| {
         s.json(&["history", "storage", p])["versions"]

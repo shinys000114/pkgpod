@@ -1352,7 +1352,8 @@ mod tests {
                 axum::extract::State(app.clone()),
                 crate::api::Who(admin.clone()),
             );
-            let said = crate::api::held::held_reject(st, me, at, Default::default()).await;
+            let said =
+                crate::api::held::held_reject_confirmed(st, me, at, Default::default()).await;
             assert_eq!(said.unwrap().0["rejected"], id);
         }
         let blob = |d: &str| format!("app/blobs/{d}");

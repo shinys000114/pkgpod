@@ -104,7 +104,7 @@ impl<'a> Blobs<'a> {
     }
 
     /// Takes blob `d` of `size` bytes, held by `by`.
-    fn blob(&mut self, d: Digest, size: u64, by: Holder) {
+    pub(crate) fn blob(&mut self, d: Digest, size: u64, by: Holder) {
         let at = self.found.entry(d).or_insert((None, by));
         if at.0.is_none() {
             at.0 = Some(size);
@@ -234,6 +234,18 @@ impl Engine {
         rows: &[VersionRow],
         skip: Option<(&str, i64)>,
     ) -> Result<(Blobs<'a>, u64)> {
+        let skip = |path: &str, seq: i64| skip.is_some_and(|(p, s)| p == path && s == seq);
+        self.blobs_held_but(r, rows, &skip)
+    }
+
+    /// [`Engine::blobs_held`], but the files' versions (a path and a
+    /// number) `skip` says.
+    pub(crate) fn blobs_held_but<'a>(
+        &'a self,
+        r: &RepoInfo,
+        rows: &[VersionRow],
+        skip: &dyn Fn(&str, i64) -> bool,
+    ) -> Result<(Blobs<'a>, u64)> {
         if let Some(why) = self.offline(&r.storage) {
             return Err(Error::Offline(format!(
                 "storage {} is offline: {why}",
@@ -243,7 +255,7 @@ impl Engine {
         let mut b = Blobs::new(self.format(&r.format)?.as_ref(), r);
         let versions = self.walk_versions(rows, &mut b, Holder::Version)?;
         for (path, seq, sha, size) in self.history_of(r.id)? {
-            if skip.is_some_and(|(p, s)| p == path && s == seq) {
+            if skip(&path, seq) {
                 continue;
             }
             b.blob(sha, size, Holder::History);

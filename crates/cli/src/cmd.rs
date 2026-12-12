@@ -66,8 +66,12 @@ pub enum RepoCmd {
         /// (else the group holds them, as they did).
         #[arg(long)]
         release: bool,
+        // Lane d (P10b): keeping fewer versions (or a quota that starts
+        // refusing) without asking; what goes is shown.
+        #[command(flatten)]
+        yes: Yes,
     },
-    /// Delete a repository.
+    /// Delete a repository (what it loses is shown and asked first).
     Delete {
         name: String,
         /// Also delete a mirror's received files.
@@ -220,8 +224,13 @@ pub enum UserCmd {
         #[arg(long)]
         keep_tokens: bool,
     },
-    /// Delete a user.
-    Delete { name: String },
+    /// Delete a user (what goes with them is shown and asked first).
+    Delete {
+        name: String,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Turn off a user's two-step sign-in: its authenticator app,
     /// security keys and recovery codes (server admins). On the server's
     /// machine without a login: `pkgpod admin reset-2fa`.
@@ -285,8 +294,14 @@ pub enum TeamCmd {
         #[arg(long)]
         admin: Option<String>,
     },
-    /// Delete a team (server admins).
-    Delete { name: String },
+    /// Delete a team (server admins; what goes with it is shown and
+    /// asked first).
+    Delete {
+        name: String,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Add users there are as members (server admins and the team's
     /// admins); one in the team keeps their role.
     Join {
@@ -559,13 +574,17 @@ pub enum HeldCmd {
     /// Publish a held change as it was uploaded (its checks are not run
     /// again; one written through a group is guarded by it again).
     Release { repo: String, id: i64 },
-    /// Reject a held change: it goes, never published.
+    /// Reject a held change: it goes, never published (what it brings
+    /// is shown and asked first).
     Reject {
         repo: String,
         id: i64,
         /// Why: kept in the audit log, told to webhooks.
         #[arg(long, default_value = "")]
         reason: String,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
     },
 }
 
@@ -670,26 +689,37 @@ pub enum KeyCmd {
         /// A file holding the key's passphrase, if it has one.
         #[arg(long, default_value = "")]
         passphrase_file: String,
-        /// Replace the key of that name.
+        /// Replace the key of that name (what signs with it is shown
+        /// and asked first).
         #[arg(long)]
         replace: bool,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
     },
     /// Make a new Ed25519 key.
     Generate {
         name: String,
         uid: String,
-        /// Replace the key of that name.
+        /// Replace the key of that name (what signs with it is shown
+        /// and asked first).
         #[arg(long)]
         replace: bool,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
     },
     /// Make a key the one that signs for repositories naming none.
     Default { name: String },
-    /// Delete a key.
+    /// Delete a key (what signs with it is shown and asked first).
     Delete {
         name: String,
         /// Delete it although repositories sign with it.
         #[arg(long)]
         force: bool,
+        // Lane d (P10b).
+        #[command(flatten)]
+        yes: Yes,
     },
     /// Print the public key.
     Public { name: String },
@@ -1287,8 +1317,10 @@ pub fn run(
             repo,
             path,
             rm: Some(n),
+            yes,
         } => {
-            let v = c.send(
+            let v = crate::confirm::send(
+                c,
                 Method::DELETE,
                 &format!(
                     "/api/v1/repos/{}/history?path={}&version={n}",
@@ -1296,6 +1328,9 @@ pub fn run(
                     enc(&path)
                 ),
                 &Value::Null,
+                yes.yes,
+                &format!("Delete version {n} of {path}?"),
+                "not deleted",
             )?;
             x.print(&v, |v| {
                 let d = &v["deleted"];
@@ -1312,6 +1347,7 @@ pub fn run(
             repo,
             path,
             rm: None,
+            ..
         } => {
             let v = c.get(&format!(
                 "/api/v1/repos/{}/history?path={}",
@@ -1618,11 +1654,15 @@ pub fn run(
             TeamCmd::Add { name, admin } => {
                 c.post("/api/v1/teams", &json!({"name": name, "admin": admin}))?;
             }
-            TeamCmd::Delete { name } => {
-                c.send(
+            TeamCmd::Delete { name, yes } => {
+                crate::confirm::send(
+                    c,
                     Method::DELETE,
                     &format!("/api/v1/teams/{}", enc(&name)),
                     &Value::Null,
+                    yes.yes,
+                    &format!("Delete team {name}?"),
+                    "not deleted",
                 )?;
             }
             TeamCmd::Join { team, users } => team_change(c, Method::PUT, "members", &team, &users)?,
@@ -2072,14 +2112,24 @@ pub fn run(
                 )?;
                 x.print(&v, show_outcome);
             }
-            HeldCmd::Reject { repo, id, reason } => {
+            HeldCmd::Reject {
+                repo,
+                id,
+                reason,
+                yes,
+            } => {
                 let body = match reason.trim() {
                     "" => Value::Null,
                     why => json!({"reason": why}),
                 };
-                let v = c.post(
+                let v = crate::confirm::send(
+                    c,
+                    Method::POST,
                     &format!("/api/v1/repos/{}/held/{id}/reject", enc(&repo)),
                     &body,
+                    yes.yes,
+                    &format!("Reject held change {id}?"),
+                    "not rejected",
                 )?;
                 x.print(&v, |v| {
                     println!("held change {id} rejected: {}", s(&v["summary"]))
@@ -2549,6 +2599,7 @@ pub fn run(
                 file,
                 passphrase_file,
                 replace,
+                yes,
             } => {
                 let read = |f: &str| -> Result<String, CliError> {
                     if f == "-" {
@@ -2568,7 +2619,8 @@ pub fn run(
                         .trim_end_matches(['\n', '\r'])
                         .to_string()
                 };
-                let v = c.send(
+                let v = crate::confirm::send(
+                    c,
                     Method::PUT,
                     &format!(
                         "/api/v1/keys/{}{}",
@@ -2576,6 +2628,9 @@ pub fn run(
                         if replace { "?replace=1" } else { "" }
                     ),
                     &json!({"secret_key": secret_key, "passphrase": passphrase}),
+                    yes.yes,
+                    &format!("Replace key {name}?"),
+                    "not replaced",
                 )?;
                 x.print(&v, |v| {
                     println!(
@@ -2586,14 +2641,24 @@ pub fn run(
                     )
                 });
             }
-            KeyCmd::Generate { name, uid, replace } => {
-                let v = c.post(
+            KeyCmd::Generate {
+                name,
+                uid,
+                replace,
+                yes,
+            } => {
+                let v = crate::confirm::send(
+                    c,
+                    Method::POST,
                     &format!(
                         "/api/v1/keys/{}/generate{}",
                         enc(&name),
                         if replace { "?replace=1" } else { "" }
                     ),
                     &json!({"uid": uid}),
+                    yes.yes,
+                    &format!("Replace key {name}?"),
+                    "not replaced",
                 )?;
                 x.print(&v, |v| {
                     println!("{} {}", s(&v["name"]), s(&v["fingerprint"]))
@@ -2605,8 +2670,9 @@ pub fn run(
                     &Value::Null,
                 )?;
             }
-            KeyCmd::Delete { name, force } => {
-                c.send(
+            KeyCmd::Delete { name, force, yes } => {
+                crate::confirm::send(
+                    c,
                     Method::DELETE,
                     &format!(
                         "/api/v1/keys/{}{}",
@@ -2614,6 +2680,9 @@ pub fn run(
                         if force { "?force=1" } else { "" }
                     ),
                     &Value::Null,
+                    yes.yes,
+                    &format!("Delete key {name}?"),
+                    "not deleted",
                 )?;
             }
             KeyCmd::Public { name } => {
@@ -3027,7 +3096,17 @@ pub fn run(
             let v = if a.0.is_empty() {
                 c.get("/api/v1/settings")?
             } else {
-                c.send(Method::PATCH, "/api/v1/settings", &a.body())?
+                // Lane d (P10b): fewer days kept, shown and asked first.
+                let yes = a.1;
+                crate::confirm::send(
+                    c,
+                    Method::PATCH,
+                    "/api/v1/settings",
+                    &a.body(),
+                    yes,
+                    "Keep fewer days?",
+                    "not changed",
+                )?
             };
             x.print(&v, crate::settings::print);
         }
@@ -3917,6 +3996,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             set,
             trust_address,
             release,
+            yes,
         } => {
             settings.extend(set);
             if settings.is_empty() && !trust_address {
@@ -3931,10 +4011,14 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             if release {
                 body["release"] = json!(true);
             }
-            let v = c.send(
+            let v = crate::confirm::send(
+                c,
                 Method::PATCH,
                 &format!("/api/v1/repos/{}", enc(&name)),
                 &body,
+                yes.yes,
+                &format!("Change the settings of {name}?"),
+                "not changed",
             )?;
             x.print(&v, |v| {
                 match (settings.is_empty(), trust_address) {
@@ -3951,9 +4035,6 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             release,
             yes,
         } => {
-            if !yes.yes && !term::confirm(&format!("Delete {name} with all its versions?")) {
-                return Err(CliError::usage("not deleted (use -y to skip the question)"));
-            }
             let mut q: Vec<&str> = Vec::new();
             if remove_tree {
                 q.push("remove_tree=1");
@@ -3966,10 +4047,15 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             } else {
                 format!("?{}", q.join("&"))
             };
-            c.send(
+            // Lane d (P10b): what it loses, shown and asked first.
+            crate::confirm::send(
+                c,
                 Method::DELETE,
                 &format!("/api/v1/repos/{}{q}", enc(&name)),
                 &Value::Null,
+                yes.yes,
+                &format!("Delete {name} with all its versions?"),
+                "not deleted",
             )?;
             println!("deleted {name}");
         }
@@ -4282,11 +4368,15 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 ),
             });
         }
-        UserCmd::Delete { name } => {
-            c.send(
+        UserCmd::Delete { name, yes } => {
+            crate::confirm::send(
+                c,
                 Method::DELETE,
                 &format!("/api/v1/users/{}", enc(&name)),
                 &Value::Null,
+                yes.yes,
+                &format!("Delete user {name}?"),
+                "not deleted",
             )?;
         }
         UserCmd::Reset2fa { name } => {

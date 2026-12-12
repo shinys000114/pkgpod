@@ -889,7 +889,7 @@ fn oci_held_referrer_is_listed_to_writers() {
         h.unwrap_or_else(|| panic!("{d}: {held}"))["id"].to_string()
     };
     cli_ok(&s, &format!("held release src {}", id_of(&sigs[0])));
-    cli_ok(&s, &format!("held reject src {}", id_of(&sigs[1])));
+    cli_ok(&s, &format!("held reject src {} -y", id_of(&sigs[1])));
     for r in [&reg, &reader, &anon] {
         assert_eq!(listed(r), [sigs[0].clone()]);
     }
@@ -898,7 +898,7 @@ fn oci_held_referrer_is_listed_to_writers() {
 /// Rejects every change held in `repo`.
 fn reject_all(s: &Server, repo: &str) {
     for h in s.json(&["held", "list", repo]).as_array().unwrap() {
-        cli_ok(s, &format!("held reject {repo} {}", h["id"]));
+        cli_ok(s, &format!("held reject {repo} {} -y", h["id"]));
     }
 }
 
@@ -1723,7 +1723,7 @@ fn names_published_here_and_claimed() {
     let kept =
         "js still has hello 1.0.0 in version 3: a name is released once no version kept has it";
     assert!(e.contains(kept), "{e}");
-    cli_ok(&s, "repo set js -s keep_versions=0 -s keep_days=0");
+    cli_ok(&s, "repo set js -s keep_versions=0 -s keep_days=0 -y");
     cli_ok(&s, "gc");
     let out = cli_ok(&s, "names release js hello");
     assert!(out.contains("hello released by js"), "{out}");

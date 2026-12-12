@@ -110,6 +110,18 @@ fn console_send(who: &Console, csrf: bool, ch: &Change, me: &str) -> (u16, Strin
             None => r.form(&ch.form),
         };
         match r.send() {
+            // Lane d (P10b): a change that cannot be undone is asked
+            // first; the same form again with its confirm id does it.
+            Ok(r) if csrf && ch.file.is_none() => {
+                let (st, body) = (r.status().as_u16(), r.text().unwrap());
+                let Some(id) = console_confirm_id(&body) else {
+                    return (st, body);
+                };
+                let mut form = ch.form.clone();
+                form.push(("confirm_id".into(), id));
+                let r = who.post(&path).form(&form).send().unwrap();
+                return (r.status().as_u16(), r.text().unwrap());
+            }
             Ok(r) => return (r.status().as_u16(), r.text().unwrap()),
             Err(e) if ch.file.is_some() && (e.is_body() || e.is_request()) => continue,
             Err(e) => panic!("{path}: {e}"),
@@ -1447,6 +1459,16 @@ fn console_keys_replaced_or_deleted_when_asked() {
     let kk = Console::admin(&s, "kk");
     let post = |p: &str, form: &[(&str, &str)]| {
         let r = kk.post(p).form(form).send().unwrap();
+        let (refresh, body) = (r.headers().contains_key("hx-refresh"), r.text().unwrap());
+        // Lane d (P10b): a key replaced or deleted is asked first, what
+        // signs with it named; the same form with its confirm id does it.
+        let Some(id) = console_confirm_id(&body) else {
+            return (refresh, body);
+        };
+        assert!(body.contains("loses its secret key for good"), "{body}");
+        let mut again = form.to_vec();
+        again.push(("confirm_id", &id));
+        let r = kk.post(p).form(&again).send().unwrap();
         (r.headers().contains_key("hx-refresh"), r.text().unwrap())
     };
     let fpr = |name: &str| {

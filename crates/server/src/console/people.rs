@@ -894,10 +894,21 @@ pub(crate) async fn user_change(
     }
 }
 
-pub(crate) async fn user_delete(State(app): St, v: Viewer, Path(user): Path<String>) -> Response {
-    match api::user_delete(State(app), v.who(), Path(user)).await {
+pub(crate) async fn user_delete(
+    State(app): St,
+    v: Viewer,
+    Path(user): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    // Lane d (P10b): what goes with them, asked first.
+    let q = crate::destroy::ConfirmQ {
+        confirm: super::confirm::id_of(&form),
+    };
+    let at = format!("/c/users/{}/delete", crate::serving::percent_encode(&user));
+    let label = format!("Delete {user}");
+    match api::user_delete(State(app), v.who(), Path(user), Query(q)).await {
         Ok(_) => refresh(),
-        Err(e) => err_part(e),
+        Err(e) => super::confirm::or_err(e, &at, &form, &label),
     }
 }
 
@@ -916,10 +927,21 @@ pub(crate) async fn team_create(
     }
 }
 
-pub(crate) async fn team_delete(State(app): St, v: Viewer, Path(team): Path<String>) -> Response {
-    match api::teams::team_delete(State(app), v.who(), Path(team)).await {
+pub(crate) async fn team_delete(
+    State(app): St,
+    v: Viewer,
+    Path(team): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    // Lane d (P10b): what goes with it, asked first.
+    let q = crate::destroy::ConfirmQ {
+        confirm: super::confirm::id_of(&form),
+    };
+    let at = format!("/c/teams/{}/delete", crate::serving::percent_encode(&team));
+    let label = format!("Delete the team {team}");
+    match api::teams::team_delete(State(app), v.who(), Path(team), Query(q)).await {
         Ok(_) => refresh(),
-        Err(e) => err_part(e),
+        Err(e) => super::confirm::or_err(e, &at, &form, &label),
     }
 }
 

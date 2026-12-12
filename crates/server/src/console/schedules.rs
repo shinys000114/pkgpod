@@ -225,6 +225,7 @@ pub(crate) async fn schedule_set(
         State(app),
         v.who(),
         Path(repo),
+        Query(Default::default()),
         Json(api::PatchReq {
             settings: json!({ "schedule": expr }),
             trust_address: false,
@@ -257,7 +258,7 @@ pub(crate) async fn schedules_pause(
 ) -> Response {
     let paused = Val::Flag(form_get(&form, "paused") == "true");
     let req = Change(vec![(&settings::SCHEDULES_PAUSED, paused)]);
-    match api::settings_patch(State(app), v.who(), Json(req)).await {
+    match api::settings_patch(State(app), v.who(), Query(Default::default()), Json(req)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
     }
@@ -515,12 +516,17 @@ pub(crate) async fn listener_delete(
 fn replace_q(form: &[(String, String)]) -> api::ReplaceQ {
     api::ReplaceQ {
         replace: (form_get(form, "replace") == "on").then(|| "1".to_string()),
+        confirm: super::confirm::id_of(form),
     }
 }
 
 /// A key change refused, in the console's words: the API's message
 /// names the CLI's flags, which are boxes here.
 fn key_refused(e: Error) -> Response {
+    let e = match e {
+        Error::ConfirmRequired { .. } => return err_part(e),
+        e => e,
+    };
     let text = e
         .to_string()
         .replace("pass --replace", "tick Replace the existing key")
@@ -549,6 +555,11 @@ pub(crate) async fn key_generate(
     .await
     {
         Ok(_) => refresh(),
+        // Lane d (P10b): what replacing it loses, asked first.
+        Err(e @ Error::ConfirmRequired { .. }) => {
+            let label = format!("Replace {}", form_get(&form, "name").trim());
+            super::confirm::or_err(e, "/c/keys/generate", &form, &label)
+        }
         Err(e) => key_refused(e),
     }
 }
@@ -572,6 +583,11 @@ pub(crate) async fn key_add(
     .await
     {
         Ok(_) => refresh(),
+        // Lane d (P10b): what replacing it loses, asked first.
+        Err(e @ Error::ConfirmRequired { .. }) => {
+            let label = format!("Replace {}", form_get(&form, "name").trim());
+            super::confirm::or_err(e, "/c/keys", &form, &label)
+        }
         Err(e) => key_refused(e),
     }
 }
@@ -604,9 +620,14 @@ pub(crate) async fn key_delete(
 ) -> Response {
     let q = api::ForceQ {
         force: (form_get(&form, "force") == "on").then(|| "1".to_string()),
+        confirm: super::confirm::id_of(&form),
     };
+    let at = format!("/c/keys/{}/delete", crate::serving::percent_encode(&name));
+    let label = format!("Remove {name}");
     match api::key_delete(State(app), v.who(), Path(name), Query(q)).await {
         Ok(_) => refresh(),
+        // Lane d (P10b): what removing it loses, asked first.
+        Err(e @ Error::ConfirmRequired { .. }) => super::confirm::or_err(e, &at, &form, &label),
         Err(e) => key_refused(e),
     }
 }
@@ -712,7 +733,11 @@ pub(crate) async fn settings_save_server(
     if let Some(dir) = backup.clone() {
         req.0.push((&settings::BACKUP_DIR, Val::Text(dir)));
     }
-    match api::settings_patch(State(app), v.who(), Json(req)).await {
+    // Lane d (P10b): fewer days kept, asked first.
+    let q = crate::destroy::ConfirmQ {
+        confirm: super::confirm::id_of(&form),
+    };
+    match api::settings_patch(State(app), v.who(), Query(q), Json(req)).await {
         Ok(_) if backup.is_some() => refresh(),
         Ok(Json(r)) => msg(
             true,
@@ -736,7 +761,7 @@ pub(crate) async fn settings_save_server(
                 }
             },
         ),
-        Err(e) => err_part(e),
+        Err(e) => super::confirm::or_err(e, "/c/settings", &form, "Save"),
     }
 }
 
@@ -765,7 +790,7 @@ pub(crate) async fn settings_save_ci(
         .filter_map(|(s, v)| Some((s, Val::Text(v?))))
         .collect(),
     );
-    match api::settings_patch(State(app), v.who(), Json(req)).await {
+    match api::settings_patch(State(app), v.who(), Query(Default::default()), Json(req)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
     }

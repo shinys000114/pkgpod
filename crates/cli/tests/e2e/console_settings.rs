@@ -385,7 +385,13 @@ fn console_settings_address_and_delete() {
     let said = boss.send("/c/r/gone/delete", &[("confirm", "gon")]);
     assert!(said.contains("Type the repository"), "{said}");
     assert!(s.cli(&["repo", "show", "gone"]).is_ok());
-    let (_, h, said) = sent(&boss, "/c/r/gone/delete", &[("confirm", "gone")]);
+    // Lane d (P10b): what it loses, then its button (the form again
+    // with the confirm id).
+    let asked = boss.send("/c/r/gone/delete", &[("confirm", "gone")]);
+    let id = console_confirm_id(&asked).unwrap_or_else(|| panic!("{asked}"));
+    assert!(s.cli(&["repo", "show", "gone"]).is_ok());
+    let again = [("confirm", "gone"), ("confirm_id", id.as_str())];
+    let (_, h, said) = sent(&boss, "/c/r/gone/delete", &again);
     assert!(
         said.contains("deleted") && h.contains("HX-Redirect=/repos"),
         "{h} {said}"

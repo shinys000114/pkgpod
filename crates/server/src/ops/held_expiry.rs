@@ -162,7 +162,7 @@ mod tests {
 
         use crate::api::Who;
         use crate::api::held::tests::admin;
-        use crate::api::held::{held_reject, held_release};
+        use crate::api::held::{held_reject_confirmed, held_release};
 
         let (_d, app) = crate::serving::proxy::tests::app();
         let n = pkgpod_engine::NewRepo {
@@ -180,9 +180,9 @@ mod tests {
         let st = || State(app.clone());
         let at = |id: i64| Path(("acme".to_string(), id));
         let reason = Bytes::from_static(br#"{"reason": "holds a key"}"#);
-        let said = held_reject(st(), Who(admin()), at(why), reason).await;
+        let said = held_reject_confirmed(st(), Who(admin()), at(why), reason).await;
         assert_eq!(said.unwrap().0["reason"], "holds a key");
-        let said = held_reject(st(), Who(admin()), at(bare), Bytes::new()).await;
+        let said = held_reject_confirmed(st(), Who(admin()), at(bare), Bytes::new()).await;
         assert_eq!(said.unwrap().0["reason"], "");
         let out_v = held_release(st(), Who(admin()), at(out)).await.unwrap();
         assert!(out_v.0["version"].is_i64(), "{}", out_v.0);

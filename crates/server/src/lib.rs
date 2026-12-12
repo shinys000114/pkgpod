@@ -9,6 +9,8 @@ pub mod auth;
 pub mod checks;
 pub mod classes;
 pub mod config;
+/// Lane d (P10b): confirming what cannot be undone.
+pub mod destroy;
 pub mod fetch;
 pub mod hooks;
 pub mod jobs;
@@ -82,6 +84,17 @@ pub enum Error {
     /// `second_factor_setup`.
     #[error("Turn on two-step sign-in in the console first.")]
     SecondFactorSetup,
+    /// Lane d (P10b): a call that cannot be undone, made without the
+    /// id its first answer gives: a 428, code `confirm_required`, with
+    /// what it would lose and that id ([`destroy`]).
+    #[error("{message}")]
+    ConfirmRequired {
+        message: String,
+        /// What it loses, in a sentence (the console's words).
+        said: String,
+        loss: Box<serde_json::Value>,
+        confirm: String,
+    },
     #[error(transparent)]
     Engine(#[from] pkgpod_engine::Error),
     #[error(transparent)]
@@ -125,6 +138,7 @@ impl Error {
             | Error::TokenRequired
             | Error::SecondFactor(_) => StatusCode::UNAUTHORIZED,
             Error::LoginLocked(_) => StatusCode::TOO_MANY_REQUESTS,
+            Error::ConfirmRequired { .. } => StatusCode::PRECONDITION_REQUIRED,
             Error::Engine(E::Offline(_)) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Store(e) => e.status(),
             Error::Engine(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
@@ -176,6 +190,7 @@ impl Error {
             Error::TokenRequired => envelope::TOKEN_REQUIRED,
             Error::SecondFactor(_) => envelope::SECOND_FACTOR,
             Error::SecondFactorSetup => envelope::SECOND_FACTOR_SETUP,
+            Error::ConfirmRequired { .. } => envelope::CONFIRM_REQUIRED,
             _ => envelope::code_of(self.status()),
         }
     }
@@ -197,7 +212,13 @@ impl IntoResponse for Error {
             Error::Field { field, .. } => Some(field.as_str()),
             _ => None,
         };
-        let mut r = envelope::answer(st, self.code(), &told, field, &logged);
+        let mut r = match &self {
+            Error::ConfirmRequired { loss, confirm, .. } => {
+                let extra = serde_json::json!({"loss": loss, "confirm": confirm});
+                envelope::answer_with(st, self.code(), &told, &logged, extra)
+            }
+            _ => envelope::answer(st, self.code(), &told, field, &logged),
+        };
         if st == StatusCode::UNAUTHORIZED {
             r.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
@@ -301,6 +322,8 @@ pub struct App {
     pub(crate) pinned: serving::cooldown::Pinned,
     /// Lane d (P10b): repositories' quotas ([`ops::quota`]).
     pub quota: ops::quota::Quotas,
+    /// Lane d (P10b): the confirm ids given ([`destroy`]).
+    pub confirms: destroy::Confirms,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -468,6 +491,7 @@ impl App {
             names_gen: Default::default(),
             pinned: Default::default(),
             quota: Default::default(),
+            confirms: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]
@@ -1280,7 +1304,7 @@ mod tests {
     use std::sync::mpsc;
 
     use axum::Json;
-    use axum::extract::{Path, State};
+    use axum::extract::{Path, Query, State};
     use pkgpod_engine::NewRepo;
     use pkgpod_proto::host::Host;
     use serde_json::json;
@@ -1917,6 +1941,7 @@ mod tests {
             State(app.clone()),
             Who(dev),
             Path("hello".into()),
+            Query(Default::default()),
             Json(req),
         );
         let between = across_a_delete(&app, write).await;
@@ -1974,6 +1999,7 @@ mod tests {
             State(app.clone()),
             Who(who.clone()),
             Path("g".into()),
+            Query(Default::default()),
             Json(api::PatchReq {
                 settings: json!({ "members": list }),
                 trust_address: false,
