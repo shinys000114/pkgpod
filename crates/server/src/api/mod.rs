@@ -3517,7 +3517,7 @@ pub(crate) async fn user_patch(
         }
         // Made a server admin: its admin tokens that name no repository
         // go ([`crate::auth::Auth::set_flags`]).
-        let (u, admin_gone) = app.auth.set_flags(&user, req.admin, req.disabled)?;
+        let (u, admin_gone, unlinked) = app.auth.set_flags(&user, req.admin, req.disabled)?;
         let mut detail = tokens_gone(gone);
         if admin_gone > 0 {
             let s = if admin_gone == 1 { "" } else { "s" };
@@ -3530,9 +3530,20 @@ pub(crate) async fn user_patch(
                 format!("{detail}; {made}")
             };
         }
+        // Lane y (P10d): let back in, its linked accounts went.
+        if unlinked > 0 {
+            let s = if unlinked == 1 { "" } else { "s" };
+            let let_in = format!("let back in: {unlinked} linked account{s} unlinked");
+            detail = if detail.is_empty() {
+                let_in
+            } else {
+                format!("{detail}; {let_in}")
+            };
+        }
         app.auth.audit(c.name(), "user change", &user, &detail);
         let mut v = json!(u);
         v["tokens_deleted"] = json!(gone + admin_gone);
+        v["identities_unlinked"] = json!(unlinked);
         Ok(Json(v))
     })
     .await

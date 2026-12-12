@@ -1123,8 +1123,21 @@ fn schemas() -> Value {
                             "How many of the user's tokens the change deleted: all of them with a new password (unless keep_tokens); made a server admin, those of role admin that name no repository.",
                         ),
                     ),
+                    (
+                        "identities_unlinked",
+                        text_int(
+                            "How many linked accounts the change unlinked: let back in (disabled false), a user loses those kept while it was locked out.",
+                        ),
+                    ),
                 ],
-                &["name", "admin", "disabled", "created", "tokens_deleted"],
+                &[
+                    "name",
+                    "admin",
+                    "disabled",
+                    "created",
+                    "tokens_deleted",
+                    "identities_unlinked",
+                ],
             ),
         ),
         (
@@ -3196,7 +3209,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/access-review", "access_review", "Who and what reaches the repository repo, or every one: grants, team members, tokens, trust rules and hooks, each with its last use, flagged never_used, unused_90_days, no_expiry (a token) or no_two_step (an admin without two-step sign-in). Server admins see every repository's and the server admins; a repository's admins see their repositories' (without repo: each they administer), naming no other repository.")
             .query("repo", string(), "A repository; left out: every one the caller may review.")
             .reply(200, "The review.", sref("AccessReview")),
-        op("get", "/api/v1/users/{user}/offboard", "offboard_get", "What offboarding the user would do (server admins): disable it, end its console sessions, revoke its tokens, unlink its sign-in identities, take it out of the teams a sign-in integration put it in; the trust rules acting as it and the repositories it is the only admin of are named and left as they are.")
+        op("get", "/api/v1/users/{user}/offboard", "offboard_get", "What offboarding the user would do (server admins): disable it, end its console sessions, revoke its tokens and the device codes it approved, keep its linked accounts until it is let back in, take it out of the teams a sign-in integration put it in; the trust rules acting as it and the repositories it is the only admin of are named and left as they are.")
             .reply(200, "The plan.", sref("Offboard")),
         op("post", "/api/v1/users/{user}/offboard", "offboard_post", "Offboards the user as GET plans it, in one change (server admins); audited. The last server admin is not offboarded (400).")
             .reply(200, "What was done.", sref("Offboard")),
@@ -3602,7 +3615,9 @@ fn lane_c_offboard() -> Value {
             ),
             (
                 "identities",
-                text_strings("Its sign-in identities unlinked, as INTEGRATION SUBJECT."),
+                text_strings(
+                    "Its linked accounts, as INTEGRATION USERNAME: kept while it is locked out, so that none signs anyone in (nor makes a new user), and unlinked when it is let back in.",
+                ),
             ),
             (
                 "teams",

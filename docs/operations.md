@@ -806,7 +806,9 @@ changed, even when a rule matches them; a rule's member whose role an
 admin changes is then one added by hand. A provider that gives no list
 of groups (Google, an OpenID provider without the claim) leaves the
 teams as they are; an empty list takes the person out of the teams
-the rules gave. Each change is in the audit log, by `signin:<name>`.
+the rules gave. So does any list once the integration has no rule
+left: removing the last rule takes people out of its teams at their
+next sign-in, as removing one rule of several does. Each change is in the audit log, by `signin:<name>`.
 The teams' rights are given as any team's, by the repositories'
 admins.
 

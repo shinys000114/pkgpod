@@ -286,17 +286,28 @@ pub fn sign_up(db: &Db, auth: &Auth, i: &Integration, ext: &ExternalUser) -> Res
 /// groups a sign-in through it read: adds them to the teams a rule
 /// gives, with the higher role of the rules that match; sets the role
 /// of a membership `i` made; takes them out of the teams `i` put them
-/// in that no rule gives any more. Memberships added by hand (or by
-/// another integration) are never changed. Nothing when `i` has no
-/// rules or the provider gave no list (`groups` none). Each change is
-/// audited (kind team, by `signin:<name>`).
+/// in that no rule gives any more (every one, lane y (P10d), when `i`
+/// has no rule left). Memberships added by hand (or by another
+/// integration) are never changed. Nothing when the provider gave no
+/// list (`groups` none), nor without rules when `user` holds no place
+/// of `i`'s (no write then). Each change is audited (kind team, by
+/// `signin:<name>`).
 pub fn sync_groups(db: &Db, i: &Integration, user: &User, groups: Option<&[String]>) -> Result<()> {
     let Some(groups) = groups else {
         return Ok(());
     };
     let rules = store::rules_of(db, i.id)?;
     if rules.is_empty() {
-        return Ok(());
+        let holds: bool = db.read(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM team_members WHERE user = ?1 AND source = ?2)",
+                params![user.id, i.id],
+                |r| r.get(0),
+            )
+        })?;
+        if !holds {
+            return Ok(());
+        }
     }
     let flat: Vec<(String, i64, String)> = rules
         .iter()

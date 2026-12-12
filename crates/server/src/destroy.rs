@@ -234,7 +234,8 @@ pub fn engine_loss(what: &str, l: &pkgpod_engine::loss::Loss) -> (String, Value)
 /// The loss of deleting user `name`: its grants, tokens and teams;
 /// lane s (P10c): its linked accounts and console sessions where it
 /// has any, and the repositories it is the only admin of, left with
-/// none.
+/// none; lane y (P10d): the trust rules that act as it, which go with
+/// it.
 pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
     let u = app.auth.user(name)?;
     let subject = format!("user:{name}");
@@ -247,7 +248,7 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
         .collect();
     let tokens = app.auth.tokens(Some(name))?.len() as u64;
     let now = pkgpod_base::now();
-    let (teams, identities, sessions, alone) = app.db.read(|c| {
+    let (teams, identities, sessions, alone, trust) = app.db.read(|c| {
         let strings = |q: &str| -> rusqlite::Result<Vec<String>> {
             let mut st = c.prepare(q)?;
             st.query_map([u.id], |r| r.get(0))?.collect()
@@ -266,7 +267,9 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
             |r| r.get(0),
         )?;
         let sessions = sessions as u64;
-        Ok::<_, rusqlite::Error>((teams, identities, sessions, only_admin_of(c, u.id)?))
+        let trust = strings("SELECT name FROM trust_rules WHERE user = ?1 ORDER BY name")?;
+        let alone = only_admin_of(c, u.id)?;
+        Ok::<_, rusqlite::Error>((teams, identities, sessions, alone, trust))
     })?;
     let mut names: Vec<String> = grants
         .iter()
@@ -286,6 +289,7 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
     if sessions > 0 {
         names.push(count(sessions, "console session", "console sessions"));
     }
+    names.extend(trust.iter().map(|t| format!("trust rule {t} acting as it")));
     names.extend(alone.iter().map(|r| format!("{r} left with no admin")));
     let mut parts = vec![
         count(grants.len() as u64, "grant", "grants"),
@@ -299,6 +303,14 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
     if sessions > 0 {
         parts.push(count(sessions, "console session", "console sessions"));
     }
+    if !trust.is_empty() {
+        let n = trust.len() as u64;
+        parts.push(count(
+            n,
+            "trust rule acting as it",
+            "trust rules acting as it",
+        ));
+    }
     let mut said = format!("Deleting user {name} takes away {}.", and_list(&parts));
     if !alone.is_empty() {
         said += &format!(" It leaves {} with no admin.", and_list(&alone));
@@ -306,7 +318,8 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
     Ok((
         said,
         json!({"grants": grants, "tokens": tokens, "teams": teams, "identities": identities,
-               "sessions": sessions, "only_admin_of": alone, "names": names}),
+               "sessions": sessions, "trust_rules": trust, "only_admin_of": alone,
+               "names": names}),
     ))
 }
 
@@ -343,16 +356,26 @@ fn only_admin_of(c: &rusqlite::Connection, user: i64) -> rusqlite::Result<Vec<St
     st.query_map([user], |r| r.get(0))?.collect()
 }
 
-/// The loss of deleting team `name`: its grants and its members' place.
+/// The loss of deleting team `name`: its grants and its members' place;
+/// lane y (P10d): the sign-in group rules that put people in it, which
+/// go with it.
 pub fn team_loss(app: &App, name: &str) -> Result<(String, Value)> {
     let subject = format!("team:{name}");
-    let members: Vec<String> = app.db.read(|c| {
-        let mut st = c.prepare(
+    let (members, rules) = app.db.read(|c| {
+        let strings = |q: &str| -> rusqlite::Result<Vec<String>> {
+            let mut st = c.prepare(q)?;
+            st.query_map([name], |r| r.get(0))?.collect()
+        };
+        let members = strings(
             "SELECT u.name FROM team_members m JOIN teams t ON t.id = m.team
              JOIN users u ON u.id = m.user WHERE t.name = ?1 ORDER BY u.name",
         )?;
-        st.query_map([name], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()
+        let rules = strings(
+            "SELECT i.name || ': ' || g.pattern FROM idp_group_rules g
+               JOIN idps i ON i.id = g.idp JOIN teams t ON t.id = g.team
+             WHERE t.name = ?1 ORDER BY i.name, g.id",
+        )?;
+        Ok::<_, rusqlite::Error>((members, rules))
     })?;
     let there: bool = app.db.read(|c| {
         c.query_row(
@@ -384,14 +407,22 @@ pub fn team_loss(app: &App, name: &str) -> Result<(String, Value)> {
     if !members.is_empty() {
         names.push(format!("the place of {} in it", members.join(", ")));
     }
-    let said = format!(
+    names.extend(rules.iter().map(|r| format!("sign-in rule {r}")));
+    let mut said = format!(
         "Deleting team {name} takes away {} from {}.",
         count(grants.len() as u64, "grant", "grants"),
         count(members.len() as u64, "member", "members"),
     );
+    if !rules.is_empty() {
+        let n = rules.len() as u64;
+        said += &format!(
+            " It removes {} that put people in it at sign-in.",
+            count(n, "group rule", "group rules")
+        );
+    }
     Ok((
         said,
-        json!({"grants": grants, "members": members, "names": names}),
+        json!({"grants": grants, "members": members, "rules": rules, "names": names}),
     ))
 }
 
@@ -498,8 +529,10 @@ mod tests {
 
     /// Lane s (P10c): deleting a user names its linked accounts, its
     /// console sessions and the repositories it is the only admin of,
-    /// besides its grants, tokens and teams; with none of those, the
-    /// sentence is as it was.
+    /// besides its grants, tokens and teams; lane y (P10d): and the
+    /// trust rules acting as it. With none of those, the sentence is as
+    /// it was. Deleting a team names the sign-in group rules that put
+    /// people in it.
     #[test]
     fn a_users_loss_names_links_sessions_and_lone_repositories() {
         use crate::auth::{NewSession, Role, SessionState, TokenKind};
@@ -545,6 +578,18 @@ mod tests {
                     "INSERT INTO identities (user, idp, subject, username, created)
                      VALUES (?1, 1, 'sub-1', 'bob', 0)",
                     [bob.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO trust_rules (name, issuer, audience, claims, user, repos, write,
+                                              minutes, created)
+                     VALUES ('ci-publish', 'https://ci.example.org', 'pkgpod', '{}', ?1, '[]',
+                             1, 10, 0)",
+                    [bob.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO idp_group_rules (idp, pattern, team, role)
+                     SELECT 1, 'eng-*', id, 'member' FROM teams WHERE name = 'qa'",
+                    [],
                 )
             })
             .unwrap();
@@ -552,23 +597,46 @@ mod tests {
         assert_eq!(
             said,
             "Deleting user bob takes away 2 grants, 1 token, 1 team membership, \
-             1 linked account and 1 console session. It leaves acme with no admin."
+             1 linked account, 1 console session and 1 trust rule acting as it. \
+             It leaves acme with no admin."
         );
         let names = loss["names"].to_string();
         for n in [
             "linked account at corp (bob)",
             "1 console session",
+            "trust rule ci-publish acting as it",
             "acme left with no admin",
         ] {
             assert!(names.contains(n), "{n}: {names}");
         }
         assert!(!names.contains("debs left"), "{names}");
         assert_eq!(loss["only_admin_of"], json!(["acme"]));
+        assert_eq!(loss["trust_rules"], json!(["ci-publish"]));
         let (said, _) = user_loss(&app, "carol").unwrap();
         assert_eq!(
             said,
             "Deleting user carol takes away 1 grant, 0 tokens and 0 team memberships."
         );
+        let (said, loss) = team_loss(&app, "qa").unwrap();
+        assert_eq!(
+            said,
+            "Deleting team qa takes away 0 grants from 1 member. \
+             It removes 1 group rule that put people in it at sign-in."
+        );
+        assert_eq!(loss["rules"], json!(["corp: eng-*"]));
+        assert!(
+            loss["names"]
+                .to_string()
+                .contains("sign-in rule corp: eng-*"),
+            "{loss}"
+        );
+        app.auth.create_team("ops", None).unwrap();
+        let (said, loss) = team_loss(&app, "ops").unwrap();
+        assert_eq!(
+            said,
+            "Deleting team ops takes away 0 grants from 0 members."
+        );
+        assert_eq!(loss["rules"], json!([]));
     }
 
     /// A call's key holds no body it was sent, only its hash; another

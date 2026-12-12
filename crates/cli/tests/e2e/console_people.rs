@@ -408,6 +408,16 @@ fn people_sign_in_drawer_and_lock_out() {
     ] {
         assert!(plan.contains(want), "{want}: {plan}");
     }
+    // Lane y (P10d): a linked account is kept until they are let back in.
+    let plan = boss.text("/people/erin/offboard");
+    for want in [
+        "<b>Keeps 1 linked account until they are let back in</b>",
+        "hub erin-gh. While erin is locked out",
+        "Letting erin back in unlinks it.",
+        "<b>Links do not come back.</b>",
+    ] {
+        assert!(plan.contains(want), "{want}: {plan}");
+    }
     let done = boss.send("/c/users/lead/offboard", &[]);
     assert!(
         done.contains("Locked lead out: logged out 1 browser and deleted 3 tokens."),
@@ -430,7 +440,10 @@ fn people_sign_in_drawer_and_lock_out() {
     assert!(token_ids(&s, "prune").is_empty() && token_ids(&s, "lab-hosts").is_empty());
     let lead = boss.text("/people/rights?subject=user:lead");
     assert!(
-        lead.contains("tokens and links deleted when they were locked out do not come back."),
+        lead.contains(
+            "tokens deleted when they were locked out do not come back, and their linked \
+             accounts are unlinked."
+        ),
         "{lead}"
     );
     assert!(lead.contains(">Let back in</button>"), "{lead}");

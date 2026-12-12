@@ -4,9 +4,12 @@
 //! with the fake OpenID provider and the fake LDAP directory: team
 //! places an admin set by hand, or another integration's rules gave,
 //! outlive an integration's rules; a disabled user is refused before
-//! anything of theirs changes; offboarding unlinks the user's accounts
-//! and takes the places the rules gave, leaving those given by hand,
-//! and letting the user back in brings neither back.
+//! anything of theirs changes; offboarding keeps the user's accounts
+//! linked while they are locked out (lane y, P10d: no new user is made
+//! of one) and takes the places the rules gave, leaving those given by
+//! hand; letting the user back in unlinks the accounts and brings
+//! neither back. With no group rule left, a sign-in takes out the
+//! places the rules gave.
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -150,8 +153,9 @@ fn signin_places_set_by_hand_outlive_the_rules() {
 /// A disabled user is refused at the callback before anything of
 /// theirs changes: no session, no new user (auto_signup), their teams
 /// not set by the groups; a link begun before an admin disabled the
-/// user links nothing. Let back in, the rules apply again. An LDAP
-/// directory's disabled user is refused before the directory is asked.
+/// user links nothing, even after they are let back in. Let back in,
+/// their link is gone. An LDAP directory's disabled user is refused
+/// before the directory is asked.
 #[test]
 fn signin_a_disabled_user_is_refused_before_anything_changes() {
     let s = Server::start();
@@ -170,24 +174,30 @@ fn signin_a_disabled_user_is_refused_before_anything_changes() {
     assert_eq!(places(&s, "carol"), ["devs member corp"], "not synced");
     assert_eq!(db_rows(&s, "SELECT count(*) FROM users"), users);
 
-    // A link begun by dave, disabled before the provider sends him back.
+    // A link begun by dave, disabled before the provider sends him back
+    // (lane y, P10d): the flow goes with the disabling, so it links
+    // nothing, even once he is let back in.
     s.add_user("dave", &[]);
     let (_, sid, _) = console_login(&s, "dave", "dave-password");
     let me = format!("pkgpod_session={sid}");
     let (to, flow) = sso_begin(&s, "/login/sso/corp?link=1", &me);
     s.pkgpod("user set dave --disabled true");
+    s.pkgpod("user set dave --disabled false");
     let claims = json!({"sub": "d-1", "preferred_username": "dave"});
     let (st, page, _) = sso_back(&s, &corp, "corp", &to, &flow, claims);
-    assert_eq!(st, 403, "{page}");
-    assert!(page.contains("disabled"), "{page}");
+    assert_eq!(st, 400, "{page}");
+    assert!(page.contains("not begun in this browser"), "{page}");
     let linked = "SELECT count(*) FROM identities x JOIN users u ON u.id = x.user \
                   WHERE u.name = 'dave'";
     assert_eq!(db_rows(&s, linked), ["0"]);
 
-    // Let back in: the rules apply again.
+    // Let back in (lane y, P10d): her link kept while she was disabled
+    // goes, and with it signing in through corp, under that name.
     s.pkgpod("user set carol --disabled false");
-    signs_in(&s, &corp, "corp", "c-1", "carol", json!([]));
-    assert_eq!(places(&s, "carol"), Vec::<String>::new());
+    let claims = json!({"sub": "c-1", "preferred_username": "carol", "groups": []});
+    let (st, page, _) = sso_sign_in(&s, &corp, "corp", claims);
+    assert_eq!(st, 403, "{page}");
+    assert!(page.contains("the user name carol is taken here"), "{page}");
 
     // bob, the directory's, disabled.
     let binds = directory(&s);
@@ -206,12 +216,15 @@ fn signin_a_disabled_user_is_refused_before_anything_changes() {
 
 /// Offboarding: the plan names the user's linked accounts (an OpenID
 /// provider's, a directory's) and the places the rules gave; applied,
-/// they are gone with the tokens (a master token's host token too) and
-/// the session, and a place given by hand stays. The provider's account
-/// no longer signs in (its user name is taken now), nor the directory's
-/// password; letting the user back in brings none of it back.
+/// the places go with the tokens (a master token's host token too) and
+/// the session, and a place given by hand stays. Lane y (P10d): the
+/// links stay while the user is locked out, so the provider's account
+/// is refused as a disabled user's, and makes no new user where the
+/// integration lets new people in (alice, whose name there is not hers
+/// here), nor does the directory's password. Letting the user back in
+/// unlinks them, and brings none of it back.
 #[test]
-fn offboard_unlinks_and_takes_the_places_rules_gave() {
+fn offboard_keeps_links_until_let_back_in_and_takes_the_places_rules_gave() {
     let s = Server::start();
     s.add_repo("hello files");
     s.upload_text("hello", "a.txt", "a");
@@ -245,6 +258,17 @@ fn offboard_unlinks_and_takes_the_places_rules_gave() {
     // bob, the directory's.
     let binds = directory(&s);
     assert_eq!(form(&s, "bob", "bob12345").0, 303, "made");
+    // alice, made by an admin, linked as asmith there.
+    s.add_user("alice", &[]);
+    let (_, asid, _) = console_login(&s, "alice", "alice-password");
+    let (to, flow) = sso_begin(
+        &s,
+        "/login/sso/corp?link=1",
+        &format!("pkgpod_session={asid}"),
+    );
+    let asmith = json!({"sub": "a-1", "preferred_username": "asmith", "groups": ["acme:devs"]});
+    let (st, page, _) = sso_back(&s, &corp, "corp", &to, &flow, asmith.clone());
+    assert_eq!(st, 200, "{page}");
 
     let pw = admin_password(&s);
     let plan = |user: &str| {
@@ -259,21 +283,66 @@ fn offboard_unlinks_and_takes_the_places_rules_gave() {
     assert_eq!(p["tokens"], json!(["web1 (host)", "fleet (master)"]), "{p}");
     assert_eq!(p["sessions"], 1, "{p}");
     assert_eq!(plan("bob")["identities"], json!(["dir bob"]));
-    for u in ["carol", "bob"] {
+    assert!(
+        p["summary"]
+            .as_str()
+            .unwrap()
+            .contains("keep 1 linked account(s) until let back in"),
+        "{p}"
+    );
+    // A device code carol approved and nobody took yet, and a link she
+    // began: they would pay out after she is let back in.
+    sql(
+        &s,
+        "INSERT INTO device_codes (hash, user_code, name, state, user, created, expires)
+           SELECT x'01', 'BCDF-GHJK', 'laptop', 'approved', id, 0, 4000000000
+           FROM users WHERE name = 'carol';
+         INSERT INTO login_flows (state, idp, nonce, verifier, purpose, user, created, expires)
+           SELECT 'st', i.id, 'n', 'v', 'link', u.id, 0, 4000000000
+           FROM users u, idps i WHERE u.name = 'carol' AND i.name = 'corp';",
+    );
+    let pending = "SELECT (SELECT count(*) FROM device_codes) + (SELECT count(*) FROM login_flows \
+                   WHERE user IS NOT NULL)";
+    assert_eq!(db_rows(&s, pending), ["2"]);
+    for u in ["carol", "bob", "alice"] {
         let out = s.pkgpod(&format!("user offboard {u} --yes"));
         assert!(out.contains(&format!("offboarded {u}")), "{out}");
     }
     assert_eq!(places(&s, "carol"), ["hand member hand"]);
     let linked = "SELECT count(*) FROM identities x JOIN users u ON u.id = x.user \
-                  WHERE u.name IN ('carol', 'bob')";
-    assert_eq!(db_rows(&s, linked), ["0"]);
+                  WHERE u.name IN ('carol', 'bob', 'alice')";
+    assert_eq!(db_rows(&s, linked), ["3"], "kept while locked out");
+    assert_eq!(db_rows(&s, pending), ["0"]);
     assert_eq!(file(), 401);
     assert_eq!(carol.get("/account").send().unwrap().status().as_u16(), 303);
+    // Their accounts there sign in nobody, and make nobody.
+    let users = db_rows(&s, "SELECT count(*) FROM users");
+    for (who, claims) in [
+        (
+            "carol",
+            json!({"sub": "c-1", "preferred_username": "carol"}),
+        ),
+        ("alice", asmith),
+    ] {
+        let (st, page, h) = sso_sign_in(&s, &corp, "corp", claims);
+        assert_eq!(st, 403, "{who}: {page}");
+        assert!(page.contains("Your account is disabled"), "{who}: {page}");
+        assert_eq!(cookie_set(&h, "pkgpod_session"), None);
+    }
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM users"), users);
+    assert!(db_rows(&s, "SELECT name FROM users WHERE name = 'asmith'").is_empty());
+    assert_eq!(places(&s, "alice"), Vec::<String>::new());
+    let n = binds();
+    assert_eq!(form(&s, "bob", "bob12345"), (200, None));
+    assert_eq!(form(&s, "Bob", "bob12345"), (200, None));
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM users"), users);
+    assert_eq!(binds(), n + 1, "Bob is asked of the directory, bob not");
 
-    // Let back in: none of it comes back.
+    // Let back in: the links go, and none of it comes back.
     for u in ["carol", "bob"] {
         s.pkgpod(&format!("user set {u} --disabled false"));
     }
+    assert_eq!(db_rows(&s, linked), ["1"], "alice's alone");
     let claims = json!({"sub": "c-1", "preferred_username": "carol", "groups": ["acme:devs"]});
     let (st, page, h) = sso_sign_in(&s, &corp, "corp", claims);
     assert_eq!(st, 403, "{page}");
@@ -284,4 +353,40 @@ fn offboard_unlinks_and_takes_the_places_rules_gave() {
     let n = binds();
     assert_eq!(form(&s, "bob", "bob12345"), (200, None));
     assert_eq!(binds(), n, "no account of his there to ask");
+}
+
+/// Lane y (P10d): with its last group rule removed, an integration's
+/// next sign-in that reads a list of groups takes the person out of the
+/// teams its rules gave, as removing one rule of several does; one with
+/// no list leaves them, and a place given by hand stays.
+#[test]
+fn signin_the_last_rule_removed_takes_its_places_out() {
+    let s = Server::start();
+    let corp = oidc_signin(&s, "corp", true);
+    for t in ["devs", "hand"] {
+        s.pkgpod(&format!("team add {t}"));
+    }
+    s.pkgpod("signin groups corp --set acme:devs=devs");
+    signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
+    s.pkgpod("team join hand carol");
+    assert_eq!(
+        places(&s, "carol"),
+        ["devs member corp", "hand member hand"]
+    );
+    s.pkgpod("signin groups corp --clear");
+    let none = json!({"sub": "c-1", "preferred_username": "carol"});
+    let (st, page, _) = sso_sign_in(&s, &corp, "corp", none);
+    assert_eq!(st, 200, "{page}");
+    assert_eq!(
+        places(&s, "carol"),
+        ["devs member corp", "hand member hand"]
+    );
+    signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
+    assert_eq!(places(&s, "carol"), ["hand member hand"]);
+    let rows = db_rows(
+        &s,
+        "SELECT actor || ' ' || detail FROM audit WHERE action = 'team member' \
+         AND detail = '-carol'",
+    );
+    assert_eq!(rows, ["signin:corp -carol"]);
 }

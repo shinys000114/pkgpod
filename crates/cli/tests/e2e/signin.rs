@@ -564,12 +564,23 @@ fn signin_through_an_integration_at_the_console() {
     assert_eq!(st, 403, "{page}");
     assert!(page.contains("Your account is disabled"), "{page}");
     assert!(set_cookie(&h, "pkgpod_session").is_none());
-    s.cli(&["user", "set", "alice", "--disabled", "false"])
+    // Lane y (P10d): let back in, the link kept while she was disabled
+    // goes.
+    let out = s
+        .cli(&["user", "set", "alice", "--disabled", "false"])
         .unwrap();
+    assert!(
+        out.contains("1 linked account(s) of alice unlinked"),
+        "{out}"
+    );
+    assert_eq!(sign_in(&s, &idp, ann.clone()).0, 403);
 
-    // Unlinked (alice keeps her password), then nobody's again.
+    // Linked again, unlinked (alice keeps her password), then nobody's
+    // again.
     let (_, sid, csrf) = console_login(&s, "alice", "alice-password");
     let me = format!("pkgpod_session={sid}");
+    let (to, flow) = begin(&s, "/login/sso/corp?link=1", &me);
+    assert_eq!(back(&s, &idp, &to, ann.clone(), &flow).0, 200);
     let id = mine_id(&s, &me);
     let r = browser()
         .delete(format!("{}/api/v1/me/identities/{id}", s.api))

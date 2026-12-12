@@ -536,7 +536,10 @@ pub struct Offboard {
     pub sessions: i64,
     /// Its tokens, revoked: `name (kind)`.
     pub tokens: Vec<String>,
-    /// Its sign-in identities, unlinked: `integration subject`.
+    /// Its linked accounts, `integration username`: kept while it is
+    /// disabled, so that each stays its own and signs nobody in (no new
+    /// user is made of one, where the integration lets new people in);
+    /// unlinked when it is let back in ([`crate::auth::Auth::set_flags`]).
     pub identities: Vec<String>,
     /// Its team memberships a sign-in integration made, removed.
     pub teams: Vec<String>,
@@ -615,10 +618,12 @@ fn offboard_words(p: &Offboard) -> String {
     }];
     out.push(format!("end {} console session(s)", p.sessions));
     out.push(format!("revoke {} token(s)", p.tokens.len()));
-    out.push(format!(
-        "unlink {} sign-in identit(ies)",
-        p.identities.len()
-    ));
+    if !p.identities.is_empty() {
+        out.push(format!(
+            "keep {} linked account(s) until let back in, then unlink them",
+            p.identities.len()
+        ));
+    }
     out.push(format!(
         "take it out of {} team(s) a sign-in integration put it in",
         p.teams.len()
@@ -662,7 +667,10 @@ pub(crate) async fn offboard_post(
             tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [u.id])?;
             tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
             tx.execute("DELETE FROM tokens WHERE user = ?1", [u.id])?;
-            tx.execute("DELETE FROM identities WHERE user = ?1", [u.id])?;
+            // Lane y (P10d): what would pay out after "Let back in": a
+            // device code approved and not yet taken, a link begun.
+            tx.execute("DELETE FROM device_codes WHERE user = ?1", [u.id])?;
+            tx.execute("DELETE FROM login_flows WHERE user = ?1", [u.id])?;
             tx.execute(
                 "DELETE FROM team_members WHERE user = ?1 AND source IS NOT NULL",
                 [u.id],

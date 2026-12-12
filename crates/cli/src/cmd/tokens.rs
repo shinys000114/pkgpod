@@ -261,7 +261,10 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
         println!("{}", s(&v["summary"]));
         for (k, words) in [
             ("tokens", "tokens revoked"),
-            ("identities", "sign-in identities unlinked"),
+            (
+                "identities",
+                "linked accounts kept until let back in, then unlinked",
+            ),
             ("teams", "teams left"),
         ] {
             let l: Vec<String> = v[k].as_array().into_iter().flatten().map(s).collect();

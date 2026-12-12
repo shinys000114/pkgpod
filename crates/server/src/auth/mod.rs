@@ -867,41 +867,56 @@ impl Auth {
     /// name no repository, in the same transaction: made as a
     /// repository admin's, they would act as a server admin's from now
     /// on, which nobody chose ([`Caller::is_admin`]); the user makes a
-    /// new one (`pkgpod login --admin`). The user as changed, and how
-    /// many tokens went.
+    /// new one (`pkgpod login --admin`). Lane y (P10d): a user disabled
+    /// loses its sessions, its approved device codes and the links it
+    /// began; its linked accounts stay, so that each signs nobody in
+    /// while it is disabled. Let back in, it loses them: links do not
+    /// come back. The user as changed, how many tokens went, and how
+    /// many linked accounts.
     pub fn set_flags(
         &self,
         name: &str,
         admin: Option<bool>,
         disabled: Option<bool>,
-    ) -> Result<(User, usize)> {
+    ) -> Result<(User, usize, usize)> {
         let u = self.user(name)?;
         let admin = admin.unwrap_or(u.admin);
         let disabled = disabled.unwrap_or(u.disabled);
         if u.admin && !u.disabled && (!admin || disabled) {
             self.keep_an_admin(&u)?;
         }
-        let gone = self.db.write(|tx| {
-            // Read again here: a promotion is counted once.
-            let was: bool = tx.query_row("SELECT admin FROM users WHERE id = ?1", [u.id], |r| {
-                r.get(0)
-            })?;
+        let (gone, unlinked) = self.db.write(|tx| {
+            // Read again here: a promotion is counted once, and so is a
+            // letting back in.
+            let (was, was_off): (bool, bool) = tx.query_row(
+                "SELECT admin, disabled FROM users WHERE id = ?1",
+                [u.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             tx.execute(
                 "UPDATE users SET admin = ?1, disabled = ?2 WHERE id = ?3",
                 params![admin, disabled, u.id],
             )?;
             if disabled {
                 tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
+                tx.execute("DELETE FROM device_codes WHERE user = ?1", [u.id])?;
+                tx.execute("DELETE FROM login_flows WHERE user = ?1", [u.id])?;
             }
+            let unlinked = if was_off && !disabled {
+                tx.execute("DELETE FROM identities WHERE user = ?1", [u.id])?
+            } else {
+                0
+            };
             if admin && !was {
-                return tx.execute(
+                let gone = tx.execute(
                     "DELETE FROM tokens WHERE user = ?1 AND role = 'admin' AND repos = '[]'",
                     [u.id],
-                );
+                )?;
+                return Ok((gone, unlinked));
             }
-            Ok::<_, rusqlite::Error>(0)
+            Ok::<_, rusqlite::Error>((0, unlinked))
         })?;
-        Ok((self.user(name)?, gone))
+        Ok((self.user(name)?, gone, unlinked))
     }
 
     pub(crate) fn keep_an_admin(&self, u: &User) -> Result<()> {
@@ -3389,7 +3404,7 @@ mod tests {
             mk("w", &[], Role::Write, TokenKind::Login),
             mk("r", &[], Role::Read, TokenKind::User),
         ];
-        let (u, n) = a.set_flags("dev", Some(true), None).unwrap();
+        let (u, n, _) = a.set_flags("dev", Some(true), None).unwrap();
         assert!(u.admin);
         assert_eq!(n, 2);
         assert!(gone.iter().all(|t| a.token(t).is_none()));

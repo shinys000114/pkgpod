@@ -399,15 +399,19 @@ hosts' tokens with it. The console makes no host token itself.
 - **Someone who leaves**: a server admin's Lock out…, on the person in
   People, shows what it does, then does it at once: the person cannot
   sign in, their browsers are logged out, their tokens (a master's
-  hosts' too) and linked accounts are deleted for good, and they leave
-  the teams a group rule put them in (teams they were put in by hand
-  are kept). It names, and leaves as they are, the trust rules that
-  act as them and the repositories they alone manage, each with a link
-  to fix it. "Let back in" gives back signing in alone: deleted tokens
-  and links do not come back. The last server admin who can sign in is
-  not locked out. From a terminal: `pkgpod user offboard <user>`, which
-  shows the same plan and asks (`--yes`: without asking); the API,
-  `GET` (the plan) and `POST` (done) `/api/v1/users/<user>/offboard`.
+  hosts' too) and the device logins they approved are deleted for
+  good, and they leave the teams a group rule put them in (teams they
+  were put in by hand are kept). Their linked accounts stay linked
+  while they are locked out, so that signing in with one is refused,
+  and a service that lets new people in makes no new account of it.
+  It names, and leaves as they are, the trust rules that act as them
+  and the repositories they alone manage, each with a link to fix it.
+  "Let back in" gives back signing in alone: deleted tokens do not
+  come back, and it unlinks their linked accounts, which they link
+  again. The last server admin who can sign in is not locked out.
+  From a terminal: `pkgpod user offboard <user>`, which shows the same
+  plan and asks (`--yes`: without asking); the API, `GET` (the plan)
+  and `POST` (done) `/api/v1/users/<user>/offboard`.
 
 ## Delete for good
 

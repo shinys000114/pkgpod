@@ -4388,13 +4388,19 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 &json!({"admin": admin, "disabled": disabled, "password": pw, "keep_tokens": keep_tokens}),
             )?;
             // Made a server admin, its admin tokens made before go.
-            x.print(&v, |v| match v["tokens_deleted"].as_u64().unwrap_or(0) {
-                0 => {}
-                n if reset => println!("{n} token(s) of {name} deleted"),
-                n => println!(
-                    "{n} admin token(s) of {name} deleted: made before it was a server \
-                     admin, they would act as one; it makes a new one with pkgpod login --admin"
-                ),
+            x.print(&v, |v| {
+                match v["tokens_deleted"].as_u64().unwrap_or(0) {
+                    0 => {}
+                    n if reset => println!("{n} token(s) of {name} deleted"),
+                    n => println!(
+                        "{n} admin token(s) of {name} deleted: made before it was a server \
+                         admin, they would act as one; it makes a new one with pkgpod login --admin"
+                    ),
+                }
+                // Let back in: the accounts kept while locked out go.
+                if let Some(n) = v["identities_unlinked"].as_u64().filter(|n| *n > 0) {
+                    println!("{n} linked account(s) of {name} unlinked: it links them again");
+                }
             });
         }
         UserCmd::Delete { name, yes } => {

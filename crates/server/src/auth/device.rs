@@ -343,4 +343,21 @@ mod tests {
         assert!(matches!(a.device_poll("nothing").unwrap(), Poll::Expired));
         assert!(a.device_start(" ", "").is_err());
     }
+
+    /// Lane y (P10d): a code approved by a user who is disabled before
+    /// the device takes it is gone, so letting the user back in does not
+    /// pay it out.
+    #[test]
+    fn device_codes_of_a_disabled_user_go() {
+        let (_d, a) = auth();
+        let dev = a.user("dev").unwrap();
+        let n = a.device_start("laptop", "").unwrap();
+        a.device_decide(&n.user_code, &dev, true).unwrap();
+        a.set_flags("dev", None, Some(true)).unwrap();
+        a.set_flags("dev", None, Some(false)).unwrap();
+        assert!(matches!(
+            a.device_poll(&n.device_code).unwrap(),
+            Poll::Expired
+        ));
+    }
 }

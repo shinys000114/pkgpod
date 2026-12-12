@@ -546,6 +546,8 @@ async fn offboard_page_of(State(app): St, v: Viewer, s: Shell, user: String) -> 
 struct Offboarded {
     user: String,
     said: String,
+    /// The linked accounts kept until they are let back in.
+    linked: usize,
 }
 
 /// The plan applied, once (server admins): what it did, said in place.
@@ -568,11 +570,6 @@ pub(crate) async fn offboard_apply(
                 1 => did.push("deleted 1 token".into()),
                 t => did.push(format!("deleted {t} tokens")),
             }
-            match n("identities") {
-                0 => {}
-                1 => did.push("unlinked 1 account".into()),
-                i => did.push(format!("unlinked {i} accounts")),
-            }
             match n("teams") {
                 0 => {}
                 1 => did.push("took them out of 1 team".into()),
@@ -582,7 +579,10 @@ pub(crate) async fn offboard_apply(
                 true => format!("Locked {user} out."),
                 false => format!("Locked {user} out: {}.", and_words(&did)),
             };
-            render(&Offboarded { user, said })
+            // Lane y (P10d): kept while locked out, unlinked when let
+            // back in.
+            let linked = n("identities");
+            render(&Offboarded { user, said, linked })
         }
         Err(e) => {
             let mut r = err_part(e);
