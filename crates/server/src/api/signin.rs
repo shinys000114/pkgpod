@@ -136,21 +136,32 @@ fn signin_loss(app: &App, name: &str) -> Result<Option<(String, Value)>> {
     if linked.is_empty() && places.is_empty() {
         return Ok(None);
     }
+    // Lane c (P10c): what it has none of is not named ("0 team places").
     let count = crate::destroy::count;
-    let mut said = format!(
-        "Removing sign-in integration {name} unlinks {}",
-        count(linked.len() as u64, "account", "accounts")
-    );
-    if !stranded.is_empty() {
-        said.push_str(&format!(
-            " ({} can no longer sign in)",
-            count(stranded.len() as u64, "user", "users")
+    let mut parts = Vec::new();
+    if !linked.is_empty() {
+        let mut p = format!(
+            "unlinks {}",
+            count(linked.len() as u64, "account", "accounts")
+        );
+        if !stranded.is_empty() {
+            p.push_str(&format!(
+                " ({} can no longer sign in)",
+                count(stranded.len() as u64, "user", "users")
+            ));
+        }
+        parts.push(p);
+    }
+    if !places.is_empty() {
+        parts.push(format!(
+            "takes away {} its group rules gave",
+            count(places.len() as u64, "team place", "team places")
         ));
     }
-    said.push_str(&format!(
-        " and takes away {} its group rules gave.",
-        count(places.len() as u64, "team place", "team places")
-    ));
+    let said = format!(
+        "Removing sign-in integration {name} {}.",
+        parts.join(" and ")
+    );
     let mut names: Vec<String> = linked
         .iter()
         .map(|u| {

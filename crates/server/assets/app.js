@@ -1898,3 +1898,107 @@
     if (f) tokForm(f, ev);
   });
 })();
+
+// == lane c (P10c): what cannot be undone, asked in one modal
+// (confirm.html). It is lifted out of the result area it was answered
+// into, over the page and over a drawer or modal open there (which
+// stays open under it); its buttons' answers go back to that result
+// area. Escape, the scrim and Cancel close it alone. A repository's
+// name typed turns its button on.
+(function () {
+  // An answer that asks first (a 428's modal) is not a form's answer
+  // yet: the handlers that say a form done, clean it or close its modal
+  // (#set-form's, data-done-close, data-x-save) see it as unsuccessful.
+  // Capturing: before theirs.
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var xhr = ev.detail && ev.detail.xhr;
+    if (xhr && / data-confirm="/.test(xhr.responseText || "")) ev.detail.successful = false;
+  }, true);
+  var open = null;
+  var homes = 0;
+  var asker = null;
+  function others() {
+    return document.querySelector("aside.drawer.on, .modal.on:not(.confirm-loss)");
+  }
+  function scrim(on) {
+    var sc = document.getElementById("scrim");
+    if (sc) sc.classList.toggle("on", !!on || !!others());
+  }
+  function close(keep) {
+    if (!open) return;
+    var o = open;
+    open = null;
+    o.box.classList.remove("on");
+    // A form's submit button sends the form after this click: it stays
+    // in the page, hidden, until the answer has come.
+    if (keep) o.box.setAttribute("data-spent", "");
+    else o.box.remove();
+    scrim(false);
+    if (o.from && o.from.focus && document.contains(o.from)) o.from.focus();
+  }
+  function lift(box) {
+    if (box.hasAttribute("data-lifted")) return;
+    var home = box.parentElement;
+    if (!home) return;
+    if (open) close();
+    document.querySelectorAll(".confirm-loss[data-spent]").forEach(function (b) { b.remove(); });
+    if (!home.id) home.id = "cf-home-" + (++homes);
+    box.setAttribute("data-lifted", "");
+    box.querySelectorAll("[hx-post]").forEach(function (b) {
+      b.setAttribute("hx-target", "#" + home.id);
+      b.setAttribute("hx-swap", "innerHTML");
+    });
+    document.body.appendChild(box);
+    open = { box: box, from: asker };
+    box.classList.add("on");
+    scrim(true);
+    var first = box.querySelector("input:not([type=hidden]), [data-close]");
+    if (first) first.focus();
+  }
+  document.addEventListener("htmx:beforeRequest", function (ev) {
+    var elt = ev.detail.elt;
+    if (elt && !(open && open.box.contains(elt))) asker = elt;
+  });
+  document.addEventListener("htmx:load", function (ev) {
+    var el = ev.detail.elt;
+    if (!el || !el.matches) return;
+    var box = el.matches(".confirm-loss") ? el : el.querySelector(".confirm-loss");
+    if (box) lift(box);
+  });
+  // A button of the modal answered: what it said is in the result area
+  // (a new question lifts itself in its place).
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var elt = ev.detail.elt;
+    var box = open && open.box;
+    if (!box || !elt || !box.contains(elt)) return;
+    setTimeout(function () {
+      if (open && open.box === box) close();
+    }, 60);
+  });
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (!t.matches || !t.matches(".confirm-loss input[data-typed]")) return;
+    var go = t.closest(".confirm-loss").querySelector("[data-go]");
+    if (go) go.disabled = t.value.trim() !== t.getAttribute("data-typed");
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (!open || ev.key !== "Escape") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    close();
+  }, true);
+  document.addEventListener("click", function (ev) {
+    if (!open) return;
+    var t = ev.target;
+    if (t.id === "scrim" || (t.closest && t.closest("[data-close]") && open.box.contains(t))) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close();
+    }
+  }, true);
+  document.addEventListener("click", function (ev) {
+    var b = open && ev.target.closest && ev.target.closest("button[type=submit][form]");
+    if (b && open.box.contains(b)) close(true);
+  });
+})();
+

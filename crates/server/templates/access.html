@@ -9,10 +9,11 @@
   {% if grants.is_empty() %}<p class="empty">Nobody is given access here{% if visibility == "public" %}; anyone may read it{% else if visibility == "internal" %}; everyone who logs in may read it{% endif %}.</p>{% else %}
   <table class="who set-who"><tbody>
   {% for g in grants %}<tr><td><b>{{ g.name }}</b> <span class="kind">{{ g.kind }}</span></td>
-    <td><select class="in" name="role" aria-label="What {{ g.name }} can do" hx-post="/c/r/{{ repo }}/grants" hx-trigger="change" hx-vals='{{ g.vals }}' hx-target="#s-access-said">{% for (v, w) in roles %}<option value="{{ v }}"{% if g.is(v) %} selected{% endif %}>{{ w }}</option>{% endfor %}</select>
+    <td><select class="in" name="role" aria-label="What {{ g.name }} can do" hx-post="/c/r/{{ repo }}/grants" hx-trigger="change" hx-vals='{{ g.vals }}' hx-target="#s-access-said">{% for r in roles %}<option value="{{ r.value }}"{% if g.is(r.value) %} selected{% else if !r.off.is_empty() %} disabled{% endif %}>{{ r.words }}</option>{% endfor %}</select>
     <button class="btn small" type="button" hx-post="/c/r/{{ repo }}/grants/{{ g.subject|urlencode }}/delete" hx-target="#s-access-said">Remove</button></td></tr>{% endfor %}
   </tbody></table>{% endif %}
   <div id="s-access-said"></div>
+  {% if !may_destroy %}<p class="empty-hint">You can give “Can manage” only without delete for good, as you have it.</p>{% endif %}
   {% if users.is_empty() && teams.is_empty() %}<p class="muted">Nobody to give access to yet but server admins, who may do everything: add people or teams in <a href="/people">People</a>.</p>{% else %}<p><button class="btn small" type="button" data-modal="m-give">Give access…</button></p>{% endif %}
   <details class="more"><summary>Everyone who has access, and why</summary>
   <p class="muted">Who has access, as the server decides it: server admins, grants here and on every repository, through teams{% if visibility == "public" %}; anyone may read it{% else if visibility == "internal" %}; everyone who logs in may read it{% endif %}.</p>
@@ -88,7 +89,7 @@
   <h2>Give access to {{ repo }}</h2>
   <form hx-post="/c/r/{{ repo }}/grants" hx-target="#m-give-said">
     <div class="set-f"><label for="give-who">Who</label><select class="in" id="give-who" name="subject">{% for u in users %}<option value="user:{{ u }}">{{ u }} (person)</option>{% endfor %}{% for t in teams %}<option value="team:{{ t }}">{{ t }} (team)</option>{% endfor %}</select></div>
-    <div class="set-f"><label for="give-role">What they can do</label><select class="in" id="give-role" name="role">{% for (v, w) in roles %}<option value="{{ v }}">{{ w }}</option>{% endfor %}</select></div>
+    <div class="set-f"><span class="lab">What they can do</span><div class="choices">{% for r in roles %}<label class="choice{% if !r.off.is_empty() %} off{% endif %}"><input type="radio" name="role" value="{{ r.value }}"{% if r.value == "write" %} checked{% endif %}{% if !r.off.is_empty() %} disabled{% endif %}><div><b>{{ r.words }}</b><span>{% if r.off.is_empty() %}{{ r.about }}{% else %}{{ r.off }}{% endif %}</span></div></label>{% endfor %}</div></div>
     <div id="m-give-said"></div>
     <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Give access</button></div>
   </form>

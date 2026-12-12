@@ -608,23 +608,71 @@ pub struct Granted {
     pub kind: &'static str,
     /// read, write, admin.
     pub role: String,
+    /// An admin grant that may delete for good (lane c, P10c).
+    pub destroy: bool,
     /// What a change of its role sends besides the role.
     pub vals: String,
 }
 
 impl Granted {
-    /// It gives `role`.
+    /// It gives `role`, as a choice of [`role_choices`] says it
+    /// (`admin-keep`: admin, not deleting for good).
     pub fn is(&self, role: &str) -> bool {
-        self.role == role
+        match role {
+            "admin" => self.role == "admin" && self.destroy,
+            "admin-keep" => self.role == "admin" && !self.destroy,
+            r => self.role == r,
+        }
     }
 }
 
-/// The roles a grant gives, in words.
-pub(crate) const ROLES: [(&str, &str); 3] = [
-    ("read", "Can read"),
-    ("write", "Can upload"),
-    ("admin", "Can manage"),
-];
+/// Lane c (P10c): a role a grant gives, as Give access offers it: what
+/// the form sends, its words, what it lets one do, and why the viewer
+/// may not give it (empty: may).
+pub struct RoleChoice {
+    pub value: &'static str,
+    pub words: &'static str,
+    pub about: &'static str,
+    pub off: &'static str,
+}
+
+/// The roles a grant gives, in words: "Can manage" (which deletes for
+/// good) off for a viewer who may not delete for good there, as the
+/// server refuses it to them (403).
+pub(crate) fn role_choices(may_destroy: bool) -> Vec<RoleChoice> {
+    vec![
+        RoleChoice {
+            value: "read",
+            words: "Can read",
+            about: "Install and download.",
+            off: "",
+        },
+        RoleChoice {
+            value: "write",
+            words: "Can upload",
+            about: "Also publish, and remove versions: what can be undone.",
+            off: "",
+        },
+        RoleChoice {
+            value: "admin",
+            words: "Can manage",
+            about: "Also its settings and who can use it, and what cannot be undone: deleting \
+                    versions of files and held uploads, keeping fewer versions.",
+            off: match may_destroy {
+                true => "",
+                false => {
+                    "Only a server admin, or someone who may delete for good here, can give this."
+                }
+            },
+        },
+        RoleChoice {
+            value: "admin-keep",
+            words: "Can manage, not delete for good",
+            about: "All of the above but what cannot be undone: for that they ask a server admin.",
+            off: "",
+        },
+    ]
+}
 
 #[derive(Template)]
 #[template(path = "settings.html")]
@@ -639,7 +687,6 @@ pub(crate) struct SettingsPart {
     pub(crate) versioned: bool,
     pub(crate) hosted: bool,
     pub(crate) mirror: bool,
-    pub(crate) proxy: bool,
     /// The viewer may change it (More changes…).
     pub(crate) can_write: bool,
     /// Where it is without an address of its own (empty where not
@@ -863,7 +910,8 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
     if can_admin && fetches {
         also.push(Sec::Upstream);
     }
-    if server_admin {
+    // Lane c (P10c): its admins see Copy and Delete off, saying why.
+    if can_admin {
         also.push(Sec::End);
     }
     let key_now = r.setting_str("key").to_string();
@@ -915,7 +963,6 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         versioned: r.kind.versioned(),
         hosted: r.kind == Kind::Hosted,
         mirror: r.kind == Kind::Mirror,
-        proxy: r.kind == Kind::Proxy,
         can_write: role >= Some(Role::Write),
         path_url,
         path_note: at.note,
@@ -992,7 +1039,9 @@ fn rules_of(text: &str) -> String {
 pub(crate) struct AccessPart {
     pub(crate) repo: String,
     pub(crate) grants: Vec<Granted>,
-    pub(crate) roles: [(&'static str, &'static str); 3],
+    pub(crate) roles: Vec<RoleChoice>,
+    /// The viewer may delete for good here: may give "Can manage".
+    pub(crate) may_destroy: bool,
     pub(crate) group: bool,
     pub(crate) server_admin: bool,
     pub(crate) users: Vec<String>,
@@ -1040,12 +1089,16 @@ pub(crate) fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) ->
                 Some((_, n)) => ("person", n.to_string()),
                 None => ("person", g.subject.clone()),
             };
+            // Lane c (P10c): whether an admin grant deletes for good.
+            let destroy = g.role == Role::Admin
+                && crate::destroy::grant_destroys(app, &repo, &g.subject).unwrap_or(true);
             Granted {
                 vals: json!({ "subject": g.subject }).to_string(),
                 subject: g.subject,
                 name,
                 kind,
                 role: g.role.as_str().into(),
+                destroy,
             }
         })
         .collect();
@@ -1095,9 +1148,11 @@ pub(crate) fn access_view(app: &App, c: &Caller, r: &RepoInfo, console: &str) ->
             .collect(),
         false => Vec::new(),
     };
+    let may_destroy = app.auth.may_destroy(c, &repo);
     AccessPart {
         grants,
-        roles: ROLES,
+        roles: role_choices(may_destroy),
+        may_destroy,
         group: r.kind == Kind::Group,
         server_admin,
         users,
@@ -1219,9 +1274,16 @@ pub(crate) fn access_rows(app: &App, repo: &str, vis: Visibility) -> Vec<AccessR
         if from.is_empty() && vis != Visibility::Private {
             from.push(vis.as_str().into());
         }
+        // Lane c (P10c): an admin who may not delete for good, said so.
+        let role = match role {
+            Role::Admin if !app.auth.may_destroy(&caller, repo) => {
+                "admin, not delete for good".to_string()
+            }
+            r => r.as_str().to_string(),
+        };
         out.push(AccessRow {
             user: u.name,
-            role: role.as_str().to_string(),
+            role,
             from: from.join("; "),
         });
     }
@@ -1482,12 +1544,21 @@ pub(crate) async fn settings_save(
     {
         // Lane d (P10b): what keeping fewer loses, and the button that
         // saves it so.
+        // Lane c (P10c): a quota that starts refusing loses nothing.
         Err(e @ Error::ConfirmRequired { .. }) if form_get(&sent, "_sparse") == "1" => {
-            super::confirm::or_err_form(e, "set-form", "Save changes")
+            let label = match super::confirm::lossless(&e) {
+                true => "Save and refuse",
+                false => "Save and delete them",
+            };
+            super::confirm::or_err_form(e, "set-form", label)
         }
         Err(e @ Error::ConfirmRequired { .. }) => {
             let at = format!("/c/r/{}/settings", crate::serving::percent_encode(&repo));
             super::confirm::or_err(e, &at, &sent, "Save")
+        }
+        // Lane c (P10c): what it would delete for good is not theirs to.
+        Err(Error::DestroyRequired(_)) => {
+            super::confirm::not_saved(&repo, "Saving these settings", "Not saved")
         }
         // A new version only when what is published changed. Saved: the
         // form's changes are sent no more, and the page's head (its
@@ -1508,11 +1579,12 @@ pub(crate) async fn settings_save(
 }
 
 /// What a grant's role says, in the toast: "alice can upload now."
-fn role_said(subject: &str, role: &str) -> String {
+fn role_said(subject: &str, role: &str, destroy: bool) -> String {
     let name = subject.split_once(':').map_or(subject, |(_, n)| n);
-    let can = match role {
-        "admin" => "can manage it",
-        "write" => "can upload",
+    let can = match (role, destroy) {
+        ("admin", true) => "can manage it",
+        ("admin", false) => "can manage it, not delete for good,",
+        ("write", _) => "can upload",
         _ => "can read it",
     };
     format!("{name} {can} now.")
@@ -1525,17 +1597,23 @@ pub(crate) async fn grant(
     Path(repo): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
+    // Lane d (P10b): as its maker may, unless the form says. Lane c
+    // (P10c): Give access's "Can manage" deletes for good (refused to
+    // one who may not), "Can manage, not delete for good" (admin-keep)
+    // does not.
+    let (role, destroy) = match (form_get(&form, "role"), form_get(&form, "destroy")) {
+        ("admin-keep", _) => ("admin", Some(false)),
+        (r, "false") => (r, Some(false)),
+        (r, "true") => (r, Some(true)),
+        ("admin", _) => ("admin", Some(true)),
+        (r, _) => (r, None),
+    };
     let req = api::GrantReq {
         subject: form_get(&form, "subject").to_string(),
-        role: form_get(&form, "role").to_string(),
-        // Lane d (P10b): as its maker may, unless the form says.
-        destroy: match form_get(&form, "destroy") {
-            "false" => Some(false),
-            "true" => Some(true),
-            _ => None,
-        },
+        role: role.to_string(),
+        destroy,
     };
-    let said = role_said(&req.subject, &req.role);
+    let said = role_said(&req.subject, &req.role, destroy != Some(false));
     match api::grant(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {
         // On every repository: from People, which shows it again.
         Ok(_) if repo == "*" => refresh(),
@@ -1595,7 +1673,12 @@ pub(crate) async fn repo_delete(
     Path(repo): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    if form_get(&form, "confirm") != repo {
+    // Lane c (P10c): the first call asks (a Destroy route always answers
+    // 428 with what goes); its name is typed in the modal that shows
+    // that, and the call with the id deletes only with it.
+    let typed = form_get(&form, "confirm");
+    let asked = super::confirm::id_of(&form).is_some();
+    if typed != repo && (asked || !typed.is_empty()) {
         return msg(false, "Type the repository's name to delete it.");
     }
     let q = api::DeleteQ {

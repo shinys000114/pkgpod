@@ -116,8 +116,10 @@
         <div class="row2">{% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}</div>
       </details>{% endif %}
     {% else if s.id() == "s-end" %}
-      <div class="line"><p>Make a new repository with these settings, empty.</p><button class="btn small" type="button" data-modal="m-copyrepo">Make a copy…</button></div>
-      <div class="line"><p>Delete <b>{{ repo }}</b> and everything in it. Clients installing from it fail after this.</p><button class="btn small danger" type="button" data-modal="m-delete">Delete repository…</button></div>
+      {# Lane c (P10c): what only server admins do is off for others, saying so; Delete asks what goes at once (a mirror's tick first). #}
+      <div class="line"><p>Make a new repository with these settings, empty.</p>{% if server_admin %}<button class="btn small" type="button" data-modal="m-copyrepo">Make a copy…</button>{% else %}<span><button class="btn small" type="button" disabled>Make a copy…</button><span class="why-off">Only server admins make a repository.</span></span>{% endif %}</div>
+      <div class="line"><p>Delete <b>{{ repo }}</b> and everything in it. Clients installing from it fail after this.</p>{% if !server_admin %}<span><button class="btn small danger" type="button" disabled>Delete repository…</button><span class="why-off">Only server admins delete a repository.</span></span>{% else if mirror %}<button class="btn small danger" type="button" data-modal="m-delete">Delete repository…</button>{% else %}<button class="btn small danger" type="button" hx-post="/c/r/{{ repo }}/delete" hx-target="#set-end-said">Delete repository…</button>{% endif %}</div>
+      <div id="set-end-said"></div>
     {% else %}
       {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
     {% endif %}
@@ -167,14 +169,13 @@
     <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Make a copy</button></div>
   </form>
 </div>
-<div class="modal" id="m-delete" role="dialog" aria-modal="true" aria-label="Delete repository">
+{% if mirror %}<div class="modal" id="m-delete" role="dialog" aria-modal="true" aria-label="Delete repository">
   <h2>Delete {{ repo }}?</h2>
-  <form hx-post="/c/r/{{ repo }}/delete" hx-target="#m-delete-said" data-name="{{ repo }}">
-    <p>{% if mirror %}Its received files stay on disk unless you tick the box.{% else if proxy %}What it fetched and no other repository uses is removed at the next garbage collection.{% else if versioned %}All its versions and labels go; files no other repository uses are removed at the next garbage collection.{% else %}Its members stay as they are.{% endif %} This cannot be undone.</p>
-    {% if mirror %}<label class="tick"><input type="checkbox" name="remove_tree"> Also delete its received files</label>{% endif %}
-    <div class="set-f"><label for="delete-name">To delete it, type <code>{{ repo }}</code></label><input class="in" id="delete-name" name="confirm" required autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  <form hx-post="/c/r/{{ repo }}/delete" hx-target="#m-delete-said">
+    <p>Its received files stay on disk unless you tick the box. What it loses is shown next.</p>
+    <label class="tick"><input type="checkbox" name="remove_tree"> Also delete its received files</label>
     <div id="m-delete-said"></div>
-    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger" type="submit" disabled>Delete repository</button></div>
+    <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger" type="submit">Continue…</button></div>
   </form>
-</div>{% endif %}
+</div>{% endif %}{% endif %}
 </div>

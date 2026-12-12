@@ -370,11 +370,10 @@ fn console_settings_address_and_delete() {
     let urls = "name=\"urls\" form=\"set-form\" value=\"http://pkg.example.org/web/\" data-old=\"http://pkg.example.org/web/\"";
     assert!(page.contains(urls), "{page}");
     assert!(page.contains("id=\"set-urls-warn\" hidden"), "{page}");
-    assert!(
-        page.contains("data-modal=\"m-delete\">Delete repository…</button>"),
-        "{page}"
-    );
-    assert!(page.contains("data-name=\"web\""), "{page}");
+    // Lane c (P10c): Delete asks at once what goes (a mirror's tick
+    // first); off, saying why, to who may not.
+    let del = "hx-post=\"/c/r/web/delete\" hx-target=\"#set-end-said\">Delete repository…</button>";
+    assert!(page.contains(del), "{page}");
     let lead = Console::login(&s, "lead", "lead-password");
     let mine = lead.text("/r/web/settings");
     assert!(mine.contains("Server admins change it."), "{mine}");
@@ -382,13 +381,32 @@ fn console_settings_address_and_delete() {
         !mine.contains("m-delete") && !mine.contains("m-copyrepo"),
         "{mine}"
     );
+    let off = "<button class=\"btn small danger\" type=\"button\" disabled>Delete repository…</button><span class=\"why-off\">Only server admins delete a repository.</span>";
+    assert!(mine.contains(off), "{mine}");
     let said = boss.send("/c/r/gone/delete", &[("confirm", "gon")]);
     assert!(said.contains("Type the repository"), "{said}");
     assert!(s.cli(&["repo", "show", "gone"]).is_ok());
     // Lane d (P10b): what it loses, then its button (the form again
     // with the confirm id).
     let asked = boss.send("/c/r/gone/delete", &[("confirm", "gone")]);
+    assert!(console_confirm_id(&asked).is_some(), "{asked}");
+    assert!(s.cli(&["repo", "show", "gone"]).is_ok());
+    // Lane c (P10c): asked with no name, the name is typed in the
+    // modal that lists what goes; its id with another name deletes
+    // nothing.
+    let asked = boss.send("/c/r/gone/delete", &[]);
+    assert!(asked.contains("data-typed=\"gone\""), "{asked}");
+    assert!(
+        asked.contains("Installs from gone fail after this."),
+        "{asked}"
+    );
     let id = console_confirm_id(&asked).unwrap_or_else(|| panic!("{asked}"));
+    let wrong = [("confirm", "gon"), ("confirm_id", id.as_str())];
+    let said = boss.send("/c/r/gone/delete", &wrong);
+    assert!(said.contains("Type the repository"), "{said}");
+    let none = [("confirm_id", id.as_str())];
+    let said = boss.send("/c/r/gone/delete", &none);
+    assert!(said.contains("Type the repository"), "{said}");
     assert!(s.cli(&["repo", "show", "gone"]).is_ok());
     let again = [("confirm", "gone"), ("confirm_id", id.as_str())];
     let (_, h, said) = sent(&boss, "/c/r/gone/delete", &again);
@@ -626,4 +644,113 @@ fn console_settings_save_has_the_head_drawn_again() {
     );
     assert!(said.contains("data-field=\"keep_days\""), "{said}");
     assert!(!t.contains("pkgpod-saved"), "{t}");
+}
+
+// Lane c (P10c).
+/// Give access's fourth role: given as an admin grant that may not
+/// delete for good; off, saying why, to who may not delete for good.
+#[test]
+fn console_grant_manage_not_delete_for_good() {
+    let s = Server::start();
+    s.add_repo("web files");
+    s.add_user("dev", &[]);
+    s.add_user("keep", &[]);
+    s.add_user("lead", &[]);
+    s.pkgpod("grant set web user:lead admin --no-destroy");
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/r/web/access");
+    assert!(page.contains("value=\"admin-keep\""), "{page}");
+    assert!(page.contains("Can manage, not delete for good"), "{page}");
+    let (t, _, said) = sent(
+        &boss,
+        "/c/r/web/grants",
+        &[("subject", "user:dev"), ("role", "admin-keep")],
+    );
+    assert!(
+        t.contains("dev can manage it, not delete for good, now."),
+        "{t}"
+    );
+    assert!(
+        said.contains(
+            "<option value=\"admin-keep\" selected>Can manage, not delete for good</option>"
+        ),
+        "{said}"
+    );
+    let list = s.json(&["grant", "list", "web"]);
+    let dev = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["subject"] == "user:dev")
+        .unwrap_or_else(|| panic!("{list}"))
+        .clone();
+    assert_eq!(
+        (dev["role"].as_str(), dev["destroy"].as_bool()),
+        (Some("admin"), Some(false)),
+        "{list}"
+    );
+    let page = boss.text("/r/web/access");
+    assert!(
+        page.contains("<td>dev</td><td><span class=\"tag\">admin, not delete for good</span>"),
+        "{page}"
+    );
+    // Removed, its Undo gives it back as it was.
+    let (t, _, _) = sent(&boss, "/c/r/web/grants/user%3Adev/delete", &[]);
+    assert!(
+        t.contains("\"role\":\"admin\"") && t.contains("\"destroy\":\"false\""),
+        "{t}"
+    );
+    let (t, _, _) = sent(
+        &boss,
+        "/c/r/web/grants",
+        &[
+            ("subject", "user:dev"),
+            ("role", "admin"),
+            ("destroy", "false"),
+        ],
+    );
+    assert!(
+        t.contains("dev can manage it, not delete for good, now."),
+        "{t}"
+    );
+
+    // One who may not delete for good gives the fourth, not "Can manage".
+    let lead = Console::login(&s, "lead", "lead-password");
+    let mine = lead.text("/r/web/access");
+    assert!(
+        mine.contains(
+            "Only a server admin, or someone who may delete for good here, can give this."
+        ),
+        "{mine}"
+    );
+    let (t, _, _) = sent(
+        &lead,
+        "/c/r/web/grants",
+        &[("subject", "user:keep"), ("role", "admin-keep")],
+    );
+    assert!(
+        t.contains("keep can manage it, not delete for good, now."),
+        "{t}"
+    );
+    // "Can manage" is refused them (403), said in place.
+    let (_, _, said) = sent(
+        &lead,
+        "/c/r/web/grants",
+        &[("subject", "user:keep"), ("role", "admin")],
+    );
+    assert!(said.contains("class=\"error\""), "{said}");
+    // Keeping fewer versions deletes for good: not saved, saying why.
+    s.pkgpod("repo set web keep_versions=10 keep_days=0");
+    for n in ["a", "b", "c"] {
+        s.upload_text("web", &format!("{n}.txt"), n);
+    }
+    let said = lead.send(
+        "/c/r/web/settings",
+        &[("_sparse", "1"), ("keep_versions", "1")],
+    );
+    assert!(
+        said.contains("Not saved") && said.contains("does not let you delete for good"),
+        "{said}"
+    );
+    assert!(!said.contains("data-confirm"), "{said}");
 }
