@@ -131,8 +131,11 @@ fn rows_of(app: &App, c: &Caller, repo: &str, now: i64) -> Result<Vec<ReviewGrou
                 row.sub = "Server admin".into();
                 row.can = "Everything".into();
                 row.at = "every repository".into();
-                row.act = "open";
-                row.href = it.subject.clone();
+                // People's drawer is a server admin's page alone.
+                if admin {
+                    row.act = "open";
+                    row.href = it.subject.clone();
+                }
             }
             "grant" => {
                 row.sub = "Grant".into();

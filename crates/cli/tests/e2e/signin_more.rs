@@ -110,6 +110,12 @@ fn signin_places_set_by_hand_outlive_the_rules() {
     assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member corp"]);
     signs_in(&s, &corp, "corp", "c-1", "carol", json!([]));
     assert_eq!(places(&s, "carol"), ["devs admin hand"]);
+    // Back in ops by the rule, then joined to it by hand: the hand's.
+    signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:ops"]));
+    s.pkgpod("team join ops carol");
+    assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member hand"]);
+    signs_in(&s, &corp, "corp", "c-1", "carol", json!([]));
+    assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member hand"]);
 
     // dave, in ops by hand, then linked.
     s.add_user("dave", &[]);

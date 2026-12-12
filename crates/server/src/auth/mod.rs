@@ -1105,6 +1105,9 @@ impl Auth {
             self.counts.clear(key);
         }
         if user.disabled {
+            // As long as a password check, so time does not tell a
+            // disabled name from an unknown one.
+            verify_password(password, dummy_hash());
             return Checked::Wrong {
                 who: "",
                 user: true,
@@ -2092,13 +2095,14 @@ impl Auth {
             }
             let by_server_admin = by == ChangedBy::ServerAdmin;
             let u = user_id(tx, user)?;
-            let role: Option<String> = tx
+            let (role, ruled): (Option<String>, bool) = tx
                 .query_row(
-                    "SELECT role FROM team_members WHERE team = ?1 AND user = ?2",
+                    "SELECT role, source IS NOT NULL FROM team_members WHERE team = ?1 AND user = ?2",
                     params![t, u],
-                    |r| r.get(0),
+                    |r| Ok((Some(r.get(0)?), r.get(1)?)),
                 )
-                .optional()?;
+                .optional()?
+                .unwrap_or((None, false));
             let admin = role.as_deref() == Some("admin");
             if admin && matches!(change, Leave | Unadmin) && !by_server_admin {
                 let admins: i64 = tx.query_row(
@@ -2147,6 +2151,15 @@ impl Auth {
                 (Unadmin, true, true) => {
                     set("member")?;
                     Some(format!("{user} member"))
+                }
+                // A place a group rule gave, joined or made admin by hand:
+                // the hand's now, so the next sign-in leaves it.
+                (Join, true, _) | (Admin, true, true) if ruled => {
+                    tx.execute(
+                        "UPDATE team_members SET source = NULL WHERE team = ?1 AND user = ?2",
+                        params![t, u],
+                    )?;
+                    Some(format!("{user} kept by hand"))
                 }
                 (Join, true, _) | (Leave, false, _) | (Admin, true, true) | (Unadmin, true, false) => {
                     None

@@ -2437,7 +2437,9 @@ fn schemas() -> Value {
                     ),
                     (
                         "user_code",
-                        text("What a person types at verification_uri: eight letters, ABCD-EFGH."),
+                        text(
+                            "What a person types at verification_uri: eight letters, BCDF-GHJK (no vowels).",
+                        ),
                     ),
                     (
                         "verification_uri",
@@ -2787,7 +2789,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens. The current password is checked alone (no second step); one who has none sets one from a console session without it. A user who signs in in two steps changes it from a session, not with a token (403).")
             .body("PasswordChange")
             .empty(204, "Changed."),
-        op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes; with destroy, one that may do what cannot be undone, for 1 day) for a user's password {user, password, code?, name?, admin?, destroy?}; no other credential. A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
+        op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes; with destroy, one that may do what cannot be undone, for 1 day) for a user's password {user, password, code?, name?, admin?, destroy?}; no other credential; destroy only with admin (400). A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
             .body("Login")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("get", "/api/v1/users", "users", "Users (server admin).")
