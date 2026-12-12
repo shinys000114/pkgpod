@@ -582,8 +582,11 @@ login` without `-u` saves a token pasted from the console. `two_factor`
 (`off`, `admins` or `everyone`) makes those it names turn it on before
 their password does anything else; `GET
 /api/v1/settings/two-factor-preview` and `pkgpod settings --two-factor`
-say whom. A server admin turns a user's off (`pkgpod user reset-2fa`, or
-on the server's machine `pkgpod admin reset-2fa`). Console sessions are
+say whom (directory users counted). Turning the app off, removing a key
+and making new recovery codes each ask one current step: an app code, a
+recovery code or a key's touch (`POST /api/v1/me/keys/challenge`). A
+server admin turns a user's off (`pkgpod user reset-2fa`, or on the
+server's machine `pkgpod admin reset-2fa`). Console sessions are
 listed and ended (`/api/v1/me/sessions`; a server admin ends all of a
 user's). Sign-in integrations: OIDC, Google, GitHub, Gitea or Forgejo,
 and LDAP (`/api/v1/signin`, `pkgpod signin`, server admins), each secret
@@ -593,10 +596,14 @@ its link (never by e-mail) or made (`auto_signup`), its teams set by the
 integration's group rules. Linked accounts are listed and unlinked (My
 account, `/api/v1/me/identities`, `pkgpod user identities`). An LDAP
 integration checks passwords at the directory for the console and `POST
-/api/v1/login`, never for HTTP Basic (a token is asked for,
-`token_required`), and its users' passwords stay the directory's.
+/api/v1/login`, never for HTTP Basic (answered as for a name no one
+has, so Basic does not tell its users' names), and its users' passwords
+stay the directory's.
 `pkgpod admin reset-password` lifts the user's login locks too, and the
-first admin's `admin-password` file goes when that password changes.
+first admin's `admin-password` file goes when that password changes;
+`pkgpod admin token --destroy` makes, on the server's machine, a token
+that may delete for good (a day unless `--expires`, audited as the
+host).
 
 Tokens: a master token (`token create --master`) hands out read tokens
 for hosts (`token host HOST`, `--apt-auth REPO_URL`), listed under it
@@ -630,7 +637,35 @@ and an id, done by the same call with `?confirm=<id>` within ten minutes
 Doing it needs the right to destroy: a server admin, or one whose admin
 grant may (`grant set ... --no-destroy` gives one that may not, and one
 who may not destroy is refused a grant that may); through a token, one
-made with it (`login --destroy`, a day; `token create --destroy`).
+made with it (`login --admin --destroy`, a day; `token create
+--destroy`). A deleted user's loss names their linked accounts, console
+sessions and the repositories left with no admin, and deleting the last
+server admin is refused before any confirm. A change held for review
+counts against the quota as it is held, so a refusing quota refuses it
+then.
+
+Console: the login page offers each sign-in integration as a plain link
+and asks the second step (a security key, an app code or a recovery
+code); recovery codes are shown on one screen that asks they be saved.
+My account sets up and changes two-step sign-in, sets a password where
+there is none (none for directory users), unlinks accounts but the last
+way in, and lists where one is signed in. People shows how each person
+signs in and was last seen from, turns off a second step, unlinks,
+logs out everywhere, and locks a person out by the offboard plan (Let
+back in gives back signing in only); `/people/review` is the access
+review, with CSV. Make a token makes master tokens (with the host
+command) and tokens that may delete for good (Manage only, 7 days
+suggested); host tokens are listed under their master. Server, Sign-in
+sets the two-step policy, the sign-in integrations and their group
+rules, device login, unused-token cleanup and trusted proxies, each with
+a preview before saving. What cannot be undone is asked in one dialog
+listing the loss, with "Turn off instead" or "Lock out instead" where
+there is one, and buttons the caller may not use are off with the
+reason; Give access offers "Can manage, not delete for good"; a
+repository shows its usage against its quota, warned of on the home page
+from 90%. The sign-in and tokens guide is docs/usage/sign-in.md; the
+operator's sign-in setup, Cloudflare in front included, is in
+docs/operations.md.
 
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
