@@ -162,6 +162,7 @@ impl Engine {
                 ],
             )
         })?;
+        self.quota_measured(r, &u);
         Ok(u)
     }
 

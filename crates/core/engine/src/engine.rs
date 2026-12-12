@@ -417,6 +417,9 @@ pub struct Engine {
     /// What the server last read of each storage's filesystem
     /// ([`Engine::set_disks`]).
     pub(crate) disks: RwLock<BTreeMap<String, crate::storage::Disk>>,
+    /// What repositories' quotas count since their measures, and what
+    /// is told of them ([`crate::quota`]).
+    pub(crate) quotas: crate::quota::Quotas,
 }
 
 const REPO_COLS: &str =
@@ -458,6 +461,7 @@ impl Engine {
             seq: AtomicI64::new(seq),
             offline: RwLock::new(BTreeMap::new()),
             disks: RwLock::new(BTreeMap::new()),
+            quotas: Default::default(),
         };
         // A new data directory's storage, marked as it is made.
         if made == 1 {
@@ -2132,7 +2136,11 @@ impl Engine {
                 Verdict::Pass => {}
             }
         }
+        let added = self.quota_gate(&r, &made.origin, &plan.changes, &mut warnings)?;
         let v = self.commit(&r, plan.base, plan.root, &summary, actor, false, &made)?;
+        if v.is_some() {
+            self.quota_committed(&r, added);
+        }
         Ok(Outcome {
             version: v,
             summary,
@@ -2191,7 +2199,7 @@ impl Engine {
         // Read again under the lock, which a delete takes: its current
         // version, the changes queued before this one made.
         let r = &self.still(r)?;
-        let p = self.preview_of(r, actor, f)?;
+        let mut p = self.preview_of(r, actor, f)?;
         // A client's upload where the repository checks one: checked
         // with no lock held, then committed as the gate says.
         if let Some((gate, input)) = self.gate_of(r, &p.made.origin, &p.changes, &p.root)? {
@@ -2204,9 +2212,13 @@ impl Engine {
             let gate = (gate.as_ref(), input.as_ref());
             return self.gated(r, p, gate, actor, via, provenance, named);
         }
+        let added = self.quota_gate(r, &p.made.origin, &p.changes, &mut p.warnings)?;
         let v = self.commit_locked(
             r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None, None,
         )?;
+        if v.is_some() {
+            self.quota_committed(r, added);
+        }
         drop(g);
         drop(gc);
         if v.is_some() {
@@ -2276,9 +2288,13 @@ impl Engine {
             warn_checks(&mut p.made.checks, &judged);
             p.warnings.extend(judged.warnings.iter().cloned());
         }
+        let added = self.quota_gate(r, &p.made.origin, &p.changes, &mut p.warnings)?;
         let v = self.commit_locked(
             r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None, None,
         )?;
+        if v.is_some() {
+            self.quota_committed(r, added);
+        }
         drop(g);
         if v.is_some() {
             self.bump();
@@ -2717,6 +2733,13 @@ impl Engine {
                 src.name,
                 named.join(", ")
             )));
+        }
+        // Past a quota that refuses: refused before any byte is copied.
+        if crate::quota::refuses(to) {
+            let adding = self.bytes_new(to, picked.iter().map(|(_, e)| e))?;
+            if adding > 0 {
+                self.quota_room(to, adding)?;
+            }
         }
         for (p, entry) in picked {
             if let Entry::Blob { sha256, .. } = entry {

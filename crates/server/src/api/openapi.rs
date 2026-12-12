@@ -120,7 +120,7 @@ fn schemas() -> Value {
                     (
                         "code",
                         text(
-                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
+                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; quota_exceeded (507, class permanent): new bytes past a repository's quota that refuses them, which removing what it no longer needs and measuring it again (POST usage/measure) makes room for; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
                         ),
                     ),
                     (
@@ -1539,7 +1539,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "events",
-                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream", "server", "mirror-lag", "unlabel", "delete", "held", "released", "rejected", "state", "redacted", "unredacted", "token"]}, "description": "version: a new version (detached true for a hotfix's, which is not the current one). label: a label set, and a rolling label that followed a new version (rolling true). unlabel: a label taken off. delete: a repository deleted. held, released, rejected: a change held for review (id), released as a version, or rejected (reason; actor pkgpod when it expired). state: a package version (name, version) hidden, quarantined or available again (state, reason). redacted, unredacted: a file (sha256, path). upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin. server: the server's own alerts, of no repository (subject disk: state warn, refuse or clear, of what is on the filesystem; scrub: problems; gc: failed), each change at once and the same state again once a UTC day at most; a webhook of some repositories cannot take it (400, field repos). mirror-lag: a deb mirror with a schedule whose upstream has been ahead of it for its lag_alert_hours (state behind, with behind and limit in seconds), and once it caught up after (caught-up). token: a user's token (made by token create, pkgpod login, a master) ending 14, 7 and 1 days from now, each told once (id, user, name, kind, expires, days); of no repository, as server."}),
+                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream", "server", "mirror-lag", "unlabel", "delete", "held", "released", "rejected", "state", "redacted", "unredacted", "token", "quota"]}, "description": "version: a new version (detached true for a hotfix's, which is not the current one). label: a label set, and a rolling label that followed a new version (rolling true). unlabel: a label taken off. delete: a repository deleted. held, released, rejected: a change held for review (id), released as a version, or rejected (reason; actor pkgpod when it expired). state: a package version (name, version) hidden, quarantined or available again (state, reason). redacted, unredacted: a file (sha256, path). upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin. server: the server's own alerts, of no repository (subject disk: state warn, refuse or clear, of what is on the filesystem; scrub: problems; gc: failed), each change at once and the same state again once a UTC day at most; a webhook of some repositories cannot take it (400, field repos). mirror-lag: a deb mirror with a schedule whose upstream has been ahead of it for its lag_alert_hours (state behind, with behind and limit in seconds), and once it caught up after (caught-up). token: a user's token (made by token create, pkgpod login, a master) ending 14, 7 and 1 days from now, each told once (id, user, name, kind, expires, days); of no repository, as server. quota: a hosted repository's quota crossed, once each way: state warn (90% of it or more), over (past it) or under (back below 90%), with bytes, quota and refuse."}),
                     ),
                     ("repos", strings()),
                     ("active", boolean()),
@@ -3179,6 +3179,11 @@ fn ops() -> Vec<Op> {
             .reply(200, "The plan.", sref("Offboard")),
         op("post", "/api/v1/users/{user}/offboard", "offboard_post", "Offboards the user as GET plans it, in one change (server admins); audited. The last server admin is not offboarded (400).")
             .reply(200, "What was done.", sref("Offboard")),
+        // Lane d (P10b): what a repository holds, and its quota.
+        op("get", "/api/v1/repos/{repo}/usage", "repo_usage", "What the repository holds as last measured (a reader of it): a hosted one's bytes, blobs and versions, with its held uploads and files' versions, when it was measured (null: never yet), and used, the last measure with what was committed since; its quota (quota_mib in bytes, null: none), whether it refuses uploads past it, and level (under, warn from 90%, over). A hosted repository with a quota is measured in the background after a commit, at most once every 10 minutes. Proxies keep max_mib; mirrors are shown, not limited.")
+            .reply(200, "What it holds.", lane_d_usage()),
+        op("post", "/api/v1/repos/{repo}/usage/measure", "repo_usage_measure", "Measure what the hosted repository holds now (its admins), and answer it as GET usage does. Run after removing packages from a repository past its quota: what is refused is judged by the last measure.")
+            .reply(200, "What it holds now.", lane_d_usage()),
     ]
 }
 
@@ -3595,6 +3600,54 @@ fn lane_c_host_token_create() -> Value {
             ),
         ],
         &["host"],
+    )
+}
+
+/// What a repository holds and its quota (lane d).
+fn lane_d_usage() -> Value {
+    object(
+        "What a repository holds, and its quota.",
+        vec![
+            ("repo", string()),
+            ("kind", string()),
+            (
+                "quota",
+                nullable("integer", "Its quota in bytes; null: none."),
+            ),
+            (
+                "refuse",
+                text_bool("Uploads past the quota are refused (507, code quota_exceeded)."),
+            ),
+            (
+                "bytes",
+                text_int("Bytes it held when last measured (a hosted repository measured once)."),
+            ),
+            ("blobs", integer()),
+            ("versions", integer()),
+            ("held_bytes", integer()),
+            ("history_bytes", integer()),
+            (
+                "measured",
+                nullable(
+                    "integer",
+                    "When it was last measured (unix seconds); null: never.",
+                ),
+            ),
+            (
+                "used",
+                nullable(
+                    "integer",
+                    "Its last measure with what was committed since; null: never measured.",
+                ),
+            ),
+            (
+                "level",
+                text(
+                    "under, warn (90% of its quota or more) or over; only with a quota and a measure.",
+                ),
+            ),
+        ],
+        &["repo", "kind", "quota", "refuse"],
     )
 }
 
@@ -4371,6 +4424,8 @@ mod tests {
                                 | "keys_options"
                                 // Lane c (P10b).
                                 | "offboard_post"
+                                // Lane d (P10b).
+                                | "repo_usage_measure"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

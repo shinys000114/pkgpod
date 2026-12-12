@@ -34,6 +34,16 @@ pub const CLASSES: [&str; 5] = ["validation", "auth", "rate", "transient", "perm
 #[derive(Clone, Copy)]
 struct Enveloped;
 
+/// The class of an error answered with `status` and `code`: a quota's
+/// refusal is permanent (asking again does not make room), though a
+/// 507.
+pub fn class_of_code(status: StatusCode, code: &str) -> &'static str {
+    if code == QUOTA_EXCEEDED {
+        return "permanent";
+    }
+    class_of(status)
+}
+
 /// The class of an error answered with `status`.
 pub fn class_of(status: StatusCode) -> &'static str {
     match status.as_u16() {
@@ -49,6 +59,11 @@ pub fn class_of(status: StatusCode) -> &'static str {
 /// ([`crate::Error::Full`]): the refusal works as it should, so it is
 /// logged at warn, not as the server's failure.
 pub const DISK_FULL: &str = "disk_full";
+
+/// The code of new bytes refused as they would take a repository past
+/// its quota (`quota_refuse`, [`crate::ops::quota`]): a 507 of class
+/// permanent, logged at warn as [`DISK_FULL`] is.
+pub const QUOTA_EXCEEDED: &str = "quota_exceeded";
 
 /// The code of a right password of a user who signs in in two steps,
 /// given where only one is asked (HTTP Basic): a token is.
@@ -93,7 +108,7 @@ pub(crate) fn answer(
 ) -> Response {
     let id = pkgpod_base::random_hex(6);
     let line = one_line(logged);
-    if code == DISK_FULL {
+    if code == DISK_FULL || code == QUOTA_EXCEEDED {
         tracing::warn!("answered {} {code}, id {id}: {line}", status.as_u16());
     } else if status.is_server_error() {
         tracing::error!("answered {} {code}, id {id}: {line}", status.as_u16());
@@ -118,7 +133,7 @@ fn made(status: StatusCode, code: &str, error: &str, field: Option<&str>, id: &s
     let mut body = json!({
         "error": error,
         "code": code,
-        "class": class_of(status),
+        "class": class_of_code(status, code),
         "id": id,
     });
     if let Some(f) = field {

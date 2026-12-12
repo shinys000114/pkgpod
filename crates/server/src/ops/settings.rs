@@ -322,6 +322,20 @@ pub static TOKEN_IDLE_DAYS: Setting = Setting {
     about: "Days a token of a user (token create, pkgpod login, a master and its hosts) may go unused before the daily cleanup revokes it, audited (default 0: off). One never used counts from when it was made. Trust rules' and repositories' tokens are left alone. GET /api/v1/settings/token-idle-preview?days=N lists what it would revoke.",
 };
 
+// Lane d (P10b): the quota new hosted repositories get.
+pub static QUOTA_DEFAULT_MIB: Setting = Setting {
+    name: "quota_default_mib",
+    kind: Kind::Count {
+        default: 0,
+        max: 1 << 40,
+        zero: "no quota",
+    },
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "The quota, in MiB, each new hosted repository gets as its quota_mib (default 0: none); repositories made before keep theirs.",
+};
+
 /// Every setting of this build, in the order they are shown.
 pub static LIST: &[&Setting] = &[
     &DOWNLOADS_DAYS,
@@ -347,6 +361,8 @@ pub static LIST: &[&Setting] = &[
     // Lane c (P10b).
     &DEVICE_LOGIN,
     &TOKEN_IDLE_DAYS,
+    // Lane d (P10b).
+    &QUOTA_DEFAULT_MIB,
 ];
 
 fn as_is(v: &str) -> Result<String> {

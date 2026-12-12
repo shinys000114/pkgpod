@@ -94,6 +94,8 @@ pub const EVENTS: &[&str] = &[
     "unredacted",
     // Lane c (P10b): a token ending, of no repository.
     "token",
+    // Lane d (P10b): a repository's quota crossed.
+    "quota",
 ];
 /// The events of a repository told by what does them ([`emit`]): no
 /// row of the database says they happened.
@@ -106,6 +108,8 @@ pub const EMITTED: &[&str] = &[
     "state",
     "redacted",
     "unredacted",
+    // Lane d (P10b).
+    "quota",
 ];
 pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
 /// What a template may hold, each as `{{name}}`.

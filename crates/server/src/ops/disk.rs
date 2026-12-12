@@ -371,9 +371,12 @@ pub fn watch(app: Arc<App>) -> tokio::task::JoinHandle<()> {
 
 /// An answer of either listener: a 507 (a write that failed for want of
 /// room, or one refused as its disk is full) has the disks read again
-/// at once.
+/// at once; not one that refused for a quota ([`crate::ops::quota`]),
+/// which says nothing of the disks.
 pub async fn answered(State(app): State<Arc<App>>, r: Response) -> Response {
-    if r.status() == StatusCode::INSUFFICIENT_STORAGE {
+    if r.status() == StatusCode::INSUFFICIENT_STORAGE
+        && r.extensions().get::<crate::ops::quota::Refused>().is_none()
+    {
         app.disk.kick();
     }
     r

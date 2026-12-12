@@ -146,6 +146,7 @@ impl Error {
         match self {
             Error::Store(e) => e.to_string(),
             Error::Full { .. } => self.to_string(),
+            Error::Engine(pkgpod_engine::Error::Quota(_)) => self.to_string(),
             Error::Engine(pkgpod_engine::Error::Offline(_)) => api::storages::OFFLINE.to_string(),
             _ if st.is_server_error() => pkgpod_proto::Failed {
                 full: st == StatusCode::INSUFFICIENT_STORAGE,
@@ -171,6 +172,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Error::Full { .. } => envelope::DISK_FULL,
+            Error::Engine(pkgpod_engine::Error::Quota(_)) => envelope::QUOTA_EXCEEDED,
             Error::TokenRequired => envelope::TOKEN_REQUIRED,
             Error::SecondFactor(_) => envelope::SECOND_FACTOR,
             Error::SecondFactorSetup => envelope::SECOND_FACTOR_SETUP,
@@ -205,6 +207,9 @@ impl IntoResponse for Error {
         if let Error::LoginLocked(secs) = self {
             r.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        if ops::quota::is_refusal(&self) {
+            r.extensions_mut().insert(ops::quota::Refused);
         }
         r
     }
@@ -294,6 +299,8 @@ pub struct App {
     /// The packages proxies saw by their pinned files, written
     /// ([`serving::cooldown::saw_name`]).
     pub(crate) pinned: serving::cooldown::Pinned,
+    /// Lane d (P10b): repositories' quotas ([`ops::quota`]).
+    pub quota: ops::quota::Quotas,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -460,6 +467,7 @@ impl App {
             withheld: Default::default(),
             names_gen: Default::default(),
             pinned: Default::default(),
+            quota: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]
@@ -476,6 +484,9 @@ impl App {
         app.engine.set_gate(Arc::new(hooks::gate::HookGate {
             app: Arc::downgrade(&app),
         }));
+        // What a commit adds to a repository with a quota is told.
+        app.engine
+            .set_quota_watch(Arc::new(ops::quota::Watch(Arc::downgrade(&app))));
         Ok(app)
     }
 
@@ -638,7 +649,18 @@ impl App {
         make: impl FnOnce(&App) -> Result<pkgpod_engine::NewRepo>,
     ) -> Result<RepoInfo> {
         let _one = self.names();
-        let n = make(self)?;
+        let mut n = make(self)?;
+        // Lane d (P10b): a hosted repository given no quota gets the
+        // server's quota_default_mib.
+        let mib = ops::settings::QUOTA_DEFAULT_MIB.count(&self.db);
+        if n.kind == Kind::Hosted && mib > 0 {
+            if n.settings.is_null() {
+                n.settings = serde_json::json!({});
+            }
+            if let Some(m) = n.settings.as_object_mut() {
+                m.entry("quota_mib").or_insert(serde_json::json!(mib));
+            }
+        }
         // Before anything is dropped by it: `*` names every repository
         // in grants.
         pkgpod_engine::check_name("repository", &n.name)?;
@@ -1092,6 +1114,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let disks = ops::disk::watch(app.clone());
     let caches = ops::cache::watch(app.clone());
     let daily = ops::daily::spawn(app.clone());
+    let quotas = ops::quota::spawn(app.clone());
     let mgmt = web::router(app.clone());
     let addr = app.cfg.listen.clone();
     let tls = match (&app.cfg.tls_cert, &app.cfg.tls_key) {
@@ -1137,6 +1160,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     sched.abort();
     republish.abort();
     daily.abort();
+    quotas.abort();
     hooks.abort();
     held.abort();
     lag.abort();

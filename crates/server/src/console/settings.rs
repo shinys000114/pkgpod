@@ -841,6 +841,8 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         match f.name.as_str() {
             "urls" if !server_admin => f.off = "Server admins change it.".into(),
             "key" if !server_admin => f.off = "Server admins choose it.".into(),
+            // Lane d (P10b).
+            "quota_mib" | "quota_refuse" if !server_admin => f.off = "Server admins set it.".into(),
             "pool_layout" => f.off = "Set when it was made; it cannot change.".into(),
             _ => {}
         }
@@ -1448,10 +1450,19 @@ pub(crate) async fn settings_save(
             _ => (k, v),
         })
         .collect();
-    let settings = match form_values(&fields, &form, sparse) {
+    let mut settings = match form_values(&fields, &form, sparse) {
         Ok(s) => s,
         Err(e) => return refused(e, &fields),
     };
+    // Lane d (P10b): the quota is a server admin's, shown to others
+    // without a field to change it: what they save keeps it.
+    if !v.caller.is_admin()
+        && let Some(m) = settings.as_object_mut()
+    {
+        for f in crate::ops::quota::FIELDS {
+            m.remove(f);
+        }
+    }
     match api::repo_patch(
         State(app.clone()),
         v.who(),

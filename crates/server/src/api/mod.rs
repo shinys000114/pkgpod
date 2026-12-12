@@ -30,6 +30,7 @@ pub(crate) mod lineage;
 pub mod logins;
 pub mod openapi;
 pub(crate) mod places;
+pub(crate) mod quota;
 pub(crate) mod repo_tokens;
 pub(crate) mod rotation;
 pub mod secrets;
@@ -1153,6 +1154,12 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/users/{user}/offboard",
             get(access::offboard_get).post(access::offboard_post),
         )
+        // Lane d (P10b): what a repository holds, and its quota.
+        .route("/api/v1/repos/{repo}/usage", get(quota::repo_usage))
+        .route(
+            "/api/v1/repos/{repo}/usage/measure",
+            post(quota::repo_usage_measure),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -1903,6 +1910,11 @@ pub(crate) fn patch_held(
             "the signing key is chosen by server admins".into(),
         ));
     }
+    // Lane d (P10b): a quota is set by server admins; the one it has may
+    // come back as it is (the console sends every field).
+    if !c.is_admin() {
+        crate::ops::quota::check_patch(app, &r0, &req.settings)?;
+    }
     app.check_urls(repo, &req.settings)?;
     crate::hooks::defs::check_picked(app, &req.settings)?;
     // The settings as they would be, their addresses parsed as they
@@ -2020,6 +2032,10 @@ pub(crate) fn patch_held(
     let mut v = repo_json(app, &r, c);
     if evicted > 0 {
         v["evicted"] = json!(evicted);
+    }
+    // Lane d (P10b): a quota set below what it holds is warned of.
+    if let Some(w) = crate::ops::quota::below_usage(app, &r0, &r) {
+        v["warnings"] = json!([w]);
     }
     Ok(Json(v))
 }
@@ -2827,7 +2843,21 @@ pub(crate) async fn upload(
     req: Request,
 ) -> Result<Response> {
     let r = upload_to(&app, &c, &repo).await?;
-    let Json(v) = upload_into(app, c, r, req).await?;
+    // Lane d (P10b): past a quota that refuses with the bytes it says
+    // it sends: refused before its body.
+    if crate::ops::quota::refuses_any(&r) {
+        let adding = crate::serving::content_length(req.headers());
+        let r2 = r.clone();
+        if let Err(e) = blocking(&app, move |app| crate::ops::quota::room(app, &r2, adding)).await {
+            return Ok(crate::serving::drained(req, e.into_response()).await);
+        }
+    }
+    let name = r.name.clone();
+    let Json(v) = upload_into(app.clone(), c, r, req).await.inspect_err(|e| {
+        if crate::ops::quota::is_refusal(e) {
+            crate::ops::quota::counted(&app, &name);
+        }
+    })?;
     // Held for review: 202, its id in X-Pkgpod-Held too.
     Ok(match v[0]["held"].as_i64() {
         Some(id) => {
@@ -2851,6 +2881,11 @@ pub(crate) async fn upload_to(app: &Arc<App>, c: &Caller, repo: &str) -> Result<
     let (c2, repo2) = (c.clone(), repo.to_string());
     let (r, _) = blocking(app, move |app| app.repo_to_write(&c2, &repo2)).await?;
     app.disk.takes(&r.storage)?;
+    // Lane d (P10b): a repository past a quota that refuses.
+    if crate::ops::quota::refuses_any(&r) {
+        let r2 = r.clone();
+        blocking(app, move |app| crate::ops::quota::room(app, &r2, 0)).await?;
+    }
     Ok(r)
 }
 

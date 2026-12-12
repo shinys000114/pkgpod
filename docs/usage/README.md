@@ -800,6 +800,35 @@ the current version only: a labelled version keeps what it held. `GET /api/v1/fo
 repo formats`) gives every format's kinds, settings by kind and
 operations.
 
+### Quotas
+
+A hosted repository may have a quota, which server admins set:
+`quota_mib` (0, the default: none) and `quota_refuse` (false: uploads
+past it pass with a warning). New hosted repositories get the server's
+`quota_default_mib` (`pkgpod settings --quota-default-mib 500`; 0: no
+quota). Proxies keep `max_mib` instead; mirrors are measured, not
+limited.
+
+What a repository holds is every version it keeps, with its held
+uploads and files' versions. It is measured in the background after a
+commit to a repository with a quota, at most once every 10 minutes, and
+daily; `pkgpod repo usage REPO` shows the last measure, `--measure`
+measures it now (its admins). The metric `pkgpod_repo_bytes{repo}`
+gives it too.
+
+With `quota_refuse=true`, an upload that would take the repository
+past its quota is refused with 507, code `quota_exceeded`: before its
+body, as the last measure and the length it says it sends tell, or at
+commit, as the files it adds that the repository did not hold tell. A
+promote or a hotfix from another repository is refused as it is
+planned. Deletes, yanks, rollbacks and cleanups always pass. Removing
+packages frees room once the versions that held them are let go
+(`keep_versions`, `keep_days`): measure it again after. Without
+`quota_refuse`, an upload past 90% or past the quota passes, and its
+answer and the server's log warn. Each crossing (`warn` at 90%, `over`,
+and back `under`) is sent once to webhooks of the event `quota` and
+audited.
+
 ### Host pages
 
 A host's root (`https://pkg.example.org/`) that no repository has
@@ -1714,6 +1743,7 @@ kind changed are not sent where it goes now: they fail, and
 | `job-failed` | Only one that did not end well. |
 | `upstream` | A proxy's source, its upstream or a fallback, began to fail (`failing`), or answers again after (`recovered`). |
 | `server` | The server's own alerts, of no repository: a disk at or past a threshold or below them again, a scrub that found damaged or missing files, a garbage collection that failed. For webhooks of every repository only. |
+| `quota` | A hosted repository's quota crossed: `state` `warn` (90% of it or more), `over` (past it) or `under` (back below 90%), once each way, with `bytes`, `quota` and `refuse` ([Quotas](#quotas)). |
 | `mirror-lag` | A deb mirror with a schedule whose upstream has been ahead of it for longer than its `lag_alert_hours` (default 24): `behind`, once; `caught-up` once it is not behind any more ([Mirror status and lag](../operations.md#mirror-status-and-lag)). |
 
 | Kind | Sends |

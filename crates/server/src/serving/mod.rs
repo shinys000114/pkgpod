@@ -764,6 +764,38 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 return drained(req, full(&e, true)).await;
             }
         }
+        // Lane d (P10b): new bytes to an image past its repository's
+        // quota that refuses, from a caller who may write it: refused
+        // before the body, as the last measure and the bytes it says it
+        // sends tell. Its repository (by id and name), where its quota
+        // refuses: a refusal at commit is told in the server's words.
+        let mut quota_of = None;
+        if matches!(method, Method::POST | Method::PUT | Method::PATCH)
+            && let Some(repo) = crate::protocols::oci::claimed(&table, &host, &rest)
+        {
+            let (app2, c) = (app.clone(), caller.clone());
+            let adding = content_length(req.headers());
+            let checked = tokio::task::spawn_blocking(move || {
+                let s = app2.served(&repo).ok()?;
+                let writes = s.repo.kind == Kind::Hosted
+                    && pkgpod_engine::quota::refuses(&s.repo)
+                    && role(&app2, &c, &s.repo).is_some_and(|r| r >= Role::Write);
+                writes.then(|| {
+                    let refused = crate::ops::quota::room(&app2, &s.repo, adding).err();
+                    ((s.repo.id, s.repo.name.clone()), refused)
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((at, refused)) = checked {
+                if let Some(e) = refused {
+                    return drained(req, crate::ops::quota::answer(&e.told(), true)).await;
+                }
+                quota_of = Some(at);
+            }
+        }
+        let who = caller.name().to_string();
         let mut r = match crate::protocols::oci::handle(
             app.clone(),
             crate::protocols::who(&app, &caller),
@@ -777,6 +809,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             Some(r) => r.map(axum::body::Body::new),
             None => status(StatusCode::NOT_FOUND),
         };
+        if let Some((id, name)) = &quota_of {
+            r = crate::ops::quota::rewrite(&app, (*id, name), &who, true, r);
+        }
         // What a tag names, the tags and referrers lists and the catalog
         // change in place: revalidated, as other indexes are (blobs say
         // how long they keep).
@@ -1481,12 +1516,49 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     {
         return drained(req, full(&e, false)).await;
     }
-    match handler {
-        Handler::Group => Box::pin(crate::serving::group::serve(app, at, req)).await,
-        Handler::Proxy => crate::serving::proxy::serve(app, at, req).await,
-        Handler::Protocol(p) => p.serve(app, at, req).await,
-        Handler::Tree => tree(app, at, req).await,
+    // Lane d (P10b): new bytes past the repository's quota, where it
+    // refuses: refused before the body as its last measure and the
+    // bytes the request says it sends tell; a refusal at commit is
+    // told in the server's words.
+    let quota = route.need.writes()
+        && route.adds_bytes
+        && at.served.repo.kind == Kind::Hosted
+        && pkgpod_engine::quota::refuses(&at.served.repo);
+    if quota && !axum::body::HttpBody::is_end_stream(req.body()) {
+        let (app2, r) = (app.clone(), at.served.repo.clone());
+        let adding = content_length(req.headers());
+        let refused =
+            tokio::task::spawn_blocking(move || crate::ops::quota::room(&app2, &r, adding).err())
+                .await
+                .ok()
+                .flatten();
+        if let Some(e) = refused {
+            return drained(req, crate::ops::quota::answer(&e.told(), false)).await;
+        }
     }
+    let quota_of = quota.then(|| {
+        let r = &at.served.repo;
+        (r.id, r.name.clone(), at.caller.name().to_string())
+    });
+    let r = match handler {
+        Handler::Group => Box::pin(crate::serving::group::serve(app.clone(), at, req)).await,
+        Handler::Proxy => crate::serving::proxy::serve(app.clone(), at, req).await,
+        Handler::Protocol(p) => p.serve(app.clone(), at, req).await,
+        Handler::Tree => tree(app.clone(), at, req).await,
+    };
+    match quota_of {
+        Some((id, name, who)) => crate::ops::quota::rewrite(&app, (id, &name), &who, false, r),
+        None => r,
+    }
+}
+
+/// The bytes a request says it sends (Content-Length), 0 where it does
+/// not say.
+pub(crate) fn content_length(h: &axum::http::HeaderMap) -> u64 {
+    h.get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// A request to a repository's tree, which its route's rights let on:

@@ -170,6 +170,40 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
     for (name, n) in &files {
         o.line("pkgpod_repository_files", &[("repo", name)], n);
     }
+    // Lane d (P10b): what hosted repositories hold, and their quotas.
+    o.help(
+        "pkgpod_repo_bytes",
+        "gauge",
+        "Bytes a hosted repository holds as last measured, with what was committed since (none before its first measure).",
+    );
+    let mut quotas = Vec::new();
+    for r in repos.iter().filter(|r| r.kind == Kind::Hosted) {
+        if let Some(n) = app.engine.quota_used(r)? {
+            o.line("pkgpod_repo_bytes", &[("repo", &r.name)], n);
+        }
+        if let Some(q) = pkgpod_engine::quota::quota_of(r) {
+            quotas.push((r.name.as_str(), q));
+        }
+    }
+    o.help(
+        "pkgpod_repo_quota_bytes",
+        "gauge",
+        "A hosted repository's quota (quota_mib) in bytes, where it has one.",
+    );
+    for (name, q) in &quotas {
+        o.line("pkgpod_repo_quota_bytes", &[("repo", name)], q);
+    }
+    o.help(
+        "pkgpod_repo_quota_refusals_total",
+        "counter",
+        "Writes refused (507) as they would take a repository past its quota.",
+    );
+    let refused = crate::ops::quota::refusals(app);
+    for r in repos.iter().filter(|r| r.kind == Kind::Hosted) {
+        if let Some(n) = refused.get(&r.name) {
+            o.line("pkgpod_repo_quota_refusals_total", &[("repo", &r.name)], n);
+        }
+    }
     o.help(
         "pkgpod_repository_version",
         "gauge",

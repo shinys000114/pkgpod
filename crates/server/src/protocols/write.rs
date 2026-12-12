@@ -68,7 +68,8 @@ impl Writes for RequestWrites {
             None => self
                 .app
                 .engine
-                .change_via(&self.repo, by, None, provenance, f)?,
+                .change_via(&self.repo, by, None, provenance, f)
+                .inspect_err(|e| crate::ops::quota::told(&self.app, self.repo.id, actor, e))?,
             Some(g) => {
                 let said = format!(" (via {})", g.name);
                 let f: Edits<'_> = Box::new(move |cx, e| f(cx, e).map(|s| s + &said));
@@ -79,7 +80,8 @@ impl Writes for RequestWrites {
                     lets: &lets,
                 };
                 app.engine
-                    .change_via(&self.repo, by, Some(&via), provenance, f)?
+                    .change_via(&self.repo, by, Some(&via), provenance, f)
+                    .inspect_err(|e| crate::ops::quota::told(app, self.repo.id, actor, e))?
             }
         };
         #[cfg(test)]

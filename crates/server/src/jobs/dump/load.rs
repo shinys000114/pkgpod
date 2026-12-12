@@ -3086,6 +3086,8 @@ mod tests {
             // Lane c (P10b).
             "device_login": true,
             "token_idle_days": 400,
+            // Lane d (P10b).
+            "quota_default_mib": 5,
         });
         let mut named: Vec<&str> = set
             .as_object()

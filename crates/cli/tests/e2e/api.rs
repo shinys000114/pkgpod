@@ -1326,6 +1326,15 @@ fn openapi_describes_what_the_api_sends() {
     );
     let v = a.ok("post", "/api/v1/users/leaving/offboard", None, 200);
     assert_eq!(v["applied"], true, "{v}");
+    // Lane d (P10b): what a repository holds, and its quota.
+    let v = a.get("/api/v1/repos/sh/usage");
+    assert_eq!(
+        (&v["quota"], &v["measured"]),
+        (&Value::Null, &Value::Null),
+        "{v}"
+    );
+    let v = a.ok("post", "/api/v1/repos/sh/usage/measure", None, 200);
+    assert_eq!((&v["bytes"], &v["level"]), (&json!(6), &Value::Null), "{v}");
 
     // Every route was called.
     if tools {

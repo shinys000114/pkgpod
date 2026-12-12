@@ -233,6 +233,9 @@ pub const API: &[(&str, &str, Class)] = &[
     ("GET", "/api/v1/access-review", Read),
     ("GET", "/api/v1/users/{user}/offboard", Read),
     ("POST", "/api/v1/users/{user}/offboard", Change),
+    // Lane d (P10b): what a repository holds, and its quota.
+    ("GET", "/api/v1/repos/{repo}/usage", Read),
+    ("POST", "/api/v1/repos/{repo}/usage/measure", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

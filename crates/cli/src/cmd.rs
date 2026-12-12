@@ -118,6 +118,16 @@ pub enum RepoCmd {
     /// a write; deleting the repository revokes them.
     #[command(subcommand)]
     Token(RepoTokenCmd),
+    // Lane d (P10b): what a repository holds, and its quota.
+    /// What a hosted repository holds as last measured, and its quota
+    /// (quota_mib; set by server admins with pkgpod repo set).
+    Usage {
+        name: String,
+        /// Measure it now first (its admins): after removing packages
+        /// from a repository past its quota.
+        #[arg(long)]
+        measure: bool,
+    },
 }
 
 /// `pkgpod repo token`.
@@ -3985,6 +3995,8 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
         }
         RepoCmd::Secret { repo, cmd } => secret(x, &repo, cmd)?,
         RepoCmd::Token(t) => repo_token_cmd(x, t)?,
+        // Lane d (P10b).
+        RepoCmd::Usage { name, measure } => repo_usage(x, &name, measure)?,
         RepoCmd::Formats => {
             let v = c.get("/api/v1/formats")?;
             x.print(&v, |v| {
@@ -4492,6 +4504,60 @@ fn login_with_token(url: &str, stdin: bool) -> Result<(), CliError> {
         s(&me["user"]["name"]),
         p.display()
     );
+    Ok(())
+}
+
+// == lane d (P10b): quota ==
+
+/// `pkgpod repo usage`: what `name` holds and its quota, measured now
+/// first with `measure`.
+fn repo_usage(x: &Ctx, name: &str, measure: bool) -> Result<(), CliError> {
+    let at = format!("/api/v1/repos/{}/usage", enc(name));
+    let v = if measure {
+        x.c.post(&format!("{at}/measure"), &Value::Null)?
+    } else {
+        x.c.get(&at)?
+    };
+    x.print(&v, |v| {
+        let human = pkgpod_server::serving::human;
+        if v["kind"] != json!("hosted") {
+            println!("{name}: a {} repository is not measured", s(&v["kind"]));
+            return;
+        }
+        let used = match v["used"].as_u64() {
+            Some(n) => human(n),
+            None => "not measured yet".to_string(),
+        };
+        let quota = match v["quota"].as_u64() {
+            Some(q) => format!(
+                "of a {} quota ({})",
+                human(q),
+                if v["refuse"] == json!(true) {
+                    "uploads past it are refused"
+                } else {
+                    "uploads past it pass with a warning"
+                }
+            ),
+            None => "no quota".to_string(),
+        };
+        println!("{name}: {used}, {quota}");
+        if let Some(t) = v["measured"].as_i64() {
+            println!(
+                "measured {}: {} in {} files, {} versions; held uploads {}, files' versions {}",
+                when(Some(t)),
+                human(v["bytes"].as_u64().unwrap_or(0)),
+                v["blobs"].as_u64().unwrap_or(0),
+                v["versions"].as_u64().unwrap_or(0),
+                human(v["held_bytes"].as_u64().unwrap_or(0)),
+                human(v["history_bytes"].as_u64().unwrap_or(0)),
+            );
+        }
+        if v["level"] == json!("over") {
+            println!(
+                "Past its quota: remove what it no longer needs, then pkgpod repo usage {name} --measure."
+            );
+        }
+    });
     Ok(())
 }
 

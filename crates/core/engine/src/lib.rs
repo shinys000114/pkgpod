@@ -16,6 +16,7 @@ pub mod group;
 pub mod held;
 pub mod history;
 pub mod loss;
+pub mod quota;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
@@ -79,6 +80,11 @@ pub enum Error {
     /// does not hold its mark ([`Engine::check_storages`]).
     #[error("{0}")]
     Offline(String),
+    /// What a write would add past a repository's quota, refused
+    /// ([`crate::quota`]): answered 507, as a disk too full is
+    /// ([`Error::full`]), in its own words (which name no file).
+    #[error("{0}")]
+    Quota(String),
 }
 
 impl Error {
@@ -103,6 +109,7 @@ impl Error {
         match self {
             Error::Base(e) => e.full(),
             Error::Db(e) => pkgpod_base::db_full(e),
+            Error::Quota(_) => true,
             _ => false,
         }
     }

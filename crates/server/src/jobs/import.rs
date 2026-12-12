@@ -183,6 +183,8 @@ pub fn start<'a>(
     let actor = by.name.clone();
     let r = app.engine.repo(repo)?;
     app.disk.takes(&r.storage)?;
+    // Lane d (P10b): a repository past a quota that refuses.
+    crate::ops::quota::room(app, &r, 0)?;
     // The source goes into the job's log and summary and the version's,
     // which every reader of the repository sees (anyone, for a public
     // one): it takes no user or password, and one is not echoed.

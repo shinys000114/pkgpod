@@ -47,6 +47,8 @@ mod oci;
 mod ops;
 mod proxies;
 mod pypi;
+// Lane d (P10b).
+mod quota;
 mod repo_tokens;
 mod rights;
 mod server;

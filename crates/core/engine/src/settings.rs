@@ -487,6 +487,22 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "Hooks of the server's (pkgpod hooks list) told of each new version once it is published, tried again when they fail; what each notes is kept with the version.",
         ));
     }
+    // Lane d (P10b): a quota, which server admins set.
+    if kind == crate::Kind::Hosted {
+        v.push(
+            Field::int(
+                "quota_mib",
+                0,
+                "The most it holds, in MiB, every version it keeps counted with its held uploads and files' versions (0: no quota). Set by server admins.",
+            )
+            .at_most(1 << 40),
+        );
+        v.push(Field::bool(
+            "quota_refuse",
+            false,
+            "Uploads that would take it past its quota are refused (507); otherwise they pass, with a warning from 90%. Set by server admins.",
+        ));
+    }
     v
 }
 

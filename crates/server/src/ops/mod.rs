@@ -20,6 +20,7 @@ pub mod listeners;
 pub mod logs;
 pub mod metrics;
 pub mod notes;
+pub mod quota;
 pub mod runs;
 pub mod settings;
 // Lane c (P10b): tokens ending, and unused.

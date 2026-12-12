@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Hosted repositories' quotas as the server keeps them
+//! ([`pkgpod_engine::quota`] counts and refuses): measured in the
+//! background after a commit to one with a quota, at most once per
+//! repository per [`EVERY`]; a write refused before its body as the
+//! last measure and the bytes it says it sends would go past a quota
+//! that refuses ([`room`]); a refusal answered 507, code
+//! `quota_exceeded`, class permanent, and no disk read again for it
+//! ([`Refused`]); each crossing of [`WARN_PERCENT`] and of the quota,
+//! up and back under, told once to webhooks (event `quota`), the audit
+//! log and the server's log, the level kept in `state`
+//! (`quota.<repository id>`).
+//!
+//! A format's own answer to a refusal at commit (its 507 in fixed words)
+//! is made the server's ([`rewrite`]): the request's writer tells what
+//! it refused ([`told`]).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use pkgpod_engine::quota::{Level, QuotaWatch, WARN_PERCENT, human, quota_of, refuses};
+use pkgpod_engine::usage::Usage;
+use pkgpod_engine::{Kind, RepoInfo};
+use pkgpod_proto::cache::{self, Class};
+use serde_json::{Value, json};
+
+use crate::auth::keys::{get_state, set_state};
+use crate::{App, Error, Result};
+
+/// The least time between two measures of a repository in the
+/// background, in seconds.
+pub const EVERY: i64 = 600;
+
+/// How long a refusal a writer told waits for its answer, in seconds.
+const TOLD_FOR: i64 = 60;
+
+/// What the server keeps of quotas.
+#[derive(Default)]
+pub struct Quotas {
+    /// By repository id: its name and when it is to be measured.
+    due: Mutex<HashMap<i64, (String, i64)>>,
+    /// By repository id: when it was last measured.
+    last: Mutex<HashMap<i64, i64>>,
+    /// By (repository id, caller): the words of the quota refusal a
+    /// format's write met, and when ([`told`]).
+    told: Mutex<HashMap<(i64, String), (String, i64)>>,
+    /// Refusals answered, by repository name, since the start.
+    refusals: Mutex<HashMap<String, u64>>,
+}
+
+/// What marks an answer that refused for a quota: no disk is read again
+/// for its 507 ([`crate::ops::disk::answered`]).
+#[derive(Clone, Copy)]
+pub struct Refused;
+
+/// What the engine tells of quotas, to the server.
+pub struct Watch(pub Weak<App>);
+
+impl QuotaWatch for Watch {
+    fn committed(&self, r: &RepoInfo, used: Option<u64>) {
+        let Some(app) = self.0.upgrade() else {
+            return;
+        };
+        if let Some(used) = used {
+            if let (Some(quota), false) = (quota_of(r), refuses(r))
+                && let Some(w) = pkgpod_engine::quota::warning(r, used, quota)
+            {
+                tracing::warn!("{w}");
+            }
+            observe(&app, r, used, true);
+        }
+        schedule(&app, r);
+    }
+
+    fn measured(&self, r: &RepoInfo, u: &Usage) {
+        let Some(app) = self.0.upgrade() else {
+            return;
+        };
+        app.quota
+            .last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(r.id, pkgpod_base::now());
+        observe(&app, r, u.bytes, false);
+    }
+}
+
+/// The `state` row of repository `id`'s level.
+fn state_name(id: i64) -> String {
+    format!("quota.{id}")
+}
+
+/// Tells a crossing of `r`'s quota by `used` bytes, once: webhooks
+/// (event `quota`), the audit log and the server's log, the level kept.
+/// What a commit counted (`raised`) only raises the level: a removal is
+/// seen by the next measure.
+pub fn observe(app: &App, r: &RepoInfo, used: u64, raised: bool) {
+    let name = state_name(r.id);
+    let Some(quota) = quota_of(r) else {
+        if !raised {
+            let _ = set_state(&app.db, &name, None);
+        }
+        return;
+    };
+    let level = Level::of(used, quota);
+    let was = get_state(&app.db, &name)
+        .ok()
+        .flatten()
+        .and_then(|s| Level::parse(&s));
+    let rank = |l: Level| l as u8;
+    let changed = match was {
+        None => level != Level::Under,
+        Some(w) if raised => rank(level) > rank(w),
+        Some(w) => level != w,
+    };
+    if !changed {
+        return;
+    }
+    if set_state(&app.db, &name, Some(level.as_str())).is_err() {
+        return;
+    }
+    let said = format!(
+        "{} holds {} of its {} quota: {}",
+        r.name,
+        human(used),
+        human(quota),
+        match level {
+            Level::Under => format!("back under {WARN_PERCENT}%"),
+            Level::Warn => format!("{WARN_PERCENT}% or more"),
+            Level::Over if refuses(r) => "past it, uploads are refused".to_string(),
+            Level::Over => "past it".to_string(),
+        }
+    );
+    tracing::warn!("{said}");
+    app.auth.audit("pkgpod", "quota", &r.name, &said);
+    crate::ops::webhooks::emit_or_log(
+        app,
+        "quota",
+        &r.name,
+        json!({
+            "state": level,
+            "bytes": used,
+            "quota": quota,
+            "refuse": refuses(r),
+            "summary": said,
+        }),
+    );
+}
+
+/// Has `r` measured in the background: now, unless it was measured in
+/// the last [`EVERY`] seconds, then as that time is up.
+pub fn schedule(app: &App, r: &RepoInfo) {
+    let now = pkgpod_base::now();
+    let last = app
+        .quota
+        .last
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&r.id)
+        .copied();
+    let at = last.map_or(now, |t| (t + EVERY).max(now));
+    let mut due = app.quota.due.lock().unwrap_or_else(|e| e.into_inner());
+    due.entry(r.id).or_insert_with(|| (r.name.clone(), at));
+}
+
+/// Measures the repositories whose time is up ([`schedule`]), every
+/// few seconds, one at a time.
+pub fn spawn(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = pkgpod_base::now();
+            let ready: Vec<(i64, String)> = {
+                let mut due = app.quota.due.lock().unwrap_or_else(|e| e.into_inner());
+                let ready: Vec<(i64, String)> = due
+                    .iter()
+                    .filter(|(_, (_, at))| *at <= now)
+                    .map(|(id, (name, _))| (*id, name.clone()))
+                    .collect();
+                for (id, _) in &ready {
+                    due.remove(id);
+                }
+                ready
+            };
+            for (id, name) in ready {
+                let a = app.clone();
+                let _ = tokio::task::spawn_blocking(move || measure_bg(&a, id, &name)).await;
+            }
+        }
+    })
+}
+
+/// Measures repository `name` (of id `id`) in the background, if it is
+/// still that one and has a quota: a failure is logged.
+fn measure_bg(app: &App, id: i64, name: &str) {
+    let Ok(r) = app.engine.repo(name) else {
+        return;
+    };
+    if r.id != id || quota_of(&r).is_none() {
+        return;
+    }
+    if let Err(e) = app.engine.measure(&r) {
+        tracing::warn!("{name}: measuring what it holds failed: {e}");
+    }
+}
+
+/// The quota settings: server admins set them.
+pub const FIELDS: [&str; 2] = ["quota_mib", "quota_refuse"];
+
+/// Refuses settings `sent` for `r` by one who is not a server admin
+/// where they change a quota setting ([`FIELDS`]): 403, naming it.
+pub fn check_patch(app: &App, r: &RepoInfo, sent: &Value) -> Result<()> {
+    if !FIELDS.iter().any(|f| sent.get(*f).is_some()) {
+        return Ok(());
+    }
+    let next = pkgpod_engine::settings::check(
+        &app.engine.fields(&r.format, r.kind)?,
+        &pkgpod_engine::settings::merge(&r.settings, sent),
+    )?;
+    let was = pkgpod_engine::settings::check(&app.engine.fields(&r.format, r.kind)?, &r.settings)?;
+    for f in FIELDS {
+        if sent.get(f).is_some() && next.get(f) != was.get(f) {
+            return Err(Error::Forbidden(format!(
+                "{f}: a repository's quota is set by server admins"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The warning of a quota of `r` set (from what `r0` had) below what it
+/// holds: uploads past it are refused or warned of from now on.
+pub fn below_usage(app: &App, r0: &RepoInfo, r: &RepoInfo) -> Option<String> {
+    let quota = quota_of(r)?;
+    if quota_of(r0) == Some(quota) && refuses(r0) == refuses(r) {
+        return None;
+    }
+    let used = app.engine.quota_used(r).ok().flatten()?;
+    (used > quota).then(|| {
+        format!(
+            "{} holds {}, more than its {} quota: {}",
+            r.name,
+            human(used),
+            human(quota),
+            if refuses(r) {
+                "new uploads are refused until it holds less"
+            } else {
+                "new uploads pass with a warning (quota_refuse is off)"
+            }
+        )
+    })
+}
+
+/// Whether hosted repository `r` has a quota that refuses.
+pub fn refuses_any(r: &RepoInfo) -> bool {
+    r.kind == Kind::Hosted && refuses(r)
+}
+
+/// Refuses a write of `adding` bytes (0: not said) to `r`, before its
+/// body is read, where the repository's quota refuses and its last
+/// measure (and what was committed since) with them would go past it.
+pub fn room(app: &App, r: &RepoInfo, adding: u64) -> Result<()> {
+    if !refuses(r) {
+        return Ok(());
+    }
+    app.engine.quota_room(r, adding).map_err(|e| {
+        counted(app, &r.name);
+        Error::from(e)
+    })
+}
+
+/// Counts a refusal of repository `repo`.
+pub fn counted(app: &App, repo: &str) {
+    *app.quota
+        .refusals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(repo.to_string())
+        .or_default() += 1;
+}
+
+/// The refusals answered since the start, by repository.
+pub fn refusals(app: &App) -> HashMap<String, u64> {
+    app.quota
+        .refusals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Whether `e` is a quota's refusal.
+pub fn is_refusal(e: &Error) -> bool {
+    matches!(e, Error::Engine(pkgpod_engine::Error::Quota(_)))
+}
+
+/// The answer of a serving listener to a quota refusal `said`: 507 in
+/// its words, as the registry's errors are for an image (`oci`), marked
+/// [`Refused`].
+pub fn answer(said: &str, oci: bool) -> Response {
+    let st = StatusCode::INSUFFICIENT_STORAGE;
+    let mut r = if oci {
+        let body = json!({"errors": [{"code": "DENIED", "message": said, "detail": null}]});
+        let mut r = (st, axum::Json(body)).into_response();
+        r.headers_mut().insert(
+            "Docker-Distribution-API-Version",
+            HeaderValue::from_static("registry/2.0"),
+        );
+        r
+    } else {
+        (st, format!("{said}\n")).into_response()
+    };
+    cache::set(r.headers_mut(), Class::Error, st);
+    r.extensions_mut().insert(Refused);
+    r
+}
+
+/// Tells that `caller`'s write to repository `repo` (by id) met quota
+/// refusal `e` at commit: the format's answer to it is made the
+/// server's ([`rewrite`]).
+pub fn told(app: &App, repo: i64, caller: &str, e: &pkgpod_engine::Error) {
+    if let pkgpod_engine::Error::Quota(said) = e {
+        app.quota
+            .told
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (repo, caller.to_string()),
+                (said.clone(), pkgpod_base::now()),
+            );
+    }
+}
+
+/// The answer `r` of a format to `caller`'s write to repository `repo`
+/// (by id, of name `name`): where it is a 507 and the write met a quota
+/// refusal ([`told`]), that refusal in its words ([`answer`]).
+pub fn rewrite(app: &App, repo: (i64, &str), caller: &str, oci: bool, r: Response) -> Response {
+    if r.status() != StatusCode::INSUFFICIENT_STORAGE {
+        return r;
+    }
+    let now = pkgpod_base::now();
+    let said = {
+        let mut told = app.quota.told.lock().unwrap_or_else(|e| e.into_inner());
+        told.retain(|_, (_, at)| *at + TOLD_FOR >= now);
+        told.remove(&(repo.0, caller.to_string()))
+    };
+    match said {
+        Some((said, _)) => {
+            counted(app, repo.1);
+            answer(&said, oci)
+        }
+        None => r,
+    }
+}
+
+/// What repository `r` holds and its quota, as the usage API answers:
+/// a hosted one's last measure (none before its first), with what was
+/// committed since (`used`).
+pub fn usage_json(app: &App, r: &RepoInfo) -> Result<Value> {
+    let mut v = json!({
+        "repo": r.name,
+        "kind": r.kind,
+        "quota": quota_of(r),
+        "refuse": refuses(r),
+    });
+    if r.kind != Kind::Hosted {
+        return Ok(v);
+    }
+    let u = app.engine.usage(r)?;
+    let used = app.engine.quota_used(r)?;
+    if let Some(u) = u {
+        v["bytes"] = json!(u.bytes);
+        v["blobs"] = json!(u.blobs);
+        v["versions"] = json!(u.versions);
+        v["held_bytes"] = json!(u.held_bytes);
+        v["history_bytes"] = json!(u.history_bytes);
+        v["measured"] = json!(u.measured);
+    } else {
+        v["measured"] = Value::Null;
+    }
+    v["used"] = json!(used);
+    if let (Some(q), Some(u)) = (quota_of(r), used) {
+        v["level"] = json!(Level::of(u, q));
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    /// A quota's refusal is a 507 of code quota_exceeded and class
+    /// permanent in its own words, marked so that no disk is read again
+    /// for it; a format's 507 for a refusal its writer told is made the
+    /// server's, once.
+    #[test]
+    fn a_refusal_is_permanent_and_says_nothing_of_the_disks() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let said = "acme holds 2 MiB of its 1 MiB quota: refused.";
+        let e = Error::Engine(pkgpod_engine::Error::Quota(said.into()));
+        assert!(is_refusal(&e));
+        assert_eq!((e.code(), e.told()), ("quota_exceeded", said.to_string()));
+        let r = e.into_response();
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert!(r.extensions().get::<Refused>().is_some());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let body = rt
+            .block_on(axum::body::to_bytes(r.into_body(), 1 << 16))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (&v["code"], &v["class"]),
+            (&json!("quota_exceeded"), &json!("permanent"))
+        );
+        assert_eq!(v["error"], said);
+
+        let fixed = || (StatusCode::INSUFFICIENT_STORAGE, "insufficient storage").into_response();
+        told(&app, 7, "dev", &pkgpod_engine::Error::Quota(said.into()));
+        let r = rewrite(&app, (7, "acme"), "other", false, fixed());
+        assert!(
+            r.extensions().get::<Refused>().is_none(),
+            "another caller's"
+        );
+        let r = rewrite(&app, (7, "acme"), "dev", true, fixed());
+        assert!(r.extensions().get::<Refused>().is_some());
+        let body = rt
+            .block_on(axum::body::to_bytes(r.into_body(), 1 << 16))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (&v["errors"][0]["code"], &v["errors"][0]["message"]),
+            (&json!("DENIED"), &json!(said))
+        );
+        let r = rewrite(&app, (7, "acme"), "dev", false, fixed());
+        assert!(r.extensions().get::<Refused>().is_none(), "told once");
+        assert_eq!(refusals(&app).get("acme"), Some(&1));
+    }
+}
