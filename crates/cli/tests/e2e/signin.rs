@@ -759,3 +759,181 @@ fn signin_groups_set_teams() {
     );
     assert_eq!(by, ["signin:corp"]);
 }
+
+// ---- passwords an LDAP directory checks ----
+
+use pkgpod_server::sso::ldap::testutil::{Mode, fake};
+
+/// A password sent with Basic: the answer's status and body.
+fn basic(url: &str, user: &str, pw: &str) -> (u16, String) {
+    let r = reqwest::blocking::Client::new()
+        .get(url)
+        .basic_auth(user, Some(pw))
+        .send()
+        .unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+/// The console's login form sent: its status, where it goes, the
+/// session cookie it sets.
+fn console_form(s: &Server, user: &str, pw: &str) -> (u16, String, Option<String>) {
+    let c = browser();
+    let r = c.get(format!("{}/login", s.api)).send().unwrap();
+    let lc = set_cookie(r.headers(), "pkgpod_login").unwrap();
+    let lc = lc.split(';').next().unwrap().to_string();
+    let r = c
+        .post(format!("{}/login", s.api))
+        .header("cookie", format!("pkgpod_login={lc}"))
+        .form(&[("user", user), ("password", pw), ("csrf", lc.as_str())])
+        .send()
+        .unwrap();
+    let to = r
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    let sid =
+        set_cookie(r.headers(), "pkgpod_session").map(|c| c.split(';').next().unwrap().to_string());
+    (r.status().as_u16(), to, sid)
+}
+
+/// An LDAP integration: a user it checks signs in with the directory's
+/// password at the console (session method ldap) and at
+/// POST /api/v1/login, made at their first sign-in with auto_signup and
+/// put in teams by the groups; the two_factor policy asks a second
+/// step. A password sent with Basic (API, serving listener) never
+/// reaches the directory: an LDAP user is asked for a token.
+#[test]
+fn signin_ldap_passwords() {
+    let s = Server::start();
+    let (url, seen) = fake(Mode::Answer);
+    let binds = || seen.lock().unwrap().binds.len();
+    s.add_repo("web files");
+    s.upload_text("web", "a.txt", "a");
+    s.cli(&["team", "add", "devs"]).unwrap();
+    let pw = admin_password(&s);
+    let dir = json!({"name": "dir", "kind": "ldap", "auto_signup": true,
+                     "config": {"ldap": {"url": url, "plain": true,
+                                         "user_dn": "uid={user},ou=people,dc=example,dc=org"}}});
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/signin",
+        As::User("admin", &pw),
+        dir,
+    );
+    assert_eq!(st, 201, "{v}");
+    s.cli(&["signin", "groups", "dir", "--set", "devs=devs"])
+        .unwrap();
+    let me = format!("{}/api/v1/me", s.api);
+
+    // Basic of a name no user has: refused, the directory not asked.
+    for at in [me.clone(), s.url("/web/a.txt")] {
+        assert_eq!(basic(&at, "alice", "hello123").0, 401, "{at}");
+    }
+    assert_eq!(binds(), 0);
+
+    // A wrong password makes nobody; the right one makes alice.
+    let (st, _, sid) = console_form(&s, "alice", "wrong-password");
+    assert_eq!((st, sid), (200, None));
+    assert_eq!(binds(), 1);
+    let (st, to, sid) = console_form(&s, "alice", "hello123");
+    assert_eq!((st, to.as_str()), (303, "/"));
+    assert!(sid.is_some());
+    assert_eq!(
+        rows(
+            &s,
+            "SELECT password IS NULL, admin FROM users WHERE name = 'alice'"
+        ),
+        ["1 0"]
+    );
+    assert_eq!(
+        rows(
+            &s,
+            "SELECT s.method, s.state FROM sessions s JOIN users u ON u.id = s.user
+             WHERE u.name = 'alice'"
+        ),
+        ["ldap full"]
+    );
+    assert_eq!(
+        audited_rows(&s, "alice", "user create"),
+        ["sign-in dir alice"]
+    );
+    assert_eq!(audited_rows(&s, "devs", "team member"), ["+alice"]);
+    let ids = s.json(&["user", "identities", "alice"]);
+    assert_eq!(
+        ids[0]["subject"],
+        pkgpod_server::sso::ldap::testutil::ALICE,
+        "{ids}"
+    );
+
+    // Basic of an LDAP user: a token is asked for, the directory not.
+    let n = binds();
+    let said = "This account uses two-step sign-in: use a token instead of the password.";
+    for at in [me.clone(), s.url("/web/a.txt")] {
+        let (st, body) = basic(&at, "alice", "hello123");
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        assert_eq!(
+            (st, &v["code"], &v["error"]),
+            (401, &json!("token_required"), &json!(said)),
+            "{at}: {body}"
+        );
+    }
+    assert_eq!(binds(), n, "Basic reached the directory");
+
+    // The login API binds, and makes a login token.
+    let login = |user: &str, pw: &str| {
+        let r = reqwest::blocking::Client::new()
+            .post(format!("{}/api/v1/login", s.api))
+            .json(&json!({"user": user, "password": pw}))
+            .send()
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<Value>().unwrap_or(Value::Null),
+        )
+    };
+    let (st, v) = login("alice", "hello123");
+    assert_eq!(st, 201, "{v}");
+    assert!(v["token"].is_string(), "{v}");
+    assert_eq!(binds(), n + 1);
+    assert_eq!(login("alice", "bob12345").0, 401);
+
+    // The policy asks a second step of whom it covers.
+    s.cli(&["settings", "--two-factor", "everyone"]).unwrap();
+    let (st, v) = login("alice", "hello123");
+    assert_eq!(
+        (st, &v["code"]),
+        (403, &json!("second_factor_setup")),
+        "{v}"
+    );
+    let (st, to, sid) = console_form(&s, "alice", "hello123");
+    assert_eq!((st, to.as_str()), (303, "/login/second"));
+    assert!(sid.is_some());
+    assert!(
+        rows(
+            &s,
+            "SELECT s.method, s.state FROM sessions s JOIN users u ON u.id = s.user
+             WHERE u.name = 'alice'"
+        )
+        .contains(&"ldap enroll".to_string())
+    );
+    s.cli(&["settings", "--two-factor", "off"]).unwrap();
+
+    // Without auto_signup, a name no user has stays nobody's.
+    s.cli(&["signin", "set", "dir", "--auto-signup", "false"])
+        .unwrap();
+    let (st, _, sid) = console_form(&s, "bob", "bob12345");
+    assert_eq!((st, sid), (200, None));
+    assert_eq!(
+        rows(&s, "SELECT count(*) FROM users WHERE name = 'bob'"),
+        ["0"]
+    );
+    // Turned off, alice's directory is not asked.
+    s.cli(&["signin", "set", "dir", "--enabled", "false"])
+        .unwrap();
+    let n = binds();
+    let (st, _, sid) = console_form(&s, "alice", "hello123");
+    assert_eq!((st, sid), (200, None));
+    assert_eq!(binds(), n);
+}

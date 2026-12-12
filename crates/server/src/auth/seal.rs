@@ -188,6 +188,13 @@ impl Seal {
         Ok(Seal { cipher })
     }
 
+    /// The value sealed for the row `b` names, opened with this key: as
+    /// [`App::open_for`] opens it, where there is no [`App`] (a sign-in
+    /// against an LDAP directory, from [`crate::auth::Auth`]).
+    pub fn open_bound(&self, b: Bound, sealed: &[u8]) -> Result<Vec<u8>> {
+        self.open_aad(&b.aad(), sealed)
+    }
+
     /// The key in `path`, if it is there.
     pub fn load(path: &Path) -> Result<Option<Seal>> {
         match std::fs::read(path) {

@@ -1457,6 +1457,32 @@ of groups leaves the teams as they are; an empty list takes the user
 out of the teams the rules gave. Each change is in the audit log, by
 `signin:<name>`.
 
+An LDAP integration checks passwords at a directory instead: its users
+sign in with the directory's password at the console's login form and
+with `POST /api/v1/login` (`pkgpod login -u`), and the server's
+`two_factor` asks them a second step as it asks anyone. It binds as the
+user (a DN template), or searches for them as a service account first
+(whose password is the integration's secret), over `ldaps://` or
+StartTLS, trusting the system's root certificates; plain LDAP only to a
+directory on the loopback (`ldap.plain=true`).
+
+```sh
+pkgpod signin add dir --kind ldap --config ldap.url=ldaps://ldap.example.org \
+  --config 'ldap.user_dn=uid={user},ou=people,dc=example,dc=org' --auto-signup true
+pkgpod signin add corp-dir --kind ldap --config ldap.url=ldaps://ldap.example.org \
+  --config ldap.bind_dn=cn=pkgpod,ou=system,dc=example,dc=org \
+  --config ldap.base=ou=people,dc=example,dc=org   # asks for the service password
+```
+
+A user it checks has no password here and an account linked at the
+integration: with `--auto-signup true`, one is made at the first
+sign-in whose password the directory takes, of the directory's user
+name (`uid`), and its groups (`memberOf`, or a group search) go through
+the group rules as above. A password sent with Basic to the API or a
+serving listener never reaches the directory: an LDAP user's is refused
+with `token_required`, as a two-step user's is, and package clients use
+a token.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a

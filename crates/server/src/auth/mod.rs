@@ -17,6 +17,8 @@
 pub mod audit;
 pub mod factors;
 pub mod keys;
+// Lane b (P10b): passwords an LDAP directory checks.
+pub mod ldap;
 pub mod lockout;
 pub mod oidc;
 pub mod repo_token;
@@ -620,6 +622,10 @@ enum Checked {
     /// Wrong: who `name` is for the audit ("" a user, or "unknown
     /// users"), and whether it is a user's.
     Wrong { who: &'static str, user: bool },
+    /// Lane b (P10b): a user an LDAP directory checks, under Basic,
+    /// which never asks it: a token is asked for, as of a two-step
+    /// user ([`ldap`]).
+    TokenOnly,
 }
 
 /// The seconds left of a lock until `until` at `now` (one at least).
@@ -972,7 +978,8 @@ impl Auth {
         surface: &'static str,
         addr: &str,
     ) -> Result<(Caller, Step), Refused> {
-        self.sign_in_at(name, password, surface, addr, now())
+        // Lane b (P10b): a sign-in may ask an LDAP directory; Basic not.
+        ldap::binding(|| self.sign_in_at(name, password, surface, addr, now()))
     }
 
     /// [`Auth::sign_in`] at time `now`.
@@ -1000,6 +1007,7 @@ impl Auth {
             Checked::Second(c) => return Ok((c, Step::Second)),
             Checked::Enroll(c) => return Ok((c, Step::Enroll)),
             Checked::Locked(until) => return Err(Refused::Locked(left(until, now))),
+            Checked::TokenOnly => return Err(Refused::SecondFactor),
             Checked::Wrong { who, user } => (who, user),
         };
         self.login_failed(name, who, surface);
@@ -1059,6 +1067,10 @@ impl Auth {
             if let Some((until, _)) = held {
                 return Checked::Locked(until);
             }
+            // Lane b (P10b): an LDAP integration's user to be.
+            if let Some(c) = ldap::unknown(self, name, password, key, now) {
+                return c;
+            }
             verify_password(password, dummy_hash());
             return Checked::Wrong {
                 who: "unknown users",
@@ -1080,6 +1092,12 @@ impl Auth {
             };
         }
         let Some(hash) = hash else {
+            // Lane b (P10b): a user an LDAP directory checks.
+            if let Some(c) =
+                ldap::user(self, &user, password, key, now, two_step, policy.as_deref())
+            {
+                return c;
+            }
             verify_password(password, dummy_hash());
             return Checked::Wrong {
                 who: "",

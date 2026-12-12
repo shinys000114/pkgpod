@@ -496,20 +496,22 @@ async fn sign_in(
 ) -> Response {
     let name = i.name.clone();
     let found = api::blocking(app, move |app| {
-        let user = match accounts::user_of(app, &i, &ext.subject)? {
+        let user = match accounts::user_of(&app.db, &app.auth, &i, &ext.subject)? {
             Some(u) if u.disabled => {
                 return Err(Error::Forbidden(
                     "Your account is disabled. Ask a server admin.".into(),
                 ));
             }
             Some(u) => {
-                accounts::used(app, &i, &ext)?;
+                accounts::used(&app.db, &i, &ext)?;
                 u
             }
-            None if i.auto_signup => accounts::sign_up(app, &i, &ext).map_err(|e| match e {
-                Error::Conflict(m) => Error::Forbidden(m),
-                e => e,
-            })?,
+            None if i.auto_signup => {
+                accounts::sign_up(&app.db, &app.auth, &i, &ext).map_err(|e| match e {
+                    Error::Conflict(m) => Error::Forbidden(m),
+                    e => e,
+                })?
+            }
             None => {
                 return Err(Error::Forbidden(format!(
                     "No account is linked to this {} account. Sign in another way and link it \
@@ -518,7 +520,7 @@ async fn sign_in(
                 )));
             }
         };
-        accounts::sync_groups(app, &i, &user, ext.groups.as_deref())?;
+        accounts::sync_groups(&app.db, &i, &user, ext.groups.as_deref())?;
         Ok(user)
     })
     .await;

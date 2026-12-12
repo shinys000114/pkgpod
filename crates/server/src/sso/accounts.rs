@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use super::store::{self, Integration, audit};
 use super::{ExternalUser, map_groups};
-use crate::auth::User;
+use pkgpod_base::db::Db;
+
+use crate::auth::{Auth, User};
 use crate::{App, Error, Result};
 
 /// A linked account.
@@ -76,8 +78,8 @@ pub fn of_user(app: &App, user: i64) -> Result<Vec<Identity>> {
 }
 
 /// The user the account `subject` at integration `i` is linked to.
-pub fn user_of(app: &App, i: &Integration, subject: &str) -> Result<Option<User>> {
-    let name: Option<String> = app.db.read(|c| {
+pub fn user_of(db: &Db, auth: &Auth, i: &Integration, subject: &str) -> Result<Option<User>> {
+    let name: Option<String> = db.read(|c| {
         c.query_row(
             "SELECT u.name FROM identities i JOIN users u ON u.id = i.user
              WHERE i.idp = ?1 AND i.subject = ?2",
@@ -86,13 +88,13 @@ pub fn user_of(app: &App, i: &Integration, subject: &str) -> Result<Option<User>
         )
         .optional()
     })?;
-    name.map(|n| app.auth.user(&n)).transpose()
+    name.map(|n| auth.user(&n)).transpose()
 }
 
 /// Notes a sign-in through account `ext` at `i`: when, and its user
 /// name there now.
-pub fn used(app: &App, i: &Integration, ext: &ExternalUser) -> Result<()> {
-    app.db.write(|tx| {
+pub fn used(db: &Db, i: &Integration, ext: &ExternalUser) -> Result<()> {
+    db.write(|tx| {
         tx.execute(
             "UPDATE identities SET used = ?1, username = ?2 WHERE idp = ?3 AND subject = ?4",
             params![now(), ext.username, i.id, ext.subject],
@@ -213,7 +215,7 @@ pub fn unlink(app: &App, actor: &str, user: &User, id: i64, own: bool) -> Result
 /// Why account `ext` at `i` makes no user (`auto_signup` on, no
 /// account linked): its user name is not one here, or is taken. Words
 /// that say what to do.
-pub fn cannot_sign_up(app: &App, i: &Integration, ext: &ExternalUser) -> Option<String> {
+pub fn cannot_sign_up(auth: &Auth, i: &Integration, ext: &ExternalUser) -> Option<String> {
     let name = ext.username.as_str();
     if crate::auth::check_user_name(name).is_err() {
         return Some(format!(
@@ -223,7 +225,7 @@ pub fn cannot_sign_up(app: &App, i: &Integration, ext: &ExternalUser) -> Option<
             i.name
         ));
     }
-    if app.auth.user(name).is_ok() {
+    if auth.user(name).is_ok() {
         return Some(format!(
             "No account is linked to this {} account, and the user name {name} is taken here. \
              If it is yours, sign in another way and link it under My account; otherwise ask a \
@@ -237,40 +239,39 @@ pub fn cannot_sign_up(app: &App, i: &Integration, ext: &ExternalUser) -> Option<
 /// Makes a user of account `ext` at `i` (`auto_signup`), named as the
 /// provider names it, with no password and no role, the account linked;
 /// refused as [`cannot_sign_up`] says.
-pub fn sign_up(app: &App, i: &Integration, ext: &ExternalUser) -> Result<User> {
-    if let Some(why) = cannot_sign_up(app, i, ext) {
+pub fn sign_up(db: &Db, auth: &Auth, i: &Integration, ext: &ExternalUser) -> Result<User> {
+    if let Some(why) = cannot_sign_up(auth, i, ext) {
         return Err(Error::Conflict(why));
     }
     let name = ext.username.as_str();
     let t = now();
-    app.db
-        .write(|tx| {
-            let id: i64 = tx.query_row(
-                "INSERT INTO users (name, password, admin, created) VALUES (?1, NULL, 0, ?2)
-                 RETURNING id",
-                params![name, t],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "INSERT INTO identities (user, idp, subject, username, created, used)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, i.id, ext.subject, name, t],
-            )
-        })
-        .map_err(|e| match e {
-            rusqlite::Error::SqliteFailure(f, _)
-                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                Error::Conflict(format!(
-                    "The user name {name} was taken meanwhile; ask a server admin."
-                ))
-            }
-            e => e.into(),
-        })?;
+    db.write(|tx| {
+        let id: i64 = tx.query_row(
+            "INSERT INTO users (name, password, admin, created) VALUES (?1, NULL, 0, ?2)
+             RETURNING id",
+            params![name, t],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO identities (user, idp, subject, username, created, used)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, i.id, ext.subject, name, t],
+        )
+    })
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::Conflict(format!(
+                "The user name {name} was taken meanwhile; ask a server admin."
+            ))
+        }
+        e => e.into(),
+    })?;
     let actor = format!("signin:{}", i.name);
     let detail = format!("sign-in {} {name}", i.name);
-    audit(&app.db, &actor, "user create", "user", name, &detail);
-    app.auth.user(name)
+    audit(db, &actor, "user create", "user", name, &detail);
+    auth.user(name)
 }
 
 /// Sets the teams `user` is in by integration `i`'s group rules, of the
@@ -281,16 +282,11 @@ pub fn sign_up(app: &App, i: &Integration, ext: &ExternalUser) -> Result<User> {
 /// another integration) are never changed. Nothing when `i` has no
 /// rules or the provider gave no list (`groups` none). Each change is
 /// audited (kind team, by `signin:<name>`).
-pub fn sync_groups(
-    app: &App,
-    i: &Integration,
-    user: &User,
-    groups: Option<&[String]>,
-) -> Result<()> {
+pub fn sync_groups(db: &Db, i: &Integration, user: &User, groups: Option<&[String]>) -> Result<()> {
     let Some(groups) = groups else {
         return Ok(());
     };
-    let rules = store::rules_of(&app.db, i.id)?;
+    let rules = store::rules_of(db, i.id)?;
     if rules.is_empty() {
         return Ok(());
     }
@@ -300,7 +296,7 @@ pub fn sync_groups(
         .collect();
     let want = map_groups(&flat, groups);
     let u = &user.name;
-    let changes = app.db.write(|tx| {
+    let changes = db.write(|tx| {
         let had: Vec<(i64, String, String, Option<i64>)> = tx
             .prepare(
                 "SELECT m.team, t.name, m.role, m.source FROM team_members m
@@ -350,7 +346,7 @@ pub fn sync_groups(
     })?;
     let actor = format!("signin:{}", i.name);
     for (team, d) in changes {
-        audit(&app.db, &actor, "team member", "team", &team, &d);
+        audit(db, &actor, "team member", "team", &team, &d);
     }
     Ok(())
 }

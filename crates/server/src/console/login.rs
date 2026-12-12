@@ -219,7 +219,8 @@ pub(crate) async fn login(
         .unwrap_or_default();
     let new = NewSession {
         state,
-        method: "password",
+        // Lane b (P10b): a password an LDAP directory checked.
+        method: crate::auth::ldap::method(&app.auth, &u),
         addr: &addr,
         ua,
     };
