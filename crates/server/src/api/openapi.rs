@@ -3181,7 +3181,7 @@ fn ops() -> Vec<Op> {
         // Lane b (P10b): linked accounts.
         op("get", "/api/v1/me/identities", "my_identities", "Your linked accounts: your accounts at sign-in integrations' providers you sign in with (linked from the console's My account, or made by a sign-in with auto_signup).")
             .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
-        op("delete", "/api/v1/me/identities/{id}", "my_identity_delete", "Unlink one of your linked accounts: refused (409) when it would leave you no way to sign in (no password, no other linked account). Audited (identity unlink).")
+        op("delete", "/api/v1/me/identities/{id}", "my_identity_delete", "Unlink one of your linked accounts: refused (409) when it would leave you no way to sign in (no password, no other linked account), and (403) with a token other than one of role admin that names no repository. Audited (identity unlink).")
             .empty(204, "Unlinked."),
         op("get", "/api/v1/users/{user}/identities", "user_identities", "A user's linked accounts (server admin).")
             .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
@@ -3206,7 +3206,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/settings/token-idle-preview", "token_idle_preview", "The tokens token_idle_days at days would have the daily cleanup revoke now (server admins): of users (token create, pkgpod login), masters (counting their hosts' uses) and hosts, unused for that many days (never used: since made); trust rules' and repositories' tokens are left out.")
             .query_required("days", "1 to 3650.")
             .reply(200, "What it would revoke.", sref("TokenIdlePreview")),
-        op("get", "/api/v1/access-review", "access_review", "Who and what reaches the repository repo, or every one: grants, team members, tokens, trust rules and hooks, each with its last use, flagged never_used, unused_90_days, no_expiry (a token) or no_two_step (an admin without two-step sign-in). Server admins see every repository's and the server admins; a repository's admins see their repositories' (without repo: each they administer), naming no other repository.")
+        op("get", "/api/v1/access-review", "access_review", "Who and what reaches the repository repo, or every one: grants, team members, tokens, trust rules and hooks, each with its last use, flagged never_used, unused_90_days, no_expiry (a token) or no_two_step (an admin without two-step sign-in). Server admins see every repository's and the server admins; a repository's admins see their repositories' (without repo: each they administer), naming no other repository. The address a token was last used from is in its detail for server admins alone.")
             .query("repo", string(), "A repository; left out: every one the caller may review.")
             .reply(200, "The review.", sref("AccessReview")),
         op("get", "/api/v1/users/{user}/offboard", "offboard_get", "What offboarding the user would do (server admins): disable it, end its console sessions, revoke its tokens and the device codes it approved, keep its linked accounts until it is let back in, take it out of the teams a sign-in integration put it in; the trust rules acting as it and the repositories it is the only admin of are named and left as they are.")

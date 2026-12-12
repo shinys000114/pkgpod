@@ -9,10 +9,16 @@
 //! `<console_url>/login/sso/<name>/callback` (of the setting alone,
 //! never of the request's Host or X-Forwarded-* headers). The flow is
 //! bound to the browser that began it: a cookie of its own (HttpOnly,
-//! SameSite=Lax, under /login/sso) holds a secret the flow is kept by,
-//! with its state (`sha256(state "\n" secret)`), so a callback another
-//! browser brings (a link someone was sent) finds no flow. A callback
-//! takes its flow once.
+//! SameSite=Lax; over https `__Host-`, so that no other host, a sibling
+//! subdomain's included, can plant one) holds a secret the flow is kept
+//! by, with its state (`sha256(state "\n" secret)`), so a callback
+//! another browser brings (a link someone was sent) finds no flow. A
+//! callback takes its flow once.
+//!
+//! Lane y (P10d): flows under way are capped per client address (where
+//! one is known, [`crate::auth::lockout::client_addr`]), the oldest of
+//! that address going, and per integration far above it, so that one
+//! client's flood pushes out its own flows, not others'.
 //!
 //! The session cookie is SameSite=Strict, so the browser, back from
 //! another site, would not send it along a redirect: the callback
@@ -36,16 +42,21 @@ use crate::sso::store::{self, Integration};
 /// keep: their own, not the trust rules' ([`App::oidc`]).
 static KEYS: LazyLock<Verifier> = LazyLock::new(Verifier::default);
 
-/// The flow cookie, over http and https.
+/// The flow cookie, over http and https: `__Host-`, for the whole host
+/// (Path=/) and with no Domain, as the session's.
 const FLOW_COOKIE: &str = "pkgpod_sso";
-const SECURE_FLOW_COOKIE: &str = "__Secure-pkgpod_sso";
+const SECURE_FLOW_COOKIE: &str = "__Host-pkgpod_sso";
 
 /// How long a flow is kept for its callback.
 const FLOW_SECS: i64 = 600;
 
 /// The most flows an integration keeps under way: past it, the oldest
 /// go.
-const MAX_FLOWS: i64 = 1000;
+const MAX_FLOWS: i64 = 10_000;
+
+/// The most flows a client address keeps under way: past it, its
+/// oldest go.
+const MAX_FLOWS_PER_ADDR: i64 = 50;
 
 /// A session's life (as a password's at the console).
 const SESSION_SECS: i64 = 12 * 3600;
@@ -109,7 +120,7 @@ fn flow_cookie(sec: bool) -> &'static str {
 fn flow_cookie_header(sec: bool, value: &str) -> HeaderValue {
     let age = if value.is_empty() { 0 } else { FLOW_SECS };
     HeaderValue::from_str(&format!(
-        "{}={value}; Path=/login/sso; HttpOnly; SameSite=Lax; Max-Age={age}{}",
+        "{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{}",
         flow_cookie(sec),
         if sec { "; Secure" } else { "" }
     ))
@@ -219,6 +230,7 @@ pub(crate) async fn sso_start(
     State(app): St,
     Path(name): Path<String>,
     Query(q): Query<StartQ>,
+    ClientAddr(addr): ClientAddr,
     h: HeaderMap,
 ) -> Response {
     let sec = secure(&app, &h);
@@ -296,14 +308,15 @@ pub(crate) async fn sso_start(
         if user.is_some() { "link" } else { "login" },
         user.as_ref().map(|u| u.id),
     );
+    let addr = (!addr.is_empty()).then_some(addr);
     let kept = api::blocking(&app, move |app| {
         let t = now();
         app.db.write(|tx| {
             tx.execute("DELETE FROM login_flows WHERE expires <= ?1", [t])?;
             tx.execute(
                 "INSERT INTO login_flows (state, idp, nonce, verifier, purpose, user, created,
-                                          expires)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                          expires, addr)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     key,
                     id,
@@ -312,13 +325,22 @@ pub(crate) async fn sso_start(
                     purpose,
                     uid,
                     t,
-                    t + FLOW_SECS
+                    t + FLOW_SECS,
+                    addr
                 ],
             )?;
+            if let Some(a) = &addr {
+                tx.execute(
+                    "DELETE FROM login_flows WHERE addr = ?1 AND state IN (
+                         SELECT state FROM login_flows WHERE addr = ?1
+                         ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
+                    params![a, MAX_FLOWS_PER_ADDR],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM login_flows WHERE idp = ?1 AND state IN (
                      SELECT state FROM login_flows WHERE idp = ?1
-                     ORDER BY created DESC, state LIMIT -1 OFFSET ?2)",
+                     ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
                 params![id, MAX_FLOWS],
             )?;
             Ok(())

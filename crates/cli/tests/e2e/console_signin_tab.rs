@@ -77,7 +77,24 @@ fn console_signin_tab() {
     ];
     let said = boss.send("/c/signin/corp", &change);
     assert!(said.contains("Changed corp."), "{said}");
+    // Lane y (P10d): a new issuer takes the secret again, as the drawer
+    // says.
+    let page = boss.text("/admin/server/signin");
+    assert!(
+        page.contains("Changing it keeps the linked accounts: change it only when this same service moved, and give its secret again."),
+        "{page}"
+    );
+    let moved = [
+        ("mode", "change"),
+        ("issuer", "https://sso2.example.invalid"),
+        ("client_id", "c2"),
+        ("secret", ""),
+        ("groups_claim", "groups"),
+    ];
+    let said = boss.send("/c/signin/corp", &moved);
+    assert!(said.contains("give its secret again"), "{said}");
     let v = s.json(&["signin", "show", "corp"]);
+    assert_eq!(v["config"]["issuer"], "https://sso.example.invalid", "{v}");
     assert_eq!(v["config"]["client_id"], "c2", "{v}");
     assert_eq!(v["secret_set"], true, "{v}");
     assert_eq!(v["auto_signup"], false, "{v}");
@@ -112,6 +129,19 @@ fn console_signin_tab() {
         "INSERT INTO identities (user, idp, subject, created)
          SELECT u.id, i.id, 'c-1', 0 FROM users u, idps i
          WHERE u.name = 'carol' AND i.name = 'corp'",
+    );
+    // A new issuer given with its secret: the link stays, and it says so.
+    let moved = [
+        ("mode", "change"),
+        ("issuer", "https://sso2.example.invalid"),
+        ("client_id", "c2"),
+        ("secret", "made-up-secret-2"),
+        ("groups_claim", "groups"),
+    ];
+    let said = boss.send("/c/signin/corp", &moved);
+    assert!(
+        said.contains("Changed corp. 1 linked account of corp stays linked."),
+        "{said}"
     );
     let asked = boss.send("/c/signin/corp/delete", &[]);
     let id = console_confirm_id(&asked).unwrap_or_else(|| panic!("{asked}"));

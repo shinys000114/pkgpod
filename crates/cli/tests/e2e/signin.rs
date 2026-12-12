@@ -314,7 +314,7 @@ fn begin(s: &Server, path: &str, cookie: &str) -> (String, String) {
     assert_eq!(r.status().as_u16(), 303, "{path}: {}", r.text().unwrap());
     let to = h["location"].to_str().unwrap().to_string();
     let flow = set_cookie(&h, "pkgpod_sso").expect("a flow cookie");
-    for want in ["Path=/login/sso", "HttpOnly", "SameSite=Lax", "Max-Age=600"] {
+    for want in ["Path=/;", "HttpOnly", "SameSite=Lax", "Max-Age=600"] {
         assert!(flow.contains(want), "{flow}");
     }
     assert!(!flow.contains("Secure"), "{flow}");
@@ -528,6 +528,50 @@ fn signin_through_an_integration_at_the_console() {
     assert_eq!(st, 200, "{page}");
     let (st, _, _) = back(&s, &idp, &to, ann.clone(), &mine);
     assert_eq!(st, 400, "taken once");
+    // Lane y (P10d): over https the flow cookie is __Host-, for the
+    // whole host with no Domain (no sibling host plants one), and only
+    // that one binds the flow there.
+    let r = browser()
+        .get(format!("{}/login/sso/corp", s.api))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    let h = r.headers().clone();
+    let full = set_cookie(&h, "__Host-pkgpod_sso").expect("a __Host- flow cookie");
+    let attrs: Vec<&str> = full.split(';').map(str::trim).collect();
+    for want in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
+        assert!(attrs.contains(&want), "{full}");
+    }
+    assert!(!full.to_ascii_lowercase().contains("domain="), "{full}");
+    assert!(set_cookie(&h, "pkgpod_sso").is_none(), "{h:?}");
+    let to = h["location"].to_str().unwrap().to_string();
+    let flow = attrs[0].to_string();
+    let code = idp.consent(&to, ann.clone(), json!({"sub": ann["sub"]}));
+    let state = to
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let callback = |cookie: &str| {
+        let r = browser()
+            .get(format!(
+                "{}/login/sso/corp/callback?code={code}&state={state}",
+                s.api
+            ))
+            .header("x-forwarded-proto", "https")
+            .header("cookie", format!("{cookie}={flow}"))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, page) = callback("pkgpod_sso");
+    assert_eq!(st, 400, "a plain one is anyone's: {page}");
+    let (st, page) = callback("__Host-pkgpod_sso");
+    assert_eq!(st, 200, "{page}");
+
     // One browser's flows share its secret: two tabs both end.
     let (to1, c1) = begin(&s, "/login/sso/corp", "");
     let (to2, c2) = begin(&s, "/login/sso/corp", &format!("pkgpod_sso={c1}"));

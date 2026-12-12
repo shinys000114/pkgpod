@@ -16,7 +16,11 @@
 //! Its client secret (or LDAP service password) is kept sealed with the
 //! server's key, bound to its row, and never answered: an answer says
 //! whether it is set. Nothing here reaches the provider: what is set is
-//! checked as it is written.
+//! checked as it is written. Lane y (P10d): a change of where the
+//! provider is (its issuer, a GitHub Enterprise address, a directory's
+//! url) takes the secret again, which is not sent to a new address
+//! unasked; its linked accounts stay, which the answer warns of: right
+//! only if the new address is the same provider's.
 //!
 //! Changes are audited, of kind `signin`.
 
@@ -412,12 +416,23 @@ pub fn change(app: &App, actor: &str, name: &str, p: Patch) -> Result<(Integrati
         Some(_) => return Err(Error::field("config", "config: an object")),
     };
     let allow_http = p.allow_http.unwrap_or(i.allow_http);
+    let moved = moved(&i.config, &config);
+    if !moved.is_empty() && i.secret.is_some() && p.secret.is_none() {
+        return Err(Error::field(
+            "secret",
+            format!(
+                "{} changes where {name} is: give its secret again with it (pkgpod signin set \
+                 {name} --secret); the one kept is not sent to a new address",
+                moved.join(" and ")
+            ),
+        ));
+    }
     let has_secret = match &p.secret {
         None => i.secret.is_some(),
         Some(s) => !s.is_empty(),
     };
     let console = crate::ops::cli_dl::console_url(app);
-    let warn = check(
+    let mut warn = check(
         name,
         i.kind,
         &config,
@@ -425,6 +440,26 @@ pub fn change(app: &App, actor: &str, name: &str, p: Patch) -> Result<(Integrati
         has_secret,
         console.as_deref(),
     )?;
+    if !moved.is_empty() {
+        let linked: i64 = app.db.read(|c| {
+            c.query_row(
+                "SELECT count(*) FROM identities WHERE idp = ?1",
+                [i.id],
+                |r| r.get(0),
+            )
+        })?;
+        if linked > 0 {
+            let n = match linked {
+                1 => format!("1 linked account of {name} stays"),
+                n => format!("{n} linked accounts of {name} stay"),
+            };
+            warn.push(format!(
+                "{n} linked. That is right only if the new address is the same provider; for \
+                 another provider, remove {name} and add it again, so that nobody there signs \
+                 in as someone here."
+            ));
+        }
+    }
     let mut said = Vec::new();
     if config != i.config {
         said.push("config".to_string());
@@ -480,6 +515,23 @@ pub fn change(app: &App, actor: &str, name: &str, p: Patch) -> Result<(Integrati
         audit(&app.db, actor, "signin", "signin", name, &said.join(", "));
     }
     Ok((by_id(&app.db, i.id)?, warn))
+}
+
+/// Which of where the provider is `new` changes from `old`: its issuer,
+/// its GitHub Enterprise address, its directory's url.
+fn moved(old: &IdpConfig, new: &IdpConfig) -> Vec<&'static str> {
+    let url = |c: &IdpConfig| c.ldap.as_ref().map(|l| l.url.trim().to_string());
+    let mut out = Vec::new();
+    if old.issuer.trim() != new.issuer.trim() {
+        out.push("config.issuer");
+    }
+    if old.enterprise_url.trim() != new.enterprise_url.trim() {
+        out.push("config.enterprise_url");
+    }
+    if url(old) != url(new) {
+        out.push("config.ldap.url");
+    }
+    out
 }
 
 /// Removes integration `name` by `actor`: its linked accounts and its
@@ -592,6 +644,110 @@ pub fn set_rules(app: &App, actor: &str, name: &str, rules: Vec<Rule>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lane y (P10d): a change of where the provider is takes the
+    /// secret again, and warns that the linked accounts stay; another
+    /// change keeps the secret it has.
+    #[test]
+    fn a_new_address_takes_the_secret_again() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let cfg = |j: Value| serde_json::from_value::<IdpConfig>(j).unwrap();
+        let dir = New {
+            name: "dir".into(),
+            kind: Kind::Ldap,
+            config: cfg(json!({"ldap": {"url": "ldaps://ldap.example.org",
+                                        "bind_dn": "cn=svc", "base": "dc=example,dc=org"}})),
+            secret: Some("svc-secret".into()),
+            auto_signup: false,
+            allow_http: false,
+            enabled: true,
+        };
+        create(&app, "admin", dir).unwrap();
+        let patch = |config: Value, secret: Option<&str>| Patch {
+            config: Some(config),
+            secret: secret.map(String::from),
+            ..Default::default()
+        };
+        let to = |url: &str| json!({"ldap": {"url": url}});
+        let e = change(
+            &app,
+            "admin",
+            "dir",
+            patch(to("ldaps://ldap.acme.example"), None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("config.ldap.url") && e.contains("--secret"),
+            "{e}"
+        );
+        let i = named(&app.db, "dir").unwrap();
+        assert_eq!(i.config.ldap.unwrap().url, "ldaps://ldap.example.org");
+        // Another setting keeps the secret.
+        let base = json!({"ldap": {"base": "ou=people,dc=example,dc=org"}});
+        let (i, w) = change(&app, "admin", "dir", patch(base, None)).unwrap();
+        assert!(i.secret.is_some() && w.is_empty(), "{w:?}");
+        // Given again: changed, with nobody linked to warn of.
+        let (_, w) = change(
+            &app,
+            "admin",
+            "dir",
+            patch(to("ldaps://ldap2.example.org"), Some("s2")),
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        app.auth
+            .create_user("hello", "hello-password", false)
+            .unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO identities (user, idp, subject, created)
+                     SELECT u.id, i.id, 'uid=hello', 0 FROM users u, idps i
+                     WHERE u.name = 'hello' AND i.name = 'dir'",
+                    [],
+                )
+            })
+            .unwrap();
+        let (_, w) = change(
+            &app,
+            "admin",
+            "dir",
+            patch(to("ldaps://ldap3.example.org"), Some("s3")),
+        )
+        .unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("1 linked account of dir stays linked.")
+                && w[0].contains("only if the new address is the same provider;"),
+            "{w:?}"
+        );
+        // An issuer the same.
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO settings (name, value) VALUES ('console_url', 'https://pkg.example.org')",
+                    [],
+                )
+            })
+            .unwrap();
+        let corp = New {
+            name: "corp".into(),
+            kind: Kind::Gitea,
+            config: cfg(json!({"client_id": "hello", "issuer": "https://git.example.org"})),
+            secret: Some("client-secret".into()),
+            auto_signup: false,
+            allow_http: false,
+            enabled: true,
+        };
+        create(&app, "admin", corp).unwrap();
+        let away = json!({"issuer": "https://git.acme.example"});
+        let e = change(&app, "admin", "corp", patch(away.clone(), None))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("config.issuer"), "{e}");
+        assert!(change(&app, "admin", "corp", patch(away, Some("other-secret"))).is_ok());
+    }
 
     #[test]
     fn merge_patches_replace_merge_and_remove() {

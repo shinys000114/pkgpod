@@ -88,8 +88,8 @@
     <div class="set-f" data-for="add"><label for="si-name">Name</label><input class="in" id="si-name" name="name" required autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help"><span data-si-for="github google gitea oidc">The login page says “Continue with” and this name.</span><span data-si-for="ldap" hidden>Shown under My account, Linked accounts.</span></div></div>
     <div data-si-for="github google gitea oidc">
       <div class="set-f"><span class="lab">Give the service this address to send people back to</span>{% if back_to == "/login/sso/" %}<p class="error">Set the console's public address first (Server, Addresses).</p>{% else %}<div class="cmd"><span data-si-back>{{ back_to }}NAME/callback</span></div>{% endif %}</div>
-      <div class="set-f" data-si-for="gitea oidc"><label for="si-iss">Issuer</label><input class="in" id="si-iss" name="issuer" placeholder="https://sso.example.org" autocomplete="off" spellcheck="false"><div class="help">https only. A plain http server on your network needs the tick below.</div></div>
-      <div class="set-f" data-si-for="github"><label for="si-ghe">GitHub Enterprise address <span class="kind">(optional)</span></label><input class="in" id="si-ghe" name="enterprise_url" placeholder="https://github.example.org" autocomplete="off" spellcheck="false"></div>
+      <div class="set-f" data-si-for="gitea oidc"><label for="si-iss">Issuer</label><input class="in" id="si-iss" name="issuer" placeholder="https://sso.example.org" autocomplete="off" spellcheck="false"><div class="help">https only. A plain http server on your network needs the tick below.<span data-for="change" hidden> Changing it keeps the linked accounts: change it only when this same service moved, and give its secret again.</span></div></div>
+      <div class="set-f" data-si-for="github"><label for="si-ghe">GitHub Enterprise address <span class="kind">(optional)</span></label><input class="in" id="si-ghe" name="enterprise_url" placeholder="https://github.example.org" autocomplete="off" spellcheck="false"><div class="help" data-for="change" hidden>Changing it keeps the linked accounts: change it only when this same server moved, and give its secret again.</div></div>
       <div class="row2"><div class="set-f"><label for="si-id">Client ID</label><input class="in" id="si-id" name="client_id" autocomplete="off" spellcheck="false"></div>
         <div class="set-f"><label for="si-sec">Client secret</label><input class="in" id="si-sec" name="secret" type="password" autocomplete="new-password"></div></div>
       <div class="set-f"><div class="help">The secret is kept sealed and never shown again. <span data-what="has_secret"></span></div></div>
@@ -97,7 +97,7 @@
       <label class="tick" data-si-for="gitea oidc"><input type="checkbox" name="allow_http"> Allow a plain http issuer <span class="kind">(the client secret travels unencrypted)</span></label>
     </div>
     <div data-si-for="ldap" hidden>
-      <div class="set-f"><label for="si-url">Directory address</label><input class="in" id="si-url" name="ldap_url" placeholder="ldaps://ldap.example.org" autocomplete="off" spellcheck="false"><div class="help">ldaps://, or ldap:// with StartTLS.</div></div>
+      <div class="set-f"><label for="si-url">Directory address</label><input class="in" id="si-url" name="ldap_url" placeholder="ldaps://ldap.example.org" autocomplete="off" spellcheck="false"><div class="help">ldaps://, or ldap:// with StartTLS.<span data-for="change" hidden> Changing it keeps the linked accounts: change it only when this same directory moved, and give the service account's password again.</span></div></div>
       <div class="set-f"><span class="lab">Find the person</span>
         <div class="choices">
           <label class="choice"><input type="radio" name="ldap_find" value="dn" checked><div><b>By a name pattern</b><span>{user} for the name typed.</span></div></label>

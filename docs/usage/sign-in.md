@@ -183,7 +183,10 @@ pkgpod user identities --unlink 3     # unlink one of yours
 
 The API: `GET /api/v1/me/identities`, `DELETE
 /api/v1/me/identities/<id>`; a server admin's `GET` and `DELETE` of
-`/api/v1/users/<user>/identities[/<id>]`.
+`/api/v1/users/<user>/identities[/<id>]`. Unlinking yours takes all
+your rights: a session, your password, or a token of role admin that
+names no repository (`pkgpod login -u <user> --admin`); the token
+`pkgpod login` makes, which writes, unlinks nothing (403).
 
 ## Directory passwords
 
@@ -275,7 +278,9 @@ approves or denies it. "Approve only a device you started this on
 yourself": it gets a login token of the approver's that uploads to
 every repository they can, for 90 days, named `device <host>` and
 listed under their Tokens (delete it there to cut the device off). A
-code works once and for 10 minutes. A server admin turns device login
+code works once and for 10 minutes; one address has at most 20 under
+way at once (where pkgpod knows it: see `trusted_proxies` in
+operations). A server admin turns device login
 on (Server, Sign-in, Devices; `pkgpod settings --device-login true`);
 it needs `console_url`. Off, the page says so, and the device's owner
 pastes a token instead.
@@ -396,7 +401,8 @@ hosts' tokens with it. The console makes no host token itself.
   repositories' tokens are left alone. Each is in the audit log.
 - **Access review**: Review access lists everyone and everything that
   can reach a repository, and when each last used it (server admins:
-  every repository; a repository's admins: theirs): grants, team
+  every repository, and the address each token was last used from; a
+  repository's admins: theirs, without addresses): grants, team
   members, tokens, trust rules and hooks. Flags mark what looks
   forgotten: Never used, Unused 90+ days, Never expires, No second
   step (an admin who signs in without one). Flagged shows those alone,

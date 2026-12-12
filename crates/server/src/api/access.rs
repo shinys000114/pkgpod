@@ -100,8 +100,10 @@ fn list(v: &str) -> Vec<String> {
     serde_json::from_str(v).unwrap_or_default()
 }
 
-/// The review of `of` at `now`.
-fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
+/// The review of `of` at `now`; the address each token was last used
+/// from only to a server admin (`addrs`), as People shows it (lane y,
+/// P10d).
+fn review(app: &App, of: Of, addrs: bool, now: i64) -> Result<Vec<Item>> {
     let mut out = Vec::new();
     let repos: Vec<(Option<i64>, String)> = match &of {
         Of::All => vec![(None, "*".into())],
@@ -317,7 +319,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     flags.push("no_expiry");
                 }
                 let mut detail = format!("{kind}, for {}", entries_shown(&entries, &of, rname));
-                if let Some(a) = addr {
+                if let Some(a) = addr.filter(|_| addrs) {
                     detail.push_str(&format!(", last from {a}"));
                 }
                 if let Some(e) = expires {
@@ -498,12 +500,13 @@ pub(crate) async fn access_review(
 /// the console's page alike.
 pub(crate) fn review_for(app: &App, c: &Caller, repo: Option<&str>, now: i64) -> Result<Vec<Item>> {
     app.require_user(c)?;
+    let addrs = c.is_admin();
     match repo.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => {
             let r = app.repo_for(c, r, Role::Admin)?;
-            review(app, Of::Repos(std::slice::from_ref(&r)), now)
+            review(app, Of::Repos(std::slice::from_ref(&r)), addrs, now)
         }
-        None if c.is_admin() => review(app, Of::All, now),
+        None if c.is_admin() => review(app, Of::All, addrs, now),
         None => {
             let mine = administered(app, c)?;
             if mine.is_empty() {
@@ -511,7 +514,7 @@ pub(crate) fn review_for(app: &App, c: &Caller, repo: Option<&str>, now: i64) ->
                     "an access review is of the repositories you administer: none".into(),
                 ));
             }
-            review(app, Of::Repos(&mine), now)
+            review(app, Of::Repos(&mine), addrs, now)
         }
     }
 }

@@ -22,7 +22,11 @@ pub const INTERVAL: i64 = 5;
 /// chance), none that looks like a digit.
 const LETTERS: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// The device logins under way at most: past them, a new one waits.
-const UNDER_WAY: i64 = 1000;
+const UNDER_WAY: i64 = 10_000;
+/// Lane y (P10d): the device logins under way from one client address
+/// at most (where the address is known): past them, a new one from it
+/// waits, and one client cannot shut device login off for everyone.
+const UNDER_WAY_PER_ADDR: i64 = 20;
 /// The longest name a device gives.
 pub const MAX_NAME: usize = 100;
 
@@ -127,12 +131,22 @@ impl Auth {
                 if n >= UNDER_WAY {
                     return Ok(None);
                 }
+                if let Some(a) = addr {
+                    let mine: i64 = tx.query_row(
+                        "SELECT count(*) FROM device_codes WHERE addr = ?1",
+                        [a],
+                        |r| r.get(0),
+                    )?;
+                    if mine >= UNDER_WAY_PER_ADDR {
+                        return Ok(Some(None));
+                    }
+                }
                 let n = tx.execute(
                     "INSERT INTO device_codes (hash, user_code, name, created, expires, addr)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (user_code) DO NOTHING",
                     params![sha(&device_code), user_code, name, t, t + LIFE, addr],
                 )?;
-                Ok::<_, rusqlite::Error>(Some(n == 1))
+                Ok::<_, rusqlite::Error>(Some(Some(n == 1)))
             })?;
             match made {
                 None => {
@@ -140,13 +154,19 @@ impl Auth {
                         "too many device logins are under way: try again in a few minutes".into(),
                     ));
                 }
-                Some(true) => {
+                Some(None) => {
+                    return Err(Error::Conflict(format!(
+                        "too many device logins are under way from your address (at most \
+                         {UNDER_WAY_PER_ADDR}): finish or wait for those, a few minutes at most"
+                    )));
+                }
+                Some(Some(true)) => {
                     return Ok(NewDevice {
                         device_code,
                         user_code,
                     });
                 }
-                Some(false) => continue,
+                Some(Some(false)) => continue,
             }
         }
         Err(Error::Conflict(
@@ -208,7 +228,25 @@ impl Auth {
     pub fn device_poll(&self, device_code: &str) -> Result<Poll> {
         let h = sha(device_code);
         let t = now();
-        let soon = {
+        // Lane y (P10d): read, and written only to take an approved code
+        // or drop an expired one; a code that is none is not remembered.
+        let row: Option<(i64, String, String, Option<i64>, i64)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT id, state, name, user, expires FROM device_codes WHERE hash = ?1",
+                [&h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+        })?;
+        let Some((id, state, name, user, expires)) = row else {
+            return Ok(Poll::Expired);
+        };
+        if expires <= t {
+            self.db
+                .write(|tx| tx.execute("DELETE FROM device_codes WHERE id = ?1", [id]))?;
+            return Ok(Poll::Expired);
+        }
+        if state == "pending" {
             let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
             let at = Instant::now();
             asked.retain(|_, when| at.duration_since(*when).as_secs() < LIFE as u64);
@@ -217,33 +255,22 @@ impl Auth {
             let soon = asked
                 .get(&h)
                 .is_some_and(|when| at.duration_since(*when).as_secs() < (INTERVAL - 1) as u64);
-            asked.insert(h.clone(), at);
-            soon
-        };
-        let found = self.db.write(|tx| {
-            let row: Option<(i64, String, String, Option<i64>, i64)> = tx
-                .query_row(
-                    "SELECT id, state, name, user, expires FROM device_codes WHERE hash = ?1",
-                    [&h],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            asked.insert(h, at);
+            return Ok(if soon { Poll::SlowDown } else { Poll::Pending });
+        }
+        // Approved: taken now, by this ask alone, so that a code works
+        // once.
+        if state == "approved" {
+            let took = self.db.write(|tx| {
+                tx.execute(
+                    "DELETE FROM device_codes WHERE id = ?1 AND state = 'approved'",
+                    [id],
                 )
-                .optional()?;
-            let Some((id, state, name, user, expires)) = row else {
-                return Ok(None);
-            };
-            if expires <= t {
-                tx.execute("DELETE FROM device_codes WHERE id = ?1", [id])?;
-                return Ok(None);
+            })?;
+            if took == 0 {
+                return Ok(Poll::Expired);
             }
-            // Approved: taken now, so that a code works once.
-            if state == "approved" {
-                tx.execute("DELETE FROM device_codes WHERE id = ?1", [id])?;
-            }
-            Ok::<_, rusqlite::Error>(Some((state, name, user)))
-        })?;
-        let Some((state, name, user)) = found else {
-            return Ok(Poll::Expired);
-        };
+        }
         Ok(match (state.as_str(), user) {
             ("approved", Some(id)) => {
                 let u = self.db.read(|c| {
@@ -259,9 +286,7 @@ impl Auth {
                     _ => Poll::Denied,
                 }
             }
-            ("denied", _) => Poll::Denied,
-            _ if soon => Poll::SlowDown,
-            _ => Poll::Pending,
+            _ => Poll::Denied,
         })
     }
 }
@@ -342,6 +367,21 @@ mod tests {
         ));
         assert!(matches!(a.device_poll("nothing").unwrap(), Poll::Expired));
         assert!(a.device_start(" ", "").is_err());
+    }
+
+    /// Lane y (P10d): one client address holds a few device logins
+    /// under way at most; other addresses, and clients whose address is
+    /// not known, still start one.
+    #[test]
+    fn device_logins_are_capped_per_address() {
+        let (_d, a) = auth();
+        for i in 0..UNDER_WAY_PER_ADDR {
+            a.device_start(&format!("d{i}"), "192.0.2.9").unwrap();
+        }
+        let e = a.device_start("one more", "192.0.2.9").unwrap_err();
+        assert!(e.to_string().contains("from your address"), "{e}");
+        a.device_start("elsewhere", "198.51.100.1").unwrap();
+        a.device_start("unknown", "").unwrap();
     }
 
     /// Lane y (P10d): a code approved by a user who is disabled before

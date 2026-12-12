@@ -9,8 +9,9 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
+use crate::auth::Role;
 use crate::sso::store::{self, Integration};
-use crate::{App, Result};
+use crate::{App, Error, Result};
 
 /// `i` as answered, with `warnings` when there are any.
 fn answer(app: &crate::App, i: &Integration, warnings: Vec<String>) -> Result<Value> {
@@ -231,6 +232,10 @@ pub(crate) async fn my_identities(State(app): St, Who(c): Who) -> Result<Json<Va
     Ok(Json(v))
 }
 
+/// Unlinks one of the caller's linked accounts. Lane y (P10d): with
+/// all its user's rights, as a team is changed: a session, a password,
+/// or a token of role admin that names no repository; a token limited
+/// to less (`pkgpod login`'s, which writes, a host's) unlinks nothing.
 pub(crate) async fn my_identity_delete(
     State(app): St,
     Who(c): Who,
@@ -238,6 +243,15 @@ pub(crate) async fn my_identity_delete(
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
         let u = app.require_user(&c)?;
+        if let Some(s) = &c.scope
+            && (!s.repos.is_empty() || s.role < Role::Admin || s.exchanged)
+        {
+            return Err(Error::Forbidden(
+                "an account is unlinked with a password, a session or a token of role admin \
+                 that names no repository (pkgpod login --admin)"
+                    .into(),
+            ));
+        }
         crate::sso::accounts::unlink(app, &u.name, u, id, true)
     })
     .await?;

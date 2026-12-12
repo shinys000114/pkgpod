@@ -201,7 +201,11 @@ fn fill_of(i: Option<&store::Integration>) -> String {
         "ldap_user_dn": l.user_dn, "ldap_bind_dn": l.bind_dn, "ldap_base": l.base,
         "ldap_filter": l.filter, "ldap_group_attr": l.group_attr,
         "ldap_group_filter": l.group_filter,
-        "has_secret": if i.secret.is_some() { "Set: leave empty to keep it." } else { "" },
+        "has_secret": if i.secret.is_some() {
+            "Set: leave empty to keep it, unless you change where the service is."
+        } else {
+            ""
+        },
     })
     .to_string()
 }
@@ -540,7 +544,16 @@ pub(crate) async fn signin_change(
         None => format!("Changed {name}."),
     };
     match api::signin::signin_patch(State(app), v.who(), Path(name), Json(p)).await {
-        Ok(_) => super::states::done_again(&said),
+        // Lane y (P10d): what the change warns of (linked accounts kept
+        // at a new address), said with it.
+        Ok(Json(r)) => {
+            let mut said = said;
+            for w in r["warnings"].as_array().into_iter().flatten() {
+                said.push(' ');
+                said.push_str(w.as_str().unwrap_or(""));
+            }
+            super::states::done_again(&said)
+        }
         Err(e) => err_part(e),
     }
 }

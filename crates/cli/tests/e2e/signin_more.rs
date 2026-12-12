@@ -390,3 +390,120 @@ fn signin_the_last_rule_removed_takes_its_places_out() {
     );
     assert_eq!(rows, ["signin:corp -carol"]);
 }
+
+/// Lane y (P10d): sign-ins under way are capped per client address
+/// (behind a trusted proxy), so a client that begins many pushes out
+/// its own oldest flow, not another client's.
+#[test]
+fn signin_flows_are_capped_per_client_address() {
+    let s = Server::start();
+    let corp = oidc_signin(&s, "corp", true);
+    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    let begin = |from: &str| {
+        let r = plain_browser()
+            .get(format!("{}/login/sso/corp", s.api))
+            .header("x-forwarded-for", from)
+            .send()
+            .unwrap();
+        let h = r.headers().clone();
+        assert_eq!(r.status().as_u16(), 303, "{}", r.text().unwrap());
+        let to = h["location"].to_str().unwrap().to_string();
+        (to, cookie_set(&h, "pkgpod_sso").expect("a flow cookie"))
+    };
+    let (other_to, other) = begin("198.51.100.2");
+    let (first_to, first) = begin("198.51.100.1");
+    for _ in 0..50 {
+        begin("198.51.100.1");
+    }
+    let claims = json!({"sub": "c-1", "preferred_username": "carol"});
+    let (st, page, _) = sso_back(&s, &corp, "corp", &first_to, &first, claims.clone());
+    assert_eq!(st, 400, "{page}");
+    assert!(page.contains("not begun in this browser"), "{page}");
+    let (st, page, _) = sso_back(&s, &corp, "corp", &other_to, &other, claims);
+    assert_eq!(st, 200, "{page}");
+    let kept = "SELECT count(*) FROM login_flows WHERE addr = '198.51.100.1'";
+    assert_eq!(db_rows(&s, kept), ["50"]);
+}
+
+/// Lane y (P10d): the access review shows the address a token was last
+/// used from to server admins alone, as People does, whatever they
+/// review; a repository's admin sees the token without it.
+#[test]
+fn access_review_shows_addresses_to_server_admins_alone() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.add_user("lead", &[("hello", "admin")]);
+    s.add_user("dev", &[("hello", "write")]);
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        As::User("dev", "dev-password"),
+        json!({"name": "ci", "repos": ["hello"]}),
+    );
+    assert_eq!(st, 201, "{v}");
+    sql(
+        &s,
+        "UPDATE tokens SET used = 1700000000, used_addr = '198.51.100.7' WHERE name = 'ci'",
+    );
+    let pw = admin_password(&s);
+    let detail = |who: As, path: &str| {
+        let (st, v, _) = call(&s, Method::GET, path, who, Value::Null);
+        assert_eq!(st, 200, "{v}");
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "token" && i["subject"] == "dev/ci")
+            .unwrap_or_else(|| panic!("{v}"))["detail"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let at = "/api/v1/access-review?repo=hello";
+    let lead = detail(As::User("lead", "lead-password"), at);
+    assert!(!lead.contains("198.51.100.7"), "{lead}");
+    for path in [at, "/api/v1/access-review"] {
+        let all = detail(As::User("admin", &pw), path);
+        assert!(all.contains("last from 198.51.100.7"), "{path}: {all}");
+    }
+}
+
+/// Lane y (P10d): unlinking one's linked account through a token takes
+/// one of role admin that names no repository; the one `pkgpod login`
+/// makes (it writes) unlinks nothing.
+#[test]
+fn signin_a_limited_token_unlinks_nothing() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    let corp = oidc_signin(&s, "corp", false);
+    s.add_user("alice", &[("hello", "write")]);
+    link(&s, &corp, "corp", "alice", "a-1");
+    let id = db_rows(&s, "SELECT id FROM identities")[0].clone();
+    let token = |body: Value| {
+        let (st, v, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/tokens",
+            As::User("alice", "alice-password"),
+            body,
+        );
+        assert_eq!(st, 201, "{v}");
+        v["token"].as_str().unwrap().to_string()
+    };
+    let path = format!("/api/v1/me/identities/{id}");
+    let unlink = |t: &str| call(&s, Method::DELETE, &path, As::Token(t), Value::Null);
+    for t in [
+        token(json!({"name": "w", "role": "write"})),
+        token(json!({"name": "r", "repos": ["hello"]})),
+        token(json!({"name": "a1", "role": "admin", "repos": ["hello"]})),
+    ] {
+        let (st, v, _) = unlink(&t);
+        assert_eq!(st, 403, "{v}");
+        assert!(v.to_string().contains("token of role admin"), "{v}");
+    }
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["1"]);
+    let (st, v, _) = unlink(&token(json!({"name": "a", "role": "admin"})));
+    assert_eq!(st, 204, "{v}");
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["0"]);
+}

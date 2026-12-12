@@ -242,8 +242,10 @@ CREATE TABLE idp_group_rules (
 CREATE INDEX idp_group_rules_idp ON idp_group_rules(idp);
 CREATE INDEX idp_group_rules_team ON idp_group_rules(team);
 -- Sign-ins at an integration under way, by the sha256 (hex) of their
--- `state`, until `expires`: the nonce and PKCE verifier sent, and for a
--- link of an account, the user who links it.
+-- `state`, until `expires`: the nonce and PKCE verifier sent, for a
+-- link of an account the user who links it, and the client address it
+-- began from where one is known (flows are capped per address). The
+-- rowid orders them, the newest last.
 CREATE TABLE login_flows (
     state TEXT PRIMARY KEY,
     idp INTEGER NOT NULL REFERENCES idps(id) ON DELETE CASCADE,
@@ -253,11 +255,13 @@ CREATE TABLE login_flows (
     user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     created INTEGER NOT NULL,
     expires INTEGER NOT NULL,
+    addr TEXT,
     CHECK ((purpose = 'link') = (user IS NOT NULL))
-) WITHOUT ROWID;
+);
 CREATE INDEX login_flows_expires ON login_flows(expires);
 CREATE INDEX login_flows_idp ON login_flows(idp);
 CREATE INDEX login_flows_user ON login_flows(user) WHERE user IS NOT NULL;
+CREATE INDEX login_flows_addr ON login_flows(addr) WHERE addr IS NOT NULL;
 -- Device logins (pkgpod login --device) under way: the sha256 of the
 -- device's code, the code a person types in the console, the name its
 -- token gets, and who approved or denied it, until `expires`.

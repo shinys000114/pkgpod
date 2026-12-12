@@ -403,9 +403,10 @@ repository itself.
 - Pass `X-Forwarded-Proto`: when it is `https` the console's session
   cookie is `__Host-pkgpod_session`, marked `Secure` (a browser then
   takes it only from this host over https, and no other host or plain
-  http page can set one in its place), and URLs of repositories without
-  an address take their scheme from it. Over plain http the cookie is
-  `pkgpod_session`.
+  http page can set one in its place), and so is the cookie a sign-in
+  through an integration is bound by (`__Host-pkgpod_sso`), and URLs of
+  repositories without an address take their scheme from it. Over plain
+  http the cookies are `pkgpod_session` and `pkgpod_sso`.
 - Pass `X-Forwarded-For` and list the proxy in the server setting
   `trusted_proxies`: failed password logins are then counted, and
   locked, by the client's address. Without it every request comes from
@@ -414,7 +415,10 @@ repository itself.
   everyone for 15 minutes (see Security notes). The management
   listener's limit per client address ([Requests at
   once](#requests-at-once)) takes the same address, and is off without
-  it. Tokens and sessions keep the client's address as where they were
+  it. So do the caps on sign-ins through an integration (50 under way
+  per address) and device logins (20 per address) under way: without
+  it they are counted only per integration and for the whole server.
+  Tokens and sessions keep the client's address as where they were
   last used from; without the setting, they keep none. The console's
   Server, Sign-in, Reverse proxies sets it, and says which address the
   page came through and whom pkgpod takes you for: look there after a
@@ -707,8 +711,14 @@ it is set. A provider's addresses must be https, or http on the
 loopback; plain http elsewhere is refused unless the integration has
 `--allow-http true`, which is warned of, as its client secret and the
 codes it trades then cross the network unencrypted. Nothing is fetched
-from the provider as an integration is set. Its changes are in the
-audit log (kind `signin`); the API is `/api/v1/signin` (server admins).
+from the provider as an integration is set. A change of where the
+provider is (`--issuer`, `--enterprise-url`, an LDAP directory's
+`--config ldap.url=`) takes the secret again with it (`--secret` or
+`--secret-stdin`): the one kept is not sent to a new address. Its linked accounts stay linked, which the change warns of:
+that is right only when the same provider moved; for another one,
+remove the integration and add it again, so that nobody there signs in
+as someone here. Its changes are in the audit log (kind `signin`); the
+API is `/api/v1/signin` (server admins).
 
 **New people.** By default nobody gets an account through an
 integration: a server admin makes it (People, Invite a person; `pkgpod
