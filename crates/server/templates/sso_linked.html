@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10b): My account's linked accounts. #}
+<h2 class="sec" id="linked">Linked accounts</h2>
+<p class="empty-hint">Accounts at other services you sign in with, from the login page's "Continue with" buttons.</p>
+{% if rows.is_empty() %}<p class="empty-hint">No linked accounts.</p>{% else %}
+<table class="table">
+  <thead><tr><th>Sign-in integration</th><th>Account there</th><th class="hide-s">Linked</th><th class="hide-s">Last used</th></tr></thead>
+  <tbody>{% for r in rows %}<tr><td class="name">{{ r.integration }}</td><td>{{ r.username }}</td><td class="hide-s nowrap">{{ r.created }}</td><td class="hide-s nowrap">{{ r.used }}</td></tr>{% endfor %}</tbody>
+</table>{% endif %}
+{% if !offers.is_empty() %}<p class="sso-links">{% for (name, href) in offers %}<a class="btn small" href="{{ href }}">Link {{ name }}</a>{% endfor %}</p>{% endif %}

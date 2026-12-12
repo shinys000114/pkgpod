@@ -1451,3 +1451,10 @@ ul.plain-list a { overflow-wrap: anywhere; }
 .two-step .other-way form { margin-top: .6rem; }
 .two-step .key-way { display: flex; flex-direction: column; gap: .6rem; }
 .two-step .key-way button { width: 100%; padding: .6rem; }
+
+/* == lane b: sign-in integrations == */
+/* The login page's "Continue with" links under its button, and My
+   account's "Link" links, a gap between them. */
+.sso-links { display: flex; flex-direction: column; gap: 8px; }
+.sso-links:empty { display: none; }
+p.sso-links { flex-direction: row; flex-wrap: wrap; }

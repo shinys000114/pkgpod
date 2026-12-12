@@ -1,0 +1,24 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10b): a sign-in through a sign-in integration, at its end:
+   moved on (a session cookie set by this answer is SameSite=Strict, so
+   the next page is asked from this one, same-site), or why not. #}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% if let Some(to) = refresh %}<meta http-equiv="refresh" content="0; url={{ to }}">{% endif %}
+<title>{{ title }} · pkgpod</title>
+<link rel="stylesheet" href="{{ css }}">
+</head>
+<body>
+<div class="login-wrap">
+<div class="login">
+  <span class="brand"><span class="logo">p</span>pkgpod</span>
+  <h1>{{ title }}</h1>
+  <p{% if error %} class="error"{% endif %}>{{ text }}</p>
+  <a class="btn{% if !error %} primary{% endif %}" href="{{ link }}">{{ link_text }}</a>
+</div>
+</div>
+</body>
+</html>

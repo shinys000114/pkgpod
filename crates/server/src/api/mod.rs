@@ -1114,6 +1114,20 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/signin/{name}/groups",
             get(signin::signin_groups).put(signin::signin_groups_put),
         )
+        // Lane b (P10b): linked accounts.
+        .route("/api/v1/me/identities", get(signin::my_identities))
+        .route(
+            "/api/v1/me/identities/{id}",
+            delete(signin::my_identity_delete),
+        )
+        .route(
+            "/api/v1/users/{user}/identities",
+            get(signin::user_identities),
+        )
+        .route(
+            "/api/v1/users/{user}/identities/{id}",
+            delete(signin::user_identity_delete),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

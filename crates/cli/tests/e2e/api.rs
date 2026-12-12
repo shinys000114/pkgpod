@@ -1265,6 +1265,11 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!((st, &v["app"]), (200, &json!(false)), "{v}");
     let (st, v) = a.check(a.req("delete", "/api/v1/users/tess/sessions"));
     assert_eq!((st, &v["ended"]), (200, &json!(1)), "{v}");
+    // Lane b (P10b): linked accounts (the admin has none).
+    assert_eq!(len(&a.get("/api/v1/me/identities")), 0);
+    a.ok("delete", "/api/v1/me/identities/1", None, 404);
+    assert_eq!(len(&a.get("/api/v1/users/admin/identities")), 0);
+    a.ok("delete", "/api/v1/users/admin/identities/1", None, 404);
 
     // Every route was called.
     if tools {

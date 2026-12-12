@@ -41,6 +41,7 @@
 //! keys here; [`start_with`] and [`finish_with`] take the server's
 //! ([`crate::App::egress`]) and a [`Verifier`] of the caller's.
 
+pub mod accounts;
 pub mod ldap;
 mod oauth;
 pub mod store;
@@ -134,8 +135,11 @@ pub struct ExternalUser {
     pub username: String,
     /// The user's address, unless the provider says it is unverified.
     pub email: Option<String>,
-    /// The groups the user is in ("org", "org:team"); none read: empty.
-    pub groups: Vec<String>,
+    /// The groups the user is in ("org", "org:team"); none when the
+    /// provider gives no list (Google, a provider without the claim),
+    /// which leaves its user's teams as they are; an empty list read
+    /// takes the user out of the teams a sign-in's rules gave.
+    pub groups: Option<Vec<String>>,
 }
 
 /// The issuers' keys and discovery documents [`start`] and [`finish`]

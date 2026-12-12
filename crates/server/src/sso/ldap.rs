@@ -467,7 +467,7 @@ async fn steps(
         email: values(&entry, or(&p.l.email_attr, "mail"))
             .into_iter()
             .find(|m| !m.is_empty()),
-        groups,
+        groups: Some(groups),
     })
 }
 
@@ -909,7 +909,7 @@ mod tests {
             subject: ALICE.into(),
             username: "alice".into(),
             email: Some("alice@example.org".into()),
-            groups: vec!["devs".into(), "ops, eu".into()],
+            groups: Some(vec!["devs".into(), "ops, eu".into()]),
         };
         assert_eq!(u, want);
         let l = LdapConfig {
@@ -921,7 +921,8 @@ mod tests {
             .unwrap();
         assert_eq!(u.subject, "0f5e6a52-1b2c-4d3e-8f90-a1b2c3d4e5f6");
         let u = login(&c, None, "bob", "bob12345").await.unwrap();
-        assert!(u.groups.is_empty() && u.email.is_none(), "{u:?}");
+        // Of no group: an empty list, read.
+        assert!(u.groups == Some(vec![]) && u.email.is_none(), "{u:?}");
         for (user, pw) in [("alice", "wrong"), ("nobody", "hello123")] {
             assert_eq!(login(&c, None, user, pw).await.unwrap_err(), REFUSED);
         }
@@ -959,7 +960,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((u.subject.as_str(), u.username.as_str()), (ALICE, "alice"));
-        assert_eq!(u.groups, ["devs", "ops"]);
+        assert_eq!(u.groups.unwrap(), ["devs", "ops"]);
         let binds = std::mem::take(&mut seen.lock().unwrap().binds);
         assert_eq!(binds, [SVC, ALICE]);
         let refused = login(&c, Some("svcpass"), "alice", "wrong").await;
@@ -979,7 +980,7 @@ mod tests {
         let u = login(&cfg(&url, l), Some("svcpass"), "bob", "bob12345")
             .await
             .unwrap();
-        assert_eq!(u.groups, ["ops"]);
+        assert_eq!(u.groups.unwrap(), ["ops"]);
         // A filter that finds several entries names no one.
         let l = LdapConfig {
             filter: "(|(uid={user})(objectClass=person))".into(),

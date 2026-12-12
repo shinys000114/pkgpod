@@ -220,6 +220,11 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/signin/{name}", Change),
     ("GET", "/api/v1/signin/{name}/groups", Read),
     ("PUT", "/api/v1/signin/{name}/groups", Change),
+    // Lane b (P10b): linked accounts; an unlinked account links again.
+    ("GET", "/api/v1/me/identities", Read),
+    ("DELETE", "/api/v1/me/identities/{id}", Change),
+    ("GET", "/api/v1/users/{user}/identities", Read),
+    ("DELETE", "/api/v1/users/{user}/identities/{id}", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

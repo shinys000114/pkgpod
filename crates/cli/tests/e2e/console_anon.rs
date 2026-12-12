@@ -25,6 +25,9 @@ enum Anon {
     Free,
     /// An old address: to its new one, decided there.
     Moved(&'static str),
+    /// Lane b (P10b): a sign-in through a sign-in integration, of none
+    /// here (or none begun): a page that says so, 4xx, and no cookie.
+    NoSignin,
 }
 
 use Anon::*;
@@ -86,6 +89,13 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/r/{repo}/held/{id}", Login),
     // Lane a (P10b): the second step of signing in, a session's.
     ("/login/second", Login),
+    // Lane b (P10b): signing in through a sign-in integration (the
+    // login page's links to it are anyone's), My account's linked
+    // accounts.
+    ("/login/sso", Free),
+    ("/login/sso/{name}", NoSignin),
+    ("/login/sso/{name}/callback", NoSignin),
+    ("/account/linked", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many
@@ -219,6 +229,8 @@ fn console_anon_every_get_route_is_decided() {
                 (Login, _) => {
                     assert_eq!((st, to.as_str()), (303, "/login"), "{path}");
                 }
+                // Lane b (P10b).
+                (NoSignin, _) => assert!((400..500).contains(&st), "{path}: {st}"),
                 (Open, _) => {
                     assert_eq!(st, 303, "{path}");
                     assert_eq!(to, next_of(&path), "{path}");

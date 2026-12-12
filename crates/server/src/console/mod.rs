@@ -59,6 +59,8 @@ mod server_hooks;
 mod server_jobs;
 mod server_logs;
 mod settings;
+// Lane b (P10b): sign-in integrations.
+mod sso;
 mod states;
 mod syncs;
 mod tree;
@@ -271,6 +273,12 @@ pub fn router() -> Router<Arc<App>> {
         // Lane a (P10b): the second step of signing in.
         .route("/login/second", get(second_page).post(second))
         .route("/login/second/key", post(second_key))
+        // Lane b (P10b): signing in through a sign-in integration, and
+        // My account's linked accounts.
+        .route("/login/sso", get(sso::sso_links))
+        .route("/login/sso/{name}", get(sso::sso_start))
+        .route("/login/sso/{name}/callback", get(sso::sso_callback))
+        .route("/account/linked", get(sso::linked_part))
 }
 
 /// The management listener's headers, on every answer (the router's,

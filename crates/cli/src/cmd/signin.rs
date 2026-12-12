@@ -399,6 +399,55 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `pkgpod user identities [USER] [--unlink ID]`.
+pub(super) fn identities(
+    x: &Ctx,
+    name: Option<String>,
+    unlink: Option<i64>,
+) -> Result<(), CliError> {
+    let at = match &name {
+        Some(n) => format!("/api/v1/users/{}/identities", enc(n)),
+        None => "/api/v1/me/identities".to_string(),
+    };
+    let who = name.as_deref().unwrap_or("you");
+    if let Some(id) = unlink {
+        x.c.send(Method::DELETE, &format!("{at}/{id}"), &Value::Null)?;
+        if !x.json {
+            println!("linked account {id} of {who} unlinked");
+        }
+        return Ok(());
+    }
+    let v = x.c.get(&at)?;
+    x.print(&v, |v| {
+        let list = v.as_array().cloned().unwrap_or_default();
+        if list.is_empty() {
+            println!("{who}: no linked accounts");
+            return;
+        }
+        let mut rows = vec![vec![
+            "ID".into(),
+            "INTEGRATION".into(),
+            "ACCOUNT".into(),
+            "LINKED".into(),
+            "LAST USED".into(),
+        ]];
+        for i in list {
+            rows.push(vec![
+                i["id"].to_string(),
+                s(&i["integration"]),
+                i["username"]
+                    .as_str()
+                    .unwrap_or(&s(&i["subject"]))
+                    .to_string(),
+                when(i["created"].as_i64()),
+                when(i["used"].as_i64()),
+            ]);
+        }
+        table(rows);
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -434,10 +434,12 @@ async fn finish_oidc(
         Kind::Oidc => cfg.groups_claim.trim(),
         _ => "",
     };
+    // None where the provider gives no list: neither the ID token nor
+    // userinfo has the claim (a list it gives, even empty, is a list).
     let groups = if claim.is_empty() {
-        Vec::new()
+        None
     } else if let Some(g) = claims.get(claim) {
-        group_names(g)
+        Some(group_names(g))
     } else if let Some(url) = doc.userinfo_endpoint.as_deref() {
         let ep = address(url, allow_http, "its userinfo_endpoint")?;
         let token = tokens["access_token"].as_str().unwrap_or("");
@@ -445,9 +447,9 @@ async fn finish_oidc(
         if info["sub"].as_str() != Some(subject.as_str()) {
             return Err("its userinfo answer is of another subject than the ID token".into());
         }
-        info.get(claim).map(group_names).unwrap_or_default()
+        info.get(claim).map(group_names)
     } else {
-        Vec::new()
+        None
     };
     let email = email(&claims);
     let username = claims["preferred_username"]
@@ -569,7 +571,7 @@ async fn finish_github(
         subject,
         username,
         email,
-        groups: once,
+        groups: Some(once),
     })
 }
 
@@ -731,7 +733,7 @@ mod tests {
                 subject: "17".into(),
                 username: "hello".into(),
                 email: Some("hello@example.org".into()),
-                groups: vec!["acme".into(), "acme:devs".into()],
+                groups: Some(vec!["acme".into(), "acme:devs".into()]),
             }
         );
         assert_eq!(idp.auth_seen(), ["client_secret_basic"]);
@@ -763,7 +765,7 @@ mod tests {
             )
             .await;
             match r {
-                Ok(u) => assert!(ok && u.groups.is_empty() && u.username == "1", "{u:?}"),
+                Ok(u) => assert!(ok && u.groups.is_none() && u.username == "1", "{u:?}"),
                 Err(e) => assert!(!ok && e.contains("invalid_client"), "{e}"),
             }
         }
@@ -897,20 +899,27 @@ mod tests {
         });
         let info = json!({"sub": "7", "groups": ["acme", "acme/devs"]});
         let u = run(cfg.clone(), token.clone(), info.clone()).await.unwrap();
-        assert!(u.groups.is_empty() && u.email.is_none(), "{u:?}");
+        assert!(u.groups.is_none() && u.email.is_none(), "{u:?}");
         assert_eq!(u.username, "7");
         cfg.groups_claim = "groups_direct".into();
         let u = run(cfg.clone(), token.clone(), info.clone()).await.unwrap();
-        assert_eq!(u.groups, ["acme/devs"]);
+        assert_eq!(u.groups.unwrap(), ["acme/devs"]);
         cfg.groups_claim = "groups".into();
         let u = run(cfg.clone(), token.clone(), info).await.unwrap();
-        assert_eq!(u.groups, ["acme", "acme/devs"]);
+        assert_eq!(u.groups.unwrap(), ["acme", "acme/devs"]);
         let other = json!({"sub": "8", "groups": ["acme"]});
         let e = run(cfg.clone(), token.clone(), other).await.unwrap_err();
         assert!(e.contains("another subject"), "{e}");
-        // Neither has it: none.
-        let u = run(cfg, token, json!({"sub": "7"})).await.unwrap();
-        assert!(u.groups.is_empty());
+        // Neither has it: no list, which leaves teams as they are; an
+        // empty one is a list.
+        let u = run(cfg.clone(), token.clone(), json!({"sub": "7"}))
+            .await
+            .unwrap();
+        assert!(u.groups.is_none());
+        let u = run(cfg, token, json!({"sub": "7", "groups": []}))
+            .await
+            .unwrap();
+        assert_eq!(u.groups, Some(vec![]));
     }
 
     /// What a sign-in cannot begin with, before any request.
@@ -1080,9 +1089,10 @@ mod tests {
         assert_eq!(u.subject, "4242");
         assert_eq!(u.username, "hello");
         assert_eq!(u.email.as_deref(), Some("hello@example.org"));
-        assert_eq!(u.groups.len(), PER_PAGE + 2);
-        assert_eq!(u.groups[0], "org0");
-        assert_eq!(&u.groups[PER_PAGE..], ["acme", "acme:devs"]);
+        let groups = u.groups.unwrap();
+        assert_eq!(groups.len(), PER_PAGE + 2);
+        assert_eq!(groups[0], "org0");
+        assert_eq!(&groups[PER_PAGE..], ["acme", "acme:devs"]);
         let asked = hub.lock().unwrap().asked.clone();
         assert!(asked.contains(&"GET /api/v3/user/orgs?per_page=100&page=2".to_string()));
         assert!(!asked.iter().any(|a| a.contains("page=3")), "{asked:?}");

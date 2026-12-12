@@ -119,3 +119,64 @@ pub(crate) async fn signin_groups_put(
     .await?;
     Ok(Json(json!(v)))
 }
+
+// ---- linked accounts ----
+
+/// `user`'s linked accounts, as answered.
+fn identities_of(app: &crate::App, user: i64) -> Result<Value> {
+    let list: Vec<Value> = crate::sso::accounts::of_user(app, user)?
+        .iter()
+        .map(|i| i.view())
+        .collect();
+    Ok(json!(list))
+}
+
+pub(crate) async fn my_identities(State(app): St, Who(c): Who) -> Result<Json<Value>> {
+    let v = blocking(&app, move |app| {
+        let u = app.require_user(&c)?;
+        identities_of(app, u.id)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+pub(crate) async fn my_identity_delete(
+    State(app): St,
+    Who(c): Who,
+    Path(id): Path<i64>,
+) -> Result<StatusCode> {
+    blocking(&app, move |app| {
+        let u = app.require_user(&c)?;
+        crate::sso::accounts::unlink(app, &u.name, u, id, true)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn user_identities(
+    State(app): St,
+    Who(c): Who,
+    Path(user): Path<String>,
+) -> Result<Json<Value>> {
+    app.require_admin(&c)?;
+    let v = blocking(&app, move |app| {
+        let u = app.auth.user(&user)?;
+        identities_of(app, u.id)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+pub(crate) async fn user_identity_delete(
+    State(app): St,
+    Who(c): Who,
+    Path((user, id)): Path<(String, i64)>,
+) -> Result<StatusCode> {
+    app.require_admin(&c)?;
+    blocking(&app, move |app| {
+        let u = app.auth.user(&user)?;
+        crate::sso::accounts::unlink(app, c.name(), &u, id, false)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

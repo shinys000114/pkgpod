@@ -2344,6 +2344,7 @@ fn schemas() -> Value {
         ("SigninConfig", lane_b_signin_config()),
         ("SigninRule", lane_b_signin_rule()),
         ("SigninRules", array(sref("SigninRule"))),
+        ("Identity", lane_b_identity()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -3025,7 +3026,50 @@ fn ops() -> Vec<Op> {
         op("put", "/api/v1/signin/{name}/groups", "signin_groups_put", "Set a sign-in integration's group rules, in place of those it had (server admin): a list of {pattern, team, role}. At each sign-in through it, a user in an outside group a pattern matches (* any run of characters, letters as written; Gitea, Forgejo and GitHub name groups org and org:team) is put in the team with the higher role of the rules that match, and taken out of the teams it put them in that no rule gives any more; members added by hand are never changed. A sign-in whose provider gives no group list leaves them as they are. Audited (kind signin).")
             .body("SigninRules")
             .reply(200, "The rules as kept.", array(sref("SigninRule"))),
+        // Lane b (P10b): linked accounts.
+        op("get", "/api/v1/me/identities", "my_identities", "Your linked accounts: your accounts at sign-in integrations' providers you sign in with (linked from the console's My account, or made by a sign-in with auto_signup).")
+            .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
+        op("delete", "/api/v1/me/identities/{id}", "my_identity_delete", "Unlink one of your linked accounts: refused (409) when it would leave you no way to sign in (no password, no other linked account). Audited (identity unlink).")
+            .empty(204, "Unlinked."),
+        op("get", "/api/v1/users/{user}/identities", "user_identities", "A user's linked accounts (server admin).")
+            .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
+        op("delete", "/api/v1/users/{user}/identities/{id}", "user_identity_delete", "Unlink a user's linked account (server admin), even their only way to sign in. Audited (identity unlink).")
+            .empty(204, "Unlinked."),
     ]
+}
+
+/// A linked account (lane b).
+fn lane_b_identity() -> Value {
+    object(
+        "An account at a sign-in integration's provider, linked to a user by the provider's id of it.",
+        vec![
+            ("id", integer()),
+            ("integration", text("The sign-in integration's name.")),
+            (
+                "kind",
+                json!({"type": "string", "enum": ["google", "github", "gitea", "oidc", "ldap"]}),
+            ),
+            (
+                "subject",
+                text("The provider's id of the account, which does not change."),
+            ),
+            (
+                "username",
+                nullable("string", "Its user name there, as last seen."),
+            ),
+            ("created", integer()),
+            ("used", nullable("integer", "When it last signed in.")),
+        ],
+        &[
+            "id",
+            "integration",
+            "kind",
+            "subject",
+            "username",
+            "created",
+            "used",
+        ],
+    )
 }
 
 /// A sign-in integration as answered (lane b).
@@ -3537,6 +3581,7 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
         "name" if path.starts_with("/api/v1/hooks/") => (string(), "Hook name."),
         // Lane b (P10b).
         "name" if path.starts_with("/api/v1/signin/") => (string(), "Sign-in integration name."),
+        "id" if path.contains("/identities/") => (integer(), "Linked account id."),
         "id" => (integer(), "Job id."),
         "user" => (string(), "User name."),
         "host" => (

@@ -1,0 +1,3 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10b): the login page's sign-in integrations. #}
+<div class="sso-links">{% for name in names %}<a class="btn" href="/login/sso/{{ name }}{% if !next.is_empty() %}?next={{ next|urlencode }}{% endif %}">Continue with {{ name }}</a>{% endfor %}</div>

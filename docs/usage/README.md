@@ -1410,6 +1410,53 @@ from the provider as an integration is set. Its changes are in the
 audit log (kind `signin`); the API is `/api/v1/signin` (server
 admins).
 
+The console's login page then has a "Continue with <name>" button for
+each enabled integration. The provider says who signed in by its own id
+of the account, and that account must be linked to a user here: a user
+links theirs from My account (Linked accounts, "Link <name>"), signing
+in there once. An account no user is linked to is refused ("No account
+is linked to this <name> account. Sign in another way and link it under
+My account."), unless the integration has `--auto-signup true`: then a
+user is made of the provider's user name, with no password and no role,
+and refused if that name is taken or is not a user name here. An e-mail
+address never links accounts. A sign-in this way is a full console
+session, whatever the server's `two_factor`. The way to the provider
+and back is bound to the browser that began it (a cookie of its own,
+for 10 minutes), so a link to the end of someone else's sign-in leads
+nowhere.
+
+```sh
+pkgpod user identities                # yours
+pkgpod user identities alice          # a user's (server admins)
+pkgpod user identities --unlink 3     # unlink one of yours
+```
+
+A user may unlink an account while they keep another way to sign in (a
+password or another linked account); a server admin may unlink any
+(`DELETE /api/v1/users/<user>/identities/<id>`).
+
+Group rules put the users who sign in through an integration in teams,
+by the groups the provider says they are in: Gitea and Forgejo name
+them `org` and `org:team` (the `groups` claim), as GitHub's
+organizations and teams are named; any other OpenID provider's come
+from the claim `--groups-claim` names (GitLab: `groups_direct`); Google
+gives none.
+
+```sh
+pkgpod signin groups corp --set 'acme:devs=devs' --set 'acme:leads=devs:admin'
+pkgpod signin groups corp            # the rules
+pkgpod signin groups corp --clear
+```
+
+At each sign-in through it, a user in a group a pattern matches (`*`
+any run of characters) is added to the rule's team, with the higher
+role of the rules that match, and taken out of the teams its rules put
+them in that no rule gives any more. Members added by hand are never
+changed, even when a rule matches them. A provider that gives no list
+of groups leaves the teams as they are; an empty list takes the user
+out of the teams the rules gave. Each change is in the audit log, by
+`signin:<name>`.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -2186,6 +2233,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
 | `GET, POST /api/v1/signin`, `GET, PATCH, DELETE .../signin/<name>`, `GET, PUT .../signin/<name>/groups` | Sign-in integrations (server admins): listed, added (`{name, kind, config, secret, auto_signup, allow_http, enabled}`), changed (`config` merged into its own), removed; never their secret, only `secret_set`. Their group rules, a list of `{pattern, team, role}`. |
+| `GET /api/v1/me/identities`, `DELETE .../me/identities/<id>`, `GET /api/v1/users/<user>/identities`, `DELETE .../users/<user>/identities/<id>` | Linked accounts: yours (unlinked while you keep another way to sign in), a user's (server admins). |
 | `/api/v1/users`, `/keys`, `/listeners`, `/storages`, `/settings`, `/gc`, `/cleanup`, `/audit` | Server administration. |
 
 Uploads through the API go to the management listener; package

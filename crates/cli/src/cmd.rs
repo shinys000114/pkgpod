@@ -225,6 +225,16 @@ pub enum UserCmd {
         #[arg(long)]
         revoke_tokens: bool,
     },
+    // Lane b (P10b): linked accounts.
+    /// Linked accounts: a user's (server admins), or yours without a
+    /// name; --unlink ID unlinks one (yours only while you keep a way
+    /// to sign in: a password or another linked account).
+    Identities {
+        name: Option<String>,
+        /// Unlink the linked account of this id.
+        #[arg(long, value_name = "ID")]
+        unlink: Option<i64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4254,6 +4264,8 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 println!("password changed");
             }
         }
+        // Lane b (P10b): linked accounts.
+        UserCmd::Identities { name, unlink } => signin::identities(x, name, unlink)?,
     }
     Ok(())
 }

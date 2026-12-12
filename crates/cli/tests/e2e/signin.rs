@@ -258,3 +258,504 @@ fn signin_integrations_through_the_cli() {
     let e = s.cli(&["signin", "show", "dir"]).unwrap_err();
     assert!(e.contains("no sign-in integration dir"), "{e}");
 }
+
+// ---- signing in at the console through an integration ----
+
+use pkgpod_server::auth::oidc::testutil::Idp;
+
+/// A server whose console is at its own address, and integration corp
+/// of a fake OpenID provider whose groups are in the claim `groups`.
+fn with_idp(auto_signup: bool) -> (Server, Idp) {
+    let s = Server::start();
+    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    let idp = Idp::new("pkgpod", "hello-secret", &[]);
+    let pw = admin_password(&s);
+    let corp = json!({"name": "corp", "kind": "oidc", "secret": "hello-secret",
+                      "auto_signup": auto_signup,
+                      "config": {"client_id": "pkgpod", "issuer": idp.url,
+                                 "groups_claim": "groups"}});
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/signin",
+        As::User("admin", &pw),
+        corp,
+    );
+    assert_eq!(st, 201, "{v}");
+    (s, idp)
+}
+
+/// A browser of its own: no redirects followed, its cookies sent as
+/// given.
+fn browser() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+/// The value of cookie `name` an answer sets, with its attributes.
+fn set_cookie(h: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    h.get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix(&format!("{name}=")).map(String::from))
+}
+
+/// A sign-in begun at `path` with `cookie` sent: the provider's address
+/// the browser is sent to, and the flow cookie's value.
+fn begin(s: &Server, path: &str, cookie: &str) -> (String, String) {
+    let r = browser()
+        .get(format!("{}{path}", s.api))
+        .header("cookie", cookie)
+        .send()
+        .unwrap();
+    let h = r.headers().clone();
+    assert_eq!(r.status().as_u16(), 303, "{path}: {}", r.text().unwrap());
+    let to = h["location"].to_str().unwrap().to_string();
+    let flow = set_cookie(&h, "pkgpod_sso").expect("a flow cookie");
+    for want in ["Path=/login/sso", "HttpOnly", "SameSite=Lax", "Max-Age=600"] {
+        assert!(flow.contains(want), "{flow}");
+    }
+    assert!(!flow.contains("Secure"), "{flow}");
+    (to, flow.split(';').next().unwrap().to_string())
+}
+
+/// The provider's sending the browser back (with flow cookie `flow`;
+/// empty: none), the user having agreed at `to` as `claims` say.
+fn back(s: &Server, idp: &Idp, to: &str, claims: Value, flow: &str) -> (u16, String, Hdrs) {
+    let code = idp.consent(to, claims.clone(), json!({"sub": claims["sub"]}));
+    let state = to
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let mut r = browser().get(format!(
+        "{}/login/sso/corp/callback?code={code}&state={state}",
+        s.api
+    ));
+    if !flow.is_empty() {
+        r = r.header("cookie", format!("pkgpod_sso={flow}"));
+    }
+    let r = r.send().unwrap();
+    let (st, h) = (r.status().as_u16(), r.headers().clone());
+    (st, r.text().unwrap(), h)
+}
+
+type Hdrs = reqwest::header::HeaderMap;
+
+/// A whole sign-in as `claims` say: the callback's answer.
+fn sign_in(s: &Server, idp: &Idp, claims: Value) -> (u16, String, Hdrs) {
+    let (to, flow) = begin(s, "/login/sso/corp", "");
+    back(s, idp, &to, claims, &flow)
+}
+
+/// The session cookie a callback set, as a browser sends it back.
+fn session_of(h: &Hdrs) -> String {
+    let c = set_cookie(h, "pkgpod_session").expect("a session cookie");
+    assert!(
+        c.contains("SameSite=Strict") && c.contains("HttpOnly"),
+        "{c}"
+    );
+    format!("pkgpod_session={}", c.split(';').next().unwrap())
+}
+
+/// A session's CSRF token, from the home page.
+fn csrf_of(s: &Server, sid: &str) -> String {
+    let home = browser()
+        .get(format!("{}/", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let csrf = home
+        .split("\"X-CSRF-Token\": \"")
+        .nth(1)
+        .expect("signed in");
+    csrf.split('"').next().unwrap().to_string()
+}
+
+/// A query's rows, each its columns joined by spaces.
+fn rows(s: &Server, q: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut st = c.prepare(q).unwrap();
+    let n = st.column_count();
+    st.query_map([], |r| {
+        Ok((0..n)
+            .map(|i| match r.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Null => "null".to_string(),
+                rusqlite::types::ValueRef::Integer(x) => x.to_string(),
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => "?".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// A user linked at the console, then signing in with the account: a
+/// full session (method sso) set by a page that moves on, same-site, to
+/// where they were going; a flow only the browser that began it can
+/// end, once.
+#[test]
+fn signin_through_an_integration_at_the_console() {
+    let (s, idp) = with_idp(false);
+    add_users(&s, &["alice"]);
+    let ann = json!({"sub": "a-1", "preferred_username": "ann"});
+
+    // The login page offers it.
+    let login = browser().get(format!("{}/login", s.api)).send().unwrap();
+    assert!(login.text().unwrap().contains("hx-get=\"/login/sso\""));
+    let r = browser()
+        .get(format!("{}/login/sso?next=/account", s.api))
+        .send()
+        .unwrap();
+    let links = r.text().unwrap();
+    assert!(
+        links.contains("href=\"/login/sso/corp?next=/account\"")
+            && links.contains("Continue with corp"),
+        "{links}"
+    );
+
+    // No account linked: said what to do.
+    let (st, page, _) = sign_in(&s, &idp, ann.clone());
+    assert_eq!(st, 403, "{page}");
+    assert!(
+        page.contains(
+            "No account is linked to this corp account. Sign in another way and link it under \
+             My account."
+        ),
+        "{page}"
+    );
+
+    // Linking needs a session; alice links hers.
+    let r = browser()
+        .get(format!("{}/login/sso/corp?link=1", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let (_, sid, _) = console_login(&s, "alice", "alice-password");
+    let me = format!("pkgpod_session={sid}");
+    let account = browser()
+        .get(format!("{}/account/linked", s.api))
+        .header("cookie", &me)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(
+        account.contains("href=\"/login/sso/corp?link=1\""),
+        "{account}"
+    );
+    let (to, flow) = begin(&s, "/login/sso/corp?link=1", &me);
+    let (st, page, _) = back(&s, &idp, &to, ann.clone(), &flow);
+    assert_eq!(st, 200, "{page}");
+    assert!(
+        page.contains("url=/account") && page.contains("is linked"),
+        "{page}"
+    );
+    let mine = browser()
+        .get(format!("{}/api/v1/me/identities", s.api))
+        .header("cookie", &me)
+        .send()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(mine[0]["integration"], "corp", "{mine}");
+    assert_eq!(mine[0]["username"], "ann", "{mine}");
+    assert!(
+        audited_rows(&s, "alice", "identity link")
+            .iter()
+            .any(|d| d == "corp ann")
+    );
+    // The same account again, or a second one there: refused.
+    let (to, flow) = begin(&s, "/login/sso/corp?link=1", &me);
+    let (st, page, _) = back(&s, &idp, &to, ann.clone(), &flow);
+    assert_eq!(st, 409, "{page}");
+
+    // Signed in with it: a full session, moved on to where it was going.
+    let (to, flow) = begin(&s, "/login/sso/corp?next=/account", "");
+    let (st, page, h) = back(&s, &idp, &to, ann.clone(), &flow);
+    assert_eq!(st, 200, "{page}");
+    assert!(
+        page.contains("<meta http-equiv=\"refresh\" content=\"0; url=/account\">")
+            && page.contains("href=\"/account\""),
+        "{page}"
+    );
+    let cleared = set_cookie(&h, "pkgpod_sso").unwrap();
+    assert!(
+        cleared.starts_with(';') && cleared.contains("Max-Age=0"),
+        "{cleared}"
+    );
+    let sso = session_of(&h);
+    let r = browser()
+        .get(format!("{}/account", s.api))
+        .header("cookie", &sso)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.text().unwrap().contains("<h1>alice</h1>"));
+    let methods = rows(&s, "SELECT method, state FROM sessions");
+    assert!(methods.contains(&"sso full".to_string()), "{methods:?}");
+    assert!(
+        audited_rows(&s, "alice", "login")
+            .iter()
+            .any(|d| d == "console, corp")
+    );
+
+    // A flow is the browser's that began it, and taken once.
+    let (to, mine) = begin(&s, "/login/sso/corp", "");
+    let (st, page, _) = back(&s, &idp, &to, ann.clone(), "");
+    assert_eq!(st, 400, "{page}");
+    assert!(page.contains("not begun in this browser"), "{page}");
+    let (_, other) = begin(&s, "/login/sso/corp", "");
+    assert_ne!(mine, other);
+    let (st, _, h) = back(&s, &idp, &to, ann.clone(), &other);
+    assert_eq!(st, 400);
+    assert!(set_cookie(&h, "pkgpod_session").is_none());
+    let (st, page, _) = back(&s, &idp, &to, ann.clone(), &mine);
+    assert_eq!(st, 200, "{page}");
+    let (st, _, _) = back(&s, &idp, &to, ann.clone(), &mine);
+    assert_eq!(st, 400, "taken once");
+    // One browser's flows share its secret: two tabs both end.
+    let (to1, c1) = begin(&s, "/login/sso/corp", "");
+    let (to2, c2) = begin(&s, "/login/sso/corp", &format!("pkgpod_sso={c1}"));
+    assert_eq!(c1, c2);
+    assert_eq!(back(&s, &idp, &to1, ann.clone(), &c1).0, 200);
+    assert_eq!(back(&s, &idp, &to2, ann.clone(), &c2).0, 200);
+
+    // The provider's refusal, a disabled user: plain pages.
+    let (to, flow) = begin(&s, "/login/sso/corp", "");
+    let state = to
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let r = browser()
+        .get(format!(
+            "{}/login/sso/corp/callback?error=access_denied&state={state}",
+            s.api
+        ))
+        .header("cookie", format!("pkgpod_sso={flow}"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    assert!(
+        r.text()
+            .unwrap()
+            .contains("corp did not sign you in: access_denied")
+    );
+    s.cli(&["user", "set", "alice", "--disabled", "true"])
+        .unwrap();
+    let (st, page, h) = sign_in(&s, &idp, ann.clone());
+    assert_eq!(st, 403, "{page}");
+    assert!(page.contains("Your account is disabled"), "{page}");
+    assert!(set_cookie(&h, "pkgpod_session").is_none());
+    s.cli(&["user", "set", "alice", "--disabled", "false"])
+        .unwrap();
+
+    // Unlinked (alice keeps her password), then nobody's again.
+    let (_, sid, csrf) = console_login(&s, "alice", "alice-password");
+    let me = format!("pkgpod_session={sid}");
+    let id = mine_id(&s, &me);
+    let r = browser()
+        .delete(format!("{}/api/v1/me/identities/{id}", s.api))
+        .header("cookie", &me)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    assert_eq!(sign_in(&s, &idp, ann).0, 403);
+    assert_eq!(audited_rows(&s, "alice", "identity unlink"), ["corp ann"]);
+
+    // Turned off: offered no more.
+    s.cli(&["signin", "set", "corp", "--enabled", "false"])
+        .unwrap();
+    let links = browser()
+        .get(format!("{}/login/sso", s.api))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(!links.contains("corp"), "{links}");
+    let r = browser()
+        .get(format!("{}/login/sso/corp", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+}
+
+/// The id of the first linked account of the session `cookie`'s user.
+fn mine_id(s: &Server, cookie: &str) -> i64 {
+    let v = browser()
+        .get(format!("{}/api/v1/me/identities", s.api))
+        .header("cookie", cookie)
+        .send()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    v[0]["id"].as_i64().unwrap_or_else(|| panic!("{v}"))
+}
+
+/// With auto_signup, an account no user is linked to makes one of its
+/// user name (with no password), unless the name is taken or not one
+/// here; its only way to sign in is not unlinked but by an admin.
+#[test]
+fn signin_auto_signup_makes_users() {
+    let (s, idp) = with_idp(true);
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    add_users(&s, &["alice"]);
+    let (st, page, h) = sign_in(
+        &s,
+        &idp,
+        json!({"sub": "n-1", "preferred_username": "newbie"}),
+    );
+    assert_eq!(st, 200, "{page}");
+    let sid = session_of(&h);
+    let (_, v, _) = call(&s, Method::GET, "/api/v1/users", admin, Value::Null);
+    let newbie = v.as_array().unwrap().iter().find(|u| u["name"] == "newbie");
+    assert_eq!(newbie.unwrap()["admin"], false, "{v}");
+    assert_eq!(
+        rows(&s, "SELECT password FROM users WHERE name = 'newbie'"),
+        ["null"]
+    );
+    assert_eq!(
+        audited_rows(&s, "newbie", "user create"),
+        ["sign-in corp newbie"]
+    );
+    // Signs in as itself again; not as someone else of that name.
+    let (st, page, _) = sign_in(
+        &s,
+        &idp,
+        json!({"sub": "n-1", "preferred_username": "newbie"}),
+    );
+    assert_eq!(st, 200, "{page}");
+    let (st, page, _) = sign_in(
+        &s,
+        &idp,
+        json!({"sub": "n-2", "preferred_username": "alice"}),
+    );
+    assert_eq!(st, 403, "{page}");
+    assert!(page.contains("the user name alice is taken here"), "{page}");
+    let (st, page, _) = sign_in(
+        &s,
+        &idp,
+        json!({"sub": "n-3", "preferred_username": "bad name!"}),
+    );
+    assert_eq!(st, 403, "{page}");
+    assert!(page.contains("cannot be a user name here"), "{page}");
+    assert_eq!(
+        rows(&s, "SELECT count(*) FROM users WHERE name IN ('bad name!')"),
+        ["0"]
+    );
+
+    // Its only way in stays.
+    let me = sid.clone();
+    let csrf = csrf_of(&s, sid.trim_start_matches("pkgpod_session="));
+    let id = mine_id(&s, &me);
+    let r = browser()
+        .delete(format!("{}/api/v1/me/identities/{id}", s.api))
+        .header("cookie", &me)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    assert!(r.text().unwrap().contains("only way to sign in"));
+
+    // Server admins see and unlink it.
+    let out = s.cli(&["user", "identities", "newbie"]).unwrap();
+    assert!(out.contains("corp") && out.contains("newbie"), "{out}");
+    let v = s.json(&["user", "identities", "newbie"]);
+    assert_eq!(v[0]["subject"], "n-1", "{v}");
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/users/newbie/identities",
+        As::User("alice", "alice-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 403);
+    s.cli(&["user", "identities", "newbie", "--unlink", &id.to_string()])
+        .unwrap();
+    let v = s.json(&["user", "identities", "newbie"]);
+    assert_eq!(v, json!([]));
+}
+
+/// Group rules set teams at each sign-in through the integration: added
+/// with the rule's role, the role changed, taken out of teams no rule
+/// gives any more; members added by hand never; nothing when the
+/// provider gives no list, everything of its when it gives an empty one.
+#[test]
+fn signin_groups_set_teams() {
+    let (s, idp) = with_idp(true);
+    for t in ["devs", "ops", "hand"] {
+        s.cli(&["team", "add", t]).unwrap();
+    }
+    s.cli(&[
+        "signin",
+        "groups",
+        "corp",
+        "--set",
+        "acme:devs=devs",
+        "--set",
+        "acme:leads=devs:admin",
+        "--set",
+        "acme:ops=ops",
+        "--set",
+        "acme:*=hand:admin",
+    ])
+    .unwrap();
+    let who = |groups: Value| {
+        let mut c = json!({"sub": "c-1", "preferred_username": "carol"});
+        if !groups.is_null() {
+            c["groups"] = groups;
+        }
+        let (st, page, _) = sign_in(&s, &idp, c);
+        assert_eq!(st, 200, "{page}");
+    };
+    let teams = || {
+        rows(
+            &s,
+            "SELECT t.name, m.role, CASE WHEN m.source IS NULL THEN 'hand' ELSE 'corp' END
+             FROM team_members m JOIN teams t ON t.id = m.team JOIN users u ON u.id = m.user
+             WHERE u.name = 'carol' ORDER BY t.name",
+        )
+    };
+    who(json!([]));
+    s.cli(&["team", "join", "hand", "carol"]).unwrap();
+    assert_eq!(teams(), ["hand member hand"]);
+
+    who(json!(["acme:devs", "acme:ops", "other"]));
+    assert_eq!(
+        teams(),
+        ["devs member corp", "hand member hand", "ops member corp"]
+    );
+    who(json!(["acme:devs", "acme:leads"]));
+    assert_eq!(teams(), ["devs admin corp", "hand member hand"]);
+    // No list given: as it was.
+    who(Value::Null);
+    assert_eq!(teams(), ["devs admin corp", "hand member hand"]);
+    // An empty list: out of the teams the rules gave.
+    who(json!([]));
+    assert_eq!(teams(), ["hand member hand"]);
+
+    let devs = audited_rows(&s, "devs", "team member");
+    // Newest first.
+    assert_eq!(devs, ["-carol", "carol admin", "+carol"], "{devs:?}");
+    assert_eq!(audited_rows(&s, "ops", "team member"), ["-carol", "+carol"]);
+    let by = rows(
+        &s,
+        "SELECT DISTINCT actor FROM audit WHERE action = 'team member' AND target = 'devs'",
+    );
+    assert_eq!(by, ["signin:corp"]);
+}
