@@ -23,6 +23,22 @@ git -C "$top" archive --format=tar --prefix="pkgpod-$dv/" HEAD | tar -x -C "$wor
 sed -i "0,/^version = .*/s//version = \"$v\"/" "$src/Cargo.toml"
 (cd "$src" && { cargo update --workspace --offline -q || cargo update --workspace -q; })
 (cd "$src" && cargo vendor --locked --versioned-dirs -q vendor >/dev/null)
+# Test data of vendored crates that no build reads and that Debian does
+# not count as free: ldap3's test LDAP server quotes the RFC schemas.
+# Dropped along with their lines in the crate's checksum file.
+for d in "$src"/vendor/ldap3-*/data; do
+    [ -d "$d" ] || continue
+    rm -r "$d"
+    python3 -I - "${d%/data}/.cargo-checksum.json" <<'EOF'
+import json, sys
+p = sys.argv[1]
+with open(p) as f:
+    c = json.load(f)
+c["files"] = {k: v for k, v in c["files"].items() if not k.startswith("data/")}
+with open(p, "w") as f:
+    json.dump(c, f, sort_keys=True, separators=(",", ":"))
+EOF
+done
 sed -i "1s/^pkgpod ([^)]*)/pkgpod ($dv-1)/" "$src/debian/changelog"
 sed -i "s/^  \* Development build.*/  * Built from $(git -C "$top" rev-parse --short HEAD)./" "$src/debian/changelog"
 
