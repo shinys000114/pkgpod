@@ -1241,8 +1241,8 @@ on `*` by server admins); a team admin reads what the team reaches with
 `pkgpod team show <team>`. The last admin of a team is taken away (out,
 or made a member) by a server admin only. A team admin changes the team
 with a password, a console session or a token of role admin naming no
-repository (`pkgpod login -u <user> --admin`); the write token `pkgpod
-login` makes changes no team. Every change of a team's members is in the
+repository (`pkgpod login -u <user> --admin`); the write token of a
+plain `pkgpod login -u` changes no team. Every change of a team's members is in the
 server's audit log (`team member`).
 
 ```sh
@@ -2168,8 +2168,8 @@ recovery code); with `--password-stdin` the code comes from
 `PKGPOD_OTP`. The token is named `cli <host name>`. Without `-u`,
 `login` asks for a token made in the console (My account, Tokens),
 checks it with the server and saves it; `--device` has someone signed
-in to the console approve a code instead, and `--destroy` (with `-u`)
-makes a login token that may delete for good, for a day ([The pkgpod
+in to the console approve a code instead, and `--destroy` (with `-u`
+and `--admin`) makes a login token that may delete for good, for a day ([The pkgpod
 command](sign-in.md#the-pkgpod-command)).
 `pkgpod status` shows the server's version and who you are.
 `pkgpod doctor` says what is wrong between you and the server (it

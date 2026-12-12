@@ -39,8 +39,9 @@ to package clients' addresses. An account that signs in in two steps
 or at a directory is refused there: its programs use tokens.
 
 Change yours under My account, Password (Current, New, Again), or with
-`pkgpod user passwd`. Your other console sessions end; your tokens keep
-working unless you tick "Delete my tokens too" (`--revoke-tokens`). A
+`pkgpod user passwd`. Your console sessions end, this one too (log in
+again); your tokens keep working unless you tick "Delete my tokens too"
+(`--revoke-tokens`). A
 server admin sets someone's password from People (Reset…, `pkgpod user
 set <user> --password`): that logs them out everywhere and deletes
 their tokens, as for a password that may have leaked, unless
@@ -142,8 +143,8 @@ gives what the browser's `navigator.credentials.create()` takes, and
 registers the key it made; `PATCH /api/v1/me/keys/<id> {name}` renames
 one. `DELETE /api/v1/me/totp`, `DELETE /api/v1/me/keys/<id>` and `POST
 /api/v1/me/recovery-codes` each take a current step: an app's or a
-recovery `code`, or a security key's answer ([The
-API](README.md#the-api) describes the fields). The first second step
+recovery `code`, or a security key's answer (`GET
+/api/v1/openapi.json` describes the fields). The first second step
 makes the recovery codes.
 
 ## Linked accounts

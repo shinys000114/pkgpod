@@ -414,10 +414,11 @@ repository itself.
   everyone for 15 minutes (see Security notes). The management
   listener's limit per client address ([Requests at
   once](#requests-at-once)) takes the same address, and is off without
-  it, and so are the addresses tokens and sessions are said to be last
-  used from (without it, the proxy's). The console's Server, Sign-in,
-  Reverse proxies sets it, and says which address the page came
-  through and whom pkgpod takes you for: look there after a change.
+  it. Tokens and sessions keep the client's address as where they were
+  last used from; without the setting, they keep none. The console's
+  Server, Sign-in, Reverse proxies sets it, and says which address the
+  page came through and whom pkgpod takes you for: look there after a
+  change.
 - Pass the path unchanged (no prefix stripped), and the whole host when
   OCI, Terraform or badges are used: those are at the host's root.
 - A cache in the proxy (nginx's `proxy_cache`, a CDN) keeps what each
@@ -566,7 +567,7 @@ own. With Cloudflare:
   	}
   }
 
-  pkg.example.org {
+  pkgpod.example.org {
   	reverse_proxy 127.0.0.1:8090 {
   		header_up X-Forwarded-For {client_ip}
   	}
@@ -867,8 +868,9 @@ Signed in, a server admin does the same for others: People (Turn
 off…, Reset…, Log out everywhere), `pkgpod user reset-2fa <user>`,
 `pkgpod user set <user> --password`, and `DELETE
 /api/v1/users/<user>/locks`. When a sign-in service or a directory is
-down, its people cannot sign in through it: a server admin gives them
-a password meanwhile.
+down, its people cannot sign in through it. A server admin may give one
+a password here; a directory's user then signs in with it, without the
+directory, from then on.
 
 ## Fetches from elsewhere
 
@@ -2906,7 +2908,7 @@ pkgpod admin unlock <user>` lifts it at once, the running server
 too.
 
 **A server admin's command says `server admins only` (403).** The token
-a plain `pkgpod login` saves writes at most, a server admin's too, and
+a plain `pkgpod login -u` saves writes at most, a server admin's too, and
 so does a repository admin's for its settings and grants: log in with
 `pkgpod login -u <user> --admin`. A token from before a move to new data
 is refused (401) when the dump was made without `--tokens` (`admin
