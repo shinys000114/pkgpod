@@ -210,14 +210,14 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/users/{user}/two-step", Change),
     ("GET", "/api/v1/settings/two-factor-preview", Read),
     // Lane b (P10b): sign-in integrations and their group rules. A
-    // removal takes its linked accounts and the team members its rules
-    // added: each links again, its rules add them again at the next
-    // sign-in.
+    // removal takes its linked accounts (a user left with no password
+    // and no other one cannot sign in, and adding it again does not
+    // give the account back) and the team members its rules added.
     ("GET", "/api/v1/signin", Read),
     ("POST", "/api/v1/signin", Change),
     ("GET", "/api/v1/signin/{name}", Read),
     ("PATCH", "/api/v1/signin/{name}", Change),
-    ("DELETE", "/api/v1/signin/{name}", Change),
+    ("DELETE", "/api/v1/signin/{name}", Destroy),
     ("GET", "/api/v1/signin/{name}/groups", Read),
     ("PUT", "/api/v1/signin/{name}/groups", Change),
     // Lane b (P10b): linked accounts; an unlinked account links again.

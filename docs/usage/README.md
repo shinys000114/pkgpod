@@ -1577,31 +1577,34 @@ a token.
 ### What cannot be undone
 
 Deleting a repository, a user, a team or a key, deleting a file's
-version, rejecting a held upload, and a change that loses something
-(fewer `keep_versions` or `keep_days`, a mirror's versions turned off,
-a `file_history` rule that keeps fewer, fewer `audit_days`,
-`jobs_days` or `downloads_days`, a key replaced, a quota that starts
-refusing uploads the repository already holds too much for) are asked
-for first. The API answers 428, code `confirm_required`, with what
-would be lost (`loss`: its `names`, and what each kind counts) and an
-id (`confirm`); the same call with `?confirm=<id>`, by the same caller
-within 10 minutes, does it, once. The CLI shows what goes and asks;
-`-y` does it without asking (no terminal and no `-y`: nothing is
-done). The console's dialog lists what goes under the button that
-does it.
+version, rejecting a held upload, removing a sign-in integration that
+has linked accounts or team members its rules added (a user left with no
+password and no other linked account can no longer sign in, and adding
+it again does not link them back), and a change that loses something
+(fewer `keep_versions` or `keep_days`, a mirror's versions turned off, a
+`file_history` rule that keeps fewer, fewer `audit_days`, `jobs_days` or
+`downloads_days`, a key replaced, a quota that starts refusing uploads
+the repository already holds too much for) are asked for first. The API
+answers 428, code `confirm_required`, with what would be lost (`loss`:
+its `names`, and what each kind counts) and an id (`confirm`); the same
+call with `?confirm=<id>`, by the same caller within 10 minutes, does
+it, once. The CLI shows what goes and asks; `-y` does it without asking
+(no terminal and no `-y`: nothing is done). The console's dialog lists
+what goes under the button that does it.
 
-Who may: to a repository (deleting it or a file's version, rejecting
-a held upload, keeping fewer versions), a server admin, or one whose
-admin grant on it may destroy. An admin grant may, unless given with
-`pkgpod grant set REPO user:NAME admin --no-destroy` (`destroy: false`
-on the API); `pkgpod grant list` shows `admin (no destroy)`. One who
-may not destroy there gives admin grants without it. Deleting a file's
-version is its admins' now, no longer its writers'. The server's own
-(users, teams, keys, days of records) keep their callers. Through a
-token, only one made to destroy: `pkgpod login --destroy` (a login
-token for a day) or `pkgpod token create --destroy`; the console's
-session may. Refused: 403, code `destroy_required`, before anything is
-said of what would be lost.
+Who may: to a repository (deleting it or a file's version, rejecting a
+held upload, keeping fewer versions), a server admin, or one whose admin
+grant on it may destroy. An admin grant may, unless given with `pkgpod
+grant set REPO user:NAME admin --no-destroy` (`destroy: false` on the
+API); `pkgpod grant list` shows `admin (no destroy)`. One who may not
+destroy there is refused an admin grant that may (403
+`destroy_required`), and gives one with `--no-destroy`. Deleting a
+file's version is its admins' now, no longer its writers'. The server's
+own (users, teams, keys, days of records) keep their callers. Through a
+token, only one made to destroy: `pkgpod login --destroy` (a login token
+for a day) or `pkgpod token create --destroy`; the console's session
+may. Refused: 403, code `destroy_required`, before anything is said of
+what would be lost.
 
 ## Trusted publishing (CI)
 

@@ -4,13 +4,13 @@
 //! rules ([`crate::sso::store`]).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
-use crate::Result;
 use crate::sso::store::{self, Integration};
+use crate::{App, Result};
 
 /// `i` as answered, with `warnings` when there are any.
 fn answer(app: &crate::App, i: &Integration, warnings: Vec<String>) -> Result<Value> {
@@ -78,14 +78,94 @@ pub(crate) async fn signin_patch(
     Ok(Json(v))
 }
 
+/// Removing an integration unlinks its accounts (a user with no
+/// password and no other linked account can no longer sign in, and
+/// adding the integration again does not give the account back) and
+/// takes the team places its rules gave: asked first
+/// ([`crate::destroy`]) where it has any.
 pub(crate) async fn signin_delete(
     State(app): St,
     Who(c): Who,
     Path(name): Path<String>,
+    Query(q): Query<crate::destroy::ConfirmQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    blocking(&app, move |app| store::remove(app, c.name(), &name)).await?;
+    blocking(&app, move |app| {
+        let call = crate::destroy::call("DELETE", &format!("/api/v1/signin/{name}"), &Value::Null);
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.id(),
+            || signin_loss(app, &name),
+            || crate::destroy::may_server(&c),
+        )?;
+        store::remove(app, c.name(), &name)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What removing integration `name` loses: its linked accounts (and the
+/// users they leave with no way to sign in), and the team places its
+/// group rules gave. None where it has neither.
+fn signin_loss(app: &App, name: &str) -> Result<Option<(String, Value)>> {
+    let i = store::named(&app.db, name)?;
+    let (linked, stranded, places) = app.db.read(|c| {
+        let strings = |q: &str| -> rusqlite::Result<Vec<String>> {
+            c.prepare(q)?.query_map([i.id], |r| r.get(0))?.collect()
+        };
+        Ok::<_, rusqlite::Error>((
+            strings(
+                "SELECT u.name FROM identities x JOIN users u ON u.id = x.user
+                 WHERE x.idp = ?1 ORDER BY u.name",
+            )?,
+            strings(
+                "SELECT u.name FROM identities x JOIN users u ON u.id = x.user
+                 WHERE x.idp = ?1 AND u.password IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM identities y WHERE y.user = u.id AND y.idp != ?1)
+                 ORDER BY u.name",
+            )?,
+            strings(
+                "SELECT u.name || ' in team ' || t.name FROM team_members m
+                 JOIN users u ON u.id = m.user JOIN teams t ON t.id = m.team
+                 WHERE m.source = ?1 ORDER BY t.name, u.name",
+            )?,
+        ))
+    })?;
+    if linked.is_empty() && places.is_empty() {
+        return Ok(None);
+    }
+    let count = crate::destroy::count;
+    let mut said = format!(
+        "Removing sign-in integration {name} unlinks {}",
+        count(linked.len() as u64, "account", "accounts")
+    );
+    if !stranded.is_empty() {
+        said.push_str(&format!(
+            " ({} can no longer sign in)",
+            count(stranded.len() as u64, "user", "users")
+        ));
+    }
+    said.push_str(&format!(
+        " and takes away {} its group rules gave.",
+        count(places.len() as u64, "team place", "team places")
+    ));
+    let mut names: Vec<String> = linked
+        .iter()
+        .map(|u| {
+            if stranded.contains(u) {
+                format!("{u}'s linked account ({u} can no longer sign in)")
+            } else {
+                format!("{u}'s linked account")
+            }
+        })
+        .collect();
+    names.extend(places.iter().cloned());
+    Ok(Some((
+        said,
+        json!({"linked": linked, "stranded": stranded, "teams": places, "names": names}),
+    )))
 }
 
 pub(crate) async fn signin_groups(

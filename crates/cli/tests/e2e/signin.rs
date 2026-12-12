@@ -254,7 +254,7 @@ fn signin_integrations_through_the_cli() {
     let out = s.cli(&["signin", "groups", "corp", "--clear"]).unwrap();
     assert!(out.contains("no group rules"), "{out}");
 
-    s.cli(&["signin", "rm", "dir"]).unwrap();
+    s.cli(&["signin", "rm", "dir", "-y"]).unwrap();
     let e = s.cli(&["signin", "show", "dir"]).unwrap_err();
     assert!(e.contains("no sign-in integration dir"), "{e}");
 }

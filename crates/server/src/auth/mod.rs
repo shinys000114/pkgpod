@@ -2173,14 +2173,21 @@ impl Auth {
     pub fn grant(&self, repo: &str, subject: &str, role: Role) -> Result<()> {
         let (u, t) = self.subject_ids(subject)?;
         self.db.write(|tx| {
+        self.grant_with(repo, subject, role, true)
+    }
+
+    /// [`Auth::grant`], an admin grant that may destroy or not (other
+    /// roles never do), in the same write.
+    pub fn grant_with(&self, repo: &str, subject: &str, role: Role, destroy: bool) -> Result<()> {
             let id = grant_repo(tx, repo)?;
+        let destroy = role == Role::Admin && destroy;
             tx.execute(
                 "DELETE FROM grants WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
                 params![id, u, t],
             )?;
             tx.execute(
-                "INSERT INTO grants (repo, user, team, role) VALUES (?1, ?2, ?3, ?4)",
-                params![id, u, t, role.as_str()],
+                "INSERT INTO grants (repo, user, team, role, destroy) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, u, t, role.as_str(), destroy],
             )?;
             Ok::<_, Error>(())
         })

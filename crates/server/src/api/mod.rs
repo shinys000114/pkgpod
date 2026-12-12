@@ -3280,19 +3280,25 @@ pub(crate) async fn grant(
             app.repo_for(&c, &repo, Role::Admin)?;
         }
         let role = Role::parse(&req.role)?;
-        // Lane d (P10b): an admin grant may destroy where its maker may
-        // (asked for by one who may not: refused).
+        // An admin grant may destroy (unless destroy: false), and only
+        // one who may destroy there gives that: one who may not is
+        // refused, never given a grant quietly without it.
         let may = match repo.as_str() {
             "*" => c.is_admin() && crate::destroy::may_server(&c).is_ok(),
             r => app.auth.may_destroy(&c, r),
         };
-        if role == Role::Admin && req.destroy == Some(true) && !may {
+        let destroy = role == Role::Admin && req.destroy != Some(false);
+        if destroy && !may {
             let r = (repo != "*").then_some(repo.as_str());
-            return Err(crate::destroy::refused(&c, r));
+            return Err(match (req.destroy, crate::destroy::refused(&c, r)) {
+                (None, Error::DestroyRequired(why)) => Error::DestroyRequired(format!(
+                    "an admin grant may do what cannot be undone, and {why}; or give it \
+                     without that (pkgpod grant set ... --no-destroy, destroy: false)"
+                )),
+                (_, e) => e,
+            });
         }
-        let destroy = role == Role::Admin && req.destroy.unwrap_or(true) && may;
-        app.auth.grant(&repo, &req.subject, role)?;
-        crate::destroy::set_grant_destroys(app, &repo, &req.subject, destroy)?;
+        app.auth.grant_with(&repo, &req.subject, role, destroy)?;
         let without = if role == Role::Admin && !destroy {
             " (may not destroy)"
         } else {

@@ -1557,7 +1557,12 @@ pub(crate) async fn revoke(
         .unwrap_or_default()
         .into_iter()
         .find(|g| g.subject == subject)
-        .map(|g| g.role.as_str().to_string());
+        .map(|g| {
+            // Undo gives it back as it was, destroy or not.
+            let destroy = g.role == Role::Admin
+                && crate::destroy::grant_destroys(&app, &repo, &subject).unwrap_or(true);
+            (g.role.as_str().to_string(), destroy)
+        });
     match api::revoke(
         State(app.clone()),
         v.who(),
@@ -1570,11 +1575,11 @@ pub(crate) async fn revoke(
             let name = subject.split_once(':').map_or(subject.as_str(), |(_, n)| n);
             let text = format!("Removed {name}.");
             let toast = match had {
-                Some(role) => json!({
+                Some((role, destroy)) => json!({
                     "text": text,
                     "label": "Undo",
                     "post": format!("/c/r/{}/grants", crate::serving::percent_encode(&repo)),
-                    "values": {"subject": subject, "role": role},
+                    "values": {"subject": subject, "role": role, "destroy": destroy.to_string()},
                 }),
                 None => json!(text),
             };

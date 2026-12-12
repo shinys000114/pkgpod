@@ -206,23 +206,6 @@ pub fn grant_destroys(app: &App, repo: &str, subject: &str) -> Result<bool> {
     })? != 0)
 }
 
-/// Lane d (P10b): makes grant `subject` on `repo` (as [`grant_destroys`]
-/// names it) destroy or not.
-pub fn set_grant_destroys(app: &App, repo: &str, subject: &str, destroy: bool) -> Result<()> {
-    let (kind, name) = subject.split_once(':').unwrap_or(("", subject));
-    app.db.write(|tx| {
-        tx.execute(
-            "UPDATE grants SET destroy = ?4
-             WHERE (CASE WHEN ?1 = '*' THEN repo IS NULL
-                    ELSE repo = (SELECT id FROM repos WHERE name = ?1) END)
-               AND ((?2 = 'user' AND user = (SELECT id FROM users WHERE name = ?3))
-                 OR (?2 = 'team' AND team = (SELECT id FROM teams WHERE name = ?3)))",
-            rusqlite::params![repo, kind, name, destroy],
-        )
-    })?;
-    Ok(())
-}
-
 /// `n` things in words: "1 version", "3 versions".
 pub fn count(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })

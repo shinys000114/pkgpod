@@ -63,8 +63,12 @@ pub enum SigninCmd {
         enabled: Option<bool>,
     },
     /// Remove an integration: its users' linked accounts go, and the
-    /// team members its group rules added.
-    Rm { name: String },
+    /// team members its group rules added (shown and asked first).
+    Rm {
+        name: String,
+        #[command(flatten)]
+        yes: super::Yes,
+    },
     /// An integration's group rules; with --set, those in place of all
     /// it had.
     ///
@@ -352,8 +356,16 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             let v = c.send(Method::PATCH, &at(&name), &body)?;
             x.print(&v, show);
         }
-        SigninCmd::Rm { name } => {
-            c.send(Method::DELETE, &at(&name), &Value::Null)?;
+        SigninCmd::Rm { name, yes } => {
+            crate::confirm::send(
+                c,
+                Method::DELETE,
+                &at(&name),
+                &Value::Null,
+                yes.yes,
+                &format!("Remove sign-in integration {name}?"),
+                "not removed",
+            )?;
             if !x.json {
                 println!("sign-in integration {name} removed");
             }
