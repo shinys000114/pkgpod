@@ -668,8 +668,14 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     let again = json!({"subject": "user:alice", "role": "admin", "destroy": true});
     let (st, v, _) = call(&s, M::PUT, grants, alice, again);
     assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    // Left unsaid, an admin grant may destroy: refused too, never
+    // given quietly without it; said, given so.
     let plain = json!({"subject": "user:alice", "role": "admin"});
     let (st, v, _) = call(&s, M::PUT, grants, alice, plain);
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("--no-destroy"), "{v}");
+    let without = json!({"subject": "user:alice", "role": "admin", "destroy": false});
+    let (st, v, _) = call(&s, M::PUT, grants, alice, without);
     assert_eq!(st, 204, "{v}");
     assert!(cli_ok(&s, "grant list storage").contains("admin (no destroy)"));
     // Given by the admin, it may: asked, then done.

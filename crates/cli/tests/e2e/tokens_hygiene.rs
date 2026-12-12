@@ -177,7 +177,9 @@ fn tokens_destroy_is_asked_for_and_kept() {
     let s = Server::start();
     s.add_repo("hello files");
     s.add_user("dev", &[("hello", "admin")]);
-    // The admin's token, made without it, makes none with it.
+    // The admin's token, made without it, makes none with it (the
+    // harness gives login tokens destroy: taken back here).
+    sql(&s, "UPDATE tokens SET destroy = 0 WHERE kind = 'login'");
     let e = s.try_pkgpod("token create d --destroy").unwrap_err();
     assert!(e.contains("pkgpod login --destroy"), "{e}");
     // dev logs in with it (elsewhere: the admin's login stays).
