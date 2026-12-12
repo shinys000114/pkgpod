@@ -31,6 +31,7 @@ pub(crate) mod places;
 pub(crate) mod repo_tokens;
 pub(crate) mod rotation;
 pub mod secrets;
+pub(crate) mod sessions;
 pub(crate) mod share;
 pub(crate) mod states;
 pub(crate) mod storages;
@@ -1076,6 +1077,25 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/me/keys/{id}",
             axum::routing::patch(two_step::key_rename).delete(two_step::key_delete),
+        )
+        // Lane a (P10b): one's sessions; a server admin's resets; who a
+        // two_factor value would ask.
+        .route(
+            "/api/v1/me/sessions",
+            get(sessions::my_sessions).delete(sessions::my_sessions_end),
+        )
+        .route("/api/v1/me/sessions/{id}", delete(sessions::my_session_end))
+        .route(
+            "/api/v1/users/{user}/sessions",
+            delete(sessions::user_sessions_end),
+        )
+        .route(
+            "/api/v1/users/{user}/two-step",
+            delete(two_step::user_two_step_reset),
+        )
+        .route(
+            "/api/v1/settings/two-factor-preview",
+            get(two_step::two_factor_preview),
         )
 }
 
@@ -3244,7 +3264,7 @@ pub(crate) struct UserPatch {
     #[serde(default)]
     pub(crate) disabled: Option<bool>,
     /// With a password: keep the user's tokens (left out, they are
-    /// deleted, as for a password reset by `pkgpod admin password`).
+    /// deleted, as for a password reset by `pkgpod admin reset-password`).
     #[serde(default)]
     pub(crate) keep_tokens: bool,
 }

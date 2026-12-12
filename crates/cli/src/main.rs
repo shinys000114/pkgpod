@@ -11,6 +11,8 @@ mod cmd;
 mod doctor;
 mod settings;
 mod term;
+// Lane a (P10b): who two_factor would ask, for `settings set`.
+mod two_factor;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -714,10 +716,11 @@ pub(crate) struct DoctorArgs {
 
 #[derive(Subcommand)]
 enum AdminCmd {
-    /// Set a user's password (creating the user as an admin if missing).
-    /// Its console sessions end, and its tokens are deleted unless
-    /// --keep-tokens.
-    Password {
+    /// Set a user's password (creating the user as an admin if missing)
+    /// and lift its login locks. Its console sessions end, and its
+    /// tokens are deleted unless --keep-tokens. Audited, its actor
+    /// `host`.
+    ResetPassword {
         user: String,
         /// Read the password from stdin.
         #[arg(long)]
@@ -728,8 +731,15 @@ enum AdminCmd {
     },
     /// Lift a user's login locks (from every address) and clear its
     /// counts of failed logins: more than ten wrong passwords in a row
-    /// lock its password logins for 15 minutes.
+    /// lock its password logins for 15 minutes. Audited, its actor
+    /// `host`.
     Unlock { user: String },
+    /// Turn off a user's two-step sign-in (its authenticator app,
+    /// security keys and recovery codes), whatever the server's
+    /// `two_factor` says: for one who lost them, a server admin's
+    /// included. Audited, its actor `host`.
+    #[command(name = "reset-2fa")]
+    Reset2fa { user: String },
     /// Make a token for a user there is, the server running or not, for
     /// an operator who has the host but not the user's password (after
     /// an import): printed once on stdout, made as the API makes the
@@ -1032,7 +1042,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             .map_err(|e| client::CliError::other(format!("reading the storages' marks: {e}")))?;
     }
     match cmd {
-        AdminCmd::Password {
+        AdminCmd::ResetPassword {
             user,
             password_stdin,
             keep_tokens,
@@ -1048,15 +1058,40 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                     .auth
                     .set_password(&user, &pw, !keep_tokens)
                     .map_err(err)?;
-                if keep_tokens {
-                    println!("password of {user} changed; its tokens kept");
+                let locks = app.auth.unlock(&user).map_err(err)?;
+                let said = if keep_tokens {
+                    "its tokens kept".to_string()
                 } else {
-                    println!("password of {user} changed; {n} token(s) of it deleted");
-                }
+                    format!("{n} token(s) of it deleted")
+                };
+                app.auth.audit(
+                    "host",
+                    "password",
+                    &user,
+                    &format!("reset on the server's machine; {said}; {locks} lock(s) lifted"),
+                );
+                println!("password of {user} changed; {said}; {locks} lock(s) lifted");
             } else {
                 app.auth.create_user(&user, &pw, true).map_err(err)?;
+                app.auth.audit(
+                    "host",
+                    "user create",
+                    &user,
+                    "admin, on the server's machine",
+                );
                 println!("admin {user} created");
             }
+        }
+        AdminCmd::Reset2fa { user } => {
+            let u = app.auth.user(&user).map_err(err)?;
+            let said = app.auth.reset_two_step(u.id).map_err(err)?.said();
+            app.auth.audit(
+                "host",
+                "two-step reset",
+                &user,
+                &format!("{said}; on the server's machine"),
+            );
+            println!("two-step sign-in of {user} turned off: {said}");
         }
         AdminCmd::Token {
             user,
@@ -1083,6 +1118,12 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
         }
         AdminCmd::Unlock { user } => {
             let n = app.auth.unlock(&user).map_err(err)?;
+            app.auth.audit(
+                "host",
+                "login unlock",
+                &user,
+                &format!("{n} lock(s), on the server's machine"),
+            );
             match n {
                 0 => println!("{user} was not locked; its count of failed logins is cleared"),
                 1 => println!("{user} unlocked (1 lock lifted)"),

@@ -1652,7 +1652,7 @@ fn tokens_login_tokens_last_90_days() {
 
 /// A password its user changes keeps the user's tokens unless asked
 /// (`revoke_tokens`, `user passwd --revoke-tokens`); one a server admin
-/// sets (`user set --password`, `pkgpod admin password`) deletes them
+/// sets (`user set --password`, `pkgpod admin reset-password`) deletes them
 /// unless --keep-tokens. The user's console sessions end either way.
 #[test]
 fn tokens_a_password_change_keeps_or_revokes_them() {
@@ -1693,12 +1693,12 @@ fn tokens_a_password_change_keeps_or_revokes_them() {
     assert!(!tokens_work(&s, &t3));
     let e = cli_fails(&s, "user set dev --admin false --keep-tokens");
     assert!(e.contains("--keep-tokens goes with"), "{e}");
-    // pkgpod admin password, on the database: deleted unless kept.
+    // pkgpod admin reset-password, on the database: deleted unless kept.
     let t4 = token_of(&s, "dev", "dev-password-5");
     let cfg = s.dir.path().join("pkgpod.toml");
     let cfg = cfg.to_str().unwrap();
     let admin = |args: &[&str], pw: &str| {
-        let mut a = vec!["admin", "-c", cfg, "password", "dev"];
+        let mut a = vec!["admin", "-c", cfg, "reset-password", "dev"];
         a.extend_from_slice(args);
         tokens_cli(&s, "admin", &a, &[], pw).unwrap()
     };

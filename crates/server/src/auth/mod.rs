@@ -22,6 +22,7 @@ pub mod oidc;
 pub mod repo_token;
 pub mod rsa_key;
 pub mod seal;
+pub mod sessions;
 pub mod steps;
 pub mod usign_key;
 
@@ -539,6 +540,10 @@ pub struct Auth {
     /// past the last step taken: the step it matched
     /// ([`steps::TotpCheck`]).
     pub totp_check: steps::TotpCheck,
+    /// The file the first admin's password was written to
+    /// ([`Auth::bootstrap`]): deleted once that password changes, by
+    /// whatever way ([`Auth::set_password`]).
+    pub admin_file: Option<std::path::PathBuf>,
 }
 
 /// What is left to do after a right password ([`Auth::sign_in`]).
@@ -730,6 +735,7 @@ impl Auth {
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
             totp_check: crate::mfa::totp::verify,
+            admin_file: None,
         }
     }
 
@@ -777,6 +783,7 @@ impl Auth {
     /// when `drop_tokens` says, at once. Returns how many tokens went.
     pub fn set_password(&self, name: &str, password: &str, drop_tokens: bool) -> Result<usize> {
         let hash = hash_password(password)?;
+        let first_admin = self.first_admin_file(name, password);
         let dropped = self.db.write(|tx| {
             let Some(id) = tx
                 .query_row("SELECT id FROM users WHERE name = ?1", [name], |r| {
@@ -798,7 +805,35 @@ impl Auth {
             };
             Ok::<_, rusqlite::Error>(Some(n))
         })?;
-        dropped.ok_or_else(|| Error::NotFound(format!("no user {name}")))
+        let dropped = dropped.ok_or_else(|| Error::NotFound(format!("no user {name}")))?;
+        if let Some(f) = first_admin {
+            match std::fs::remove_file(&f) {
+                Ok(()) => tracing::info!("{}: the first admin's password changed", f.display()),
+                Err(e) => tracing::warn!("{}: {e}", f.display()),
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// The file of the first admin's password ([`Auth::admin_file`]),
+    /// if it is there and holds the password `name` signs in with now,
+    /// not `new`.
+    fn first_admin_file(&self, name: &str, new: &str) -> Option<std::path::PathBuf> {
+        let f = self.admin_file.as_ref()?;
+        let pw = std::fs::read_to_string(f).ok()?;
+        if pw.trim() == new {
+            return None;
+        }
+        let hash: Option<String> = self
+            .db
+            .read(|c| {
+                c.query_row("SELECT password FROM users WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })
+                .optional()
+            })
+            .ok()??;
+        verify_password(pw.trim(), &hash?).then(|| f.clone())
     }
 
     /// Changes the admin and disabled flags; the last enabled admin stays.

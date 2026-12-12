@@ -691,3 +691,287 @@ fn two_step_security_keys_register_and_sign_in() {
         ["security key Red key"]
     );
 }
+
+/// `pkgpod admin <args>` on `s`'s data with `stdin`: (ok, output).
+fn admin_in(s: &Server, args: &[&str], stdin: &str) -> (bool, String) {
+    use std::io::Write;
+    let mut ch = std::process::Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+        .arg("admin")
+        .arg("-c")
+        .arg(s.dir.path().join("pkgpod.toml"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = ch
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{stdin}\n").as_bytes());
+    let o = ch.wait_with_output().unwrap();
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    (o.status.success(), out)
+}
+
+/// A server admin's resets: who `two_factor` would ask (the preview);
+/// a user's two-step sign-in turned off through the API (`pkgpod user
+/// reset-2fa`) and on the server's machine (`pkgpod admin reset-2fa`,
+/// a server admin's own whatever the policy), audited.
+#[test]
+fn two_step_an_admin_resets_it_and_previews_the_policy() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    s.add_user("ops", &[]);
+    let preview = |value: &str| {
+        let (st, v, _) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/settings/two-factor-preview?value={value}"),
+            As::User("admin", &admin_password(&s)),
+            Value::Null,
+        );
+        assert_eq!(st, 200, "{v}");
+        let mut names: Vec<String> = v["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u.as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let dev = Session::of(&s, "dev", "dev-password");
+    dev.turn_on_app();
+    assert_eq!(preview("everyone"), ["admin", "ops"]);
+    assert_eq!(preview("admins"), ["admin"]);
+    assert!(preview("off").is_empty());
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/settings/two-factor-preview?value=some",
+        As::User("admin", &admin_password(&s)),
+        Value::Null,
+    );
+    assert_eq!((st, &v["field"]), (400, &json!("value")), "{v}");
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/settings/two-factor-preview?value=admins",
+        As::User("ops", "ops-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 403, "server admins only");
+
+    // Through the API, by a server admin.
+    let out = s.pkgpod("user reset-2fa dev");
+    assert!(
+        out.contains("the authenticator app, 10 recovery codes"),
+        "{out}"
+    );
+    let (st, v) = login(&s, json!({"user": "dev", "password": "dev-password"}));
+    assert_eq!(st, 201, "the password alone again: {v}");
+    let audited = audited_rows(&s, "dev", "two-step reset");
+    assert_eq!(audited, ["the authenticator app, 10 recovery codes"]);
+    let (st, _, _) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/users/ops/two-step",
+        As::User("dev", "dev-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 403, "server admins only");
+
+    // On the server's machine, whatever the policy: the admin's own.
+    let me = Session::of(&s, "admin", &admin_password(&s));
+    me.turn_on_app();
+    s.pkgpod("settings --two-factor admins");
+    let (ok, out) = s.admin(&["reset-2fa", "admin"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("the authenticator app"), "{out}");
+    let pw = admin_password(&s);
+    let (st, v) = login(&s, json!({"user": "admin", "password": pw}));
+    assert_eq!(
+        (st, &v["code"]),
+        (403, &json!("second_factor_setup")),
+        "{v}"
+    );
+    s.pkgpod("settings --two-factor off");
+    let audited = audited_rows(&s, "admin", "two-step reset");
+    assert_eq!(
+        audited,
+        ["the authenticator app, 10 recovery codes; on the server's machine"]
+    );
+    let (ok, out) = s.admin(&["reset-2fa", "nobody"]);
+    assert!(!ok, "{out}");
+}
+
+/// The first admin's password file goes when that password changes,
+/// not when another user's does; `pkgpod admin reset-password` lifts
+/// the user's locks and is audited, as `admin unlock` is.
+#[test]
+fn two_step_the_first_admin_s_file_goes_with_its_password() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    let file = s.dir.path().join("data/admin-password");
+    let pw = admin_password(&s);
+    // Another user's password: the file stays.
+    let (ok, out) = admin_in(
+        &s,
+        &["reset-password", "dev", "--password-stdin"],
+        "dev-password-2",
+    );
+    assert!(ok, "{out}");
+    assert!(file.exists());
+    let audited = audited_rows(&s, "dev", "password");
+    assert!(
+        audited[0].starts_with("reset on the server's machine"),
+        "{audited:?}"
+    );
+    // Locked by wrong passwords, lifted by the reset. At once: the
+    // answers after the second wait, each its own time; one the server
+    // was too busy for (503) is sent again.
+    let wrong = || {
+        for _ in 0..10 {
+            let (st, _, _) = call(
+                &s,
+                Method::GET,
+                "/api/v1/me",
+                As::User("dev", "not-the-password"),
+                Value::Null,
+            );
+            if st != 503 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..11 {
+            sc.spawn(wrong);
+        }
+    });
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/me",
+        As::User("dev", "dev-password-2"),
+        Value::Null,
+    );
+    assert_eq!(st, 429, "locked");
+    let (ok, out) = admin_in(
+        &s,
+        &["reset-password", "dev", "--password-stdin"],
+        "dev-password-3",
+    );
+    assert!(ok && out.contains("1 lock(s) lifted"), "{out}");
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/me",
+        As::User("dev", "dev-password-3"),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "unlocked");
+    let (ok, out) = s.admin(&["unlock", "dev"]);
+    assert!(ok, "{out}");
+    let audited = audited_rows(&s, "dev", "login unlock");
+    assert_eq!(audited, ["0 lock(s), on the server's machine"]);
+    // The first admin's, through the API: gone.
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/users/admin",
+        As::User("admin", &pw),
+        json!({"password": "admin-password-2"}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(!file.exists(), "the file went with the password");
+}
+
+/// One's console sessions: listed (the one asking marked), one ended by
+/// its id, all the others ended; a server admin ends all of a user's.
+#[test]
+fn two_step_sessions_are_listed_and_logged_out() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    let a = Session::of(&s, "dev", "dev-password");
+    let b = Session::of(&s, "dev", "dev-password");
+    let c = Session::of(&s, "dev", "dev-password");
+    let (st, v) = a.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 200, "{v}");
+    let all = v.as_array().unwrap();
+    assert_eq!(all.len(), 3, "{v}");
+    let mine: Vec<&Value> = all.iter().filter(|x| x["current"] == true).collect();
+    assert_eq!(mine.len(), 1, "{v}");
+    assert_eq!(
+        (&mine[0]["method"], &mine[0]["state"]),
+        (&json!("password"), &json!("full"))
+    );
+    assert!(!v.to_string().contains(&a.sid), "no cookie in the list");
+    // b's id, as b sees it.
+    let (_, bv) = b.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    let bid = bv
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["current"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = a.call(
+        Method::DELETE,
+        &format!("/api/v1/me/sessions/{bid}"),
+        Value::Null,
+    );
+    assert_eq!(st, 204);
+    let (st, _) = b.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 401, "b ended");
+    let (st, _) = a.call(
+        Method::DELETE,
+        &format!("/api/v1/me/sessions/{bid}"),
+        Value::Null,
+    );
+    assert_eq!(st, 404);
+    // Another's session is not one's own.
+    s.add_user("ops", &[]);
+    let o = Session::of(&s, "ops", "ops-password");
+    let (_, ov) = o.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    let oid = ov[0]["id"].as_str().unwrap().to_string();
+    let (st, _) = a.call(
+        Method::DELETE,
+        &format!("/api/v1/me/sessions/{oid}"),
+        Value::Null,
+    );
+    assert_eq!(st, 404);
+    // All but this one.
+    let (st, v) = a.call(Method::DELETE, "/api/v1/me/sessions", Value::Null);
+    assert_eq!((st, &v["ended"]), (200, &json!(1)), "{v}");
+    let (st, _) = c.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 401, "c ended");
+    let (st, _) = a.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 200, "this one stays");
+    assert!(!audited_rows(&s, "dev", "logout").is_empty());
+    // A server admin ends all of a user's.
+    let (st, v, _) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/users/dev/sessions",
+        As::User("admin", &admin_password(&s)),
+        Value::Null,
+    );
+    assert_eq!((st, &v["ended"]), (200, &json!(1)), "{v}");
+    let (st, _) = a.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 401);
+    let (st, _) = o.call(Method::GET, "/api/v1/me/sessions", Value::Null);
+    assert_eq!(st, 200, "another user's stays");
+}

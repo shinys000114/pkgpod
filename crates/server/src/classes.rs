@@ -203,6 +203,12 @@ pub const API: &[(&str, &str, Class)] = &[
     ("POST", "/api/v1/me/keys", Change),
     ("PATCH", "/api/v1/me/keys/{id}", Change),
     ("DELETE", "/api/v1/me/keys/{id}", Change),
+    ("GET", "/api/v1/me/sessions", Read),
+    ("DELETE", "/api/v1/me/sessions", Change),
+    ("DELETE", "/api/v1/me/sessions/{id}", Change),
+    ("DELETE", "/api/v1/users/{user}/sessions", Change),
+    ("DELETE", "/api/v1/users/{user}/two-step", Change),
+    ("GET", "/api/v1/settings/two-factor-preview", Read),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

@@ -530,3 +530,72 @@ pub(crate) async fn key_delete(
     })
     .await
 }
+
+// A server admin's: a user's two-step sign-in turned off (a lost phone
+// or key), and who a `two_factor` value would send to turn it on.
+
+pub(crate) async fn user_two_step_reset(
+    State(app): St,
+    super::Who(c): super::Who,
+    Path(user): Path<String>,
+) -> Result<Json<Value>> {
+    app.require_admin(&c)?;
+    blocking(&app, move |app| {
+        let u = app.auth.user(&user)?;
+        let r = app.auth.reset_two_step(u.id)?;
+        let said = r.said();
+        app.auth.audit(c.name(), "two-step reset", &user, &said);
+        Ok(Json(json!({
+            "user": user,
+            "app": r.app,
+            "keys": r.keys,
+            "recovery_codes": r.recovery_codes,
+            "said": said,
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewQ {
+    #[serde(default)]
+    value: String,
+}
+
+impl App {
+    /// The users `two_factor` set to `value` would ask to turn two-step
+    /// sign-in on: enabled, with a password, and no second step yet.
+    pub fn two_factor_preview(&self, value: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for u in self.auth.users()? {
+            if !u.disabled
+                && steps::policy_covers(Some(value), u.admin)
+                && self.auth.has_password(u.id)?
+                && !self.auth.two_step_on(u.id)?
+            {
+                out.push(u.name);
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) async fn two_factor_preview(
+    State(app): St,
+    super::Who(c): super::Who,
+    axum::extract::Query(q): axum::extract::Query<PreviewQ>,
+) -> Result<Json<Value>> {
+    app.require_admin(&c)?;
+    let value = q.value.trim().to_ascii_lowercase();
+    if !matches!(value.as_str(), "off" | "admins" | "everyone") {
+        return Err(Error::field(
+            "value",
+            "value is off, admins (server admins) or everyone",
+        ));
+    }
+    blocking(&app, move |app| {
+        let users = app.two_factor_preview(&value)?;
+        Ok(Json(json!({"value": value, "users": users})))
+    })
+    .await
+}

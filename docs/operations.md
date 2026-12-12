@@ -111,7 +111,8 @@ In `data_dir`:
 - `pkgpod.lock`: held by the server running on the data (its pid in
   it): a second `pkgpod serve` on the same data directory refuses to
   start;
-- `admin-password`: the first admin's password, on a new database;
+- `admin-password`: the first admin's password, on a new database,
+  until it changes;
 - `keys/`: the OpenPGP secret keys (mode 0700, files 0600);
 - `rsa/`: the server's RSA key (apk indexes) and usign key (ipk feeds),
   made on first use;
@@ -162,9 +163,12 @@ server it was saved for). `pkgpod login` saves the URL and a token in
 set): one that writes at most, or with `--admin` one of role admin,
 as an admin's commands need (a server admin's acts as one, a
 repository admin's changes its repositories' settings and grants);
-either lasts 90 days. `pkgpod admin password <user>` sets a password
-on the database and deletes the user's tokens unless `--keep-tokens`;
-`pkgpod admin unlock <user>` lifts its login locks (see Security notes).
+either lasts 90 days. `pkgpod admin reset-password <user>` sets a
+password on the database, lifts the user's login locks and deletes its
+tokens unless `--keep-tokens`; `pkgpod admin unlock <user>` lifts its
+login locks (see Security notes); `pkgpod admin reset-2fa <user>` turns
+off its two-step sign-in, whatever `two_factor` says. Each is audited,
+its actor `host`.
 
 `pkgpod admin token --user <user>` makes a token for a user there is,
 the server stopped or running, for whoever has the host but not the
@@ -248,14 +252,17 @@ also makes one serving listener, `default`, on `127.0.0.1:8080`.
 ```sh
 sudo cat /var/lib/pkgpod/admin-password | pkgpod login -u admin --admin --password-stdin
 pkgpod user passwd
-sudo rm /var/lib/pkgpod/admin-password
 ```
+
+The file goes away once that password changes, whichever way (the
+console, the API, the CLI, `pkgpod admin reset-password`).
 
 A forgotten password is set again on the server's machine (this makes
 the user, as a server admin, if it is not there):
 
 ```sh
-sudo -u pkgpod pkgpod admin password admin
+sudo -u pkgpod pkgpod admin reset-password admin
+sudo -u pkgpod pkgpod admin reset-2fa admin    # a lost authenticator app
 ```
 
 ## Listeners and addresses
@@ -2652,7 +2659,7 @@ password: `pkgpod admin token`).
   (`writes_under`). The prefix is kept with one `/` at its end
   (`storage:/monthly` is `storage:monthly/`).
 - A password change ends the user's console sessions; set by a server
-  admin (`pkgpod user set --password`, `pkgpod admin password`) it
+  admin (`pkgpod user set --password`, `pkgpod admin reset-password`) it
   deletes the user's tokens too unless `--keep-tokens`, changed by the
   user only when asked (`pkgpod user passwd --revoke-tokens`).
 

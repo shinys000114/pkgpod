@@ -2333,6 +2333,10 @@ fn schemas() -> Value {
         ("KeyAdd", lane_a_key_add()),
         ("KeyName", lane_a_key_name()),
         ("KeyAdded", lane_a_key_added()),
+        ("Session", lane_a_session()),
+        ("Ended", lane_a_ended()),
+        ("TwoStepReset", lane_a_reset()),
+        ("TwoFactorPreview", lane_a_preview()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2982,6 +2986,20 @@ fn ops() -> Vec<Op> {
             .reply(200, "The key.", sref("SecurityKey")),
         op("delete", "/api/v1/me/keys/{id}", "key_delete", "Remove one's own security key. With the last second step the recovery codes go too; refused (403) while the server's two_factor asks one of the user and nothing else is on.")
             .empty(204, "Removed."),
+        // Lane a (P10b): one's sessions; a server admin's resets; who a
+        // two_factor value would ask.
+        op("get", "/api/v1/me/sessions", "my_sessions", "One's console sessions not expired, the latest first, the one asking marked current (none, asked with a token).")
+            .reply(200, "The sessions.", array(sref("Session"))),
+        op("delete", "/api/v1/me/sessions", "my_sessions_end", "End one's console sessions but the one asking (asked with a token: all of them). Audited as a logout.")
+            .reply(200, "How many ended.", sref("Ended")),
+        op("delete", "/api/v1/me/sessions/{id}", "my_session_end", "End one of one's console sessions, by its id from GET /api/v1/me/sessions. Audited as a logout.")
+            .empty(204, "Ended."),
+        op("delete", "/api/v1/users/{user}/sessions", "user_sessions_end", "End every console session of a user (server admins). Audited as a logout.")
+            .reply(200, "How many ended.", sref("Ended")),
+        op("delete", "/api/v1/users/{user}/two-step", "user_two_step_reset", "Turn off a user's two-step sign-in (server admins): its authenticator app, security keys and recovery codes, whatever two_factor says. Audited. On the server's machine without the API: pkgpod admin reset-2fa.")
+            .reply(200, "What was turned off.", sref("TwoStepReset")),
+        op("get", "/api/v1/settings/two-factor-preview", "two_factor_preview", "The users two_factor set to ?value= (off, admins or everyone) would ask to turn two-step sign-in on before their password does anything else: enabled, with a password, without a second step (server admins).")
+            .reply(200, "Who.", sref("TwoFactorPreview")),
     ]
 }
 
@@ -3469,6 +3487,79 @@ fn lane_a_key_added() -> Value {
             ),
         ],
         &["key", "recovery_codes"],
+    )
+}
+
+/// A console session (lane a, P10b).
+fn lane_a_session() -> Value {
+    object(
+        "A console session.",
+        vec![
+            ("id", text("Its id: not its cookie.")),
+            ("created", integer()),
+            (
+                "used",
+                nullable("integer", "When it was last used, to the minute."),
+            ),
+            (
+                "addr",
+                nullable("string", "The client's address at its start."),
+            ),
+            ("ua", nullable("string", "Its browser's user agent.")),
+            (
+                "method",
+                text("How it signed in: password, totp, recovery, webauthn, sso, ldap or device."),
+            ),
+            (
+                "state",
+                text(
+                    "pending (its second step to come), enroll (it may only turn two-step sign-in on) or full.",
+                ),
+            ),
+            ("current", text_bool("The session asking.")),
+        ],
+        &[
+            "id", "created", "used", "addr", "ua", "method", "state", "current",
+        ],
+    )
+}
+
+/// Sessions ended (lane a, P10b).
+fn lane_a_ended() -> Value {
+    object(
+        "",
+        vec![
+            ("user", string()),
+            ("ended", text_int("How many sessions ended.")),
+        ],
+        &["ended"],
+    )
+}
+
+/// A two-step reset (lane a, P10b).
+fn lane_a_reset() -> Value {
+    object(
+        "",
+        vec![
+            ("user", string()),
+            ("app", text_bool("An authenticator app was on.")),
+            ("keys", text_int("Security keys removed.")),
+            (
+                "recovery_codes",
+                text_int("Recovery codes not used yet, removed."),
+            ),
+            ("said", text("The same in words.")),
+        ],
+        &["user", "app", "keys", "recovery_codes", "said"],
+    )
+}
+
+/// Who a two_factor value would ask (lane a, P10b).
+fn lane_a_preview() -> Value {
+    object(
+        "",
+        vec![("value", string()), ("users", text_strings("Their names."))],
+        &["value", "users"],
     )
 }
 

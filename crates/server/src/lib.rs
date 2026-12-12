@@ -416,9 +416,10 @@ impl App {
             auth.totp_check = f;
         }
         let pw = cfg.data_dir.join("admin-password");
+        auth.admin_file = Some(pw.clone());
         if auth.bootstrap(&pw)? {
             tracing::warn!(
-                "created the user admin; its password is in {} (change it, then delete the file)",
+                "created the user admin; its password is in {} (change it: the file goes then)",
                 pw.display()
             );
         }

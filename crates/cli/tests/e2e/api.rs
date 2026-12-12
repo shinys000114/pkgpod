@@ -1234,6 +1234,20 @@ fn openapi_describes_what_the_api_sends() {
         Some(json!({"console_url": ""})),
         200,
     );
+    // Lane a (P10b): sessions, a server admin's resets, the preview.
+    let (st, v) = a.check(own("get", "/api/v1/me/sessions"));
+    assert_eq!((st, &v[0]["current"]), (200, &json!(true)), "{v}");
+    let (st, v) = a.check(own("delete", "/api/v1/me/sessions"));
+    assert_eq!((st, &v["ended"]), (200, &json!(0)), "{v}");
+    let (st, _) = a.check(own("delete", "/api/v1/me/sessions/0123456789abcdef"));
+    assert_eq!(st, 404);
+    let preview = "/api/v1/settings/two-factor-preview?value=admins";
+    let (st, v) = a.check(a.req("get", preview));
+    assert_eq!((st, &v["users"][0]), (200, &json!("admin")), "{v}");
+    let (st, v) = a.check(a.req("delete", "/api/v1/users/tess/two-step"));
+    assert_eq!((st, &v["app"]), (200, &json!(false)), "{v}");
+    let (st, v) = a.check(a.req("delete", "/api/v1/users/tess/sessions"));
+    assert_eq!((st, &v["ended"]), (200, &json!(1)), "{v}");
 
     // Every route was called.
     if tools {

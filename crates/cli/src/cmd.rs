@@ -206,6 +206,11 @@ pub enum UserCmd {
     },
     /// Delete a user.
     Delete { name: String },
+    /// Turn off a user's two-step sign-in: its authenticator app,
+    /// security keys and recovery codes (server admins). On the server's
+    /// machine without a login: `pkgpod admin reset-2fa`.
+    #[command(name = "reset-2fa")]
+    Reset2fa { name: String },
     /// Change your own password; your console sessions end, your
     /// tokens are kept unless --revoke-tokens.
     Passwd {
@@ -4219,6 +4224,14 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 &format!("/api/v1/users/{}", enc(&name)),
                 &Value::Null,
             )?;
+        }
+        UserCmd::Reset2fa { name } => {
+            let v = c.send(
+                Method::DELETE,
+                &format!("/api/v1/users/{}/two-step", enc(&name)),
+                &Value::Null,
+            )?;
+            println!("two-step sign-in of {name} turned off: {}", s(&v["said"]));
         }
         UserCmd::Passwd {
             password_stdin,

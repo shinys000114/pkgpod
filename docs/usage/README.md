@@ -1290,7 +1290,7 @@ A password change ends the user's console sessions. Changed by the
 user (`pkgpod user passwd`, the console's Account page), it keeps the
 user's tokens unless asked to delete them (`--revoke-tokens`, "Delete
 my tokens"); set by a server admin (`pkgpod user set <user>
---password`, the console's People page, `pkgpod admin password
+--password`, the console's People page, `pkgpod admin reset-password
 <user>`), it deletes them unless `--keep-tokens`, as for a password
 that may have leaked.
 
@@ -1362,6 +1362,22 @@ app. Through the API, from a console session: `POST
 client_data_json, attestation_object}` registers the key it made (one
 registered already is refused), `PATCH /api/v1/me/keys/<id> {name}`
 renames it and `DELETE /api/v1/me/keys/<id>` removes it.
+
+A user who lost its second step is helped by a server admin: `pkgpod
+user reset-2fa <user>` (`DELETE /api/v1/users/<user>/two-step`) turns
+off its authenticator app, security keys and recovery codes, and on
+the server's machine `pkgpod admin reset-2fa <user>` does the same
+without a login, a server admin's own included. `GET
+/api/v1/settings/two-factor-preview?value=admins` (or `everyone`) lists
+the users that value of `two_factor` would ask to turn two-step
+sign-in on: enabled, with a password, without a second step yet.
+
+`GET /api/v1/me/sessions` lists your console sessions (an id, when
+made and last used, the address and browser, how it signed in, the one
+asking marked); `DELETE /api/v1/me/sessions/<id>` ends one and `DELETE
+/api/v1/me/sessions` all but the one asking (all, asked with a token).
+A server admin ends all of a user's with `DELETE
+/api/v1/users/<user>/sessions`.
 
 ## Trusted publishing (CI)
 
@@ -2133,6 +2149,8 @@ The main routes:
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first). |
 | `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes`, `POST .../me/keys/options`, `POST .../me/keys`, `PATCH, DELETE .../me/keys/<id>` | One's own two-step sign-in, from a console session only ([Users, tokens and rights](#users-tokens-and-rights)). |
+| `GET, DELETE /api/v1/me/sessions`, `DELETE .../me/sessions/<id>`, `DELETE .../users/<user>/sessions` | Console sessions: one's own listed and ended; all of a user's ended (server admins). |
+| `DELETE /api/v1/users/<user>/two-step`, `GET /api/v1/settings/two-factor-preview?value=` | A user's two-step sign-in turned off; who a `two_factor` value would ask to turn it on (server admins). |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
@@ -2209,7 +2227,7 @@ wrong with the server, each finding with the command that fixes it
 | `user`, `team`, `grant`, `token` | People and rights. |
 | `key`, `listener`, `storage`, `settings`, `gc` | Server administration (server admins). |
 | `doctor` | What is wrong, with what fixes each; nothing is fixed (`--strict`: warnings exit 1 too). |
-| `admin password`, `admin unlock`, `admin backup`, `admin restore`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
+| `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin backup`, `admin restore`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
 
 ## Formats
 
