@@ -1218,7 +1218,7 @@ fn schemas() -> Value {
                     ("name", string()),
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["user", "login", "trust", "master", "host"], "description": "How it was made: user (token create), login (pkgpod login: login true, or POST /api/v1/login), trust (a trust rule's, for a CI's OIDC token), master (one that makes host tokens), host (one a master token made for a host)."}),
+                        json!({"type": "string", "enum": ["user", "login", "trust", "repo", "master", "host"], "description": "How it was made: user (token create), login (pkgpod login: login true, or POST /api/v1/login), trust (a trust rule's, for a CI's OIDC token), repo (a repository's, which no person holds), master (one that makes host tokens), host (one a master token made for a host)."}),
                     ),
                     (
                         "repos",

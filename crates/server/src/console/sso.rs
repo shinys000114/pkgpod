@@ -544,6 +544,7 @@ async fn sign_in(
     };
     app.auth
         .audit(&user.name, "login", &user.name, &format!("console, {name}"));
+    super::login::mark_logged_in(app);
     let to = if next.is_empty() { "/" } else { next };
     let mut r = moved_on(
         "Signed in",

@@ -539,12 +539,18 @@ fn offboard_plan(app: &App, name: &str) -> Result<Offboard> {
             let mut st = c.prepare(q)?;
             st.query_map([u.id], |r| r.get(0))?.collect()
         };
-        let sessions: i64 = c.query_row("SELECT count(*) FROM sessions WHERE user = ?1", [u.id], |r| r.get(0))?;
+        let sessions: i64 = c.query_row(
+            "SELECT count(*) FROM sessions WHERE user = ?1",
+            [u.id],
+            |r| r.get(0),
+        )?;
         let only_admin_of = strings(
             "SELECT DISTINCT r.name FROM repos r
-             WHERE (EXISTS (SELECT 1 FROM grants g WHERE g.repo = r.id AND g.user = ?1 AND g.role = 'admin')
+             WHERE (EXISTS (SELECT 1 FROM grants g WHERE (g.repo = r.id OR g.repo IS NULL)
+                            AND g.user = ?1 AND g.role = 'admin')
                  OR EXISTS (SELECT 1 FROM grants g JOIN team_members m ON m.team = g.team
-                            WHERE g.repo = r.id AND m.user = ?1 AND g.role = 'admin'))
+                            WHERE (g.repo = r.id OR g.repo IS NULL) AND m.user = ?1
+                              AND g.role = 'admin'))
                AND NOT EXISTS (SELECT 1 FROM grants g JOIN users o ON o.id = g.user
                                WHERE (g.repo = r.id OR g.repo IS NULL) AND g.role = 'admin'
                                  AND o.id != ?1 AND NOT o.disabled)

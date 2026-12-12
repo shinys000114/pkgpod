@@ -2102,10 +2102,12 @@ impl Auth {
                     )));
                 }
             }
+            // Set by hand: a sign-in integration's group rules no longer
+            // change it (its source cleared).
             let set = |role: &str| {
                 tx.execute(
                     "INSERT INTO team_members (team, user, role) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (team, user) DO UPDATE SET role = excluded.role",
+                     ON CONFLICT (team, user) DO UPDATE SET role = excluded.role, source = NULL",
                     params![t, u, role],
                 )
             };
@@ -2171,16 +2173,16 @@ impl Auth {
     /// (or `*`, every repository): on the one of that name as the
     /// write finds it, whose grant goes with it.
     pub fn grant(&self, repo: &str, subject: &str, role: Role) -> Result<()> {
-        let (u, t) = self.subject_ids(subject)?;
-        self.db.write(|tx| {
         self.grant_with(repo, subject, role, true)
     }
 
     /// [`Auth::grant`], an admin grant that may destroy or not (other
     /// roles never do), in the same write.
     pub fn grant_with(&self, repo: &str, subject: &str, role: Role, destroy: bool) -> Result<()> {
-            let id = grant_repo(tx, repo)?;
+        let (u, t) = self.subject_ids(subject)?;
         let destroy = role == Role::Admin && destroy;
+        self.db.write(|tx| {
+            let id = grant_repo(tx, repo)?;
             tx.execute(
                 "DELETE FROM grants WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
                 params![id, u, t],

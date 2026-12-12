@@ -212,6 +212,7 @@ fn enrolled(app: &App, own: &Own, h: &HeaderMap, method: &'static str, r: &mut R
             &own.user.name,
             &format!("console, {method}"),
         );
+        crate::console::login::mark_logged_in(app);
         full_cookie(app, h, &own.sid, r);
     }
 }
