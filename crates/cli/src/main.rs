@@ -782,6 +782,13 @@ enum AdminCmd {
         /// API tokens (their hashes) too.
         #[arg(long)]
         tokens: bool,
+        /// The secrets the server keeps sealed too, unsealed: users'
+        /// authenticator seeds, sign-in integrations' secrets, proxies'
+        /// upstream secrets (the import seals them with its own key).
+        /// Without it they are left out: authenticator apps are turned
+        /// on again, the others set again.
+        #[arg(long)]
+        secrets: bool,
         /// Download counts too.
         #[arg(long)]
         downloads: bool,
@@ -1089,6 +1096,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             to,
             blobs,
             tokens,
+            secrets,
             downloads,
             audit,
             drop_protected_labels,
@@ -1097,6 +1105,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             let opt = dump::ExportOptions {
                 blobs: dump::Blobs::parse(&blobs).map_err(err)?,
                 tokens,
+                secrets,
                 downloads,
                 audit,
                 drop_protected_labels,

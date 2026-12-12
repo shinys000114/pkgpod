@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Proxies' upstream secrets, sealed: AES-256-GCM under the server's
-//! key, `<data_dir>/secrets.key` (32 bytes, mode 0600, made when the
-//! first secret is set; a backup copies it, a dump leaves it and the
-//! secrets out). Each value is bound to its row: the repository's id,
-//! the origin and the kind are its associated data, so a sealed value
-//! moved to another row does not open.
+//! Secrets kept sealed: AES-256-GCM under the server's key,
+//! `<data_dir>/secrets.key` (32 bytes, mode 0600, made when the first
+//! secret is set; a backup copies it, a dump leaves it out, and the
+//! secrets too unless made with `--secrets`, which carries them
+//! unsealed for the import to seal with its own key). Proxies' upstream
+//! secrets, users' authenticator seeds and sign-in integrations'
+//! secrets ([`Bound`]). Each value is bound to its row: what names the
+//! row (an upstream secret's repository id, origin and kind; a seed's
+//! user id; an integration's id) is its associated data, so a sealed
+//! value moved to another row does not open.
 //!
-//! A value is written, never read back by a caller: nothing here
-//! prints one, and an error about one does not quote it.
+//! An upstream secret is written, never read back by a caller: nothing
+//! here prints one, and an error about one does not quote it.
 
 use std::fmt;
 use std::io::Write;
@@ -120,14 +124,14 @@ impl Secret {
 
     /// What is sealed: `user:password` (a user holds no ':'), or the
     /// token.
-    fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         match self {
             Secret::Basic { user, password } => format!("{user}:{password}").into_bytes(),
             Secret::Bearer { token } => token.as_bytes().to_vec(),
         }
     }
 
-    fn from_bytes(kind: SecretKind, b: Vec<u8>) -> Result<Secret> {
+    pub(crate) fn from_bytes(kind: SecretKind, b: Vec<u8>) -> Result<Secret> {
         let s = String::from_utf8(b).map_err(|_| corrupt("not text"))?;
         match kind {
             SecretKind::Basic => {
@@ -144,13 +148,31 @@ impl Secret {
 
 fn corrupt(why: &str) -> Error {
     Error::Engine(pkgpod_engine::Error::Corrupt(format!(
-        "an upstream secret does not open: {why}"
+        "a sealed secret does not open: {why}"
     )))
 }
 
 /// What a sealed value is bound to.
 fn bound(repo: i64, origin: &str, kind: SecretKind) -> Vec<u8> {
     format!("pkgpod upstream secret\n{repo}\n{origin}\n{kind}").into_bytes()
+}
+
+/// The row a sealed secret other than an upstream one is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The authenticator seed of the user of this id (`user_totp`).
+    Seed(i64),
+    /// The secret of the sign-in integration of this id (`idps`).
+    Idp(i64),
+}
+
+impl Bound {
+    fn aad(self) -> Vec<u8> {
+        match self {
+            Bound::Seed(user) => format!("pkgpod totp seed\n{user}").into_bytes(),
+            Bound::Idp(id) => format!("pkgpod idp secret\n{id}").into_bytes(),
+        }
+    }
 }
 
 /// The key secrets are sealed with.
@@ -205,32 +227,33 @@ impl Seal {
     /// `plain` sealed for repository `repo`'s secret of `kind` for
     /// `origin`: a nonce, then the value and its tag.
     fn seal(&self, repo: i64, origin: &str, kind: SecretKind, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_aad(&bound(repo, origin, kind), plain)
+    }
+
+    fn open(&self, repo: i64, origin: &str, kind: SecretKind, sealed: &[u8]) -> Result<Vec<u8>> {
+        self.open_aad(&bound(repo, origin, kind), sealed)
+    }
+
+    /// `plain` sealed, bound to `aad`.
+    fn seal_aad(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let nonce: [u8; NONCE_LEN] = rand::random();
-        let aad = bound(repo, origin, kind);
         let sealed = self
             .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plain,
-                    aad: &aad,
-                },
-            )
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
             .map_err(|_| corrupt("not sealed"))?;
         let mut out = nonce.to_vec();
         out.extend(sealed);
         Ok(out)
     }
 
-    fn open(&self, repo: i64, origin: &str, kind: SecretKind, sealed: &[u8]) -> Result<Vec<u8>> {
+    fn open_aad(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
         if sealed.len() < NONCE_LEN {
             return Err(corrupt("too short"));
         }
         let (nonce, msg) = sealed.split_at(NONCE_LEN);
-        let aad = bound(repo, origin, kind);
         self.cipher
-            .decrypt(Nonce::from_slice(nonce), Payload { msg, aad: &aad })
-            .map_err(|_| corrupt("sealed with another key, or for another repository or origin"))
+            .decrypt(Nonce::from_slice(nonce), Payload { msg, aad })
+            .map_err(|_| corrupt("sealed with another key, or for another row"))
     }
 }
 
@@ -289,6 +312,50 @@ impl App {
         };
         let plain = self.seal(false)?.open(repo, &origin, s.kind, &s.sealed)?;
         Secret::from_bytes(s.kind, plain).map(Some)
+    }
+
+    /// Repository `repo`'s secret for `origin` (as stored, the origin's
+    /// normal form) of `kind` set to `plain` (what [`Secret::bytes`]
+    /// gives), sealed: a dump's, unsealed, taken in.
+    pub(crate) fn put_upstream_secret(
+        &self,
+        repo: i64,
+        origin: &str,
+        kind: SecretKind,
+        plain: &[u8],
+        actor: &str,
+    ) -> Result<SecretRow> {
+        let secret = Secret::from_bytes(kind, plain.to_vec())?;
+        let sealed = self.seal(true)?.seal(repo, origin, kind, &secret.bytes())?;
+        Ok(self
+            .engine
+            .set_upstream_secret(repo, origin, kind, &sealed, actor)?)
+    }
+
+    /// Repository `repo`'s secret for `origin` (as stored), opened to
+    /// what [`Secret::bytes`] gives, with its kind: for a dump made
+    /// with `--secrets`.
+    pub(crate) fn open_upstream_secret(
+        &self,
+        repo: i64,
+        origin: &str,
+        kind: SecretKind,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.seal(false)?.open(repo, origin, kind, sealed)
+    }
+
+    /// `plain` sealed for the row `b` names (the key made first if
+    /// there is none).
+    pub fn seal_for(&self, b: Bound, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal(true)?.seal_aad(&b.aad(), plain)
+    }
+
+    /// The value sealed for the row `b` names, opened; refused when the
+    /// key is not there or it was sealed with another key or for
+    /// another row.
+    pub fn open_for(&self, b: Bound, sealed: &[u8]) -> Result<Vec<u8>> {
+        self.seal(false)?.open_aad(&b.aad(), sealed)
     }
 }
 

@@ -160,6 +160,12 @@ pub enum TokenKind {
     /// A repository's, of no user: it reads that repository alone
     /// ([`repo_token`]).
     Repo,
+    /// One that only makes host tokens (of role read); it reads
+    /// nothing itself.
+    Master,
+    /// One a master token (its row's `parent`) made for one host (its
+    /// row's `host`).
+    Host,
 }
 
 impl TokenKind {
@@ -169,6 +175,8 @@ impl TokenKind {
             TokenKind::Login => "login",
             TokenKind::Trust { .. } => "trust",
             TokenKind::Repo => "repo",
+            TokenKind::Master => "master",
+            TokenKind::Host => "host",
         }
     }
 
@@ -866,7 +874,10 @@ impl Auth {
         if let Some((until, false)) = held {
             return Checked::Locked(until);
         }
-        let row: Option<(User, String, Option<i64>)> = match self.db.read(|c| {
+        // A user without a password (one who signs in only through a
+        // sign-in integration) is told a wrong one, after a check of the
+        // same length.
+        let row: Option<(User, Option<String>, Option<i64>)> = match self.db.read(|c| {
             c.prepare_cached(&format!(
                 "SELECT {USER_COLS}, password,
                         (SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3)
@@ -910,6 +921,13 @@ impl Auth {
                 user: true,
             };
         }
+        let Some(hash) = hash else {
+            verify_password(password, dummy_hash());
+            return Checked::Wrong {
+                who: "",
+                user: true,
+            };
+        };
         let digest: [u8; 32] = {
             let mut h = Sha256::new();
             for part in [name, &hash, password] {
@@ -1446,7 +1464,8 @@ impl Auth {
         self.db.write(|tx| {
             tx.execute("DELETE FROM sessions WHERE expires < ?1", [t])?;
             tx.execute(
-                "INSERT INTO sessions (hash, user, csrf, created, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO sessions (hash, user, csrf, method, created, expires)
+                 VALUES (?1, ?2, ?3, 'password', ?4, ?5)",
                 params![sha(&id), user.id, csrf, t, t + 12 * 3600],
             )
         })?;
@@ -1986,7 +2005,7 @@ const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.
 /// schema has them.
 pub const AUDIT_KINDS: &[&str] = &[
     "repo", "user", "team", "host", "webhook", "hook", "trust", "listener", "key", "storage",
-    "share", "server",
+    "share", "signin", "server",
 ];
 
 /// What an audit row of `action` is done to (its `kind`): a user (its
@@ -2062,31 +2081,43 @@ pub(crate) struct KeptToken {
     /// user's repositories.
     pub repos: Vec<String>,
     pub role: Role,
+    /// It may do what cannot be undone, as its user may.
+    pub destroy: bool,
+    /// A host token's master token (its id here) and host.
+    pub parent: Option<i64>,
+    pub host: Option<String>,
     pub expires: Option<i64>,
     pub created: i64,
     pub used: Option<i64>,
+    /// The client address of its last use.
+    pub used_addr: Option<String>,
 }
 
 /// Puts token `t` in `tx` as a dump kept it. False when a token of its
-/// hash is here already.
+/// hash is here already, or one of its master token for its host.
 pub(crate) fn insert_kept_token(
     tx: &rusqlite::Transaction,
     t: &KeptToken,
 ) -> rusqlite::Result<bool> {
     let n = tx.execute(
-        "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created, used)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (hash) DO NOTHING",
+        "INSERT INTO tokens (user, name, hash, kind, rule, parent, host, repos, role, destroy,
+                             expires, created, used, used_addr)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT DO NOTHING",
         params![
             t.user,
             t.name,
             t.hash,
             t.kind.as_str(),
             t.kind.rule(),
+            t.parent,
+            t.host,
             serde_json::to_string(&t.repos).expect("list"),
             t.role.as_str(),
+            t.destroy,
             t.expires,
             t.created,
             t.used,
+            t.used_addr,
         ],
     )?;
     Ok(n == 1)
@@ -2988,6 +3019,35 @@ mod tests {
         // Over, the count starts again.
         assert_eq!(login("dev", "password2", "", t + 900), None);
         assert_eq!(wrong("dev", t + 900), secs(0));
+    }
+
+    /// A user with no password (one who signs in through a sign-in
+    /// integration) is told a wrong one, whatever is tried, and the try
+    /// counts as a user's failure.
+    #[test]
+    fn login_of_a_user_without_a_password_is_wrong() {
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        a.db.write(|tx| tx.execute("UPDATE users SET password = NULL WHERE name = 'dev'", []))
+            .unwrap();
+        let t = now();
+        let secs = |s| Some(Refused::Wrong(Duration::from_secs(s)));
+        let said: Vec<_> = ["password2", "", "wrong-password"]
+            .iter()
+            .map(|pw| a.login_at("dev", pw, "api", "", t).err())
+            .collect();
+        assert_eq!(said, [secs(0), secs(0), secs(1)]);
+        for _ in 0..7 {
+            assert!(a.login_at("dev", "password2", "api", "", t).is_err());
+        }
+        assert_eq!(
+            a.login_at("dev", "password2", "api", "", t).err(),
+            Some(Refused::Locked(900))
+        );
+        let locked: Option<i64> =
+            a.db.read(|c| c.query_row("SELECT until FROM login_locks", [], |r| r.get(0)))
+                .unwrap();
+        assert_eq!(locked, Some(t + 900), "a user's lock, as a row");
     }
 
     /// A user's lock is a row (a name that is no user's gets none), kept

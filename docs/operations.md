@@ -115,7 +115,8 @@ In `data_dir`:
 - `keys/`: the OpenPGP secret keys (mode 0700, files 0600);
 - `rsa/`: the server's RSA key (apk indexes) and usign key (ipk feeds),
   made on first use;
-- `secrets.key`: the key proxies' and mirrors' upstream secrets are sealed with
+- `secrets.key`: the key proxies' and mirrors' upstream secrets, users'
+  authenticator seeds and sign-in integrations' secrets are sealed with
   (mode 0600), made when the first one is set;
 - `jobs/<id>.log`: the jobs' logs;
 - `storages/main/`: the storage `main`.
@@ -1078,7 +1079,8 @@ holds:
 
 - `pkgpod.db`: a consistent copy of the database, taken first;
 - `keys/` and `rsa/`: the signing keys;
-- `secrets.key`: the key proxies' and mirrors' upstream secrets are sealed with
+- `secrets.key`: the key proxies' and mirrors' upstream secrets, users'
+  authenticator seeds and sign-in integrations' secrets are sealed with
   (mode 0600; without it they do not open, and a backup with secrets
   and no key says so);
 - `storages/<name>/store/`: every storage's content store;
@@ -1147,20 +1149,27 @@ taken first), refused while a storage is offline (as a backup is), and
 goes into a directory that is not there or is empty (mode 0700, its
 files 0600). Rows are written by name, not by id:
 
-- `server.json`: users with their password hashes, teams and members
-  (each a member or an admin of the team), grants, trust rules,
-  webhooks with their secrets and templates, host pages, settings,
-  listeners, badge tokens, keys; API tokens with `--tokens` (their
-  hashes, which an import takes in: each works with its secret as
-  before), but not those trust rules gave (a CI job exchanges its
-  OIDC token again once its rule is made again);
+- `server.json`: users with their password hashes, their recovery
+  codes' hashes, security keys and accounts at sign-in integrations,
+  whether each turned an authenticator app on (its seed with
+  `--secrets`), teams and members (each a member or an admin of the
+  team, and the sign-in integration whose group rules added it, if
+  one did), grants (an admin one with whether it may destroy), sign-in
+  integrations with their group rules (their secrets with
+  `--secrets`), trust rules, webhooks with their secrets and
+  templates, host pages, settings, listeners, badge tokens, keys; API
+  tokens with `--tokens` (their hashes, which an import takes in: each
+  works with its secret as before; a host token with its master
+  token), but not those trust rules gave (a CI job exchanges its OIDC
+  token again once its rule is made again);
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, its upstream generation,
   a mirror's last good sync (`synced`: its time and summary, as its
   jobs are not in a dump),
   current version, the labels on it, protected or not, the origins and
-  kinds of its upstream secrets, the highest version number given at
+  kinds of its upstream secrets (and their values with `--secrets`),
+  the highest version number given at
   each path whose newest file version was deleted, which is not given
   again; not whether its address is trusted:
   every address an import takes in is), `tree.jsonl`
@@ -1178,7 +1187,20 @@ files 0600). Rows are written by name, not by id:
   audit log](#the-audit-log)); `DUMP.json`, written last, says what
   the dump holds.
 
-Left out on purpose: sessions, jobs and their logs, versions before the
+The server keeps some secrets sealed with its key, `secrets.key` in
+the data directory: users' authenticator seeds, sign-in integrations'
+secrets and proxies' upstream secrets. A dump leaves the key out, and
+the secrets too unless made with `--secrets`, which writes them
+unsealed (in hex) for the import to seal with the new server's key:
+keep such a dump as you keep the key, and remove it once the import is
+checked. One that does not open (the key gone, or another's) stops an
+export with `--secrets`. Without it, the import leaves each
+authenticator app out (its user turns two-step sign-in on again; the
+recovery codes and security keys come all the same) and takes each
+sign-in integration in without its secret, and says so (below).
+
+Left out on purpose: sessions, sign-ins and device logins under way,
+jobs and their logs, versions before the
 current one and labels on them (listed as warnings; a protected one
 stops the export, below), a mirror's versions and labels (of one that
 keeps its syncs: its tree is served again where it is, and its next
@@ -1187,8 +1209,8 @@ and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them; what one
 keeps of a change held for review, as the galaxy import task that
 tells how it ended, goes with the change), webhook
-deliveries, proxies' upstream secrets and the key they are sealed
-with, and the server's own markers (that it made its default
+deliveries, the key secrets are sealed with (and the secrets, without
+`--secrets`), and the server's own markers (that it made its default
 listener, that someone logged in to the console, the day it began
 counting downloads, how far its webhooks have read): the new data
 makes its own, and the download counts taken in are whole from the
@@ -1303,9 +1325,11 @@ prints, per repository, whether its tree is the one exported, then
 runs the check `admin check` runs. What it does not take in is
 printed to make again: trust rules, as the `pkgpod trust add` commands
 that make them, how many API tokens to make anew (of a dump made
-without `--tokens`), and each proxy's
-upstream secret as the `pkgpod repo secret ... set` command that sets
-it.
+without `--tokens`), and, of a dump made without `--secrets`, the users
+who turn two-step sign-in on again, each sign-in integration whose
+secret to set again, and each proxy's upstream secret as the `pkgpod
+repo secret ... set` command that sets it. The audit row of the import
+counts the authenticator apps and secrets taken in and those left out.
 
 The dump's listeners replace the new data's (`--keep-listeners` keeps
 the new one, on 127.0.0.1:8080). The first admin the new data made is

@@ -4,7 +4,9 @@
 //! with another database schema can take in again, where a backup only
 //! goes back into the schema that made it.
 //!
-//! Rows are written by name, not by id: the server's people, rights,
+//! Rows are written by name, not by id: the server's people (with their
+//! recovery codes' hashes, security keys and accounts at sign-in
+//! integrations), rights, sign-in integrations (with their group rules),
 //! pages, settings, listeners and hooks, its signing keys' files, each
 //! hosted repository's current state tree (a line per entry, with when
 //! its catalog row came in) and the versions of its files it keeps,
@@ -12,10 +14,14 @@
 //! what kind of commit), when it first saw each package version, the
 //! states of its package versions, its redacted blobs and its held
 //! changes (with the blobs they put, and what their format keeps of
-//! them). Not in a dump, on purpose: sessions, jobs and their logs,
-//! formats' other state of their repositories (as OCI's uploads),
-//! webhook deliveries, publish tokens, proxies'
-//! upstream secrets (given again after an import), versions before the
+//! them). Secrets kept sealed (users' authenticator seeds, sign-in
+//! integrations' secrets, proxies' upstream secrets) only when asked
+//! (`--secrets`), unsealed: the import seals them with its own key;
+//! else an enrolment in an authenticator app is not taken in (its user
+//! turns it on again) and the others are set again. Not in a dump, on
+//! purpose: sessions, sign-ins and device logins under way, jobs and
+//! their logs, formats' other state of their repositories (as OCI's
+//! uploads), webhook deliveries, publish tokens, versions before the
 //! current one and the labels on them (a protected one only when asked:
 //! the export is refused otherwise), a mirror's versions and labels (of
 //! one that keeps its syncs), the paths that held each blob (an import
@@ -35,11 +41,21 @@
 //! ```text
 //! DUMP.json                 format, made_by, made, source_schema, options,
 //!                           repositories, counts, missing blobs
-//! server.json               users, teams, members (with their roles),
-//!                           grants, trust rules, webhooks, hooks, host
+//! server.json               users, teams, members (with their roles and
+//!                           the integration that added them: source),
+//!                           grants (destroy: whether an admin one may
+//!                           destroy), trust rules, webhooks, hooks, host
 //!                           pages, settings, listeners, badge tokens,
-//!                           keys (tokens and share links, by their
-//!                           hashes, with --tokens)
+//!                           keys, idps (sign-in integrations; has_secret,
+//!                           and their secret in hex with --secrets),
+//!                           idp_group_rules, identities, user_totp (an
+//!                           authenticator app's enrolment; its seed in
+//!                           hex with --secrets), recovery_codes (their
+//!                           hashes), webauthn_keys (credential and
+//!                           public key in hex) (tokens, with a host
+//!                           token's master token by its hash: parent,
+//!                           and share links, by their hashes, with
+//!                           --tokens)
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
@@ -49,7 +65,8 @@
 //!                           checks found: checks), its labels
 //!                           (protected or not, pinned or rolling), the
 //!                           origins and kinds of its upstream secrets
-//!                           (not their values), the highest version
+//!                           (their values, unsealed in hex as `secret`,
+//!                           with --secrets only), the highest version
 //!                           numbers given at paths whose newest file
 //!                           version was deleted (history_seq: path, seq)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
@@ -99,6 +116,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::auth::seal::Bound;
 use crate::{App, Error, Result};
 
 mod load;
@@ -144,6 +162,9 @@ pub struct ExportOptions {
     pub blobs: Blobs,
     /// API tokens (their hashes) too.
     pub tokens: bool,
+    /// The secrets kept sealed too, unsealed: users' authenticator
+    /// seeds, sign-in integrations' secrets, proxies' upstream secrets.
+    pub secrets: bool,
     pub downloads: bool,
     pub audit: bool,
     /// Leave out protected labels on versions before the current one
@@ -301,13 +322,14 @@ const SERVER: &[(&str, &str)] = &[
     ("teams", "SELECT name, created FROM teams ORDER BY name"),
     (
         "team_members",
-        "SELECT t.name AS team, u.name AS user, m.role FROM team_members m
+        "SELECT t.name AS team, u.name AS user, m.role, i.name AS source FROM team_members m
          JOIN teams t ON t.id = m.team JOIN users u ON u.id = m.user
+         LEFT JOIN idps i ON i.id = m.source
          ORDER BY t.name, u.name",
     ),
     (
         "grants",
-        "SELECT ifnull(r.name, '*') AS repo, u.name AS user, t.name AS team, g.role
+        "SELECT ifnull(r.name, '*') AS repo, u.name AS user, t.name AS team, g.role, g.destroy
          FROM grants g LEFT JOIN repos r ON r.id = g.repo
          LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
          ORDER BY 1, u.name, t.name",
@@ -344,14 +366,139 @@ const SERVER: &[(&str, &str)] = &[
         "keys",
         "SELECT name, fingerprint, uid FROM keys ORDER BY name",
     ),
+    (
+        "idp_group_rules",
+        "SELECT i.name AS idp, r.pattern, t.name AS team, r.role FROM idp_group_rules r
+         JOIN idps i ON i.id = r.idp JOIN teams t ON t.id = r.team
+         ORDER BY i.name, r.id",
+    ),
+    (
+        "identities",
+        "SELECT u.name AS user, i.name AS idp, x.subject, x.username, x.created, x.used
+         FROM identities x JOIN users u ON u.id = x.user JOIN idps i ON i.id = x.idp
+         ORDER BY u.name, i.name",
+    ),
+    (
+        "recovery_codes",
+        "SELECT u.name AS user, r.hash, r.used FROM recovery_codes r
+         JOIN users u ON u.id = r.user ORDER BY u.name, r.hash",
+    ),
+    (
+        "webauthn_keys",
+        "SELECT u.name AS user, k.name, k.credential, k.public_key, k.alg, k.sign_count,
+                k.created, k.used
+         FROM webauthn_keys k JOIN users u ON u.id = k.user ORDER BY u.name, k.id",
+    ),
 ];
 
+/// Users' authenticator apps (`user_totp`), each its seed unsealed (in
+/// hex) with `secrets`: by the user's name.
+fn seeds(app: &App, c: &Connection, secrets: bool) -> Result<Vec<Value>> {
+    let mut st = c.prepare(
+        "SELECT t.user, u.name, t.seed, t.confirmed, t.last_step, t.created
+         FROM user_totp t JOIN users u ON u.id = t.user ORDER BY u.name",
+    )?;
+    type Row = (i64, String, Vec<u8>, Option<i64>, Option<i64>, i64);
+    let found: Vec<Row> = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    found
+        .into_iter()
+        .map(|(id, user, sealed, confirmed, last_step, created)| {
+            let mut v = json!({
+                "user": user,
+                "confirmed": confirmed,
+                "last_step": last_step,
+                "created": created,
+            });
+            if secrets {
+                let plain = app
+                    .open_for(Bound::Seed(id), &sealed)
+                    .map_err(|e| Error::Invalid(format!("{user}'s authenticator seed: {e}")))?;
+                v["seed"] = pkgpod_base::digest::hex(&plain).into();
+            }
+            Ok(v)
+        })
+        .collect()
+}
+
+/// Sign-in integrations (`idps`), each its secret unsealed (in hex)
+/// with `secrets`; whether it has one in any case.
+fn idps(app: &App, c: &Connection, secrets: bool) -> Result<Vec<Value>> {
+    let mut st = c.prepare(
+        "SELECT id, name, kind, config, secret, auto_signup, allow_http, enabled, created
+         FROM idps ORDER BY name",
+    )?;
+    type Row = (
+        i64,
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
+    let found: Vec<Row> = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    found
+        .into_iter()
+        .map(
+            |(id, name, kind, config, sealed, signup, http, enabled, created)| {
+                let mut v = json!({
+                    "name": name,
+                    "kind": kind,
+                    "config": config,
+                    "has_secret": sealed.is_some(),
+                    "auto_signup": signup,
+                    "allow_http": http,
+                    "enabled": enabled,
+                    "created": created,
+                });
+                if let (true, Some(sealed)) = (secrets, sealed) {
+                    let plain = app
+                        .open_for(Bound::Idp(id), &sealed)
+                        .map_err(|e| Error::Invalid(format!("sign-in {name}'s secret: {e}")))?;
+                    v["secret"] = pkgpod_base::digest::hex(&plain).into();
+                }
+                Ok(v)
+            },
+        )
+        .collect()
+}
+
 /// The API tokens a dump made with `--tokens` carries: those of users
-/// and logins, and repositories' (of no user: `user` null). One a trust
-/// rule gave is not (the rule is made again from the dump, and a CI job
-/// exchanges its OIDC token anew).
-const TOKENS: &str =
-    "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.expires, k.created, k.used
+/// and logins, master and host tokens (a host token's master by its
+/// hash: `parent`), and repositories' (of no user: `user` null). One a
+/// trust rule gave is not (the rule is made again from the dump, and a
+/// CI job exchanges its OIDC token anew). A master token comes before
+/// its host tokens, made after it.
+const TOKENS: &str = "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.destroy,
+            (SELECT p.hash FROM tokens p WHERE p.id = k.parent) AS parent, k.host, k.expires,
+            k.created, k.used, k.used_addr
      FROM tokens k LEFT JOIN users u ON u.id = k.user WHERE k.kind != 'trust' ORDER BY k.id";
 
 /// The share links a dump made with `--tokens` carries, as its API
@@ -366,6 +513,14 @@ const SHARE_LINKS: &str =
 /// other (a test holds new tables to this).
 pub const CARRIED: &[&str] = &[
     "users",
+    // Their seeds only when asked (--secrets): else left out.
+    "user_totp",
+    "recovery_codes",
+    "webauthn_keys",
+    // Their secrets only when asked (--secrets).
+    "idps",
+    "identities",
+    "idp_group_rules",
     "teams",
     "team_members",
     "grants",
@@ -399,6 +554,8 @@ pub const CARRIED: &[&str] = &[
     "hooks",
     // As API tokens: only when asked.
     "share_links",
+    // Only when asked (--secrets); else which there were, to set again.
+    "upstream_secrets",
 ];
 pub const LEFT_OUT: &[&str] = &[
     // The paths that held each blob name versions a dump does not
@@ -406,6 +563,10 @@ pub const LEFT_OUT: &[&str] = &[
     "seen",
     "schema",
     "sessions",
+    // Sign-ins at integrations and device logins under way: minutes
+    // long, begun again.
+    "login_flows",
+    "device_codes",
     "jobs",
     // But what a format keeps of a held change, carried with it, and
     // what an OCI registry refuses as a rejected push brought it alone
@@ -417,7 +578,6 @@ pub const LEFT_OUT: &[&str] = &[
     "login_locks",
     // The server's own markers: the new data makes its own.
     "state",
-    "upstream_secrets",
     // What a hosted repository holds: measured again after an import.
     "repo_usage",
     // SQLite's last ids given (of repositories, versions, labels, jobs,
@@ -654,6 +814,13 @@ pub fn export(
         }
         server.insert((*key).into(), Value::Array(rows));
     }
+    // With their secrets only when asked: one that does not open (its
+    // key gone, or another's) stops the export.
+    server.insert("idps".into(), Value::Array(idps(app, &c, opt.secrets)?));
+    server.insert(
+        "user_totp".into(),
+        Value::Array(seeds(app, &c, opt.secrets)?),
+    );
     if opt.tokens {
         server.insert("tokens".into(), Value::Array(rows(&c, TOKENS)?));
         server.insert("share_links".into(), Value::Array(rows(&c, SHARE_LINKS)?));
@@ -827,18 +994,32 @@ pub fn export(
                 Ok(())
             },
         )?;
-        // Its upstream secrets are not in a dump: which there were, so
-        // that the import says to set them again.
+        // Its upstream secrets: which there were, so that the import
+        // says to set them again; their values (unsealed) only when
+        // asked.
         let mut secrets = Vec::new();
-        each(
-            &c,
-            "SELECT origin, kind FROM upstream_secrets WHERE repo = ?1 ORDER BY origin",
-            [r.id],
-            &mut |m| {
-                secrets.push(Value::Object(m));
-                Ok(())
-            },
-        )?;
+        {
+            let mut st = c.prepare(
+                "SELECT origin, kind, secret FROM upstream_secrets WHERE repo = ?1
+                 ORDER BY origin",
+            )?;
+            let mut q = st.query([r.id])?;
+            while let Some(x) = q.next()? {
+                let (origin, kind): (String, String) = (x.get(0)?, x.get(1)?);
+                let mut v = json!({"origin": origin, "kind": kind});
+                if opt.secrets {
+                    let sealed: Vec<u8> = x.get(2)?;
+                    let k = pkgpod_engine::secrets::SecretKind::parse(&kind)?;
+                    let plain = app
+                        .open_upstream_secret(r.id, &origin, k, &sealed)
+                        .map_err(|e| {
+                            Error::Invalid(format!("{}: upstream secret for {origin}: {e}", r.name))
+                        })?;
+                    v["secret"] = pkgpod_base::digest::hex(&plain).into();
+                }
+                secrets.push(v);
+            }
+        }
         let cur = current
             .as_ref()
             .map(|(seq, root, created, actor, summary, origin, checks)| {
@@ -1162,6 +1343,7 @@ pub fn export(
             "options": {
                 "blobs": opt.blobs.as_str(),
                 "tokens": opt.tokens,
+                "secrets": opt.secrets,
                 "downloads": opt.downloads,
                 "audit": opt.audit,
             },
@@ -1465,6 +1647,7 @@ pub(super) mod tests {
         let opt = ExportOptions {
             blobs: Blobs::Copy,
             tokens: true,
+            secrets: false,
             downloads: true,
             audit: true,
             drop_protected_labels: false,
@@ -1516,15 +1699,15 @@ pub(super) mod tests {
         assert!(alice["password"].as_str().unwrap().starts_with("$argon2"));
         assert_eq!(
             s["team_members"],
-            json!([{"team": "dev", "user": "alice", "role": "member"}])
+            json!([{"team": "dev", "user": "alice", "role": "member", "source": null}])
         );
         let grants = s["grants"].as_array().unwrap();
-        assert!(
-            grants.contains(&json!({"repo": "tree", "user": null, "team": "dev", "role": "write"}))
-        );
-        assert!(
-            grants.contains(&json!({"repo": "*", "user": "alice", "team": null, "role": "read"}))
-        );
+        assert!(grants.contains(
+            &json!({"repo": "tree", "user": null, "team": "dev", "role": "write", "destroy": 1})
+        ));
+        assert!(grants.contains(
+            &json!({"repo": "*", "user": "alice", "team": null, "role": "read", "destroy": 1})
+        ));
         assert_eq!(s["trust_rules"][0]["user"], Value::Null);
         assert_eq!(s["trust_rules"][0]["claims"], "{\"ref\":\"main\"}");
         assert_eq!(s["webhooks"][0]["secret"], "s3cret");
@@ -1672,6 +1855,7 @@ pub(super) mod tests {
         let mut opt = ExportOptions {
             blobs: Blobs::None,
             tokens: false,
+            secrets: false,
             downloads: false,
             audit: false,
             drop_protected_labels: false,
@@ -1722,6 +1906,7 @@ pub(super) mod tests {
         let opt = ExportOptions {
             blobs: Blobs::Link,
             tokens: false,
+            secrets: false,
             downloads: false,
             audit: false,
             drop_protected_labels: false,
@@ -1771,6 +1956,7 @@ pub(super) mod tests {
             let opt = ExportOptions {
                 blobs,
                 tokens: false,
+                secrets: false,
                 downloads: false,
                 audit: false,
                 drop_protected_labels: false,

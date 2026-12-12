@@ -346,7 +346,8 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
         }
     }
     log("signing keys copied");
-    // The key upstream secrets are sealed with: without it they do not
+    // The key upstream secrets, authenticator seeds and sign-in
+    // integrations' secrets are sealed with: without it they do not
     // open.
     let key = app.secrets_key();
     match std::fs::copy(&key, to.join(crate::auth::seal::KEY_FILE)) {
@@ -356,12 +357,25 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
             log("secrets' key copied");
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let n: i64 = app
-                .db
-                .read(|c| c.query_row("SELECT count(*) FROM upstream_secrets", [], |r| r.get(0)))?;
+            let (n, sealed): (i64, i64) = app.db.read(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM upstream_secrets),
+                            (SELECT count(*) FROM user_totp)
+                              + (SELECT count(*) FROM idps WHERE secret IS NOT NULL)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })?;
             if n > 0 {
                 rep.warnings.push(format!(
                     "{n} upstream secret(s) and no {} to open them: set them again",
+                    key.display()
+                ));
+            }
+            if sealed > 0 {
+                rep.warnings.push(format!(
+                    "{sealed} authenticator seed(s) and sign-in secret(s) and no {} to open them: \
+                     turn two-step sign-in on and set the secrets again",
                     key.display()
                 ));
             }
@@ -680,6 +694,7 @@ mod tests {
         let opt = ExportOptions {
             blobs: Blobs::Link,
             tokens: false,
+            secrets: false,
             downloads: false,
             audit: false,
             drop_protected_labels: false,

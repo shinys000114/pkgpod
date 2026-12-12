@@ -32,10 +32,15 @@
 //! by a check), else taken from the dump's `blobs/` or the stores
 //! given, hard-linked or else copied (and hashed on the way); one there
 //! cut short or marked is written over with the copy. Trust rules (and
-//! the tokens they gave) and proxies' upstream secrets are not taken
-//! in: they are made again, and the import says what to make. API
-//! tokens are taken in from a dump made with `--tokens`, else made
-//! again too.
+//! the tokens they gave) are not taken in: they are made again, and the
+//! import says what to make. API tokens are taken in from a dump made
+//! with `--tokens`, else made again too. The secrets a dump made with
+//! `--secrets` holds unsealed (users' authenticator seeds, sign-in
+//! integrations' secrets, proxies' upstream secrets) are sealed with
+//! this server's key (made then), each bound to its row here; from
+//! another dump, an authenticator app's enrolment is left out (its user
+//! turns it on again: recovery codes and security keys come all the
+//! same) and the other secrets are set again, each said, and counted.
 //!
 //! Every address the dump holds is read again first, as this pkgpod
 //! reads addresses: one it refuses stops the import before anything is
@@ -63,6 +68,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{FORMAT, copy_files, io};
+use crate::auth::seal::Bound;
 use crate::{App, Error, Result};
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +123,14 @@ pub struct ImportReport {
     pub tokens: usize,
     /// Share links taken in (of a dump made with `--tokens`).
     pub share_links: usize,
+    /// Users' authenticator apps taken in, and those left out (a dump
+    /// made without `--secrets` holds no seed).
+    pub enrolments: usize,
+    pub enrolments_left_out: usize,
+    /// Sealed secrets (sign-in integrations', proxies' upstream ones)
+    /// taken in, and those left out (to set again).
+    pub secrets: usize,
+    pub secrets_left_out: usize,
     /// Repositories taken in whose address (a mirror's source, a
     /// proxy's upstream) is, or resolves to, one on an internal network
     /// that `upstream_allow` does not list: `repo: setting address`.
@@ -135,13 +149,15 @@ impl ImportReport {
     /// What was taken in, counted, as the import's audit row says it:
     /// the repositories (and those not taken in), their entries, blobs
     /// and proxies' cache rows, the server's users, listeners, grants,
-    /// tokens and share links, and the problems and warnings it gave.
+    /// tokens and share links, the authenticator apps and sealed secrets
+    /// (and those left out), and the problems and warnings it gave.
     pub fn counts(&self) -> String {
         let sum = |f: fn(&RepoReport) -> u64| self.repos.iter().map(f).sum::<u64>();
         format!(
             "{} repositories taken in, {} not; {} entries, blobs {} there, {} linked, {} copied; \
              {} cache rows ({} left out); {} users, {} listeners, {} grants, {} API tokens, \
-             {} share links; {} problems, {} warnings",
+             {} share links; {} authenticator apps ({} left out), {} secrets ({} left out); \
+             {} problems, {} warnings",
             self.repos.len(),
             self.failed.len(),
             sum(|r| r.entries),
@@ -155,6 +171,10 @@ impl ImportReport {
             self.grants,
             self.tokens,
             self.share_links,
+            self.enrolments,
+            self.enrolments_left_out,
+            self.secrets,
+            self.secrets_left_out,
             self.problems.len(),
             self.warnings.len(),
         )
@@ -387,6 +407,8 @@ pub fn import(
     let downloads = read_lines(&from.join("downloads.jsonl"))?;
     let mut unknown = Vec::new();
     let mut refused = Vec::new();
+    let (mut enrolments, mut enrolments_left) = (0, Vec::new());
+    let (mut secrets, mut secrets_left) = (0, Vec::new());
     app.db.write(|tx| {
         for u in users {
             tx.execute(
@@ -407,17 +429,152 @@ pub fn import(
         for t in rows(&server, "teams") {
             insert(tx, "teams", &["name", "created"], t)?;
         }
+        // Sign-in integrations before the members they added.
+        for i in rows(&server, "idps") {
+            let name = text(i, "name")?;
+            insert(
+                tx,
+                "idps",
+                &[
+                    "name",
+                    "kind",
+                    "config",
+                    "auto_signup",
+                    "allow_http",
+                    "enabled",
+                    "created",
+                ],
+                i,
+            )?;
+            let id = tx.last_insert_rowid();
+            match i.get("secret").and_then(Value::as_str) {
+                Some(h) => {
+                    let plain = unhex(h)
+                        .ok_or_else(|| Error::Invalid(format!("sign-in {name}: its secret is not hex")))?;
+                    let sealed = app.seal_for(Bound::Idp(id), &plain)?;
+                    tx.execute("UPDATE idps SET secret = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+                    secrets += 1;
+                }
+                None if i.get("has_secret").and_then(Value::as_bool) == Some(true) => {
+                    secrets_left.push(format!(
+                        "the secret of sign-in {name} is not in a dump made without --secrets: set it again"
+                    ));
+                }
+                None => {}
+            }
+        }
         for m in rows(&server, "team_members") {
-            // An older dump's members are members.
+            // An older dump's members are members, added by hand.
             let n = tx.execute(
-                "INSERT INTO team_members (team, user, role)
-                 SELECT t.id, u.id, ifnull(?3, 'member') FROM teams t, users u
-                 WHERE t.name = ?1 AND u.name = ?2",
-                rusqlite::params![sql(m.get("team")), sql(m.get("user")), sql(m.get("role"))],
+                "INSERT INTO team_members (team, user, role, source)
+                 SELECT t.id, u.id, ifnull(?3, 'member'), (SELECT id FROM idps WHERE name = ?4)
+                 FROM teams t, users u WHERE t.name = ?1 AND u.name = ?2",
+                rusqlite::params![
+                    sql(m.get("team")),
+                    sql(m.get("user")),
+                    sql(m.get("role")),
+                    sql(m.get("source"))
+                ],
             )?;
             if n == 0 {
                 return Err(Error::Invalid(format!("team member {m}: no such team or user")));
             }
+        }
+        for r in rows(&server, "idp_group_rules") {
+            let n = tx.execute(
+                "INSERT INTO idp_group_rules (idp, pattern, team, role)
+                 SELECT i.id, ?2, t.id, ?4 FROM idps i, teams t WHERE i.name = ?1 AND t.name = ?3",
+                rusqlite::params![
+                    sql(r.get("idp")),
+                    sql(r.get("pattern")),
+                    sql(r.get("team")),
+                    sql(r.get("role"))
+                ],
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid(format!("group rule {r}: no such sign-in or team")));
+            }
+        }
+        for x in rows(&server, "identities") {
+            let n = tx.execute(
+                "INSERT INTO identities (user, idp, subject, username, created, used)
+                 SELECT u.id, i.id, ?3, ?4, ?5, ?6 FROM users u, idps i
+                 WHERE u.name = ?1 AND i.name = ?2",
+                rusqlite::params_from_iter(
+                    ["user", "idp", "subject", "username", "created", "used"].map(|c| sql(x.get(c))),
+                ),
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid(format!("identity {x}: no such user or sign-in")));
+            }
+        }
+        for c in rows(&server, "recovery_codes") {
+            let n = tx.execute(
+                "INSERT INTO recovery_codes (user, hash, used)
+                 SELECT id, ?2, ?3 FROM users WHERE name = ?1",
+                rusqlite::params![sql(c.get("user")), sql(c.get("hash")), sql(c.get("used"))],
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid(format!("a recovery code of {}: no such user", c["user"])));
+            }
+        }
+        for k in rows(&server, "webauthn_keys") {
+            let user = text(k, "user")?;
+            // Bytes, as they are kept (a lookup by credential compares
+            // them), not their hex.
+            let bytes = |c: &str| {
+                k.get(c).and_then(Value::as_str).and_then(unhex).ok_or_else(|| {
+                    Error::Invalid(format!("a security key of {user}: its {c} is not hex"))
+                })
+            };
+            let (credential, public_key) = (bytes("credential")?, bytes("public_key")?);
+            let n = tx.execute(
+                "INSERT INTO webauthn_keys (user, name, credential, public_key, alg, sign_count,
+                                            created, used)
+                 SELECT id, ?2, ?3, ?4, ?5, ifnull(?6, 0), ?7, ?8 FROM users WHERE name = ?1",
+                rusqlite::params![
+                    user,
+                    sql(k.get("name")),
+                    credential,
+                    public_key,
+                    sql(k.get("alg")),
+                    sql(k.get("sign_count")),
+                    sql(k.get("created")),
+                    sql(k.get("used"))
+                ],
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid(format!("a security key of {user}: no such user")));
+            }
+        }
+        // An authenticator app comes with its seed, sealed for its user
+        // here; without one (a dump made without --secrets), its user
+        // turns it on again.
+        for t in rows(&server, "user_totp") {
+            let user = text(t, "user")?;
+            let Some(h) = t.get("seed").and_then(Value::as_str) else {
+                enrolments_left.push(user.to_string());
+                continue;
+            };
+            let seed = unhex(h)
+                .ok_or_else(|| Error::Invalid(format!("{user}'s authenticator seed is not hex")))?;
+            let id: i64 = tx
+                .query_row("SELECT id FROM users WHERE name = ?1", [user], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::Invalid(format!("an authenticator of {user}: no such user")))?;
+            let sealed = app.seal_for(Bound::Seed(id), &seed)?;
+            tx.execute(
+                "INSERT INTO user_totp (user, seed, confirmed, last_step, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    id,
+                    sealed,
+                    sql(t.get("confirmed")),
+                    sql(t.get("last_step")),
+                    sql(t.get("created"))
+                ],
+            )?;
+            enrolments += 1;
         }
         for w in rows(&server, "webhooks") {
             let mut w = w.clone();
@@ -561,6 +718,19 @@ pub fn import(
                 .into(),
         );
     }
+    rep.enrolments = enrolments;
+    rep.enrolments_left_out = enrolments_left.len();
+    if !enrolments_left.is_empty() {
+        rep.remake.push(format!(
+            "{} authenticator app(s) not taken in (a dump made without --secrets holds no seed): \
+             {} turn two-step sign-in on again",
+            enrolments_left.len(),
+            enrolments_left.join(", ")
+        ));
+    }
+    rep.secrets = secrets;
+    rep.secrets_left_out = secrets_left.len();
+    rep.remake.extend(secrets_left);
     for r in rows(&server, "trust_rules") {
         // A rule this cannot read is said as it is.
         rep.remake
@@ -598,7 +768,10 @@ pub fn import(
             Ok(x) => {
                 log(&format!("{name}: taken in"));
                 rep.repos.push(x);
-                rep.remake.extend(secrets_to_set(name, r));
+                let (set, left) = upstream_secrets(app, name, r)?;
+                rep.secrets += set;
+                rep.secrets_left_out += left.len();
+                rep.remake.extend(left);
             }
             Err(e) => {
                 // Not half there (what is kept of it by its id goes
@@ -768,21 +941,33 @@ fn internal(
     crate::jobs::block_on(checks)
 }
 
-/// The commands that set repository `name`'s upstream secrets again,
-/// which a dump names (`repo.json`'s `upstream_secrets`) but does not
-/// hold.
-fn secrets_to_set(name: &str, r: &Value) -> Vec<String> {
-    rows(r, "upstream_secrets")
-        .iter()
-        .map(|x| {
-            let kind = x["kind"].as_str().unwrap_or_default();
-            let user = if kind == "basic" { " --user USER" } else { "" };
-            format!(
-                "pkgpod repo secret {name} set {kind}{user} --origin {} (its upstream secret is not in a dump)",
-                x["origin"].as_str().unwrap_or_default()
-            )
-        })
-        .collect()
+/// Repository `name`'s upstream secrets (`repo.json`'s
+/// `upstream_secrets`), taken in: each a dump made with `--secrets`
+/// holds, sealed with this server's key; how many, and the commands
+/// that set the others again (a dump names them but does not hold
+/// them).
+fn upstream_secrets(app: &App, name: &str, r: &Value) -> Result<(usize, Vec<String>)> {
+    let mut set = 0;
+    let mut again = Vec::new();
+    for x in rows(r, "upstream_secrets") {
+        let kind = x["kind"].as_str().unwrap_or_default();
+        let origin = x["origin"].as_str().unwrap_or_default();
+        if let Some(h) = x.get("secret").and_then(Value::as_str) {
+            let k = pkgpod_engine::secrets::SecretKind::parse(kind)?;
+            let plain = unhex(h).ok_or_else(|| {
+                Error::Invalid(format!("{name}: upstream secret for {origin}: not hex"))
+            })?;
+            let id = app.engine.repo(name)?.id;
+            app.put_upstream_secret(id, origin, k, &plain, "host")?;
+            set += 1;
+            continue;
+        }
+        let user = if kind == "basic" { " --user USER" } else { "" };
+        again.push(format!(
+            "pkgpod repo secret {name} set {kind}{user} --origin {origin} (its upstream secret is not in a dump made without --secrets)"
+        ));
+    }
+    Ok((set, again))
 }
 
 /// Puts blob `d` in `store`: there already (whole, and not marked
@@ -879,10 +1064,18 @@ fn grants(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize
                 };
                 Some(id)
             };
+            // An older dump's admin grants may destroy, as new ones do.
             tx.execute(
-                "INSERT INTO grants (repo, user, team, role) VALUES (?1,
-                   (SELECT id FROM users WHERE name = ?2), (SELECT id FROM teams WHERE name = ?3), ?4)",
-                rusqlite::params![id, sql(g.get("user")), sql(g.get("team")), sql(g.get("role"))],
+                "INSERT INTO grants (repo, user, team, role, destroy) VALUES (?1,
+                   (SELECT id FROM users WHERE name = ?2), (SELECT id FROM teams WHERE name = ?3), ?4,
+                   ifnull(?5, 1))",
+                rusqlite::params![
+                    id,
+                    sql(g.get("user")),
+                    sql(g.get("team")),
+                    sql(g.get("role")),
+                    sql(g.get("destroy"))
+                ],
             )?;
             n += 1;
         }
@@ -969,8 +1162,35 @@ fn kept_token(
         Some("user") => TokenKind::User,
         Some("login") => TokenKind::Login,
         Some("repo") => TokenKind::Repo,
+        Some("master") => TokenKind::Master,
+        Some("host") => TokenKind::Host,
         Some(k) => return Ok(Err(format!("its kind {k} is not one this pkgpod knows"))),
         None => return Ok(Err("it has no kind".into())),
+    };
+    // A host token's master token is taken in before it (the dump
+    // lists it first), found by its hash.
+    let (parent, host) = match (kind, s("parent"), s("host")) {
+        (TokenKind::Host, Some(p), Some(h)) => {
+            let Ok(p) = p.parse::<Digest>() else {
+                return Ok(Err("its master token's hash is not a sha256".into()));
+            };
+            let found = tx
+                .query_row(
+                    "SELECT id FROM tokens WHERE hash = ?1 AND kind = 'master' AND user IS ?2",
+                    rusqlite::params![p, user_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            let Some(id) = found else {
+                return Ok(Err("its master token was not taken in".into()));
+            };
+            (Some(id), Some(h.to_string()))
+        }
+        (TokenKind::Host, _, _) => {
+            return Ok(Err("a host token names no master token or host".into()));
+        }
+        (_, None, None) => (None, None),
+        _ => return Ok(Err("only a host token names a master token or host".into())),
     };
     let Some(role) = s("role").and_then(|r| Role::parse(r).ok()) else {
         return Ok(Err(match s("role") {
@@ -1016,6 +1236,9 @@ fn kept_token(
             "a repository's token reads one repository, whole, and no more".into(),
         ));
     }
+    if kind == TokenKind::Master && role != Role::Read {
+        return Ok(Err("a master token's role is read".into()));
+    }
     Ok(Ok(crate::auth::KeptToken {
         user: user_id,
         name: name.to_string(),
@@ -1023,9 +1246,15 @@ fn kept_token(
         kind,
         repos,
         role,
+        // An older dump's tokens may not destroy, as new ones may not
+        // unless asked.
+        destroy: t.get("destroy").and_then(Value::as_i64).unwrap_or(0) != 0,
+        parent,
+        host,
         expires: t.get("expires").and_then(Value::as_i64),
         created,
         used: t.get("used").and_then(Value::as_i64),
+        used_addr: s("used_addr").map(str::to_string),
     }))
 }
 
@@ -1884,10 +2113,450 @@ mod tests {
         ExportOptions {
             blobs: Blobs::None,
             tokens: true,
+            secrets: false,
             downloads: true,
             audit: false,
             drop_protected_labels: false,
         }
+    }
+
+    /// An authenticator seed, of 20 bytes.
+    const SEED: &[u8] = b"hello-seed-0123456789";
+
+    /// To [`seed`]'s data, what two-step and outside sign-ins keep:
+    /// alice's authenticator app (its seed sealed), a recovery code and
+    /// a security key; a sign-in integration `corp` with a sealed
+    /// secret, a group rule and alice's account there, which put her in
+    /// team `ops`; an admin grant that may not destroy; a master token
+    /// and a host token it made.
+    fn seed_sign_in(app: &App) {
+        let alice: i64 = app
+            .db
+            .read(|c| {
+                c.query_row("SELECT id FROM users WHERE name = 'alice'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        app.auth.create_team("ops", None).unwrap();
+        app.auth
+            .grant("tree", "user:alice", crate::auth::Role::Admin)
+            .unwrap();
+        let seed = app.seal_for(Bound::Seed(alice), SEED).unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO user_totp (user, seed, confirmed, last_step, created)
+                     VALUES (?1, ?2, 5, 6, 4)",
+                    rusqlite::params![alice, seed],
+                )?;
+                tx.execute_batch(
+                    "INSERT INTO recovery_codes (user, hash, used)
+                       SELECT id, 'aa00', NULL FROM users WHERE name = 'alice';
+                     INSERT INTO webauthn_keys (user, name, credential, public_key, alg, sign_count,
+                                                created)
+                       SELECT id, 'key', X'0102', X'0a0b', -7, 3, 7 FROM users WHERE name = 'alice';
+                     INSERT INTO idps (name, kind, config, created)
+                       VALUES ('corp', 'oidc', '{\"issuer\":\"https://id.example.invalid\"}', 8);
+                     INSERT INTO idp_group_rules (idp, pattern, team, role)
+                       SELECT i.id, 'dev*', t.id, 'member' FROM idps i, teams t
+                       WHERE i.name = 'corp' AND t.name = 'ops';
+                     INSERT INTO identities (user, idp, subject, username, created)
+                       SELECT u.id, i.id, 'sub-1', 'alice.a', 9 FROM users u, idps i
+                       WHERE u.name = 'alice' AND i.name = 'corp';
+                     INSERT INTO team_members (team, user, role, source)
+                       SELECT t.id, u.id, 'member', i.id FROM teams t, users u, idps i
+                       WHERE t.name = 'ops' AND u.name = 'alice' AND i.name = 'corp';
+                     UPDATE grants SET destroy = 0 WHERE role = 'admin';
+                     INSERT INTO tokens (user, name, hash, kind, repos, role, created)
+                       SELECT id, 'fleet', zeroblob(32), 'master', '[]', 'read', 10
+                       FROM users WHERE name = 'alice';
+                     INSERT INTO tokens (user, name, hash, kind, parent, host, repos, role, destroy,
+                                         created, used_addr)
+                       SELECT user, 'fleet web1', X'0101010101010101010101010101010101010101010101010101010101010101',
+                              'host', id, 'web1', '[]', 'read', 1, 11, '127.0.0.1'
+                       FROM tokens WHERE name = 'fleet';",
+                )
+            })
+            .unwrap();
+        let id: i64 = app
+            .db
+            .read(|c| c.query_row("SELECT id FROM idps WHERE name = 'corp'", [], |r| r.get(0)))
+            .unwrap();
+        let secret = app.seal_for(Bound::Idp(id), b"hello-idp-secret").unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE idps SET secret = ?1 WHERE id = ?2",
+                    rusqlite::params![secret, id],
+                )
+            })
+            .unwrap();
+    }
+
+    /// Every file under `dir`, read.
+    fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.push((p.clone(), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Made with `--secrets`, a dump carries the sealed secrets
+    /// unsealed (its directory the owner's alone), and the import seals
+    /// each with its own key, for its row there: the seed, the sign-in
+    /// secret and the upstream secret open as they were, and the rest
+    /// of the sign-in rows come by name.
+    #[test]
+    fn a_dump_with_secrets_carries_them_and_the_import_seals_them_anew() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        seed_sign_in(&old);
+        let dump = d.path().join("dump");
+        let opt = ExportOptions {
+            secrets: true,
+            ..all()
+        };
+        export(&old, &dump, opt, &mut |_| {}).unwrap();
+        let mode = std::fs::metadata(&dump).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(!dump.join(crate::auth::seal::KEY_FILE).exists());
+        assert_eq!(
+            json_file(&dump.join("DUMP.json"))["options"]["secrets"],
+            true
+        );
+        let server = json_file(&dump.join("server.json"));
+        let hex = pkgpod_base::digest::hex;
+        assert_eq!(server["user_totp"][0]["seed"], hex(SEED));
+        assert_eq!(server["user_totp"][0]["user"], "alice");
+        assert_eq!(server["idps"][0]["secret"], hex(b"hello-idp-secret"));
+        let prox = json_file(&dump.join("repos/prox/repo.json"));
+        assert_eq!(
+            prox["upstream_secrets"][0]["secret"],
+            hex(b"acme:hello-pass")
+        );
+
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!(
+            (
+                rep.enrolments,
+                rep.enrolments_left_out,
+                rep.secrets,
+                rep.secrets_left_out
+            ),
+            (1, 0, 2, 0)
+        );
+        assert!(
+            rep.counts()
+                .contains("; 1 authenticator apps (0 left out), 2 secrets (0 left out); "),
+            "{}",
+            rep.counts()
+        );
+        // Only the trust rule is made again.
+        assert_eq!(rep.remake.len(), 1, "{:?}", rep.remake);
+        assert_ne!(
+            std::fs::read(old.secrets_key()).unwrap(),
+            std::fs::read(new.secrets_key()).unwrap()
+        );
+
+        // Sealed again, with the new key, each for its row here.
+        let (alice, sealed, confirmed, last_step): (i64, Vec<u8>, i64, i64) = new
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT t.user, t.seed, t.confirmed, t.last_step FROM user_totp t
+                     JOIN users u ON u.id = t.user WHERE u.name = 'alice'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(new.open_for(Bound::Seed(alice), &sealed).unwrap(), SEED);
+        assert!(new.open_for(Bound::Seed(alice + 1), &sealed).is_err());
+        assert_eq!((confirmed, last_step), (5, 6));
+        let (idp, sealed): (i64, Vec<u8>) = new
+            .db
+            .read(|c| {
+                c.query_row("SELECT id, secret FROM idps WHERE name = 'corp'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            new.open_for(Bound::Idp(idp), &sealed).unwrap(),
+            b"hello-idp-secret"
+        );
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:10/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "files" },
+        )
+        .unwrap()
+        .origin()
+        .unwrap();
+        let prox_id = new.engine.repo("prox").unwrap().id;
+        let want = crate::auth::seal::Secret::new(
+            pkgpod_engine::secrets::SecretKind::Basic,
+            Some("acme"),
+            "hello-pass",
+        )
+        .unwrap();
+        assert_eq!(new.upstream_secret(prox_id, &up).unwrap(), Some(want));
+
+        // The rest, by name; a security key found by its credential's
+        // bytes.
+        let q = |sql: &str| -> String {
+            new.db
+                .read(|c| c.query_row(sql, [], |r| r.get::<_, String>(0)))
+                .unwrap()
+        };
+        assert_eq!(
+            q("SELECT name FROM webauthn_keys WHERE credential = X'0102' AND public_key = X'0a0b'"),
+            "key"
+        );
+        assert_eq!(q("SELECT hash FROM recovery_codes"), "aa00");
+        assert_eq!(
+            q(
+                "SELECT x.subject || ' ' || x.username || ' ' || u.name FROM identities x
+               JOIN users u ON u.id = x.user"
+            ),
+            "sub-1 alice.a alice"
+        );
+        assert_eq!(
+            q(
+                "SELECT r.pattern || ' ' || t.name || ' ' || r.role FROM idp_group_rules r
+               JOIN teams t ON t.id = r.team"
+            ),
+            "dev* ops member"
+        );
+        assert_eq!(
+            q(
+                "SELECT t.name || ' ' || ifnull(i.name, '-') FROM team_members m
+               JOIN teams t ON t.id = m.team LEFT JOIN idps i ON i.id = m.source
+               ORDER BY t.name LIMIT 1 OFFSET 1"
+            ),
+            "ops corp"
+        );
+        assert_eq!(
+            q("SELECT group_concat(role || destroy, ' ') FROM
+               (SELECT role, destroy FROM grants WHERE user IS NOT NULL ORDER BY role)"),
+            "admin0 read1"
+        );
+        assert_eq!(
+            q(
+                "SELECT h.host || ' ' || p.name || ' ' || h.destroy || ' ' || h.used_addr
+               FROM tokens h JOIN tokens p ON p.id = h.parent WHERE h.kind = 'host'"
+            ),
+            "web1 fleet 1 127.0.0.1"
+        );
+        assert_eq!(rep.tokens, 3);
+    }
+
+    /// Made without `--secrets`, a dump holds no secret, sealed or not;
+    /// the import leaves out the authenticator app (its recovery code
+    /// and security key come) and says what to turn on and set again.
+    #[test]
+    fn a_dump_without_secrets_holds_none_and_says_what_to_set_again() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        seed_sign_in(&old);
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let hex = pkgpod_base::digest::hex;
+        let sealed: Vec<Vec<u8>> = old
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT (SELECT seed FROM user_totp), (SELECT secret FROM idps)",
+                    [],
+                    |r| Ok(vec![r.get(0)?, r.get(1)?]),
+                )
+            })
+            .unwrap();
+        let words: Vec<String> = [SEED, b"hello-idp-secret", b"acme:hello-pass"]
+            .iter()
+            .map(|b| hex(b))
+            .chain(sealed.iter().map(|b| hex(b)))
+            .chain(["hello-idp-secret".into(), "hello-pass".into()])
+            .collect();
+        for (p, body) in every_file(&dump) {
+            let body = String::from_utf8_lossy(&body);
+            for w in &words {
+                assert!(!body.contains(w.as_str()), "{} holds {w}", p.display());
+            }
+        }
+        let server = json_file(&dump.join("server.json"));
+        assert_eq!(server["idps"][0]["has_secret"], true);
+
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(
+            (
+                rep.enrolments,
+                rep.enrolments_left_out,
+                rep.secrets,
+                rep.secrets_left_out
+            ),
+            (0, 1, 0, 2)
+        );
+        assert!(
+            rep.counts()
+                .contains("; 0 authenticator apps (1 left out), 0 secrets (2 left out); "),
+            "{}",
+            rep.counts()
+        );
+        let said = |w: &str| rep.remake.iter().any(|m| m.contains(w));
+        assert!(
+            said("1 authenticator app(s) not taken in"),
+            "{:?}",
+            rep.remake
+        );
+        assert!(
+            said("alice turn two-step sign-in on again"),
+            "{:?}",
+            rep.remake
+        );
+        assert!(
+            said("the secret of sign-in corp is not in a dump"),
+            "{:?}",
+            rep.remake
+        );
+        assert!(
+            said("pkgpod repo secret prox set basic"),
+            "{:?}",
+            rep.remake
+        );
+        let n = |sql: &str| -> i64 { new.db.read(|c| c.query_row(sql, [], |r| r.get(0))).unwrap() };
+        assert_eq!(n("SELECT count(*) FROM user_totp"), 0);
+        assert_eq!(n("SELECT count(*) FROM recovery_codes"), 1);
+        assert_eq!(n("SELECT count(*) FROM webauthn_keys"), 1);
+        assert_eq!(n("SELECT count(*) FROM idps WHERE secret IS NULL"), 1);
+        assert_eq!(n("SELECT count(*) FROM identities"), 1);
+    }
+
+    /// A dump with a sealed secret that does not open (its key gone) is
+    /// not made with `--secrets`: nothing is left out unsaid.
+    #[test]
+    fn a_dump_with_secrets_stops_at_one_that_does_not_open() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        old.auth
+            .create_user("alice", "a long password", false)
+            .unwrap();
+        let alice: i64 = old
+            .db
+            .read(|c| {
+                c.query_row("SELECT id FROM users WHERE name = 'alice'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        let seed = old.seal_for(Bound::Seed(alice), SEED).unwrap();
+        old.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO user_totp (user, seed, created) VALUES (?1, ?2, 1)",
+                    rusqlite::params![alice, seed],
+                )
+            })
+            .unwrap();
+        let key = old.secrets_key();
+        drop(old);
+        std::fs::remove_file(&key).unwrap();
+        let old = super::super::tests::app(d.path());
+        let opt = ExportOptions {
+            secrets: true,
+            ..all()
+        };
+        let err = export(&old, &d.path().join("dump"), opt, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("alice's authenticator seed"), "{err}");
+        // Without --secrets it is made, the enrolment left out.
+        export(&old, &d.path().join("bare"), all(), &mut |_| {}).unwrap();
+    }
+
+    /// A dump of the build before sign-in integrations (no source of a
+    /// member, no destroy of a grant or a token, no sign-in rows) is
+    /// taken in: members by hand, admin grants that may destroy, tokens
+    /// that may not.
+    #[test]
+    fn an_older_dump_without_the_sign_in_rows_is_taken_in() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        old.auth
+            .grant("tree", "user:alice", crate::auth::Role::Admin)
+            .unwrap();
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let p = dump.join("server.json");
+        let mut server = json_file(&p);
+        for k in [
+            "idps",
+            "idp_group_rules",
+            "identities",
+            "user_totp",
+            "recovery_codes",
+            "webauthn_keys",
+        ] {
+            server.as_object_mut().unwrap().remove(k);
+        }
+        for (table, cols) in [
+            ("team_members", &["source"][..]),
+            ("grants", &["destroy"][..]),
+            ("tokens", &["destroy", "parent", "host", "used_addr"][..]),
+        ] {
+            for r in server[table].as_array_mut().unwrap() {
+                for c in cols {
+                    assert!(
+                        r.as_object_mut().unwrap().remove(*c).is_some(),
+                        "{table} {c}"
+                    );
+                }
+            }
+        }
+        std::fs::write(&p, serde_json::to_vec(&server).unwrap()).unwrap();
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!((rep.enrolments_left_out, rep.secrets_left_out), (0, 1));
+        let n = |sql: &str| -> i64 { new.db.read(|c| c.query_row(sql, [], |r| r.get(0))).unwrap() };
+        assert_eq!(n("SELECT count(*) FROM grants WHERE destroy != 1"), 0);
+        assert_eq!(n("SELECT count(*) FROM grants WHERE role = 'admin'"), 1);
+        assert_eq!(
+            n("SELECT count(*) FROM team_members WHERE source IS NOT NULL"),
+            0
+        );
+        assert_eq!(n("SELECT count(*) FROM tokens WHERE destroy = 0"), 1);
     }
 
     /// Exported, taken in elsewhere and exported again, the data is the
@@ -1980,7 +2649,7 @@ mod tests {
         assert_eq!(
             rep.remake[1],
             "pkgpod repo secret prox set basic --user USER --origin http://127.0.0.1:10 \
-             (its upstream secret is not in a dump)"
+             (its upstream secret is not in a dump made without --secrets)"
         );
         let prox_id = new.engine.repo("prox").unwrap().id;
         assert!(new.engine.upstream_secrets(prox_id).unwrap().is_empty());

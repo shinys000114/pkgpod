@@ -3064,8 +3064,9 @@ fn backup_while_working_then_restore() {
 }
 
 /// A proxy's upstream secrets come back with a restore: the key they
-/// are sealed with is in the backup, its owner's alone. A dump holds
-/// neither them nor the key, and its import says how to set them again.
+/// are sealed with is in the backup, its owner's alone. A dump made
+/// without --secrets holds neither them nor the key, and its import
+/// says how to set them again.
 #[test]
 fn secret_kept_across_a_backup_and_restore() {
     let mut s = Server::start();
@@ -3119,7 +3120,8 @@ fn secret_kept_across_a_backup_and_restore() {
     let (ok, out) = admin_of(&cfg3, &["import", dump.to_str().unwrap()]);
     assert!(ok, "{out}");
     let again = "to make again: pkgpod repo secret px set basic --user USER \
-                 --origin http://127.0.0.1:9 (its upstream secret is not in a dump)";
+                 --origin http://127.0.0.1:9 (its upstream secret is not in a dump made \
+                 without --secrets)";
     assert!(out.contains(again), "{out}");
     let db = rusqlite::Connection::open(d3.join("pkgpod.db")).unwrap();
     let n: i64 = db

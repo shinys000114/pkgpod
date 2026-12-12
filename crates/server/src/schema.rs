@@ -11,10 +11,13 @@
 use pkgpod_base::db::Db;
 
 const STEPS: &[&str] = &["
+-- People. `password` is an Argon2 hash; NULL for one who signs in only
+-- through a sign-in integration (idps), which every password check
+-- takes as a wrong password.
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
-    password TEXT NOT NULL,
+    password TEXT,
     admin INTEGER NOT NULL DEFAULT 0,
     disabled INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL
@@ -25,21 +28,28 @@ CREATE TABLE teams (
     created INTEGER NOT NULL
 );
 -- A team's members; an admin member manages the team (its members,
--- their roles), as a server admin does.
+-- their roles), as a server admin does. `source` is the sign-in
+-- integration whose group rules put the member there (its syncs add
+-- and remove those alone), NULL for one added by hand.
 CREATE TABLE team_members (
     team INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+    source INTEGER REFERENCES idps(id) ON DELETE CASCADE,
     PRIMARY KEY (team, user)
 );
 CREATE INDEX team_members_user ON team_members(user);
+CREATE INDEX team_members_source ON team_members(source) WHERE source IS NOT NULL;
 -- A user's or a team's role on a repository (`repo`, its engine id:
 -- the grant goes with it), or on every repository (`repo` NULL).
+-- `destroy`: an admin grant gives what cannot be undone (deleting the
+-- repository, a file version, keeping fewer versions) unless 0.
 CREATE TABLE grants (
     repo INTEGER REFERENCES repos(id) ON DELETE CASCADE,
     user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     team INTEGER REFERENCES teams(id) ON DELETE CASCADE,
     role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
+    destroy INTEGER NOT NULL DEFAULT 1,
     CHECK ((user IS NULL) != (team IS NULL))
 );
 CREATE UNIQUE INDEX grants_user ON grants(repo, user) WHERE user IS NOT NULL;
@@ -67,30 +77,43 @@ CREATE TABLE trust_rules (
 -- was made: 'user' by token create, 'login' by pkgpod login, 'trust'
 -- given by the trust rule `rule` for a CI's OIDC token (it goes with
 -- the rule), 'repo' a repository's, which no person holds (`user`
--- NULL). `role` is the most it may do, whatever its user may: read,
--- write, or admin (when asked for, never a trust rule's). `claims` is
+-- NULL), 'master' one that only makes host tokens (read, of its
+-- user's repositories or some), 'host' one a master token (`parent`,
+-- it goes with it) made for host `host`, one per host. `role` is the
+-- most it may do, whatever its user may: read, write, or admin (when
+-- asked for, never a trust rule's). `destroy`: it may do what cannot
+-- be undone, as its user may (made so only when asked). `claims` is
 -- where a trust rule's token deploys from, which the versions it
 -- writes keep: what its CI job's OIDC token said of it (JSON), NULL
--- when it said none.
+-- when it said none. `used_addr` is the client address of its last
+-- use.
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
     user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     hash BLOB NOT NULL UNIQUE,
-    kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust', 'repo')),
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust', 'repo', 'master', 'host')),
     rule INTEGER REFERENCES trust_rules(id) ON DELETE CASCADE,
+    parent INTEGER REFERENCES tokens(id) ON DELETE CASCADE,
+    host TEXT,
     repos TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
+    destroy INTEGER NOT NULL DEFAULT 0,
     expires INTEGER,
     created INTEGER NOT NULL,
     used INTEGER,
+    used_addr TEXT,
     claims TEXT,
     CHECK ((kind = 'trust') = (rule IS NOT NULL)),
     CHECK ((kind = 'repo') = (user IS NULL)),
+    CHECK ((kind = 'host') = (parent IS NOT NULL)),
+    CHECK ((kind = 'host') = (host IS NOT NULL)),
+    CHECK (kind != 'master' OR role = 'read'),
     CHECK (kind != 'trust' OR (expires IS NOT NULL AND role != 'admin')),
     CHECK (kind = 'trust' OR claims IS NULL)
 );
 CREATE INDEX tokens_user ON tokens(user);
+CREATE UNIQUE INDEX tokens_host ON tokens(parent, host) WHERE parent IS NOT NULL;
 CREATE INDEX tokens_rule ON tokens(rule) WHERE rule IS NOT NULL;
 CREATE INDEX tokens_trust_expires ON tokens(expires) WHERE kind = 'trust';
 -- The tokens a trust rule without a user gives, checked against it
@@ -124,14 +147,134 @@ CREATE TABLE login_locks (
     PRIMARY KEY (user, addr)
 ) WITHOUT ROWID;
 CREATE INDEX login_locks_until ON login_locks(until);
+-- Console sessions, by the sha256 of their cookie. `state`: 'full', or
+-- 'pending' (the password was right, the second step is to come), or
+-- 'enroll' (it may only turn a second step on, as the server's
+-- two_factor policy asks of its user). `method`: how it was made.
+-- `addr` and `ua` are its client's address (as login locks count it)
+-- and user agent, `used` its last request (to the minute), `challenge`
+-- a security key's challenge in flight.
 CREATE TABLE sessions (
     hash BLOB PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     csrf TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'full' CHECK (state IN ('pending', 'enroll', 'full')),
+    method TEXT NOT NULL CHECK (method IN ('password', 'totp', 'recovery', 'webauthn', 'sso',
+                                           'ldap', 'device')),
+    addr TEXT,
+    ua TEXT,
     created INTEGER NOT NULL,
-    expires INTEGER NOT NULL
+    expires INTEGER NOT NULL,
+    used INTEGER,
+    challenge TEXT
 ) WITHOUT ROWID;
 CREATE INDEX sessions_user ON sessions(user);
+-- A user's authenticator app: its seed sealed with the server's key
+-- (secrets.key, bound to the user), `confirmed` when a first code
+-- matched (NULL: its enrolment is not finished), `last_step` the
+-- 30-second step of the last code taken (none is taken twice).
+CREATE TABLE user_totp (
+    user INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    seed BLOB NOT NULL,
+    confirmed INTEGER,
+    last_step INTEGER,
+    created INTEGER NOT NULL
+);
+-- A user's recovery codes, by their sha256 (hex); `used` when one was.
+CREATE TABLE recovery_codes (
+    user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    hash TEXT NOT NULL,
+    used INTEGER,
+    PRIMARY KEY (user, hash)
+) WITHOUT ROWID;
+-- A user's security keys and passkeys (WebAuthn): the credential's id,
+-- its public key (COSE_Key) and algorithm, its signature count.
+CREATE TABLE webauthn_keys (
+    id INTEGER PRIMARY KEY,
+    user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    credential BLOB NOT NULL UNIQUE,
+    public_key BLOB NOT NULL,
+    alg INTEGER NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL,
+    used INTEGER
+);
+CREATE INDEX webauthn_keys_user ON webauthn_keys(user);
+-- Sign-in integrations a server admin sets: `kind` the provider's,
+-- `config` its settings (JSON), `secret` its client secret or LDAP
+-- service password sealed with the server's key (bound to the row).
+-- `auto_signup`: one who signs in first there is made a user;
+-- `allow_http`: its addresses may be plain http.
+CREATE TABLE idps (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('google', 'github', 'gitea', 'oidc', 'ldap')),
+    config TEXT NOT NULL,
+    secret BLOB,
+    auto_signup INTEGER NOT NULL DEFAULT 0,
+    allow_http INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL
+);
+-- A user's account at a sign-in integration: its `subject` there (one
+-- user each), the user name it gave.
+CREATE TABLE identities (
+    id INTEGER PRIMARY KEY,
+    user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    idp INTEGER NOT NULL REFERENCES idps(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    username TEXT,
+    created INTEGER NOT NULL,
+    used INTEGER,
+    UNIQUE (idp, subject),
+    UNIQUE (user, idp)
+);
+-- A sign-in integration's groups (`pattern`, '*' a wildcard) whose
+-- members it puts in team `team` with `role` at each sign-in.
+CREATE TABLE idp_group_rules (
+    id INTEGER PRIMARY KEY,
+    idp INTEGER NOT NULL REFERENCES idps(id) ON DELETE CASCADE,
+    pattern TEXT NOT NULL,
+    team INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('member', 'admin'))
+);
+CREATE INDEX idp_group_rules_idp ON idp_group_rules(idp);
+CREATE INDEX idp_group_rules_team ON idp_group_rules(team);
+-- Sign-ins at an integration under way, by the sha256 (hex) of their
+-- `state`, until `expires`: the nonce and PKCE verifier sent, and for a
+-- link of an account, the user who links it.
+CREATE TABLE login_flows (
+    state TEXT PRIMARY KEY,
+    idp INTEGER NOT NULL REFERENCES idps(id) ON DELETE CASCADE,
+    nonce TEXT NOT NULL,
+    verifier TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK (purpose IN ('login', 'link')),
+    user INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    CHECK ((purpose = 'link') = (user IS NOT NULL))
+) WITHOUT ROWID;
+CREATE INDEX login_flows_expires ON login_flows(expires);
+CREATE INDEX login_flows_idp ON login_flows(idp);
+CREATE INDEX login_flows_user ON login_flows(user) WHERE user IS NOT NULL;
+-- Device logins (pkgpod login --device) under way: the sha256 of the
+-- device's code, the code a person types in the console, the name its
+-- token gets, and who approved or denied it, until `expires`.
+CREATE TABLE device_codes (
+    id INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL UNIQUE,
+    user_code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'approved', 'denied')),
+    user INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    addr TEXT,
+    CHECK (state != 'approved' OR user IS NOT NULL)
+);
+CREATE INDEX device_codes_expires ON device_codes(expires);
+CREATE INDEX device_codes_user ON device_codes(user) WHERE user IS NOT NULL;
 CREATE TABLE listeners (
     name TEXT PRIMARY KEY,
     addr TEXT NOT NULL,
@@ -159,7 +302,8 @@ CREATE TABLE state (
 );
 -- Who did what to what. `kind` is what `target` names: a repository,
 -- a user, a team, a host, a webhook, a trust rule, a listener, a key, a
--- storage, a share link, or the server (target ''); `repo` that
+-- storage, a share link, a sign-in integration, or the server (target
+-- ''); `repo` that
 -- repository's id (no
 -- reference: rows outlive it), NULL when no repository had the name
 -- (`*`, every repository's grant). A repository's Activity is its
@@ -172,7 +316,7 @@ CREATE TABLE audit (
     action TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('repo', 'user', 'team', 'host', 'webhook',
                                        'hook', 'trust', 'listener', 'key', 'storage',
-                                       'share', 'server')),
+                                       'share', 'signin', 'server')),
     target TEXT NOT NULL,
     repo INTEGER,
     detail TEXT NOT NULL,
@@ -455,6 +599,169 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
 
+        // A master token reads, and makes host tokens: one per host,
+        // each going with it. Only a host token names a master and a
+        // host; a token may not destroy unless made so.
+        let host = |n: i64, kind: &str, parent: &str, host: &str, role: &str| {
+            run(&format!(
+                "INSERT INTO tokens (user, name, hash, kind, parent, host, repos, role, created)
+                   VALUES (1, 'h', x'{n:02x}', '{kind}', {parent}, {host}, '[]', '{role}', 1)"
+            ))
+        };
+        host(0x30, "master", "NULL", "NULL", "read").unwrap();
+        let master: i64 = db
+            .read(|c| c.query_row("SELECT id FROM tokens WHERE hash = x'30'", [], |r| r.get(0)))
+            .unwrap();
+        let m = master.to_string();
+        host(0x31, "host", &m, "'web1'", "read").unwrap();
+        host(0x32, "host", &m, "'web2'", "write").unwrap();
+        for (n, kind, parent, h, role, why) in [
+            (
+                0x33,
+                "master",
+                "NULL",
+                "NULL",
+                "write",
+                "a master token that writes",
+            ),
+            (0x34, "host", &m[..], "'web1'", "read", "a host twice"),
+            (
+                0x35,
+                "host",
+                "NULL",
+                "'web3'",
+                "read",
+                "a host token of no master",
+            ),
+            (
+                0x36,
+                "host",
+                &m[..],
+                "NULL",
+                "read",
+                "a host token of no host",
+            ),
+            (
+                0x37,
+                "user",
+                &m[..],
+                "NULL",
+                "read",
+                "a user token of a master",
+            ),
+            (
+                0x38,
+                "user",
+                "NULL",
+                "'web4'",
+                "read",
+                "a user token of a host",
+            ),
+        ] {
+            assert!(host(n, kind, parent, h, role).is_err(), "{why}");
+        }
+        let destroy: i64 = db
+            .read(|c| {
+                c.query_row("SELECT destroy FROM tokens WHERE hash = x'31'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(destroy, 0);
+        run("DELETE FROM tokens WHERE hash = x'30'").unwrap();
+        let n: i64 = db
+            .read(|c| c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 2);
+
+        // A session is full unless made otherwise, made some way.
+        let session = |n: i64, state: &str, method: &str| {
+            run(&format!(
+                "INSERT INTO sessions (hash, user, csrf, state, method, created, expires)
+                   VALUES (x'{n:02x}', 1, 'c', {state}, '{method}', 1, 2)"
+            ))
+        };
+        session(1, "'pending'", "password").unwrap();
+        session(2, "'enroll'", "ldap").unwrap();
+        run(
+            "INSERT INTO sessions (hash, user, csrf, method, created, expires)
+               VALUES (x'03', 1, 'c', 'sso', 1, 2)",
+        )
+        .unwrap();
+        let state: String = db
+            .read(|c| {
+                c.query_row("SELECT state FROM sessions WHERE hash = x'03'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(state, "full");
+        assert!(session(4, "'half'", "password").is_err(), "state");
+        assert!(session(5, "'full'", "magic").is_err(), "method");
+        assert!(
+            run("INSERT INTO sessions (hash, user, csrf, created, expires) VALUES (x'06', 1, 'c', 1, 2)")
+                .is_err(),
+            "a session made no way"
+        );
+        // A user may have no password (one who signs in elsewhere).
+        run("INSERT INTO users (id, name, created) VALUES (2, 'acme', 1)").unwrap();
+        // A sign-in integration of a kind pkgpod knows; a link's flow
+        // names its user, a sign-in's none.
+        let idp = |name: &str, kind: &str| {
+            run(&format!(
+                "INSERT INTO idps (name, kind, config, created) VALUES ('{name}', '{kind}', '{{}}', 1)"
+            ))
+        };
+        idp("corp", "oidc").unwrap();
+        assert!(idp("corp", "ldap").is_err(), "a name twice");
+        assert!(idp("other", "saml").is_err(), "kind");
+        let flow = |state: &str, purpose: &str, user: &str| {
+            run(&format!(
+                "INSERT INTO login_flows (state, idp, nonce, verifier, purpose, user, created, expires)
+                   VALUES ('{state}', 1, 'n', 'v', '{purpose}', {user}, 1, 2)"
+            ))
+        };
+        flow("a", "login", "NULL").unwrap();
+        flow("b", "link", "1").unwrap();
+        assert!(flow("c", "link", "NULL").is_err(), "a link of no one");
+        assert!(flow("d", "login", "1").is_err(), "a sign-in of someone");
+        assert!(flow("e", "join", "NULL").is_err(), "purpose");
+        // A user's account there once, and each account one user's.
+        let identity = |user: i64, subject: &str| {
+            run(&format!(
+                "INSERT INTO identities (user, idp, subject, created) VALUES ({user}, 1, '{subject}', 1)"
+            ))
+        };
+        identity(1, "s1").unwrap();
+        assert!(identity(1, "s2").is_err(), "two accounts of a user");
+        assert!(identity(2, "s1").is_err(), "an account of two users");
+        // What goes with an integration: its flows, accounts, the
+        // members its rules added.
+        run("INSERT INTO team_members (team, user, source) VALUES (1, 2, 1)").unwrap();
+        run("DELETE FROM idps WHERE name = 'corp'").unwrap();
+        let n: i64 = db
+            .read(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM login_flows) + (SELECT count(*) FROM identities)
+                          + (SELECT count(*) FROM team_members WHERE user = 2)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(n, 0);
+        // A device login is approved by someone.
+        let device = |n: i64, state: &str, user: &str| {
+            run(&format!(
+                "INSERT INTO device_codes (hash, user_code, name, state, user, created, expires)
+                   VALUES (x'{n:02x}', 'C{n}', 'cli', '{state}', {user}, 1, 2)"
+            ))
+        };
+        device(1, "pending", "NULL").unwrap();
+        device(2, "approved", "1").unwrap();
+        assert!(device(3, "approved", "NULL").is_err(), "approved by no one");
+        assert!(device(4, "lost", "NULL").is_err(), "state");
+
         // A job stopped with the server, and the one that runs it again.
         run(
             "INSERT INTO jobs (id, repo, kind, state, actor, created) VALUES (1, 1, 'sync', 'stopped', 's', 1);
@@ -483,6 +790,11 @@ mod tests {
 
         assert!(run("INSERT INTO grants (repo, user, role) VALUES (1, 1, 'owner')").is_err());
         run("INSERT INTO grants (repo, team, role) VALUES (1, 1, 'admin')").unwrap();
+        // An admin grant may destroy unless made not to.
+        let destroy: i64 = db
+            .read(|c| c.query_row("SELECT destroy FROM grants", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(destroy, 1);
         // One grant a subject on every repository (`repo` NULL), as on
         // one; none on a repository that is not there.
         run("INSERT INTO grants (repo, user, role) VALUES (NULL, 1, 'read')").unwrap();
