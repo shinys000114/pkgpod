@@ -12,11 +12,13 @@ use reqwest::Method as M;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::{answered, outcome, repo, repo_token, repos, succeeded, token, user};
+use crate::formats::{answered, repo, repo_token, repos, succeeded, token, user};
 
 const NOT_FOUND: &str = r#"{"error":"Not found"}"#;
 
-/// npm with its own home, config and cache under `home`.
+/// npm with its own home, config and cache under `home`, for at most
+/// [`NPM_SECS`]: one that has not ended then (npm once hung for good in
+/// npm install, waiting on nothing) is killed, and the test fails.
 fn npm(home: &Path, cwd: &Path, args: &[&str]) -> (bool, String) {
     let mut c = Command::new("npm");
     c.args(args)
@@ -26,9 +28,14 @@ fn npm(home: &Path, cwd: &Path, args: &[&str]) -> (bool, String) {
         .arg(home.join("cache"))
         .env("HOME", home)
         .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        .env_remove("NPM_CONFIG_REGISTRY");
-    outcome(c.current_dir(cwd).output().unwrap())
+        .env_remove("NPM_CONFIG_REGISTRY")
+        .current_dir(cwd);
+    run_within(c, Duration::from_secs(NPM_SECS)).unwrap_or_else(|e| panic!("npm {args:?}: {e}"))
 }
+
+/// How long an npm command of these tests may take: a few seconds
+/// each, on a loaded machine many times that.
+const NPM_SECS: u64 = 180;
 
 /// An npm home `dir`/`name` whose registry is `reg` (an http URL), with
 /// `tok` as its token there when given.

@@ -2293,3 +2293,66 @@ pub(crate) fn console_of<'a>(s: &'a Server, sid: &str) -> Console<'a> {
         csrf,
     }
 }
+
+/// Runs `c`, its standard input closed, for at most `limit`: whether it
+/// succeeded and what it said (its output, then its errors). One still
+/// running then is killed with its process group (a child of its, left
+/// holding the output, cannot keep this waiting): why, and what it had
+/// said, as the error.
+pub(crate) fn run_within(mut c: Command, limit: Duration) -> Result<(bool, String), String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::sync::{Arc, Mutex};
+    let mut ch = c
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let drain = |mut p: Box<dyn Read + Send>| {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g2 = got.clone();
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n @ 1..) = p.read(&mut buf) {
+                g2.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        (got, t)
+    };
+    let out = drain(Box::new(ch.stdout.take().unwrap()));
+    let err = drain(Box::new(ch.stderr.take().unwrap()));
+    let said = || {
+        let o = out.0.lock().unwrap();
+        let e = err.0.lock().unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o),
+            String::from_utf8_lossy(&e)
+        )
+    };
+    let t = Instant::now();
+    let status = loop {
+        if let Some(st) = ch.try_wait().unwrap() {
+            break st;
+        }
+        if t.elapsed() > limit {
+            let pid = rustix::process::Pid::from_raw(ch.id() as i32).unwrap();
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            let _ = ch.wait();
+            return Err(format!(
+                "still running after {}s, killed: {}",
+                limit.as_secs(),
+                said()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // What is left in the pipes, unless a child keeps them open.
+    let t = Instant::now();
+    while !(out.1.is_finished() && err.1.is_finished()) && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok((status.success(), said()))
+}
