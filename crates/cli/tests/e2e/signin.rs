@@ -410,9 +410,13 @@ fn signin_through_an_integration_at_the_console() {
     add_users(&s, &["alice"]);
     let ann = json!({"sub": "a-1", "preferred_username": "ann"});
 
-    // The login page offers it.
+    // The login page offers it, as a plain link (lane a, P10c).
     let login = browser().get(format!("{}/login", s.api)).send().unwrap();
-    assert!(login.text().unwrap().contains("hx-get=\"/login/sso\""));
+    let login = login.text().unwrap();
+    assert!(
+        login.contains("<a class=\"btn\" href=\"/login/sso/corp\">Continue with corp</a>"),
+        "{login}"
+    );
     let r = browser()
         .get(format!("{}/login/sso?next=/account", s.api))
         .send()

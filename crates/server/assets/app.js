@@ -1569,12 +1569,17 @@
   });
 })();
 
-// == lane a (P10b): security keys at the second step of signing in and
-// at its enrolment (navigator.credentials). The server's options come
-// in a data attribute or from the API, binary values in base64url; the
+// == lane a (P10c): signing in and My account. Security keys
+// (navigator.credentials) at the second step, at the first enrolment
+// the server asks for, added under My account, and touched there to
+// confirm a change of one's second steps. The server's options come in
+// a data attribute or from the API, binary values in base64url; the
 // browser's answer goes back the same way, with the session's CSRF
 // token. A challenge answered is spent: after a refusal the button
-// reloads the page for a new one.
+// reloads the page (or asks for a new one). The recovery codes' screen
+// (codes.html): copy, download as a file, Continue once "I have put
+// them somewhere safe" is ticked; filled here with the codes a key's
+// registration answers.
 (function () {
   function b64u(buf) {
     var s = "";
@@ -1607,6 +1612,16 @@
       allowCredentials: ids(o.allowCredentials),
     });
   }
+  // The session's CSRF token: the button's, else the page's (htmx's).
+  function csrfOf(el) {
+    var c = el.getAttribute("data-csrf");
+    if (c) return c;
+    try {
+      return JSON.parse(document.body.getAttribute("hx-headers") || "{}")["X-CSRF-Token"] || "";
+    } catch (e) {
+      return "";
+    }
+  }
   function send(url, csrf, body) {
     return fetch(url, {
       method: "POST",
@@ -1624,54 +1639,150 @@
       });
     });
   }
+  function around(btn) {
+    return btn.closest(".key-way") || btn.parentElement;
+  }
+  function waiting(btn, on) {
+    var w = around(btn).querySelector(".waiting");
+    if (w) w.hidden = !on;
+  }
   function refused(btn, e) {
-    var p = btn.parentElement.querySelector(".key-error");
+    waiting(btn, false);
+    btn.disabled = false;
+    var p = around(btn).querySelector(".key-error");
+    if (!p) return;
     if (e && e.name === "NotAllowedError") {
       p.textContent = "The security key was not used. Try again.";
     } else {
       p.textContent = (e && e.message) || "The security key did not answer.";
     }
     p.hidden = false;
-    btn.disabled = false;
-    if (e && e.sent) {
+    if (e && e.sent && btn.hasAttribute("data-key-sign-in")) {
       btn.textContent = "Try again";
       btn.setAttribute("data-reload", "");
     }
   }
-  function codes(box, list, go) {
-    var h = document.createElement("h1");
-    h.textContent = "Save your recovery codes";
-    var p = document.createElement("p");
-    p.className = "sentence";
-    p.textContent = "Two-step sign-in is on. If you lose your authenticator app or security key, each of these codes signs you in once. Keep them somewhere safe: they are not shown again.";
-    var ul = document.createElement("ul");
-    ul.className = "recovery-codes mono";
-    list.forEach(function (c) {
+  // What the next page says in a toast (the kit's pkgpod-made).
+  function made(text) {
+    try {
+      sessionStorage.setItem("pkgpod-made", JSON.stringify({ text: text, open: "" }));
+    } catch (e) {
+      /* not kept: said nowhere */
+    }
+  }
+  function codesText(box) {
+    var all = box.querySelectorAll(".codes li");
+    return Array.prototype.map.call(all, function (li) { return li.textContent; }).join("\n") + "\n";
+  }
+  // The codes' screen of `scope` filled with `list`, in place of the
+  // step that made them; Continue goes to `go`.
+  function showCodes(scope, list, go) {
+    var box = scope.querySelector("[data-codes]");
+    if (!box) {
+      location.assign(go);
+      return;
+    }
+    scope.querySelectorAll("[data-step]").forEach(function (s) { s.hidden = true; });
+    var ul = box.querySelector(".codes");
+    ul.replaceChildren.apply(ul, list.map(function (c) {
       var li = document.createElement("li");
       li.textContent = c;
-      ul.appendChild(li);
-    });
-    var a = document.createElement("a");
-    a.className = "btn primary";
-    a.href = go;
-    a.textContent = "Continue";
-    var brand = box.querySelector(".brand");
-    box.replaceChildren(brand, h, p, ul, a);
+      return li;
+    }));
+    box.querySelector("[data-codes-go]").setAttribute("href", go);
+    box.hidden = false;
+    var tick = box.querySelector("[data-codes-saved]");
+    if (tick) tick.focus();
   }
+  function copyText(text, done) {
+    function old() {
+      var t = document.createElement("textarea");
+      t.value = text;
+      t.setAttribute("readonly", "");
+      t.className = "offscreen";
+      document.body.appendChild(t);
+      t.select();
+      try {
+        if (document.execCommand("copy")) done();
+      } catch (e) {
+        /* not copied */
+      }
+      t.remove();
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, old);
+    } else {
+      old();
+    }
+  }
+  function codesClick(ev, t) {
+    var c = t.closest("[data-codes-copy]");
+    if (c) {
+      copyText(codesText(c.closest("[data-codes]")), function () {
+        c.textContent = "Copied";
+        setTimeout(function () { c.textContent = "Copy"; }, 1400);
+      });
+      return true;
+    }
+    var d = t.closest("[data-codes-download]");
+    if (d) {
+      var blob = new Blob([codesText(d.closest("[data-codes]"))], { type: "text/plain" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = "pkgpod-recovery-codes.txt";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      return true;
+    }
+    var go = t.closest("[data-codes-go]");
+    if (go) {
+      var tick = go.closest("[data-codes]").querySelector("[data-codes-saved]");
+      if (tick && !tick.checked) {
+        ev.preventDefault();
+        tick.focus();
+      } else if (go.hasAttribute("data-made")) {
+        made(go.getAttribute("data-made"));
+      }
+      return true;
+    }
+    return false;
+  }
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t.matches || !t.matches("[data-codes-saved]")) return;
+    var go = t.closest("[data-codes]").querySelector("[data-codes-go]");
+    if (go) go.setAttribute("aria-disabled", t.checked ? "false" : "true");
+  });
+  // A form a key's touch was put in: emptied of it once sent, so that
+  // a code typed next is what goes.
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var f = ev.detail.elt;
+    if (!f || !f.hasAttribute || !f.hasAttribute("data-step-form")) return;
+    f.querySelectorAll("input[data-key-field]").forEach(function (i) { i.value = ""; });
+  });
   document.addEventListener("click", function (ev) {
-    var btn = ev.target.closest && ev.target.closest("[data-key-sign-in], [data-key-enrol]");
+    var t = ev.target;
+    if (!t.closest || codesClick(ev, t)) return;
+    var btn = t.closest("[data-key-sign-in], [data-key-enrol], [data-key-add], [data-key-step]");
     if (!btn) return;
+    ev.preventDefault();
     if (btn.hasAttribute("data-reload")) {
       location.reload();
       return;
     }
+    var err = around(btn).querySelector(".key-error");
+    if (err) err.hidden = true;
     if (!window.PublicKeyCredential || !navigator.credentials) {
       refused(btn, new Error("This browser cannot use security keys."));
       return;
     }
-    var csrf = btn.getAttribute("data-csrf");
+    var csrf = csrfOf(btn);
     var next = btn.getAttribute("data-next") || "";
     btn.disabled = true;
+    waiting(btn, true);
     if (btn.hasAttribute("data-key-sign-in")) {
       var o = JSON.parse(btn.getAttribute("data-key-sign-in"));
       navigator.credentials.get({ publicKey: request(o) }).then(function (c) {
@@ -1687,8 +1798,33 @@
       }).catch(function (e) { refused(btn, e); });
       return;
     }
-    var box = btn.closest(".two-step");
-    var name = box.querySelector(".key-name");
+    if (btn.hasAttribute("data-key-step")) {
+      // A change of one's second steps confirmed by a touch: the answer
+      // goes in the form's hidden fields, and the form is sent.
+      var form = btn.closest("form");
+      send("/api/v1/me/keys/challenge", csrf, {}).then(function (o) {
+        return navigator.credentials.get({ publicKey: request(o) });
+      }).then(function (c) {
+        var put = function (n, v) {
+          var i = form.querySelector('input[name="' + n + '"]');
+          if (i) i.value = v;
+        };
+        put("credential_id", b64u(c.rawId));
+        put("client_data_json", b64u(c.response.clientDataJSON));
+        put("authenticator_data", b64u(c.response.authenticatorData));
+        put("signature", b64u(c.response.signature));
+        waiting(btn, false);
+        btn.disabled = false;
+        if (form.requestSubmit) form.requestSubmit();
+        else form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      }).catch(function (e) { refused(btn, e); });
+      return;
+    }
+    // A key registered: at the enrolment the server asks for, or under
+    // My account. The first second step comes with recovery codes.
+    var scope = btn.closest("[data-key-scope]") || btn.closest(".two-step") || document.body;
+    var name = scope.querySelector(".key-name");
+    var add = btn.hasAttribute("data-key-add");
     send("/api/v1/me/keys/options", csrf, {}).then(function (o) {
       return navigator.credentials.create({ publicKey: creation(o) });
     }).then(function (c) {
@@ -1698,8 +1834,15 @@
         attestation_object: b64u(c.response.attestationObject),
       });
     }).then(function (v) {
-      if (v.recovery_codes && v.recovery_codes.length) codes(box, v.recovery_codes, next || "/");
-      else location.assign(next || "/");
+      var go = next || (add ? location.pathname : "/");
+      if (v.recovery_codes && v.recovery_codes.length) {
+        showCodes(scope, v.recovery_codes, go);
+      } else if (add) {
+        made("Added the security key " + ((v.key && v.key.name) || "") + ".");
+        location.reload();
+      } else {
+        location.assign(go);
+      }
     }).catch(function (e) {
       // A key not registered spent no challenge the next one needs.
       if (e) e.sent = false;

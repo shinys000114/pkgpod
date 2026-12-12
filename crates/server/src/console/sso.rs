@@ -65,7 +65,7 @@ struct SsoPage {
 
 /// A page saying why a sign-in stopped, with a link back to log in.
 fn stopped(status: StatusCode, text: impl Into<String>) -> Response {
-    stopped_to(status, text, "/login", "Back to log in")
+    stopped_to(status, text, "/login", "Back to the login page")
 }
 
 fn stopped_to(
@@ -154,6 +154,30 @@ fn offered(app: &App) -> Result<Vec<Integration>> {
         .into_iter()
         .filter(|i| i.enabled && i.oauth())
         .collect())
+}
+
+/// What the login page offers besides the password (lane a, P10c):
+/// the integrations to continue with ([`offered`]), and the enabled
+/// LDAP integrations whose people type their directory's password in
+/// its form. None when they cannot be read (logged).
+pub(crate) fn login_ways(app: &App) -> (Vec<String>, Vec<String>) {
+    let all = match store::all(&app.db) {
+        Ok(all) => all,
+        Err(e) => {
+            tracing::warn!("sign-in integrations: {e}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let console = crate::ops::cli_dl::console_url(app).is_some();
+    let (mut sso, mut ldap) = (Vec::new(), Vec::new());
+    for i in all.into_iter().filter(|i| i.enabled) {
+        if !i.oauth() {
+            ldap.push(i.name);
+        } else if console {
+            sso.push(i.name);
+        }
+    }
+    (sso, ldap)
 }
 
 #[derive(Deserialize, Default)]

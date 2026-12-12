@@ -11,8 +11,11 @@
   <label class="field"><span>User</span><input name="user" autocomplete="username" required autofocus></label>
   <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
   <button type="submit">Log in</button>
-  {# Lane b (P10b): sign-in integrations. #}
-  <div hx-get="/login/sso{% if !next.is_empty() %}?next={{ next|urlencode }}{% endif %}" hx-trigger="load" hx-swap="outerHTML"></div>
+  {# Lane a (P10c): who types a directory's password here, and the
+     sign-in integrations, as plain links (no script needed). #}
+  {% if !ldap.is_empty() %}<p class="foot">People in the {% for n in ldap %}{% if !loop.first %}, {% endif %}{{ n }}{% endfor %} directory use their directory password here.</p>{% endif %}
+  {% if !sso.is_empty() %}<div class="or">or</div>
+  <div class="sso-links">{% for name in sso %}<a class="btn" href="/login/sso/{{ name }}{% if !next.is_empty() %}?next={{ next|urlencode }}{% endif %}">Continue with {{ name }}</a>{% endfor %}</div>{% endif %}
   {% if first %}<p class="muted small first-login">First time here? The user is <b>admin</b>; its password is the text inside the file <span class="mono">admin-password</span> in the server's data directory (its contents, not its path). Change it under Account: the file goes then.</p>{% endif %}
 </form>
 {% endblock %}

@@ -2,32 +2,32 @@
 {% extends "base.html" %}
 {% block title %}Log in a device · pkgpod{% endblock %}
 {% block main %}
-<div class="head"><div><h1>Log in a device</h1><p class="what">A device that runs pkgpod login --device shows a code: type it here to give it a login token of yours.</p></div></div>
+<div class="head"><div><h1>Log in a device</h1><p class="what">A device that runs pkgpod login --device shows a code. Type it here to give that device a login token of yours.</p></div></div>
+<div class="device-page">
+{% if off == "off" %}
+<div class="notice info"><p><b>Device login is off on this server.</b> A server admin turns it on under Server, Sign-in. Until then, paste a token into pkgpod login instead.</p></div>
+{% else if off == "no_address" %}
+<div class="notice info"><p><b>Device login needs the console's address.</b> A server admin sets it (console_url) under Server. Until then, paste a token into pkgpod login instead.</p></div>
+{% else %}
 {% match asked %}{% when Some with (a) %}
-<div class="card narrow">
-  <div class="card-head"><h2>Code {{ a.code }}</h2></div>
-  <div class="card-body">
-  <dl class="kv"><dt>Device</dt><dd>{{ a.name }}</dd><dt>Asked from</dt><dd>{{ a.addr }}</dd><dt>Asked at</dt><dd>{{ a.asked }}</dd><dt>Code ends</dt><dd>{{ a.ends }}</dd></dl>
-  <p class="empty-hint">Approve only a device you started this on yourself: it gets a login token of yours that writes (90 days).</p>
-  <div class="form-foot">
-    <form hx-post="/device" hx-target="#device-result"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve</button></form>
-    <form hx-post="/device" hx-target="#device-result"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="deny"><button type="submit" class="danger">Deny</button></form>
+<section class="group" id="device-ask">
+  <h2>Code {{ a.code }}</h2>
+  <dl class="dl"><dt>Device</dt><dd>{{ a.name }}</dd><dt>Asked from</dt><dd>{{ a.addr }}</dd><dt>Asked at</dt><dd>{{ a.asked }}</dd><dt>Code ends</dt><dd>{{ a.ends }}</dd></dl>
+  <div class="notice warn"><p><b>Approve only a device you started this on yourself.</b> It gets a login token of yours that uploads to every repository you can, for 90 days.</p></div>
+  <div class="device-acts">
+    <form hx-post="/device" hx-target="#device-ask" hx-swap="innerHTML"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="approve"><button class="btn primary" type="submit">Approve</button></form>
+    <form hx-post="/device" hx-target="#device-ask" hx-swap="innerHTML"><input type="hidden" name="code" value="{{ a.code }}"><input type="hidden" name="decision" value="deny"><button class="btn danger" type="submit">Deny</button></form>
   </div>
-  <div class="result" id="device-result"></div>
-  </div>
-</div>
+</section>
 {% when None %}
-<div class="card narrow">
-  <div class="card-head"><h2>Code</h2></div>
-  <div class="card-body">
-  {% if !code.is_empty() %}<p class="empty-hint">No device waits for code {{ code }}: it may have expired, or been used. Start again on the device.</p>{% endif %}
+<section class="group">
+  {% if !code.is_empty() %}<p class="error">No device waits for code {{ code }}: it may have ended, or been used. Start again on the device.</p>{% endif %}
   <form method="get" action="/device">
-    <div class="fields">
-      <label class="field"><span>Code the device shows</span><input name="code" required placeholder="ABCD-EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20"></label>
-    </div>
-    <div class="form-foot"><button type="submit">Continue</button></div>
+    <label class="field"><span>Code the device shows</span><input class="in" name="code" required placeholder="BCDF-GHJK" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20"></label>
+    <p class="device-acts"><button class="btn primary" type="submit">Continue</button></p>
   </form>
-  </div>
-</div>
+</section>
 {% endmatch %}
+{% endif %}
+</div>
 {% endblock %}

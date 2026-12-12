@@ -18,6 +18,18 @@ struct DevicePage {
     code: String,
     /// The device login waiting for it, if one does.
     asked: Option<AskedRow>,
+    /// Lane a (P10c): device logins are off (`off`), or have no
+    /// address to give (`no_address`); said in place of the rest.
+    off: &'static str,
+}
+
+/// What an approval or a denial did (lane a, P10c): in place of what
+/// asked for it.
+#[derive(Template)]
+#[template(path = "device_done.html")]
+struct DeviceDone {
+    approved: bool,
+    name: String,
 }
 
 struct AskedRow {
@@ -50,11 +62,27 @@ pub(crate) async fn device_page(
         Err(_) => Some(Error::Invalid(panicked())),
     };
     if let Some(e) = off {
-        let s = match &v {
-            Some(v) => v.shell("account").await,
-            None => Shell::anon(),
+        // Said on the page, with the status it had (who has not logged
+        // in is told as an error page).
+        let Some(v) = &v else {
+            return page_err(Shell::anon(), e);
         };
-        return page_err(s, e);
+        let st = e.status();
+        if st.is_server_error() {
+            return page_err(v.shell("account").await, e);
+        }
+        let mut r = render(&DevicePage {
+            s: v.shell("account").await,
+            code: String::new(),
+            asked: None,
+            off: if st == StatusCode::FORBIDDEN {
+                "off"
+            } else {
+                "no_address"
+            },
+        });
+        *r.status_mut() = st;
+        return r;
     }
     let Some(v) = v else {
         return ToLoginNext(login_href(&p)).into_response();
@@ -81,7 +109,12 @@ pub(crate) async fn device_page(
         asked: when(Some(a.created)),
         ends: when(Some(a.expires)),
     });
-    render(&DevicePage { s, code, asked })
+    render(&DevicePage {
+        s,
+        code,
+        asked,
+        off: "",
+    })
 }
 
 /// The device login waiting for the code posted approved (`decision`
@@ -119,18 +152,10 @@ pub(crate) async fn device_decide(
     })
     .await;
     match done {
-        Ok(Ok(a)) if approve => msg(
-            true,
-            format!(
-                "Approved: the device {} gets a login token of yours (role write, 90 days) \
-                 at its next ask. Delete it on your Account page.",
-                a.name
-            ),
-        ),
-        Ok(Ok(a)) => msg(
-            true,
-            format!("Denied: the device {} gets no token.", a.name),
-        ),
+        Ok(Ok(a)) => render(&DeviceDone {
+            approved: approve,
+            name: a.name,
+        }),
         Ok(Err(e)) => err_part(e),
         Err(_) => msg(false, panicked()),
     }

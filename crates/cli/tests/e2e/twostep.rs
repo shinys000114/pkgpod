@@ -868,6 +868,160 @@ fn two_step_the_preview_counts_directory_users() {
     );
 }
 
+/// A sign-in integration `name` of a Gitea, for the login page's
+/// "Continue with" (nobody reaches it).
+pub(crate) fn gitea_integration(s: &Server, name: &str) {
+    s.cli_in(
+        &[
+            "signin",
+            "add",
+            name,
+            "--kind",
+            "gitea",
+            "--client-id",
+            "pkgpod",
+            "--issuer",
+            "https://git.example.org",
+            "--secret-stdin",
+        ],
+        "hello-secret",
+    )
+    .unwrap();
+}
+
+/// Lane a (P10c): the console's pages of signing in. The login page
+/// offers the integrations as plain links and says who types a
+/// directory's password; the second step offers a key, an app's code
+/// and a recovery code; the enrolment the policy asks for says whom it
+/// asks, and has the recovery codes' screen (filled by the page's
+/// script after a key) with its tick; a full session has nothing to do
+/// there.
+#[test]
+fn two_step_console_pages_of_signing_in() {
+    use pkgpod_server::mfa::soft_key::SoftKey;
+    use reqwest::Method;
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let origin = s.api.trim_end_matches('/').to_string();
+    ldap_integration(&s, "corp-ldap");
+    gitea_integration(&s, "corp-sso");
+    let login = Client::new()
+        .get(format!("{}/login?next=/account", s.api))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for want in [
+        "<p class=\"foot\">People in the corp-ldap directory use their directory password here.</p>",
+        "<div class=\"or\">or</div>",
+        "<a class=\"btn\" href=\"/login/sso/corp-sso?next=/account\">Continue with corp-sso</a>",
+    ] {
+        assert!(login.contains(want), "{want}: {login}");
+    }
+    assert!(!login.contains("hx-get"), "{login}");
+    s.cli(&["signin", "set", "corp-ldap", "--enabled", "false"])
+        .unwrap();
+    let login = Client::new()
+        .get(format!("{}/login", s.api))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(!login.contains("directory password"), "{login}");
+
+    // An app and a key: one of these ways.
+    s.add_user("dev", &[]);
+    let me = Session::of(&s, "dev", "dev-password");
+    me.turn_on_app();
+    let (_, o) = me.call(Method::POST, "/api/v1/me/keys/options", Value::Null);
+    let mut body = SoftKey::new(8).register(&o, &origin);
+    body["name"] = json!("Blue key");
+    let (st, v) = me.call(Method::POST, "/api/v1/me/keys", body);
+    assert_eq!(st, 201, "{v}");
+    let (b, to, _) = Signing::start(&s, "dev", "dev-password", "");
+    let (_, page) = b.get(&to);
+    for want in [
+        "Your password was right. Now show it is you, one of these ways.",
+        ">Use a security key</button>",
+        "<div class=\"or\">or</div>",
+        "Code from your authenticator app",
+        "<summary>Use a recovery code</summary>",
+        "Each works once.",
+        "dev · <a href=\"/login\">Log in as someone else</a>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("style="), "{page}");
+
+    // The policy asks server admins: one turns a step on, a key here.
+    s.pkgpod("settings --two-factor admins");
+    s.cli_in(
+        &["user", "add", "gina", "--admin", "--password-stdin"],
+        "gina-password",
+    )
+    .unwrap();
+    let (b, to, _) = Signing::start(&s, "gina", "gina-password", "/account");
+    let (_, page) = b.get(&to);
+    for want in [
+        "This server asks server admins for a second step after the password.",
+        "<summary>Use a security key instead</summary>",
+        "gina · Until then, your password works for nothing else",
+        "<div class=\"codes-box\" data-codes hidden>",
+        "<h1>Save your recovery codes</h1>",
+        "<input type=\"checkbox\" data-codes-saved> I have put them somewhere safe",
+        "data-codes-go aria-disabled=\"true\">Continue</a>",
+        "data-next=\"/account\"",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let csrf = attr(&page, "data-csrf");
+    let (_, o) = b.api(Method::POST, "/api/v1/me/keys/options", &csrf, json!({}));
+    let mut body = SoftKey::new(9).register(&o, &origin);
+    body["name"] = json!("Red key");
+    let (st, v) = b.api(Method::POST, "/api/v1/me/keys", &csrf, body);
+    assert_eq!(
+        (st, v["recovery_codes"].as_array().unwrap().len()),
+        (201, 10)
+    );
+    // A full session: nothing to set up here.
+    let (st, _) = b.get("/login/second?next=/account");
+    assert_eq!(st, 303);
+    let r = b.second_post(&csrf, "123456");
+    assert_eq!(r.status().as_u16(), 303);
+    assert_eq!(r.headers()["location"], "/");
+
+    // Log in a device: off, said so; on, a code in its alphabet.
+    let (st, page) = b.get("/device");
+    assert_eq!(st, 403, "{page}");
+    assert!(
+        page.contains("A server admin turns it on under Server, Sign-in."),
+        "{page}"
+    );
+    s.pkgpod("settings --device-login true");
+    let (st, page) = b.get("/device");
+    assert_eq!(st, 200, "{page}");
+    assert!(page.contains("placeholder=\"BCDF-GHJK\""), "{page}");
+    let (st, page) = b.get("/device?code=BCDF-GHJK");
+    assert_eq!(st, 200, "{page}");
+    assert!(
+        page.contains("No device waits for code BCDF-GHJK: it may have ended, or been used."),
+        "{page}"
+    );
+}
+
+impl Signing<'_> {
+    /// `/login/second` posted with `code` and the session's CSRF token,
+    /// whatever page it shows: the answer.
+    fn second_post(&self, csrf: &str, code: &str) -> Response {
+        self.c
+            .post(format!("{}/login/second", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .form(&[("csrf", csrf), ("code", code)])
+            .send()
+            .unwrap()
+    }
+}
+
 /// `pkgpod admin <args>` on `s`'s data with `stdin`: (ok, output).
 fn admin_in(s: &Server, args: &[&str], stdin: &str) -> (bool, String) {
     use std::io::Write;

@@ -1,0 +1,5 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane a (P10c): a device's login approved or denied, in place of what
+   asked for it. #}
+{% if approved %}<div class="notice ok"><p><b>Approved.</b> {{ name }} gets a login token of yours (uploads, 90 days) at its next ask. It is listed as “device {{ name }}” under <a href="/account#tokens">My account, Tokens</a>; delete it there to cut the device off.</p></div>
+{% else %}<div class="notice"><p><b>Denied:</b> {{ name }} gets no token.</p></div>{% endif %}

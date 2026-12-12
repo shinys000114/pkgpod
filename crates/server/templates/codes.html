@@ -1,0 +1,16 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane a (P10c): recovery codes, shown once, after the first second
+   step (an app or a key) and when new ones are made: one screen, on
+   the second step's page and in My account. Empty and hidden, the
+   page's script fills it with the codes a security key's registration
+   answers. Continue waits for the tick (app.js); without the script
+   it is a plain link. #}
+<div class="codes-box" data-codes{% if codes.is_empty() %} hidden{% endif %}>
+  {% if page %}<h1>Save your recovery codes</h1>{% else %}<h2>Save your recovery codes</h2>{% endif %}
+  <p>{% if fresh %}If you lose your phone or your security key, each of these signs you in once. Any codes you had before no longer work.{% else %}Two-step sign-in is on. If you lose your phone or your security key, each of these signs you in once.{% endif %}</p>
+  <ul class="codes">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
+  <p class="codes-acts"><button class="btn small" type="button" data-codes-copy>Copy</button><button class="btn small" type="button" data-codes-download>Download as a file</button></p>
+  <p class="never">They are not shown again.</p>
+  <label class="tick"><input type="checkbox" data-codes-saved> I have put them somewhere safe</label>
+  <a class="btn primary" href="{{ go }}" data-codes-go aria-disabled="true"{% if fresh %} data-made="Saved. Codes from before no longer work."{% endif %}>{% if fresh %}Done{% else %}Continue{% endif %}</a>
+</div>

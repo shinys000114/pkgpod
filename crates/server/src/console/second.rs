@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The second step of signing in (lane a, P10b): after a right
+//! The second step of signing in (lane a, P10b; P10c): after a right
 //! password, an authenticator app's code or a recovery code (or a
 //! security key) makes the session a full one; a user the server asks
-//! to turn two-step sign-in on first sets up an authenticator app here,
-//! and keeps the recovery codes shown once. A signed-in user without a
-//! second step sets one up on the same page. Where the user was going
-//! (`next`, a page of the console's own) is carried through.
+//! to turn two-step sign-in on first sets up an authenticator app (or a
+//! security key) here, and keeps the recovery codes shown once. A full
+//! session sets one up under My account instead. Where the user was
+//! going (`next`, a page of the console's own) is carried through.
 
 use std::time::Duration;
 
@@ -30,16 +30,12 @@ pub(crate) struct SecondPage {
     /// What the page asks: "code" (the second step), "enrol" (turning
     /// one on) or "codes" (recovery codes to keep).
     pub(crate) mode: &'static str,
-    /// The server asks the user for two-step sign-in.
-    pub(crate) required: bool,
     /// Enrolment: the QR code (SVG) and the seed in base32.
     pub(crate) qr: String,
     pub(crate) secret: String,
     /// Recovery codes, shown once, and where to go on.
     pub(crate) codes: Vec<String>,
     pub(crate) go: String,
-    /// The session is signing in (not a full one).
-    pub(crate) signing_in: bool,
     /// The second step: the options of `navigator.credentials.get()`
     /// (JSON) for the user's security keys; empty without one.
     pub(crate) key_options: String,
@@ -48,6 +44,24 @@ pub(crate) struct SecondPage {
     pub(crate) key_enrol: bool,
     /// The second step: an authenticator app is on (its code is asked).
     pub(crate) app: bool,
+    /// The enrolment: whom the server asks it of, in words.
+    pub(crate) who: &'static str,
+    /// The recovery codes' screen ([`CodesPart`]): on a page of its
+    /// own; the first ones made.
+    pub(crate) page: bool,
+    pub(crate) fresh: bool,
+}
+
+/// The recovery codes, shown once (`codes.html`): after the first
+/// second step, or new ones made (`fresh`); in a page (`page`) or a
+/// modal; Continue (or Done) goes to `go`.
+#[derive(Template)]
+#[template(path = "codes.html")]
+pub(crate) struct CodesPart {
+    pub(crate) codes: Vec<String>,
+    pub(crate) go: String,
+    pub(crate) fresh: bool,
+    pub(crate) page: bool,
 }
 
 impl SecondPage {
@@ -59,15 +73,16 @@ impl SecondPage {
             next: next.to_string(),
             user: user.name.clone(),
             mode,
-            required: false,
             qr: String::new(),
             secret: String::new(),
             codes: Vec::new(),
             go: onward(next),
-            signing_in: true,
             key_options: String::new(),
             key_enrol: false,
             app: true,
+            who: "everyone",
+            page: true,
+            fresh: false,
         }
     }
 }
@@ -124,12 +139,16 @@ async fn page_for(
     error: Option<String>,
 ) -> Response {
     let (app2, u2, sid2) = (app.clone(), u.clone(), sid.to_string());
+    if state == SessionState::Full {
+        // Signed in: nothing to do here. A second step is set up under
+        // My account.
+        return Redirect::to(&onward(next)).into_response();
+    }
     let read = tokio::task::spawn_blocking(move || -> Result<_> {
         let on = app2.auth.two_step_on(u2.id)?;
-        let required = app2.auth.policy_covers(&u2)?;
-        let enrol = match (state, on) {
-            (SessionState::Pending, _) | (SessionState::Full, true) => None,
-            _ => Some(app2.totp_enrolment(&u2, false)?),
+        let enrol = match state {
+            SessionState::Enroll if !on => Some(app2.totp_enrolment(&u2, false)?),
+            _ => None,
         };
         let keys = match enrol {
             None if state == SessionState::Pending => app2
@@ -140,18 +159,20 @@ async fn page_for(
         };
         let key_enrol = enrol.is_some() && app2.relying_party().is_ok();
         let app = app2.auth.two_step(&u2)?.app;
-        Ok((on, required, enrol, keys, key_enrol, app))
+        let policy =
+            crate::auth::keys::get_setting(&app2.db, crate::ops::settings::TWO_FACTOR.name)?;
+        let who = match policy.as_deref() {
+            Some("admins") => "server admins",
+            _ => "everyone",
+        };
+        Ok((enrol, keys, key_enrol, app, who))
     })
     .await;
-    let (on, required, enrol, keys, key_enrol, app) = match read {
+    let (enrol, keys, key_enrol, app, who) = match read {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return page_err(shell(csrf), e),
         Err(e) => return page_err(shell(csrf), e.into()),
     };
-    if state == SessionState::Full && on {
-        // Nothing to do here: signed in, with a second step.
-        return Redirect::to(&onward(next)).into_response();
-    }
     let mut p = match enrol {
         None => SecondPage::new(shell(csrf), csrf, next, u, "code"),
         Some(e) => {
@@ -161,12 +182,11 @@ async fn page_for(
             p
         }
     };
-    p.required = required;
     p.error = error;
-    p.signing_in = state != SessionState::Full;
     p.key_options = keys;
     p.key_enrol = key_enrol;
     p.app = app;
+    p.who = who;
     render(&p)
 }
 
@@ -287,7 +307,9 @@ pub(crate) async fn second(
                 }
             }
         }
-        SessionState::Enroll | SessionState::Full => {
+        // Signed in: a second step is set up under My account.
+        SessionState::Full => Redirect::to(&onward(&next)).into_response(),
+        SessionState::Enroll => {
             let (app2, u2, code) = (app.clone(), u.clone(), f.code.clone());
             let r = tokio::task::spawn_blocking(move || app2.totp_confirm(&u2, &code)).await;
             let codes = match r {
@@ -304,13 +326,9 @@ pub(crate) async fn second(
                 p.go = go;
                 render(&p)
             };
-            if state == SessionState::Enroll {
-                match app.auth.finish_session(&sid, "totp") {
-                    Ok(true) => signed_in(&app, &h, &sid, &u, "totp", to),
-                    _ => to_login(&next),
-                }
-            } else {
-                to
+            match app.auth.finish_session(&sid, "totp") {
+                Ok(true) => signed_in(&app, &h, &sid, &u, "totp", to),
+                _ => to_login(&next),
             }
         }
     }

@@ -619,7 +619,7 @@ fn login_device_codes_approved_denied_and_expired() {
     s.pkgpod("settings --device-login false");
     let (st, body) = dev.get("/device");
     assert_eq!(st, 403, "{body}");
-    assert!(body.contains("device login is off"), "{body}");
+    assert!(body.contains("Device login is off"), "{body}");
 }
 
 /// `pkgpod login --device` prints where to approve its code, waits, and

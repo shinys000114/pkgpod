@@ -5,48 +5,54 @@
 <div class="login two-step">
   <span class="brand"><span class="logo">p</span>pkgpod</span>
 {% if mode == "codes" %}
-  <h1>Save your recovery codes</h1>
-  <p class="sentence">Two-step sign-in is on. If you lose your authenticator app or security key, each of these codes signs you in once. Keep them somewhere safe: they are not shown again.</p>
-  <ul class="recovery-codes mono">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
-  <a class="btn primary" href="{{ go }}">Continue</a>
+  {% include "codes.html" %}
 {% else if mode == "enrol" %}
+  <div class="step-part" data-step>
   <h1>Turn on two-step sign-in</h1>
-  {% if required %}<p class="sentence">This server asks for a second step after your password. Set one up to go on.</p>{% endif %}
-  <p class="sentence">Scan this code with an authenticator app, or type in the key under it. Then enter the six-digit code the app shows.</p>
+  <p>This server asks {{ who }} for a second step after the password. Set one up to go on.</p>
+  <p class="kind">Scan this with an authenticator app, or type the key under it. Then type the code the app shows.</p>
   <div class="qr">{{ qr|safe }}</div>
   <p class="mono secret">{{ secret }}</p>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
   <form method="post" action="/login/second">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
-    <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
-    <button type="submit">Turn on</button>
+    <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" placeholder="6 digits" autocomplete="one-time-code" required autofocus></label>
+    <button class="btn primary" type="submit">Turn on</button>
   </form>
   {% if key_enrol %}
   <details class="other-way">
     <summary>Use a security key instead</summary>
     <div class="key-way">
-      <label class="field"><span>Name of the security key</span><input class="key-name" value="Security key" maxlength="64"></label>
-      <button type="button" data-key-enrol data-csrf="{{ csrf }}" data-next="{{ go }}">Register a security key</button>
+      <label class="field"><span>Name of the key</span><input class="key-name" value="Security key" maxlength="64"></label>
+      <button class="btn" type="button" data-key-enrol data-csrf="{{ csrf }}" data-next="{{ go }}">Register a security key</button>
+      <p class="waiting" hidden>Touch your security key, or choose it in the window your browser opened.</p>
       <p class="error key-error" hidden></p>
     </div>
   </details>
   {% endif %}
+  <p class="foot">{{ user }} · Until then, your password works for nothing else: apt, docker, npm and pip need a token.</p>
+  <p class="foot"><a href="/login">Log in as someone else</a></p>
+  </div>
+  {% include "codes.html" %}
 {% else %}
   <h1>Two-step sign-in</h1>
+  <p class="kind">Your password was right. {% if !key_options.is_empty() && app %}Now show it is you, one of these ways.{% else if !key_options.is_empty() %}Now use your security key.{% else %}Now type the code your authenticator app shows.{% endif %}</p>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
   {% if !key_options.is_empty() %}
   <div class="key-way">
-    <button type="button" data-key-sign-in="{{ key_options }}" data-csrf="{{ csrf }}" data-next="{{ next }}">Use a security key</button>
+    <button class="btn{% if !app %} primary{% endif %}" type="button" data-key-sign-in="{{ key_options }}" data-csrf="{{ csrf }}" data-next="{{ next }}">Use a security key</button>
+    <p class="waiting" hidden>Touch your security key, or choose it in the window your browser opened.</p>
     <p class="error key-error" hidden></p>
   </div>
   {% endif %}
   {% if app %}
+  {% if !key_options.is_empty() %}<div class="or">or</div>{% endif %}
   <form method="post" action="/login/second">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
-    <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
-    <button type="submit">Sign in</button>
+    <label class="field"><span>Code from your authenticator app</span><input name="code" inputmode="numeric" placeholder="6 digits" autocomplete="one-time-code" required autofocus></label>
+    <button class="btn primary" type="submit">Sign in</button>
   </form>
   {% endif %}
   <details class="other-way">
@@ -55,10 +61,11 @@
       <input type="hidden" name="csrf" value="{{ csrf }}">
       {% if !next.is_empty() %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
       <label class="field"><span>Recovery code</span><input name="code" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
-      <button type="submit">Sign in</button>
+      <button class="btn" type="submit">Sign in</button>
     </form>
+    <p class="kind small-print">Each works once. After this, My account says how many are left.</p>
   </details>
+  <p class="foot">{{ user }} · <a href="/login">Log in as someone else</a></p>
 {% endif %}
-  {% if signing_in %}<p class="muted small">{{ user }} · <a href="/login">Log in as someone else</a></p>{% else if mode == "enrol" %}<p class="muted small"><a href="{{ go }}">Not now</a></p>{% endif %}
 </div>
 {% endblock %}

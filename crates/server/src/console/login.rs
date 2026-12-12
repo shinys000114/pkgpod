@@ -24,6 +24,26 @@ pub(crate) struct LoginPage {
     /// The console's page to go to once logged in ([`local_path`]):
     /// empty for the repositories.
     pub(crate) next: String,
+    /// Lane a (P10c): the sign-in integrations to continue with, and
+    /// the LDAP ones whose people use this form ([`super::sso::login_ways`]).
+    pub(crate) sso: Vec<String>,
+    pub(crate) ldap: Vec<String>,
+}
+
+impl LoginPage {
+    /// The login page, saying `error`, with a new CSRF token.
+    fn of(app: &App, csrf: &str, error: Option<String>, next: &str) -> LoginPage {
+        let (sso, ldap) = super::sso::login_ways(app);
+        LoginPage {
+            s: Shell::anon(),
+            error,
+            csrf: csrf.to_string(),
+            first: first_login(app),
+            next: next_of(next),
+            sso,
+            ldap,
+        }
+    }
 }
 
 /// The login page's query: where to go once logged in.
@@ -95,13 +115,7 @@ pub(crate) fn secure(app: &App, h: &HeaderMap) -> bool {
 
 pub(crate) async fn login_page(State(app): St, h: HeaderMap, Query(q): Query<NextQ>) -> Response {
     let csrf = pkgpod_base::random_hex(16);
-    let mut r = render(&LoginPage {
-        s: Shell::anon(),
-        error: None,
-        csrf: csrf.clone(),
-        first: first_login(&app),
-        next: next_of(&q.next),
-    });
+    let mut r = render(&LoginPage::of(&app, &csrf, None, &q.next));
     r.headers_mut().append(
         header::SET_COOKIE,
         cookie_header(LOGIN_CSRF, &csrf, 600, secure(&app, &h)),
@@ -136,13 +150,7 @@ pub(crate) async fn login(
 ) -> Response {
     let again_to = |e: &str, next: &str| {
         let csrf = pkgpod_base::random_hex(16);
-        let mut r = render(&LoginPage {
-            s: Shell::anon(),
-            error: Some(e.to_string()),
-            csrf: csrf.clone(),
-            first: first_login(&app),
-            next: next_of(next),
-        });
+        let mut r = render(&LoginPage::of(&app, &csrf, Some(e.to_string()), next));
         r.headers_mut().append(
             header::SET_COOKIE,
             cookie_header(LOGIN_CSRF, &csrf, 600, secure(&app, &h)),
