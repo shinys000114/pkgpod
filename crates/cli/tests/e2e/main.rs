@@ -72,4 +72,5 @@ mod quota_clients;
 mod signin_more;
 mod twostep_dump;
 // Lane c (P10c).
+mod console_signin_tab;
 mod console_usage;

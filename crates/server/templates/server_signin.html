@@ -1,0 +1,124 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane c (P10c): Server → Sign-in (SigninPage): two-step sign-in with who has not set one up,
+   the services people sign in with (Add a service, Change…, Turn off, Remove…), teams from
+   their groups, Devices, Unused tokens with what would go tonight, Reverse proxies with where
+   this page came from. #}
+{% extends "server_base.html" %}
+{% block title %}Sign-in · Server · pkgpod{% endblock %}
+{% block section %}
+<div class="set-page si-page">
+
+<section class="group" id="si-2fa">
+  <h2>Two-step sign-in</h2>
+  <p class="why">Who must give a second step after a password: a code from an authenticator app, or a security key. Sign-ins through another service are not asked: those ask their own.</p>
+  <form hx-post="/c/signin/settings" hx-target="#server-result">
+    <div class="choices" hx-get="/admin/server/signin/two-factor" hx-trigger="change" hx-include="closest form" hx-target="#si-2fa-preview">
+      <label class="choice"><input type="radio" name="two_factor" value="off"{% if two_factor == "off" %} checked{% endif %}><div><b>Nobody is asked</b><span>Each person may turn it on under My account.</span></div></label>
+      <label class="choice"><input type="radio" name="two_factor" value="admins"{% if two_factor == "admins" %} checked{% endif %}><div><b>Server admins</b><span>They can do everything, so a stolen password does the most harm.</span></div></label>
+      <label class="choice"><input type="radio" name="two_factor" value="everyone"{% if two_factor == "everyone" %} checked{% endif %}><div><b>Everyone who signs in with a password</b><span>LDAP passwords included.</span></div></label>
+    </div>
+    <div id="si-2fa-preview" class="si-preview"><p class="preview">{{ two_preview }}</p></div>
+    <div class="set-f"><div class="help">Nobody is locked out. At their next sign-in they set one up before anything else, and until then their password works for nothing else: apt, docker, npm and pip need a token instead.</div></div>
+    <p><button class="btn primary" type="submit">Save</button></p>
+  </form>
+  <details class="more"><summary>If everyone who could turn it off has lost theirs</summary>
+    <p class="empty-hint">On the server, as its user: this works whatever is set here, and is kept in the audit log.</p>
+    <div class="cmd">sudo -u pkgpod pkgpod admin reset-2fa <span class="ph">USER</span></div>
+  </details>
+</section>
+
+<section class="group" id="si-int">
+  <h2>Sign in with another service</h2>
+  <p class="why">The login page shows a “Continue with” button for each one that is on, except LDAP: people of a directory type its password into the login form. Nobody gets an account through one unless it lets new people in.</p>
+  {% if rows.is_empty() %}<p class="empty">None yet: people sign in with a password here.</p>{% else %}
+  <table class="table" id="si-table">
+    <thead><tr><th>Name</th><th>Kind</th><th>Linked</th><th class="hide-s">New people</th><th>State</th><th></th></tr></thead>
+    <tbody>{% for r in rows %}<tr><td class="name">{{ r.name }}</td><td>{{ r.kind }}{% if !r.at.is_empty() %}<span class="sub">{{ r.at }}</span>{% endif %}</td><td>{{ r.linked }}{% if !r.rules.is_empty() %}<span class="sub">{{ r.rules }}</span>{% endif %}</td><td class="hide-s">{{ r.signup }}</td><td>{% if r.on %}<span class="state ok">On</span>{% else %}<span class="state">Off</span>{% endif %}</td>
+      <td class="rowmenu"><button class="btn small icon" type="button" data-pop="si-m{{ loop.index }}" aria-label="More for {{ r.name }}" aria-haspopup="true" aria-expanded="false">⋮</button>
+        <div class="pop" id="si-m{{ loop.index }}" hidden><button class="item" type="button" data-drawer="d-signin" data-fill="{{ r.change }}">Change…</button>{% if r.on %}<button class="item" type="button" hx-post="/c/signin/{{ r.name|urlencode }}" hx-vals='{"enabled": "false"}' hx-target="#server-result">Turn off</button><div class="hint">Links and team places stay; nobody signs in with it until it is on again.</div>{% else %}<button class="item" type="button" hx-post="/c/signin/{{ r.name|urlencode }}" hx-vals='{"enabled": "true"}' hx-target="#server-result">Turn on</button>{% endif %}<hr><button class="item" type="button" hx-post="/c/signin/{{ r.name|urlencode }}/delete" hx-target="#server-result">Remove…</button></div></td></tr>{% endfor %}</tbody>
+  </table>{% endif %}
+  <p class="si-add"><button class="btn" type="button" data-drawer="d-signin" data-fill="{{ add }}">Add a service</button></p>
+  {% if console_url.is_empty() %}<p class="empty-hint">Set the console's public address first (Addresses): providers send people back to it.</p>{% else %}<p class="empty-hint">They need the console's public address, {{ console_url }} (Addresses): providers send people back to it.</p>{% endif %}
+</section>
+
+<section class="group" id="si-groups">
+  <h2>Teams from groups</h2>
+  <p class="why">At each sign-in through a service, people are put in or taken out of teams by the groups the service says they are in. Members added by hand are left alone, and a sign-in whose groups cannot be read changes nothing.</p>
+  <div id="si-rules">{{ rules|safe }}</div>
+  <div class="set-f"><div class="help">A * at the end matches the rest. An OpenID provider sends its groups in the claim set for it; GitHub's and Gitea's are org and org:team; LDAP's come from memberOf or a group search.</div></div>
+</section>
+
+<section class="group" id="si-device">
+  <h2>Devices</h2>
+  <form hx-post="/c/signin/settings" hx-trigger="change" hx-target="#server-result">
+    <input type="hidden" name="_device" value="1">
+    <label class="switch"><input type="checkbox" name="device_login" value="true"{% if device %} checked{% endif %}><span><b>Let a device log in with a code</b><br><span class="kind">pkgpod login --device shows a code; someone signed in types it at {% if console_url.is_empty() %}the console's /device{% else %}{{ console_url }}/device{% endif %} and approves. The device gets a login token of theirs that uploads, for 90 days. For machines with no browser and no way to paste a token.</span></span></label>
+  </form>
+</section>
+
+<section class="group" id="si-idle">
+  <h2>Unused tokens</h2>
+  <form hx-post="/c/signin/settings" hx-target="#server-result">
+    <p class="sentence">Delete people's tokens nobody has used for <input class="in num" type="number" min="0" max="3650" name="token_idle_days" value="{{ idle_days }}" aria-label="Days" hx-get="/admin/server/signin/idle" hx-trigger="input changed delay:400ms" hx-target="#si-idle-preview"> days <span class="kind">(0: never)</span>.</p>
+    <div class="set-f"><div class="help">Checked each night, and kept in the audit log. One never used counts from when it was made; a master token counts its hosts' use. Tokens of trust rules and of repositories are left alone.</div></div>
+    <div id="si-idle-preview" class="si-preview"><p class="preview">{{ idle_preview }}</p></div>
+    <p><button class="btn primary" type="submit">Save</button></p>
+  </form>
+</section>
+
+<section class="group" id="si-proxy">
+  <h2>Reverse proxies</h2>
+  <p class="why">Proxies in front of pkgpod whose X-Forwarded-For says who the client is. Failed logins are counted per person and client address, and tokens keep the address they were last used from.</p>
+  <form hx-post="/c/signin/settings" hx-target="#server-result">
+    <div class="set-f"><label for="si-tp">Trusted proxies</label><input class="in" id="si-tp" name="trusted_proxies" value="{{ proxies }}" autocomplete="off" spellcheck="false"><div class="help">Addresses or networks (192.0.2.0/24), separated by commas. Empty: none.</div></div>
+    {% if !proxy_line.is_empty() %}<p class="preview" id="si-came">{{ proxy_line }}</p>{% endif %}
+    <p class="si-save"><button class="btn primary" type="submit">Save</button></p>
+  </form>
+</section>
+
+<aside class="drawer wide" id="d-signin" role="dialog" aria-modal="true" aria-labelledby="d-signin-h">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <form hx-post="/c/signin" hx-target="#d-signin-result" autocomplete="off" data-si-form data-back-to="{{ back_to }}">
+    <input type="hidden" name="mode" value="add">
+    <h2 id="d-signin-h"><span data-for="add">Add a service to sign in with</span><span data-for="change" hidden>Change <span data-what="name"></span></span></h2>
+    <p class="lead">People link their account there under My account, then sign in with it. Nobody is linked by e-mail address.</p>
+    <div class="set-f" data-for="add"><span class="lab">Kind</span>
+      <div class="tiles">{% for k in kinds %}<label class="tile"><input type="radio" name="kind" value="{{ k.value }}"{% if k.value == "oidc" %} checked{% endif %}><b>{{ k.words }}</b><span>{{ k.about }}</span></label>{% endfor %}</div>
+    </div>
+    <div class="set-f" data-for="add"><label for="si-name">Name</label><input class="in" id="si-name" name="name" required autocomplete="off" autocapitalize="off" spellcheck="false"><div class="help"><span data-si-for="github google gitea oidc">The login page says “Continue with” and this name.</span><span data-si-for="ldap" hidden>Shown under My account, Linked accounts.</span></div></div>
+    <div data-si-for="github google gitea oidc">
+      <div class="set-f"><span class="lab">Give the service this address to send people back to</span>{% if back_to == "/login/sso/" %}<p class="error">Set the console's public address first (Server, Addresses).</p>{% else %}<div class="cmd"><span data-si-back>{{ back_to }}NAME/callback</span></div>{% endif %}</div>
+      <div class="set-f" data-si-for="gitea oidc"><label for="si-iss">Issuer</label><input class="in" id="si-iss" name="issuer" placeholder="https://sso.example.org" autocomplete="off" spellcheck="false"><div class="help">https only. A plain http server on your network needs the tick below.</div></div>
+      <div class="set-f" data-si-for="github"><label for="si-ghe">GitHub Enterprise address <span class="kind">(optional)</span></label><input class="in" id="si-ghe" name="enterprise_url" placeholder="https://github.example.org" autocomplete="off" spellcheck="false"></div>
+      <div class="row2"><div class="set-f"><label for="si-id">Client ID</label><input class="in" id="si-id" name="client_id" autocomplete="off" spellcheck="false"></div>
+        <div class="set-f"><label for="si-sec">Client secret</label><input class="in" id="si-sec" name="secret" type="password" autocomplete="new-password"></div></div>
+      <div class="set-f"><div class="help">The secret is kept sealed and never shown again. <span data-what="has_secret"></span></div></div>
+      <div class="set-f" data-si-for="oidc"><label for="si-gc">Claim its groups are in <span class="kind">(optional)</span></label><input class="in" id="si-gc" name="groups_claim" placeholder="groups" autocomplete="off" spellcheck="false"><div class="help">For Teams from groups. GitLab: groups_direct.</div></div>
+      <label class="tick" data-si-for="gitea oidc"><input type="checkbox" name="allow_http"> Allow a plain http issuer <span class="kind">(the client secret travels unencrypted)</span></label>
+    </div>
+    <div data-si-for="ldap" hidden>
+      <div class="set-f"><label for="si-url">Directory address</label><input class="in" id="si-url" name="ldap_url" placeholder="ldaps://ldap.example.org" autocomplete="off" spellcheck="false"><div class="help">ldaps://, or ldap:// with StartTLS.</div></div>
+      <div class="set-f"><span class="lab">Find the person</span>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="ldap_find" value="dn" checked><div><b>By a name pattern</b><span>{user} for the name typed.</span></div></label>
+          <label class="choice"><input type="radio" name="ldap_find" value="search"><div><b>By a search, as a service account</b><span>Its name, password, where to search and the filter (default (uid={user})).</span></div></label>
+        </div></div>
+      <div class="set-f" data-si-find="dn"><label for="si-udn">Name pattern</label><input class="in" id="si-udn" name="ldap_user_dn" placeholder="uid={user},ou=people,dc=example,dc=org" autocomplete="off" spellcheck="false"></div>
+      <div data-si-find="search" hidden>
+        <div class="row2"><div class="set-f"><label for="si-bdn">Service account</label><input class="in" id="si-bdn" name="ldap_bind_dn" placeholder="cn=pkgpod,dc=example,dc=org" autocomplete="off" spellcheck="false"></div>
+          <div class="set-f"><label for="si-bpw">Its password</label><input class="in" id="si-bpw" name="secret" type="password" autocomplete="new-password"></div></div>
+        <div class="row2"><div class="set-f"><label for="si-base">Search under</label><input class="in" id="si-base" name="ldap_base" placeholder="ou=people,dc=example,dc=org" autocomplete="off" spellcheck="false"></div>
+          <div class="set-f"><label for="si-filter">Filter <span class="kind">(optional)</span></label><input class="in" id="si-filter" name="ldap_filter" placeholder="(uid={user})" autocomplete="off" spellcheck="false"></div></div>
+      </div>
+      <div class="row2"><div class="set-f"><label for="si-grp">Groups from <span class="kind">(optional)</span></label><input class="in" id="si-grp" name="ldap_group_attr" placeholder="memberOf" autocomplete="off" spellcheck="false"><div class="help">An attribute of the person.</div></div>
+        <div class="set-f"><label for="si-gf">Or a group search <span class="kind">(optional)</span></label><input class="in" id="si-gf" name="ldap_group_filter" placeholder="(member={dn})" autocomplete="off" spellcheck="false"></div></div>
+      <div class="greyline">Directory passwords are taken at the console's login and by pkgpod login only. apt, docker, npm and pip use tokens.</div>
+    </div>
+    <label class="switch si-signup"><input type="checkbox" name="auto_signup"><span><b>Let new people in</b><br><span class="kind">Someone with no account here gets one at their first sign-in, with no rights until given some or put in a team by a group rule. Off: a server admin makes the account, and they link it.</span></span></label>
+    <div id="d-signin-result" data-result></div>
+    <p class="si-save"><button class="btn primary" type="submit"><span data-for="add">Add</span><span data-for="change" hidden>Save</span></button></p>
+  </form>
+</aside>
+
+</div>
+{% endblock %}

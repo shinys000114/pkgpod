@@ -113,6 +113,10 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/people/{user}/offboard", Login),
     // Lane c (P10c): a repository's usage, to who may upload to it.
     ("/r/{repo}/usage", Login),
+    ("/admin/server/signin", Login),
+    ("/admin/server/signin/two-factor", Login),
+    ("/admin/server/signin/idle", Login),
+    ("/admin/server/signin/rules", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

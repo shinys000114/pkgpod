@@ -1,0 +1,14 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane c (P10c): a service's group rules (RulesPart): which groups put people in which team,
+   who each put there now; Add rule, Remove. #}
+{% if names.is_empty() %}<p class="empty">Add a service first: its groups put people in teams.</p>{% else %}
+<p class="sentence">Rules of <select class="in" name="name" aria-label="Service" hx-get="/admin/server/signin/rules" hx-trigger="change" hx-target="#si-rules">{% for n in names %}<option{% if *n == name %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></p>
+{% if !said.is_empty() %}<p class="error">{{ said }}</p>{% endif %}
+{% if rows.is_empty() %}<p class="empty-hint">No rules: {{ name }} puts nobody in a team.</p>{% else %}
+<table class="table">
+  <thead><tr><th>Group</th><th>Team</th><th>As</th><th class="hide-s">Now</th><th></th></tr></thead>
+  <tbody>{% for r in rows %}<tr><td><code>{{ r.pattern }}</code></td><td>{{ r.team }}</td><td>{{ r.role }}</td><td class="hide-s">{{ r.now }}</td><td class="rowmenu"><button class="btn small" type="button" hx-post="/c/signin/{{ name|urlencode }}/rules" hx-vals='{"remove": "{{ loop.index }}"}' hx-target="#si-rules">Remove</button></td></tr>{% endfor %}</tbody>
+</table>{% endif %}
+{% if teams.is_empty() %}<p class="empty-hint">Make a team first (People): rules put people in teams.</p>{% else %}
+<form class="lookup" hx-post="/c/signin/{{ name|urlencode }}/rules" hx-target="#si-rules"><input class="in" name="pattern" required placeholder="eng/leads" aria-label="Group" autocomplete="off" spellcheck="false"><span>puts people in</span><select class="in" name="team" aria-label="Team">{% for t in teams %}<option>{{ t }}</option>{% endfor %}</select><span>as</span><select class="in" name="role" aria-label="As"><option value="member">a member</option><option value="admin">an admin</option></select><button class="btn small" type="submit">Add rule</button></form>{% endif %}
+{% endif %}

@@ -383,6 +383,12 @@ fn console_changes_need_their_rights() {
            SELECT u.id, i.id, 'w1', 'writer-gh', 0 FROM users u, idps i
            WHERE u.name = 'writer' AND i.name = 'hub';",
     );
+    // Lane c (P10c): a service people sign in with, its rules changed,
+    // turned off, by server admins.
+    let gh =
+        json!({"name": "gh", "kind": "github", "config": {"client_id": "c1"}, "secret": "made-up"});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/signin", admin, gh);
+    assert_eq!(st, 201, "{v}");
 
     // In the order a server admin sends them: what a change needs made
     // first, then the change.
@@ -587,7 +593,14 @@ fn console_changes_need_their_rights() {
         ),
         // Lane b (P10c): a token made from People's drawer.
         ch(Anyone, "/c/tokens/make", "Token made").form("name=mine2"),
-        // Lane c (P10c): a repository measured, by its admins.
+        // Lane c (P10c): Server → Sign-in, by server admins; a
+        // repository measured, by its admins.
+        ch(ServerAdmin, "/c/signin/settings", "Saved: tokens").form("token_idle_days=0"),
+        ch(ServerAdmin, "/c/signin", "Added gh2")
+            .form("kind=github name=gh2 client_id=c2 secret=made-up"),
+        ch(ServerAdmin, "/c/signin/:name=gh/rules", "acme").form("pattern=acme team=ops"),
+        ch(ServerAdmin, "/c/signin/:name=gh", "Turned gh off").form("enabled=false"),
+        ch(ServerAdmin, "/c/signin/:name=gh2/delete", "Removed gh2"),
         ch(RepoAdmin, "/c/r/:repo=sr/usage/measure", "Holds"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),

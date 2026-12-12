@@ -2016,3 +2016,56 @@
   });
 })();
 
+// == lane c (P10c): Server → Sign-in's drawer: of its blocks
+// [data-si-for="KIND ..."], those of the kind ticked show, the others'
+// controls off (not sent); an LDAP person found by a pattern or a
+// search ([data-si-find]); the address to send people back to, with the
+// name typed; Change… posts to the service's own address.
+(function () {
+  function show(form) {
+    var k = form.querySelector("input[name=kind]:checked");
+    var kind = k ? k.value : "";
+    form.querySelectorAll("[data-si-for]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-si-for").split(" ").indexOf(kind) < 0;
+      if (el.querySelectorAll) {
+        el.querySelectorAll("input, select, textarea").forEach(function (x) {
+          x.disabled = el.hidden || !!x.closest("[data-si-for][hidden]");
+        });
+      }
+    });
+    var f = form.querySelector("input[name=ldap_find]:checked");
+    form.querySelectorAll("[data-si-find]").forEach(function (el) {
+      el.hidden = !f || el.getAttribute("data-si-find") !== f.value;
+      el.querySelectorAll("input, select, textarea").forEach(function (x) {
+        x.disabled = !!x.closest("[hidden]");
+      });
+    });
+    var name = form.querySelector("input[name=name]");
+    var back = form.querySelector("[data-si-back]");
+    if (back && name) back.textContent = form.getAttribute("data-back-to") + (name.value.trim() || "NAME") + "/callback";
+  }
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest('[data-drawer="d-signin"][data-fill]');
+    var form = b && document.querySelector("[data-si-form]");
+    if (!form) return;
+    var mode = form.querySelector("input[name=mode]");
+    var name = form.querySelector("input[name=name]");
+    var to = mode && mode.value === "change" ? "/c/signin/" + encodeURIComponent(name.value) : "/c/signin";
+    if (form.getAttribute("hx-post") !== to) {
+      form.setAttribute("hx-post", to);
+      if (window.htmx) window.htmx.process(form);
+    }
+    show(form);
+  });
+  document.addEventListener("change", function (ev) {
+    var form = ev.target.closest && ev.target.closest("[data-si-form]");
+    if (form) show(form);
+  });
+  document.addEventListener("input", function (ev) {
+    var form = ev.target.closest && ev.target.closest("[data-si-form]");
+    if (form && ev.target.name === "name") show(form);
+  });
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("[data-si-form]").forEach(show);
+  });
+})();

@@ -352,6 +352,12 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/tokens/make", Change),
     // Lane c (P10c): a repository measured.
     ("/c/r/{repo}/usage/measure", Change),
+    // Lane c (P10c): Server → Sign-in.
+    ("/c/signin/settings", Change),
+    ("/c/signin", Change),
+    ("/c/signin/{name}", Change),
+    ("/c/signin/{name}/delete", Destroy),
+    ("/c/signin/{name}/rules", Change),
 ];
 
 /// What makes a repository's settings destroy.

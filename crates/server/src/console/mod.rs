@@ -47,7 +47,7 @@ mod people;
 mod plans;
 mod proxy_package;
 mod public;
-// Lane c (P10c): repositories' usage and quotas.
+// Lane c (P10c): repositories' usage and quotas; Server → Sign-in.
 mod quota;
 mod repo_access;
 mod repo_group;
@@ -68,6 +68,7 @@ mod server;
 mod server_hooks;
 mod server_jobs;
 mod server_logs;
+mod server_signin;
 mod settings;
 mod token_new;
 // Lane b (P10b): sign-in integrations.
@@ -332,6 +333,25 @@ pub fn router() -> Router<Arc<App>> {
         // Lane c (P10c): a hosted repository's usage and its quota.
         .route("/r/{repo}/usage", get(quota::usage_bar_part))
         .route("/c/r/{repo}/usage/measure", post(quota::usage_measure))
+        // Lane c (P10c): Server → Sign-in, its previews and changes.
+        .route("/admin/server/signin", get(server_signin::server_signin))
+        .route(
+            "/admin/server/signin/two-factor",
+            get(server_signin::two_preview),
+        )
+        .route(
+            "/admin/server/signin/idle",
+            get(server_signin::idle_preview),
+        )
+        .route("/admin/server/signin/rules", get(server_signin::rules_get))
+        .route("/c/signin/settings", post(server_signin::signin_settings))
+        .route("/c/signin", post(server_signin::signin_add))
+        .route("/c/signin/{name}", post(server_signin::signin_change))
+        .route(
+            "/c/signin/{name}/delete",
+            post(server_signin::signin_remove),
+        )
+        .route("/c/signin/{name}/rules", post(server_signin::rules_change))
 }
 
 /// The management listener's headers, on every answer (the router's,

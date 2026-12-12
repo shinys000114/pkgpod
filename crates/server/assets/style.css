@@ -1564,3 +1564,11 @@ progress.usebar { width: 100%; max-width: 420px; height: 8px; accent-color: var(
 progress.usebar.warn { accent-color: var(--warn-dot); }
 progress.usebar.bad { accent-color: var(--bad); }
 .quota-refused .cmd { margin-top: 8px; }
+/* Server → Sign-in (server_signin.html). */
+.si-page .si-preview { margin: 12px 0 0; }
+.si-page .si-add { margin-top: 12px; }
+.si-page .si-signup { margin-top: 14px; }
+.si-page .si-save { margin-top: 14px; }
+.si-page .lookup { margin-top: 12px; }
+.si-page .lookup .in { width: auto; max-width: 200px; }
+.si-page #si-came { margin-top: 4px; }
