@@ -180,15 +180,20 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
     }
     // Lane c (P10b): every kind of the viewer's tokens (token create's,
     // pkgpod login's, a master's, which stands for its hosts), in one
-    // indexed read.
+    // indexed read. Lane b (P10c): a master's host tokens end with it.
     let soon = now + crate::ops::token_care::SOON_DAYS * 86400;
-    for (name, _kind, e) in crate::ops::token_care::ending(app, c.name(), now, soon) {
+    for (name, e, hosts) in ending(app, c.name(), now, soon) {
         let days = (e - now + 86399) / 86400;
+        let with = match hosts {
+            0 => String::new(),
+            1 => ", and its host token with it".into(),
+            n => format!(", and its {n} host tokens with it"),
+        };
         out.push(Notice {
             level: "warn",
             subject: name,
             text: format!(
-                "your token ends in {days} day{} ({})",
+                "your token ends in {days} day{} ({}){with}",
                 if days == 1 { "" } else { "s" },
                 when(Some(e))
             ),
@@ -197,9 +202,75 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
             wide: false,
         });
     }
+    // Lane b (P10c): to a server admin, the server admins who sign in
+    // with a password alone (theirs or a directory's), in one read.
+    if c.is_admin() {
+        out.extend(no_second_step(app));
+    }
     out.extend(proxies_failing(app, c, now));
     out.sort_by_key(|n| n.level != "bad");
     out
+}
+
+/// User `user`'s tokens (made by token create, pkgpod login, master)
+/// that end after `now` and by `until`: their names and ends, soonest
+/// first, each with how many host tokens end with it (a master's). One
+/// indexed read: [`attention()`] asks on every page.
+fn ending(app: &App, user: &str, now: i64, until: i64) -> Vec<(String, i64, i64)> {
+    app.db
+        .read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.name, t.expires,
+                        (SELECT count(*) FROM tokens h WHERE h.parent = t.id)
+                 FROM tokens t JOIN users u ON u.id = t.user
+                 WHERE u.name = ?1 AND t.kind IN ('user', 'login', 'master')
+                   AND t.expires > ?2 AND t.expires <= ?3
+                 ORDER BY t.expires, t.name",
+            )?;
+            st.query_map(rusqlite::params![user, now, until], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+}
+
+/// The server admins (able to sign in) who sign in with a password
+/// alone: one of their own or a directory's (an LDAP integration's),
+/// with no authenticator app and no security key. One read; a line
+/// for them all, where there are any.
+fn no_second_step(app: &App) -> Option<Notice> {
+    let names: Vec<String> = app
+        .db
+        .read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT u.name FROM users u
+                 WHERE u.admin AND NOT u.disabled
+                   AND (u.password IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM identities x JOIN idps i ON i.id = x.idp
+                                   WHERE x.user = u.id AND i.kind = 'ldap'))
+                   AND NOT EXISTS (SELECT 1 FROM user_totp t
+                                   WHERE t.user = u.id AND t.confirmed IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM webauthn_keys k WHERE k.user = u.id)
+                 ORDER BY u.name",
+            )?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    let text = match names.len() {
+        0 => return None,
+        1 => "is a server admin who signs in with a password alone",
+        _ => "are server admins who sign in with a password alone",
+    };
+    Some(Notice {
+        level: "warn",
+        subject: super::and_words(&names),
+        text: text.into(),
+        href: "/people/review".into(),
+        action: "Review access",
+        wide: false,
+    })
 }
 
 /// How long a proxy's upstream fails before it needs its readers.
@@ -343,6 +414,95 @@ mod tests {
             .update_settings("px", &serde_json::json!({"offline": true}))
             .unwrap();
         assert!(ours(&app).is_empty(), "offline");
+    }
+
+    /// Lane b (P10c): a master token that ends soon names the host
+    /// tokens that end with it; a token of another kind, none.
+    #[test]
+    fn an_ending_master_names_its_hosts() {
+        use crate::auth::TokenKind;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.auth.create_user("ann", "ann-password", false).unwrap();
+        let soon = Some(pkgpod_base::now() + 3 * 86400);
+        let (master, _) = app
+            .auth
+            .create_token_with(
+                "ann",
+                "apt-hosts",
+                &[],
+                Role::Read,
+                soon,
+                TokenKind::Master,
+                false,
+            )
+            .unwrap();
+        let m = app.auth.master(&master, "127.0.0.1").unwrap();
+        for h in ["build-01", "build-02"] {
+            app.auth.host_token(&m, h, None).unwrap();
+        }
+        app.auth
+            .create_token_with(
+                "ann",
+                "laptop",
+                &[],
+                Role::Read,
+                soon,
+                TokenKind::User,
+                false,
+            )
+            .unwrap();
+        let c = Caller {
+            user: Some(app.auth.user("ann").unwrap()),
+            scope: None,
+        };
+        let mine: Vec<(String, String)> = attention(&app, &c)
+            .into_iter()
+            .map(|n| (n.subject, n.text))
+            .collect();
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        let text = |name: &str| &mine.iter().find(|(s, _)| s == name).unwrap().1;
+        assert!(
+            text("apt-hosts").starts_with("your token ends in 3 days (")
+                && text("apt-hosts").ends_with("), and its 2 host tokens with it"),
+            "{mine:?}"
+        );
+        assert!(text("laptop").ends_with(')'), "{mine:?}");
+    }
+
+    /// Lane b (P10c): server admins are told of the server admins who
+    /// sign in with a password alone; not of one with an authenticator
+    /// app or a key, one locked out, nor anyone not a server admin;
+    /// others are told nothing of it.
+    #[test]
+    fn admins_without_a_second_step_need_server_admins() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let ops = app.auth.create_user("ops", "ops-password", true).unwrap();
+        app.auth.create_user("gina", "gina-password", true).unwrap();
+        app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth.create_user("off", "off-password", true).unwrap();
+        app.auth.set_flags("off", None, Some(true)).unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO webauthn_keys (user, name, credential, public_key, alg, created)
+                     VALUES (?1, 'key', x'01', x'02', -7, 0)",
+                    [ops.id],
+                )
+            })
+            .unwrap();
+        let line = |who: &str| {
+            let c = Caller {
+                user: Some(app.auth.user(who).unwrap()),
+                scope: None,
+            };
+            attention(&app, &c)
+                .into_iter()
+                .find(|n| n.href == "/people/review")
+                .map(|n| format!("{} {}", n.subject, n.text))
+        };
+        let want = "admin and gina are server admins who sign in with a password alone";
+        assert_eq!(line("ops").as_deref(), Some(want));
+        assert_eq!(line("dev"), None);
     }
 
     #[test]

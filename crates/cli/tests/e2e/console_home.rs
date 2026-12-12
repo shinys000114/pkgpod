@@ -163,8 +163,16 @@ fn console_home_first_run_and_the_frame_by_role() {
     ] {
         assert!(home.contains(want), "{want}: {home}");
     }
-    assert!(!home.contains("id=\"attention\""), "{home}");
-    assert!(!home.contains("class=\"bell\""), "{home}");
+    // Lane b (P10c): of what needs a server admin, only the server
+    // admins with a password alone.
+    let strip = &home[home.find("id=\"attention\"").expect("no list")..];
+    let strip = &strip[..strip.find("</section>").unwrap()];
+    assert_eq!(strip.matches("<li>").count(), 1, "{strip}");
+    assert!(
+        strip.contains("<b>admin and boss</b> are server admins who sign in with a password alone"),
+        "{strip}"
+    );
+    assert!(home.contains("<span>1</span></a>"), "{home}");
 
     let ann = Console::login(&s, "ann", "ann-password");
     let home = ann.text("/");

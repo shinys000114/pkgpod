@@ -3,7 +3,7 @@
 {% block title %}People · pkgpod{% endblock %}
 {% block main %}
 <div class="head"><div><h1>People</h1><p class="what">{% if s.admin %}Who can sign in, the teams they belong to, and the tokens machines use.{% else if s.team_admin %}The teams you run and the people in them: add or take out members here.{% else %}The teams you are in.{% endif %} Open a name to see what they can do in each repository.</p></div>
-  <div class="acts">{% if s.admin %}<button class="btn" type="button" data-modal="invite">Invite a person</button><button class="btn" type="button" data-modal="team-new">Add a team</button>{% endif %}<button class="btn primary" type="button" data-drawer="token-new">Make a token</button></div></div>
+  <div class="acts">{% if review %}<a class="btn" href="/people/review">Review access</a>{% endif %}{% if s.admin %}<button class="btn" type="button" data-modal="invite">Invite a person</button><button class="btn" type="button" data-modal="team-new">Add a team</button>{% endif %}<button class="btn primary" type="button" data-drawer="token-new">Make a token</button></div></div>
 <div id="people-result"></div>
 <div class="bar" id="people-filter">
   <div class="seg" role="group" aria-label="Show"><button type="button" aria-pressed="true" data-kind="">All <small>{{ rows.len() }}</small></button><button type="button" aria-pressed="false" data-kind="person">People <small>{{ people }}</small></button><button type="button" aria-pressed="false" data-kind="team">Teams <small>{{ teams }}</small></button>{% if s.admin %}<button type="button" aria-pressed="false" data-kind="token">Tokens <small>{{ tokens }}</small></button>{% endif %}</div>

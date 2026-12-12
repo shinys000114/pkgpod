@@ -373,6 +373,8 @@ fn console_changes_need_their_rights() {
     let ask = json!({"name": "box"});
     let (_, v, _) = call(&s, Method::POST, "/api/v1/device", admin, ask);
     let device = format!("code={} decision=approve", v["user_code"].as_str().unwrap());
+    // Lane b (P10c): a grant the access review removes.
+    s.pkgpod("grant set dst user:writer read");
 
     // In the order a server admin sends them: what a change needs made
     // first, then the change.
@@ -550,6 +552,9 @@ fn console_changes_need_their_rights() {
         ),
         // P10b lane c: a device's login approved, by anyone signed in.
         ch(Anyone, "/device", "Approved").form(&device),
+        // Lane b (P10c): a grant removed from the access review, by the
+        // repository's admins.
+        ch(RepoAdmin, "/c/people/review/revoke", "").form("repo=dst subject=user:writer"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         // Lane a (P10c): one's own second steps, linked accounts and
@@ -1977,8 +1982,10 @@ fn console_home_for_an_admin_and_a_user() {
         "id=\"attention\"",
         "<b>mir</b> sync failed",
         "<b>hid</b> sync failed",
+        // Lane b (P10c): the server admins with a password alone.
+        "<b>admin and boss</b> are server admins who sign in with a password alone",
         "<a class=\"bell\" href=\"/#attention\"",
-        "<span>2</span></a>",
+        "<span>3</span></a>",
         "<a class=\"btn primary\" href=\"/new\">New repository</a>",
         "action=\"/search\"",
         "data-kind=\"\" aria-pressed=\"true\">All<small>3</small>",
@@ -2002,7 +2009,7 @@ fn console_home_for_an_admin_and_a_user() {
     // Any page's bell counts what needs the viewer; the list is home's.
     let search = page(&boss, "/search");
     let told = search.contains("<a class=\"bell\" href=\"/#attention\"")
-        && search.contains("<span>2</span></a>")
+        && search.contains("<span>3</span></a>")
         && !search.contains("id=\"attention\"");
     assert!(told, "{search}");
     // A plain user: the repositories it reads, its own token; nothing of

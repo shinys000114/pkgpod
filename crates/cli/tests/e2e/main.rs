@@ -18,6 +18,8 @@ mod console_anon;
 mod console_checks;
 mod console_home;
 mod console_new;
+// Lane b (P10c).
+mod console_people;
 mod console_proxy;
 mod console_repo;
 mod console_settings;

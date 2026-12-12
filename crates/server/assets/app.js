@@ -1850,3 +1850,22 @@
     });
   });
 })();
+// == lane b (P10c): people, tokens, lock out, access review ==
+(function () {
+  "use strict";
+  // The access review's repository: the list again as it is picked
+  // (without the script, its Show button sends it).
+  function reviewBars(root) {
+    (root || document).querySelectorAll("form.review-bar").forEach(function (f) {
+      f.classList.add("js");
+    });
+  }
+  document.addEventListener("DOMContentLoaded", function () { reviewBars(document); });
+  document.addEventListener("change", function (ev) {
+    var sel = ev.target.closest && ev.target.closest("select[data-review-repo]");
+    if (!sel || !sel.form) return;
+    var go = sel.form.querySelector(".review-go");
+    if (sel.form.requestSubmit) sel.form.requestSubmit(go || undefined);
+    else sel.form.submit();
+  });
+})();

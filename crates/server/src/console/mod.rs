@@ -54,6 +54,8 @@ mod repo_mirror;
 mod repo_page;
 mod repo_proxy;
 mod repos;
+// Lane b (P10c): the access review.
+mod review;
 mod scan;
 mod schedules;
 mod search;
@@ -299,6 +301,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/me/identities/{id}/delete", post(me_identity_delete))
         .route("/c/me/sessions/{id}/delete", post(me_session_end))
         .route("/c/me/sessions/delete", post(me_sessions_end))
+        // Lane b (P10c): the access review, its CSV, a grant removed
+        // from it.
+        .route("/people/review", get(review::review_page))
+        .route("/people/review.csv", get(review::review_csv))
+        .route("/c/people/review/revoke", post(review::review_revoke))
 }
 
 /// The management listener's headers, on every answer (the router's,

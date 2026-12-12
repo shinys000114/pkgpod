@@ -1518,3 +1518,15 @@ ul.plain-list a { overflow-wrap: anywhere; }
 .sso-links { display: flex; flex-direction: column; gap: 8px; }
 .sso-links:empty { display: none; }
 p.sso-links { flex-direction: row; flex-wrap: wrap; }
+
+/* == lane b (P10c): people, tokens, lock out, access review == */
+/* A master token's host tokens, under it. */
+.table tr.host td { background: var(--surface); }
+.table tr.host td:first-child { padding-left: 34px; position: relative; }
+.table tr.host td:first-child::before {
+  content: ""; position: absolute; left: 18px; top: 0; bottom: 50%; width: 9px;
+  border-left: 1px solid var(--line-strong); border-bottom: 1px solid var(--line-strong);
+}
+.table .pill + .pill { margin-left: 4px; }
+.review-bar.js .review-go { display: none; }
+.table.review form { display: inline; margin: 0; }

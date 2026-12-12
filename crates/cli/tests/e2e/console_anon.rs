@@ -106,6 +106,9 @@ const ROUTES: &[(&str, Anon)] = &[
     // Lane a (P10c): My account's drawer that sets up an authenticator
     // app.
     ("/account/app", Login),
+    // Lane b (P10c): the access review and its CSV.
+    ("/people/review", Login),
+    ("/people/review.csv", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

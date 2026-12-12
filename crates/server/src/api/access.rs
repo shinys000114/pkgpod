@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
-use crate::auth::Role;
+use crate::auth::{Caller, Role};
 use crate::{App, Error, Result};
 
 /// Days without use past which the review flags a grant, a member, a
@@ -42,6 +42,10 @@ pub struct Item {
     pub last_used: Option<i64>,
     /// never_used, unused_90_days, no_expiry, no_two_step.
     pub flags: Vec<&'static str>,
+    /// A token's id and kind (user, login, master, repo), for the
+    /// console's Delete and its host tokens; not in the API's answer.
+    #[serde(skip)]
+    pub token: Option<(i64, String)>,
 }
 
 /// What the review is of: every repository (a server admin's), or
@@ -137,6 +141,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     detail: "a server admin".into(),
                     last_used: last,
                     flags,
+                    token: None,
                 });
             }
         }
@@ -208,6 +213,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     detail: String::new(),
                     last_used: last,
                     flags,
+                    token: None,
                 });
             }
             // The members of the teams granted.
@@ -243,6 +249,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                         },
                         last_used: last,
                         flags,
+                        token: None,
                     });
                 }
             }
@@ -285,8 +292,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            for (_id, uid, uname, name, kind, entries, role, expires, used, addr, parent) in tokens
-            {
+            for (id, uid, uname, name, kind, entries, role, expires, used, addr, parent) in tokens {
                 let entries = list(&entries);
                 if rid.is_some() {
                     // Of the repository: a token naming it, of a user
@@ -329,6 +335,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     detail,
                     last_used: last,
                     flags,
+                    token: Some((id, kind.clone())),
                 });
             }
             // Trust rules.
@@ -381,6 +388,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     },
                     last_used: used,
                     flags: use_flags(used, now),
+                    token: None,
                 });
             }
             // Webhooks of the repository (or every one), and the hooks
@@ -410,6 +418,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     ),
                     last_used: last,
                     flags: vec![],
+                    token: None,
                 });
             }
             let mut st = c.prepare(
@@ -432,6 +441,7 @@ fn review(app: &App, of: Of, now: i64) -> Result<Vec<Item>> {
                     detail: format!("a {kind} hook"),
                     last_used: last,
                     flags: vec![],
+                    token: None,
                 });
             }
         }
@@ -476,31 +486,44 @@ pub(crate) async fn access_review(
 ) -> Result<Json<Value>> {
     app.require_user(&c)?;
     blocking(&app, move |app| {
-        let now = pkgpod_base::now();
-        let items = match q.repo.as_deref().filter(|r| !r.trim().is_empty()) {
-            Some(r) => {
-                let r = app.repo_for(&c, r.trim(), Role::Admin)?;
-                review(app, Of::Repos(std::slice::from_ref(&r)), now)?
-            }
-            None if c.is_admin() => review(app, Of::All, now)?,
-            None => {
-                let mine: Vec<RepoInfo> = app
-                    .engine
-                    .repos()?
-                    .into_iter()
-                    .filter(|r| app.repo_for(&c, &r.name, Role::Admin).is_ok())
-                    .collect();
-                if mine.is_empty() {
-                    return Err(Error::Forbidden(
-                        "an access review is of the repositories you administer: none".into(),
-                    ));
-                }
-                review(app, Of::Repos(&mine), now)?
-            }
-        };
+        let items = review_for(app, &c, q.repo.as_deref(), pkgpod_base::now())?;
         Ok(Json(json!({"repo": q.repo, "items": items})))
     })
     .await
+}
+
+/// The access review `c` is shown at `now`: of repository `repo` (its
+/// admins), or of every one (server admins; a repository's admin gets
+/// those it administers, each alone). Blocking. The API's answer and
+/// the console's page alike.
+pub(crate) fn review_for(app: &App, c: &Caller, repo: Option<&str>, now: i64) -> Result<Vec<Item>> {
+    app.require_user(c)?;
+    match repo.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let r = app.repo_for(c, r, Role::Admin)?;
+            review(app, Of::Repos(std::slice::from_ref(&r)), now)
+        }
+        None if c.is_admin() => review(app, Of::All, now),
+        None => {
+            let mine = administered(app, c)?;
+            if mine.is_empty() {
+                return Err(Error::Forbidden(
+                    "an access review is of the repositories you administer: none".into(),
+                ));
+            }
+            review(app, Of::Repos(&mine), now)
+        }
+    }
+}
+
+/// The repositories `c` administers, by name.
+pub(crate) fn administered(app: &App, c: &Caller) -> Result<Vec<RepoInfo>> {
+    Ok(app
+        .engine
+        .repos()?
+        .into_iter()
+        .filter(|r| app.repo_for(c, &r.name, Role::Admin).is_ok())
+        .collect())
 }
 
 /// A user's offboarding, planned.

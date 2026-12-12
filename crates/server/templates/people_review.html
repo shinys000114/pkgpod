@@ -1,0 +1,41 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10c): the access review (ReviewPage): who and what reaches
+   the repositories, flagged where it looks forgotten; each row's one
+   action in place. The form works without the script, which sends it
+   as the repository is picked. #}
+{% extends "base.html" %}
+{% block title %}Access review · pkgpod{% endblock %}
+{% block main %}
+<div class="crumb"><a href="/people">People</a> / Access review</div>
+<div class="head">
+  <div><h1>Access review</h1><p class="what">Everyone and everything that can reach {% if !repo.is_empty() %}{{ repo }}{% else if s.admin %}a repository{% else %}the repositories you manage{% endif %}, and when each last used it. Flags mark what looks forgotten.</p></div>
+  <div class="acts"><a class="btn" href="{{ csv }}" download="access-review.csv">Download as CSV</a></div>
+</div>
+<form class="bar review-bar" method="get" action="/people/review">
+  <div class="seg" role="group" aria-label="Show"><button type="submit" name="show" value="all" aria-pressed="{{ show_all }}">All <small>{{ all }}</small></button><button type="submit" name="show" value="flagged" aria-pressed="{{ !show_all }}">Flagged <small>{{ flagged }}</small></button></div>
+  {% if s.admin || repos.len() > 1 %}<select class="filter" name="repo" aria-label="Repository" data-review-repo><option value="">Every repository</option>{% for r in repos %}<option{% if *r == repo %} selected{% endif %}>{{ r }}</option>{% endfor %}</select>
+  <button class="btn small review-go" type="submit" name="show" value="{% if show_all %}all{% else %}flagged{% endif %}">Show</button>{% endif %}
+</form>
+<div id="review-result"></div>
+<div id="tokens-result"></div>
+{% if groups.is_empty() %}<p class="empty-hint">{% if show_all %}Nothing reaches {% if repo.is_empty() %}a repository{% else %}{{ repo }}{% endif %} yet.{% else %}Nothing is flagged.{% if all > 0 %} All shows the {{ all }} that can reach it.{% endif %}{% endif %}</p>{% else %}
+<table class="table review">
+  <thead><tr><th>Who or what</th><th>Where</th><th>Can</th><th>Last used</th><th>Flags</th><th></th></tr></thead>
+  {% for g in groups %}<tbody>{% for r in g.rows %}<tr{% if r.kind == "host" %} class="host"{% endif %} data-kind="{{ r.kind }}">
+    <td><span class="name">{{ r.name }}</span><span class="sub">{{ r.sub }}</span></td>
+    <td>{{ r.at }}</td><td>{{ r.can }}</td><td class="nowrap">{{ r.last }}</td>
+    <td>{% for (level, words) in r.flags %}<span class="pill {{ level }}">{{ words }}</span> {% endfor %}</td>
+    <td class="num nowrap">{% if r.act == "token" %}<button class="btn small" type="button" hx-post="/c/tokens/{{ r.token }}/delete" hx-target="closest {% if r.hosts > 0 %}tbody{% else %}tr{% endif %}" hx-swap="outerHTML" hx-confirm="{% if r.hosts > 0 %}Delete {{ r.name }} and its {{ r.hosts }} host token{% if r.hosts != 1 %}s{% endif %}? Those hosts are refused from now on.{% else if r.kind == "host" %}Delete the host token {{ r.name }}? That host is refused from now on; running the command there again, with its master token, gives it a new one.{% else %}Delete the token {{ r.name }}? Programs that use it are refused from now on.{% endif %}">Delete…</button>
+    {% else if r.act == "grant" %}<form hx-post="/c/people/review/revoke" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="Remove what {{ r.grant_subject }} is given on {% if r.grant_repo == "*" %}every repository{% else %}{{ r.grant_repo }}{% endif %}?"><input type="hidden" name="repo" value="{{ r.grant_repo }}"><input type="hidden" name="subject" value="{{ r.grant_subject }}"><button class="btn small" type="submit">Remove…</button></form>
+    {% else if r.act == "open" %}<button class="btn small" type="button" data-drawer="who" hx-get="/people/rights?subject={{ r.href|urlencode }}" hx-target="#who-body">Open</button>
+    {% else if r.act == "trust" %}<a href="{{ r.href }}">Open it</a>{% endif %}</td>
+  </tr>{% endfor %}</tbody>{% endfor %}
+</table>{% endif %}
+<details class="more"><summary>From a terminal instead</summary>
+  <div class="cmd"><span class="copy-src">pkgpod access review{% if !repo.is_empty() %} {{ repo }}{% endif %}</span><button type="button" class="copy">Copy</button></div>
+</details>
+<aside class="drawer" id="who" role="dialog" aria-modal="true" aria-label="What they can do" aria-labelledby="who-h">
+  <button class="btn small x" type="button" data-close>Close</button>
+  <div id="who-body" data-body></div>
+</aside>
+{% endblock %}

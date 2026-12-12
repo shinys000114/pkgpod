@@ -339,6 +339,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/me/identities/{id}/delete", Change),
     ("/c/me/sessions/{id}/delete", Change),
     ("/c/me/sessions/delete", Change),
+    // Lane b (P10c): a grant removed from the access review.
+    ("/c/people/review/revoke", Change),
 ];
 
 /// What makes a repository's settings destroy.

@@ -407,6 +407,9 @@ pub(crate) struct PeoplePage {
     pub(crate) users: Vec<String>,
     /// Repositories a new token can be limited to.
     pub(crate) repos: Vec<String>,
+    /// Lane b (P10c): the viewer is shown an access review (a server
+    /// admin, or an admin of a repository).
+    pub(crate) review: bool,
 }
 
 /// Users & teams and Teams are People now.
@@ -647,10 +650,11 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
             pick = users.iter().map(|u| u.name.clone()).collect();
         }
         let mine = repos.iter().map(|(r, _)| r.name.clone()).collect();
-        Ok((rows, global, grantable, pick, mine))
+        let review = admin || !crate::api::access::administered(app, &c)?.is_empty();
+        Ok((rows, global, grantable, pick, mine, review))
     })
     .await?;
-    let (rows, global, grantable, users, repos) = page;
+    let (rows, global, grantable, users, repos, review) = page;
     let count = |k: &str| rows.iter().filter(|r: &&PersonRow| r.kind == k).count();
     Ok(render(&PeoplePage {
         people: count("person"),
@@ -662,6 +666,7 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
         grantable,
         users,
         repos,
+        review,
     }))
 }
 
