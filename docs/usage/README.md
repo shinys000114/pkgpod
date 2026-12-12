@@ -831,6 +831,16 @@ audited. Turning `quota_refuse` on, or a refusing quota lowered, while
 the repository holds more says first what would be refused, and is
 asked for ([What cannot be undone](#what-cannot-be-undone)).
 
+In the console, a hosted repository's page shows how much it holds,
+of its quota if it has one, to who may upload to it: when it was
+measured, Measure now (its admins), and what counts, folded. From 90%
+it says what to do (remove what it no longer needs, keep fewer
+versions, or ask a server admin for more), and the home page of its
+admins and of server admins says so under what needs them. An upload
+refused for it reads `Not uploaded: acme is full` in Upload's results,
+with what package tools are told folded under it. The quota is in
+Settings, Quota: server admins change it, others see it.
+
 ### Host pages
 
 A host's root (`https://pkg.example.org/`) that no repository has
@@ -1199,38 +1209,40 @@ curl -fsS https://pkg.example.org/.well-known/pkgpod/state/ppa \
 
 ## Users, tokens and rights
 
-Users log in to the console with a password; scripts and package
-clients use **tokens**. Server admins may do everything. Other users
-get a role on a repository (or on `*`, every repository), directly or
-through a team:
+People sign in to the console with a password (pkgpod's own or a
+directory's), or through an account at another service ([Signing in
+and tokens](sign-in.md)); scripts and package clients use **tokens**.
+Server admins may do everything. Other users get a role on a
+repository (or on `*`, every repository), directly or through a team:
 
 | Role | May |
 | --- | --- |
 | read | read the repository (and its versions, packages, downloads) |
 | write | upload, run operations, label, roll back, promote into it, import, sync, manage a proxy's cache |
-| admin | change its settings (its signing key `key` is the server admins' choice) and its grants, manage its badge token, protect and unprotect its labels, add it to a group while it is not public, take it out of a group |
+| admin | change its settings (its signing key `key` is the server admins' choice) and its grants, manage its badge token, protect and unprotect its labels, add it to a group while it is not public, take it out of a group; and, unless given with `--no-destroy`, delete for good there (a file's version, a held upload, fewer versions: [Delete for good](sign-in.md#delete-for-good)) |
 
 ```sh
 pkgpod user add dev                           # asks for the password (--password-stdin, --admin)
 pkgpod team add builders --admin lead         # its first admin (optional)
 pkgpod team join builders dev
 pkgpod grant set ppa team:builders write      # or user:<name>; role read, write or admin
+pkgpod grant set ppa user:lead admin --no-destroy   # manage, not delete for good
 pkgpod grant set '*' user:dev read            # every repository (server admins)
 pkgpod grant list ppa
 pkgpod grant revoke ppa team:builders
 ```
 
 A team has **admins**: server admins make and delete teams and name a
-new team's first admin; a team's admins add users there are to it
-(`team join`), take members out (`team leave`), make members admins of
-it (`team admin`) and members again (`team unadmin`). They make no user,
+new team's first admin; a team's admins add users there are to it (`team
+join`), take members out (`team leave`), make members admins of it
+(`team admin`) and members again (`team unadmin`). They make no user,
 and the team's rights are still given by the repositories' admins (and
 on `*` by server admins); a team admin reads what the team reaches with
 `pkgpod team show <team>`. The last admin of a team is taken away (out,
 or made a member) by a server admin only. A team admin changes the team
 with a password, a console session or a token of role admin naming no
-repository (`pkgpod login --admin`); the write token `pkgpod login`
-makes changes no team. Every change of a team's members is in the
+repository (`pkgpod login -u <user> --admin`); the write token `pkgpod
+login` makes changes no team. Every change of a team's members is in the
 server's audit log (`team member`).
 
 ```sh
@@ -1278,335 +1290,35 @@ repository's admin changes its settings and grants with it (with a
 token that writes, not); only a server admin's that names no
 repository acts as a server admin (users, keys, settings), and a
 server admin's write token writes and reads, as anyone's does. A token
-of role admin is made with your password or `pkgpod login --admin`'s
-token.
+of role admin is made with your password, a console session or such a
+token (`pkgpod login -u <user> --admin` saves one).
 
-`pkgpod login` asks for your password and saves a **login token**:
-one that writes at most, or with `--admin` one of role admin, as the
-commands of an admin (of the server or of a repository) need. Either
-lasts 90 days (`pkgpod token list` shows it, of kind `login`); log in
-again then. A token makes no login token: only a password does. The
-token a plain `pkgpod login` saves does no admin's work: an admin logs
-in with `--admin` ([The CLI](#the-cli)).
+A user made a server admin loses its tokens of role admin that name no
+repository, in the same change (the audit row and `pkgpod user set`
+say how many): made as a repository admin's, they would act as a
+server admin's, which nobody chose. The user makes a new one with
+`pkgpod login -u <user> --admin`. A user no longer a server admin
+keeps its tokens, which then do what it may.
 
-<!-- Lane c (P10b): device logins. -->
-On a host with no browser, `pkgpod login --device` logs in without
-typing a password there: it prints an address of the console
-(`<console_url>/device`) and a code such as `BCDF-GHJK`; whoever opens
-it, signed in, sees the device's name and where and when it asked, and
-approves or denies it. Approved, the device saves a login token of
-theirs that writes, for 90 days, named `device <host>`. The code works
-once and for 10 minutes. A server admin turns this on with `pkgpod
-settings --device-login true`; it needs `console_url`.
-
-```sh
-pkgpod token create apt --repos ppa                    # read ppa only
-pkgpod token create ci --repos ppa,files --write       # upload to those two
-pkgpod token create nightly --write --expires-days 30
-pkgpod token create ops --admin --expires-days 7       # as you: admin where you are one
-pkgpod token list            # --all: everyone's (server admins)
-pkgpod token delete <id>
-```
-
-`--expires-days` takes 1 to 36500; left out, the token never expires.
-`--repos` names repositories you may read: another name is answered
-404, as one that is not there.
-
-<!-- Lane c (P10b): destroy, master and host tokens. -->
-What cannot be undone (deleting a repository or a file's version,
-keeping fewer versions) needs a token made for it: `pkgpod token
-create <name> --destroy`, or `pkgpod login --destroy`, whose login
-token lasts a day. Only a password, a console session or a token that
-has it makes one (`pkgpod token list` shows its role as
-`write+destroy`); a trust rule's, a repository's, a master and a host
-token never have it.
-
-A **master token** gives each of many hosts a token of its own, to
-read the same repositories: `pkgpod token create fleet --master
---repos ppa --expires-days 90` makes one, of role read, that is
-refused everywhere as a wrong token except where it makes a host's
-token. On each host, `PKGPOD_TOKEN=<master> pkgpod token host
-$(hostname)` prints that host's token, or with `--apt-auth
-https://pkg.example.org/ppa/` an apt `auth.conf.d` file for it
-(`/etc/apt/auth.conf.d/pkgpod-ppa.conf`, mode 0600). A host's token
-reads what its master names until the master expires at the latest;
-made again for the same host, the one before stops working. `pkgpod
-token list` shows each master's hosts under it, with when and from
-where each was last used; deleting the master deletes them.
-
-<!-- Lane c (P10b): tokens' care, access review, offboarding. -->
-A token that ends within 7 days is told of: on its owner's console
-home, in `GET /api/v1/me` (`expires`), on stderr by the CLI with each
-command that sends it (unless it was made to last a week or less),
-and to webhooks of every repository that take event `token`, 14, 7
-and 1 days before, once each. The server setting `token_idle_days`
-(0, the default: off) has the daily cleanup revoke the tokens of
-users, masters and hosts unused for that many days (never used:
-counted from when made), audited and named in `pkgpod cleanup`'s
-`(tokens)` line; trust rules' and repositories' tokens are left
-alone. `GET /api/v1/settings/token-idle-preview?days=N` lists what it
-would revoke.
-
-`pkgpod access review [REPO]` lists who and what reaches a repository
-(its admins) or every one (server admins): grants, team members,
-tokens, trust rules and hooks, each with its last use, flagged
-`never_used`, `unused_90_days`, `no_expiry` (a token) or `no_two_step`
-(an admin who signs in without a second step). A repository admin's
-review names no other repository.
-
-`pkgpod user offboard <user>` (server admins) shows, then after asking
-(or with `--yes`) does, what a leaver needs: the user disabled, its
-console sessions ended, its tokens revoked, its sign-in identities
-unlinked, and the teams a sign-in integration put it in left (one it
-was added to by hand is kept). It names the trust rules that act as
-the user and the repositories it alone administers, and leaves them
-as they are. The last server admin is not offboarded.
-
-The token is printed once: `pkgpod_` and 36 letters and digits, the
-last six a checksum of the others (a mistyped token is refused as no
-token; [Security notes](../operations.md#security-notes) give the
-shape). Package clients send it as a password with Basic
-authentication (user name `token`; your own user name and `__token__`
-work too) or as `Authorization: Bearer <token>`. The
-console's How to install makes a token for one repository and puts it
-in the commands it shows. A token cannot make a token that may do more
-than itself. A user made a server admin loses its tokens of role admin
-that name no repository, in the same change (the audit row and `pkgpod
-user set` say how many): made as a repository admin's, they would act
-as a server admin's, which nobody chose. The user makes a new one with
-`pkgpod login --admin`. A user no longer a server admin keeps its
-tokens, which then do what it may.
-
-A password change ends the user's console sessions. Changed by the
-user (`pkgpod user passwd`, the console's Account page), it keeps the
-user's tokens unless asked to delete them (`--revoke-tokens`, "Delete
-my tokens"); set by a server admin (`pkgpod user set <user>
---password`, the console's People page, `pkgpod admin reset-password
-<user>`), it deletes them unless `--keep-tokens`, as for a password
-that may have leaked.
-
-Password logins (the console's, and a password sent with Basic to the
-API or a serving listener) slow down and lock after failures: from the
-third wrong one in a row the answer waits a second, doubling up to 8;
-after more than ten, the user's password logins from that client are
-locked for 15 minutes, answered 429 with `Retry-After`, the right
-password too. A name that is no user's is answered the same. A right
-password clears the count. Tokens are never counted nor locked, so CI
-jobs and clients with tokens go on working. Failures are counted by
-client only where the server setting `trusted_proxies` is set: the
-client is then the address the request came from, or, from a proxy the
-setting lists, the one that proxy gives in `X-Forwarded-For`; an IPv6
-client is its /64 network (`2001:db8:1:2::/64`), as one host may take
-any address of it. Without
-it, they count for the user from every address at once, and one
-client's eleven wrong passwords lock the user out everywhere for 15
-minutes. Behind a reverse proxy (Caddy, nginx, a CDN) every request
-comes from the proxy: list it there ([Behind a reverse
-proxy](../operations.md#behind-a-reverse-proxy)). A lock is in the
-audit log (`login lock`) and kept
-across a restart; a server admin lifts it with `pkgpod admin unlock
-<user>` on the server's machine (or `DELETE
-/api/v1/users/<user>/locks`).
-
-A user who signs in in two steps (an authenticator app or a security
-key turned on) gives the password and then the second step: a password
-sent with Basic to the API or a serving listener is refused, 401 with
-the code `token_required` (`This account signs in in two steps or at a
-directory: use a token instead of the password.`), even a right one,
-and the user's
-tokens go on working. `POST /api/v1/login` with `{user, password,
-code}` gives a login token as `pkgpod login` does: `code` is the
-authenticator app's code or one of the user's recovery codes (each
-works once); without it, or with a wrong one, the answer is 401 with
-the code `second_factor`, and wrong codes lock as wrong passwords do,
-apart from them. The server setting `two_factor` (`off`, the default;
-`admins`: server admins; `everyone`) asks those it names who have no
-second step to turn one on in the console before their password does
-anything else: the login answers them 403 with the code
-`second_factor_setup`, and Basic 401 `token_required`. The setting is
-of passwords alone: tokens pass by it.
-
-At the console the password is followed by a second page,
-`/login/second`, that asks for the authenticator app's code (or a
-recovery code under "Use a recovery code"), then goes on to the page
-asked for. A user `two_factor` names who has no second step is shown a
-QR code there to scan with an authenticator app (and the key to type
-in), reaches nothing else until its first code turns the app on, and
-is then shown ten recovery codes, once: each signs in once in place of
-a code. A signed-in user turns an app on on the same page. Through the
-API, two-step sign-in is one's own and only a console session's (never
-a token's, nor a password's sent with Basic: a token that leaks cannot
-turn it off): `GET /api/v1/me/two-step` says what is on, `POST
-/api/v1/me/totp` and `POST /api/v1/me/totp/confirm {code}` set an app
-up and turn it on (the first second step makes the recovery codes),
-`DELETE /api/v1/me/totp {code}` turns it off and `POST
-/api/v1/me/recovery-codes {code}` makes new recovery codes in place of
-the old, each with a current code or a recovery code. While
-`two_factor` names the user, its last second step is not turned off.
-
-Security keys (and passkeys) need the server setting `console_url`:
-the keys are bound to the console's host, and none is registered or
-asked for without it. Where a user has one, the second page offers
-"Use a security key"; the enrolment page offers one in place of an
-app. Through the API, from a console session: `POST
-/api/v1/me/keys/options` gives what the browser's
-`navigator.credentials.create()` takes, `POST /api/v1/me/keys {name,
-client_data_json, attestation_object}` registers the key it made (one
-registered already is refused), `PATCH /api/v1/me/keys/<id> {name}`
-renames it and `DELETE /api/v1/me/keys/<id>` removes it.
-
-A user who lost its second step is helped by a server admin: `pkgpod
-user reset-2fa <user>` (`DELETE /api/v1/users/<user>/two-step`) turns
-off its authenticator app, security keys and recovery codes, and on
-the server's machine `pkgpod admin reset-2fa <user>` does the same
-without a login, a server admin's own included. `GET
-/api/v1/settings/two-factor-preview?value=admins` (or `everyone`) lists
-the users that value of `two_factor` would ask to turn two-step
-sign-in on: enabled, with a password, without a second step yet.
-
-`GET /api/v1/me/sessions` lists your console sessions (an id, when
-made and last used, the address and browser, how it signed in, the one
-asking marked); `DELETE /api/v1/me/sessions/<id>` ends one and `DELETE
-/api/v1/me/sessions` all but the one asking (all, asked with a token).
-A server admin ends all of a user's with `DELETE
-/api/v1/users/<user>/sessions`.
-
-### Sign-in integrations
-
-A server admin can let people sign in to the console through another
-service: Google, GitHub (or a GitHub Enterprise Server), Gitea or
-Forgejo, or any OpenID Connect provider. Set the server's
-`console_url` first: the provider sends people back to
-`<console_url>/login/sso/<name>/callback`, made of that setting alone,
-and that is the address to register with the provider. Google and
-GitHub need the client id and secret the provider gave; Gitea and
-Forgejo (`gitea`) their address (the issuer) too; any other provider
-(`oidc`) its issuer, and its secret if it gave one.
-
-```sh
-pkgpod settings --console-url https://pkg.example.org
-pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
-pkgpod signin list
-pkgpod signin show corp
-pkgpod signin set corp --auto-signup true
-pkgpod signin rm corp
-```
-
-The secret is asked for (or read with `--secret-stdin`), kept sealed
-with the server's key and never shown again: `show` says only whether
-it is set. A provider's addresses must be https, or http on the
-loopback; plain http elsewhere is refused unless the integration has
-`--allow-http true`, which is warned of, as its client secret and the
-codes it trades then cross the network unencrypted. Nothing is fetched
-from the provider as an integration is set. Its changes are in the
-audit log (kind `signin`); the API is `/api/v1/signin` (server
-admins).
-
-The console's login page then has a "Continue with <name>" button for
-each enabled integration. The provider says who signed in by its own id
-of the account, and that account must be linked to a user here: a user
-links theirs from My account (Linked accounts, "Link <name>"), signing
-in there once. An account no user is linked to is refused ("No account
-is linked to this <name> account. Sign in another way and link it under
-My account."), unless the integration has `--auto-signup true`: then a
-user is made of the provider's user name, with no password and no role,
-and refused if that name is taken or is not a user name here. An e-mail
-address never links accounts. A sign-in this way is a full console
-session, whatever the server's `two_factor`. The way to the provider
-and back is bound to the browser that began it (a cookie of its own,
-for 10 minutes), so a link to the end of someone else's sign-in leads
-nowhere.
-
-```sh
-pkgpod user identities                # yours
-pkgpod user identities alice          # a user's (server admins)
-pkgpod user identities --unlink 3     # unlink one of yours
-```
-
-A user may unlink an account while they keep another way to sign in (a
-password or another linked account); a server admin may unlink any
-(`DELETE /api/v1/users/<user>/identities/<id>`).
-
-Group rules put the users who sign in through an integration in teams,
-by the groups the provider says they are in: Gitea and Forgejo name
-them `org` and `org:team` (the `groups` claim), as GitHub's
-organizations and teams are named; any other OpenID provider's come
-from the claim `--groups-claim` names (GitLab: `groups_direct`); Google
-gives none.
-
-```sh
-pkgpod signin groups corp --set 'acme:devs=devs' --set 'acme:leads=devs:admin'
-pkgpod signin groups corp            # the rules
-pkgpod signin groups corp --clear
-```
-
-At each sign-in through it, a user in a group a pattern matches (`*`
-any run of characters) is added to the rule's team, with the higher
-role of the rules that match, and taken out of the teams its rules put
-them in that no rule gives any more. Members added by hand are never
-changed, even when a rule matches them. A provider that gives no list
-of groups leaves the teams as they are; an empty list takes the user
-out of the teams the rules gave. Each change is in the audit log, by
-`signin:<name>`.
-
-An LDAP integration checks passwords at a directory instead: its users
-sign in with the directory's password at the console's login form and
-with `POST /api/v1/login` (`pkgpod login -u`), and the server's
-`two_factor` asks them a second step as it asks anyone. It binds as the
-user (a DN template), or searches for them as a service account first
-(whose password is the integration's secret), over `ldaps://` or
-StartTLS, trusting the system's root certificates; plain LDAP only to a
-directory on the loopback (`ldap.plain=true`).
-
-```sh
-pkgpod signin add dir --kind ldap --config ldap.url=ldaps://ldap.example.org \
-  --config 'ldap.user_dn=uid={user},ou=people,dc=example,dc=org' --auto-signup true
-pkgpod signin add corp-dir --kind ldap --config ldap.url=ldaps://ldap.example.org \
-  --config ldap.bind_dn=cn=pkgpod,ou=system,dc=example,dc=org \
-  --config ldap.base=ou=people,dc=example,dc=org   # asks for the service password
-```
-
-A user it checks has no password here and an account linked at the
-integration: with `--auto-signup true`, one is made at the first
-sign-in whose password the directory takes, of the directory's user
-name (`uid`), and its groups (`memberOf`, or a group search) go through
-the group rules as above. A password sent with Basic to the API or a
-serving listener never reaches the directory: an LDAP user's is refused
-with `token_required`, as a two-step user's is, and package clients use
-a token. Its password stays the directory's: changing it here (`POST
-/api/v1/me/password`, My account, `pkgpod user passwd`) is refused.
+How people sign in (passwords, two-step sign-in, linked accounts, a
+directory's passwords), the ways `pkgpod login` saves a token, making
+tokens, master and host tokens for many machines, taking care of
+tokens, and locking out someone who leaves: [Signing in and
+tokens](sign-in.md). Setting sign-in up for the server (the two-step
+policy, sign-in integrations, group rules, the emergency exits):
+[Running pkgpod](../operations.md#sign-in).
 
 ### What cannot be undone
 
 Deleting a repository, a user, a team or a key, deleting a file's
 version, rejecting a held upload, removing a sign-in integration that
-has linked accounts or team members its rules added (a user left with no
-password and no other linked account can no longer sign in, and adding
-it again does not link them back), and a change that loses something
-(fewer `keep_versions` or `keep_days`, a mirror's versions turned off, a
-`file_history` rule that keeps fewer, fewer `audit_days`, `jobs_days` or
-`downloads_days`, a key replaced, a quota that starts refusing uploads
-the repository already holds too much for) are asked for first. The API
-answers 428, code `confirm_required`, with what would be lost (`loss`:
-its `names`, and what each kind counts) and an id (`confirm`); the same
-call with `?confirm=<id>`, by the same caller within 10 minutes, does
-it, once. The CLI shows what goes and asks; `-y` does it without asking
-(no terminal and no `-y`: nothing is done). The console's dialog lists
-what goes under the button that does it.
-
-Who may: to a repository (deleting it or a file's version, rejecting a
-held upload, keeping fewer versions), a server admin, or one whose admin
-grant on it may destroy. An admin grant may, unless given with `pkgpod
-grant set REPO user:NAME admin --no-destroy` (`destroy: false` on the
-API); `pkgpod grant list` shows `admin (no destroy)`. One who may not
-destroy there is refused an admin grant that may (403
-`destroy_required`), and gives one with `--no-destroy`. Deleting a
-file's version is its admins' now, no longer its writers'. The server's
-own (users, teams, keys, days of records) keep their callers. Through a
-token, only one made to destroy: `pkgpod login --destroy` (a login token
-for a day) or `pkgpod token create --destroy`; the console's session
-may. Refused: 403, code `destroy_required`, before anything is said of
-what would be lost.
+has linked accounts, and a change that loses something (fewer
+`keep_versions` or `keep_days`, fewer days of records, a key replaced)
+are what the console calls "delete for good": each is asked for first,
+with what would go, and only some may. Who, and how it is asked:
+[Delete for good](sign-in.md#delete-for-good). A quota that starts
+refusing uploads the repository already holds too much for is asked
+for the same way, though it deletes nothing ([Quotas](#quotas)).
 
 ## Trusted publishing (CI)
 
@@ -2117,13 +1829,17 @@ The console is at the management listener's `/`. Every page has the
 top bar: Repositories, Activity, People (server admins and the admins
 of a team), Server (server admins), a search box (`/` goes to it), a
 bell counting what needs you of your repositories and your own, and
-your name's menu (your account and tokens, My teams for those without
-People, the theme, Log out, the version and the source). On a phone
+your name's menu (My account, My tokens, Log in a device, My teams
+for those without People, the theme, Log out, the version and the
+source). On a phone
 the brand, the bell and your name are the first row, the search the
 second and the menu a third that scrolls sideways. What needs you is what
 you may read: a mirror whose last sync failed, uploads held for
-review in a repository you administer, your own tokens that end
-within a week. For server admins, what is the server's is in a
+review in a repository you administer, a repository you administer
+past 90% of its quota, your own tokens that end within a week (a
+master token with how many hosts' tokens end with it); for server
+admins also the server admins who sign in without a second step. For
+server admins, what is the server's is in a
 band under the top bar on every page: a disk at its warning threshold,
 an offline storage, a failed garbage collection, scrub or audit check,
 a webhook whose last delivery failed, a signing key that ends within
@@ -2202,8 +1918,12 @@ write the mirror, else its host name), and links the `mirrors.json` of
 each host that lists one of them (the host of a mirror's address, the
 serving listener for those without one). Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
-[operations](../operations.md#scheduled-mirror-syncs)). Account holds
-your tokens and password. Activity (`/activity`) has what runs now
+[operations](../operations.md#scheduled-mirror-syncs)). My account
+(`/account`) holds how you sign in (two-step sign-in with its app,
+security keys and recovery codes, your password, your linked
+accounts), where you are signed in, and your tokens; Log in a device
+(`/device`) approves the code of a `pkgpod login --device` ([Signing
+in and tokens](sign-in.md)). Activity (`/activity`) has what runs now
 (with its log, and Stop for who may write its repository), what comes
 in the next 24 hours (scheduled syncs; for server admins the daily
 cleanup and check, about when it runs), and what happened, a day at a
@@ -2219,23 +1939,36 @@ for server admins, when each last signed in or was used; a name opens
 what they can do in each repository and why, in one clause (server
 admin, given here, on every repository, a team's grant, the team named
 to its members and server admins, the repository's visibility, a
-token's limits), of the repositories the viewer may read alone. A
+token's limits), of the repositories the viewer may read alone. Its
+Signs in with column says how each person signs in (a password, a
+directory, a linked account) and with which second step, chipped
+where the server asks one they have not set up; server admins see
+the address each was last seen from. A master token's hosts are
+listed under it, each with its last use and address. A
 token for paths of a files repository (`storage:monthly/`) uploads
 there: Upload to monthly/, on that repository only. One that may
 upload reads a proxy, which no one uploads to: Read, and why. Server admins
-see everyone and every token, invite people, add teams, reset a
-password, lock someone out, change teams and give rights on every
-repository there; a team's admins see their teams and the people in
-them, and add or take out members (by name); anyone else sees the
-teams they are in. Asked of anyone else, or of no one there, it
-answers alike, `no such person, team or token`. Make a token, there,
-makes one of yours and shows it once. Server admins also have Server,
-its sections down the side,
+see everyone and every token, invite people, add teams, change teams
+and give rights on every repository there; a person's drawer resets
+their password (or gives one to a person who has none, or to a
+directory's user), turns their two-step sign-in off, unlinks their
+linked accounts, logs them out everywhere, and Lock out… opens what
+locking them out does before it does it; Review access lists who and
+what reaches each repository ([Taking care of
+tokens](sign-in.md#taking-care-of-tokens)); a team's admins see their
+teams and the people in them, and add or take out members (by name);
+anyone else sees the teams they are in. Asked of anyone else, or of no
+one there, it answers alike, `no such person, team or token`. Make a
+token, there, makes one of yours and shows it once. Server admins also
+have Server, its sections down the side,
 each at its own address: Health (`/admin/server`), Addresses (the
 console's address, serving listeners, each host's `mirrors.json`,
 host pages), Signing keys (with a running rotation, and Cancel
 rotation), Storage (storages, disk use by repository, upkeep, download
-statistics), Webhooks and publishing (trusted publishing, webhooks),
+statistics), Sign-in (who is asked a second step, the services people
+sign in with and their group rules, device login, unused tokens, the
+reverse proxies: [Sign-in](../operations.md#sign-in)), Webhooks and
+publishing (trusted publishing, webhooks),
 Hooks (the server's hooks, each with what it runs, its time limit and
 the repositories that run it: Add hook and Change… in a drawer, a
 command one argument a line or an HTTP address with a secret never
@@ -2302,14 +2035,15 @@ A repository's head says in a sentence what it is (a hosted one's
 description, what a mirror copies and how often, what a proxy caches,
 which repositories a group reads) and who may install from it; under
 it, how much it holds, its versions, its downloads in 30 days and the
-key that signs it. How to install opens the client commands in a
-drawer; Upload and More changes… (to who may write) open theirs; its
-address is under the head, with Copy. Scan for secrets (a hosted
-repository's admins, under ⋮) reads every file of its current version
-as an upload's are read, changing nothing; its job's page lists each
-file a secret is in, what and where, with Redact… for each and Redact
-all…, and the files it did not read whole. Its page has these tabs (which
-ones depends on its kind and your role):
+key that signs it. To who may upload, under its address, a hosted
+repository's use of its quota ([Quotas](#quotas)). How to install
+opens the client commands in a drawer; Upload and More changes… (to
+who may write) open theirs; its address is under the head, with Copy.
+Scan for secrets (a hosted repository's admins, under ⋮) reads every
+file of its current version as an upload's are read, changing nothing;
+its job's page lists each file a secret is in, what and where, with
+Redact… for each and Redact all…, and the files it did not read whole.
+Its page has these tabs (which ones depends on its kind and your role):
 
 | Tab | What it does |
 | --- | --- |
@@ -2324,7 +2058,7 @@ ones depends on its kind and your role):
 | Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
 | Packages | Proxies: the packages kept, by name (opening the package's page), with their versions, size and last use; pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
 | Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |
-| Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness, Cooldown (a proxy of npm, PyPI, Cargo, Go or Maven) and Offline (proxies); Checks before publishing (hosted: the secret scan and what a secret found does, the server's hooks that check each upload and what a failing one does, how long a held upload waits, how many are held now, and Scan for secrets); After publishing (hosted: the hooks told of each new version); Names and replacing (hosted: keeping proxies from fetching names published here and Claim a name…, new names only admins may publish, who may replace a version's file, an OCI repository's tags that never move; names only where the format has them); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Cooldown, the checks, the hooks and the names are shown to the repository's admins alone. Save changes sends only what changed, and once saved the page's head shows the new description and who can read it; a value refused is said under its field; leaving with changes asks first. |
+| Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, each Can read, Can upload, Can manage or Can manage, not delete for good, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness, Cooldown (a proxy of npm, PyPI, Cargo, Go or Maven) and Offline (proxies); Checks before publishing (hosted: the secret scan and what a secret found does, the server's hooks that check each upload and what a failing one does, how long a held upload waits, how many are held now, and Scan for secrets); After publishing (hosted: the hooks told of each new version); Names and replacing (hosted: keeping proxies from fetching names published here and Claim a name…, new names only admins may publish, who may replace a version's file, an OCI repository's tags that never move; names only where the format has them); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Quota (hosted: server admins set it, others see it); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Cooldown, the checks, the hooks and the names are shown to the repository's admins alone. Save changes sends only what changed, and once saved the page's head shows the new description and who can read it; a value refused is said under its field; leaving with changes asks first. |
 
 ## The API
 
@@ -2336,8 +2070,10 @@ own. `GET /api/v1/openapi.json` describes every route, its parameters
 and its replies (OpenAPI 3.1).
 
 Authentication: `Authorization: Bearer <token>`, or Basic with a user
-name and its password or a token. Without either, a request is
-anonymous (it may read public repositories, not internal ones).
+name and its password or a token. A user who signs in in two steps or
+at a directory sends a token: their password is refused there ([What
+works where](sign-in.md#what-works-where)). Without either, a request
+is anonymous (it may read public repositories, not internal ones).
 
 ```sh
 curl -H 'Authorization: Bearer <token>' https://pkg.example.org:8090/api/v1/repos
@@ -2376,11 +2112,15 @@ The main routes:
 | `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |
 | `GET, PUT /api/v1/repos/<repo>/grants`, `DELETE .../grants/<subject>` | Rights. |
 | `GET, PUT, DELETE /api/v1/repos/<repo>/secrets` | A proxy's upstream secrets (repository admins): listed without their values; set (`{kind: basic\|bearer, user, secret, origin}`, the origin its upstream's unless given); removed (`?origin=`). |
-| `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
-| `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first). |
-| `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes`, `POST .../me/keys/options`, `POST .../me/keys`, `PATCH, DELETE .../me/keys/<id>` | One's own two-step sign-in, from a console session only ([Users, tokens and rights](#users-tokens-and-rights)). |
+| `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens; made with `{name, repos?, role?, expires_days?, kind?, destroy?}`, `kind` `master` for a master token ([Tokens](sign-in.md#tokens)). |
+| `POST /api/v1/tokens/host` | A host's token, `{host, expires_days?}`, sent with a master token alone ([Master and host tokens](sign-in.md#master-and-host-tokens)). |
+| `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?, destroy?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first); `destroy` makes one that may delete for good, for a day. |
+| `POST /api/v1/device`, `POST .../device/token` | A device's login by a code approved in the console ([Device login](sign-in.md#device-login)). |
+| `GET /api/v1/me/two-step`, `POST, DELETE .../me/totp`, `POST .../me/totp/confirm`, `POST .../me/recovery-codes`, `POST .../me/keys/options`, `POST .../me/keys`, `PATCH, DELETE .../me/keys/<id>` | One's own two-step sign-in, from a console session only ([Two-step sign-in](sign-in.md#two-step-sign-in)). |
 | `GET, DELETE /api/v1/me/sessions`, `DELETE .../me/sessions/<id>`, `DELETE .../users/<user>/sessions` | Console sessions: one's own listed and ended; all of a user's ended (server admins). |
 | `DELETE /api/v1/users/<user>/two-step`, `GET /api/v1/settings/two-factor-preview?value=` | A user's two-step sign-in turned off; who a `two_factor` value would ask to turn it on (server admins). |
+| `GET /api/v1/access-review?repo=`, `GET, POST /api/v1/users/<user>/offboard`, `GET /api/v1/settings/token-idle-preview?days=` | Who and what reaches the repositories (server admins: all; a repository's admins: theirs); what locking a user out does, and doing it; the tokens `token_idle_days` would delete (server admins) ([Taking care of tokens](sign-in.md#taking-care-of-tokens)). |
+| `GET /api/v1/repos/<repo>/usage`, `POST .../usage/measure` | What a repository holds and its quota; measured now (its admins) ([Quotas](#quotas)). |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
@@ -2411,9 +2151,10 @@ of tables. `pkgpod <command> --help` describes every command.
 
 ```sh
 pkgpod login --url https://pkg.example.org:8090 -u admin --admin   # asks for the password
+pkgpod login --url https://pkg.example.org:8090                    # asks for a token made in the console
 ```
 
-`login` makes a write token for you and saves it, with the URL, in
+`login -u` makes a write token for you and saves it, with the URL, in
 `$XDG_CONFIG_HOME/pkgpod/client.json` (`~/.config/pkgpod/client.json`).
 With `--admin` the token is of role admin, as an admin's commands
 need: a server admin's administers the server (users, keys, listeners,
@@ -2426,7 +2167,10 @@ steps, `login` then asks for the code from its authenticator app (or a
 recovery code); with `--password-stdin` the code comes from
 `PKGPOD_OTP`. The token is named `cli <host name>`. Without `-u`,
 `login` asks for a token made in the console (My account, Tokens),
-checks it with the server and saves it.
+checks it with the server and saves it; `--device` has someone signed
+in to the console approve a code instead, and `--destroy` (with `-u`)
+makes a login token that may delete for good, for a day ([The pkgpod
+command](sign-in.md#the-pkgpod-command)).
 `pkgpod status` shows the server's version and who you are.
 `pkgpod doctor` says what is wrong between you and the server (it
 answers, its TLS, the CLI's version and the server's, your token's
@@ -2456,10 +2200,11 @@ wrong with the server, each finding with the command that fixes it
 | `apply <plan>` | Apply a plan shown earlier. |
 | `sync`, `import`, `jobs`, `job` | Jobs (see above). |
 | `cleanup [repo]`, `cache`, `downloads`, `badge`, `status` | Cleanup rules, a proxy's cache, statistics, badges. |
-| `user`, `team`, `grant`, `token` | People and rights. |
+| `user`, `team`, `grant`, `token`, `access review` | People and rights; who and what reaches a repository ([Signing in and tokens](sign-in.md)). |
+| `signin` | Sign-in integrations and their group rules (server admins; [Sign-in](../operations.md#sign-in)). |
 | `key`, `listener`, `storage`, `settings`, `gc` | Server administration (server admins). |
 | `doctor` | What is wrong, with what fixes each; nothing is fixed (`--strict`: warnings exit 1 too). |
-| `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin backup`, `admin restore`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
+| `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin token`, `admin backup`, `admin restore`, `admin export`, `admin import`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration; [Emergency exits](../operations.md#emergency-exits)). |
 
 ## Formats
 

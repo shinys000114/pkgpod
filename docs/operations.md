@@ -2,10 +2,10 @@
 
 How to install, configure, back up, upgrade and watch a pkgpod server.
 Commands that talk to the server (`pkgpod repo`, `pkgpod listener`, ...)
-need a login (`pkgpod login`; an admin's commands, of the server or of
-a repository, `pkgpod login --admin`); those under `pkgpod admin` open
-the database directly. `pkgpod <command> --help` lists every command and
-flag.
+need a login (`pkgpod login`; an admin's commands, of the server or of a
+repository, `pkgpod login -u <user> --admin`); those under `pkgpod
+admin` open the database directly. `pkgpod <command> --help` lists every
+command and flag.
 
 ## Installing
 
@@ -138,7 +138,9 @@ What is in the database, and the commands that change it:
 | Days the scrub takes to read every file | `pkgpod settings --scrub-days <n>` (see [Scrub](#scrub)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | People; a repository's members |
-| Tokens | `pkgpod token list\|create\|delete` | My tokens (the name menu) |
+| Tokens | `pkgpod token list\|create\|delete` | My account, Tokens; People |
+| Who is asked a second step, sign-in integrations and their group rules, device login, unused tokens, trusted proxies | `pkgpod settings --two-factor <who> --device-login <bool> --token-idle-days <n> --trusted-proxies <list>`, `pkgpod signin` (see [Sign-in](#sign-in)) | Server, Sign-in |
+| Quotas | `pkgpod repo set <repo> quota_mib=<n> quota_refuse=<bool>`, `pkgpod settings --quota-default-mib <n>` (see [Quotas](#quotas)) | A repository's Settings, Quota |
 | Repositories | `pkgpod repo create\|set\|show\|delete` | Repositories |
 
 `pkgpod settings` shows every server setting, and `pkgpod settings
@@ -146,10 +148,10 @@ What is in the database, and the commands that change it:
 description of `Settings` says the same). `pkgpod repo formats` lists
 every format's settings with what they mean.
 
-`pkgpod admin` (`password`, `unlock`, `token`, `backup`, `restore`,
-`export`, `import`, `check`, `doctor`) works on the database itself and reads the
-same configuration file (`-c`). Run it as the server's user, so that
-what it writes stays the server's:
+`pkgpod admin` (`reset-password`, `unlock`, `reset-2fa`, `token`,
+`backup`, `restore`, `export`, `import`, `check`, `doctor`) works on the
+database itself and reads the same configuration file (`-c`). Run it as
+the server's user, so that what it writes stays the server's:
 
 ```sh
 sudo -u pkgpod pkgpod admin check
@@ -168,7 +170,7 @@ password on the database, lifts the user's login locks and deletes its
 tokens unless `--keep-tokens`; `pkgpod admin unlock <user>` lifts its
 login locks (see Security notes); `pkgpod admin reset-2fa <user>` turns
 off its two-step sign-in, whatever `two_factor` says. Each is audited,
-its actor `host`.
+its actor `host` ([Emergency exits](#emergency-exits)).
 
 `pkgpod admin token --user <user>` makes a token for a user there is,
 the server stopped or running, for whoever has the host but not the
@@ -184,8 +186,10 @@ It is made as the user would make it with the API: it writes at most,
 or with `--admin` (a server admin's only) is of role admin, a server
 admin's without `--repos`; `--repos` (entries as `token create` takes
 them, `<repo>:<prefix>/` too), `--expires <days>` (1 to 36500; left
-out, never) and `--name` (default `host`) as there. Its audit row,
-`token create`, names `host` as who made it. It needs the data
+out, never) and `--name` (default `host`) as there. With `--destroy`
+it may also delete for good, as the user may (with `--repos`, only
+there), and lasts a day unless `--expires` says otherwise. Its audit
+row, `token create`, names `host` as who made it. It needs the data
 directory; it makes none.
 
 ### API errors
@@ -410,7 +414,10 @@ repository itself.
   everyone for 15 minutes (see Security notes). The management
   listener's limit per client address ([Requests at
   once](#requests-at-once)) takes the same address, and is off without
-  it.
+  it, and so are the addresses tokens and sessions are said to be last
+  used from (without it, the proxy's). The console's Server, Sign-in,
+  Reverse proxies sets it, and says which address the page came
+  through and whom pkgpod takes you for: look there after a change.
 - Pass the path unchanged (no prefix stripped), and the whole host when
   OCI, Terraform or badges are used: those are at the host's root.
 - A cache in the proxy (nginx's `proxy_cache`, a CDN) keeps what each
@@ -539,26 +546,329 @@ own. With Cloudflare:
   jobs cannot answer them.
 - What it serves from its cache does not reach pkgpod and is not
   counted as a download.
-- Every request comes to Caddy from Cloudflare's addresses. For failed
-  logins to be counted by client, list Cloudflare's networks (published
-  at `https://www.cloudflare.com/ips/`) in `trusted_proxies` beside
-  Caddy's address, and have Caddy pass on the `X-Forwarded-For` that
-  Cloudflare sends: Caddy keeps an incoming one only from the networks
-  its own `trusted_proxies` server option lists, and otherwise sends
-  Cloudflare's address alone, which pkgpod would then take for every
-  client's.
+- Every request comes to Caddy from Cloudflare's addresses, and
+  Cloudflare names the client in `CF-Connecting-IP`. Have Caddy find
+  the client there and send pkgpod that address alone; pkgpod then
+  trusts Caddy only, and counts failed logins, and keeps tokens' last
+  addresses, by the real client.
 
   ```
   {
   	servers {
-  		trusted_proxies static <Cloudflare's networks>
+  		trusted_proxies cloudflare
+  		client_ip_headers CF-Connecting-IP X-Forwarded-For
+  	}
+  }
+
+  apt.example.org, npm.example.org {
+  	reverse_proxy 127.0.0.1:8080 {
+  		header_up X-Forwarded-For {client_ip}
+  	}
+  }
+
+  pkg.example.org {
+  	reverse_proxy 127.0.0.1:8090 {
+  		header_up X-Forwarded-For {client_ip}
   	}
   }
   ```
 
   ```sh
-  pkgpod settings --trusted-proxies '127.0.0.1, <Cloudflare's networks>'
+  pkgpod settings --trusted-proxies '127.0.0.1, ::1'   # Caddy alone
   ```
+
+  Caddy believes `CF-Connecting-IP` only from the networks its
+  `trusted_proxies` lists; from any other peer, `{client_ip}` is that
+  peer, so a client that reaches Caddy directly cannot name another.
+  `trusted_proxies cloudflare` is not in a plain Caddy: it comes with a
+  Caddy module (caddy-cloudflare-ip) that fetches Cloudflare's list of
+  networks and keeps it fresh. Without the module, write the networks
+  out (`trusted_proxies static <Cloudflare's networks>`, as published
+  at `https://www.cloudflare.com/ips/`), and update them when
+  Cloudflare does. pkgpod's own `trusted_proxies` takes addresses and
+  networks only, never `cloudflare`.
+
+  Or let Caddy pass on Cloudflare's `X-Forwarded-For` as it is
+  (`trusted_proxies static <Cloudflare's networks>`, no
+  `client_ip_headers` and no `header_up`), and list Cloudflare's
+  networks in pkgpod's `trusted_proxies` beside Caddy's address
+  (`'127.0.0.1, <Cloudflare's networks>'`): pkgpod then takes the
+  last address that is not one of them.
+
+## Sign-in
+
+Server admins choose how people sign in: who is asked a second step
+after the password, which other services people may sign in with, how
+those services' groups fill teams, whether devices log in by a code, and
+when unused tokens go. All of it is in the console under Server,
+Sign-in, and with `pkgpod settings` and `pkgpod signin`. What people
+then see and do is in [Signing in and tokens](usage/sign-in.md), and
+which way in works where in its
+[table](usage/sign-in.md#what-works-where).
+
+Most of it needs the console's public address, `console_url` ([Behind
+a reverse proxy](#behind-a-reverse-proxy)): a provider sends people
+back to it, a security key is bound to its host name, and a device is
+sent to its `/device`. pkgpod makes these addresses of that setting
+alone, never of what a request says.
+
+```sh
+pkgpod settings --console-url https://pkg.example.org
+```
+
+### Asking for a second step
+
+The server setting `two_factor` says who must give a second step
+after their password (a code from an authenticator app, or a security
+key):
+
+| Value | Who |
+| --- | --- |
+| `off` (the default) | Nobody is asked. Each person may turn it on under My account, and those who have keep it. |
+| `admins` | Server admins: they can do everything, so a stolen password does the most harm. |
+| `everyone` | Everyone who signs in with a password, a directory's (LDAP) included. |
+
+Sign-ins through a linked account are never asked: that service asks
+its own. Nobody is locked out by it. One it names who has no second
+step yet is sent, at their next sign-in, to turn one on before
+anything else; until then their password works for nothing else: the
+API and package clients refuse it with Basic (401 `token_required`)
+and `POST /api/v1/login` answers 403 `second_factor_setup`. Tokens
+pass by the setting. While it names someone, they cannot remove their
+last second step.
+
+Roll it out in three steps, off, then a preview, then on:
+
+1. **See who it would ask.** Server, Sign-in shows, for each choice
+   before you save it, who has not set one up yet; so does `GET
+   /api/v1/settings/two-factor-preview?value=admins` (or `everyone`),
+   and the access review flags each admin without one (`no_two_step`).
+2. **Tell them, and move their programs to tokens first.** The moment
+   the setting is saved, the password of everyone it names stops
+   working with Basic: apt, docker, npm, pip and scripts that send a
+   password break at once, not at their next sign-in. Give those
+   tokens beforehand ([Tokens](usage/sign-in.md#tokens)).
+3. **Turn it on.** `pkgpod settings --two-factor admins` prints who
+   must turn it on, then sets it. People's Signs in with column marks
+   those who have not yet.
+
+```sh
+pkgpod settings --two-factor admins
+pkgpod settings --two-factor off        # back: those who have it keep it
+```
+
+The codes of an authenticator app follow the clock: keep the server's
+synchronised ([Doctor](#doctor) and Health warn when it is not).
+Security keys need `console_url` at an https address (browsers offer
+keys to plain http on localhost alone). A portable dump carries the
+apps' secrets only with `admin export --secrets`; without it, everyone
+sets their app up again after the import ([Portable
+dumps](#portable-dumps)). Someone who lost their second step is helped
+by a server admin (People, Turn off…; `pkgpod user reset-2fa <user>`),
+or on the server ([Emergency exits](#emergency-exits)).
+
+### Sign-in integrations
+
+An integration lets people sign in through another service: a
+"Continue with <name>" button on the login page for each one that is
+on, or, for an LDAP directory, its passwords at the login form. In the
+console, Server, Sign-in, Add a service; from a terminal, `pkgpod
+signin add`:
+
+| Kind | For | It needs | Groups for group rules |
+| --- | --- | --- | --- |
+| `github` | github.com, or a GitHub Enterprise Server (`--enterprise-url`) | the client id and secret of an OAuth app | organizations and teams, `org` and `org:team` |
+| `google` | Google accounts | the client id and secret | none |
+| `gitea` | Gitea and Forgejo | its address (`--issuer`), the client id and secret | `org` and `org:team` (the `groups` claim) |
+| `oidc` | any OpenID Connect provider: Keycloak, GitLab, Authentik, ... | its issuer, the client id, and the secret if it gave one | the claim `--groups-claim` names (GitLab: `groups_direct`) |
+| `ldap` | an LDAP directory | its address and how to find a person (`--config ldap.KEY=VALUE`) | `memberOf`, or a group search |
+
+Register pkgpod with the provider first, as an OAuth or OpenID client
+whose redirect (callback) address is
+`<console_url>/login/sso/<name>/callback`, `<name>` the integration's:
+Add a service shows it to copy, and `pkgpod signin show <name>` says
+it. The provider gives the client id and the secret.
+
+```sh
+pkgpod signin add github --kind github --client-id <client id>     # asks for the secret
+pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+pkgpod signin add corp-sso --kind oidc --client-id pkgpod \
+  --issuer https://sso.example.org/realms/acme --groups-claim groups
+pkgpod signin add gitlab --kind oidc --client-id <client id> \
+  --issuer https://gitlab.example.org --groups-claim groups_direct
+pkgpod signin list
+pkgpod signin show corp
+```
+
+The secret is asked for (or read with `--secret-stdin`), kept sealed
+with the server's key and never shown again: `show` says only whether
+it is set. A provider's addresses must be https, or http on the
+loopback; plain http elsewhere is refused unless the integration has
+`--allow-http true`, which is warned of, as its client secret and the
+codes it trades then cross the network unencrypted. Nothing is fetched
+from the provider as an integration is set. Its changes are in the
+audit log (kind `signin`); the API is `/api/v1/signin` (server admins).
+
+**New people.** By default nobody gets an account through an
+integration: a server admin makes it (People, Invite a person; `pkgpod
+user add`) and the person links their account there under My account,
+then signs in with it. With `--auto-signup true` ("Let new people in"),
+someone with no account here gets one at their first sign-in, named as
+the provider names them, with no password and no rights until given
+some or put in a team by a group rule; a name taken here already is
+refused. An e-mail address never links accounts.
+
+```sh
+pkgpod signin set corp --auto-signup true
+pkgpod signin set corp --enabled false   # Turn off: links and team places stay
+pkgpod signin rm corp                    # Remove: asks first, see below
+```
+
+**Turning off and removing.** Turned off, an integration is not
+offered and nobody signs in with it until it is on again; its links and
+the team places its rules gave stay. Removing one unlinks its accounts
+and takes away the team places its rules gave, for good: adding it
+again links nobody back, and a user left with no password and no other
+linked account can no longer sign in. When it has either, it is asked
+for first, with who would be cut off ([Delete for
+good](usage/sign-in.md#delete-for-good)), and the console offers "Turn
+off instead".
+
+### LDAP directories
+
+An LDAP integration checks passwords at a directory: its people sign
+in with the directory's user name and password at the console's login
+form and with `pkgpod login -u` (`POST /api/v1/login`), and the
+server's `two_factor` asks them a second step as it asks anyone. A
+password sent with Basic to the API or a package client's address
+never reaches the directory: it is refused, and their programs use
+tokens. pkgpod binds as the person, by a DN template, or first searches
+for them as a service account, whose password is the integration's
+secret. It speaks `ldaps://`, or `ldap://` with StartTLS, trusting the
+system's root certificates (or `SSL_CERT_FILE`); plain LDAP only to a
+directory on the loopback (`ldap.plain=true`).
+
+```sh
+pkgpod signin add corp-ldap --kind ldap --auto-signup true \
+  --config ldap.url=ldaps://ldap.example.org \
+  --config 'ldap.user_dn=uid={user},ou=people,dc=example,dc=org'
+pkgpod signin add corp-dir --kind ldap --auto-signup true \
+  --config ldap.url=ldaps://ldap.example.org \
+  --config ldap.bind_dn=cn=pkgpod,ou=system,dc=example,dc=org \
+  --config ldap.base=ou=people,dc=example,dc=org   # asks for the service password
+```
+
+| `ldap.` key | Default | |
+| --- | --- | --- |
+| `url` | | `ldaps://host[:port]`, or `ldap://host[:port]` with StartTLS |
+| `plain` | false | `ldap://` without StartTLS, to a directory on the loopback alone |
+| `user_dn` | | The person's DN, `{user}` their name: bound to directly |
+| `bind_dn`, `base`, `filter` | `filter` `(uid={user})` | A service account's DN, where it searches, and with what |
+| `username_attr`, `email_attr`, `subject_attr` | `uid`, `mail`, the entry's DN | The attributes of the user name, the address and the id that does not change |
+| `group_attr` | `memberOf` | The person's groups, by DN |
+| `group_base`, `group_filter`, `group_name_attr` | `base`, none, `cn` | A group search instead: where, with what (`{dn}` the person's DN, `{user}` their name), and a group's name |
+| `timeout` | 10 | Seconds to connect and for each request, at most 300 |
+
+With `--auto-signup true`, a person the directory takes the password of
+gets an account at their first sign-in, named by `uid`, linked to their
+entry, with no password here; their groups go through the group rules
+below. A user made here with a password of their own signs in with it,
+not at the directory. pkgpod links no existing user to a directory
+entry, so an LDAP integration with auto sign-up off lets in only the
+people it made while it was on. Their password stays the directory's:
+changing it here is refused. A server admin may give one a password
+here (People), and they then sign in without the directory.
+
+Turning the integration off or removing a person from the directory
+stops their sign-ins, not the sessions and tokens they have: lock out
+someone who leaves ([Taking care of
+tokens](usage/sign-in.md#taking-care-of-tokens)).
+
+### Group rules
+
+Group rules put the people who sign in through an integration in
+teams, by the groups the service says they are in. In the console,
+Server, Sign-in, Teams from groups (with who each rule put in now);
+from a terminal:
+
+```sh
+pkgpod signin groups corp --set 'acme:devs=devs' --set 'acme:leads=devs:admin'
+pkgpod signin groups corp            # the rules
+pkgpod signin groups corp --clear
+```
+
+At each sign-in through it, a person in a group a pattern matches (`*`
+any run of characters) is added to the rule's team, with the higher
+role of the rules that match, and taken out of the teams its rules put
+them in that no rule gives any more. Members added by hand are never
+changed, even when a rule matches them; a rule's member whose role an
+admin changes is then one added by hand. A provider that gives no list
+of groups (Google, an OpenID provider without the claim) leaves the
+teams as they are; an empty list takes the person out of the teams
+the rules gave. Each change is in the audit log, by `signin:<name>`.
+The teams' rights are given as any team's, by the repositories'
+admins.
+
+### Devices and unused tokens
+
+**Device login** (`pkgpod login --device`) lets a host with no browser
+log in by a code that someone signed in approves at
+`<console_url>/device` ([Device login](usage/sign-in.md#device-login)).
+It is off by default; turn it on under Server, Sign-in, Devices, or:
+
+```sh
+pkgpod settings --device-login true
+```
+
+An approved device gets a login token of the approver's that uploads
+to every repository they can, for 90 days.
+
+**Unused tokens.** `token_idle_days` (0, the default: off) has the
+nightly cleanup delete the tokens of users, masters and hosts that
+nobody used for that many days (one never used counts from when it was
+made; a master counts its hosts' use); trust rules' and repositories'
+tokens are left alone. Each is audited and named in `pkgpod cleanup`'s
+`(tokens)` line. See what it would delete first: Server, Sign-in,
+Unused tokens, lists what would go tonight for the number typed; so
+does `GET /api/v1/settings/token-idle-preview?days=N`, and `pkgpod
+settings --token-idle-days 90` prints them, then sets it.
+
+### Emergency exits
+
+On the server's machine, as the server's user, these work with no
+login and whatever the settings say, so `two_factor` can never lock
+every server admin out. Each is audited, its actor `host`:
+
+```sh
+sudo -u pkgpod pkgpod admin reset-2fa alice        # lost phone and key: two-step sign-in off
+sudo -u pkgpod pkgpod admin reset-password alice   # a new password; locks lifted, tokens deleted
+sudo -u pkgpod pkgpod admin unlock alice           # locked by wrong passwords
+sudo -u pkgpod pkgpod admin token --user alice --admin --expires 1 > alice.token
+sudo -u pkgpod pkgpod admin token --user alice --admin --destroy > alice.token
+```
+
+- `admin reset-2fa` turns off the user's authenticator app, security
+  keys and recovery codes; they sign in with the password alone, then
+  set one up again.
+- `admin reset-password` asks for the new password (or reads it with
+  `--password-stdin`), lifts the user's login locks and deletes its
+  tokens unless `--keep-tokens`; it makes the user, as a server admin,
+  if there is none of that name.
+- `admin unlock` lifts the locks of more than ten wrong passwords
+  ([Security notes](#security-notes)).
+- `admin token` makes a token of the user's for an operator who has
+  the host but not the password ([The configuration file and the
+  database](#the-configuration-file-and-the-database)); with
+  `--destroy` it may also delete for good, as the user may (with
+  `--repos`, only there), and lasts a day unless `--expires` says
+  otherwise.
+
+Signed in, a server admin does the same for others: People (Turn
+off…, Reset…, Log out everywhere), `pkgpod user reset-2fa <user>`,
+`pkgpod user set <user> --password`, and `DELETE
+/api/v1/users/<user>/locks`. When a sign-in service or a directory is
+down, its people cannot sign in through it: a server admin gives them
+a password meanwhile.
 
 ## Fetches from elsewhere
 
@@ -792,6 +1102,42 @@ log (a warning, an error at `refuse`), an audit row of the server
 and the webhook event `server` (subject `disk`; the same state again
 once a day at most; see [Webhooks](usage/README.md#webhooks)). A disk
 at the edge of a threshold is told each time it crosses it.
+
+### Quotas
+
+A disk's thresholds keep the server from filling up; a quota keeps one
+hosted repository from taking more than its share. Server admins set
+both: a repository's admins see its quota but cannot raise it. How a
+quota is measured and what clients are told is in
+[Quotas](usage/README.md#quotas).
+
+```sh
+pkgpod settings --quota-default-mib 2048         # each new hosted repository's (0: none)
+pkgpod repo set acme quota_mib=500               # warns from 90%, never refuses
+pkgpod repo usage acme --measure                 # what it holds now
+pkgpod repo set acme quota_refuse=true           # then refuses what would go past it
+```
+
+Start a quota as a warning, then refuse: with `quota_refuse` off (the
+default) an upload past 90% or past the quota goes through, its answer
+and the server's log warn, and the repository's admins and the server
+admins see it on their home page under what needs them. Watch it
+there, in the webhook event `quota` (each crossing once: `warn`,
+`over`, `under`), in the audit log and in the metric
+`pkgpod_repo_bytes{repo}`. Turning refusing on (in the console,
+Settings, Quota) for a repository that holds more already says first
+what would be refused, "Start refusing uploads to acme?", and is asked
+for ([Delete for good](usage/sign-in.md#delete-for-good) has how);
+nothing is deleted.
+
+Refused, an upload is answered 507, code `quota_exceeded`, with what
+to do. Package clients stop at it, some after trying again a few
+times (npm, docker, helm). Removing, cleaning up and going back to an
+older version always work, and free room once the versions that held
+the files are let go. What a repository holds is measured (after its
+commits, at most every 10 minutes, and nightly), not counted at each
+upload, so it may go past its quota by about one upload before it
+refuses.
 
 ### Versioned mirrors
 
@@ -2559,15 +2905,15 @@ user "<user>" from <address>`. Tokens still work. `sudo -u pkgpod
 pkgpod admin unlock <user>` lifts it at once, the running server
 too.
 
-**A server admin's command says `server admins only` (403).** The
-token a plain `pkgpod login` saves writes at most, a server admin's
-too, and so does a repository admin's for its settings and grants: log
-in with `pkgpod login --admin`. A token from before a move to new data
+**A server admin's command says `server admins only` (403).** The token
+a plain `pkgpod login` saves writes at most, a server admin's too, and
+so does a repository admin's for its settings and grants: log in with
+`pkgpod login -u <user> --admin`. A token from before a move to new data
 is refused (401) when the dump was made without `--tokens` (`admin
-import` takes in only the tokens a dump carries), or the entries it
-had were all dropped, or it is of an older shape (it fails its
-checksum). Log in again, or make it anew (on the host without the
-password: `pkgpod admin token`).
+import` takes in only the tokens a dump carries), or the entries it had
+were all dropped, or it is of an older shape (it fails its checksum).
+Log in again, or make it anew (on the host without the password: `pkgpod
+admin token`).
 
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.
@@ -2587,11 +2933,11 @@ password: `pkgpod admin token`).
 - Server admins may do everything: users and teams, listeners, storages,
   keys, server settings, making and deleting repositories, garbage
   collection, and reading directories on the server's disk (imports, a
-  mirror's source). They do it with a console session, a password, or
-  a token of role admin (`pkgpod login --admin`, `pkgpod token create
-  --admin`); a server admin's write token writes, as anyone's does.
-  Others get a role per repository from grants to them or their teams:
-  `read`, `write` (upload, sync, import, cleanup) or `admin` (its
+  mirror's source). They do it with a console session, a password, or a
+  token of role admin (`pkgpod login -u <user> --admin`, `pkgpod token
+  create --admin`); a server admin's write token writes, as anyone's
+  does. Others get a role per repository from grants to them or their
+  teams: `read`, `write` (upload, sync, import, cleanup) or `admin` (its
   settings, grants and badge token), which they use the same ways. A
   grant on `*` covers every repository and is given by server admins.
 
@@ -2613,17 +2959,17 @@ password: `pkgpod admin token`).
 
 - A token acts for its user, limited to the repositories it names (all
   if none) and to its role: read (the default), write, or admin, which
-  any user may ask for (`--admin`). On a repository it does the least
-  of its role and its user's: a repository's admin changes its settings
-  and grants with a token of role admin, not with one that writes, and
-  only a server admin's of role admin naming no repository acts as a
-  server admin. Made a server admin, a user loses its tokens of role
-  admin that name no repository (made as a repository admin's, they
-  would act as a server admin's, which nobody chose): `pkgpod user set
-  --admin true` says how many went, and the user makes a new one
-  (`pkgpod login --admin`). No longer a server admin, its tokens stay
-  and act as it now may. A token is printed once. Give CI and clients
-  tokens limited to what they need:
+  any user may ask for (`--admin`). On a repository it does the least of
+  its role and its user's: a repository's admin changes its settings and
+  grants with a token of role admin, not with one that writes, and only
+  a server admin's of role admin naming no repository acts as a server
+  admin. Made a server admin, a user loses its tokens of role admin that
+  name no repository (made as a repository admin's, they would act as a
+  server admin's, which nobody chose): `pkgpod user set --admin true`
+  says how many went, and the user makes a new one (`pkgpod login -u
+  <user> --admin`). No longer a server admin, its tokens stay and act as
+  it now may. A token is printed once. Give CI and clients tokens
+  limited to what they need:
 
   ```sh
   pkgpod token create ci-ppa --repos ppa --write --expires-days 90
@@ -2662,6 +3008,14 @@ password: `pkgpod admin token`).
   admin (`pkgpod user set --password`, `pkgpod admin reset-password`) it
   deletes the user's tokens too unless `--keep-tokens`, changed by the
   user only when asked (`pkgpod user passwd --revoke-tokens`).
+- A password works with Basic on the API and the serving listeners only
+  for an account that has no second step and is not a directory's:
+  everyone else's programs use tokens ([What works
+  where](usage/sign-in.md#what-works-where)). Who must have a second
+  step (`two_factor`), the services people sign in with, and the ways
+  back in from the server's machine are in [Sign-in](#sign-in). What
+  cannot be undone needs, through a token, one made for it
+  ([Delete for good](usage/sign-in.md#delete-for-good)).
 
 - A token (an API token, a login's, a trust rule's) is `pkgpod_`
   followed by 36 letters and digits: 30 random ones (base62, about 178

@@ -505,6 +505,10 @@ one):
 printf 'machine https://pkg.example.org\nlogin token\npassword <token>\n' | sudo tee /etc/apt/auth.conf.d/ppa.conf; sudo chmod 600 /etc/apt/auth.conf.d/ppa.conf
 ```
 
+Many machines: a master token gives each one a token of its own,
+written into that file by `pkgpod token host --apt-auth` ([Master and
+host tokens](sign-in.md#master-and-host-tokens)).
+
 With source packages, `Types: deb deb-src`, or:
 
 ```sh
