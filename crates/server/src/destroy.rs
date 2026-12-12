@@ -174,7 +174,7 @@ pub fn refused(c: &Caller, repo: Option<&str>) -> Error {
             "a trusted publishing token may not do what cannot be undone".to_string()
         }
         (Some(s), _) if !s.destroy => "this token may not do what cannot be undone: log in \
-             with pkgpod login --destroy (a login token for a day), or make one with \
+             with pkgpod login --admin --destroy (a login token for a day), or make one with \
              pkgpod token create --destroy"
             .to_string(),
         (_, Some(r)) => format!(
@@ -231,9 +231,12 @@ pub fn engine_loss(what: &str, l: &pkgpod_engine::loss::Loss) -> (String, Value)
     (said, json!(l))
 }
 
-/// The loss of deleting user `name`: its grants, tokens and teams.
+/// The loss of deleting user `name`: its grants, tokens and teams;
+/// lane s (P10c): its linked accounts and console sessions where it
+/// has any, and the repositories it is the only admin of, left with
+/// none.
 pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
-    app.auth.user(name)?;
+    let u = app.auth.user(name)?;
     let subject = format!("user:{name}");
     let grants: Vec<Value> = app
         .auth
@@ -243,13 +246,27 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
         .map(|g| json!({"repo": g.repo, "role": g.role.as_str()}))
         .collect();
     let tokens = app.auth.tokens(Some(name))?.len() as u64;
-    let teams: Vec<String> = app.db.read(|c| {
-        let mut st = c.prepare(
+    let now = pkgpod_base::now();
+    let (teams, identities, sessions, alone) = app.db.read(|c| {
+        let strings = |q: &str| -> rusqlite::Result<Vec<String>> {
+            let mut st = c.prepare(q)?;
+            st.query_map([u.id], |r| r.get(0))?.collect()
+        };
+        let teams = strings(
             "SELECT t.name FROM team_members m JOIN teams t ON t.id = m.team
-             JOIN users u ON u.id = m.user WHERE u.name = ?1 ORDER BY t.name",
+             WHERE m.user = ?1 ORDER BY t.name",
         )?;
-        st.query_map([name], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()
+        let identities = strings(
+            "SELECT i.name || ' (' || coalesce(x.username, x.subject) || ')' FROM identities x
+               JOIN idps i ON i.id = x.idp WHERE x.user = ?1 ORDER BY i.name",
+        )?;
+        let sessions: i64 = c.query_row(
+            "SELECT count(*) FROM sessions WHERE user = ?1 AND expires > ?2",
+            rusqlite::params![u.id, now],
+            |r| r.get(0),
+        )?;
+        let sessions = sessions as u64;
+        Ok::<_, rusqlite::Error>((teams, identities, sessions, only_admin_of(c, u.id)?))
     })?;
     let mut names: Vec<String> = grants
         .iter()
@@ -265,16 +282,65 @@ pub fn user_loss(app: &App, name: &str) -> Result<(String, Value)> {
     if tokens > 0 {
         names.push(count(tokens, "token", "tokens"));
     }
-    let said = format!(
-        "Deleting user {name} takes away {}, {} and {}.",
+    names.extend(identities.iter().map(|i| format!("linked account at {i}")));
+    if sessions > 0 {
+        names.push(count(sessions, "console session", "console sessions"));
+    }
+    names.extend(alone.iter().map(|r| format!("{r} left with no admin")));
+    let mut parts = vec![
         count(grants.len() as u64, "grant", "grants"),
         count(tokens, "token", "tokens"),
         count(teams.len() as u64, "team membership", "team memberships"),
-    );
+    ];
+    if !identities.is_empty() {
+        let n = identities.len() as u64;
+        parts.push(count(n, "linked account", "linked accounts"));
+    }
+    if sessions > 0 {
+        parts.push(count(sessions, "console session", "console sessions"));
+    }
+    let mut said = format!("Deleting user {name} takes away {}.", and_list(&parts));
+    if !alone.is_empty() {
+        said += &format!(" It leaves {} with no admin.", and_list(&alone));
+    }
     Ok((
         said,
-        json!({"grants": grants, "tokens": tokens, "teams": teams, "names": names}),
+        json!({"grants": grants, "tokens": tokens, "teams": teams, "identities": identities,
+               "sessions": sessions, "only_admin_of": alone, "names": names}),
     ))
+}
+
+/// `items` in words: "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The repositories user `user` (its id) is the only admin of, by a
+/// grant of its own or of a team of its, on each or on every one: no
+/// other enabled user is, by theirs (a server admin is not counted).
+/// As the offboarding plan reads them (api/access.rs).
+fn only_admin_of(c: &rusqlite::Connection, user: i64) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT DISTINCT r.name FROM repos r
+         WHERE (EXISTS (SELECT 1 FROM grants g WHERE (g.repo = r.id OR g.repo IS NULL)
+                        AND g.user = ?1 AND g.role = 'admin')
+             OR EXISTS (SELECT 1 FROM grants g JOIN team_members m ON m.team = g.team
+                        WHERE (g.repo = r.id OR g.repo IS NULL) AND m.user = ?1
+                          AND g.role = 'admin'))
+           AND NOT EXISTS (SELECT 1 FROM grants g JOIN users o ON o.id = g.user
+                           WHERE (g.repo = r.id OR g.repo IS NULL) AND g.role = 'admin'
+                             AND o.id != ?1 AND NOT o.disabled)
+           AND NOT EXISTS (SELECT 1 FROM grants g JOIN team_members m ON m.team = g.team
+                             JOIN users o ON o.id = m.user
+                           WHERE (g.repo = r.id OR g.repo IS NULL) AND g.role = 'admin'
+                             AND o.id != ?1 AND NOT o.disabled)
+         ORDER BY r.name",
+    )?;
+    st.query_map([user], |r| r.get(0))?.collect()
 }
 
 /// The loss of deleting team `name`: its grants and its members' place.
@@ -418,13 +484,91 @@ mod tests {
         let e = may_server(&boss(Some(Scope::default()))).unwrap_err();
         assert_eq!(e.code(), "destroy_required");
         assert_eq!(e.status(), axum::http::StatusCode::FORBIDDEN);
-        assert!(e.to_string().contains("pkgpod login --destroy"), "{e}");
+        assert!(
+            e.to_string().contains("pkgpod login --admin --destroy"),
+            "{e}"
+        );
         let publisher = Scope {
             destroy: true,
             publisher: Some("trust:ci".into()),
             ..Default::default()
         };
         assert!(may_server(&boss(Some(publisher))).is_err());
+    }
+
+    /// Lane s (P10c): deleting a user names its linked accounts, its
+    /// console sessions and the repositories it is the only admin of,
+    /// besides its grants, tokens and teams; with none of those, the
+    /// sentence is as it was.
+    #[test]
+    fn a_users_loss_names_links_sessions_and_lone_repositories() {
+        use crate::auth::{NewSession, Role, SessionState, TokenKind};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        for name in ["acme", "debs"] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: pkgpod_engine::Kind::Hosted,
+                storage: None,
+                settings: json!({}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let bob = app
+            .auth
+            .create_user("bob", "bob-password-1", false)
+            .unwrap();
+        app.auth
+            .create_user("carol", "carol-password-1", false)
+            .unwrap();
+        app.auth.grant("acme", "user:bob", Role::Admin).unwrap();
+        app.auth.grant("debs", "user:bob", Role::Admin).unwrap();
+        app.auth.grant("debs", "user:carol", Role::Admin).unwrap();
+        app.auth.create_team("qa", Some("bob")).unwrap();
+        app.auth
+            .create_token("bob", "ci", &[], Role::Read, None, TokenKind::User)
+            .unwrap();
+        let s = NewSession {
+            state: SessionState::Full,
+            method: "password",
+            addr: "",
+            ua: "",
+        };
+        app.auth.start_session(&bob, &s).unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO idps (name, kind, config, created) VALUES ('corp', 'oidc', '{}', 0)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO identities (user, idp, subject, username, created)
+                     VALUES (?1, 1, 'sub-1', 'bob', 0)",
+                    [bob.id],
+                )
+            })
+            .unwrap();
+        let (said, loss) = user_loss(&app, "bob").unwrap();
+        assert_eq!(
+            said,
+            "Deleting user bob takes away 2 grants, 1 token, 1 team membership, \
+             1 linked account and 1 console session. It leaves acme with no admin."
+        );
+        let names = loss["names"].to_string();
+        for n in [
+            "linked account at corp (bob)",
+            "1 console session",
+            "acme left with no admin",
+        ] {
+            assert!(names.contains(n), "{n}: {names}");
+        }
+        assert!(!names.contains("debs left"), "{names}");
+        assert_eq!(loss["only_admin_of"], json!(["acme"]));
+        let (said, _) = user_loss(&app, "carol").unwrap();
+        assert_eq!(
+            said,
+            "Deleting user carol takes away 1 grant, 0 tokens and 0 team memberships."
+        );
     }
 
     /// A call's key holds no body it was sent, only its hash; another

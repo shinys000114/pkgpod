@@ -3905,3 +3905,204 @@ fn admin_token_makes_a_user_s_token_on_the_host() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("no pkgpod data in"));
     assert!(!empty.exists());
 }
+
+/// Lane s (P10c): `pkgpod admin token --destroy`, with --admin only,
+/// makes a token that may do what cannot be undone, as its user may:
+/// for a day unless --expires says otherwise, its audit row's actor
+/// `host`. With --repos it may only there: another repository's
+/// destroy and the server's own (a user's delete) are refused. One made
+/// without it is refused before any loss is told.
+#[test]
+fn admin_token_may_destroy_when_asked() {
+    let s = Server::start();
+    crate::formats::repo(&s, "storage -f files -s file_history=monthly/=3");
+    crate::formats::repo(&s, "other -f files -s file_history=monthly/=3");
+    for repo in ["storage", "other"] {
+        for body in ["one", "two", "three"] {
+            upload_text(&s, repo, "monthly/hello.img", body);
+        }
+    }
+    s.add_user("dev", &[]);
+    let e = admin_token(&s, &["--user", "admin", "--destroy"]).unwrap_err();
+    assert!(e.contains("--destroy goes with --admin"), "{e}");
+
+    let now = pkgpod_base_now();
+    let (out, said) = admin_token(&s, &["--user", "admin", "--admin", "--destroy"]).unwrap();
+    let all = out.trim().to_string();
+    assert!(
+        said.contains("may destroy") && said.contains("until"),
+        "{said}"
+    );
+    let (out, _) = admin_token(
+        &s,
+        &[
+            "--user",
+            "admin",
+            "--admin",
+            "--destroy",
+            "--repos",
+            "storage",
+            "--expires",
+            "3",
+            "--name",
+            "rm",
+        ],
+    )
+    .unwrap();
+    let rm = out.trim().to_string();
+    let (out, _) = admin_token(&s, &["--user", "admin", "--admin", "--name", "plain"]).unwrap();
+    let plain = out.trim().to_string();
+    let list = s.json(&["token", "list", "--all"]);
+    let of = |name: &str| {
+        let t = list.as_array().unwrap().iter().find(|t| t["name"] == name);
+        t.unwrap().clone()
+    };
+    let (host, rm_t) = (of("host"), of("rm"));
+    assert_eq!(
+        (&host["destroy"], &rm_t["destroy"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(of("plain")["destroy"], false);
+    let ends = |t: &Value| t["expires"].as_i64().unwrap() - now;
+    assert!((86_000..=86_500).contains(&ends(&host)), "{host}");
+    assert!(
+        (3 * 86_400 - 400..=3 * 86_400 + 100).contains(&ends(&rm_t)),
+        "{rm_t}"
+    );
+    let (_, rows, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/audit",
+        As::Token(&all),
+        Value::Null,
+    );
+    let made: Vec<(&Value, &Value)> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "token create" && r["target"] == "admin")
+        .map(|r| (&r["actor"], &r["detail"]))
+        .collect();
+    assert!(
+        made.contains(&(&json!("host"), &json!("host (destroy)"))),
+        "{made:?}"
+    );
+
+    // Limited to storage: there, asked then done; elsewhere refused,
+    // nothing told of what would go.
+    let del = |repo: &str, v: u32| {
+        format!("/api/v1/repos/{repo}/history?path=monthly/hello.img&version={v}")
+    };
+    let (st, v, _) = call_confirmed(
+        &s,
+        Method::DELETE,
+        &del("storage", 1),
+        As::Token(&rm),
+        Value::Null,
+    );
+    assert_eq!((st, &v["deleted"]["seq"]), (200, &json!(1)), "{v}");
+    let (st, v, _) = call(
+        &s,
+        Method::DELETE,
+        &del("other", 1),
+        As::Token(&rm),
+        Value::Null,
+    );
+    assert!(
+        matches!(st, 403 | 404) && v.get("loss").is_none(),
+        "{st} {v}"
+    );
+    let (st, v, _) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/users/dev",
+        As::Token(&rm),
+        Value::Null,
+    );
+    assert!(st == 403 && v.get("loss").is_none(), "{st} {v}");
+    // Made without --destroy: refused before any loss.
+    let (st, v, _) = call(
+        &s,
+        Method::DELETE,
+        &del("storage", 2),
+        As::Token(&plain),
+        Value::Null,
+    );
+    assert_eq!((st, &v["code"]), (403, &json!("destroy_required")), "{v}");
+    assert!(v.get("loss").is_none(), "{v}");
+    // Of every repository and the server's own: both.
+    let (st, v, _) = call_confirmed(
+        &s,
+        Method::DELETE,
+        &del("other", 1),
+        As::Token(&all),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{v}");
+    let (st, v, _) = call_confirmed(
+        &s,
+        Method::DELETE,
+        "/api/v1/users/dev",
+        As::Token(&all),
+        Value::Null,
+    );
+    assert_eq!(st, 204, "{v}");
+}
+
+/// Lane s (P10c): a delete of the last server admin is refused before
+/// anything is asked (no confirm id is given for it); a user's delete
+/// names its linked accounts, its console sessions and the
+/// repositories it leaves with no admin, besides its grants, tokens
+/// and teams.
+#[test]
+fn a_user_delete_names_all_it_takes_and_spares_the_last_admin() {
+    let s = Server::start();
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let (st, v, _) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/users/admin",
+        admin,
+        Value::Null,
+    );
+    assert_eq!(st, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("the last admin"),
+        "{v}"
+    );
+    assert!(v.get("confirm").is_none() && v.get("loss").is_none(), "{v}");
+
+    s.add_repo("acme files");
+    s.add_repo("debs files");
+    s.add_user("bob", &[("acme", "admin"), ("debs", "admin")]);
+    s.add_user("carol", &[("debs", "admin")]);
+    let _bob = ConsoleUser::login(&s, "bob", "bob-password");
+    sql(
+        &s,
+        "INSERT INTO idps (name, kind, config, created) VALUES ('corp', 'oidc', '{}', 0);
+         INSERT INTO identities (user, idp, subject, username, created)
+         SELECT u.id, i.id, 'sub-1', 'bob', 0 FROM users u, idps i
+         WHERE u.name = 'bob' AND i.name = 'corp'",
+    );
+    let (st, v, _) = call(&s, Method::DELETE, "/api/v1/users/bob", admin, Value::Null);
+    assert!(confirm_id(st, &v).is_some(), "{st} {v}");
+    let said = v["error"].as_str().unwrap();
+    assert!(
+        said.contains("1 linked account and 1 console session")
+            && said.contains("It leaves acme with no admin."),
+        "{said}"
+    );
+    let names = v["loss"]["names"].to_string();
+    for n in [
+        "admin on acme",
+        "linked account at corp (bob)",
+        "1 console session",
+        "acme left with no admin",
+    ] {
+        assert!(names.contains(n), "{n}: {names}");
+    }
+    assert!(!names.contains("debs left"), "{names}");
+    let (st, v, _) = call_confirmed(&s, Method::DELETE, "/api/v1/users/bob", admin, Value::Null);
+    assert_eq!(st, 204, "{v}");
+}

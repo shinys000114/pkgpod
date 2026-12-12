@@ -601,7 +601,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
         v["error"]
             .as_str()
             .unwrap()
-            .contains("pkgpod login --destroy"),
+            .contains("pkgpod login --admin --destroy"),
         "{v}"
     );
     assert!(v.get("loss").is_none(), "{v}");

@@ -3542,19 +3542,30 @@ pub(crate) async fn user_delete(
     Query(q): Query<crate::destroy::ConfirmQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    // Lane d (P10b): what goes with the user, asked first.
-    let call = crate::destroy::call("DELETE", &format!("/api/v1/users/{user}"), &Value::Null);
-    crate::destroy::confirmed_if(
-        &app,
-        &c,
-        &call,
-        q.id(),
-        || crate::destroy::user_loss(&app, &user).map(Some),
-        || crate::destroy::may_server(&c),
-    )?;
-    app.auth.delete_user(&user)?;
-    app.auth.audit(c.name(), "user delete", &user, "");
-    Ok(StatusCode::NO_CONTENT)
+    blocking(&app, move |app| {
+        // Lane s (P10c): the right to destroy, then the last admin, both
+        // refused before what goes is told: no confirm id is given for
+        // a delete that cannot be done.
+        crate::destroy::may_server(&c)?;
+        let u = app.auth.user(&user)?;
+        if u.admin && !u.disabled {
+            app.auth.keep_an_admin(&u)?;
+        }
+        // Lane d (P10b): what goes with the user, asked first.
+        let call = crate::destroy::call("DELETE", &format!("/api/v1/users/{user}"), &Value::Null);
+        crate::destroy::confirmed_if(
+            app,
+            &c,
+            &call,
+            q.id(),
+            || crate::destroy::user_loss(app, &user).map(Some),
+            || crate::destroy::may_server(&c),
+        )?;
+        app.auth.delete_user(&user)?;
+        app.auth.audit(c.name(), "user delete", &user, "");
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[derive(Deserialize, Default)]
@@ -3765,6 +3776,9 @@ impl App {
     /// user would make it with its password (`App::make_token`), of
     /// role admin with `admin`, which only a server admin's may be, else
     /// write at most; `repos` and `expires_days` as the API takes them.
+    /// Lane s (P10c): with `destroy`, of role admin only, it may do what
+    /// cannot be undone as its user may (in `repos` alone, where they
+    /// are named), and lasts a day unless `expires_days` says otherwise.
     /// Its audit row's actor is `host`. Returns it (shown once) and its
     /// record.
     pub fn host_token(
@@ -3774,6 +3788,7 @@ impl App {
         repos: Vec<String>,
         expires_days: Option<i64>,
         name: &str,
+        destroy: bool,
     ) -> Result<(String, crate::auth::TokenInfo)> {
         let u = self.auth.user(user)?;
         if u.disabled {
@@ -3786,6 +3801,15 @@ impl App {
                 "{user} is no server admin: --admin makes a server admin's token only"
             )));
         }
+        // What cannot be undone is a repository admin's or a server
+        // admin's: a token that writes at most never does it.
+        if destroy && !admin {
+            return Err(Error::Invalid(
+                "--destroy goes with --admin: a token that writes at most does nothing that \
+                 cannot be undone"
+                    .into(),
+            ));
+        }
         let c = Caller {
             user: Some(u),
             scope: None,
@@ -3794,10 +3818,14 @@ impl App {
             name: name.to_string(),
             repos,
             role: if admin { Role::Admin } else { Role::Write },
-            expires_days,
+            expires_days: expires_days.or(destroy.then_some(token_kinds::DESTROY_LOGIN_DAYS)),
             login: false,
         };
-        self.make_token(&c, "host", req)
+        let extra = token_kinds::Extra {
+            master: false,
+            destroy,
+        };
+        self.make_token_with(&c, "host", req, extra)
     }
 }
 
@@ -4215,6 +4243,16 @@ pub(crate) async fn login(State(app): St, ClientAddr(addr): ClientAddr, req: Req
 async fn login_with(app: &Arc<App>, req: LoginReq, addr: String) -> Result<Value> {
     use crate::auth::Step;
     use crate::auth::lockout::Refused;
+    // Lane s (P10c): what cannot be undone is an admin's: a login token
+    // that writes at most would never do it. Refused before the
+    // password is read.
+    if req.destroy && !req.admin {
+        return Err(Error::field(
+            "destroy",
+            "destroy goes with admin: a login token that writes at most does nothing that \
+             cannot be undone (pkgpod login -u USER --admin --destroy)",
+        ));
+    }
     let (name, pw, at) = (req.user.clone(), req.password.clone(), addr.clone());
     let (c, step) =
         blocking(app, move |app| Ok(app.auth.sign_in(&name, &pw, "api", &at))).await??;

@@ -47,7 +47,7 @@ impl Extra {
             if self.destroy && !s.destroy {
                 return Err(Error::Forbidden(
                     "a token that may not destroy makes none that may: log in with \
-                     pkgpod login --destroy"
+                     pkgpod login --admin --destroy"
                         .into(),
                 ));
             }

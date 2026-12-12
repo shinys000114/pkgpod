@@ -104,10 +104,11 @@ pub(crate) enum Cmd {
         #[arg(long, requires = "oidc")]
         rule: Option<String>,
         // Lane c (P10b): a login token that may destroy.
-        /// A token that may also do what cannot be undone (delete a
-        /// repository or a file's version, keep fewer versions), as you
-        /// may; it lasts 1 day.
-        #[arg(long, requires = "user")]
+        /// With --admin: a token that may also do what cannot be undone
+        /// (delete a repository or a file's version, keep fewer
+        /// versions), as you may; it lasts 1 day.
+        // Lane s (P10c): with --admin, as only an admin's token does it.
+        #[arg(long, requires = "admin")]
         destroy: bool,
         // Lane c (P10b): a device's login.
         /// Log in by a code that you (or someone) approve in the
@@ -776,7 +777,8 @@ enum AdminCmd {
     /// an operator who has the host but not the user's password (after
     /// an import): printed once on stdout, made as the API makes the
     /// user's own, its audit row's actor `host`. It writes at most; with
-    /// --admin, of a server admin only, it is of role admin.
+    /// --admin, of a server admin only, it is of role admin; with
+    /// --destroy too, it may do what cannot be undone, for a day.
     ///
     /// sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1
     Token {
@@ -792,12 +794,19 @@ enum AdminCmd {
         /// its prefixes).
         #[arg(long, value_delimiter = ',')]
         repos: Vec<String>,
-        /// Days until it stops working, 1 to 36500 (default: never).
+        /// Days until it stops working, 1 to 36500 (default: never; 1
+        /// with --destroy).
         #[arg(long, value_name = "DAYS")]
         expires: Option<i64>,
         /// Its name in the token list.
         #[arg(long, default_value = "host")]
         name: String,
+        /// With --admin: it may also do what cannot be undone (delete a
+        /// repository, a user, versions for good), as its user may, in
+        /// the --repos alone where they are named. It lasts a day unless
+        /// --expires says otherwise.
+        #[arg(long)]
+        destroy: bool,
     },
     /// Back up the data into an empty directory: the database, the
     /// signing keys, the content stores (hard links on the same
@@ -1131,17 +1140,27 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             repos,
             expires,
             name,
+            destroy,
         } => {
             let (token, info) = app
-                .host_token(&user, admin, repos, expires, &name)
+                .host_token(&user, admin, repos, expires, &name, destroy)
                 .map_err(err)?;
             // The token alone on stdout, for a file or a variable.
             let reach = match info.repos.join(",") {
                 r if r.is_empty() => "every repository".to_string(),
                 r => r,
             };
+            let may = if info.destroy { ", may destroy" } else { "" };
+            let ends = info
+                .expires
+                .and_then(|t| jiff::Timestamp::from_second(t).ok())
+                .map(|t| {
+                    let at = t.to_zoned_datetime(jiff::tz::TimeZone::system());
+                    format!(", until {}", at.strftime("%Y-%m-%d %H:%M"))
+                })
+                .unwrap_or_default();
             eprintln!(
-                "token {} ({}) of {user}, role {}, for {reach}: shown once",
+                "token {} ({}) of {user}, role {}{may}, for {reach}{ends}: shown once",
                 info.id,
                 info.name,
                 info.role.as_str()

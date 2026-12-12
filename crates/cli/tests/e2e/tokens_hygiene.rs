@@ -181,7 +181,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
     // harness gives login tokens destroy: taken back here).
     sql(&s, "UPDATE tokens SET destroy = 0 WHERE kind = 'login'");
     let e = s.try_pkgpod("token create d --destroy").unwrap_err();
-    assert!(e.contains("pkgpod login --destroy"), "{e}");
+    assert!(e.contains("pkgpod login --admin --destroy"), "{e}");
     // dev logs in with it (elsewhere: the admin's login stays).
     let cfg = s.dir.path().join("dev-cfg");
     let dev_cli = |args: &[&str], stdin: &str| {
@@ -198,7 +198,14 @@ fn tokens_destroy_is_asked_for_and_kept() {
         String::from_utf8(o.stdout).unwrap()
     };
     let out = dev_cli(
-        &["login", "-u", "dev", "--destroy", "--password-stdin"],
+        &[
+            "login",
+            "-u",
+            "dev",
+            "--admin",
+            "--destroy",
+            "--password-stdin",
+        ],
         "dev-password\n",
     );
     assert!(out.contains("(may destroy)"), "{out}");
@@ -226,7 +233,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
         v["error"]
             .as_str()
             .unwrap()
-            .contains("pkgpod login --destroy"),
+            .contains("pkgpod login --admin --destroy"),
         "{v}"
     );
     let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", As::Token(&d), ask);
@@ -242,7 +249,23 @@ fn tokens_destroy_is_asked_for_and_kept() {
     assert!((now + 86_000..=now + 86_500).contains(&ends), "{v}");
     let two = json!({"name": "cli", "login": true, "destroy": true, "expires_days": 2});
     assert_eq!(as_dev(&s, Method::POST, "/api/v1/tokens", two).0, 400);
+    // Lane s (P10c): with admin only, as only an admin's token destroys;
+    // the CLI asks for --admin too.
     let body = json!({"user": "dev", "password": "dev-password", "destroy": true});
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/login", s.api))
+        .json(&body)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let v: Value = r.json().unwrap();
+    assert_eq!(v["field"], "destroy", "{v}");
+    let e = s
+        .try_pkgpod("login -u dev --destroy --password-stdin")
+        .unwrap_err();
+    assert!(e.contains("--admin"), "{e}");
+    let body = json!({"user": "dev", "password": "dev-password", "destroy": true,
+                      "admin": true});
     let r = reqwest::blocking::Client::new()
         .post(format!("{}/api/v1/login", s.api))
         .json(&body)
