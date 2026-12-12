@@ -15,6 +15,12 @@
 //! http on the loopback for tests); a token is checked for its
 //! signature (RS256 or ES256), issuer, audience, expiry, and is used
 //! once.
+//!
+//! The same [`Verifier`] checks the ID tokens of a sign-in through an
+//! identity provider ([`crate::sso`]): [`Verifier::discovery`] keeps the
+//! endpoints a sign-in goes through, and [`Verifier::verify_id_token`]
+//! checks a token's audience, `azp` and nonce besides its signature,
+//! issuer and times.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -49,8 +55,9 @@ const KEYS_KEPT: Duration = Duration::from_secs(600);
 /// whose key is not among them: else any caller could make the server
 /// ask with every token it sends.
 const KEYS_ASKED_AGAIN: Duration = Duration::from_secs(60);
-/// The most an issuer's discovery document or key set may take.
-const MAX_DOC: usize = 1 << 20;
+/// The most an issuer's discovery document or key set may take (and
+/// any other answer of an identity provider: [`crate::sso`]).
+pub(crate) const MAX_DOC: usize = 1 << 20;
 /// The claims of a CI job's token that a version it deploys keeps, as
 /// where it came from ([`provenance`]): GitHub's names, which other
 /// CIs share in part.
@@ -401,11 +408,56 @@ struct Jwk {
     y: String,
 }
 
+/// What an issuer's discovery document says, as far as pkgpod uses it.
+/// A CI's issuer names its keys alone; an identity provider a sign-in
+/// goes through ([`crate::sso`]) names its endpoints too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// The issuer the document says it is of, as written.
+    pub issuer: String,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+    pub jwks_uri: String,
+    /// `token_endpoint_auth_methods_supported`; empty when it says none
+    /// (then `client_secret_basic`, the default).
+    pub token_auth_methods: Vec<String>,
+}
+
+impl Discovery {
+    fn of(doc: &Value) -> std::result::Result<Discovery, String> {
+        let text = |k: &str| doc[k].as_str().map(String::from);
+        Ok(Discovery {
+            issuer: text("issuer").unwrap_or_default(),
+            authorization_endpoint: text("authorization_endpoint"),
+            token_endpoint: text("token_endpoint"),
+            userinfo_endpoint: text("userinfo_endpoint"),
+            jwks_uri: text("jwks_uri").ok_or("no jwks_uri in its discovery document")?,
+            token_auth_methods: doc["token_endpoint_auth_methods_supported"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// What is known of an issuer: its discovery document and its keys,
+/// fetched together.
+#[derive(Debug, Clone)]
+struct Known {
+    doc: Discovery,
+    keys: Vec<Jwk>,
+}
+
 /// Issuers' keys (the tokens already exchanged are in the database:
 /// `seen_before`).
 #[derive(Default)]
 pub struct Verifier {
-    keys: Mutex<HashMap<String, (Instant, Vec<Jwk>)>>,
+    keys: Mutex<HashMap<String, (Instant, Arc<Known>)>>,
     /// When an issuer's keys were last asked for again for an unknown key.
     asked: Mutex<HashMap<String, Instant>>,
     /// When asking an issuer for its keys last failed, and why.
@@ -419,7 +471,7 @@ pub struct Verifier {
 /// to what that reaches (no cloud metadata service, say). An issuer is
 /// a server admin's address (trust rules are theirs to set), asked at
 /// [`Scope::Admin`].
-fn client(egress: &Egress, scope: Scope) -> std::result::Result<Client, String> {
+pub(crate) fn client(egress: &Egress, scope: Scope) -> std::result::Result<Client, String> {
     let opts =
         Options::new(format!("pkgpod/{}", pkgpod_base::version())).timeout(Duration::from_secs(10));
     egress
@@ -428,8 +480,10 @@ fn client(egress: &Egress, scope: Scope) -> std::result::Result<Client, String> 
 }
 
 /// `url`, which an issuer's address or document names: https, or http
-/// on the loopback, as an issuer; a query is its own.
-fn named(url: &str) -> std::result::Result<HttpAddr, String> {
+/// on the loopback, as an issuer; a query is its own. With
+/// `allow_http` (a sign-in a server admin let use plain http), http
+/// anywhere.
+pub(crate) fn named(url: &str, allow_http: bool) -> std::result::Result<HttpAddr, String> {
     let a = match Address::parse(url, Use::Named) {
         Ok(Address::Http(a)) => a,
         Ok(_) => return Err(format!("{url}: not an http(s) URL")),
@@ -439,7 +493,7 @@ fn named(url: &str) -> std::result::Result<HttpAddr, String> {
         Host::Dns(n) => n == "localhost",
         h => h.ip().is_some_and(|ip| ip.is_loopback()),
     };
-    if !(a.secure() || loopback) {
+    if !(a.secure() || loopback || allow_http) {
         return Err(format!(
             "{url}: an https address (http only on the loopback)"
         ));
@@ -447,19 +501,21 @@ fn named(url: &str) -> std::result::Result<HttpAddr, String> {
     Ok(a)
 }
 
-/// A JSON document of at most [`MAX_DOC`] bytes, at `url`.
-async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, String> {
-    let addr = named(url)?;
-    let mut r = client
-        .get(&addr)
-        .map_err(|e| e.to_string())?
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| match pkgpod_net::refused(&e) {
-            Some(r) => r.to_string(),
-            None => e.to_string(),
-        })?;
+/// What a request that was not answered says: the egress' refusal in
+/// its own words, else reqwest's.
+pub(crate) fn unsent(e: reqwest::Error) -> String {
+    match pkgpod_net::refused(&e) {
+        Some(r) => r.to_string(),
+        None => e.to_string(),
+    }
+}
+
+/// The JSON body of an answer from `url`, whatever its status, of at
+/// most [`MAX_DOC`] bytes.
+pub(crate) async fn json_body(
+    mut r: reqwest::Response,
+    url: &str,
+) -> std::result::Result<Value, String> {
     let mut body = Vec::new();
     while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
         body.extend_from_slice(&c);
@@ -470,31 +526,78 @@ async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, St
     serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))
 }
 
-/// An issuer's keys, from the key set its discovery document names,
+/// A JSON document of at most [`MAX_DOC`] bytes, at `url`.
+async fn fetch_json(
+    client: &Client,
+    url: &str,
+    allow_http: bool,
+) -> std::result::Result<Value, String> {
+    let addr = named(url, allow_http)?;
+    let r = client
+        .get(&addr)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(unsent)?;
+    json_body(r, url).await
+}
+
+/// Whom an issuer is asked for: a CI's token, or a sign-in through
+/// an identity provider ([`crate::sso`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    Ci,
+    /// `allow_http`: plain http taken anywhere, not on the loopback
+    /// alone (a sign-in a server admin let use it).
+    SignIn {
+        allow_http: bool,
+    },
+}
+
+impl Asker {
+    fn allow_http(self) -> bool {
+        self == Asker::SignIn { allow_http: true }
+    }
+}
+
+/// An issuer's discovery document and keys, from the key set it names,
 /// asked for through `egress`. That address is the document's: it is
 /// asked at the issuer's reach on the issuer's own origin, and at
 /// public reach elsewhere, as the URLs a proxy's documents name are.
-async fn fetch_keys(egress: &Egress, issuer: &str) -> std::result::Result<Vec<Jwk>, String> {
-    let own = named(issuer)?.origin();
+/// For a sign-in, a document that says it is another issuer's is not
+/// followed.
+async fn fetch_known(
+    egress: &Egress,
+    issuer: &str,
+    asker: Asker,
+) -> std::result::Result<Known, String> {
+    let allow_http = asker.allow_http();
+    let own = named(issuer, allow_http)?.origin();
     let admin = client(egress, Scope::Admin)?;
     let doc = fetch_json(
         &admin,
         &format!("{issuer}/.well-known/openid-configuration"),
+        allow_http,
     )
     .await?;
-    let uri = doc["jwks_uri"]
-        .as_str()
-        .ok_or("no jwks_uri in its discovery document")?;
-    let at = named(uri).map_err(|e| format!("jwks_uri: {e}"))?;
+    let doc = Discovery::of(&doc)?;
+    if asker != Asker::Ci && doc.issuer.trim_end_matches('/') != issuer {
+        return Err(other_issuer(issuer, &doc));
+    }
+    let at = named(&doc.jwks_uri, allow_http).map_err(|e| format!("jwks_uri: {e}"))?;
     let keys = if at.origin() == own {
         admin
     } else {
         client(egress, Scope::Public)?
     };
-    let set = fetch_json(&keys, uri)
+    let set = fetch_json(&keys, &doc.jwks_uri, allow_http)
         .await
         .map_err(|e| format!("jwks_uri: {e}"))?;
-    Ok(serde_json::from_value(set["keys"].clone()).unwrap_or_default())
+    Ok(Known {
+        keys: serde_json::from_value(set["keys"].clone()).unwrap_or_default(),
+        doc,
+    })
 }
 
 fn b64(s: &str) -> Result<Vec<u8>> {
@@ -503,12 +606,71 @@ fn b64(s: &str) -> Result<Vec<u8>> {
         .map_err(|_| Error::Forbidden("the OIDC token is not well formed".into()))
 }
 
+/// The refusal of `doc`, which says it is of another issuer than
+/// `issuer` it was asked of.
+fn other_issuer(issuer: &str, doc: &Discovery) -> String {
+    format!(
+        "the discovery document of {issuer} says it is of {:?}",
+        doc.issuer
+    )
+}
+
+/// A token cut in its parts: header, claims, signature, and what is
+/// signed.
+struct Jws {
+    header: Value,
+    claims: Value,
+    sig: Vec<u8>,
+    signed: String,
+}
+
+impl Jws {
+    fn of(jwt: &str) -> Result<Jws> {
+        let bad = || Error::Forbidden("the OIDC token is not well formed".into());
+        let mut parts = jwt.trim().split('.');
+        let (Some(h), Some(p), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(bad());
+        };
+        Ok(Jws {
+            header: serde_json::from_slice(&b64(h)?).map_err(|_| bad())?,
+            claims: serde_json::from_slice(&b64(p)?).map_err(|_| bad())?,
+            sig: b64(sig)?,
+            signed: format!("{h}.{p}"),
+        })
+    }
+
+    /// Its issuer, without a final '/'.
+    fn iss(&self) -> Result<&str> {
+        self.claims["iss"]
+            .as_str()
+            .map(|i| i.trim_end_matches('/'))
+            .ok_or_else(|| Error::Forbidden("the OIDC token is not well formed".into()))
+    }
+}
+
+/// A claim that is a string or a list of them, as a list (`aud`).
+fn strings(v: &Value) -> Vec<&str> {
+    match v {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl Verifier {
-    /// The issuer's keys (from its discovery document), fetched again
-    /// when old or when asked to (that at most every
+    /// What is known of the issuer (its discovery document and keys),
+    /// fetched again when old or when asked to (that at most every
     /// [`KEYS_ASKED_AGAIN`]); after a failure, not asked for again
     /// within that either.
-    async fn keys(&self, egress: &Egress, issuer: &str, again: bool) -> Result<Vec<Jwk>> {
+    async fn known(
+        &self,
+        egress: &Egress,
+        issuer: &str,
+        again: bool,
+        asker: Asker,
+    ) -> Result<Arc<Known>> {
         let fail = |e: String| Error::Forbidden(format!("the issuer's keys: {e}"));
         // Keys kept fresh need no wait behind an asking (one any caller
         // can bring about with a key the issuer does not have).
@@ -556,8 +718,8 @@ impl Verifier {
                 asked.insert(issuer.to_string(), Instant::now());
             }
         }
-        let keys = match fetch_keys(egress, issuer).await {
-            Ok(k) => k,
+        let known = match fetch_known(egress, issuer, asker).await {
+            Ok(k) => Arc::new(k),
             Err(e) => {
                 self.failed
                     .lock()
@@ -573,47 +735,27 @@ impl Verifier {
         self.keys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(issuer.to_string(), (Instant::now(), keys.clone()));
-        Ok(keys)
+            .insert(issuer.to_string(), (Instant::now(), known.clone()));
+        Ok(known)
     }
 
-    /// The claims of a token whose signature, issuer and times hold;
-    /// `issuers`: the ones some rule names, whose keys are asked for
-    /// through `egress`.
-    pub async fn verify(&self, egress: &Egress, jwt: &str, issuers: &[String]) -> Result<Value> {
-        let bad = || Error::Forbidden("the OIDC token is not well formed".into());
-        let mut parts = jwt.trim().split('.');
-        let (Some(h), Some(p), Some(sig), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(bad());
-        };
-        let header: Value = serde_json::from_slice(&b64(h)?).map_err(|_| bad())?;
-        let claims: Value = serde_json::from_slice(&b64(p)?).map_err(|_| bad())?;
-        let sig = b64(sig)?;
-        let iss = claims["iss"]
-            .as_str()
-            .ok_or_else(bad)?
-            .trim_end_matches('/');
-        if !issuers.iter().any(|i| i == iss) {
-            return Err(Error::Forbidden(format!(
-                "no trust rule names the issuer {iss}"
-            )));
-        }
-        let alg = header["alg"].as_str().unwrap_or("");
-        let kid = header["kid"].as_str().unwrap_or("");
-        let input = format!("{h}.{p}");
+    /// Whether `t`, of issuer `iss`, is signed by one of its keys (asked
+    /// for again, seldom, when none has the key it names).
+    async fn signed(&self, egress: &Egress, iss: &str, t: &Jws, asker: Asker) -> Result<()> {
+        let alg = t.header["alg"].as_str().unwrap_or("");
+        let kid = t.header["kid"].as_str().unwrap_or("");
         let mut ok = false;
         for again in [false, true] {
-            let keys = self.keys(egress, iss, again).await?;
-            let mut found = keys
+            let known = self.known(egress, iss, again, asker).await?;
+            let mut found = known
+                .keys
                 .iter()
                 .filter(|k| kid.is_empty() || k.kid == kid)
                 .peekable();
             if found.peek().is_none() {
                 continue;
             }
-            ok = found.any(|k| check(alg, k, input.as_bytes(), &sig));
+            ok = found.any(|k| check(alg, k, t.signed.as_bytes(), &t.sig));
             break;
         }
         if !ok {
@@ -621,6 +763,23 @@ impl Verifier {
                 "the OIDC token's signature does not verify with its issuer's keys".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The claims of a token whose signature, issuer and times hold;
+    /// `issuers`: the ones some rule names, whose keys are asked for
+    /// through `egress`.
+    pub async fn verify(&self, egress: &Egress, jwt: &str, issuers: &[String]) -> Result<Value> {
+        let bad = || Error::Forbidden("the OIDC token is not well formed".into());
+        let t = Jws::of(jwt)?;
+        let iss = t.iss()?;
+        if !issuers.iter().any(|i| i == iss) {
+            return Err(Error::Forbidden(format!(
+                "no trust rule names the issuer {iss}"
+            )));
+        }
+        self.signed(egress, iss, &t, Asker::Ci).await?;
+        let claims = &t.claims;
         let now = pkgpod_base::now();
         let exp = claims["exp"].as_i64().ok_or_else(bad)?;
         if exp + LEEWAY < now {
@@ -636,7 +795,93 @@ impl Verifier {
         if claims["nbf"].as_i64().is_some_and(|n| n - LEEWAY > now) {
             return Err(Error::Forbidden("the OIDC token is not valid yet".into()));
         }
-        Ok(claims)
+        Ok(t.claims)
+    }
+
+    /// The discovery document of `issuer` (an identity provider a
+    /// sign-in goes through), kept with its keys; refused when it says
+    /// it is another issuer's. `allow_http`: plain http taken anywhere,
+    /// not on the loopback alone.
+    pub async fn discovery(
+        &self,
+        egress: &Egress,
+        issuer: &str,
+        allow_http: bool,
+    ) -> Result<Discovery> {
+        let issuer = issuer.trim_end_matches('/');
+        let asker = Asker::SignIn { allow_http };
+        let known = self.known(egress, issuer, false, asker).await?;
+        // Kept by a CI's token's check, which does not ask this.
+        if known.doc.issuer.trim_end_matches('/') != issuer {
+            return Err(Error::Forbidden(other_issuer(issuer, &known.doc)));
+        }
+        Ok(known.doc.clone())
+    }
+
+    /// The claims of the ID token `jwt` a sign-in through `issuer` got
+    /// for client `client_id` ([`crate::sso`]): signed by the issuer's
+    /// keys, issued by it, for the client (in `aud`, and its `azp` when
+    /// it has one, which it must when `aud` names others too), with the
+    /// sign-in's `nonce`, issued (`iat`) and not expired. Its life is
+    /// not bounded as a CI's is: the nonce, used once, ties it to one
+    /// sign-in.
+    pub async fn verify_id_token(
+        &self,
+        egress: &Egress,
+        jwt: &str,
+        issuer: &str,
+        client_id: &str,
+        nonce: &str,
+        allow_http: bool,
+    ) -> Result<Value> {
+        let no = |why: &str| Error::Forbidden(format!("the ID token {why}"));
+        let issuer = issuer.trim_end_matches('/');
+        let t = Jws::of(jwt)?;
+        let iss = t.iss()?;
+        if iss != issuer {
+            return Err(no(&format!("is of the issuer {iss}, not {issuer}")));
+        }
+        self.signed(egress, issuer, &t, Asker::SignIn { allow_http })
+            .await?;
+        let c = &t.claims;
+        let now = pkgpod_base::now();
+        match c["exp"].as_i64() {
+            Some(exp) if exp + LEEWAY < now => return Err(no("has expired")),
+            Some(_) => {}
+            None => return Err(no("says no expiry (exp)")),
+        }
+        match c["iat"].as_i64() {
+            Some(iat) if iat - LEEWAY > now => return Err(no("was issued in the future")),
+            Some(_) => {}
+            None => return Err(no("says no time of issue (iat)")),
+        }
+        if c["nbf"].as_i64().is_some_and(|n| n - LEEWAY > now) {
+            return Err(no("is not valid yet"));
+        }
+        let aud = strings(&c["aud"]);
+        if client_id.is_empty() || !aud.contains(&client_id) {
+            return Err(no(&format!(
+                "is for {}, not for the client {client_id}",
+                aud.join(", ")
+            )));
+        }
+        match c["azp"].as_str() {
+            Some(azp) if azp != client_id => {
+                return Err(no(&format!(
+                    "was given to {azp}, not to the client {client_id} (azp)"
+                )));
+            }
+            None if aud.len() > 1 => {
+                return Err(no(
+                    "is for several audiences and names none it was given to (azp)",
+                ));
+            }
+            _ => {}
+        }
+        if nonce.is_empty() || c["nonce"].as_str() != Some(nonce) {
+            return Err(no("is not of this sign-in (its nonce differs)"));
+        }
+        Ok(t.claims)
     }
 }
 
@@ -932,9 +1177,14 @@ pub fn has_rule(app: &App, name: &str) -> bool {
 }
 
 /// A fake issuer for tests: a fixed P-256 key, its discovery document
-/// and keys, and tokens it signs.
+/// and keys, and tokens it signs; a fake identity provider made of it
+/// ([`testutil::Idp`]), and the loopback HTTP server both run on.
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
     use base64::Engine as _;
     use p256::ecdsa::signature::hazmat::PrehashSigner;
     use serde_json::{Value, json};
@@ -958,8 +1208,19 @@ pub mod testutil {
             }
         }
 
+        /// Its discovery document: its keys, and the endpoints of the
+        /// authorization code flow [`Idp`] answers at.
         pub fn discovery(&self) -> Value {
-            json!({"issuer": self.url, "jwks_uri": format!("{}/keys", self.url)})
+            let u = &self.url;
+            json!({
+                "issuer": u,
+                "jwks_uri": format!("{u}/keys"),
+                "authorization_endpoint": format!("{u}/authorize"),
+                "token_endpoint": format!("{u}/token"),
+                "userinfo_endpoint": format!("{u}/userinfo"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+            })
         }
 
         pub fn jwks(&self) -> Value {
@@ -970,18 +1231,317 @@ pub mod testutil {
             }]})
         }
 
-        /// A token with these claims (iss, iat and exp added when absent).
+        /// A token with these claims (iss, iat and exp added when
+        /// absent; a claim given as null is left out).
         pub fn token(&self, mut claims: Value) -> String {
             let now = pkgpod_base::now();
             let m = claims.as_object_mut().expect("an object");
             m.entry("iss").or_insert(json!(self.url));
             m.entry("iat").or_insert(json!(now));
             m.entry("exp").or_insert(json!(now + 300));
+            m.retain(|_, v| !v.is_null());
             let h = b64(br#"{"alg":"ES256","kid":"test","typ":"JWT"}"#);
             let p = b64(claims.to_string().as_bytes());
             let hash = sha2::Sha256::digest(format!("{h}.{p}").as_bytes());
             let sig: p256::ecdsa::Signature = self.key.sign_prehash(&hash).expect("signs");
             format!("{h}.{p}.{}", b64(&sig.to_bytes()))
+        }
+    }
+
+    /// A request a fake server got.
+    pub struct Request {
+        pub method: String,
+        /// The path and query, as sent.
+        pub target: String,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+    }
+
+    /// Form-encoded pairs (a query, or a form body), decoded.
+    pub fn decode_form(s: &str) -> HashMap<String, String> {
+        let dec = |x: &str| {
+            let b = pkgpod_base::percent::percent_decode(&x.replace('+', " "));
+            String::from_utf8_lossy(&b).into_owned()
+        };
+        s.split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (dec(k), dec(v))
+            })
+            .collect()
+    }
+
+    impl Request {
+        pub fn path(&self) -> &str {
+            self.target.split('?').next().unwrap_or("")
+        }
+
+        pub fn query(&self) -> HashMap<String, String> {
+            decode_form(self.target.split_once('?').map_or("", |x| x.1))
+        }
+
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        pub fn form(&self) -> HashMap<String, String> {
+            decode_form(&String::from_utf8_lossy(&self.body))
+        }
+    }
+
+    /// Serves HTTP on a new loopback port, one request a connection, by
+    /// what `make` (given the server's address) makes: a status and a
+    /// JSON body for each request. Returns the address.
+    pub fn serve<F, H>(make: F) -> String
+    where
+        F: FnOnce(&str) -> H,
+        H: Fn(&Request) -> (u16, Value) + Send + 'static,
+    {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://127.0.0.1:{}", l.local_addr().expect("bound").port());
+        let answer = make(&url);
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let Ok(c2) = conn.try_clone() else { continue };
+                let mut r = BufReader::new(c2);
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+                let len = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0usize);
+                let mut body = vec![0; len];
+                if r.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let mut words = line.split_whitespace();
+                let req = Request {
+                    method: words.next().unwrap_or("").to_string(),
+                    target: words.next().unwrap_or("").to_string(),
+                    headers,
+                    body,
+                };
+                let (code, v) = answer(&req);
+                let b = v.to_string();
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+                    b.len()
+                );
+            }
+        });
+        url
+    }
+
+    /// What a user agreed to at the authorization endpoint: what the
+    /// token endpoint takes for its code, and gives.
+    struct Grant {
+        redirect_uri: String,
+        challenge: String,
+        nonce: String,
+        claims: Value,
+        userinfo: Value,
+    }
+
+    #[derive(Default)]
+    struct Given {
+        codes: HashMap<String, Grant>,
+        /// Access token -> its userinfo answer.
+        userinfo: HashMap<String, Value>,
+        /// How the client authenticated at the token endpoint, each time.
+        auth: Vec<String>,
+    }
+
+    /// A fake identity provider on the loopback: an [`Issuer`] whose
+    /// token endpoint gives an ID token for each code [`Idp::consent`]
+    /// hands out, once, when what the authorization code flow sends
+    /// holds (the redirect URI, the PKCE verifier of the challenge, the
+    /// client's id and secret by a method its discovery document
+    /// names), and whose userinfo endpoint answers for the access
+    /// tokens it gave.
+    pub struct Idp {
+        pub issuer: Arc<Issuer>,
+        pub url: String,
+        client_id: String,
+        given: Arc<Mutex<Given>>,
+    }
+
+    impl Idp {
+        /// `methods`: the client authentication methods its discovery
+        /// document names (none: it names none, and takes
+        /// client_secret_basic, the default).
+        pub fn new(client_id: &str, client_secret: &str, methods: &[&str]) -> Idp {
+            let given = Arc::new(Mutex::new(Given::default()));
+            let (g2, id, secret) = (
+                given.clone(),
+                client_id.to_string(),
+                client_secret.to_string(),
+            );
+            let methods: Vec<String> = methods.iter().map(|m| m.to_string()).collect();
+            let mut issuer = None;
+            let url = serve(|url| {
+                let iss = Arc::new(Issuer::new(url));
+                issuer = Some(iss.clone());
+                move |req: &Request| answer(&iss, &g2, &id, &secret, &methods, req)
+            });
+            Idp {
+                issuer: issuer.expect("made"),
+                url,
+                client_id: client_id.to_string(),
+                given,
+            }
+        }
+
+        /// What the user's agreeing at `authorize_url` (as a sign-in
+        /// made it) gives: a code, for an ID token of `claims` (`aud`
+        /// and `nonce` as asked when absent; null: left out) and a
+        /// userinfo answer of `userinfo`. Panics when the URL does not
+        /// ask for the code flow with PKCE S256 for this client.
+        pub fn consent(&self, authorize_url: &str, claims: Value, userinfo: Value) -> String {
+            let (at, q) = authorize_url.split_once('?').expect("a query");
+            assert_eq!(at, format!("{}/authorize", self.url));
+            let q = decode_form(q);
+            let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+            assert_eq!(get("response_type"), "code");
+            assert_eq!(get("client_id"), self.client_id);
+            assert_eq!(get("code_challenge_method"), "S256");
+            assert!(get("scope").split(' ').any(|s| s == "openid"), "{q:?}");
+            assert!(!get("state").is_empty() && !get("code_challenge").is_empty());
+            let code = pkgpod_base::random_hex(8);
+            let grant = Grant {
+                redirect_uri: get("redirect_uri"),
+                challenge: get("code_challenge"),
+                nonce: get("nonce"),
+                claims,
+                userinfo,
+            };
+            let mut g = self.given.lock().unwrap_or_else(|e| e.into_inner());
+            g.codes.insert(code.clone(), grant);
+            code
+        }
+
+        /// How the client authenticated at the token endpoint, each
+        /// time: client_secret_basic or client_secret_post.
+        pub fn auth_seen(&self) -> Vec<String> {
+            let g = self.given.lock().unwrap_or_else(|e| e.into_inner());
+            g.auth.clone()
+        }
+    }
+
+    fn answer(
+        iss: &Issuer,
+        given: &Mutex<Given>,
+        client_id: &str,
+        secret: &str,
+        methods: &[String],
+        req: &Request,
+    ) -> (u16, Value) {
+        let mut g = given.lock().unwrap_or_else(|e| e.into_inner());
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/.well-known/openid-configuration") => {
+                let mut d = iss.discovery();
+                if !methods.is_empty() {
+                    d["token_endpoint_auth_methods_supported"] = json!(methods);
+                }
+                (200, d)
+            }
+            ("GET", "/keys") => (200, iss.jwks()),
+            ("POST", "/token") => {
+                let f = req.form();
+                let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+                let basic = req
+                    .header("authorization")
+                    .and_then(|h| h.strip_prefix("Basic "))
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|s| {
+                        let (i, p) = s.split_once(':')?;
+                        let dec = |x: &str| {
+                            String::from_utf8_lossy(&pkgpod_base::percent::percent_decode(x))
+                                .into_owned()
+                        };
+                        Some((dec(i), dec(p)))
+                    });
+                let (how, id, sent) = match basic {
+                    Some((i, p)) => ("client_secret_basic", i, p),
+                    None => ("client_secret_post", get("client_id"), get("client_secret")),
+                };
+                g.auth.push(how.to_string());
+                let takes = if methods.is_empty() {
+                    how == "client_secret_basic"
+                } else {
+                    methods.iter().any(|m| m == how)
+                };
+                if !takes || id != client_id || sent != secret {
+                    return (401, json!({"error": "invalid_client"}));
+                }
+                if get("grant_type") != "authorization_code" {
+                    return (400, json!({"error": "unsupported_grant_type"}));
+                }
+                let Some(grant) = g.codes.remove(&get("code")) else {
+                    let d = "the code is unknown or used";
+                    return (
+                        400,
+                        json!({"error": "invalid_grant", "error_description": d}),
+                    );
+                };
+                if grant.redirect_uri != get("redirect_uri") {
+                    let d = "redirect_uri differs";
+                    return (
+                        400,
+                        json!({"error": "invalid_grant", "error_description": d}),
+                    );
+                }
+                if b64(&sha2::Sha256::digest(get("code_verifier").as_bytes())) != grant.challenge {
+                    let d = "the code verifier is not of the challenge";
+                    return (
+                        400,
+                        json!({"error": "invalid_grant", "error_description": d}),
+                    );
+                }
+                let mut claims = grant.claims;
+                let m = claims.as_object_mut().expect("an object");
+                m.entry("aud").or_insert(json!(client_id));
+                m.entry("nonce").or_insert(json!(grant.nonce));
+                let access = pkgpod_base::random_hex(8);
+                g.userinfo.insert(access.clone(), grant.userinfo);
+                (
+                    200,
+                    json!({
+                        "access_token": access, "token_type": "Bearer", "expires_in": 3600,
+                        "id_token": iss.token(claims),
+                    }),
+                )
+            }
+            ("GET", "/userinfo") => {
+                let at = req
+                    .header("authorization")
+                    .and_then(|h| h.strip_prefix("Bearer "))
+                    .unwrap_or("");
+                match g.userinfo.get(at) {
+                    Some(v) => (200, v.clone()),
+                    None => (401, json!({"error": "invalid_token"})),
+                }
+            }
+            _ => (404, json!({})),
         }
     }
 }
@@ -1622,10 +2182,11 @@ mod tests {
         let v = Verifier::default();
         let egress = Egress::new(pkgpod_net::Allow::default(), None);
         let keys: Vec<Jwk> = serde_json::from_value(iss.jwks()["keys"].clone()).unwrap();
+        let doc = Discovery::default();
         v.keys
             .lock()
             .unwrap()
-            .insert(url.into(), (Instant::now(), keys));
+            .insert(url.into(), (Instant::now(), Arc::new(Known { doc, keys })));
         let one = v
             .asking
             .lock()

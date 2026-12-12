@@ -18,6 +18,7 @@ pub mod registry;
 pub mod routes;
 pub mod schema;
 pub mod serving;
+pub mod sso;
 
 mod console;
 pub(crate) mod envelope;
