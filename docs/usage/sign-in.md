@@ -99,7 +99,9 @@ have none yet, your next sign-in goes to "Turn on two-step sign-in"
 first: the app's QR code, or "Use a security key instead", then your
 recovery codes. That session does nothing else, for 5 minutes, and
 until you finish, your password works for nothing else: apt, docker,
-npm and pip need a token.
+npm and pip need a token, and `pkgpod user passwd` (a token and the
+current password) is refused; change it in the console once two-step
+sign-in is on.
 
 Signing in, the page after the password asks for one of: Use a
 security key; Code from your authenticator app; or, under "Use a

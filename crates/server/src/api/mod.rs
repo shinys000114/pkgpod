@@ -3386,10 +3386,12 @@ pub(crate) async fn my_password(
     use crate::auth::lockout::Refused;
     let user = app.require_user(&c)?.clone();
     let name = user.name.clone();
-    let (has, two_step, ldap) = blocking(&app, move |app| {
+    let (has, two_step, enrol, ldap) = blocking(&app, move |app| {
+        let two_step = app.auth.two_step_on(user.id)?;
         Ok((
             app.auth.has_password(user.id)?,
-            app.auth.two_step_on(user.id)?,
+            two_step,
+            !two_step && app.auth.policy_covers(&user)?,
             crate::auth::ldap::method(&app.auth, &user) == "ldap",
         ))
     })
@@ -3406,6 +3408,16 @@ pub(crate) async fn my_password(
     if two_step && c.scope.is_some() {
         return Err(Error::Forbidden(
             "this account uses two-step sign-in: change its password in the console".into(),
+        ));
+    }
+    // Nor of one the server's two_factor sends to turn it on first: its
+    // password signs in nowhere but the console's enrolment (lane x,
+    // P10d).
+    if enrol && c.scope.is_some() {
+        return Err(Error::Forbidden(
+            "this server asks this account to turn on two-step sign-in: \
+             do it in the console first, then change its password there"
+                .into(),
         ));
     }
     if !has && c.scope.is_none() && req.old.is_empty() {

@@ -1034,7 +1034,8 @@ mod tests {
         }
         /// A password change checks the current password alone, from a
         /// session that took both steps; not with a token of a two-step
-        /// user. One who has no password sets one from a session.
+        /// user, nor (lane x, P10d) of one the policy sends to turn it on
+        /// first. One who has no password sets one from a session.
         #[tokio::test(flavor = "multi_thread")]
         async fn two_step_password_change_asks_no_second_step() {
             let (_d, app) = app();
@@ -1114,6 +1115,20 @@ mod tests {
                     .sign_in("ext", "ext-password-2", "api", "")
                     .map(|x| x.1),
                 Ok(Step::Done)
+            );
+            // To turn it on first: not with a token, the password right.
+            let (t, _) = app
+                .auth
+                .create_token("ext", "t2", &[], Role::Write, None, TokenKind::User)
+                .unwrap();
+            crate::auth::keys::set_setting(&app.db, "two_factor", Some("everyone")).unwrap();
+            let body = json!({"old": "ext-password-2", "new": "ext-password-3"});
+            assert_eq!(change(None, Some(t), body).await, StatusCode::FORBIDDEN);
+            assert_eq!(
+                app.auth
+                    .sign_in("ext", "ext-password-2", "api", "")
+                    .map(|x| x.1),
+                Ok(Step::Enroll)
             );
         }
     }
