@@ -6,8 +6,9 @@
 
 use serde_json::{Value, json};
 
-use super::{Ctx, s, table, when};
+use super::{Ctx, enc, s, table, when};
 use crate::client::{CliError, Client, Saved, save};
+use crate::term;
 
 /// The token list (the API's answer `v`): a master token's host tokens
 /// under it, each with its last use and where from.
@@ -203,6 +204,170 @@ pub(super) fn login_device(url: &str) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// `pkgpod access review [REPO]`: who and what reaches the repository
+/// (or every one), each with its last use and flags.
+pub(super) fn review(x: &Ctx, repo: Option<&str>) -> Result<(), CliError> {
+    let path = match repo {
+        Some(r) => format!("/api/v1/access-review?repo={}", enc(r)),
+        None => "/api/v1/access-review".into(),
+    };
+    let v = x.c.get(&path)?;
+    x.print(&v, |v| {
+        let mut rows = vec![vec![
+            "KIND".into(),
+            "SUBJECT".into(),
+            "REPO".into(),
+            "ROLE".into(),
+            "LAST USED".into(),
+            "FLAGS".into(),
+            "DETAIL".into(),
+        ]];
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        for i in &items {
+            let flags: Vec<String> = i["flags"].as_array().into_iter().flatten().map(s).collect();
+            rows.push(vec![
+                s(&i["kind"]),
+                s(&i["subject"]),
+                s(&i["repo"]),
+                s(&i["role"]),
+                when(i["last_used"].as_i64()),
+                if flags.is_empty() {
+                    "-".into()
+                } else {
+                    flags.join(",")
+                },
+                s(&i["detail"]),
+            ]);
+        }
+        table(rows);
+        let flagged = items
+            .iter()
+            .filter(|i| i["flags"].as_array().is_some_and(|f| !f.is_empty()))
+            .count();
+        println!("{} entries, {flagged} flagged", items.len());
+    });
+    Ok(())
+}
+
+/// `pkgpod user offboard USER`: the plan shown, then applied once asked
+/// (or with `--yes`).
+pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
+    use std::io::IsTerminal;
+    let path = format!("/api/v1/users/{}/offboard", enc(user));
+    let plan = x.c.get(&path)?;
+    let show = |v: &Value| {
+        println!("{}", s(&v["summary"]));
+        for (k, words) in [
+            ("tokens", "tokens revoked"),
+            ("identities", "sign-in identities unlinked"),
+            ("teams", "teams left"),
+        ] {
+            let l: Vec<String> = v[k].as_array().into_iter().flatten().map(s).collect();
+            if !l.is_empty() {
+                println!("  {words}: {}", l.join(", "));
+            }
+        }
+        for (k, words) in [
+            ("trust_rules", "trust rules acting as it (left as they are)"),
+            (
+                "only_admin_of",
+                "repositories it alone administers (left as they are)",
+            ),
+        ] {
+            let l: Vec<String> = v[k].as_array().into_iter().flatten().map(s).collect();
+            if !l.is_empty() {
+                println!("  note: {words}: {}", l.join(", "));
+            }
+        }
+    };
+    if let Some(why) = plan["refused"].as_str() {
+        x.print(&plan, show);
+        return Err(CliError::usage(why.to_string()));
+    }
+    if !yes {
+        if x.json {
+            println!("{}", serde_json::to_string_pretty(&plan).expect("json"));
+            return Ok(());
+        }
+        show(&plan);
+        if !std::io::stdin().is_terminal() || !term::confirm("Offboard?") {
+            println!("not applied (run again with -y to apply)");
+            return Ok(());
+        }
+    }
+    let done = x.c.post(&path, &Value::Null)?;
+    x.print(&done, |v| {
+        println!("offboarded {}: {}", s(&v["user"]), s(&v["summary"]));
+    });
+    Ok(())
+}
+
+/// What `token_idle_days` at `days` would revoke, printed: for
+/// `pkgpod settings set token_idle_days N` to show before it sets it
+/// (the integrator calls it there, as for two_factor).
+#[allow(dead_code)]
+pub(crate) fn idle_preview(c: &Client, days: i64) -> Result<usize, CliError> {
+    let v = c.get(&format!("/api/v1/settings/token-idle-preview?days={days}"))?;
+    let list = v["tokens"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("token_idle_days {days} would revoke no token now");
+        return Ok(0);
+    }
+    println!(
+        "token_idle_days {days} would have the daily cleanup revoke {} token(s) unused for {days} days:",
+        list.len()
+    );
+    let mut rows = vec![vec![
+        "ID".into(),
+        "USER".into(),
+        "NAME".into(),
+        "KIND".into(),
+        "LAST USED".into(),
+        "FROM".into(),
+    ]];
+    for t in &list {
+        rows.push(vec![
+            s(&t["id"]),
+            s(&t["user"]),
+            s(&t["name"]),
+            s(&t["kind"]),
+            match t["used"].as_i64() {
+                Some(u) => when(Some(u)),
+                None => format!("never (made {})", when(t["created"].as_i64())),
+            },
+            s(&t["used_addr"]),
+        ]);
+    }
+    table(rows);
+    Ok(list.len())
+}
+
+/// Warns on stderr, once a run, where the server says the token sent
+/// ends soon (`pkgpod-token-ends`, within 7 days).
+pub(crate) fn warn_token_ends(h: &reqwest::header::HeaderMap) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(t) = h
+        .get("pkgpod-token-ends")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return;
+    };
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let days = (t - now + 86399).max(0) / 86400;
+    eprintln!(
+        "pkgpod: warning: this token ends in {days} day{} ({}): log in again (pkgpod login) \
+         or make a new one",
+        if days == 1 { "" } else { "s" },
+        when(Some(t))
+    );
 }
 
 #[cfg(test)]

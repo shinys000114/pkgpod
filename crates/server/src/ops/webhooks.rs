@@ -92,6 +92,8 @@ pub const EVENTS: &[&str] = &[
     "state",
     "redacted",
     "unredacted",
+    // Lane c (P10b): a token ending, of no repository.
+    "token",
 ];
 /// The events of a repository told by what does them ([`emit`]): no
 /// row of the database says they happened.
@@ -250,6 +252,14 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
         return Err(Error::field(
             "repos",
             "event server is the server's, of no repository: a webhook of every repository \
+             takes it, one of some repositories does not",
+        ));
+    }
+    // Lane c (P10b): a token ending is of no repository either.
+    if !h.repos.is_empty() && h.events.iter().any(|e| e == "token") {
+        return Err(Error::field(
+            "repos",
+            "event token is of a user's token, of no repository: a webhook of every repository \
              takes it, one of some repositories does not",
         ));
     }
@@ -740,6 +750,38 @@ fn server_event_at(app: &App, alert: Alert, summary: &str, now: i64) -> Result<u
         told.insert(thing, (state.to_string(), day));
         let kept = serde_json::to_string(&told).expect("json");
         crate::auth::keys::set_state_in(tx, TOLD, Some(&kept))?;
+        Ok::<_, Error>(n)
+    })
+}
+
+// Lane c (P10b).
+/// Tells of a token ending (`payload`, event `token`,
+/// [`crate::ops::token_care::tell_ending`]) to the active hooks of every
+/// repository that take `token`: queued at once, sent with the watch's
+/// next round. How many hooks it was queued for.
+pub fn token_event(app: &App, payload: &Value) -> Result<usize> {
+    let now = pkgpod_base::now();
+    app.db.write(|tx| {
+        let hooks: Vec<(i64, Vec<String>, Vec<String>)> = {
+            let mut st = tx.prepare(
+                "SELECT id, events, repos FROM webhooks WHERE active = 1 AND created <= ?1",
+            )?;
+            st.query_map([now], |r| {
+                Ok((
+                    r.get(0)?,
+                    serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                    serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut n = 0;
+        for (id, events, repos) in hooks {
+            if repos.is_empty() && events.iter().any(|e| e == "token") {
+                queue_in(tx, id, "token", payload)?;
+                n += 1;
+            }
+        }
         Ok::<_, Error>(n)
     })
 }
@@ -1414,6 +1456,14 @@ fn summary(p: &Value) -> String {
         "mirror-lag" => "caught up with its upstream".to_string(),
         "server" if !s("summary").is_empty() => s("summary"),
         "server" => format!("pkgpod: {} {}", s("subject"), s("state")),
+        // Lane c (P10b).
+        "token" => format!(
+            "token {} of {} ends in {} day{}",
+            s("name"),
+            s("user"),
+            p["days"],
+            if p["days"] == 1 { "" } else { "s" }
+        ),
         e => format!("pkgpod: {e}"),
     }
 }

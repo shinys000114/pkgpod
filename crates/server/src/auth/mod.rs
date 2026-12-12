@@ -898,7 +898,7 @@ impl Auth {
         Ok((self.user(name)?, gone))
     }
 
-    fn keep_an_admin(&self, u: &User) -> Result<()> {
+    pub(crate) fn keep_an_admin(&self, u: &User) -> Result<()> {
         let others: i64 = self.db.read(|c| {
             c.query_row(
                 "SELECT count(*) FROM users WHERE admin AND NOT disabled AND id != ?1",
@@ -2472,8 +2472,9 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "storage" | "storage delete" | "storage adopt" => "storage",
         "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" | "check" | "backup"
         | "admin import" => "server",
-        // Lane c (P10b): a device's login approved or denied.
-        "device approve" | "device deny" => "user",
+        // Lane c (P10b): a device's login approved or denied, a token
+        // revoked unused, a user offboarded.
+        "device approve" | "device deny" | "token revoke" | "user offboard" => "user",
         _ => "repo",
     }
 }

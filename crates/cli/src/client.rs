@@ -190,6 +190,8 @@ impl Client {
 
     fn finish(&self, r: Result<Response, reqwest::Error>) -> Result<Value, CliError> {
         let r = r.map_err(|e| CliError::other(format!("{}: {}", self.base, chain(&e))))?;
+        // Lane c (P10b): the token ending soon, said once.
+        crate::cmd::warn_token_ends(r.headers());
         let status = r.status();
         // A proxy in front answering for itself (a challenge for bots).
         let challenged = r

@@ -3085,6 +3085,7 @@ mod tests {
             "storage_cache": ["main=/srv/cache/acme:5"],
             // Lane c (P10b).
             "device_login": true,
+            "token_idle_days": 400,
         });
         let mut named: Vec<&str> = set
             .as_object()

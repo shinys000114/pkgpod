@@ -301,6 +301,10 @@ pub(crate) enum Cmd {
     /// API tokens.
     #[command(subcommand)]
     Token(cmd::TokenCmd),
+    // Lane c (P10b): who reaches what.
+    /// Who and what reaches the repositories: the access review.
+    #[command(subcommand)]
+    Access(cmd::AccessCmd),
     /// Trusted publishing: which CI jobs (by their OIDC token's claims)
     /// get a short-lived token of which user (server admins).
     #[command(subcommand)]

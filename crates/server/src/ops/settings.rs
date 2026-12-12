@@ -308,6 +308,20 @@ pub static DEVICE_LOGIN: Setting = Setting {
     about: "Devices log in by a code someone signed in to the console approves at <console_url>/device (pkgpod login --device; default false). Needs console_url.",
 };
 
+// Lane c (P10b): tokens revoked unused.
+pub static TOKEN_IDLE_DAYS: Setting = Setting {
+    name: "token_idle_days",
+    kind: Kind::Count {
+        default: 0,
+        max: 3650,
+        zero: "off",
+    },
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "Days a token of a user (token create, pkgpod login, a master and its hosts) may go unused before the daily cleanup revokes it, audited (default 0: off). One never used counts from when it was made. Trust rules' and repositories' tokens are left alone. GET /api/v1/settings/token-idle-preview?days=N lists what it would revoke.",
+};
+
 /// Every setting of this build, in the order they are shown.
 pub static LIST: &[&Setting] = &[
     &DOWNLOADS_DAYS,
@@ -332,6 +346,7 @@ pub static LIST: &[&Setting] = &[
     &KEY_ROTATIONS,
     // Lane c (P10b).
     &DEVICE_LOGIN,
+    &TOKEN_IDLE_DAYS,
 ];
 
 fn as_is(v: &str) -> Result<String> {

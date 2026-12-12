@@ -229,6 +229,10 @@ pub const API: &[(&str, &str, Class)] = &[
     ("POST", "/api/v1/tokens/host", Change),
     ("POST", "/api/v1/device", Change),
     ("POST", "/api/v1/device/token", Change),
+    ("GET", "/api/v1/settings/token-idle-preview", Read),
+    ("GET", "/api/v1/access-review", Read),
+    ("GET", "/api/v1/users/{user}/offboard", Read),
+    ("POST", "/api/v1/users/{user}/offboard", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

@@ -1303,6 +1303,34 @@ made again for the same host, the one before stops working. `pkgpod
 token list` shows each master's hosts under it, with when and from
 where each was last used; deleting the master deletes them.
 
+<!-- Lane c (P10b): tokens' care, access review, offboarding. -->
+A token that ends within 7 days is told of: on its owner's console
+home, in `GET /api/v1/me` (`expires`), on stderr by the CLI with each
+command that sends it (unless it was made to last a week or less),
+and to webhooks of every repository that take event `token`, 14, 7
+and 1 days before, once each. The server setting `token_idle_days`
+(0, the default: off) has the daily cleanup revoke the tokens of
+users, masters and hosts unused for that many days (never used:
+counted from when made), audited and named in `pkgpod cleanup`'s
+`(tokens)` line; trust rules' and repositories' tokens are left
+alone. `GET /api/v1/settings/token-idle-preview?days=N` lists what it
+would revoke.
+
+`pkgpod access review [REPO]` lists who and what reaches a repository
+(its admins) or every one (server admins): grants, team members,
+tokens, trust rules and hooks, each with its last use, flagged
+`never_used`, `unused_90_days`, `no_expiry` (a token) or `no_two_step`
+(an admin who signs in without a second step). A repository admin's
+review names no other repository.
+
+`pkgpod user offboard <user>` (server admins) shows, then after asking
+(or with `--yes`) does, what a leaver needs: the user disabled, its
+console sessions ended, its tokens revoked, its sign-in identities
+unlinked, and the teams a sign-in integration put it in left (one it
+was added to by hand is kept). It names the trust rules that act as
+the user and the repositories it alone administers, and leaves them
+as they are. The last server admin is not offboarded.
+
 The token is printed once: `pkgpod_` and 36 letters and digits, the
 last six a checksum of the others (a mistyped token is refused as no
 token; [Security notes](../operations.md#security-notes) give the

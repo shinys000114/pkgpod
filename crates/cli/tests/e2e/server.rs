@@ -1092,6 +1092,7 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         ),
         // Lane c (P10b).
         ("device_login", "true", "true"),
+        ("token_idle_days", "400", "400"),
     ];
     let names: Vec<&str> = set.iter().map(|x| x.0).collect();
     assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());

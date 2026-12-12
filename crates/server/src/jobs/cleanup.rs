@@ -401,6 +401,8 @@ pub fn daily(app: &App) -> Vec<Value> {
     }
     // The audit log's chain checked, and its rows past audit_days.
     out.push(crate::auth::audit::daily(app, pkgpod_base::now()));
+    // Lane c (P10b): tokens ending told, unused ones revoked.
+    out.push(crate::ops::token_care::daily(app, pkgpod_base::now()));
     let Ok(repos) = app.engine.repos() else {
         return out;
     };

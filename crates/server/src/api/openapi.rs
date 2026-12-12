@@ -1134,8 +1134,16 @@ fn schemas() -> Value {
                 vec![
                     ("user", sref("User")),
                     ("token", text_bool("Authenticated with a token.")),
+                    // Lane c (P10b).
+                    (
+                        "expires",
+                        nullable(
+                            "integer",
+                            "When the token sent stops working (Unix time); null: never, or no token. Within 7 days of it (of a token made to last longer), every answer to that token has a pkgpod-token-ends header saying when, which the CLI warns of.",
+                        ),
+                    ),
                 ],
-                &["user", "token"],
+                &["user", "token", "expires"],
             ),
         ),
         (
@@ -1531,7 +1539,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "events",
-                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream", "server", "mirror-lag", "unlabel", "delete", "held", "released", "rejected", "state", "redacted", "unredacted"]}, "description": "version: a new version (detached true for a hotfix's, which is not the current one). label: a label set, and a rolling label that followed a new version (rolling true). unlabel: a label taken off. delete: a repository deleted. held, released, rejected: a change held for review (id), released as a version, or rejected (reason; actor pkgpod when it expired). state: a package version (name, version) hidden, quarantined or available again (state, reason). redacted, unredacted: a file (sha256, path). upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin. server: the server's own alerts, of no repository (subject disk: state warn, refuse or clear, of what is on the filesystem; scrub: problems; gc: failed), each change at once and the same state again once a UTC day at most; a webhook of some repositories cannot take it (400, field repos). mirror-lag: a deb mirror with a schedule whose upstream has been ahead of it for its lag_alert_hours (state behind, with behind and limit in seconds), and once it caught up after (caught-up)."}),
+                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream", "server", "mirror-lag", "unlabel", "delete", "held", "released", "rejected", "state", "redacted", "unredacted", "token"]}, "description": "version: a new version (detached true for a hotfix's, which is not the current one). label: a label set, and a rolling label that followed a new version (rolling true). unlabel: a label taken off. delete: a repository deleted. held, released, rejected: a change held for review (id), released as a version, or rejected (reason; actor pkgpod when it expired). state: a package version (name, version) hidden, quarantined or available again (state, reason). redacted, unredacted: a file (sha256, path). upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin. server: the server's own alerts, of no repository (subject disk: state warn, refuse or clear, of what is on the filesystem; scrub: problems; gc: failed), each change at once and the same state again once a UTC day at most; a webhook of some repositories cannot take it (400, field repos). mirror-lag: a deb mirror with a schedule whose upstream has been ahead of it for its lag_alert_hours (state behind, with behind and limit in seconds), and once it caught up after (caught-up). token: a user's token (made by token create, pkgpod login, a master) ending 14, 7 and 1 days from now, each told once (id, user, name, kind, expires, days); of no repository, as server."}),
                     ),
                     ("repos", strings()),
                     ("active", boolean()),
@@ -2452,6 +2460,9 @@ fn schemas() -> Value {
                 &["device_code"],
             ),
         ),
+        ("TokenIdlePreview", lane_c_idle_preview()),
+        ("AccessReview", lane_c_access_review()),
+        ("Offboard", lane_c_offboard()),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -3157,6 +3168,17 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/device/token", "device_token", "A device's ask for its token {device_code}; no credential. Until someone decides, 400 with code authorization_pending (slow_down: asked again within interval seconds); denied, access_denied; expired or used already, expired_token. Approved, the approver's login token (role write, 90 days, named device <name>), once. As POST /api/v1/device, only where device logins are on.")
             .body("DeviceToken")
             .reply(200, "The token and its description.", sref("TokenCreated")),
+        // Lane c (P10b): tokens' and people's care.
+        op("get", "/api/v1/settings/token-idle-preview", "token_idle_preview", "The tokens token_idle_days at days would have the daily cleanup revoke now (server admins): of users (token create, pkgpod login), masters (counting their hosts' uses) and hosts, unused for that many days (never used: since made); trust rules' and repositories' tokens are left out.")
+            .query_required("days", "1 to 3650.")
+            .reply(200, "What it would revoke.", sref("TokenIdlePreview")),
+        op("get", "/api/v1/access-review", "access_review", "Who and what reaches the repository repo, or every one: grants, team members, tokens, trust rules and hooks, each with its last use, flagged never_used, unused_90_days, no_expiry (a token) or no_two_step (an admin without two-step sign-in). Server admins see every repository's and the server admins; a repository's admins see their repositories' (without repo: each they administer), naming no other repository.")
+            .query("repo", string(), "A repository; left out: every one the caller may review.")
+            .reply(200, "The review.", sref("AccessReview")),
+        op("get", "/api/v1/users/{user}/offboard", "offboard_get", "What offboarding the user would do (server admins): disable it, end its console sessions, revoke its tokens, unlink its sign-in identities, take it out of the teams a sign-in integration put it in; the trust rules acting as it and the repositories it is the only admin of are named and left as they are.")
+            .reply(200, "The plan.", sref("Offboard")),
+        op("post", "/api/v1/users/{user}/offboard", "offboard_post", "Offboards the user as GET plans it, in one change (server admins); audited. The last server admin is not offboarded (400).")
+            .reply(200, "What was done.", sref("Offboard")),
     ]
 }
 
@@ -3392,6 +3414,166 @@ fn lane_b_signin_rule() -> Value {
             ),
         ],
         &["pattern", "team"],
+    )
+}
+
+/// What token_idle_days would revoke (lane c, P10b).
+fn lane_c_idle_preview() -> Value {
+    let idle = object(
+        "",
+        vec![
+            ("id", integer()),
+            ("user", string()),
+            ("name", text("Its name; a host token's, its host.")),
+            ("kind", text("user, login, master or host.")),
+            ("created", integer()),
+            ("used", nullable("integer", "Its last use; null: never.")),
+            ("used_addr", nullable("string", "Where from, where known.")),
+            (
+                "last",
+                text_int(
+                    "Its last use, or when it was made if never used; a master's counts its hosts'.",
+                ),
+            ),
+            ("expires", nullable("integer", "Unix time; null: never.")),
+        ],
+        &[
+            "id",
+            "user",
+            "name",
+            "kind",
+            "created",
+            "used",
+            "used_addr",
+            "last",
+            "expires",
+        ],
+    );
+    object(
+        "",
+        vec![("days", integer()), ("tokens", array(idle))],
+        &["days", "tokens"],
+    )
+}
+
+/// The access review (lane c, P10b).
+fn lane_c_access_review() -> Value {
+    let item = object(
+        "",
+        vec![
+            (
+                "kind",
+                json!({"type": "string", "enum": ["grant", "admin", "member", "token", "trust", "hook"]}),
+            ),
+            (
+                "subject",
+                text(
+                    "user:NAME or team:NAME (a grant, a server admin), a member's name, a token as USER/NAME, a trust rule's or a hook's name.",
+                ),
+            ),
+            (
+                "repo",
+                nullable(
+                    "string",
+                    "The repository it is of (* for every one); null for a server admin.",
+                ),
+            ),
+            ("role", nullable("string", "Its role, where it has one.")),
+            ("detail", string()),
+            (
+                "last_used",
+                nullable(
+                    "integer",
+                    "Its last use (a user's: a token's, a session's or a sign-in identity's; a team's: its members'; a hook's: its last delivery); null: never.",
+                ),
+            ),
+            (
+                "flags",
+                json!({"type": "array", "items": {"type": "string", "enum": ["never_used", "unused_90_days", "no_expiry", "no_two_step"]}}),
+            ),
+        ],
+        &[
+            "kind",
+            "subject",
+            "repo",
+            "role",
+            "detail",
+            "last_used",
+            "flags",
+        ],
+    );
+    object(
+        "",
+        vec![
+            (
+                "repo",
+                nullable(
+                    "string",
+                    "The repository asked for; null: every one the caller may review.",
+                ),
+            ),
+            ("items", array(item)),
+        ],
+        &["repo", "items"],
+    )
+}
+
+/// A user's offboarding (lane c, P10b).
+fn lane_c_offboard() -> Value {
+    object(
+        "",
+        vec![
+            ("user", string()),
+            (
+                "disable",
+                text_bool("It is disabled (false: it is already)."),
+            ),
+            ("sessions", text_int("Console sessions ended.")),
+            (
+                "tokens",
+                text_strings("Its tokens revoked, as NAME (KIND)."),
+            ),
+            (
+                "identities",
+                text_strings("Its sign-in identities unlinked, as INTEGRATION SUBJECT."),
+            ),
+            (
+                "teams",
+                text_strings("Teams a sign-in integration put it in, left."),
+            ),
+            (
+                "trust_rules",
+                text_strings(
+                    "Trust rules acting as it: left as they are (their tokens fail while it is disabled).",
+                ),
+            ),
+            (
+                "only_admin_of",
+                text_strings("Repositories it is the only admin of: left as they are."),
+            ),
+            (
+                "refused",
+                nullable(
+                    "string",
+                    "Why it cannot be applied (the last server admin).",
+                ),
+            ),
+            ("summary", string()),
+            ("applied", boolean()),
+        ],
+        &[
+            "user",
+            "disable",
+            "sessions",
+            "tokens",
+            "identities",
+            "teams",
+            "trust_rules",
+            "only_admin_of",
+            "refused",
+            "summary",
+            "applied",
+        ],
     )
 }
 
@@ -4187,6 +4369,8 @@ mod tests {
                                 // Lane a (P10b).
                                 | "totp_begin"
                                 | "keys_options"
+                                // Lane c (P10b).
+                                | "offboard_post"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

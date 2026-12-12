@@ -178,18 +178,15 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
             });
         }
     }
-    let soon = now + 7 * 86400;
-    for t in app.auth.tokens(Some(c.name())).unwrap_or_default() {
-        let Some(e) = t.expires.filter(|e| *e > now && *e <= soon) else {
-            continue;
-        };
-        if t.kind != "user" {
-            continue;
-        }
+    // Lane c (P10b): every kind of the viewer's tokens (token create's,
+    // pkgpod login's, a master's, which stands for its hosts), in one
+    // indexed read.
+    let soon = now + crate::ops::token_care::SOON_DAYS * 86400;
+    for (name, _kind, e) in crate::ops::token_care::ending(app, c.name(), now, soon) {
         let days = (e - now + 86399) / 86400;
         out.push(Notice {
             level: "warn",
-            subject: t.name.clone(),
+            subject: name,
             text: format!(
                 "your token ends in {days} day{} ({})",
                 if days == 1 { "" } else { "s" },

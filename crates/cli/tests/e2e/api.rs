@@ -1305,6 +1305,27 @@ fn openapi_describes_what_the_api_sends() {
     );
     let off = json!({"device_login": false, "console_url": ""});
     a.ok("patch", "/api/v1/settings", Some(off), 200);
+    // Lane c (P10b): tokens' and people's care.
+    let v = a.get("/api/v1/settings/token-idle-preview?days=30");
+    assert!(v["tokens"].is_array(), "{v}");
+    let v = a.get("/api/v1/access-review");
+    let admins = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "admin");
+    assert!(admins.count() > 0, "{v}");
+    let v = a.get("/api/v1/access-review?repo=web");
+    assert_eq!(v["repo"], "web", "{v}");
+    s.add_user("leaving", &[]);
+    let v = a.get("/api/v1/users/leaving/offboard");
+    assert_eq!(
+        (&v["disable"], &v["applied"]),
+        (&json!(true), &json!(false)),
+        "{v}"
+    );
+    let v = a.ok("post", "/api/v1/users/leaving/offboard", None, 200);
+    assert_eq!(v["applied"], true, "{v}");
 
     // Every route was called.
     if tools {

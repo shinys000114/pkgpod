@@ -14,6 +14,7 @@
 //! /api/v1/plans/<id>/apply` applies it if the repository has not
 //! changed meanwhile.
 
+pub(crate) mod access;
 pub(crate) mod blobs;
 pub(crate) mod contents;
 pub(crate) mod device;
@@ -139,7 +140,11 @@ impl FromRequestParts<Arc<App>> for Who {
             })
             .await?;
             return match c {
-                Ok(c) => Ok(Who(c)),
+                Ok(c) => {
+                    // Lane c (P10b): a token ending soon, said in a header.
+                    token_kinds::ends_seen(&p.extensions, &c);
+                    Ok(Who(c))
+                }
                 Err(e) => Err(crate::auth::lockout::after_delay(e).await),
             };
         }
@@ -1138,6 +1143,16 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/tokens/host", post(token_kinds::host_token_create))
         .route("/api/v1/device", post(device::device_start))
         .route("/api/v1/device/token", post(device::device_token))
+        // Lane c (P10b): tokens' and people's care.
+        .route(
+            "/api/v1/settings/token-idle-preview",
+            get(access::token_idle_preview),
+        )
+        .route("/api/v1/access-review", get(access::access_review))
+        .route(
+            "/api/v1/users/{user}/offboard",
+            get(access::offboard_get).post(access::offboard_post),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -3182,7 +3197,12 @@ pub(crate) async fn repo_key(
 
 pub(crate) async fn me(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     let u = app.require_user(&c)?;
-    Ok(Json(json!({"user": u, "token": c.scope.is_some()})))
+    // Lane c (P10b): when the calling token ends (null: never, or not a
+    // token).
+    let expires = c.scope.as_ref().and_then(|s| s.expires);
+    Ok(Json(
+        json!({"user": u, "token": c.scope.is_some(), "expires": expires}),
+    ))
 }
 
 #[derive(Deserialize)]

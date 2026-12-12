@@ -16,6 +16,7 @@ use crate::term;
 pub(crate) mod signin;
 // Lane c (P10b): host tokens, device login, token hygiene.
 mod tokens;
+pub(crate) use tokens::warn_token_ends;
 
 #[derive(Args)]
 pub struct Yes {
@@ -237,6 +238,27 @@ pub enum UserCmd {
         #[arg(long, value_name = "ID")]
         unlink: Option<i64>,
     },
+    // Lane c (P10b): a user who leaves.
+    /// Offboard a user (server admins): disable it, end its sessions,
+    /// revoke its tokens, unlink its sign-in identities, take it out of
+    /// the teams a sign-in integration put it in. Shows the plan (with
+    /// the trust rules acting as it and the repositories it alone
+    /// administers, left as they are) and asks first.
+    Offboard {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
+}
+
+// Lane c (P10b): who reaches what.
+#[derive(Subcommand)]
+pub enum AccessCmd {
+    /// Grants, team members, tokens, trust rules and hooks of a
+    /// repository (its admins), or of every one (server admins), each
+    /// with its last use; flagged when never used, unused for 90 days,
+    /// without expiry, or an admin without two-step sign-in.
+    Review { repo: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -1543,6 +1565,8 @@ pub fn run(
             x.print(&v, show_outcome);
         }
         Cmd::User(u) => user(&x, u)?,
+        // Lane c (P10b): who reaches what.
+        Cmd::Access(AccessCmd::Review { repo }) => tokens::review(&x, repo.as_deref())?,
         Cmd::Team(t) => match t {
             TeamCmd::List => {
                 let v = c.get("/api/v1/teams")?;
@@ -4261,6 +4285,8 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             )?;
             println!("two-step sign-in of {name} turned off: {}", s(&v["said"]));
         }
+        // Lane c (P10b): a user who leaves.
+        UserCmd::Offboard { name, yes } => tokens::offboard(x, &name, yes.yes)?,
         UserCmd::Passwd {
             password_stdin,
             revoke_tokens,
