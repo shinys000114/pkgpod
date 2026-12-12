@@ -2134,3 +2134,162 @@ pub(crate) fn logins_may_destroy(data: &Path) {
     c.execute_batch("UPDATE tokens SET destroy = 1 WHERE kind = 'login'")
         .unwrap();
 }
+
+// == lane e (P10c) ==
+
+/// A query of the server's database: its rows, each its columns joined
+/// by spaces (null as "null").
+pub(crate) fn db_rows(s: &Server, q: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut st = c.prepare(q).unwrap();
+    let n = st.column_count();
+    st.query_map([], |r| {
+        Ok((0..n)
+            .map(|i| match r.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Null => "null".to_string(),
+                rusqlite::types::ValueRef::Integer(x) => x.to_string(),
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => "?".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// The fake provider of OpenID Connect sign-in integrations.
+type Idp = pkgpod_server::auth::oidc::testutil::Idp;
+
+/// A fake OpenID provider and the sign-in integration `name` of the
+/// server for it (console_url set to the server's own address first),
+/// making users when `auto_signup`, its groups in the claim `groups`.
+pub(crate) fn oidc_signin(s: &Server, name: &str, auto_signup: bool) -> Idp {
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    let idp = Idp::new("pkgpod", "hello-secret", &[]);
+    let add = [
+        "signin",
+        "add",
+        name,
+        "--kind",
+        "oidc",
+        "--client-id",
+        "pkgpod",
+        "--issuer",
+        &idp.url,
+        "--groups-claim",
+        "groups",
+        "--auto-signup",
+        if auto_signup { "true" } else { "false" },
+        "--secret-stdin",
+    ];
+    s.cli_in(&add, "hello-secret")
+        .unwrap_or_else(|e| panic!("signin add {name}: {e}"));
+    idp
+}
+
+/// A browser of its own: no redirects followed, cookies only as given.
+pub(crate) fn plain_browser() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+/// The value cookie `name` is set to by an answer's headers `h`.
+pub(crate) fn cookie_set(h: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    h.get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix(&format!("{name}=")))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// A sign-in through a sign-in integration begun at `path`
+/// (`/login/sso/NAME`, its query too) with `cookie` sent: the
+/// provider's address the browser is sent to, and the flow cookie.
+pub(crate) fn sso_begin(s: &Server, path: &str, cookie: &str) -> (String, String) {
+    let r = plain_browser()
+        .get(format!("{}{path}", s.api))
+        .header("cookie", cookie)
+        .send()
+        .unwrap();
+    let h = r.headers().clone();
+    assert_eq!(r.status().as_u16(), 303, "{path}: {}", r.text().unwrap());
+    let to = h["location"].to_str().unwrap().to_string();
+    (to, cookie_set(&h, "pkgpod_sso").expect("a flow cookie"))
+}
+
+/// The provider's user agreeing at `to` (a sign-in begun through
+/// integration `name`, its flow cookie `flow`) as `claims` say (`sub`,
+/// `preferred_username`, `groups`), and the browser sent back: the
+/// callback's status, page and headers.
+pub(crate) fn sso_back(
+    s: &Server,
+    idp: &Idp,
+    name: &str,
+    to: &str,
+    flow: &str,
+    claims: Value,
+) -> (u16, String, reqwest::header::HeaderMap) {
+    let code = idp.consent(to, claims.clone(), json!({"sub": claims["sub"]}));
+    let state = to
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let r = plain_browser()
+        .get(format!(
+            "{}/login/sso/{name}/callback?code={code}&state={state}",
+            s.api
+        ))
+        .header("cookie", format!("pkgpod_sso={flow}"))
+        .send()
+        .unwrap();
+    let (st, h) = (r.status().as_u16(), r.headers().clone());
+    (st, r.text().unwrap(), h)
+}
+
+/// A sign-in at the console through integration `name` as `claims`
+/// say: its answer (see [`sso_back`]).
+pub(crate) fn sso_sign_in(
+    s: &Server,
+    idp: &Idp,
+    name: &str,
+    claims: Value,
+) -> (u16, String, reqwest::header::HeaderMap) {
+    let (to, flow) = sso_begin(s, &format!("/login/sso/{name}"), "");
+    sso_back(s, idp, name, &to, &flow, claims)
+}
+
+/// The console session the cookie `sid` is of, as [`Console`] drives
+/// one: its CSRF token read from its home page.
+pub(crate) fn console_of<'a>(s: &'a Server, sid: &str) -> Console<'a> {
+    let c = plain_browser();
+    let home = c
+        .get(format!("{}/", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let csrf = home
+        .split("\"X-CSRF-Token\": \"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("not signed in: {home}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    Console {
+        s,
+        c,
+        sid: sid.to_string(),
+        csrf,
+    }
+}

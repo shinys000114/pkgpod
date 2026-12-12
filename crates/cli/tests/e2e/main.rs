@@ -66,3 +66,5 @@ mod twostep;
 // Lane c (P10b).
 mod tokens_hygiene;
 mod withheld;
+// Lane e (P10c).
+mod password_table;
