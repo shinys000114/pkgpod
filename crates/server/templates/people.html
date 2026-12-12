@@ -41,18 +41,30 @@
 <aside class="drawer" id="token-new" role="dialog" aria-modal="true" aria-label="Make a token">
   <button class="btn small x" type="button" data-close>Close</button>
   <h2>Make a token</h2>
-  <p class="lead">A token is a password for programs: apt, CI, the pkgpod command. It is yours, and can do no more than you can. Give it only what it needs.</p>
-  <form class="tok-form" hx-post="/c/tokens" hx-target="#token-made">
+  <p class="lead">A password for programs: apt, CI, the pkgpod command. It is yours, and can do no more than you can. Give it only what it needs.</p>
+  <form class="tok-form tok-make" hx-post="/c/tokens/make" hx-target="#token-made">
     <label for="tok-name"><b>Name</b></label>
     <input class="in" id="tok-name" name="name" required placeholder="ci, laptop apt" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <label for="tok-role"><b>It can, at most</b></label>
-    <select class="in" id="tok-role" name="role"><option value="read">Read</option><option value="write">Upload</option><option value="admin">Manage</option></select>
-    <label for="tok-days"><b>Expires in days</b></label>
-    <input class="in num" id="tok-days" type="number" name="expires_days" placeholder="never" min="1">
+    <fieldset><legend><b>It is for</b></legend><div class="choices">
+      <label class="choice"><input type="radio" name="kind" value="user" checked><div><b>A program or a machine</b><span>It does what you choose below.</span></div></label>
+      <label class="choice"><input type="radio" name="kind" value="master"><div><b>Many hosts that install from here</b><span>A master token. It reads nothing itself: each host trades it for a token of its own, which reads. You see each host's last use, and deleting this deletes them all.</span></div></label>
+    </div></fieldset>
+    <div class="tok-user" data-tok-user>
+      <fieldset><legend><b>It can, at most</b></legend><div class="choices">
+        <label class="choice"><input type="radio" name="role" value="read" checked><div><b>Read</b><span>Install and download.</span></div></label>
+        <label class="choice"><input type="radio" name="role" value="write"><div><b>Upload</b><span>Also publish, and remove versions: what you can undo.</span></div></label>
+        <label class="choice"><input type="radio" name="role" value="admin"><div><b>Manage</b><span>Also the settings and access of the repositories you manage{% if s.admin %}; with no repository ticked, all a server admin does{% endif %}.</span></div></label>
+      </div></fieldset>
+      <label class="tick"><input type="checkbox" name="destroy" value="true"{% if may_destroy %} data-may{% else %} disabled{% endif %}> It may also delete for good</label>
+      <p class="empty-hint">{% if may_destroy %}Only with Manage. Delete repositories, users, teams, versions of files and held uploads, and keep fewer versions: without this the token is refused those, and only those. Ticking it sets Expires to 7 days; change it if you must.{% else %}You may delete nothing for good, so neither may a token of yours.{% endif %}</p>
+    </div>
+    <p class="empty-hint" data-tok-master hidden>It reads, in the repositories you tick, and never deletes. A host's token can last no longer than this one.</p>
     <fieldset><legend><b>Repositories</b></legend>{% if repos.is_empty() %}<span class="kind">None yet.</span>{% endif %}
       <div class="tok-repos">{% for r in repos %}<label><input type="checkbox" name="repos" value="{{ r }}"> {{ r }}</label>{% endfor %}</div>
       <p class="empty-hint">None ticked: every one you may use, now and later.</p></fieldset>
-    <button class="btn primary" type="submit">Make a token</button>
+    <label for="tok-days"><b>Expires</b></label>
+    <select class="in" id="tok-days" name="expires_days"><option value="1">in 1 day</option><option value="7">in 7 days</option><option value="30">in 30 days</option><option value="90" selected>in 90 days</option><option value="365">in a year</option><option value="">never</option></select>
+    <button class="btn primary" type="submit">Make the token</button>
   </form>
   <div id="token-made"></div>
   <p class="empty-hint">Your tokens are listed in <a href="/account#tokens">My tokens</a>.</p>

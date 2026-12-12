@@ -1538,3 +1538,6 @@ p.sso-links { flex-direction: row; flex-wrap: wrap; }
 .row-acts { display: flex; gap: 8px; margin-top: 16px; }
 .off-row { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 .checks .d details.more { margin-top: 4px; }
+/* Make a token: its choices' words as the kit sets them. */
+.tok-make .choice b { margin-top: 0; }
+.tok-make .tok-user { display: flex; flex-direction: column; gap: 6px; }

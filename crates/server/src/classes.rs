@@ -348,6 +348,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/users/{user}/sessions/delete", Change),
     ("/c/users/{user}/identities/{id}/delete", Change),
     ("/c/users/{user}/offboard", Change),
+    // Lane b (P10c): a token made from People's drawer.
+    ("/c/tokens/make", Change),
 ];
 
 /// What makes a repository's settings destroy.

@@ -1869,3 +1869,32 @@
     else sel.form.submit();
   });
 })();
+(function () {
+  "use strict";
+  // Make a token: a master token reads (its role and the tick hidden);
+  // the tick only with Manage, where the maker may delete for good;
+  // ticking it sets Expires to 7 days (not enforced).
+  function tokForm(f, ev) {
+    var master = f.querySelector("input[name=kind][value=master]");
+    var isMaster = !!(master && master.checked);
+    f.querySelectorAll("[data-tok-user]").forEach(function (el) { el.hidden = isMaster; });
+    f.querySelectorAll("[data-tok-master]").forEach(function (el) { el.hidden = !isMaster; });
+    var role = f.querySelector("input[name=role]:checked");
+    var tick = f.querySelector("input[name=destroy]");
+    if (!tick) return;
+    var on = tick.hasAttribute("data-may") && !isMaster && !!role && role.value === "admin";
+    tick.disabled = !on;
+    if (!on) tick.checked = false;
+    if (ev && ev.target === tick && tick.checked) {
+      var exp = f.querySelector("select[name=expires_days]");
+      if (exp) exp.value = "7";
+    }
+  }
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("form.tok-make").forEach(function (f) { tokForm(f, null); });
+  });
+  document.addEventListener("change", function (ev) {
+    var f = ev.target.closest && ev.target.closest("form.tok-make");
+    if (f) tokForm(f, ev);
+  });
+})();

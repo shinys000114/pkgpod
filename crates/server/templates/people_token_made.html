@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane b (P10c): a token made from People's drawer, shown once; for a
+   master token, the command each host runs with it (the token is a
+   part to fill in: it is not stored there). #}
+<div class="notice ok"><p><b>Token made.</b> Copy it now: it is not shown again.</p></div>
+<div class="cmd"><span class="copy-src">{{ token }}</span><button type="button" class="copy">Copy</button></div>
+{% if master %}<p class="empty-hint">On each host, with this token (it is not stored there):</p>
+<div class="cmd"><span class="copy-src">PKGPOD_URL={{ url }} PKGPOD_TOKEN=<span class="ph">pkgpod_xxxx…</span> pkgpod token host "$(hostname)"{% if let Some((base, repo)) = apt %} --apt-auth {{ base }} | sudo install -m 600 /dev/stdin /etc/apt/auth.conf.d/pkgpod-{{ repo }}.conf{% endif %}</span><button type="button" class="copy">Copy</button></div>
+<p class="empty-hint">Each host gets a token of its own that reads{% if apt.is_none() %}, printed for you to put where its client reads it{% endif %}. You see each host's last use under the master token, and deleting it deletes them all.</p>
+{% else %}<p class="empty-hint">For the pkgpod command: run <code>pkgpod login</code> and paste it.</p>{% endif %}

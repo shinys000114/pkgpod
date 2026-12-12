@@ -421,6 +421,9 @@ pub(crate) struct PeoplePage {
     /// Lane b (P10c): the viewer is shown an access review (a server
     /// admin, or an admin of a repository).
     pub(crate) review: bool,
+    /// Lane b (P10c): the viewer may delete something for good, and so
+    /// may a token of theirs (with Manage).
+    pub(crate) may_destroy: bool,
 }
 
 /// Users & teams and Teams are People now.
@@ -698,10 +701,11 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
         }
         let mine = repos.iter().map(|(r, _)| r.name.clone()).collect();
         let review = admin || !crate::api::access::administered(app, &c)?.is_empty();
-        Ok((rows, global, grantable, pick, mine, review))
+        let may_destroy = admin || repos.iter().any(|(r, _)| app.auth.may_destroy(&c, &r.name));
+        Ok((rows, global, grantable, pick, mine, (review, may_destroy)))
     })
     .await?;
-    let (rows, global, grantable, users, repos, review) = page;
+    let (rows, global, grantable, users, repos, (review, may_destroy)) = page;
     let count = |k: &str| rows.iter().filter(|r: &&PersonRow| r.kind == k).count();
     Ok(render(&PeoplePage {
         people: count("person"),
@@ -714,6 +718,7 @@ async fn people_page_of(State(app): St, v: Viewer, s: Shell) -> Result<Response>
         users,
         repos,
         review,
+        may_destroy,
     }))
 }
 

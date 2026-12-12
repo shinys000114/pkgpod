@@ -54,7 +54,8 @@ mod repo_mirror;
 mod repo_page;
 mod repo_proxy;
 mod repos;
-// Lane b (P10c): the access review; how people sign in, locking out.
+// Lane b (P10c): the access review; how people sign in, locking out;
+// the Make a token drawer.
 mod person;
 mod review;
 mod scan;
@@ -66,6 +67,7 @@ mod server_hooks;
 mod server_jobs;
 mod server_logs;
 mod settings;
+mod token_new;
 // Lane b (P10b): sign-in integrations.
 mod sso;
 mod states;
@@ -323,6 +325,8 @@ pub fn router() -> Router<Arc<App>> {
         )
         .route("/people/{user}/offboard", get(person::offboard_page))
         .route("/c/users/{user}/offboard", post(person::offboard_apply))
+        // Lane b (P10c): a token made from People's drawer.
+        .route("/c/tokens/make", post(token_new::token_make))
 }
 
 /// The management listener's headers, on every answer (the router's,

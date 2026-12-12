@@ -452,3 +452,148 @@ fn people_sign_in_drawer_and_lock_out() {
     assert_eq!(r.headers()["hx-retarget"], "#offboard-result");
     assert!(r.text().unwrap().contains("class=\"error\""));
 }
+
+/// Make a token: a master token for many hosts reads alone whatever the
+/// form says, and its result is the command each host runs, with the
+/// server's address (apt's file for one Debian repository); a token
+/// limited to a repository may manage it and delete there for good,
+/// where its maker may; who may delete nothing for good is not offered
+/// the tick.
+#[test]
+fn people_make_a_token() {
+    let s = Server::start();
+    s.add_repo("debs deb sign=false");
+    s.add_repo("hello files");
+    s.add_user("lead", &[("hello", "admin")]);
+    s.add_user("reader", &[("hello", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/people");
+    for want in [
+        "hx-post=\"/c/tokens/make\"",
+        "<input type=\"radio\" name=\"kind\" value=\"master\">",
+        "<input type=\"checkbox\" name=\"destroy\" value=\"true\" data-may> It may also delete for good",
+        "<option value=\"90\" selected>in 90 days</option>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let rd = Console::login(&s, "reader", "reader-password");
+    let page = rd.text("/people");
+    assert!(
+        page.contains("<input type=\"checkbox\" name=\"destroy\" value=\"true\" disabled> It may also delete for good"),
+        "{page}"
+    );
+    assert!(page.contains("You may delete nothing for good"), "{page}");
+
+    // A master: read alone, though the form asked for more.
+    let form = [
+        ("name", "apt-hosts"),
+        ("kind", "master"),
+        ("role", "admin"),
+        ("destroy", "true"),
+        ("repos", "debs"),
+        ("expires_days", "30"),
+    ];
+    let made = boss.send("/c/tokens/make", &form);
+    let cmd = format!(
+        "PKGPOD_URL={} PKGPOD_TOKEN=<span class=\"ph\">pkgpod_xxxx…</span> pkgpod token host \"$(hostname)\" --apt-auth ",
+        s.api
+    );
+    assert!(made.contains("Token made."), "{made}");
+    assert!(made.contains(&cmd), "{cmd}: {made}");
+    assert!(
+        made.contains(
+            "/debs/ | sudo install -m 600 /dev/stdin /etc/apt/auth.conf.d/pkgpod-debs.conf"
+        ),
+        "{made}"
+    );
+    let pw = admin_password(&s);
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/tokens?all=true",
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    let m = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "apt-hosts")
+        .unwrap();
+    assert_eq!(
+        (&m["kind"], &m["role"], &m["destroy"]),
+        (&json!("master"), &json!("read"), &json!(false)),
+        "{m}"
+    );
+    // Of a files repository: the host's token printed.
+    let form = [
+        ("name", "file-hosts"),
+        ("kind", "master"),
+        ("repos", "hello"),
+    ];
+    let made = boss.send("/c/tokens/make", &form);
+    assert!(
+        made.contains("pkgpod token host \"$(hostname)\"</span>"),
+        "{made}"
+    );
+
+    // lead's token that manages hello alone and may delete there.
+    let lc = Console::login(&s, "lead", "lead-password");
+    assert!(lc.text("/people").contains("value=\"true\" data-may>"));
+    let form = [
+        ("name", "prune"),
+        ("kind", "user"),
+        ("role", "admin"),
+        ("destroy", "true"),
+        ("repos", "hello"),
+        ("expires_days", "7"),
+    ];
+    let made = lc.send("/c/tokens/make", &form);
+    assert!(
+        made.contains("run <code>pkgpod login</code> and paste it"),
+        "{made}"
+    );
+    let token = made
+        .split("<span class=\"copy-src\">")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/tokens?all=true",
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    let t = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "prune")
+        .unwrap();
+    assert_eq!(
+        (&t["role"], &t["destroy"]),
+        (&json!("admin"), &json!(true)),
+        "{t}"
+    );
+    assert_eq!(t["repos"], json!(["hello"]), "{t}");
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/hello/grants",
+        As::Token(&token),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{v}");
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/debs/grants",
+        As::Token(&token),
+        Value::Null,
+    );
+    assert!(st == 403 || st == 404, "{st}");
+}

@@ -585,6 +585,8 @@ fn console_changes_need_their_rights() {
             "/c/users/:user=writer/offboard",
             "Locked writer out",
         ),
+        // Lane b (P10c): a token made from People's drawer.
+        ch(Anyone, "/c/tokens/make", "Token made").form("name=mine2"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         // Lane a (P10c): one's own second steps, linked accounts and
