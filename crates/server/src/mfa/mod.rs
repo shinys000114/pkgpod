@@ -2,14 +2,17 @@
 
 //! Second factors as pure functions: one-time codes from an
 //! authenticator app (TOTP, with the QR code and the base32 seed of its
-//! enrolment) and the HMAC they rest on. No database, no sessions and
-//! no routes here: the callers store seeds and counters and decide what
-//! a match lets through.
+//! enrolment) and the HMAC they rest on, and security keys and passkeys
+//! (WebAuthn, with the CBOR reader it needs). No database, no sessions
+//! and no routes here: the callers store seeds, keys and counters and
+//! decide what a match lets through.
 
 pub mod base32;
+pub mod cbor;
 pub mod hmac;
 pub mod qr;
 pub mod totp;
+pub mod webauthn;
 
 /// Whether `a` and `b` are equal, in a time that depends on their
 /// lengths only (a code or a challenge compared with the one expected).
