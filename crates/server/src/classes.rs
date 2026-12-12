@@ -350,6 +350,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/users/{user}/offboard", Change),
     // Lane b (P10c): a token made from People's drawer.
     ("/c/tokens/make", Change),
+    // Lane c (P10c): a repository measured.
+    ("/c/r/{repo}/usage/measure", Change),
 ];
 
 /// What makes a repository's settings destroy.

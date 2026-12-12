@@ -1,0 +1,17 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane c (P10c): what a hosted repository holds against its quota (UsageBar), on its page, for
+   those who may upload to it; Measure now for its admins; what to do as it fills. #}
+<div class="r-usage" id="r-usage">
+<div class="use">
+  <div class="grow">
+    <span>{{ holds }}</span>
+    {% if quota && measured %}<progress class="usebar {% if level == "over" %}bad{% else if level == "warn" %}warn{% endif %}" max="100" value="{{ percent }}" aria-label="{{ percent }}% of its quota">{{ percent }}%</progress>{% endif %}
+  </div>
+  {% if !when.is_empty() %}<span class="kind">Measured {{ when }}</span>{% endif %}
+  {% if can_measure %}<button class="btn small" type="button" hx-post="/c/r/{{ repo }}/usage/measure" hx-target="#r-usage" hx-swap="outerHTML">Measure now</button>{% endif %}
+</div>
+{% if quota && measured %}{% if level == "warn" %}<div class="notice warn"><p><b>{{ repo }} is nearly full.</b> {% if refuse %}Uploads that would take it past {{ quota_words }} are refused.{% else %}Uploads past {{ quota_words }} still go through, with a warning: this quota only warns.{% endif %} Remove what it no longer needs, keep fewer versions, or ask a server admin for a larger quota.</p><a class="btn small" href="/r/{{ repo }}?tab=settings">Keeping versions</a></div>
+{% else if level == "over" && refuse %}<div class="notice bad"><p><b>{{ repo }} is full.</b> Every upload that adds anything is refused until it holds less than {{ quota_words }}. Removing, cleaning up and going back to an older version still work.</p><a class="btn small" href="/r/{{ repo }}?tab=settings">Keeping versions</a></div>
+{% else if level == "over" %}<div class="notice warn"><p><b>{{ repo }} is past its quota.</b> Uploads still go through, with a warning: this quota only warns. Remove what it no longer needs, or ask a server admin for a larger one.</p></div>{% endif %}{% endif %}
+{% if !counts.is_empty() %}<details class="more"><summary>What counts</summary><dl class="dl">{% for (k, v) in counts %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl></details>{% endif %}
+</div>

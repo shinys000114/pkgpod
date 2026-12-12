@@ -587,6 +587,8 @@ fn console_changes_need_their_rights() {
         ),
         // Lane b (P10c): a token made from People's drawer.
         ch(Anyone, "/c/tokens/make", "Token made").form("name=mine2"),
+        // Lane c (P10c): a repository measured, by its admins.
+        ch(RepoAdmin, "/c/r/:repo=sr/usage/measure", "Holds"),
         ch(Anyone, "/c/tokens", "Token made").form("name=mine"),
         ch(Anyone, "/c/password", "Password changed").form(new_pw),
         // Lane a (P10c): one's own second steps, linked accounts and

@@ -24,6 +24,8 @@
   </div>
 </div>
 <div class="addr"><code>{{ x.url }}</code><button class="btn small copyx" type="button" data-copy="{{ x.url }}">Copy address</button>{% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving address; Settings gives it one of its own.</span>{% endif %}</div>
+{# Lane c (P10c): what it holds against its quota, to who may upload to it. #}
+{% if h.can_write %}<div id="r-usage" hx-get="/r/{{ h.name }}/usage" hx-trigger="load" hx-swap="outerHTML"></div>{% endif %}
 <nav class="tabs" role="tablist" aria-label="{{ h.name }}" id="r-tabs">
   {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}">{{ t.label }}{% if !t.count.is_empty() %} <small>{{ t.count }}</small>{% endif %}</a>{% endfor %}
   {% if x.can_write %}<a class="aside" href="/r/{{ h.name }}?tab=activity">Activity for {{ h.name }} →</a>{% endif %}

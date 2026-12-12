@@ -208,6 +208,9 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
         out.extend(no_second_step(app));
     }
     out.extend(proxies_failing(app, c, now));
+    // Lane c (P10c): repositories at 90% of their quota and past it, to
+    // their admins and server admins.
+    out.extend(super::quota::quota_notices(app, c));
     out.sort_by_key(|n| n.level != "bad");
     out
 }

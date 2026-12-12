@@ -104,6 +104,12 @@
         <p class="help">These remove versions of packages, every day; each package's newest version stays.</p>
         <div class="row2">{% for f in s.rules() %}{% call sm::field(f) %}{% endcall %}{% endfor %}</div>
       </details>{% endif %}
+    {% else if s.id() == "s-quota" %}
+      {# Lane c (P10c): server admins set it; refusing where it holds more asks first (no loss). #}
+      <p class="why">How much {{ repo }} may hold, every version it keeps counted. Server admins set it.</p>
+      {% if server_admin %}{% if let Some(f) = s.get("quota_mib") %}<div class="set-f" data-f="quota_mib"><p class="sentence">Hold at most <input class="in num" type="number" min="0" name="quota_mib" form="set-form" value="{{ f.value }}" aria-label="MiB"> MiB <span class="kind">(0: no quota)</span>.</p></div>{% endif %}
+      {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {% else %}<p class="sentence">{{ quota_said }}</p><div class="greyline">Server admins set it.</div>{% endif %}
     {% else if s.id() == "s-sign" %}
       {% for f in s.rest() %}{% if f.kind == "bool" %}{% call sm::field(f) %}{% endcall %}{% endif %}{% endfor %}
       <div class="row2">

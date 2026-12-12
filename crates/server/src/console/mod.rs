@@ -47,6 +47,8 @@ mod people;
 mod plans;
 mod proxy_package;
 mod public;
+// Lane c (P10c): repositories' usage and quotas.
+mod quota;
 mod repo_access;
 mod repo_group;
 mod repo_hosted;
@@ -327,6 +329,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/users/{user}/offboard", post(person::offboard_apply))
         // Lane b (P10c): a token made from People's drawer.
         .route("/c/tokens/make", post(token_new::token_make))
+        // Lane c (P10c): a hosted repository's usage and its quota.
+        .route("/r/{repo}/usage", get(quota::usage_bar_part))
+        .route("/c/r/{repo}/usage/measure", post(quota::usage_measure))
 }
 
 /// The management listener's headers, on every answer (the router's,

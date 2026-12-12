@@ -115,14 +115,17 @@ pub(crate) async fn upload(
     // connection cut under it.
     let r = match api::upload_to(&app, &c, &repo).await {
         Ok(r) => r,
-        Err(e) => return crate::serving::drained(req, err_part(e)).await,
+        // Lane c (P10c): a quota's refusal in plain words.
+        Err(e) => {
+            return crate::serving::drained(req, super::quota::upload_refused(&repo, e)).await;
+        }
     };
     // Form fields are params; unchecked boxes and empty fields dropped by
     // the API's multipart reading.
     let (app2, c2, r2) = (app.clone(), c.clone(), r.clone());
     let list = match api::upload_into(app, c, r, req).await {
         Ok(Json(list)) => list,
-        Err(e) => return err_part(e),
+        Err(e) => return super::quota::upload_refused(&repo, e),
     };
     let each: Vec<Value> = list.as_array().cloned().unwrap_or_default();
     let lines = each

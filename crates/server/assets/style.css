@@ -1555,3 +1555,12 @@ p.sso-links { flex-direction: row; flex-wrap: wrap; }
 .confirm-loss .field label { display: block; margin: 10px 0 4px; }
 .confirm-loss .in { max-width: none; }
 .choices > .choice.off { opacity: .55; cursor: not-allowed; }
+/* A hosted repository's usage under its address (quota.html). */
+.r-usage { margin: 14px 0 0; }
+.r-usage .use { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); padding: 10px 14px; }
+.r-usage .use .grow { flex: 1; min-width: 240px; display: flex; flex-direction: column; gap: 6px; }
+.r-usage .notice { margin-top: 10px; }
+progress.usebar { width: 100%; max-width: 420px; height: 8px; accent-color: var(--accent); }
+progress.usebar.warn { accent-color: var(--warn-dot); }
+progress.usebar.bad { accent-color: var(--bad); }
+.quota-refused .cmd { margin-top: 8px; }

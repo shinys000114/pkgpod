@@ -55,7 +55,9 @@ fn console_settings_sections_by_kind() {
     let want: [(&str, &[&str]); 5] = [
         (
             "web",
-            &["s-basics", "s-access", "s-keep", "s-sign", "s-adv", "s-end"],
+            &[
+                "s-basics", "s-access", "s-keep", "s-quota", "s-sign", "s-adv", "s-end",
+            ],
         ),
         (
             "mir",
@@ -81,7 +83,12 @@ fn console_settings_sections_by_kind() {
                 "s-end",
             ],
         ),
-        ("fl", &["s-basics", "s-access", "s-keep", "s-adv", "s-end"]),
+        (
+            "fl",
+            &[
+                "s-basics", "s-access", "s-keep", "s-quota", "s-adv", "s-end",
+            ],
+        ),
         (
             "grp",
             &["s-basics", "s-access", "s-members", "s-adv", "s-end"],

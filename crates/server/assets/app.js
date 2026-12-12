@@ -2002,3 +2002,17 @@
   });
 })();
 
+// == lane c (P10c): an upload refused for its repository's quota says
+// so on each of its files (the drawer's own handler said "Not added").
+(function () {
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    var f = ev.detail.elt && ev.detail.elt.closest && ev.detail.elt.closest(".r-upload");
+    var res = f && f.querySelector("#up-result");
+    if (!res || !res.querySelector(".quota-refused")) return;
+    f.querySelectorAll(".up-results li .state").forEach(function (s) {
+      s.className = "state bad";
+      s.textContent = "Not uploaded";
+    });
+  });
+})();
+

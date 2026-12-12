@@ -111,6 +111,8 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/people/review.csv", Login),
     // Lane b (P10c): locking a person out.
     ("/people/{user}/offboard", Login),
+    // Lane c (P10c): a repository's usage, to who may upload to it.
+    ("/r/{repo}/usage", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

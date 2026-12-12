@@ -1,0 +1,9 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane c (P10c): an upload of the console refused for its repository's quota: in plain words,
+   what package tools are told folded under it. #}
+<div class="plan quota-refused">
+<p class="error">Not uploaded: {{ repo }} is full.</p>
+<p>{{ said }}</p>
+<p class="empty-hint">Remove what {{ repo }} no longer needs, then upload again, or ask a server admin for a larger quota.</p>
+<details class="more"><summary>What package tools are told</summary><div class="cmd">507 Insufficient Storage, code quota_exceeded: {{ told }}</div></details>
+</div>

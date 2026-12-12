@@ -166,6 +166,8 @@ pub(crate) enum Sec {
     Names,
     Members,
     Keep,
+    // Lane c (P10c): a hosted repository's quota.
+    Quota,
     Sign,
     Advanced,
     End,
@@ -173,7 +175,7 @@ pub(crate) enum Sec {
 
 impl Sec {
     /// Every section, in the enum's order ([`place`] indexes it).
-    pub(crate) const ALL: [Sec; 16] = [
+    pub(crate) const ALL: [Sec; 17] = [
         Sec::Basics,
         Sec::Access,
         Sec::Upstream,
@@ -187,6 +189,7 @@ impl Sec {
         Sec::Names,
         Sec::Members,
         Sec::Keep,
+        Sec::Quota,
         Sec::Sign,
         Sec::Advanced,
         Sec::End,
@@ -208,6 +211,7 @@ impl Sec {
             Sec::Names => "s-names",
             Sec::Members => "s-members",
             Sec::Keep => "s-keep",
+            Sec::Quota => "s-quota",
             Sec::Sign => "s-sign",
             Sec::Advanced => "s-adv",
             Sec::End => "s-end",
@@ -229,6 +233,7 @@ impl Sec {
             Sec::Names => "Names and replacing",
             Sec::Members => "Members",
             Sec::Keep => "Keeping versions",
+            Sec::Quota => "Quota",
             Sec::Sign => "Signing",
             Sec::Advanced => "Advanced",
             Sec::End => "Copy or delete",
@@ -270,6 +275,7 @@ pub(crate) fn place(kind: Kind, name: &str) -> Sec {
             Sec::Keep
         }
         (_, n) if n.starts_with("cleanup_") => Sec::Keep,
+        (Kind::Hosted, "quota_mib" | "quota_refuse") => Sec::Quota,
         (Kind::Hosted, "sign" | "key" | "valid_days" | "origin" | "label") => Sec::Sign,
         _ => Sec::Advanced,
     }
@@ -285,6 +291,7 @@ fn drawn(s: Sec, name: &str) -> bool {
             | (Sec::Freshness, "metadata_minutes" | "max_mib")
             | (Sec::Members, "members" | "deploy")
             | (Sec::Keep, "keep_versions" | "keep_days")
+            | (Sec::Quota, "quota_mib")
             | (Sec::Sign, "key")
             | (Sec::Cooldown, "cooldown_days")
             | (
@@ -419,6 +426,11 @@ fn reword(kind: Kind, f: &mut FormField, host: &str) {
         (_, "pool_layout") => ("Pool layout".into(), ""),
         (_, "deps_from") => ("Dependencies come from".into(), ""),
         (_, "deps_check") => ("When a dependency is missing".into(), ""),
+        // Lane c (P10c).
+        (Kind::Hosted, "quota_refuse") => (
+            "Refuse uploads past it".into(),
+            "Off: they go through, with a warning from 90%.",
+        ),
         (_, "scan_secrets") => (
             "Look for secrets in uploads".into(),
             "Tokens, private keys, and .npmrc, .pypirc, .netrc or .env files with a secret, also inside the archives in a package.",
@@ -725,6 +737,8 @@ pub(crate) struct SettingsPart {
     pub(crate) held_now: i64,
     /// Its publish_rules' patterns, a comma between them.
     pub(crate) rules_text: String,
+    /// Lane c (P10c): its quota in words, to who may not set it.
+    pub(crate) quota_said: String,
 }
 
 /// A repository's settings screen ([`SettingsPart`]).
@@ -983,6 +997,17 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         hooks_after: hook_choices("hooks_after"),
         held_now,
         rules_text: rules_text(&r.settings),
+        quota_said: match pkgpod_engine::quota::quota_of(&r) {
+            None => "No quota: it may hold as much as the disk does.".into(),
+            Some(q) => format!(
+                "At most {}; uploads past it are {}.",
+                pkgpod_engine::quota::human(q),
+                match pkgpod_engine::quota::refuses(&r) {
+                    true => "refused",
+                    false => "let through with a warning",
+                }
+            ),
+        },
         repo: r.name.clone(),
     })
 }
