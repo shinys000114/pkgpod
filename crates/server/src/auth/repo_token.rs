@@ -87,6 +87,8 @@ impl Auth {
                 publisher: Some(format!("{name}{MARK}")),
                 expires,
                 provenance: None,
+                id: None,
+                destroy: false,
             }),
         })
     }

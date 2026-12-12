@@ -2123,6 +2123,11 @@ mod tests {
     /// An authenticator seed, of 20 bytes.
     const SEED: &[u8] = b"hello-seed-0123456789";
 
+    /// An authenticator's check for the tests: 123456 with [`SEED`].
+    fn double(seed: &[u8], code: &str, now: i64, _: Option<i64>) -> Option<i64> {
+        (seed == SEED && code == "123456").then_some(now / 30)
+    }
+
     /// To [`seed`]'s data, what two-step and outside sign-ins keep:
     /// alice's authenticator app (its seed sealed), a recovery code and
     /// a security key; a sign-in integration `corp` with a sealed
@@ -2247,7 +2252,11 @@ mod tests {
             hex(b"acme:hello-pass")
         );
 
-        let new = open(&d.path().join("new"));
+        let cfg = crate::config::Config {
+            data_dir: d.path().join("new"),
+            ..Default::default()
+        };
+        let new = App::open_with_totp(cfg, double).unwrap();
         let opt = ImportOptions {
             blobs_from: vec![d.path().join("data/storages/main/store")],
             ..Default::default()
@@ -2292,6 +2301,9 @@ mod tests {
         assert_eq!(new.open_for(Bound::Seed(alice), &sealed).unwrap(), SEED);
         assert!(new.open_for(Bound::Seed(alice + 1), &sealed).is_err());
         assert_eq!((confirmed, last_step), (5, 6));
+        // Her authenticator's code signs her in, against the new key.
+        let user = new.auth.user("alice").unwrap();
+        assert_eq!(new.second_step(&user, "123456", "api", ""), Ok("totp"));
         let (idp, sealed): (i64, Vec<u8>) = new
             .db
             .read(|c| {
@@ -3064,6 +3076,7 @@ mod tests {
             "upstream_allow": ["mirror.lan", "10.20.0.0/16"],
             "egress_proxy": "http://proxy.example.org:3128/",
             "trusted_proxies": ["192.0.2.7"],
+            "two_factor": "admins",
             "disk_warn_percent": 0,
             "disk_refuse_percent": 0,
             "max_requests": 1000,

@@ -904,6 +904,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/search", get(search))
         .route("/api/v1/me", get(me))
         .route("/api/v1/me/password", post(my_password))
+        .route("/api/v1/login", post(login))
         .route("/api/v1/users", get(users).post(user_create))
         .route(
             "/api/v1/users/{user}",
@@ -3108,6 +3109,9 @@ pub(crate) async fn me(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PasswordReq {
+    /// The current password; left out (or empty) by one who has none
+    /// (who signs in elsewhere), from a console session.
+    #[serde(default)]
     pub(crate) old: String,
     pub(crate) new: String,
     /// Delete every token of the user too (left out: they are kept).
@@ -3121,19 +3125,46 @@ pub(crate) async fn my_password(
     ClientAddr(addr): ClientAddr,
     Json(req): Json<PasswordReq>,
 ) -> Result<StatusCode> {
-    let name = app.require_user(&c)?.name.clone();
-    // The current password is a password login's: counted, and locked
-    // as one is ([`crate::auth::lockout`]).
-    let (n2, old) = (name.clone(), req.old.clone());
-    let checked = blocking(&app, move |app| Ok(app.auth.login(&n2, &old, "api", &addr))).await?;
-    match checked {
-        Ok(x) if x.scope.is_none() => {}
-        Err(r @ crate::auth::lockout::Refused::Locked(_)) => return Err(r.into()),
-        Err(crate::auth::lockout::Refused::Wrong(d)) => {
-            tokio::time::sleep(d).await;
-            return Err(Error::Forbidden("the current password is wrong".into()));
+    use crate::auth::lockout::Refused;
+    let user = app.require_user(&c)?.clone();
+    let name = user.name.clone();
+    let (has, two_step) = blocking(&app, move |app| {
+        Ok((
+            app.auth.has_password(user.id)?,
+            app.auth.two_step_on(user.id)?,
+        ))
+    })
+    .await?;
+    // A token and the password are not the second step: a user who
+    // signs in in two steps changes it from a session that took both.
+    if two_step && c.scope.is_some() {
+        return Err(Error::Forbidden(
+            "this account uses two-step sign-in: change its password in the console".into(),
+        ));
+    }
+    if !has && c.scope.is_none() && req.old.is_empty() {
+        // One who has no password (who signs in elsewhere) sets one
+        // from a session.
+    } else {
+        // The current password is a password login's: counted, and
+        // locked as one is ([`crate::auth::lockout`]); the session
+        // took its second step already, so none is asked.
+        let (n2, old) = (name.clone(), req.old.clone());
+        let checked = blocking(&app, move |app| {
+            Ok(app.auth.sign_in(&n2, &old, "api", &addr))
+        })
+        .await?;
+        match checked {
+            Ok((x, _)) if x.scope.is_none() => {}
+            Err(r @ Refused::Locked(_)) => return Err(r.into()),
+            Err(Refused::Wrong(d)) => {
+                tokio::time::sleep(d).await;
+                return Err(Error::Forbidden("the current password is wrong".into()));
+            }
+            Ok(_) | Err(Refused::SecondFactor | Refused::Enroll) => {
+                return Err(Error::Forbidden("the current password is wrong".into()));
+            }
         }
-        Ok(_) => return Err(Error::Forbidden("the current password is wrong".into())),
     }
     blocking(&app, move |app| {
         let n = app.auth.set_password(&name, &req.new, req.revoke_tokens)?;
@@ -3829,6 +3860,94 @@ pub(crate) async fn oidc_token(State(app): St, req: Request) -> Response {
         Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+/// What `POST /api/v1/login` takes: a user's name and password, the
+/// second step's code (an authenticator app's or a recovery code) where
+/// the user signs in in two steps, the token's name (`cli` left out) and
+/// whether it is of role admin (else write).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LoginReq {
+    user: String,
+    password: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    admin: bool,
+}
+
+/// A login token for a user's password, and its second step's code if
+/// the user signs in in two steps: what `pkgpod login` gets. Its body,
+/// read before anyone is known, is as small and quick as the console's
+/// login form ([`crate::ops::limit::small_body`]). A missing or wrong
+/// code is a 401 `second_factor` (counted as wrong passwords are); a
+/// user who must turn two-step sign-in on first is a 403
+/// `second_factor_setup`.
+pub(crate) async fn login(State(app): St, ClientAddr(addr): ClientAddr, req: Request) -> Response {
+    let told = |st: StatusCode, words: &str| {
+        crate::envelope::answer(st, crate::envelope::code_of(st), words, None, words)
+    };
+    let req = match crate::ops::limit::small_body(req, crate::ops::limit::LOGIN_BODY, told).await {
+        Ok(req) => req,
+        Err(r) => return *r,
+    };
+    let req = match Json::<LoginReq>::from_request(req, &()).await {
+        Ok(Json(req)) => req,
+        Err(e) => return e.into_response(),
+    };
+    match login_with(&app, req, addr).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => crate::auth::lockout::after_delay(e).await.into_response(),
+    }
+}
+
+/// [`login`]'s work: the password, the second step, the token.
+async fn login_with(app: &Arc<App>, req: LoginReq, addr: String) -> Result<Value> {
+    use crate::auth::Step;
+    use crate::auth::lockout::Refused;
+    let (name, pw, at) = (req.user.clone(), req.password.clone(), addr.clone());
+    let (c, step) =
+        blocking(app, move |app| Ok(app.auth.sign_in(&name, &pw, "api", &at))).await??;
+    // A token makes no login token: a password does.
+    let Some(user) = c.user.clone().filter(|_| c.scope.is_none()) else {
+        return Err(Error::LoginFailed(Duration::ZERO));
+    };
+    let method = match step {
+        Step::Done => "password",
+        Step::Enroll => return Err(Error::SecondFactorSetup),
+        Step::Second => {
+            let Some(code) = req.code.filter(|c| !c.trim().is_empty()) else {
+                return Err(Error::SecondFactor(Duration::ZERO));
+            };
+            let u = user.clone();
+            blocking(app, move |app| Ok(app.second_step(&u, &code, "api", &addr)))
+                .await?
+                .map_err(|r| match r {
+                    Refused::Wrong(d) => Error::SecondFactor(d),
+                    r => r.into(),
+                })?
+        }
+    };
+    let treq = TokenReq {
+        name: req
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "cli".into()),
+        repos: Vec::new(),
+        role: if req.admin { Role::Admin } else { Role::Write },
+        expires_days: None,
+        login: true,
+    };
+    let (token, info) = blocking(app, move |app| {
+        app.auth
+            .audit(&user.name, "login", &user.name, &format!("api, {method}"));
+        app.make_token(&c, &user.name, treq)
+    })
+    .await?;
+    Ok(json!({"token": token, "info": info}))
 }
 
 pub(crate) async fn token_delete(

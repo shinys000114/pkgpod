@@ -154,6 +154,26 @@ pub fn public_pages_console(db: &Db) -> Option<String> {
     }
 }
 
+pub static TWO_FACTOR: Setting = Setting {
+    name: "two_factor",
+    kind: Kind::Text(check_two_factor),
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "Who must turn two-step sign-in on before signing in with a password: nobody (off, the default), server admins (admins) or everyone (everyone); until they do, their password signs in to turning it on alone, and is refused by the API and package clients.",
+};
+
+/// A value of `two_factor`: `off`, `admins` or `everyone`.
+fn check_two_factor(v: &str) -> Result<String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        p @ ("off" | "admins" | "everyone") => Ok(p.to_string()),
+        _ => Err(Error::Invalid(format!(
+            "two_factor {:?}: off, admins (server admins) or everyone",
+            v.trim()
+        ))),
+    }
+}
+
 pub static CI_ACTION: Setting = Setting {
     name: "ci_action",
     kind: Kind::Text(crate::ops::cli_dl::check_ci_action),
@@ -291,6 +311,7 @@ pub static LIST: &[&Setting] = &[
     &UPSTREAM_ALLOW,
     &EGRESS_PROXY,
     &TRUSTED_PROXIES,
+    &TWO_FACTOR,
     &DISK_WARN_PERCENT,
     &DISK_REFUSE_PERCENT,
     &MAX_REQUESTS,

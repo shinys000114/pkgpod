@@ -35,8 +35,9 @@
 //! begins, and a stalled upload would hold its connection (and its
 //! place in the limit) for ever.
 //!
-//! A body read before its caller is known, the console's login form or
-//! an OIDC token's exchange, must come whole within [`ANONYMOUS_TIME`]
+//! A body read before its caller is known, the console's login form,
+//! the API's login or an OIDC token's exchange, must come whole within
+//! [`ANONYMOUS_TIME`]
 //! and be no larger than its most ([`LOGIN_BODY`], [`TOKEN_BODY`]): else
 //! it is answered 408 or 413 ([`small_body`]). A client that sends a
 //! byte now and then, never idle for [`IDLE`], so holds its place for

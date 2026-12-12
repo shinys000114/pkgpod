@@ -7,6 +7,7 @@ use std::time::Duration;
 use axum::extract::FromRequest;
 
 use crate::auth::lockout::{ClientAddr, Refused};
+use crate::auth::{NewSession, SessionState, Step};
 
 use super::*;
 
@@ -107,10 +108,16 @@ pub(crate) struct LoginForm {
     pub(crate) next: String,
 }
 
+/// Where a sign-in whose second step is to come (or must be turned on
+/// first) goes: the page that asks for it.
+pub(crate) const SECOND_STEP_PAGE: &str = "/login/second";
+
 /// A login with the form's user and password. The form is read before
 /// anyone is known: whole within ten seconds and no larger than 16 KiB
 /// ([`crate::ops::limit::small_body`]), else its page says so, 408 or
-/// 413.
+/// 413. A user who signs in in two steps (or must turn that on first)
+/// gets a session for that alone, for 5 minutes, and goes to
+/// [`SECOND_STEP_PAGE`].
 pub(crate) async fn login(
     State(app): St,
     ClientAddr(addr): ClientAddr,
@@ -156,16 +163,24 @@ pub(crate) async fn login(
     if api::cookie(&h, LOGIN_CSRF).as_deref() != Some(f.csrf.as_str()) {
         return again("The login form expired; try again.");
     }
-    let (app2, user, pw) = (app.clone(), f.user.clone(), f.password.clone());
-    let who = tokio::task::spawn_blocking(move || app2.auth.login(&user, &pw, "console", &addr))
+    let (app2, user, pw, at) = (
+        app.clone(),
+        f.user.clone(),
+        f.password.clone(),
+        addr.clone(),
+    );
+    let who = tokio::task::spawn_blocking(move || app2.auth.sign_in(&user, &pw, "console", &at))
         .await
         .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
-    let u = match who {
+    let (u, step) = match who {
         // Tokens are for programs, not for the console.
-        Ok(Caller {
-            user: Some(u),
-            scope: None,
-        }) => u,
+        Ok((
+            Caller {
+                user: Some(u),
+                scope: None,
+            },
+            step,
+        )) => (u, step),
         Err(Refused::Locked(secs)) => {
             let mut r = again(&format!(
                 "Too many failed logins: try again in {} minutes.",
@@ -179,12 +194,48 @@ pub(crate) async fn login(
             tokio::time::sleep(d).await;
             return again("Wrong user or password.");
         }
-        Ok(_) => return again("Wrong user or password."),
+        Ok(_) | Err(Refused::SecondFactor | Refused::Enroll) => {
+            return again("Wrong user or password.");
+        }
     };
-    let (sid, _) = match app.auth.create_session(&u) {
+    let state = match step {
+        Step::Done => SessionState::Full,
+        Step::Second => SessionState::Pending,
+        Step::Enroll => SessionState::Enroll,
+    };
+    let ua = h
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let new = NewSession {
+        state,
+        method: "password",
+        addr: &addr,
+        ua,
+    };
+    let (sid, _) = match app.auth.start_session(&u, &new) {
         Ok(s) => s,
         Err(e) => return again(&told(e)),
     };
+    let sec = secure(&app, &h);
+    if state != SessionState::Full {
+        // The password was right; the sign-in is not done.
+        app.auth.audit(
+            &u.name,
+            "login password",
+            &u.name,
+            &format!("console, {}", state.as_str()),
+        );
+        let mut r = Redirect::to(SECOND_STEP_PAGE).into_response();
+        let secs = crate::auth::steps::STEP_SECS;
+        r.headers_mut().append(
+            header::SET_COOKIE,
+            cookie_header(api::session_cookie(&app, &h), &sid, secs, sec),
+        );
+        r.headers_mut()
+            .append(header::SET_COOKIE, cookie_header(LOGIN_CSRF, "", 0, sec));
+        return r;
+    }
     app.auth.audit(&u.name, "login", &u.name, "console");
     if matches!(crate::auth::keys::get_state(&app.db, LOGGED_IN), Ok(None))
         && let Err(e) =
@@ -197,7 +248,6 @@ pub(crate) async fn login(
         n => n,
     };
     let mut r = Redirect::to(&to).into_response();
-    let sec = secure(&app, &h);
     r.headers_mut().append(
         header::SET_COOKIE,
         cookie_header(api::session_cookie(&app, &h), &sid, 12 * 3600, sec),

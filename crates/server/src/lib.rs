@@ -68,6 +68,20 @@ pub enum Error {
     /// seconds left in Retry-After.
     #[error("too many failed logins: try again in {} minutes", .0.div_ceil(60))]
     LoginLocked(u64),
+    /// A right password of a user who signs in in two steps (or must
+    /// turn that on first), given where only one is asked (HTTP Basic):
+    /// a 401, code `token_required`.
+    #[error("This account uses two-step sign-in: use a token instead of the password.")]
+    TokenRequired,
+    /// A second step missing or wrong: a 401, code `second_factor`,
+    /// answered as a wrong password is ([`auth::lockout::after_delay`]).
+    #[error("Enter the code from your authenticator app or a recovery code.")]
+    SecondFactor(std::time::Duration),
+    /// A right password of a user who must turn two-step sign-in on
+    /// first (the server's `two_factor`): a 403, code
+    /// `second_factor_setup`.
+    #[error("Turn on two-step sign-in in the console first.")]
+    SecondFactorSetup,
     #[error(transparent)]
     Engine(#[from] pkgpod_engine::Error),
     #[error(transparent)]
@@ -105,8 +119,11 @@ impl Error {
             }
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
             Error::Engine(E::Precondition(_)) => StatusCode::PRECONDITION_FAILED,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
-            Error::Unauthorized | Error::LoginFailed(_) => StatusCode::UNAUTHORIZED,
+            Error::Forbidden(_) | Error::SecondFactorSetup => StatusCode::FORBIDDEN,
+            Error::Unauthorized
+            | Error::LoginFailed(_)
+            | Error::TokenRequired
+            | Error::SecondFactor(_) => StatusCode::UNAUTHORIZED,
             Error::LoginLocked(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Engine(E::Offline(_)) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Store(e) => e.status(),
@@ -149,10 +166,14 @@ impl Error {
     }
 
     /// The word a client tells it by: `disk_full` for a disk too full
-    /// ([`Error::Full`]), else its status's (`envelope::code_of`).
+    /// ([`Error::Full`]), the two-step sign-in's own, else its status's
+    /// (`envelope::code_of`).
     pub fn code(&self) -> &'static str {
         match self {
             Error::Full { .. } => envelope::DISK_FULL,
+            Error::TokenRequired => envelope::TOKEN_REQUIRED,
+            Error::SecondFactor(_) => envelope::SECOND_FACTOR,
+            Error::SecondFactorSetup => envelope::SECOND_FACTOR_SETUP,
             _ => envelope::code_of(self.status()),
         }
     }
@@ -358,6 +379,17 @@ impl App {
     /// Opens the database (creating it), the engine and the tables; makes
     /// the first admin if there are no users.
     pub fn open(cfg: Config) -> Result<Arc<App>> {
+        App::open_as(cfg, None)
+    }
+
+    /// [`App::open`], its authenticator codes checked by `totp` (a
+    /// test's double).
+    #[cfg(test)]
+    pub(crate) fn open_with_totp(cfg: Config, totp: auth::TotpCheck) -> Result<Arc<App>> {
+        App::open_as(cfg, Some(totp))
+    }
+
+    fn open_as(cfg: Config, totp: Option<auth::TotpCheck>) -> Result<Arc<App>> {
         if !cfg.data_dir.exists() {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
@@ -379,7 +411,10 @@ impl App {
             formats(),
             keys.clone(),
         )?);
-        let auth = Auth::new(db.clone());
+        let mut auth = Auth::new(db.clone());
+        if let Some(f) = totp {
+            auth.totp_check = f;
+        }
         let pw = cfg.data_dir.join("admin-password");
         if auth.bootstrap(&pw)? {
             tracing::warn!(

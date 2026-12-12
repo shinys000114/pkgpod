@@ -120,7 +120,7 @@ fn schemas() -> Value {
                     (
                         "code",
                         text(
-                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...",
+                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...; token_required (401): a password of a user who signs in in two steps, given where a token is to be (HTTP Basic); second_factor (401): the second step's code missing or wrong; second_factor_setup (403): the user must turn two-step sign-in on in the console first.",
                         ),
                     ),
                     (
@@ -1203,7 +1203,7 @@ fn schemas() -> Value {
                     ("name", string()),
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["user", "login", "trust"], "description": "How it was made: user (token create), login (pkgpod login: login true), trust (a trust rule's, for a CI's OIDC token)."}),
+                        json!({"type": "string", "enum": ["user", "login", "trust", "master", "host"], "description": "How it was made: user (token create), login (pkgpod login: login true, or POST /api/v1/login), trust (a trust rule's, for a CI's OIDC token), master (one that makes host tokens), host (one a master token made for a host)."}),
                     ),
                     (
                         "repos",
@@ -2067,14 +2067,45 @@ fn schemas() -> Value {
             object(
                 "",
                 vec![
-                    ("old", string()),
+                    (
+                        "old",
+                        text(
+                            "The current password; left out by one who has none (who signs in elsewhere), from a console session.",
+                        ),
+                    ),
                     ("new", string()),
                     (
                         "revoke_tokens",
                         json!({"type": "boolean", "description": "Delete every token of the user too; left out: they are kept."}),
                     ),
                 ],
-                &["old", "new"],
+                &["new"],
+            ),
+        ),
+        (
+            "Login",
+            object(
+                "",
+                vec![
+                    ("user", string()),
+                    ("password", string()),
+                    (
+                        "code",
+                        nullable(
+                            "string",
+                            "The second step: the code from the user's authenticator app, or one of its recovery codes (each works once); asked of a user who signs in in two steps.",
+                        ),
+                    ),
+                    (
+                        "name",
+                        nullable("string", "The token's name; left out: cli."),
+                    ),
+                    (
+                        "admin",
+                        json!({"type": "boolean", "description": "A token of role admin (it does no more than the user may); left out: write."}),
+                    ),
+                ],
+                &["user", "password"],
             ),
         ),
         (
@@ -2596,9 +2627,12 @@ fn ops() -> Vec<Op> {
             .reply(200, "The packages the caller may read.", array(sref("Package"))),
         op("get", "/api/v1/me", "me", "The caller.")
             .reply(200, "The caller.", sref("Me")),
-        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens.")
+        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens. The current password is checked alone (no second step); one who has none sets one from a console session without it. A user who signs in in two steps changes it from a session, not with a token (403).")
             .body("PasswordChange")
             .empty(204, "Changed."),
+        op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes) for a user's password {user, password, code?, name?, admin?}; no other credential. A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
+            .body("Login")
+            .reply(201, "The token and its description.", sref("TokenCreated")),
         op("get", "/api/v1/users", "users", "Users (server admin).")
             .reply(200, "The users.", array(sref("User"))),
         op("post", "/api/v1/users", "user_create", "Create {name, password, admin?} (server admin).")

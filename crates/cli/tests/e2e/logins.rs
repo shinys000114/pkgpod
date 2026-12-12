@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Password logins: slowed down and locked after failures, by user and
-//! client address, and unlocked; the console session's cookie.
+//! client address, and unlocked; the console session's cookie; a user
+//! who signs in in two steps, and the API's login.
 
 use std::time::{Duration, Instant};
 
@@ -294,4 +295,163 @@ fn cookie_host_prefix_over_https() {
     let plain = set_cookie(&r, "pkgpod_session").expect("a plain cookie");
     assert!(!plain.contains("Secure"), "{plain}");
     assert_eq!(set_cookie(&r, "__Host-pkgpod_session"), None);
+}
+
+/// POST /api/v1/login with `body`: its status and JSON.
+fn api_login(s: &Server, body: Value) -> (u16, Value) {
+    let r = Client::new()
+        .post(format!("{}/api/v1/login", s.api))
+        .json(&body)
+        .send()
+        .unwrap();
+    (r.status().as_u16(), r.json().unwrap_or(Value::Null))
+}
+
+/// What a recovery code is kept as: the sha256 (hex) of its letters
+/// and digits, lower case.
+fn recovery_hash(code: &str) -> String {
+    use sha2::Digest;
+    let norm: String = code
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    sha2::Sha256::digest(norm.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A user who signs in in two steps (a security key, here): HTTP Basic
+/// refuses the password, on the API and the serving listeners alike,
+/// with a code that says to use a token, and takes the user's token;
+/// the API's login asks for the second step's code, takes a recovery
+/// code once (an authenticator's code matches nothing in this build:
+/// the unit tests take one through a double), and the console's form
+/// goes on to the second step's page. One the server asks to turn it
+/// on first is refused there (403); a user without one logs in as
+/// before.
+#[test]
+fn logins_two_step_basic_and_the_login_api() {
+    let s = Server::start();
+    s.add_repo("f files");
+    s.add_user("dev", &[("f", "write")]);
+    s.add_user("hello", &[("f", "read")]);
+    s.upload_text("f", "a.txt", "a");
+    let tok = token_of(&s, "dev", "dev-password");
+    sql(
+        &s,
+        &format!(
+            "INSERT INTO webauthn_keys (user, name, credential, public_key, alg, created)
+               SELECT id, 'key', X'0102', X'0a0b', -7, 1 FROM users WHERE name = 'dev';
+             INSERT INTO recovery_codes (user, hash)
+               SELECT id, '{}' FROM users WHERE name = 'dev';",
+            recovery_hash("hello-acme1")
+        ),
+    );
+    let me = format!("{}/api/v1/me", s.api);
+    let said = "This account uses two-step sign-in: use a token instead of the password.";
+    for url in [me.clone(), s.url("/f/a.txt")] {
+        let (st, _, body) = get_as(&url, "dev", "dev-password", None);
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        assert_eq!(
+            (st, &v["code"], &v["error"]),
+            (401, &json!("token_required"), &json!(said)),
+            "{url}: {body}"
+        );
+        let r = send_as(reqwest::Method::GET, &url, Who::Bearer(&tok), "");
+        assert_eq!(r.status, 200, "{url}: {}", r.body);
+    }
+    // A wrong password is a wrong password.
+    let (st, _, body) = get_as(&me, "dev", "not-the-password", None);
+    assert_eq!(st, 401);
+    assert!(body.contains("\"unauthorized\""), "{body}");
+
+    // The API's login: the code asked for; a recovery code, once.
+    let pw = json!({"user": "dev", "password": "dev-password"});
+    let (st, v) = api_login(&s, pw.clone());
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+    let with = |code: &str| {
+        let mut b = pw.clone();
+        b["code"] = json!(code);
+        b
+    };
+    let (st, v) = api_login(&s, with("123456"));
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+    let (st, v) = api_login(&s, with("HELLO-ACME1"));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(
+        (&v["info"]["kind"], &v["info"]["role"]),
+        (&json!("login"), &json!("write"))
+    );
+    let t = v["token"].as_str().unwrap();
+    let r = send_as(reqwest::Method::GET, &s.url("/f/a.txt"), Who::Bearer(t), "");
+    assert_eq!((r.status, r.body.as_str()), (200, "a"));
+    let (st, v) = api_login(&s, with("hello-acme1"));
+    assert_eq!(
+        (st, &v["code"]),
+        (401, &json!("second_factor")),
+        "used: {v}"
+    );
+    let rows = audited_rows(&s, "dev", "login");
+    assert!(rows.iter().any(|r| r.contains("api, recovery")), "{rows:?}");
+
+    // The console's form: on to the second step's page.
+    let c = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = c.get(format!("{}/login", s.api)).send().unwrap();
+    let lc = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix("pkgpod_login="))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .unwrap();
+    let r = c
+        .post(format!("{}/login", s.api))
+        .header("cookie", format!("pkgpod_login={lc}"))
+        .form(&[("user", "dev"), ("password", "dev-password"), ("csrf", &lc)])
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    assert_eq!(r.headers()["location"], "/login/second");
+    let sid = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix("pkgpod_session="))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .unwrap();
+    // Not signed in yet.
+    let v: Value = c
+        .get(&me)
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap_or(Value::Null);
+    assert!(v["user"].is_null(), "{v}");
+
+    // Without a second step: as before, until the server asks for one.
+    assert_eq!(get_as(&me, "hello", "hello-password", None).0, 200);
+    let hello = json!({"user": "hello", "password": "hello-password"});
+    assert_eq!(api_login(&s, hello.clone()).0, 201);
+    s.pkgpod("settings --two-factor everyone");
+    let (st, v) = api_login(&s, hello.clone());
+    assert_eq!(
+        (st, &v["code"]),
+        (403, &json!("second_factor_setup")),
+        "{v}"
+    );
+    assert_eq!(v["error"], "Turn on two-step sign-in in the console first.");
+    let (st, _, body) = get_as(&me, "hello", "hello-password", None);
+    assert_eq!(st, 401);
+    assert!(body.contains("\"token_required\""), "{body}");
+    s.pkgpod("settings --two-factor off");
+    assert_eq!(api_login(&s, hello).0, 201);
+    assert_eq!(get_as(&me, "hello", "hello-password", None).0, 200);
 }

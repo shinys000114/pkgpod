@@ -827,6 +827,10 @@ fn openapi_describes_what_the_api_sends() {
     let exchange = json!({"token": iss.token(claims)});
     let (st, v) = a.check(a.anon("post", "/api/v1/oidc/token").json(&exchange));
     assert_eq!((st, &v["user"]), (200, &json!("dev")), "{v}");
+    // A login token for a password (P10a).
+    let login = json!({"user": "admin", "password": a.admin, "name": "cli acme"});
+    let (st, v) = a.check(a.anon("post", "/api/v1/login").json(&login));
+    assert_eq!((st, &v["info"]["kind"]), (201, &json!("login")), "{v}");
     a.ok("delete", "/api/v1/trust/ci", None, 204);
     let v = a.get("/api/v1/cli");
     assert!(v["sha256"].as_str().is_some_and(|h| h.len() == 64), "{v}");

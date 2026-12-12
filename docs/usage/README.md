@@ -1317,6 +1317,23 @@ across a restart; a server admin lifts it with `pkgpod admin unlock
 <user>` on the server's machine (or `DELETE
 /api/v1/users/<user>/locks`).
 
+A user who signs in in two steps (an authenticator app or a security
+key turned on) gives the password and then the second step: a password
+sent with Basic to the API or a serving listener is refused, 401 with
+the code `token_required` (`This account uses two-step sign-in: use a
+token instead of the password.`), even a right one, and the user's
+tokens go on working. `POST /api/v1/login` with `{user, password,
+code}` gives a login token as `pkgpod login` does: `code` is the
+authenticator app's code or one of the user's recovery codes (each
+works once); without it, or with a wrong one, the answer is 401 with
+the code `second_factor`, and wrong codes lock as wrong passwords do,
+apart from them. The server setting `two_factor` (`off`, the default;
+`admins`: server admins; `everyone`) asks those it names who have no
+second step to turn one on in the console before their password does
+anything else: the login answers them 403 with the code
+`second_factor_setup`, and Basic 401 `token_required`. The setting is
+of passwords alone: tokens pass by it.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -2085,6 +2102,7 @@ The main routes:
 | `GET, PUT /api/v1/repos/<repo>/grants`, `DELETE .../grants/<subject>` | Rights. |
 | `GET, PUT, DELETE /api/v1/repos/<repo>/secrets` | A proxy's upstream secrets (repository admins): listed without their values; set (`{kind: basic\|bearer, user, secret, origin}`, the origin its upstream's unless given); removed (`?origin=`). |
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
+| `POST /api/v1/login` | A login token for `{user, password, code?, name?, admin?}`, with no other credential; `code` the second step of a user who signs in in two steps (401 `second_factor` without it, 403 `second_factor_setup` for a user who must turn it on first). |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
 | `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |

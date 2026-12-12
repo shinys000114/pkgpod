@@ -657,8 +657,12 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         });
         match both.await {
             Ok(Ok(both)) => both,
-            // Logins locked: told so, with the time left.
-            Ok(Err(e @ Error::LoginLocked(_))) => return drained(req, e.into_response()).await,
+            // Logins locked: told so, with the time left. A right
+            // password of a user who signs in in two steps: told to use
+            // a token.
+            Ok(Err(e @ (Error::LoginLocked(_) | Error::TokenRequired))) => {
+                return drained(req, e.into_response()).await;
+            }
             Ok(Err(e @ Error::LoginFailed(_))) => {
                 crate::auth::lockout::after_delay(e).await;
                 return drained(req, deny(&Caller::anonymous())).await;

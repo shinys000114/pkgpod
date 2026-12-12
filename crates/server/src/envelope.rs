@@ -50,6 +50,16 @@ pub fn class_of(status: StatusCode) -> &'static str {
 /// logged at warn, not as the server's failure.
 pub const DISK_FULL: &str = "disk_full";
 
+/// The code of a right password of a user who signs in in two steps,
+/// given where only one is asked (HTTP Basic): a token is.
+pub const TOKEN_REQUIRED: &str = "token_required";
+/// The code of a second step (an authenticator's or a recovery code)
+/// missing or wrong.
+pub const SECOND_FACTOR: &str = "second_factor";
+/// The code of a right password of a user who must turn two-step
+/// sign-in on before signing in so.
+pub const SECOND_FACTOR_SETUP: &str = "second_factor_setup";
+
 /// The code of an error answered with `status` that says no more.
 pub fn code_of(status: StatusCode) -> &'static str {
     match status.as_u16() {

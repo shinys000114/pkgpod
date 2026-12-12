@@ -1077,6 +1077,9 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
             "http://proxy.example.org:3128/",
         ),
         ("trusted_proxies", "192.0.2.7", "192.0.2.7"),
+        // Off, but set: the admin this test acts as needs no second
+        // step.
+        ("two_factor", "Off", "off"),
         ("disk_warn_percent", "0", "0"),
         ("disk_refuse_percent", "0", "0"),
         ("max_requests", "1000", "1000"),

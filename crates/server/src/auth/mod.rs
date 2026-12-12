@@ -21,6 +21,7 @@ pub mod oidc;
 pub mod repo_token;
 pub mod rsa_key;
 pub mod seal;
+pub mod steps;
 pub mod usign_key;
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Error, Result};
 use lockout::Refused;
+pub use steps::TotpCheck;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -211,6 +213,12 @@ pub struct Scope {
     /// what its CI job's OIDC token said of it, kept with the token (its
     /// row's `claims`), which the versions it makes keep.
     pub provenance: Option<Arc<serde_json::Value>>,
+    /// The token's id (a row of `tokens`); none for a repository's or a
+    /// publisher token.
+    pub id: Option<i64>,
+    /// It may do what cannot be undone, as its user may
+    /// ([`Auth::may_destroy`]).
+    pub destroy: bool,
 }
 
 /// Who makes a request.
@@ -526,19 +534,83 @@ pub struct Auth {
     counts: lockout::Counts,
     /// The proxies `trusted_proxies` lists, once read.
     trusted: RwLock<Option<Arc<lockout::Nets>>>,
+    /// Checks an authenticator app's code against its seed at a time,
+    /// past the last step taken: the step it matched
+    /// ([`steps::TotpCheck`]).
+    pub totp_check: steps::TotpCheck,
 }
+
+/// What is left to do after a right password ([`Auth::sign_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing: signed in.
+    Done,
+    /// A second step: an authenticator app's code, a recovery code or
+    /// a security key.
+    Second,
+    /// Turning a second step on, which the server asks of the user
+    /// (`two_factor`) before anything else.
+    Enroll,
+}
+
+/// A console session's state: its second step still to come, only
+/// turning one on, or signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Pending,
+    Enroll,
+    Full,
+}
+
+impl SessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionState::Pending => "pending",
+            SessionState::Enroll => "enroll",
+            SessionState::Full => "full",
+        }
+    }
+
+    fn parse(s: &str) -> Option<SessionState> {
+        match s {
+            "pending" => Some(SessionState::Pending),
+            "enroll" => Some(SessionState::Enroll),
+            "full" => Some(SessionState::Full),
+            _ => None,
+        }
+    }
+}
+
+/// A session as a sign-in makes it ([`Auth::start_session`]).
+#[derive(Debug, Clone)]
+pub struct NewSession<'a> {
+    pub state: SessionState,
+    /// How it was made: password, totp, recovery, webauthn, sso, ldap,
+    /// device (the column's set).
+    pub method: &'static str,
+    /// The client's address, as login locks count it
+    /// ([`lockout::client_addr`]).
+    pub addr: &'a str,
+    /// Its user agent (cut to [`MAX_UA`] characters).
+    pub ua: &'a str,
+}
+
+/// The most of a user agent a session keeps.
+pub const MAX_UA: usize = 200;
 
 /// What a password check found.
 enum Checked {
+    /// Right, and nothing more to ask: no second step, none to turn on.
     Ok(Caller),
+    /// Right, and its user signs in in two steps.
+    Second(Caller),
+    /// Right, and its user must turn two-step sign-in on first.
+    Enroll(Caller),
     /// Logins locked until then.
     Locked(i64),
     /// Wrong: who `name` is for the audit ("" a user, or "unknown
     /// users"), and whether it is a user's.
-    Wrong {
-        who: &'static str,
-        user: bool,
-    },
+    Wrong { who: &'static str, user: bool },
 }
 
 /// The seconds left of a lock until `until` at `now` (one at least).
@@ -653,6 +725,7 @@ impl Auth {
             held_said: Mutex::new(HeldSaid::default()),
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
+            totp_check: steps::no_totp,
         }
     }
 
@@ -818,8 +891,12 @@ impl Auth {
 
     /// Checks a user name and password (or token), given at `surface`
     /// (api, console, serving) from client address `addr`
-    /// ([`lockout::client_addr`]); a failure is logged and audited, and
-    /// a password's counted toward a lock ([`lockout`]).
+    /// ([`lockout::client_addr`]) where one step is all that is asked
+    /// (HTTP Basic): a right password of a user who signs in in two
+    /// steps, or must turn that on first, is refused
+    /// ([`Refused::SecondFactor`], [`Refused::Enroll`]). A failure is
+    /// logged and audited, and a password's counted toward a lock
+    /// ([`lockout`]).
     pub fn login(
         &self,
         name: &str,
@@ -839,16 +916,50 @@ impl Auth {
         addr: &str,
         now: i64,
     ) -> Result<Caller, Refused> {
+        match self.sign_in_at(name, password, surface, addr, now)? {
+            (c, Step::Done) => Ok(c),
+            (_, Step::Second) => Err(Refused::SecondFactor),
+            (_, Step::Enroll) => Err(Refused::Enroll),
+        }
+    }
+
+    /// Checks a user name and password (or token) as [`Auth::login`]
+    /// does, where a second step may follow: the caller, and what is
+    /// still to do. A token is all there is to do.
+    pub fn sign_in(
+        &self,
+        name: &str,
+        password: &str,
+        surface: &'static str,
+        addr: &str,
+    ) -> Result<(Caller, Step), Refused> {
+        self.sign_in_at(name, password, surface, addr, now())
+    }
+
+    /// [`Auth::sign_in`] at time `now`.
+    fn sign_in_at(
+        &self,
+        name: &str,
+        password: &str,
+        surface: &'static str,
+        addr: &str,
+        now: i64,
+    ) -> Result<(Caller, Step), Refused> {
         if password.starts_with(TOKEN_PREFIX) {
             // A token is not guessed: not counted toward a lock.
-            return self.token_login(name, password).ok_or_else(|| {
-                self.login_failed(name, "tokens", surface);
-                Refused::Wrong(Duration::ZERO)
-            });
+            return match self.token_login(name, password) {
+                Some(c) => Ok((c, Step::Done)),
+                None => {
+                    self.login_failed(name, "tokens", surface);
+                    Err(Refused::Wrong(Duration::ZERO))
+                }
+            };
         }
         let key = lockout::key(name, addr);
         let (who, user) = match self.check_password(name, password, &key, now) {
-            Checked::Ok(c) => return Ok(c),
+            Checked::Ok(c) => return Ok((c, Step::Done)),
+            Checked::Second(c) => return Ok((c, Step::Second)),
+            Checked::Enroll(c) => return Ok((c, Step::Enroll)),
             Checked::Locked(until) => return Err(Refused::Locked(left(until, now))),
             Checked::Wrong { who, user } => (who, user),
         };
@@ -876,16 +987,24 @@ impl Auth {
         }
         // A user without a password (one who signs in only through a
         // sign-in integration) is told a wrong one, after a check of the
-        // same length.
-        let row: Option<(User, Option<String>, Option<i64>)> = match self.db.read(|c| {
+        // same length. Whether the user signs in in two steps, and the
+        // server's policy, in the same statement: it runs for every
+        // request a password makes.
+        type Row = (User, Option<String>, Option<i64>, bool, Option<String>);
+        let row: Option<Row> = match self.db.read(|c| {
             c.prepare_cached(&format!(
                 "SELECT {USER_COLS}, password,
-                        (SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3)
+                        (SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3),
+                        EXISTS (SELECT 1 FROM user_totp t
+                                WHERE t.user = users.id AND t.confirmed IS NOT NULL)
+                          OR EXISTS (SELECT 1 FROM webauthn_keys k WHERE k.user = users.id),
+                        (SELECT value FROM settings WHERE name = ?4)
                  FROM users WHERE name = ?1"
             ))?
-            .query_row(params![name, key.1, now], |r| {
-                Ok((row_user(r)?, r.get(5)?, r.get(6)?))
-            })
+            .query_row(
+                params![name, key.1, now, crate::ops::settings::TWO_FACTOR.name],
+                |r| Ok((row_user(r)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            )
             .optional()
         }) {
             Ok(r) => r,
@@ -896,7 +1015,7 @@ impl Auth {
                 };
             }
         };
-        let Some((user, hash, locked)) = row else {
+        let Some((user, hash, locked, two_step, policy)) = row else {
             // A user deleted since its lock: locked as one unknown is.
             if let Some((until, _)) = held {
                 return Checked::Locked(until);
@@ -928,6 +1047,32 @@ impl Auth {
                 user: true,
             };
         };
+        // A user who signs in in two steps, or must turn that on first:
+        // the password checked whole (no remembered one: turning a
+        // second step on stops a password remembered before at once),
+        // and counted when wrong, before anything says so.
+        let enroll = !two_step && steps::policy_covers(policy.as_deref(), user.admin);
+        if two_step || enroll {
+            if !verify_password(password, &hash) {
+                return Checked::Wrong {
+                    who: "",
+                    user: true,
+                };
+            }
+            if let Some((until, _)) = self.counts.held(key, now) {
+                return Checked::Locked(until);
+            }
+            self.counts.clear(key);
+            let c = Caller {
+                user: Some(user),
+                scope: None,
+            };
+            return if two_step {
+                Checked::Second(c)
+            } else {
+                Checked::Enroll(c)
+            };
+        }
         let digest: [u8; 32] = {
             let mut h = Sha256::new();
             for part in [name, &hash, password] {
@@ -1013,9 +1158,10 @@ impl Auth {
         let now = now();
         let mut addrs: Vec<String> = self.db.write(|tx| {
             tx.execute("DELETE FROM login_locks WHERE until <= ?1", [now])?;
-            let mut st = tx.prepare("DELETE FROM login_locks WHERE user = ?1 RETURNING addr")?;
+            let mut st =
+                tx.prepare("DELETE FROM login_locks WHERE user IN (?1, ?1 || ?2) RETURNING addr")?;
             let v = st
-                .query_map([user], |r| r.get(0))?
+                .query_map([user, lockout::CODE_SUFFIX], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok::<_, rusqlite::Error>(v)
         })?;
@@ -1286,26 +1432,40 @@ impl Auth {
             Option<i64>,
             bool,
             Option<String>,
+            bool,
         );
         // One statement, kept prepared: it runs for every request a
-        // token makes.
+        // token makes. A master token makes host tokens and reads
+        // nothing itself; a host token is not taken yet: both are
+        // refused as unknown ones are.
         let found: Option<Row> = self
             .db
             .read(|c| {
                 c.prepare_cached(
                     "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
-                            t.kind = 'trust', t.claims
-                     FROM tokens t JOIN users u ON u.id = t.user WHERE t.hash = ?1",
+                            t.kind = 'trust', t.claims, t.destroy
+                     FROM tokens t JOIN users u ON u.id = t.user
+                     WHERE t.hash = ?1 AND t.kind NOT IN ('master', 'host')",
                 )?
                 .query_row([&h], |r| {
                     let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
-                    Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?, r.get(11)?))
+                    Ok((
+                        row_user(r)?,
+                        t.0,
+                        t.1,
+                        t.2,
+                        t.3,
+                        t.4,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
                 })
                 .optional()
             })
             .ok()?;
         // `exchanged`: a trust rule gave it, for a CI's OIDC token.
-        let Some((user, repos, role, expires, id, used, exchanged, claims)) = found else {
+        let Some((user, repos, role, expires, id, used, exchanged, claims, destroy)) = found else {
             return self
                 .repo_token(&h, t)
                 .or_else(|| self.publisher_token(&h, t));
@@ -1334,6 +1494,8 @@ impl Auth {
                 publisher: None,
                 expires,
                 provenance: provenance(claims),
+                id: Some(id),
+                destroy,
             }),
         })
     }
@@ -1365,6 +1527,8 @@ impl Auth {
                 publisher: Some(format!("trust:{rule}")),
                 expires: Some(expires),
                 provenance: provenance(claims),
+                id: None,
+                destroy: false,
             }),
         })
     }
@@ -1472,21 +1636,81 @@ impl Auth {
         Ok((id, csrf))
     }
 
-    /// The user and CSRF token of a session.
+    /// A console session made at sign-in, as `s` says: (cookie value,
+    /// CSRF token). One whose second step is still to come, or that may
+    /// only turn one on, lasts 5 minutes; a full one 12 hours.
+    pub fn start_session(&self, user: &User, s: &NewSession) -> Result<(String, String)> {
+        let id = random_hex(24);
+        let csrf = random_hex(16);
+        let t = now();
+        let lasts = match s.state {
+            SessionState::Full => 12 * 3600,
+            SessionState::Pending | SessionState::Enroll => steps::STEP_SECS,
+        };
+        let ua: String = s.ua.chars().take(MAX_UA).collect();
+        self.db.write(|tx| {
+            tx.execute("DELETE FROM sessions WHERE expires < ?1", [t])?;
+            tx.execute(
+                "INSERT INTO sessions (hash, user, csrf, state, method, addr, ua, created, expires,
+                                       used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8)",
+                params![
+                    sha(&id),
+                    user.id,
+                    csrf,
+                    s.state.as_str(),
+                    s.method,
+                    (!s.addr.is_empty()).then_some(s.addr),
+                    ua,
+                    t,
+                    t + lasts
+                ],
+            )
+        })?;
+        Ok((id, csrf))
+    }
+
+    /// The user and CSRF token of a full session ([`SessionState::Full`]):
+    /// what the console and the API take. One whose second step is to
+    /// come is not ([`Auth::session_state`]).
     pub fn session(&self, id: &str) -> Option<(User, String)> {
-        self.db
+        match self.session_state(id)? {
+            (u, csrf, SessionState::Full) => Some((u, csrf)),
+            _ => None,
+        }
+    }
+
+    /// The user, CSRF token and state of a session, of any state; its
+    /// last use noted, to the minute.
+    pub fn session_state(&self, id: &str) -> Option<(User, String, SessionState)> {
+        let h = sha(id);
+        let t = now();
+        let (user, csrf, state, used): (User, String, String, Option<i64>) = self
+            .db
             .read(|c| {
-                c.query_row(
-                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, s.csrf
+                c.prepare_cached(
+                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, s.csrf, s.state, s.used
                      FROM sessions s JOIN users u ON u.id = s.user
                      WHERE s.hash = ?1 AND s.expires > ?2 AND NOT u.disabled",
-                    params![sha(id), now()],
-                    |r| Ok((row_user(r)?, r.get(5)?)),
-                )
+                )?
+                .query_row(params![h, t], |r| {
+                    Ok((row_user(r)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })
                 .optional()
             })
             .ok()
-            .flatten()
+            .flatten()?;
+        // As a token's: no write on every request, and none while
+        // another write holds the database.
+        if used.is_none_or(|u| u < t - 60) {
+            let _ = self.db.try_write(|tx| {
+                tx.execute(
+                    "UPDATE sessions SET used = ?1 WHERE hash = ?2",
+                    params![t, h],
+                )
+            });
+        }
+        Some((user, csrf, SessionState::parse(&state)?))
     }
 
     pub fn end_session(&self, id: &str) {
@@ -1904,6 +2128,38 @@ impl Auth {
         role.max(floor)
     }
 
+    /// Whether `c` may do what cannot be undone to repository `repo`
+    /// (delete it, a file version, keep fewer versions): a server admin,
+    /// or one with an admin grant on it that may destroy (theirs, a
+    /// team's, or on every repository); through a token, only one made
+    /// to (its `destroy`) that names the repository. A publisher token
+    /// never.
+    pub fn may_destroy(&self, c: &Caller, repo: &str) -> bool {
+        let Some(u) = &c.user else {
+            return false;
+        };
+        if let Some(s) = &c.scope
+            && (!s.destroy || s.publisher.is_some() || !c.in_scope(repo))
+        {
+            return false;
+        }
+        if u.admin {
+            return true;
+        }
+        self.db
+            .read(|db| {
+                db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM grants g
+                     WHERE (g.repo IS NULL OR g.repo = (SELECT id FROM repos WHERE name = ?1))
+                       AND (g.user = ?2 OR g.team IN (SELECT team FROM team_members WHERE user = ?2))
+                       AND g.role = 'admin' AND g.destroy)",
+                    params![repo, u.id],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or(false)
+    }
+
     // ---- audit ----
 
     /// Writes an audit row: `actor` did `action` to `target`, of the kind
@@ -2017,7 +2273,8 @@ pub const AUDIT_KINDS: &[&str] = &[
 pub(crate) fn audit_kind(action: &str) -> &'static str {
     match action {
         "user create" | "user change" | "user delete" | "password" | "login" | "login failed"
-        | "login lock" | "login unlock" | "logout" | "token create" | "token delete" => "user",
+        | "login password" | "login lock" | "login unlock" | "logout" | "token create"
+        | "token delete" => "user",
         "team create" | "team delete" | "team member" => "team",
         "host page" | "host page remove" => "host",
         "webhook" | "webhook remove" => "webhook",

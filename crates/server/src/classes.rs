@@ -100,6 +100,7 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/trust/{name}", Change),
     // Makes a token.
     ("POST", "/api/v1/oidc/token", Change),
+    ("POST", "/api/v1/login", Change),
     ("GET", "/api/v1/cli", Read),
     ("GET", "/api/v1/hosts", Read),
     ("PUT", "/api/v1/hosts/{host}", Change),

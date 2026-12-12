@@ -65,6 +65,12 @@ pub enum Refused {
     Wrong(Duration),
     /// Locked for this many seconds more.
     Locked(u64),
+    /// The password was right, and its user signs in in two steps: a
+    /// second is asked where one is not (HTTP Basic: a token is).
+    SecondFactor,
+    /// The password was right, and its user must turn two-step sign-in
+    /// on first (the server's `two_factor`).
+    Enroll,
 }
 
 impl From<Refused> for Error {
@@ -72,6 +78,7 @@ impl From<Refused> for Error {
         match r {
             Refused::Wrong(d) => Error::LoginFailed(d),
             Refused::Locked(s) => Error::LoginLocked(s),
+            Refused::SecondFactor | Refused::Enroll => Error::TokenRequired,
         }
     }
 }
@@ -89,9 +96,10 @@ pub fn delay(n: u32) -> Duration {
 }
 
 /// `e` once the wait a failed login asks for has passed: a refused
-/// password's answer waits on the async threads, holding nothing.
+/// password's (or second step's) answer waits on the async threads,
+/// holding nothing.
 pub async fn after_delay(e: Error) -> Error {
-    if let Error::LoginFailed(d) = e
+    if let Error::LoginFailed(d) | Error::SecondFactor(d) = e
         && !d.is_zero()
     {
         tokio::time::sleep(d).await;
@@ -318,6 +326,16 @@ pub(crate) fn key(name: &str, addr: &str) -> Key {
     (name.chars().take(MAX_NAME).collect(), addr.to_string())
 }
 
+/// What a user's second steps (codes) are counted by: apart from their
+/// passwords, by the same rules.
+pub(crate) fn code_key(name: &str, addr: &str) -> Key {
+    let (name, addr) = key(name, addr);
+    (format!("{name}{CODE_SUFFIX}"), addr)
+}
+
+/// What [`code_key`] adds to a user's name (no user's name holds '#').
+pub(crate) const CODE_SUFFIX: &str = "#2fa";
+
 /// Failed logins in a row of one key.
 struct Count {
     failures: u32,
@@ -422,7 +440,7 @@ impl Counts {
     pub(crate) fn clear_user(&self, user: &str, now: i64) -> Vec<String> {
         let mut locked = Vec::new();
         self.map().retain(|(u, addr), c| {
-            if u != user {
+            if u != user && u.strip_suffix(CODE_SUFFIX) != Some(user) {
                 return true;
             }
             if c.until > now {
