@@ -691,6 +691,43 @@ and deleting a team the group rules that put people in it. The access
 review shows where tokens were last used from to server admins only, and
 unlinking an account through a token needs an admin token.
 
+Ways in: My account links one's entry at an LDAP directory by its name
+and password, also where the directory lets nobody new in; wrong
+passwords count as a sign-in with that name does, an entry linked to
+someone else is refused, and linking asks what a password change asks (a
+current step, else the current password), then drops the password here,
+so the directory's signs in from then on (sessions end, tokens stay).
+Let back in of someone left with no way to sign in, and a server admin's
+unlink of one's last way in, warn of it: `no_way_in` in the answers of
+`PATCH /api/v1/users/<u>` and `DELETE /api/v1/users/<u>/identities/<id>`
+(now 200 with a body), printed by `pkgpod user set` and `user identities
+--unlink`. A sign-in, device login or link under way while someone is
+locked out leaves them no session or token. A first password set from a
+session asks one of the person's second steps. A token of role read or
+write is not made with destroy (400; the CLI's `--destroy` wants
+`--admin`). Server, Sign-in lists who removed group rules put in teams
+until their next sign-in takes them out; an OpenID groups claim that is
+no list of names (a number, an object) leaves teams as they are, and
+null is no groups. `GET /login/sso` is gone, and a second-step code sent
+after its five minutes goes back to the login page with where you were
+going.
+
+Console and quotas: My account lists and makes tokens as People does
+(host tokens under their master, the Make a token drawer); deleting a
+master token with host tokens asks first, naming each; the home page
+also tells of a host token that ends before its master; the access
+review's CSV uses the page's words; the authenticator QR code has a
+white ground. Browse lists the versions a files repository keeps of a
+file, and its admins who may delete for good delete one there. People's
+Give on every repository offers Manage with and without deleting for
+good, and an admin grant whose console form does not say which may not
+delete for good. The menu has Log in a device where device login is on,
+and Jobs and Logs filters keep a `+`. A layer pushed in chunks counts
+against the quota as its upload completes, and conan, dart pub and
+galaxy are answered at a full quota in the form each shows once (conan
+gets a 400). terraform's signed download addresses hash an HMAC key
+longer than a block first, as RFC 2104 says.
+
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
 may reach. An address someone other than a server admin set (a proxy's
