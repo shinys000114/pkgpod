@@ -14,24 +14,18 @@ use crate::auth::lockout::ClientAddr;
 
 // ---- account ----
 
-pub struct TokenRow {
-    pub id: i64,
-    pub name: String,
-    /// What it is for, in words ([`super::people::token_for_words`]).
-    pub repos: String,
-    /// Read, Upload or Manage: the most it may do.
-    pub role: String,
-    pub expires: String,
-    pub used: String,
-}
-
 #[derive(Template)]
 #[template(path = "account.html")]
 pub(crate) struct AccountPage {
     pub(crate) s: Shell,
-    pub(crate) tokens: Vec<TokenRow>,
+    /// Lane p (P10e): one's tokens as People's drawer lists them, a
+    /// master's host tokens under it.
+    pub(crate) tokens: Vec<super::person::TokGroup>,
     /// Repositories a token can be limited to.
     pub(crate) repos: Vec<String>,
+    /// Lane p (P10e): the Make a token drawer's tick: one may delete
+    /// something for good, and so may a token of theirs (with Manage).
+    pub(crate) may_destroy: bool,
     /// Lane a (P10c): how the user signs in.
     pub(crate) me: Me,
 }
@@ -272,47 +266,34 @@ pub(crate) struct TokenMade {
     pub(crate) token: String,
 }
 
-pub(crate) fn token_rows(v: &Value) -> Vec<TokenRow> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| TokenRow {
-            id: t["id"].as_i64().unwrap_or(0),
-            name: s(&t["name"]),
-            repos: super::people::token_for_words(&strs(&t["repos"])),
-            role: can_words(Role::parse(&s(&t["role"])).ok()).into(),
-            expires: match t["expires"].as_i64() {
-                None => "never".into(),
-                e => when(e),
-            },
-            used: match t["used"].as_i64() {
-                None => "never".into(),
-                u => when(u),
-            },
-        })
-        .collect()
-}
-
 pub(crate) async fn account_page(st: St, v: Viewer, h: HeaderMap) -> Response {
     let s = v.shell("account").await;
     page(s, account_page_of(st, v, h).await)
 }
 
 async fn account_page_of(State(app): St, v: Viewer, h: HeaderMap) -> Result<Response> {
-    let t = json_of(api::tokens(State(app.clone()), v.who(), Query(api::AllQ::default())).await)?;
     let list = json_of(api::repos(State(app.clone()), v.who()).await)?;
+    let repos: Vec<String> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| s(&r["name"]))
+        .collect();
     let user = v.caller.user.clone().ok_or(Error::Unauthorized)?;
     let sid = api::cookie(&h, api::session_cookie(&app, &h));
-    let me = api::blocking(&app, move |app| me_of(app, &user, sid.as_deref())).await?;
+    let (c, names) = (v.caller.clone(), repos.clone());
+    let (me, tokens, may_destroy) = api::blocking(&app, move |app| {
+        let tokens = super::person::token_groups(app, &user.name, pkgpod_base::now())?;
+        // As People's drawer offers the tick ([`super::people`]).
+        let may = c.is_admin() || names.iter().any(|r| app.auth.may_destroy(&c, r));
+        Ok((me_of(app, &user, sid.as_deref())?, tokens, may))
+    })
+    .await?;
     Ok(render(&AccountPage {
         s: v.shell("account").await,
-        tokens: token_rows(&t),
-        repos: list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|r| s(&r["name"]))
-            .collect(),
+        tokens,
+        repos,
+        may_destroy,
         me,
     }))
 }
@@ -388,18 +369,106 @@ pub(crate) async fn token_create(
     }
 }
 
-pub(crate) async fn token_delete(State(app): St, v: Viewer, Path(id): Path<i64>) -> Response {
-    match api::token_delete(State(app), v.who(), Path(id)).await {
+/// Lane p (P10e): master token `id` with host tokens, of `c`'s (or
+/// anyone's, to a server admin): its name and its hosts. None for
+/// another token, a master with no host yet, or one `c` may not delete
+/// (the delete refuses that as before).
+fn master_of(app: &App, c: &Caller, id: i64) -> Result<Option<(String, Vec<String>)>> {
+    let Some(t) = app.auth.token_info(id)? else {
+        return Ok(None);
+    };
+    let mine = c.user.as_ref().is_some_and(|u| u.name == t.user);
+    let hosts: Vec<String> = t
+        .hosts
+        .iter()
+        .flatten()
+        .filter_map(|h| h.host.clone())
+        .collect();
+    if t.kind != "master" || hosts.is_empty() || !(mine || c.is_admin()) {
+        return Ok(None);
+    }
+    Ok(Some((t.name, hosts)))
+}
+
+/// Lane p (P10e): deleting master `name` (token `id`) with `hosts`,
+/// asked first as what cannot be undone is
+/// ([`crate::destroy::confirmed`]): each host is refused from then on.
+fn ask_master(
+    app: &App,
+    c: &Caller,
+    id: i64,
+    (name, hosts): (&str, &[String]),
+    confirm: Option<&str>,
+) -> Result<()> {
+    let call = crate::destroy::call("POST", &format!("/c/tokens/{id}/delete"), &Value::Null);
+    crate::destroy::confirmed(app, c, &call, confirm, || {
+        let n = crate::destroy::count(hosts.len() as u64, "host token", "host tokens");
+        let said = format!(
+            "Deleting {name} deletes its {n}: {} {} refused from now on, and {} a new one only \
+             from another master token.",
+            and_words(hosts),
+            if hosts.len() == 1 { "is" } else { "are" },
+            if hosts.len() == 1 { "gets" } else { "get" },
+        );
+        let names: Vec<String> = hosts.iter().map(|h| format!("host token {h}")).collect();
+        Ok(Some((said, json!({"hosts": hosts, "names": names}))))
+    })
+}
+
+/// A token deleted. Lane p (P10e): a master token with host tokens is
+/// asked first, in the confirm panel (as what cannot be undone is);
+/// done, its rows go together (the tbody `tok-<id>`) and a toast says
+/// so.
+pub(crate) async fn token_delete(
+    State(app): St,
+    v: Viewer,
+    Path(id): Path<i64>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    // Said under the tokens; the rows stay.
+    let beside = |mut r: Response| {
+        let h = r.headers_mut();
+        h.insert("HX-Retarget", HeaderValue::from_static("#tokens-result"));
+        h.insert("HX-Reswap", HeaderValue::from_static("innerHTML"));
+        r
+    };
+    let (c, confirm) = (v.caller.clone(), super::confirm::id_of(&form));
+    let asked = api::blocking(&app, move |app| {
+        let Some((name, hosts)) = master_of(app, &c, id)? else {
+            return Ok(None);
+        };
+        let asked = ask_master(app, &c, id, (&name, &hosts), confirm.as_deref());
+        Ok(Some((name, hosts.len(), asked)))
+    })
+    .await;
+    let master = match asked {
+        Ok(Some((name, n, Ok(())))) => Some((name, n)),
+        Ok(Some((name, n, Err(e)))) => {
+            let path = format!("/c/tokens/{id}/delete");
+            let hosts = crate::destroy::count(n as u64, "host token", "host tokens");
+            let title = format!("Delete {name} and its {hosts}?");
+            let label = format!("Delete all {}", n + 1);
+            let r = super::confirm::or_err_titled(e, &path, &form, &label, &title);
+            return beside(r);
+        }
+        Ok(None) => None,
+        Err(e) => return beside(err_part(e)),
+    };
+    match (
+        api::token_delete(State(app), v.who(), Path(id)).await,
+        master,
+    ) {
         // Nothing in place of its row: the row goes.
-        Ok(_) => StatusCode::OK.into_response(),
-        // Said under the tokens; the row stays.
-        Err(e) => {
-            let mut r = err_part(e);
-            let h = r.headers_mut();
-            h.insert("HX-Retarget", HeaderValue::from_static("#tokens-result"));
-            h.insert("HX-Reswap", HeaderValue::from_static("innerHTML"));
+        (Ok(_), None) => StatusCode::OK.into_response(),
+        (Ok(_), Some((name, n))) => {
+            let gone = format!("<div hx-swap-oob=\"delete:#tok-{id}\"></div>");
+            let mut r = Html(gone).into_response();
+            let hosts = crate::destroy::count(n as u64, "host token", "host tokens");
+            let toast = format!("Deleted {name} and its {hosts}.");
+            super::plans::triggered(&mut r, json!({ "pkgpod-toast": toast }));
             r
         }
+        (Err(e), _) => beside(err_part(e)),
     }
 }
 

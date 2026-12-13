@@ -404,17 +404,20 @@ token, and the one before stops working. The console lists each
 master's hosts under it, each with when and from where it last read;
 "Delete…" on one host cuts that host off (running the command there
 again gives it a new token), and deleting the master deletes all its
-hosts' tokens with it. The console makes no host token itself.
+hosts' tokens with it (the console asks first, naming each host, as
+for what cannot be undone). The console makes no host token itself.
 
 ### Taking care of tokens
 
 - **Give each use its own token**, with only the repositories and the
   role it needs, and an expiry. A token that may delete for good is
   for the day you need it.
-- **Ending tokens are told of**: on their owner's console home, in
-  `GET /api/v1/me` (`expires`), by the CLI on stderr, and to the
-  webhooks of every repository that take event `token`, 14, 7 and 1
-  days before, once each.
+- **Ending tokens are told of**: on their owner's console home (a
+  master's with how many host tokens end with it, and a host token
+  that ends before its master on its own), in `GET /api/v1/me`
+  (`expires`), by the CLI on stderr, and to the webhooks of every
+  repository that take event `token`, 14, 7 and 1 days before, once
+  each.
 - **Last use**: the token list says when each token was last used and
   from which address.
 - **Unused tokens go**: where a server admin sets `token_idle_days`,
@@ -430,8 +433,10 @@ hosts' tokens with it. The console makes no host token itself.
   forgotten: Never used, Unused 90+ days, Never expires, No second
   step (an admin who signs in without one). Flagged shows those alone,
   All the rest too, and each row has its action (Delete…, Remove…,
-  Open it). Download as CSV saves the list. From a terminal, `pkgpod
-  access review [REPO]`; the API, `GET /api/v1/access-review[?repo=]`.
+  Open it). Download as CSV saves the list, in the page's words
+  (where each reaches: a repository, or every repository). From a
+  terminal, `pkgpod access review [REPO]`; the API, `GET
+  /api/v1/access-review[?repo=]`.
 - **Someone who leaves**: a server admin's Lock out…, on the person in
   People, shows what it does, then does it at once: the person cannot
   sign in, their browsers are logged out, their tokens (a master's

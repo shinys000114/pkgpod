@@ -129,26 +129,24 @@ fn people_access_review_and_home_lines() {
         csv.starts_with("kind,subject,repository,role,detail,last_used,flags\n"),
         "{csv}"
     );
+    // Lane p (P10e): where each reaches in the page's words, not `*`.
     assert!(
-        csv.contains("\nhost,admin/build-01,*,read,host token of apt-hosts,,never_used\n"),
+        csv.contains("\nhost,admin/build-01,hello,read,host token of apt-hosts,,never_used\n"),
         "{csv}"
     );
     assert!(
-        csv.contains("\nadmin,user:boss,,admin,a server admin,"),
+        csv.contains("\nadmin,user:boss,every repository,admin,a server admin,"),
         "{csv}"
     );
+    assert!(!csv.contains(",*,"), "{csv}");
 
-    // The master deleted from it: its host tokens with it, in one tbody.
+    // The master deleted from it: its host tokens with it, in one tbody;
+    // lane p (P10e): asked first in the confirm panel.
     let m = token_ids(&s, "apt-hosts")[0];
-    let del = format!("hx-post=\"/c/tokens/{m}/delete\" hx-target=\"closest tbody\"");
+    assert!(page.contains(&format!("<tbody id=\"tok-{m}\">")), "{page}");
+    let del = format!("hx-post=\"/c/tokens/{m}/delete\" hx-target=\"#tokens-result\">Delete…");
     assert!(page.contains(&del), "{page}");
-    assert!(
-        page.contains(
-            "Delete admin/apt-hosts and its 2 host tokens? Those hosts are refused from now on."
-        ),
-        "{page}"
-    );
-    assert_eq!(boss.send(&format!("/c/tokens/{m}/delete"), &[]), "");
+    master_deleted(&boss, m, "apt-hosts", &["build-01", "build-02"]);
     assert!(token_ids(&s, "apt-hosts").is_empty());
     let (_, v, _) = call(
         &s,
@@ -197,6 +195,52 @@ fn people_access_review_and_home_lines() {
         r.text()
             .unwrap()
             .contains("the repositories you administer: none")
+    );
+}
+
+/// Lane p (P10e): master token `m` (`name`, with host tokens `hosts`)
+/// deleted from the console by `who`: asked first in the confirm panel,
+/// which names each host, and kept until the panel's button sends its
+/// id; then its rows go together and a toast says so.
+fn master_deleted(who: &Console, m: i64, name: &str, hosts: &[&str]) {
+    let path = format!("/c/tokens/{m}/delete");
+    let r = who
+        .post(&path)
+        .form::<[(&str, &str); 0]>(&[])
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-retarget"], "#tokens-result");
+    let asked = r.text().unwrap();
+    let n = hosts.len();
+    let title = format!("<h2>Delete {name} and its {n} host token");
+    assert!(asked.contains(&title), "{asked}");
+    for h in hosts {
+        assert!(
+            asked.contains(&format!("<li>host token {h}</li>")),
+            "{asked}"
+        );
+    }
+    assert!(asked.contains("This cannot be undone"), "{asked}");
+    assert!(
+        asked.contains(&format!(">Delete all {}</button>", n + 1)),
+        "{asked}"
+    );
+    let id = console_confirm_id(&asked).expect("a confirm id");
+    let r = who
+        .post(&path)
+        .form(&[("confirm_id", id.as_str())])
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let said = toast(&r);
+    assert!(
+        said.contains(&format!("Deleted {name} and its {n} host token")),
+        "{said}"
+    );
+    let body = r.text().unwrap();
+    assert!(
+        body.contains(&format!("hx-swap-oob=\"delete:#tok-{m}\"")),
+        "{body}"
     );
 }
 
@@ -371,11 +415,19 @@ fn people_sign_in_drawer_and_lock_out() {
         "Hands out tokens that read acme",
         "<tr class=\"host\">",
         "<td class=\"name\">lab-01</td>",
-        "Delete lab-hosts and its 1 host token? Those hosts are refused from now on.",
         "<td>Manage, not delete for good</td>",
     ] {
         assert!(lead.contains(want), "{want}: {lead}");
     }
+    // Lane p (P10e): the master and its host go together, asked first.
+    let lab = token_ids(&s, "lab-hosts")[0];
+    let del = format!("hx-post=\"/c/tokens/{lab}/delete\" hx-target=\"#tokens-result\">");
+    assert!(
+        lead.contains(&format!("<tbody id=\"tok-{lab}\">")),
+        "{lead}"
+    );
+    assert!(lead.contains(&del), "{lead}");
+    assert!(!lead.contains("hx-target=\"closest tbody\""), "{lead}");
 
     // A team's admin is told why the team's Delete is off.
     let lc = Console::login(&s, "lead", "lead-password");
@@ -609,4 +661,78 @@ fn people_make_a_token() {
         Value::Null,
     );
     assert!(st == 403 || st == 404, "{st}");
+}
+
+/// Lane p (P10e): My account lists one's tokens as People does, a
+/// master's host tokens under it, and makes them in the same Make a
+/// token drawer (its tick offered where one may delete for good); a
+/// master with host tokens is deleted with them there too, asked first.
+#[test]
+fn account_tokens_as_on_people() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.add_user("lead", &[("hello", "admin")]);
+    s.add_user("reader", &[("hello", "read")]);
+    let lead_as = As::User("lead", "lead-password");
+    let ask = json!({"name": "lab-hosts", "kind": "master", "repos": ["hello"]});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", lead_as, ask);
+    assert_eq!(st, 201, "{v}");
+    host_token(&s, v["token"].as_str().unwrap(), "lab-01");
+    let ask = json!({"name": "ci", "role": "write", "repos": ["hello"]});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", lead_as, ask);
+    assert_eq!(st, 201, "{v}");
+    let m = token_ids(&s, "lab-hosts")[0];
+    let ci = token_ids(&s, "ci")[0];
+
+    let lc = Console::login(&s, "lead", "lead-password");
+    let page = lc.text("/account");
+    for want in [
+        "id=\"tokens\"",
+        "<table class=\"table who-tokens\">",
+        &format!("<tbody id=\"tok-{m}\">"),
+        "<td class=\"name\">lab-hosts <span class=\"pill\">Master</span></td>",
+        "Hands out tokens that read hello",
+        "<tr class=\"host\">",
+        "<td class=\"name\">lab-01</td>",
+        "Upload to hello",
+        &format!("hx-post=\"/c/tokens/{ci}/delete\" hx-target=\"closest tr\""),
+        "Delete the token ci? Programs that use it are refused from now on.",
+        "data-drawer=\"token-new\">Make a token</button>",
+        "<aside class=\"drawer\" id=\"token-new\"",
+        "hx-post=\"/c/tokens/make\"",
+        "<input type=\"radio\" name=\"kind\" value=\"master\">",
+        "value=\"true\" data-may> It may also delete for good",
+        "<label><input type=\"checkbox\" name=\"repos\" value=\"hello\"> hello</label>",
+        "It is listed under Tokens once this page is loaded again.",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    // 10b's form is gone; the list comes before the drawer.
+    assert!(!page.contains("hx-post=\"/c/tokens\""), "{page}");
+    assert!(
+        page.find("/c/tokens/").unwrap() < page.find("/c/tokens/make").unwrap(),
+        "{page}"
+    );
+    // Made from the drawer: shown once.
+    let made = lc.send("/c/tokens/make", &[("name", "laptop"), ("repos", "hello")]);
+    assert!(made.contains("Token made."), "{made}");
+    assert!(
+        lc.text("/account")
+            .contains("<td class=\"name\">laptop</td>")
+    );
+    // Who may delete nothing for good is not offered the tick.
+    let rd = Console::login(&s, "reader", "reader-password");
+    let page = rd.text("/account");
+    assert!(
+        page.contains("value=\"true\" disabled> It may also delete for good"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<p class=\"empty-hint\">No tokens.</p>"),
+        "{page}"
+    );
+
+    master_deleted(&lc, m, "lab-hosts", &["lab-01"]);
+    assert!(token_ids(&s, "lab-hosts").is_empty());
+    assert!(!lc.text("/account").contains("lab-01"));
 }

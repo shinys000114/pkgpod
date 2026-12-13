@@ -181,22 +181,30 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
     // Lane c (P10b): every kind of the viewer's tokens (token create's,
     // pkgpod login's, a master's, which stands for its hosts), in one
     // indexed read. Lane b (P10c): a master's host tokens end with it.
+    // Lane p (P10e): a host token that ends before its master is told
+    // of too: the host gets no new one until its command runs again.
     let soon = now + crate::ops::token_care::SOON_DAYS * 86400;
-    for (name, e, hosts) in ending(app, c.name(), now, soon) {
+    for (name, e, hosts, master) in ending(app, c.name(), now, soon) {
         let days = (e - now + 86399) / 86400;
-        let with = match hosts {
-            0 => String::new(),
-            1 => ", and its host token with it".into(),
-            n => format!(", and its {n} host tokens with it"),
+        let (s, at) = (if days == 1 { "" } else { "s" }, when(Some(e)));
+        let text = match master {
+            Some(m) => format!(
+                "the host token of {m} ends in {days} day{s} ({at}): run its command there \
+                 again, with {m}, for a new one"
+            ),
+            None => {
+                let with = match hosts {
+                    0 => String::new(),
+                    1 => ", and its host token with it".into(),
+                    n => format!(", and its {n} host tokens with it"),
+                };
+                format!("your token ends in {days} day{s} ({at}){with}")
+            }
         };
         out.push(Notice {
             level: "warn",
             subject: name,
-            text: format!(
-                "your token ends in {days} day{} ({}){with}",
-                if days == 1 { "" } else { "s" },
-                when(Some(e))
-            ),
+            text,
             href: "/account#tokens".into(),
             action: "Tokens",
             wide: false,
@@ -217,21 +225,26 @@ pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
 
 /// User `user`'s tokens (made by token create, pkgpod login, master)
 /// that end after `now` and by `until`: their names and ends, soonest
-/// first, each with how many host tokens end with it (a master's). One
-/// indexed read: [`attention()`] asks on every page.
-fn ending(app: &App, user: &str, now: i64, until: i64) -> Vec<(String, i64, i64)> {
+/// first, each with how many host tokens end with it (a master's).
+/// Lane p (P10e): and its host tokens that end before their master
+/// (one that ends with it is told of with it): the host's name, with
+/// its master's. One indexed read: [`attention()`] asks on every page.
+fn ending(app: &App, user: &str, now: i64, until: i64) -> Vec<(String, i64, i64, Option<String>)> {
     app.db
         .read(|c| {
             let mut st = c.prepare_cached(
-                "SELECT t.name, t.expires,
-                        (SELECT count(*) FROM tokens h WHERE h.parent = t.id)
+                "SELECT coalesce(t.host, t.name), t.expires,
+                        (SELECT count(*) FROM tokens h WHERE h.parent = t.id
+                           AND (h.expires IS NULL OR h.expires >= t.expires)), m.name
                  FROM tokens t JOIN users u ON u.id = t.user
-                 WHERE u.name = ?1 AND t.kind IN ('user', 'login', 'master')
-                   AND t.expires > ?2 AND t.expires <= ?3
-                 ORDER BY t.expires, t.name",
+                   LEFT JOIN tokens m ON m.id = t.parent
+                 WHERE u.name = ?1 AND t.expires > ?2 AND t.expires <= ?3
+                   AND (t.kind IN ('user', 'login', 'master')
+                        OR (t.kind = 'host' AND (m.expires IS NULL OR t.expires < m.expires)))
+                 ORDER BY t.expires, 1",
             )?;
             st.query_map(rusqlite::params![user, now, until], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -420,7 +433,9 @@ mod tests {
     }
 
     /// Lane b (P10c): a master token that ends soon names the host
-    /// tokens that end with it; a token of another kind, none.
+    /// tokens that end with it; a token of another kind, none. Lane p
+    /// (P10e): a host token that ends before its master is told of on
+    /// its own.
     #[test]
     fn an_ending_master_names_its_hosts() {
         use crate::auth::TokenKind;
@@ -443,6 +458,7 @@ mod tests {
         for h in ["build-01", "build-02"] {
             app.auth.host_token(&m, h, None).unwrap();
         }
+        app.auth.host_token(&m, "build-03", Some(2)).unwrap();
         app.auth
             .create_token_with(
                 "ann",
@@ -462,7 +478,7 @@ mod tests {
             .into_iter()
             .map(|n| (n.subject, n.text))
             .collect();
-        assert_eq!(mine.len(), 2, "{mine:?}");
+        assert_eq!(mine.len(), 3, "{mine:?}");
         let text = |name: &str| &mine.iter().find(|(s, _)| s == name).unwrap().1;
         assert!(
             text("apt-hosts").starts_with("your token ends in 3 days (")
@@ -470,6 +486,12 @@ mod tests {
             "{mine:?}"
         );
         assert!(text("laptop").ends_with(')'), "{mine:?}");
+        assert!(
+            text("build-03").starts_with("the host token of apt-hosts ends in 2 days (")
+                && text("build-03")
+                    .ends_with("): run its command there again, with apt-hosts, for a new one"),
+            "{mine:?}"
+        );
     }
 
     /// Lane b (P10c): server admins are told of the server admins who

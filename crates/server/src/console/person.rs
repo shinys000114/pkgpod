@@ -319,6 +319,18 @@ pub struct TokGroup {
     pub rows: Vec<TokRow>,
 }
 
+impl TokGroup {
+    /// Lane p (P10e): the master token whose delete takes host tokens
+    /// with it, asked first in the confirm panel: its id (its rows'
+    /// tbody is `tok-<id>`), else 0.
+    pub fn asked(&self) -> i64 {
+        match self.rows.first() {
+            Some(t) if t.master && t.hosts > 0 => t.id,
+            _ => 0,
+        }
+    }
+}
+
 fn tok_row(t: &TokenInfo, now: i64) -> TokRow {
     let (last, last_sub, pills) = token_seen(t, now);
     let reach = super::people::token_for_words(&t.repos);

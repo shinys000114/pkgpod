@@ -1,0 +1,14 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P10e): a person's tokens, each master token followed by its host tokens, in People's
+   drawer and on My account alike. A master with host tokens goes with them, asked first in the
+   confirm panel (answered in #tokens-result, its rows' tbody tok-<id> taken away when done);
+   another token, by its row's own question. #}
+{% if tokens.is_empty() %}<p class="empty-hint">No tokens.</p>{% else %}<table class="table who-tokens">
+  <thead><tr><th>Name</th><th>Can</th><th>Last used</th><th></th></tr></thead>
+  {% for g in tokens %}<tbody{% if g.asked() > 0 %} id="tok-{{ g.asked() }}"{% endif %}>{% for t in g.rows %}<tr{% if t.host %} class="host"{% endif %}>
+    <td class="name">{{ t.name }}{% if t.master %} <span class="pill">Master</span>{% endif %}</td>
+    <td>{{ t.can }}{% if t.destroy %} <span class="pill bad">Deletes for good</span>{% endif %}{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</td>
+    <td>{{ t.last }}{% for p in t.pills %}<span class="pill warn">{{ p }}</span>{% endfor %}{% if !t.last_sub.is_empty() %}<span class="sub">{{ t.last_sub }}</span>{% endif %}</td>
+    <td class="num">{% if t.master && t.hosts > 0 %}<button class="btn small" type="button" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="#tokens-result">Delete…</button>{% else %}<button class="btn small" type="button" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="{% if t.host %}Delete the host token of {{ t.name }}? That host is refused from now on; running the command there again, with its master token, gives it a new one.{% else %}Delete the token {{ t.name }}? Programs that use it are refused from now on.{% endif %}">Delete…</button>{% endif %}</td>
+  </tr>{% endfor %}</tbody>{% endfor %}
+</table>{% endif %}

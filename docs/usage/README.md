@@ -1837,7 +1837,8 @@ second and the menu a third that scrolls sideways. What needs you is what
 you may read: a mirror whose last sync failed, uploads held for
 review in a repository you administer, a repository you administer
 past 90% of its quota, your own tokens that end within a week (a
-master token with how many hosts' tokens end with it); for server
+master token with how many hosts' tokens end with it, and a host's
+token that ends before its master); for server
 admins also the server admins who sign in without a second step. For
 server admins, what is the server's is in a
 band under the top bar on every page: a disk at its warning threshold,

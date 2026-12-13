@@ -1852,11 +1852,17 @@ fn tokens_repo_admin_token_changes_its_user_s_repository() {
     let by_pw = admin_token_of(&s, "dev", "dev-password");
     let con = ConsoleUser::login(&s, "dev", "dev-password");
     let page = con.page("/account");
+    // Lane p (P10e): the Make a token drawer, as on People: Manage, of
+    // the repositories one manages, and no server admin's word.
     assert!(
-        page.contains(r#"<option value="admin">admin</option>"#),
+        page.contains(r#"<input type="radio" name="role" value="admin"><div><b>Manage</b>"#),
         "{page}"
     );
-    assert!(page.contains("you administer, and nothing more"), "{page}");
+    assert!(
+        page.contains("Also the settings and access of the repositories you manage.</span>"),
+        "{page}"
+    );
+    assert!(!page.contains("all a server admin does"), "{page}");
     let r = con.post("/c/tokens", &[("name", "web"), ("role", "admin")]);
     assert!(r.body.contains("Token made"), "{}", r.body);
     let at = r.body.find("pkgpod_").expect("a token");

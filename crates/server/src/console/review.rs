@@ -56,6 +56,18 @@ pub struct ReviewGroup {
     pub rows: Vec<ReviewRow>,
 }
 
+impl ReviewGroup {
+    /// Lane p (P10e): the master token whose delete takes host tokens
+    /// with it, asked first in the confirm panel: its id (its rows'
+    /// tbody is `tok-<id>`), else 0.
+    pub fn asked(&self) -> i64 {
+        match self.rows.first() {
+            Some(r) if r.kind == "token" && r.hosts > 0 => r.token,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "people_review.html")]
 pub(crate) struct ReviewPage {
@@ -330,7 +342,8 @@ fn csv_cell(v: &str) -> String {
 }
 
 /// The review's rows as CSV, every one (flagged or not), host tokens
-/// with their masters.
+/// with their masters. Lane p (P10e): where each reaches in the page's
+/// words ("every repository", a token's repositories), not `*`.
 pub(crate) async fn review_csv(State(app): St, v: Viewer, Query(q): Query<ReviewQ>) -> Response {
     let c = v.caller.clone();
     let repo = q.repo.trim().to_string();
@@ -345,7 +358,7 @@ pub(crate) async fn review_csv(State(app): St, v: Viewer, Query(q): Query<Review
         let line = [
             it.kind.to_string(),
             it.subject.clone(),
-            it.repo.clone().unwrap_or_default(),
+            r.at.clone(),
             it.role.clone().unwrap_or_default(),
             it.detail.clone(),
             it.last_used.map(|t| when(Some(t))).unwrap_or_default(),

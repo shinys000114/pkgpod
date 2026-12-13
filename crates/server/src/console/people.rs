@@ -1218,7 +1218,11 @@ mod tests {
             .create_token("lead", "mine", &[], Role::Read, None, TokenKind::User)
             .unwrap();
         let mine = format!("token:{}", mine.id);
-        assert!(rights_part_of(&app, &caller(&lead), "lead", &mine).is_ok());
+        let part = rights_part_of(&app, &caller(&lead), "lead", &mine).unwrap();
+        // A master's delete answers its confirm panel in #tokens-result,
+        // so a token's own drawer has one too.
+        let html = askama::Template::render(&part).unwrap();
+        assert_eq!(html.matches("id=\"tokens-result\"").count(), 1, "{html}");
         let theirs = format!("token:{}", theirs.id);
         for other in [
             "user:ops",

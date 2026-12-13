@@ -83,13 +83,25 @@ pub(crate) fn without(form: Vec<(String, String)>) -> Vec<(String, String)> {
 /// a 428's loss and a button labelled `label` that sends the form again
 /// with its id; any other, as an error beside the form.
 pub(crate) fn or_err(e: Error, path: &str, form: &[(String, String)], label: &str) -> Response {
-    panel(e, path, form, label, "")
+    panel(e, path, form, label, "", "")
+}
+
+/// Lane p (P10e): [`or_err`] whose modal is titled `title` (a master
+/// token's: "Delete apt-hosts and its 2 host tokens?").
+pub(crate) fn or_err_titled(
+    e: Error,
+    path: &str,
+    form: &[(String, String)],
+    label: &str,
+    title: &str,
+) -> Response {
+    panel(e, path, form, label, "", title)
 }
 
 /// [`or_err`] for a form of the page, `form_id`, whose button submits it
 /// again (a sparse form sends what was changed in it then).
 pub(crate) fn or_err_form(e: Error, form_id: &str, label: &str) -> Response {
-    panel(e, "", &[], label, form_id)
+    panel(e, "", &[], label, form_id, "")
 }
 
 /// Whether 428 `e` loses nothing for good: a quota that starts refusing
@@ -205,7 +217,14 @@ fn words(path: &str, label: &str) -> (String, String, String, Option<Instead>) {
     (title, never, typed, instead)
 }
 
-fn panel(e: Error, path: &str, form: &[(String, String)], label: &str, form_id: &str) -> Response {
+fn panel(
+    e: Error,
+    path: &str,
+    form: &[(String, String)],
+    label: &str,
+    form_id: &str,
+    titled: &str,
+) -> Response {
     let lossless = lossless(&e);
     let (said, loss, confirm) = match e {
         Error::ConfirmRequired {
@@ -239,6 +258,8 @@ fn panel(e: Error, path: &str, form: &[(String, String)], label: &str, form_id: 
         title = "Start refusing uploads?".into();
     } else if form_id == "set-form" {
         title = "Save these settings?".into();
+    } else if !titled.is_empty() {
+        title = titled.into();
     }
     let mut vals = Map::new();
     // The name typed comes from the modal's own box.

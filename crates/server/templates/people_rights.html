@@ -18,15 +18,7 @@
 </ul>{% endif %}
 <h3 class="sec">Tokens</h3>
 <div id="tokens-result"></div>
-{% if tokens.is_empty() %}<p class="empty-hint">No tokens.</p>{% else %}<table class="table who-tokens">
-  <thead><tr><th>Name</th><th>Can</th><th>Last used</th><th></th></tr></thead>
-  {% for g in tokens %}<tbody>{% for t in g.rows %}<tr{% if t.host %} class="host"{% endif %}>
-    <td class="name">{{ t.name }}{% if t.master %} <span class="pill">Master</span>{% endif %}</td>
-    <td>{{ t.can }}{% if t.destroy %} <span class="pill bad">Deletes for good</span>{% endif %}{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</td>
-    <td>{{ t.last }}{% for p in t.pills %}<span class="pill warn">{{ p }}</span>{% endfor %}{% if !t.last_sub.is_empty() %}<span class="sub">{{ t.last_sub }}</span>{% endif %}</td>
-    <td class="num"><button class="btn small" type="button" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest {% if t.master %}tbody{% else %}tr{% endif %}" hx-swap="outerHTML" hx-confirm="{% if t.master %}Delete {{ t.name }} and its {{ t.hosts }} host token{% if t.hosts != 1 %}s{% endif %}? Those hosts are refused from now on.{% else if t.host %}Delete the host token of {{ t.name }}? That host is refused from now on.{% else %}Delete the token {{ t.name }}? Programs that use it are refused from now on.{% endif %}">Delete…</button></td>
-  </tr>{% endfor %}</tbody>{% endfor %}
-</table>{% endif %}
+{% include "token_list.html" %}
 {% endif %}
 {% if kind == "user" && (!in_teams.is_empty() || !other_teams.is_empty()) %}<h3 class="sec">Teams</h3>
 <ul class="checks">
@@ -41,7 +33,8 @@
 <form class="bar" hx-post="/c/teams/{{ name|urlencode }}/members" hx-target="#who-result">{% if pick.is_empty() %}<input class="filter" name="user" placeholder="user name" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="User name">{% else %}<select class="filter" name="user" aria-label="Who">{% for u in pick %}<option>{{ u }}</option>{% endfor %}</select>{% endif %}<button class="btn small" type="submit">Add to {{ name }}</button></form>
 {% if admin %}<p><button class="btn small danger" type="button" hx-post="/c/teams/{{ name|urlencode }}/delete" hx-target="#who-result">Delete the team…</button></p>{% else %}<p class="off-row"><button class="btn small danger" type="button" disabled>Delete the team…</button><span class="why-off">Only server admins delete a team. You can take everyone out.</span></p>{% endif %}
 {% endif %}
-{% if kind == "token" %}<p><button class="btn small danger" type="button" hx-post="/c/tokens/{{ token_id }}/delete" hx-target="#who-result" hx-confirm="Delete the token {{ name }}? Programs that use it are refused from now on.">Delete the token…</button></p>{% endif %}
+{% if kind == "token" %}<p><button class="btn small danger" type="button" hx-post="/c/tokens/{{ token_id }}/delete" hx-target="#who-result" hx-confirm="Delete the token {{ name }}? Programs that use it are refused from now on.">Delete the token…</button></p>
+<div id="tokens-result"></div>{% endif %}
 <h3 class="sec">In each repository</h3>
 {% if rows.is_empty() %}<p class="empty-hint">No repositories{% if hidden %} you can read{% endif %} yet.</p>{% else %}
 <table class="table rights">
