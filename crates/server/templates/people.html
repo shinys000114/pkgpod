@@ -30,7 +30,7 @@
 {% if grantable.is_empty() %}<p class="empty-hint">Add a person or a team first.</p>{% else %}
 <form class="bar" hx-post="/c/r/*/grants" hx-target="#people-result">
   <select class="filter" name="subject" aria-label="Who">{% for g in grantable %}<option>{{ g }}</option>{% endfor %}</select>
-  <select class="filter" name="role" aria-label="Can"><option value="read">Read</option><option value="write">Upload</option><option value="admin">Manage</option></select>
+  <select class="filter" name="role" aria-label="Can"><option value="read">Read</option><option value="write">Upload</option><option value="admin-destroy">Manage</option><option value="admin-keep">Manage, not delete for good</option></select>
   <button class="btn" type="submit">Give on every repository</button>
 </form>{% endif %}
 {% endif %}

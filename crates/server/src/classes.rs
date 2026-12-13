@@ -362,6 +362,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/signin/{name}", Change),
     ("/c/signin/{name}/delete", Destroy),
     ("/c/signin/{name}/rules", Change),
+    // Lane c (P10e): a version of a file deleted.
+    ("/c/r/{repo}/history/delete", Destroy),
 ];
 
 /// What makes a repository's settings destroy.

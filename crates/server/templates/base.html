@@ -46,6 +46,7 @@
       <div class="hint">{{ s.user }}{% if s.admin %} · server admin{% endif %}</div>
       <a href="/account"{% if s.section == "account" %} aria-current="page"{% endif %}>My account</a>
       <a href="/account#tokens">My tokens</a>
+      {% if s.devices %}<a href="/device">Log in a device</a>{% endif %}
       {% if !s.sees_people() %}<a href="/people"{% if s.section == "people" %} aria-current="page"{% endif %}>My teams</a>{% endif %}
       <button type="button" class="item theme-switch" title="Light, dark, or as the system has it">Theme: system</button>
       <hr>

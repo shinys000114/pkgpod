@@ -30,6 +30,9 @@ pub struct TreeRow {
     pub class: &'static str,
     pub why: String,
     pub look: String,
+    /// Lane c (P10e): how many versions of the file its repository
+    /// keeps, where more than one (0: none listed).
+    pub versions: i64,
 }
 
 #[derive(Template)]
@@ -168,6 +171,7 @@ pub(crate) async fn tree_part(
                 class: "",
                 why: String::new(),
                 look: String::new(),
+                versions: 0,
                 name,
                 path: p,
             }
@@ -206,6 +210,21 @@ pub(crate) async fn tree_part(
             if let Some(w) = w {
                 (row.state, row.class, row.why, row.look) = w;
             }
+        }
+    }
+    // Lane c (P10e): the files whose versions a hosted files repository
+    // keeps, more than one: their list is a link away.
+    if let Some(r) = info
+        .clone()
+        .filter(|r| r.kind == Kind::Hosted && app.registry.tree(&r.format).plain)
+        .filter(|_| note.is_empty() && rows.iter().any(|x| !x.sha.is_empty()))
+    {
+        let dir = path.clone();
+        let counts = api::blocking(&app, move |app| Ok(app.engine.history_counts(&r, &dir)?))
+            .await
+            .unwrap_or_default();
+        for row in rows.iter_mut().filter(|x| !x.sha.is_empty()) {
+            row.versions = counts.get(&row.name).copied().unwrap_or(0);
         }
     }
     // What clients fetch the shown files at: the served tree (a files
@@ -269,6 +288,157 @@ pub(crate) async fn tree_part(
         }),
         can_share,
     })
+}
+
+/// Lane c (P10e): a version of a file as its list shows it.
+pub struct HistRow {
+    pub seq: i64,
+    pub name: String,
+    pub added: String,
+    pub size: String,
+    /// Its sha256's first characters.
+    pub sha: String,
+    /// The file there now (not deleted so).
+    pub current: bool,
+}
+
+/// Lane c (P10e): the versions a hosted files repository keeps of one
+/// of its files, newest first, as its API lists them; Delete… on each
+/// that is not the file now, for its admins.
+#[derive(Template)]
+#[template(path = "history.html")]
+pub(crate) struct HistoryPart {
+    pub(crate) repo: String,
+    pub(crate) path: String,
+    pub(crate) rows: Vec<HistRow>,
+    /// Why nothing is listed (no such file, no file named).
+    pub(crate) note: String,
+    /// What was just done (a version deleted), above the list.
+    pub(crate) said: String,
+    /// The viewer is the repository's admin: Delete… is theirs.
+    pub(crate) admin: bool,
+    /// Why Delete… is off for them (they may not delete for good
+    /// there); empty where it is on.
+    pub(crate) why_off: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HistQ {
+    #[serde(default)]
+    pub(crate) path: String,
+}
+
+/// Lane c (P10e): the versions of the file at `?path=`.
+pub(crate) async fn history_part(
+    State(app): St,
+    AnonOk(v): AnonOk,
+    Path(repo): Path<String>,
+    Query(q): Query<HistQ>,
+) -> Response {
+    history_view(&app, &v, &repo, &q.path, String::new()).await
+}
+
+/// The versions of file `path` of repository `repo` as `v` is shown
+/// them, `said` above them.
+async fn history_view(
+    app: &Arc<App>,
+    v: &Viewer,
+    repo: &str,
+    path: &str,
+    said: String,
+) -> Response {
+    let res = api::history::history(
+        State(app.clone()),
+        v.who(),
+        Path(repo.to_string()),
+        Query(api::history::HistoryQ {
+            path: path.to_string(),
+        }),
+    )
+    .await;
+    // A file that is not there is said in the card; no right to read
+    // the repository, in place of it.
+    let (t, note) = match json_of(res) {
+        Ok(t) => (t, String::new()),
+        Err(e) => match app.repo_for(&v.caller, repo, Role::Read) {
+            Ok(_) => (Value::Null, told(e)),
+            Err(_) => return v.part_err(e),
+        },
+    };
+    let rows = t["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| HistRow {
+            seq: x["seq"].as_i64().unwrap_or(0),
+            name: s(&x["name"]),
+            added: repos::when(x["added"].as_i64()),
+            size: x["size"]
+                .as_u64()
+                .map(crate::serving::human)
+                .unwrap_or_default(),
+            sha: s(&x["sha256"]).chars().take(16).collect(),
+            current: x["current"].as_bool().unwrap_or(false),
+        })
+        .collect();
+    let (c, name) = (v.caller.clone(), repo.to_string());
+    let (admin, may) = api::blocking(app, move |app| {
+        let admin = app.repo_for(&c, &name, Role::Admin).is_ok();
+        Ok((admin, admin && app.auth.may_destroy(&c, &name)))
+    })
+    .await
+    .unwrap_or((false, false));
+    render(&HistoryPart {
+        repo: repo.to_string(),
+        path: path.trim_matches('/').to_string(),
+        rows,
+        note,
+        said,
+        admin,
+        why_off: match admin && !may {
+            true => format!(
+                "Deleting a version deletes it for good, and what you are given on {repo} \
+                 does not let you delete for good."
+            ),
+            false => String::new(),
+        },
+    })
+}
+
+/// Lane c (P10e): Delete… of a version of a file that is not the file
+/// now, its repository's admins' who may delete for good there (as the
+/// API's): what it loses asked first; then the list again.
+pub(crate) async fn history_delete_c(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let path = form_get(&form, "path").trim_matches('/').to_string();
+    let version = form_get(&form, "version").trim().to_string();
+    let q = api::history::DeleteQ {
+        path: path.clone(),
+        version: version.clone(),
+        confirm: super::confirm::id_of(&form),
+    };
+    let at = format!(
+        "/c/r/{}/history/delete",
+        crate::serving::percent_encode(&repo)
+    );
+    let res =
+        api::history::history_delete(State(app.clone()), v.who(), Path(repo.clone()), Query(q));
+    match res.await {
+        Ok(_) => {
+            let text = format!("Deleted version {version} of {path}.");
+            let mut r = history_view(&app, &v, &repo, &path, text.clone()).await;
+            let h = r.headers_mut();
+            h.insert("HX-Retarget", HeaderValue::from_static("#hist"));
+            h.insert("HX-Reswap", HeaderValue::from_static("outerHTML"));
+            triggered(&mut r, json!({ "pkgpod-toast": text }));
+            r
+        }
+        Err(e) => super::confirm::or_err(e, &at, &form, "Delete this version"),
+    }
 }
 
 /// A withheld file's state as Browse says it: its words, class, why,

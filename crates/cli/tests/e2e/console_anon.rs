@@ -115,6 +115,8 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/admin/server/signin/two-factor", Login),
     ("/admin/server/signin/idle", Login),
     ("/admin/server/signin/rules", Login),
+    // Lane c (P10e): the versions of a file, read as its tree is.
+    ("/r/{repo}/history", Open),
 ];
 
 /// The console's GET routes as its router names them, and how many

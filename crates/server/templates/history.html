@@ -1,0 +1,23 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane c (P10e): the versions of a file, newest first; Delete… on each that is not the file now. #}
+<div class="plan hist" id="hist">
+<h3 class="hist-h">Versions of {{ path }}</h3>
+{% if !said.is_empty() %}<div class="plan done"><p class="mono-wrap">{{ said }}</p></div>{% endif %}
+{% if !note.is_empty() %}<p class="error">{{ note }}</p>{% else if rows.is_empty() %}<p class="empty-hint">No versions of it are kept.</p>{% else %}
+<table class="table hist-t">
+  <thead><tr><th class="num">Version</th><th>Name</th><th class="hide-s">Added</th><th class="num">Size</th><th class="hide-s">sha256</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}<tr>
+    <td class="num">{{ r.seq }}</td>
+    <td class="nm">{{ r.name }}</td>
+    <td class="hide-s">{{ r.added }}</td>
+    <td class="num">{{ r.size }}</td>
+    <td class="mono kind hide-s">{{ r.sha }}</td>
+    <td class="acts">{% if r.current %}<span class="state ok">Current</span>{% else if admin %}{% if why_off.is_empty() %}<form class="inline" hx-post="/c/r/{{ repo }}/history/delete" hx-target="#hist-result"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="version" value="{{ r.seq }}"><button class="btn small danger" type="submit" title="Delete version {{ r.seq }} of {{ path }}: what it deletes is shown first">Delete…</button></form>{% else %}<button class="btn small danger" type="button" disabled>Delete…</button>{% endif %}{% endif %}</td>
+  </tr>{% endfor %}
+  </tbody>
+</table>
+{% if admin && !why_off.is_empty() %}<p class="why-off">{{ why_off }}</p>{% endif %}
+{% endif %}
+<div id="hist-result" class="results"></div>
+</div>

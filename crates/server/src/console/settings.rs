@@ -628,10 +628,11 @@ pub struct Granted {
 
 impl Granted {
     /// It gives `role`, as a choice of [`role_choices`] says it
-    /// (`admin-keep`: admin, not deleting for good).
+    /// (`admin-destroy`: admin, deleting for good; `admin-keep`: admin,
+    /// not).
     pub fn is(&self, role: &str) -> bool {
         match role {
-            "admin" => self.role == "admin" && self.destroy,
+            "admin-destroy" => self.role == "admin" && self.destroy,
             "admin-keep" => self.role == "admin" && !self.destroy,
             r => self.role == r,
         }
@@ -666,7 +667,7 @@ pub(crate) fn role_choices(may_destroy: bool) -> Vec<RoleChoice> {
             off: "",
         },
         RoleChoice {
-            value: "admin",
+            value: "admin-destroy",
             words: "Can manage",
             about: "Also its settings and who can use it, and what cannot be undone: deleting \
                     versions of files and held uploads, keeping fewer versions.",
@@ -1622,15 +1623,16 @@ pub(crate) async fn grant(
     Path(repo): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    // Lane d (P10b): as its maker may, unless the form says. Lane c
-    // (P10c): Give access's "Can manage" deletes for good (refused to
-    // one who may not), "Can manage, not delete for good" (admin-keep)
-    // does not.
+    // Lane c (P10c): Give access's "Can manage" (admin-destroy) deletes
+    // for good (refused to one who may not), "Can manage, not delete for
+    // good" (admin-keep) does not. Lane c (P10e): an admin grant whose
+    // form says neither does not delete for good.
     let (role, destroy) = match (form_get(&form, "role"), form_get(&form, "destroy")) {
+        ("admin-destroy", _) => ("admin", Some(true)),
         ("admin-keep", _) => ("admin", Some(false)),
         (r, "false") => (r, Some(false)),
         (r, "true") => (r, Some(true)),
-        ("admin", _) => ("admin", Some(true)),
+        ("admin", _) => ("admin", Some(false)),
         (r, _) => (r, None),
     };
     let req = api::GrantReq {

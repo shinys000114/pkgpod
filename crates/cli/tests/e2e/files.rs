@@ -2152,3 +2152,88 @@ fn meta_conditional_uploads_store_only_as_asked() {
         .unwrap_err();
     assert!(e.contains("exit status: 2"), "{e}");
 }
+
+// Lane c (P10e).
+/// Browse links a file's versions where more than one is kept: their
+/// list marks the current one, and the repository's admins who may
+/// delete for good delete another there, asked first. A writer is shown
+/// no Delete… and refused it; an admin who may not delete for good sees
+/// it off and why, and is refused it; the current one is not deleted so.
+#[test]
+fn console_file_versions_listed_and_one_deleted() {
+    let s = Server::start();
+    s.add_repo("storage files file_history=m/=0");
+    for body in ["one", "two", "three"] {
+        s.upload_text("storage", "m/a.txt", body);
+    }
+    s.add_user("writer", &[("storage", "write")]);
+    s.add_user("lead", &[]);
+    s.pkgpod("grant set storage user:lead admin --no-destroy");
+    let seqs = || -> Vec<i64> {
+        let h = s.json(&["history", "storage", "m/a.txt"]);
+        let v = h["versions"].as_array().unwrap().iter();
+        v.map(|v| v["seq"].as_i64().unwrap()).collect()
+    };
+    let boss = Console::admin(&s, "boss");
+    let tree = boss.text("/r/storage/tree?path=m");
+    assert!(
+        tree.contains("hx-get=\"/r/storage/history?path=m") && tree.contains("Versions (3)"),
+        "{tree}"
+    );
+    let list = boss.text("/r/storage/history?path=m/a.txt");
+    assert!(list.contains("Versions of m/a.txt"), "{list}");
+    assert_eq!(
+        list.matches("<span class=\"state ok\">Current</span>")
+            .count(),
+        1
+    );
+    assert_eq!(list.matches(">Delete…</button>").count(), 2, "{list}");
+
+    let writer = Console::login(&s, "writer", "writer-password");
+    let mine = writer.text("/r/storage/history?path=m/a.txt");
+    assert!(
+        mine.contains("Versions of m/a.txt") && !mine.contains("Delete…"),
+        "{mine}"
+    );
+    let one = [("path", "m/a.txt"), ("version", "1")];
+    let said = writer.send_confirmed("/c/r/storage/history/delete", &one);
+    assert!(said.contains("class=\"error\""), "{said}");
+
+    let lead = Console::login(&s, "lead", "lead-password");
+    let mine = lead.text("/r/storage/history?path=m/a.txt");
+    assert!(
+        mine.contains(
+            "<button class=\"btn small danger\" type=\"button\" disabled>Delete…</button>"
+        ) && mine.contains("does not let you delete for good"),
+        "{mine}"
+    );
+    let said = lead.send_confirmed("/c/r/storage/history/delete", &one);
+    assert!(said.contains("Not done"), "{said}");
+    assert_eq!(seqs(), [3, 2, 1]);
+
+    // Asked first: what it deletes, nothing gone yet; then deleted, the
+    // list shown again in its place.
+    let said = boss.send("/c/r/storage/history/delete", &one);
+    let id = console_confirm_id(&said).unwrap_or_else(|| panic!("{said}"));
+    assert!(said.contains("Delete this version?"), "{said}");
+    assert_eq!(seqs(), [3, 2, 1]);
+    let r = boss
+        .post("/c/r/storage/history/delete")
+        .form(&[("path", "m/a.txt"), ("version", "1"), ("confirm_id", &id)])
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-retarget"], "#hist");
+    // Toasted at once (pkgpod-made waits for a redirect's next page).
+    let raised = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    assert!(raised.contains("\"pkgpod-toast\""), "{raised}");
+    let said = r.text().unwrap();
+    assert!(said.contains("Deleted version 1 of m/a.txt."), "{said}");
+    assert_eq!(said.matches(">Delete…</button>").count(), 1, "{said}");
+    assert_eq!(seqs(), [3, 2]);
+    let said = boss.send_confirmed(
+        "/c/r/storage/history/delete",
+        &[("path", "m/a.txt"), ("version", "3")],
+    );
+    assert!(said.contains("class=\"error\""), "{said}");
+    assert_eq!(seqs(), [3, 2]);
+}

@@ -79,12 +79,7 @@ async fn server_jobs_of(
         .collect();
     let opt = |s: &Option<String>| s.as_deref().unwrap_or("").trim().to_string();
     let (repo, kind, state) = (opt(&f.repo), opt(&f.kind), opt(&f.state));
-    let query = [("repo", &repo), ("kind", &kind), ("state", &state)]
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| format!("{k}={}", crate::serving::percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let query = query_of(&[("repo", &repo), ("kind", &kind), ("state", &state)]);
     Ok(render(&ServerJobsPage {
         s: v.shell("server").await,
         tab: "jobs",
@@ -103,4 +98,32 @@ async fn server_jobs_of(
         query,
         jobs_days: crate::jobs::jobs_days(&app),
     }))
+}
+
+/// Lane c (P10e): `pairs` (a name, a value) as a query, those with a
+/// value: each value percent-encoded, `+` too (a query reads one as a
+/// space).
+pub(crate) fn query_of(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| {
+            let v = crate::serving::percent_encode(v).replace('+', "%2B");
+            format!("{k}={v}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// What a filter's query says is read back as it was: spaces, `/`, `&`
+/// and `+` too.
+#[test]
+fn queries_read_back_as_they_were() {
+    for v in ["a b", "acme/web", "a&b=c", "c++ 1.0+build", "100%"] {
+        let q = query_of(&[("repo", v), ("kind", ""), ("q", "x")]);
+        let uri: axum::http::Uri = format!("/admin/server/jobs?{q}").parse().unwrap();
+        let Query(got) = Query::<HashMap<String, String>>::try_from_uri(&uri).unwrap();
+        assert_eq!(got.get("repo").map(String::as_str), Some(v), "{q}");
+        assert_eq!(got.len(), 2, "{q}");
+    }
 }

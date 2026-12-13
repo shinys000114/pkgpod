@@ -356,6 +356,10 @@ pub fn router() -> Router<Arc<App>> {
             post(server_signin::signin_remove),
         )
         .route("/c/signin/{name}/rules", post(server_signin::rules_change))
+        // Lane c (P10e): the versions of a file of a hosted files
+        // repository, and one of them deleted.
+        .route("/r/{repo}/history", get(tree::history_part))
+        .route("/c/r/{repo}/history/delete", post(tree::history_delete_c))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -413,7 +417,7 @@ pub struct Viewer {
     app: Arc<App>,
     /// What needs the viewer ([`attention()`]), read once, when a page's
     /// frame is first drawn (never for a part, a poll or a change).
-    attn: std::sync::OnceLock<(Vec<Notice>, bool)>,
+    attn: std::sync::OnceLock<(Vec<Notice>, bool, bool)>,
 }
 
 /// What the page frame shows.
@@ -438,6 +442,9 @@ pub struct Shell {
     pub guest: bool,
     /// Where Log in goes: the login page, and back to this page after.
     pub login: String,
+    /// Lane c (P10e): device logins are on and the console's address
+    /// set: the menu has Log in a device (`/device` answers).
+    pub devices: bool,
 }
 
 impl Shell {
@@ -454,6 +461,7 @@ impl Shell {
             team_admin: false,
             guest: false,
             login: "/login".into(),
+            devices: false,
         }
     }
 
@@ -550,6 +558,8 @@ pub(crate) const ANON_OK: &[&str] = &[
     "/r/{repo}/p/{*name}",
     "/search",
     "/search/rows",
+    // Lane c (P10e): the versions of a file, read as its tree is.
+    "/r/{repo}/history",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];
@@ -708,7 +718,7 @@ impl Viewer {
                 ..self.s.clone()
             };
         }
-        let (attention, team_admin) = match self.attn.get() {
+        let (attention, team_admin, devices) = match self.attn.get() {
             Some(a) => a.clone(),
             None => {
                 let (app, c) = (self.app.clone(), self.caller.clone());
@@ -717,7 +727,8 @@ impl Viewer {
                         && c.user
                             .as_ref()
                             .is_some_and(|u| app.auth.is_team_admin(u.id));
-                    (attention(&app, &c), team_admin)
+                    let devices = api::device::device_page(&app).is_ok();
+                    (attention(&app, &c), team_admin, devices)
                 })
                 .await;
                 self.attn.get_or_init(|| read.unwrap_or_default()).clone()
@@ -727,6 +738,7 @@ impl Viewer {
             section,
             attention,
             team_admin,
+            devices,
             ..self.s.clone()
         }
     }

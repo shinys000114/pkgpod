@@ -71,13 +71,11 @@ async fn server_logs_of(
             message: e.message.clone(),
         })
         .collect();
-    let mut query = vec![format!("level={level}")];
-    if !text.is_empty() {
-        query.push(format!("q={}", crate::serving::percent_encode(&text)));
-    }
-    if follow {
-        query.push("follow=1".into());
-    }
+    let query = super::server_jobs::query_of(&[
+        ("level", &level),
+        ("q", &text),
+        ("follow", if follow { "1" } else { "" }),
+    ]);
     Ok(render(&ServerLogsPage {
         s: v.shell("server").await,
         tab: "logs",
@@ -88,7 +86,7 @@ async fn server_logs_of(
         level,
         q: text,
         follow,
-        query: query.join("&"),
+        query,
         started: when(Some(r.started / 1000)),
         dropped: r.oldest > 1,
     }))

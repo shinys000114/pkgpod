@@ -286,6 +286,12 @@ fn console_changes_need_their_rights() {
         let d = sha2::Sha256::digest(b"p one");
         d.iter().map(|b| format!("{b:02x}")).collect()
     };
+    // Lane c (P10e): a version of a file to delete (before the webhook
+    // that would be told of it).
+    s.add_repo("fh files file_history=m/=0");
+    for body in ["one", "two"] {
+        s.upload_text("fh", "m/a.txt", body);
+    }
     // A name to claim (npm's names are keys), a hook nobody runs.
     s.add_repo("np npm");
     // P9d lane c: a repository token and a share link to revoke.
@@ -651,6 +657,14 @@ fn console_changes_need_their_rights() {
         // e2e signin_more.rs links one).
         ch(Anyone, "/c/me/directory/:name=nodir", "no directory nodir")
             .form("user=boss password=made-up"),
+        // Lane c (P10e): a version of a file deleted, by the
+        // repository's admins who may delete for good.
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=fh/history/delete",
+            "Deleted version 1 of m/a.txt.",
+        )
+        .form("path=m/a.txt version=1"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a
@@ -781,6 +795,11 @@ fn console_links_lead_to_pages_there() {
     crate::held::hold_uploads(&s, "hd");
     s.upload_text("hd", "h/1/h.txt", "h one");
     s.pkgpod("repo scan fl --wait");
+    // Lane c (P10e): a file with versions, their list linked from Browse.
+    s.add_repo("fv files file_history=m/=0");
+    for body in ["one", "two"] {
+        s.upload_text("fv", "m/a.txt", body);
+    }
     s.add_user("reader", &[("*", "read")]);
     let boss = Console::admin(&s, "boss");
     let reader = Console::login(&s, "reader", "reader-password");
@@ -3347,4 +3366,27 @@ pub(crate) fn usage_counted(c: &Console, path: &str) -> String {
         usage = c.text("/admin/usage?poll=1");
     }
     usage
+}
+
+// Lane c (P10e).
+/// The menu has Log in a device where `/device` answers: device login
+/// on and the console's address set.
+#[test]
+fn console_menu_logs_in_a_device_where_device_login_is_on() {
+    let s = Server::start();
+    s.add_user("reader", &[("*", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let reader = Console::login(&s, "reader", "reader-password");
+    let link = "<a href=\"/device\">Log in a device</a>";
+    let device = |c: &Console| c.get("/device").send().unwrap().status().as_u16();
+    assert!(!boss.text("/account").contains(link));
+    assert_eq!(device(&boss), 403);
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    assert!(!boss.text("/account").contains(link));
+    s.pkgpod("settings --device-login true");
+    for c in [&boss, &reader] {
+        let page = c.text("/");
+        assert!(page.contains(link), "{page}");
+        assert_eq!(device(c), 200);
+    }
 }

@@ -663,10 +663,12 @@ fn console_grant_manage_not_delete_for_good() {
     s.add_user("dev", &[]);
     s.add_user("keep", &[]);
     s.add_user("lead", &[]);
+    s.add_user("ann", &[]);
     s.pkgpod("grant set web user:lead admin --no-destroy");
     let boss = Console::admin(&s, "boss");
     let page = boss.text("/r/web/access");
     assert!(page.contains("value=\"admin-keep\""), "{page}");
+    assert!(page.contains("value=\"admin-destroy\""), "{page}");
     assert!(page.contains("Can manage, not delete for good"), "{page}");
     let (t, _, said) = sent(
         &boss,
@@ -743,9 +745,41 @@ fn console_grant_manage_not_delete_for_good() {
     let (_, _, said) = sent(
         &lead,
         "/c/r/web/grants",
-        &[("subject", "user:keep"), ("role", "admin")],
+        &[("subject", "user:keep"), ("role", "admin-destroy")],
     );
     assert!(said.contains("class=\"error\""), "{said}");
+    let (_, _, said) = sent(
+        &lead,
+        "/c/r/web/grants",
+        &[
+            ("subject", "user:keep"),
+            ("role", "admin"),
+            ("destroy", "true"),
+        ],
+    );
+    assert!(said.contains("class=\"error\""), "{said}");
+    // Lane c (P10e): an admin grant whose form does not say it deletes
+    // for good does not, and is theirs to give.
+    let (t, _, _) = sent(
+        &lead,
+        "/c/r/web/grants",
+        &[("subject", "user:ann"), ("role", "admin")],
+    );
+    assert!(
+        t.contains("ann can manage it, not delete for good, now."),
+        "{t}"
+    );
+    let list = s.json(&["grant", "list", "web"]);
+    let ann = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["subject"] == "user:ann");
+    assert_eq!(
+        ann.map(|g| (g["role"].clone(), g["destroy"].clone())),
+        Some((serde_json::json!("admin"), serde_json::json!(false))),
+        "{list}"
+    );
     // Keeping fewer versions deletes for good: not saved, saying why.
     s.pkgpod("repo set web keep_versions=10 keep_days=0");
     for n in ["a", "b", "c"] {

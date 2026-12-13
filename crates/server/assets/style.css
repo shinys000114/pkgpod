@@ -1575,3 +1575,8 @@ progress.usebar.bad { accent-color: var(--bad); }
 /* == lane x (P10d): a current step asked in the drawer of Set up == */
 #d-totp .key-way { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 4px; align-items: flex-start; }
 #d-totp .acct-step { margin-top: 10px; }
+/* == lane c (P10e): a file's versions, listed from Browse == */
+.plan.hist { border-left-color: var(--line); }
+.plan.hist .hist-h { margin: 0 0 .5rem; font-size: 15px; overflow-wrap: anywhere; }
+.plan.hist form.inline { margin-top: 0; }
+.plan.hist .table { margin: 0; }
