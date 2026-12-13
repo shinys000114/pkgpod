@@ -287,7 +287,6 @@ pub fn router() -> Router<Arc<App>> {
         .route("/login/second/key", post(second_key))
         // Lane b (P10b): signing in through a sign-in integration, and
         // My account's linked accounts.
-        .route("/login/sso", get(sso::sso_links))
         .route("/login/sso/{name}", get(sso::sso_start))
         .route("/login/sso/{name}/callback", get(sso::sso_callback))
         .route("/account/linked", get(sso::linked_part))

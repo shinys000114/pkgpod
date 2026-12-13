@@ -247,9 +247,6 @@ pub(crate) async fn second(
     h: HeaderMap,
     req: Request,
 ) -> Response {
-    let Some((sid, u, csrf, state)) = session_of(&app, &h).await else {
-        return to_login("");
-    };
     let form = |st: StatusCode, _: &str| {
         let mut r = msg(false, "The form could not be read; try again.");
         *r.status_mut() = st;
@@ -264,6 +261,11 @@ pub(crate) async fn second(
         Err(e) => return e.into_response(),
     };
     let next = next_of(&f.next);
+    // Lane a (P10e): a step whose session is gone (its five minutes
+    // over) logs in again, where the person was going kept.
+    let Some((sid, u, csrf, state)) = session_of(&app, &h).await else {
+        return to_login(&next);
+    };
     let again = |e: String| page_for(&app, (&sid, &u, &csrf, state), &next, Some(e));
     if f.csrf != csrf {
         return again("The form expired; try again.".into()).await;

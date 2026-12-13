@@ -94,10 +94,8 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/r/{repo}/held/{id}", Login),
     // Lane a (P10b): the second step of signing in, a session's.
     ("/login/second", Login),
-    // Lane b (P10b): signing in through a sign-in integration (the
-    // login page's links to it are anyone's), My account's linked
-    // accounts.
-    ("/login/sso", Free),
+    // Lane b (P10b): signing in through a sign-in integration, My
+    // account's linked accounts.
     ("/login/sso/{name}", NoSignin),
     ("/login/sso/{name}/callback", NoSignin),
     ("/account/linked", Login),

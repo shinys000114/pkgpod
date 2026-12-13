@@ -331,6 +331,15 @@ fn two_step_an_app_set_up_then_asked_at_the_console() {
     // A next that leads elsewhere is not followed.
     let (_, to, _) = Signing::start(&s, "dev", "dev-password", "//elsewhere.example");
     assert_eq!(to, "/login/second");
+    // Lane a (P10e): a code sent once the step's session is gone goes
+    // back to log in, where the person was going kept.
+    let r = client()
+        .post(format!("{}/login/second", s.api))
+        .form(&[("csrf", "x"), ("code", "123456"), ("next", "/account")])
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 303);
+    assert_eq!(r.headers()["location"], "/login?next=%2Faccount");
 }
 
 /// The API's login (what the CLI sends): the code asked for, then

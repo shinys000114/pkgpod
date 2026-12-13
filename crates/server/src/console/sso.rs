@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Signing in through a sign-in integration (lane b, P10b): the login
-//! page's "Continue with" links, the way to the provider and back, and
-//! My account's linked accounts.
+//! Signing in through a sign-in integration (lane b, P10b): what the
+//! login page offers ([`login_ways`]; lane a, P10e: drawn by the page
+//! itself, plain links that need no script), the way to the provider
+//! and back, and My account's linked accounts.
 //!
 //! `GET /login/sso/<name>` keeps a flow (`login_flows`, 10 minutes)
 //! and sends the browser to the provider, which sends it back to
@@ -155,8 +156,9 @@ fn signed_in(app: &App, h: &HeaderMap) -> Option<User> {
     app.auth.session(&sid).map(|(u, _)| u)
 }
 
-/// The integrations offered at the login page: enabled, of a provider,
-/// when `console_url` is set.
+/// The integrations of a provider My account offers to link an account
+/// at: enabled, when `console_url` is set (as [`login_ways`] offers
+/// them at the login page).
 fn offered(app: &App) -> Result<Vec<Integration>> {
     if crate::ops::cli_dl::console_url(app).is_none() {
         return Ok(Vec::new());
@@ -198,29 +200,6 @@ pub(crate) struct StartQ {
     /// A signed-in user's linking of an account there.
     #[serde(default)]
     link: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "sso_links.html")]
-struct SsoLinks {
-    names: Vec<String>,
-    /// Where to go once signed in ([`local_path`]); empty: home.
-    next: String,
-}
-
-/// The login page's "Continue with" links (the page loads them).
-pub(crate) async fn sso_links(State(app): St, Query(q): Query<StartQ>) -> Response {
-    let list = match api::blocking(&app, offered).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!("sign-in integrations: {e}");
-            Vec::new()
-        }
-    };
-    render(&SsoLinks {
-        names: list.into_iter().map(|i| i.name).collect(),
-        next: local_path(&q.next).unwrap_or_default(),
-    })
 }
 
 /// Begins a sign-in through integration `name` (or, `?link=1`, a

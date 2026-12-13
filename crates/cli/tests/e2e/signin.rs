@@ -417,16 +417,24 @@ fn signin_through_an_integration_at_the_console() {
         login.contains("<a class=\"btn\" href=\"/login/sso/corp\">Continue with corp</a>"),
         "{login}"
     );
+    // Lane a (P10e): where the person was going goes along; the page
+    // loads no part for them.
     let r = browser()
-        .get(format!("{}/login/sso?next=/account", s.api))
+        .get(format!("{}/login?next=/account", s.api))
         .send()
         .unwrap();
     let links = r.text().unwrap();
     assert!(
         links.contains("href=\"/login/sso/corp?next=/account\"")
-            && links.contains("Continue with corp"),
+            && links.contains("Continue with corp")
+            && !links.contains("hx-get"),
         "{links}"
     );
+    let r = browser()
+        .get(format!("{}/login/sso", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404, "the part is gone");
 
     // No account linked: said what to do.
     let (st, page, _) = sign_in(&s, &idp, ann.clone());
@@ -640,12 +648,12 @@ fn signin_through_an_integration_at_the_console() {
     s.cli(&["signin", "set", "corp", "--enabled", "false"])
         .unwrap();
     let links = browser()
-        .get(format!("{}/login/sso", s.api))
+        .get(format!("{}/login", s.api))
         .send()
         .unwrap()
         .text()
         .unwrap();
-    assert!(!links.contains("corp"), "{links}");
+    assert!(!links.contains("/login/sso/corp"), "{links}");
     let r = browser()
         .get(format!("{}/login/sso/corp", s.api))
         .send()
