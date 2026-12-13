@@ -705,6 +705,17 @@ fn people_make_a_token() {
 
     // lead's token that manages hello alone and may delete there.
     let lc = Console::login(&s, "lead", "lead-password");
+    // Lane p (P10e): the tick with another role (sent without the
+    // drawer's script) is refused, not dropped.
+    let form = [
+        ("name", "nope"),
+        ("role", "write"),
+        ("destroy", "true"),
+        ("repos", "hello"),
+    ];
+    let said = lc.send("/c/tokens/make", &form);
+    assert!(said.contains("destroy needs an admin token"), "{said}");
+    assert!(token_ids(&s, "nope").is_empty());
     assert!(lc.text("/people").contains("value=\"true\" data-may>"));
     let form = [
         ("name", "prune"),

@@ -180,8 +180,15 @@ fn tokens_destroy_is_asked_for_and_kept() {
     // The admin's token, made without it, makes none with it (the
     // harness gives login tokens destroy: taken back here).
     sql(&s, "UPDATE tokens SET destroy = 0 WHERE kind = 'login'");
-    let e = s.try_pkgpod("token create d --destroy").unwrap_err();
+    let e = s
+        .try_pkgpod("token create d --admin --destroy")
+        .unwrap_err();
     assert!(e.contains("pkgpod login --admin --destroy"), "{e}");
+    // Lane p (P10e): destroy goes with --admin, as the server asks.
+    let e = s
+        .try_pkgpod("token create d --write --destroy")
+        .unwrap_err();
+    assert!(e.contains("--admin"), "{e}");
     // dev logs in with it (elsewhere: the admin's login stays).
     let cfg = s.dir.path().join("dev-cfg");
     let dev_cli = |args: &[&str], stdin: &str| {
@@ -209,7 +216,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
         "dev-password\n",
     );
     assert!(out.contains("(may destroy)"), "{out}");
-    let d = dev_cli(&["token", "create", "d", "--destroy", "--write"], "");
+    let d = dev_cli(&["token", "create", "d", "--destroy", "--admin"], "");
     let plain = dev_cli(&["token", "create", "plain", "--write"], "");
     let (d, plain) = (d.trim().to_string(), plain.trim().to_string());
     let all: Value = serde_json::from_str(&dev_cli(&["--json", "token", "list"], "")).unwrap();
@@ -219,8 +226,21 @@ fn tokens_destroy_is_asked_for_and_kept() {
     };
     assert_eq!((of("d"), of("plain")), (json!(true), json!(false)));
     let shown = dev_cli(&["token", "list"], "");
-    assert!(shown.contains("write+destroy"), "{shown}");
-    let ask = json!({"name": "more", "destroy": true});
+    assert!(shown.contains("admin+destroy"), "{shown}");
+    // Lane p (P10e): of another role, destroy is refused plainly.
+    for role in ["read", "write"] {
+        let ask = json!({"name": "more", "role": role, "destroy": true});
+        let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", As::Token(&d), ask);
+        assert_eq!((st, &v["field"]), (400, &json!("destroy")), "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("destroy needs an admin token"),
+            "{v}"
+        );
+    }
+    let ask = json!({"name": "more", "role": "admin", "destroy": true});
     let (st, v, _) = call(
         &s,
         Method::POST,
@@ -242,12 +262,13 @@ fn tokens_destroy_is_asked_for_and_kept() {
     // A login token that may destroy lasts a day, by both ways of
     // logging in.
     let now = pkgpod_base_now();
-    let login = json!({"name": "cli", "login": true, "destroy": true});
+    let login = json!({"name": "cli", "login": true, "role": "admin", "destroy": true});
     let (st, v) = as_dev(&s, Method::POST, "/api/v1/tokens", login);
     assert_eq!((st, &v["info"]["kind"]), (201, &json!("login")), "{v}");
     let ends = v["info"]["expires"].as_i64().unwrap();
     assert!((now + 86_000..=now + 86_500).contains(&ends), "{v}");
-    let two = json!({"name": "cli", "login": true, "destroy": true, "expires_days": 2});
+    let two = json!({"name": "cli", "login": true, "role": "admin", "destroy": true,
+                     "expires_days": 2});
     assert_eq!(as_dev(&s, Method::POST, "/api/v1/tokens", two).0, 400);
     // Lane s (P10c): with admin only, as only an admin's token destroys;
     // the CLI asks for --admin too.
@@ -300,7 +321,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
         .iter()
         .find(|t| t["kind"] == "trust");
     assert_eq!(t.unwrap()["destroy"], false, "{list}");
-    let ask = json!({"name": "x", "destroy": true});
+    let ask = json!({"name": "x", "role": "admin", "destroy": true});
     let (st, _, _) = call(&s, Method::POST, "/api/v1/tokens", As::Token(&trust), ask);
     assert_eq!(st, 403);
 }
@@ -383,7 +404,7 @@ fn tokens_ending_are_told() {
         "{err}"
     );
     // Made for a day: not.
-    let short = json!({"name": "rm", "login": true, "destroy": true});
+    let short = json!({"name": "rm", "login": true, "role": "admin", "destroy": true});
     let (_, v) = as_dev(&s, Method::POST, "/api/v1/tokens", short);
     let rm = v["token"].as_str().unwrap().to_string();
     let o = s

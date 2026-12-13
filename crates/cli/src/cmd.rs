@@ -387,10 +387,11 @@ pub enum TokenCmd {
         /// nothing else, of role read.
         #[arg(long, conflicts_with_all = ["write", "admin"])]
         master: bool,
-        /// It may do what cannot be undone (delete a repository or a
-        /// file's version, keep fewer versions), as you may. Only a
-        /// token with it makes one with it.
-        #[arg(long, conflicts_with = "master")]
+        /// With --admin: it may do what cannot be undone (delete a
+        /// repository or a file's version, keep fewer versions), as you
+        /// may. Only a token with it makes one with it.
+        // Lane p (P10e): with --admin, as the server asks.
+        #[arg(long, conflicts_with = "master", requires = "admin")]
         destroy: bool,
     },
     /// Delete a token (by the id list shows).

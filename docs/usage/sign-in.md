@@ -450,6 +450,8 @@ for what cannot be undone). The console makes no host token itself.
   and a service that lets new people in makes no new account of it.
   It names, and leaves as they are, the trust rules that act as them
   and the repositories they alone manage, each with a link to fix it.
+  A sign-in, a device's login or a link under way as they are locked
+  out leaves them no session or token, then or once let back in.
   "Let back in" gives back signing in alone: deleted tokens do not
   come back, and it unlinks their linked accounts, which they link
   again. One with no password here is then left with no way to sign
@@ -525,7 +527,10 @@ token only if it was made to:
 The token list shows such a token's role with `+destroy`
 (`admin+destroy`; in the console, Deletes for good). A trust rule's, a
 repository's, a master and a host token never may. Every place that
-deletes for good wants a token of role admin too.
+deletes for good wants a token of role admin too, so destroy is asked
+for with role admin alone: with read or write it is refused (400,
+"destroy needs an admin token"), and the CLI's `--destroy` wants
+`--admin`.
 
 ## What works where
 

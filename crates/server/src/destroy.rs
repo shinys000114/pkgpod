@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
-use crate::auth::Caller;
+use crate::auth::{Caller, Role};
 use crate::{App, Error, Result};
 
 /// How long a confirm id serves, in seconds.
@@ -158,10 +158,13 @@ pub fn may_repo(app: &App, c: &Caller, repo: &str) -> Result<()> {
 }
 
 /// Lane d (P10b): that `c`, who may call a route of the server's own
-/// that destroys, may destroy: a token only if made to.
+/// that destroys, may destroy: a token only if made to, and (lane p,
+/// P10e) only of role admin, whatever its `destroy` says.
 pub fn may_server(c: &Caller) -> Result<()> {
     match &c.scope {
-        Some(s) if !s.destroy || s.publisher.is_some() => Err(refused(c, None)),
+        Some(s) if !s.destroy || s.publisher.is_some() || s.role != Role::Admin => {
+            Err(refused(c, None))
+        }
         _ => Ok(()),
     }
 }
@@ -177,6 +180,11 @@ pub fn refused(c: &Caller, repo: Option<&str>) -> Error {
              with pkgpod login --admin --destroy (a login token for a day), or make one with \
              pkgpod token create --destroy"
             .to_string(),
+        // Lane p (P10e): none made so any more; one made before is
+        // refused as plainly.
+        (Some(s), _) if s.role != Role::Admin => {
+            "this token may not do what cannot be undone: it is not of role admin".to_string()
+        }
         (_, Some(r)) => format!(
             "{} may not do what cannot be undone to {r}: a server admin may, or one whose \
              admin grant on it may destroy (pkgpod grant set {r} user:{} admin)",
@@ -509,9 +517,19 @@ mod tests {
         assert!(may_server(&boss(None)).is_ok());
         let made = Scope {
             destroy: true,
+            role: Role::Admin,
             ..Default::default()
         };
         assert!(may_server(&boss(Some(made))).is_ok());
+        // Lane p (P10e): of role write, its destroy does nothing.
+        let writes = Scope {
+            destroy: true,
+            role: Role::Write,
+            ..Default::default()
+        };
+        let e = may_server(&boss(Some(writes))).unwrap_err();
+        assert_eq!(e.code(), "destroy_required");
+        assert!(e.to_string().contains("not of role admin"), "{e}");
         let e = may_server(&boss(Some(Scope::default()))).unwrap_err();
         assert_eq!(e.code(), "destroy_required");
         assert_eq!(e.status(), axum::http::StatusCode::FORBIDDEN);
@@ -521,6 +539,7 @@ mod tests {
         );
         let publisher = Scope {
             destroy: true,
+            role: Role::Admin,
             publisher: Some("trust:ci".into()),
             ..Default::default()
         };

@@ -34,8 +34,13 @@ impl Extra {
     /// Refuses what `c` may not ask for with `req`: a host token makes
     /// no token (one it made would outlive its master and the host's
     /// next token); a token without destroy makes none with it; a
-    /// master token reads, and is no login token.
+    /// master token reads, and is no login token; lane p (P10e): destroy
+    /// goes with role admin alone (a token that writes at most deletes
+    /// nothing for good, so the tick would say what it cannot do).
     pub(crate) fn check(&self, app: &App, c: &Caller, req: &TokenReq) -> Result<()> {
+        if self.destroy && !self.master && req.role != Role::Admin {
+            return Err(Error::field("destroy", "destroy needs an admin token"));
+        }
         if let Some(s) = &c.scope {
             if let Some(id) = s.id
                 && app.auth.token_kind(id)?.as_deref() == Some("host")

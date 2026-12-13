@@ -904,7 +904,11 @@ impl Auth {
                 "UPDATE users SET admin = ?1, disabled = ?2 WHERE id = ?3",
                 params![admin, disabled, u.id],
             )?;
-            if disabled {
+            // Lane p (P10e): let back in, what was begun or approved
+            // as them while they were out goes too (a sign-in, a device
+            // approval or a link under way as they were locked out), so
+            // that none comes back to life with them.
+            if disabled || was_off {
                 tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
                 tx.execute("DELETE FROM device_codes WHERE user = ?1", [u.id])?;
                 tx.execute("DELETE FROM login_flows WHERE user = ?1", [u.id])?;
@@ -1733,11 +1737,16 @@ impl Auth {
             )));
         }
         let (token, id) = self.db.write(|tx| {
+            // Lane p (P10e): the user read again where its token is
+            // made: one locked out since (a sign-in or a device's login
+            // under way meanwhile) gets none, as lock out deleted the
+            // rest of theirs.
+            out_since(tx, u.id)?;
             let (token, id) = insert_token(tx, u.id, name, repos, role, expires, kind, None)?;
             if destroy {
                 tx.execute("UPDATE tokens SET destroy = 1 WHERE id = ?1", [id])?;
             }
-            Ok::<_, rusqlite::Error>((token, id))
+            Ok::<_, Error>((token, id))
         })?;
         let info = self
             .token_info(id)?
@@ -1854,11 +1863,13 @@ impl Auth {
         let t = now();
         self.db.write(|tx| {
             tx.execute("DELETE FROM sessions WHERE expires < ?1", [t])?;
+            out_since(tx, user.id)?;
             tx.execute(
                 "INSERT INTO sessions (hash, user, csrf, method, created, expires)
                  VALUES (?1, ?2, ?3, 'password', ?4, ?5)",
                 params![sha(&id), user.id, csrf, t, t + 12 * 3600],
-            )
+            )?;
+            Ok::<_, Error>(())
         })?;
         Ok((id, csrf))
     }
@@ -1877,6 +1888,9 @@ impl Auth {
         let ua: String = s.ua.chars().take(MAX_UA).collect();
         self.db.write(|tx| {
             tx.execute("DELETE FROM sessions WHERE expires < ?1", [t])?;
+            // Lane p (P10e): `user` as the sign-in read it; one locked
+            // out since gets no session ([`out_since`]).
+            out_since(tx, user.id)?;
             tx.execute(
                 "INSERT INTO sessions (hash, user, csrf, state, method, addr, ua, created, expires,
                                        used)
@@ -1892,7 +1906,8 @@ impl Auth {
                     t,
                     t + lasts
                 ],
-            )
+            )?;
+            Ok::<_, Error>(())
         })?;
         Ok((id, csrf))
     }
@@ -2403,13 +2418,14 @@ impl Auth {
     /// or one with an admin grant on it that may destroy (theirs, a
     /// team's, or on every repository); through a token, only one made
     /// to (its `destroy`) that names the repository. A publisher token
-    /// never.
+    /// never; lane p (P10e): nor one of role read or write, whatever
+    /// its `destroy` says (none is made so any more).
     pub fn may_destroy(&self, c: &Caller, repo: &str) -> bool {
         let Some(u) = &c.user else {
             return false;
         };
         if let Some(s) = &c.scope
-            && (!s.destroy || s.publisher.is_some() || !c.in_scope(repo))
+            && (!s.destroy || s.publisher.is_some() || s.role != Role::Admin || !c.in_scope(repo))
         {
             return false;
         }
@@ -2563,6 +2579,25 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         // revoked unused, a user offboarded.
         "device approve" | "device deny" | "token revoke" | "user offboard" => "user",
         _ => "repo",
+    }
+}
+
+/// Lane p (P10e): refuses, in the transaction that would make a session
+/// or a token of user `id`, one that is locked out (or gone) by now: a
+/// sign-in or a device's login read the user before a lock out that
+/// wrote first would otherwise leave one, dead while they are out and
+/// alive again once they are let back in.
+fn out_since(tx: &rusqlite::Transaction, id: i64) -> Result<()> {
+    let off: Option<bool> = tx
+        .query_row("SELECT disabled FROM users WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match off {
+        Some(false) => Ok(()),
+        _ => Err(Error::Forbidden(
+            "this account is disabled: ask a server admin".into(),
+        )),
     }
 }
 
@@ -3920,5 +3955,79 @@ mod tests {
             "a row not written is logged"
         );
         assert!(a.audit_log(10).unwrap().is_empty());
+    }
+
+    /// Lane p (P10e): a sign-in, a device's login or a link that read
+    /// the user before a lock out written first, and writes after it,
+    /// leaves them nothing that works once they are let back in: no
+    /// session and no token is made of one locked out by then, and what
+    /// was approved or begun as them meanwhile goes as they come back.
+    #[test]
+    fn a_lock_out_meanwhile_leaves_no_session_or_token() {
+        let (_d, a) = auth();
+        a.create_user("dev", "dev-password-1", false).unwrap();
+        // Read by a sign-in, a device's login, a link under way...
+        let stale = a.user("dev").unwrap();
+        let device = a.device_start("box", "").unwrap();
+        a.db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO idps (name, kind, config, created) VALUES ('hub', 'github', '{}', 0)",
+            )
+        })
+        .unwrap();
+        // ... as a server admin locks dev out.
+        a.set_flags("dev", None, Some(true)).unwrap();
+        let s = NewSession {
+            state: SessionState::Full,
+            method: "password",
+            addr: "",
+            ua: "",
+        };
+        for e in [
+            a.start_session(&stale, &s).unwrap_err(),
+            a.create_session(&stale).unwrap_err(),
+            a.create_token_with(
+                "dev",
+                "cli",
+                &[],
+                Role::Write,
+                None,
+                TokenKind::Login,
+                false,
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(e.status(), axum::http::StatusCode::FORBIDDEN, "{e}");
+        }
+        // The approval and the link land while dev is out.
+        a.device_decide(&device.user_code, &stale, true).unwrap();
+        a.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO identities (user, idp, subject, username, created)
+                 SELECT ?1, id, 's1', 'dev-gh', 0 FROM idps WHERE name = 'hub'",
+                [stale.id],
+            )
+        })
+        .unwrap();
+
+        // Let back in: none of it works.
+        let (_, _, unlinked) = a.set_flags("dev", None, Some(false)).unwrap();
+        assert_eq!(unlinked, 1);
+        assert!(matches!(
+            a.device_poll(&device.device_code).unwrap(),
+            device::Poll::Expired
+        ));
+        let left: (i64, i64) =
+            a.db.read(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM tokens)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(left, (0, 0));
+        // Now dev signs in again, as before.
+        assert!(a.create_session(&a.user("dev").unwrap()).is_ok());
     }
 }

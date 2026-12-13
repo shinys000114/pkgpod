@@ -45,7 +45,9 @@ pub(crate) async fn token_make(
             Err(e) => return err_part(e),
         },
     };
-    let destroy = !master && role == Role::Admin && form_get(&form, "destroy") == "true";
+    // Lane p (P10e): the tick with another role is refused, as the
+    // API refuses it (the drawer offers it with Manage alone).
+    let destroy = !master && form_get(&form, "destroy") == "true";
     let req = api::TokenReq {
         name: form_get(&form, "name").trim().to_string(),
         repos,

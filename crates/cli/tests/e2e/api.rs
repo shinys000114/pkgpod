@@ -1294,7 +1294,7 @@ fn openapi_describes_what_the_api_sends() {
     let host = a.anon("post", "/api/v1/tokens/host");
     let (st, v) = a.check(host.bearer_auth(m["token"].as_str().unwrap()).json(&ask));
     assert_eq!((st, &v["replaced"]), (201, &json!(false)), "{v}");
-    let ask = json!({"name": "rm", "destroy": true});
+    let ask = json!({"name": "rm", "role": "admin", "destroy": true});
     let d = a.ok("post", "/api/v1/tokens", Some(ask), 201);
     assert_eq!(d["info"]["destroy"], true, "{d}");
     let listed = a.get("/api/v1/tokens");
