@@ -10,7 +10,7 @@
 //! by it.
 //!
 //! Wrong codes are counted as wrong passwords are ([`super::lockout`]),
-//! apart from them, under the user's name with [`lockout::CODE_SUFFIX`]:
+//! apart from them, under the user's name with `CODE_SUFFIX`:
 //! by client address, and (lane x, P10d) from every address, so that
 //! more than ten lock the user's codes wherever they come from. A
 //! password known does not open the way to guessing codes, whatever
@@ -255,7 +255,7 @@ impl Auth {
 }
 
 impl App {
-    /// [`Auth::second_step_at`] now, the seed opened with the server's
+    /// `Auth::second_step_at` now, the seed opened with the server's
     /// key.
     pub fn second_step(
         &self,

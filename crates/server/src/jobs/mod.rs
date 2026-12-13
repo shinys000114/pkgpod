@@ -1271,7 +1271,7 @@ pub const BACKUP: &str = "backup";
 /// Starts a job of the server's own, of `kind` ([`CHECK`], [`BACKUP`]):
 /// one of each kind at a time; returns its id. It is listed with the
 /// repositories' jobs, of no repository (its `repo` is ""), and shown
-/// to server admins alone ([`crate::api::job_for`]); it runs to its end
+/// to server admins alone (`job_for()`); it runs to its end
 /// (nothing it runs can be stopped midway), and the server's stop cuts
 /// it (stopped, not run again). Its end is audited, as the server's.
 pub fn start_server(

@@ -3,7 +3,7 @@
 //! What a repository does not serve, whichever of its addresses asks:
 //! the blobs redacted in it (410 Gone) and the files of its package
 //! versions quarantined (403 Forbidden), each answer saying why in its
-//! body (plain, or where the format's client reads it: [`refuse_in`])
+//! body (plain, or where the format's client reads it: `refuse_in()`)
 //! and in `X-Pkgpod-Why`; and the package versions its
 //! indexes leave out (hidden and quarantined ones), which the formats
 //! that make their indexes per request read
@@ -120,7 +120,7 @@ impl Withheld {
 }
 
 /// What the server read of each repository it withholds things of, by
-/// its id ([`of`]).
+/// its id (`of()`).
 #[derive(Default)]
 pub struct Kept(Mutex<HashMap<i64, Arc<Withheld>>>);
 

@@ -300,7 +300,7 @@ pub(crate) fn refusal(message: &str) -> Error {
     Error::Conflict(format!("{REJECTED}{message}"))
 }
 
-/// Whether `e` is the refusal of a change the gate rejected ([`refusal`]):
+/// Whether `e` is the refusal of a change the gate rejected (`refusal()`):
 /// a protocol may answer it apart from other conflicts.
 pub fn rejected(e: &Error) -> bool {
     matches!(e, Error::Conflict(m) if m.starts_with(REJECTED))

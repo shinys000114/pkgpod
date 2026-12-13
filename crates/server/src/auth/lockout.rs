@@ -29,7 +29,7 @@
 //! existing user's; an unknown name's lock may go early then. A typed
 //! name that no user may have (`#`, a space, too long:
 //! [`crate::auth::check_user_name`]) is counted under one name for them
-//! all ([`NOT_A_NAME`]), never its own.
+//! all (`NOT_A_NAME`), never its own.
 //!
 //! Lane x (P10d): wrong second-step codes are counted apart from
 //! passwords, by the same rules, in counts of their own that no typed

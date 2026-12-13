@@ -28,7 +28,7 @@
 //! judged already (passed, or warned of, as it was pushed by its digest
 //! within a day) is left out with its config and layers, and so is one
 //! held for review, the push held with it as that held change's checks
-//! said ([`oci_apart`]).
+//! said (`oci_apart()`).
 //!
 //! A client is told of a refusal which hook refused it, or failed, and
 //! the reason a hook gave ([`HookResult::told`]); the audit log has what
@@ -320,7 +320,7 @@ fn oci_judged(app: &App, r: &RepoInfo, read: &[Change], v: Said) {
 
 /// What the checks of repository `r` say of `changes` by `actor`: its
 /// hooks and scanner run on the files they put, with `held`, results
-/// taken as they are (an OCI index's held child's: [`oci_apart`]).
+/// taken as they are (an OCI index's held child's: `oci_apart()`).
 pub fn judge(
     app: &Arc<App>,
     r: &RepoInfo,

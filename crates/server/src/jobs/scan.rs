@@ -18,7 +18,7 @@
 //! names them (`<manifest path>!sha256:<hex>`, as the publish gate
 //! reads them), redacted by their sha256; a foreign layer is told as
 //! not read. It is shown whole only to the repository's admins: the
-//! values' first characters are in it ([`super::whole_to`]).
+//! values' first characters are in it (`whole_to()`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

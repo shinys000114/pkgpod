@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Passwords an LDAP directory checks (lane b, P10b), for
-//! [`Auth::check_password`]: a user with no password of their own and
+//! `Auth::check_password`: a user with no password of their own and
 //! an account linked at an enabled LDAP sign-in integration signs in
 //! with the directory's password; a name no user has is tried at each
 //! enabled LDAP integration with `auto_signup`, and a user made of it
@@ -9,7 +9,7 @@
 //!
 //! Only a sign-in binds ([`Auth::sign_in`]: the console's login,
 //! `POST /api/v1/login`, a password change), and lane a (P10e) a
-//! signed-in person's linking of their entry ([`entry`]) at any enabled
+//! signed-in person's linking of their entry (`entry()`) at any enabled
 //! LDAP integration, counted as a sign-in with that name is (their
 //! password here then dropped): a password sent with Basic to the API
 //! or a serving listener never reaches the directory.
@@ -20,12 +20,12 @@
 //!
 //! Lane y (P10d): a directory takes a name whatever its case and the
 //! spaces around it, so a name no user has is counted and locked as
-//! its [`canonical`] form, the user of that name's count and lock when
+//! its `canonical()` form, the user of that name's count and lock when
 //! there is one; once the directory says whose entry it is, that
 //! user's lock holds too. A refusal takes as long as a password's
 //! check, whoever it is of.
 //!
-//! [`Auth::check_password`] runs on the blocking pool (every caller
+//! `Auth::check_password` runs on the blocking pool (every caller
 //! spawns it there), so the directory is asked by blocking on the
 //! runtime's handle.
 

@@ -651,7 +651,7 @@ pub fn after_command(argv: &[String], timeout: Duration, event: &Value) -> Told 
 
 /// Tells the HTTP hook at `url` of `event` (named `name`, its JSON
 /// `body`), delivery `delivery`, signed with `secret` as a hook before
-/// publishing is ([`http`]): its status, where there was one, and what
+/// publishing is ([`http()`]): its status, where there was one, and what
 /// it said. A 2xx answered; its notes are those of a hook's JSON, if it
 /// gave one.
 pub async fn after_http(

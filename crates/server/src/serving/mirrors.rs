@@ -156,7 +156,7 @@ pub(crate) fn upstream_host(r: &RepoInfo, source: &str) -> String {
 pub struct Synced {
     /// When it ended (Unix seconds).
     pub at: i64,
-    /// Its summary, to be shown as its job's is ([`crate::jobs::whole_to`]).
+    /// Its summary, to be shown as its job's is (`whole_to()`).
     #[serde(default)]
     pub summary: String,
     /// The bytes of its tree, as the sync measured them.

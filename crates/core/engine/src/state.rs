@@ -184,7 +184,7 @@ impl Engine {
 
     /// The paths at which repository `repo` (by id) has held blob
     /// `sha256`, the earliest first, `limit` at most: those of its
-    /// served trees ([`crate::seen`]) and of its cache (a proxy's).
+    /// served trees (`seen`) and of its cache (a proxy's).
     /// None: the repository never named it.
     pub fn blob_paths(&self, repo: i64, sha256: &Digest, limit: usize) -> Result<Vec<String>> {
         Ok(self.db().read(|c| {

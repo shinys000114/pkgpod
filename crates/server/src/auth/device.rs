@@ -71,7 +71,7 @@ pub enum Poll {
     Approved(User, String),
 }
 
-/// The code a person typed, as kept: eight letters of [`LETTERS`] as
+/// The code a person typed, as kept: eight letters of `LETTERS` as
 /// `BCDF-GHJK`, whatever the case, dashes and spaces. None for
 /// anything else.
 pub fn user_code_of(typed: &str) -> Option<String> {

@@ -52,11 +52,19 @@ fn not_found() -> Response {
 /// How long a signed download URL is good for.
 const SIGNED_FOR: i64 = 300;
 
-/// HMAC-SHA256 (RFC 2104) of `msg` with a key of at most a block.
+/// HMAC-SHA256 (RFC 2104) of `msg` with `key`: one longer than a block
+/// (64 bytes) is hashed first, as the RFC says.
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     use sha2::Digest;
+    let hashed;
+    let key = if key.len() > 64 {
+        hashed = sha2::Sha256::digest(key);
+        &hashed[..]
+    } else {
+        key
+    };
     let mut k = [0u8; 64];
-    k[..key.len().min(64)].copy_from_slice(&key[..key.len().min(64)]);
+    k[..key.len()].copy_from_slice(key);
     let pad = |b: u8| k.iter().map(|x| x ^ b).collect::<Vec<u8>>();
     let inner = sha2::Sha256::new()
         .chain_update(pad(0x36))
@@ -336,6 +344,20 @@ mod tests {
         assert_eq!(
             hex,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    /// A key longer than a block is hashed first (RFC 4231, case 6).
+    #[test]
+    fn hmac_rfc4231_case_6() {
+        let m = super::hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        let hex: String = m.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 }

@@ -292,7 +292,7 @@ impl Engine {
     }
 
     /// [`Engine::hold`], unless a change held in the repository, not
-    /// expired, puts what `changes` put ([`puts`]: a push again of what
+    /// expired, puts what `changes` put (`puts()`: a push again of what
     /// was pushed): then that one's id, and nothing is added. Whether it
     /// was added. Looked up and added in one transaction. `actor` says
     /// whether its maker administers the repository ([`Held::admin`]).

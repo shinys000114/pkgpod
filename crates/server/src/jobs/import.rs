@@ -167,7 +167,7 @@ impl By {
 /// repository's `replace`, `publish_rules` and `immutable_tags` (an
 /// image's tag it moves) read whether it administers the repository
 /// ([`Actor::admin`]), as it did when the job was started and does
-/// still as its change is committed ([`By::at_commit`]).
+/// still as its change is committed (`By::at_commit`).
 /// What it takes in is not checked before (hooks, the scanner): `pkgpod
 /// repo scan` reads it.
 pub fn start<'a>(

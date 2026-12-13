@@ -9,7 +9,7 @@ pub mod auth;
 pub mod checks;
 pub mod classes;
 pub mod config;
-/// Lane d (P10b): confirming what cannot be undone.
+// Lane d (P10b): confirming what cannot be undone.
 pub mod destroy;
 pub mod fetch;
 pub mod hooks;
