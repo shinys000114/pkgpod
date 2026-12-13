@@ -622,6 +622,12 @@ struct LinkedPart {
     rows: Vec<LinkedRow>,
     /// The integrations the user may link an account at: name, link.
     offers: Vec<(String, String)>,
+    /// Lane a (P10e): the enabled LDAP integrations the user may link
+    /// their entry at, with its name and password there.
+    dirs: Vec<String>,
+    /// The user has a password here, which then still signs them in
+    /// (not the directory's).
+    password: bool,
     /// Why Unlink is off (empty: it is not): the only way in of one
     /// who has no password.
     why_off: String,
@@ -641,6 +647,12 @@ pub(crate) fn linked_html(
             let href = format!("/login/sso/{}?link=1", i.name);
             (i.name, href)
         })
+        .collect();
+    let dirs = store::all(&app.db)?
+        .into_iter()
+        .filter(|i| i.enabled && !i.oauth())
+        .filter(|i| !mine.iter().any(|m| m.integration == i.name))
+        .map(|i| i.name)
         .collect();
     let why_off = match mine {
         [only] if !password => {
@@ -665,6 +677,8 @@ pub(crate) fn linked_html(
             })
             .collect(),
         offers,
+        dirs,
+        password,
         why_off,
     };
     Ok(part.render().unwrap_or_else(|e| {
@@ -686,6 +700,52 @@ pub(crate) async fn linked_part(State(app): St, v: Viewer) -> Response {
     match got {
         Ok(h) => Html(h).into_response(),
         Err(e) => err_part(e),
+    }
+}
+
+/// Lane a (P10e): Link NAME… of an LDAP integration: the signed-in
+/// person's entry there, by its name and password, bound at the
+/// directory ([`crate::auth::ldap::entry`]: counted as a sign-in with
+/// that name is) and linked as an outside provider's account is
+/// ([`accounts::link`]: refused when it is another user's; audited),
+/// whether the integration lets new people in or not.
+pub(crate) async fn link_directory(
+    State(app): St,
+    v: Viewer,
+    Path(name): Path<String>,
+    ClientAddr(addr): ClientAddr,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some(user) = v.caller.user.clone() else {
+        return err_part(Error::Unauthorized);
+    };
+    let typed = form_get(&form, "user").to_string();
+    let password = form_get(&form, "password").to_string();
+    let n = name.clone();
+    let done = api::blocking(&app, move |app| {
+        let i = match store::named(&app.db, &n) {
+            Ok(i) if i.enabled && !i.oauth() => i,
+            Ok(_) | Err(Error::NotFound(_)) => {
+                return Err(Error::NotFound(format!(
+                    "there is no directory {n} to link an account at"
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        let ext = crate::auth::ldap::entry(&app.auth, &i, &typed, &password, &addr)?;
+        accounts::link(app, &user.name, &user, &i, &ext)?;
+        Ok(ext.username)
+    })
+    .await;
+    match done {
+        Ok(there) => super::states::done_again(&format!("Linked your {name} account {there}.")),
+        Err(e) => match crate::auth::lockout::after_delay(e).await {
+            Error::LoginFailed(_) => msg(
+                false,
+                format!("{name} does not know that user name and password."),
+            ),
+            e => err_part(e),
+        },
     }
 }
 

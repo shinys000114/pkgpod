@@ -784,10 +784,14 @@ With `--auto-signup true`, a person the directory takes the password of
 gets an account at their first sign-in, named by `uid`, linked to their
 entry, with no password here; their groups go through the group rules
 below. A user made here with a password of their own signs in with it,
-not at the directory. pkgpod links no existing user to a directory
-entry, so an LDAP integration with auto sign-up off lets in only the
-people it made while it was on. A name typed in another case or with
-spaces around it, which the directory takes for the same person, is
+not at the directory. With auto sign-up off, a person made here links
+their entry under My account, Linked accounts ("Link NAME…", their
+user name and password at the directory, counted as a sign-in with that
+name is; an entry linked to someone else is refused). With no password
+here, they then sign in with their name here and the directory's
+password; one with a password here keeps signing in with it. A name
+typed in another case or with spaces around it, which the directory
+takes for the same person, is
 counted and locked as that user's ([Passwords](usage/sign-in.md#passwords)),
 and a name no user may have is not sent to the directory. Their password stays the directory's:
 changing it here is refused. A server admin may give one a password

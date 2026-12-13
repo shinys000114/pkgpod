@@ -223,6 +223,15 @@ lock of the user the directory signs in holds whatever name was typed.
 A name no user may have (with a space inside, say) is refused without
 asking the directory.
 
+Where the directory lets nobody new in, a person a server admin made
+links their entry under My account, Linked accounts: "Link <name>…"
+asks for their user name and password at the directory, counted with
+the login form's wrong passwords of that name, and refuses an entry
+linked to someone else. With no password here, they then sign in with
+their name here and the directory's password. A password here keeps
+signing them in instead: the directory is asked only for people who
+have none.
+
 A server admin may give a directory's user a password here (People,
 "Give her a password here instead…"). They then sign in with it,
 without the directory, and leaving the directory no longer locks them

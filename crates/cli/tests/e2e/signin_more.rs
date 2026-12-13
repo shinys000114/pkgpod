@@ -507,3 +507,98 @@ fn signin_a_limited_token_unlinks_nothing() {
     assert_eq!(st, 204, "{v}");
     assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["0"]);
 }
+
+/// Lane a (P10e): with auto sign-up off, a signed-in person links their
+/// directory entry under My account by its name and password there. A
+/// wrong password counts with the login form's guesses at that name;
+/// an entry linked to someone else, and a second one there, are
+/// refused. One with no password here then signs in with the
+/// directory's; one with a password keeps signing in with theirs.
+#[test]
+fn signin_a_directory_entry_is_linked_without_auto_signup() {
+    let s = Server::start();
+    let (url, seen) = fake(Mode::Answer);
+    s.pkgpod(&format!(
+        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+         --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
+    ));
+    let binds = move || seen.lock().unwrap().binds.len();
+    for u in ["carol", "dave", "erin"] {
+        s.add_user(u, &[]);
+    }
+    // The directory alone lets nobody in.
+    assert_eq!(form(&s, "alice", "hello123"), (200, None));
+    assert_eq!(binds(), 0);
+
+    let link = |c: &Console, user: &str, password: &str| {
+        c.send(
+            "/c/me/directory/dir",
+            &[("user", user), ("password", password)],
+        )
+    };
+    let carol = Console::login(&s, "carol", "carol-password");
+    let page = carol.text("/account");
+    assert!(
+        page.contains("data-modal=\"m-dir-1\">Link dir…</button>")
+            && page.contains("hx-post=\"/c/me/directory/dir\"")
+            && page.contains("Your password here still signs you in"),
+        "{page}"
+    );
+    let said = link(&carol, "alice", "wrong-password");
+    assert!(
+        said.contains("dir does not know that user name and password"),
+        "{said}"
+    );
+    let said = carol.send(
+        "/c/me/directory/nodir",
+        &[("user", "alice"), ("password", "hello123")],
+    );
+    assert!(said.contains("no directory nodir"), "{said}");
+    let said = link(&carol, "alice", "hello123");
+    assert!(said.contains("Linked your dir account alice."), "{said}");
+    assert_eq!(audited_rows(&s, "carol", "identity link"), ["dir alice"]);
+    let page = carol.text("/account");
+    assert!(!page.contains("m-dir-"), "linked: offered no more");
+    assert!(page.contains("<td class=\"name\">dir</td><td>alice</td>"));
+    let said = link(&carol, "bob", "bob12345");
+    assert!(
+        said.contains("Your account is linked to another dir account"),
+        "{said}"
+    );
+    let dave = Console::login(&s, "dave", "dave-password");
+    let said = link(&dave, "alice", "hello123");
+    assert!(said.contains("linked to another user"), "{said}");
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["1"]);
+    // carol's password here still signs her in, not the directory's.
+    assert_eq!(form(&s, "carol", "hello123"), (200, None));
+    assert!(form(&s, "carol", "carol-password").1.is_some());
+
+    // erin, with no password here, links bob's entry and signs in with
+    // its password from then on.
+    let erin = Console::login(&s, "erin", "erin-password");
+    sql(&s, "UPDATE users SET password = NULL WHERE name = 'erin'");
+    let page = erin.text("/account");
+    assert!(
+        page.contains("Once linked, you sign in here with your name here and your dir password."),
+        "{page}"
+    );
+    let said = link(&erin, "bob", "bob12345");
+    assert!(said.contains("Linked your dir account bob."), "{said}");
+    assert!(form(&s, "erin", "bob12345").1.is_some());
+
+    // Wrong passwords of Alice through Link count as the login form's
+    // of alice: eleven lock both, the right password too.
+    std::thread::scope(|sc| {
+        for _ in 0..11 {
+            sc.spawn(|| link(&dave, "Alice", "wrong-password"));
+        }
+    });
+    let said = link(&dave, "alice", "hello123");
+    assert!(said.contains("failed logins"), "{said}");
+    assert_eq!(form(&s, "alice", "hello123").0, 429);
+    // A name no user may have is not sent to the directory.
+    let n = binds();
+    let said = link(&dave, "a b", "hello123");
+    assert!(said.contains("does not know"), "{said}");
+    assert_eq!(binds(), n);
+}

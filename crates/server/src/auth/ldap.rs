@@ -8,8 +8,11 @@
 //! only when the directory takes the password.
 //!
 //! Only a sign-in binds ([`Auth::sign_in`]: the console's login,
-//! `POST /api/v1/login`, a password change): a password sent with
-//! Basic to the API or a serving listener never reaches the directory.
+//! `POST /api/v1/login`, a password change), and lane a (P10e) a
+//! signed-in person's linking of their entry ([`entry`]) at any enabled
+//! LDAP integration, counted as a sign-in with that name is: a password
+//! sent with Basic to the API or a serving listener never reaches the
+//! directory.
 //! Lane s (P10c): Basic of an LDAP user is refused as Basic of a name
 //! no user has is, a wrong password after a check of the same length,
 //! counted toward a lock the same: what it answers never tells the
@@ -316,6 +319,55 @@ pub(super) fn unknown(
         return c;
     }
     wrong()
+}
+
+/// Lane a (P10e): the entry of `typed` at LDAP integration `i`, when
+/// the directory takes `password` for it: what a signed-in person links
+/// to their account ([`accounts::link`]), whatever `auto_signup` says.
+/// Counted and locked as the login form's try of `typed` from the
+/// client of `addr` is (by the user of that name, else by its
+/// [`canonical`] form), so that linking guesses no more passwords than
+/// logging in does; a name no user may have is not sent to the
+/// directory.
+pub(crate) fn entry(
+    auth: &Auth,
+    i: &Integration,
+    typed: &str,
+    password: &str,
+    addr: &str,
+) -> crate::Result<ExternalUser> {
+    let now = pkgpod_base::now();
+    let name = match auth.user(typed) {
+        Ok(_) => typed.to_string(),
+        Err(_) => canonical(typed),
+    };
+    let key = lockout::key(&name, addr);
+    if let Some(until) = locked(auth, &key, now) {
+        return Err(crate::Error::LoginLocked(super::left(until, now)));
+    }
+    let found = match super::check_user_name(typed) {
+        Ok(()) => bind(&auth.db, i, typed, password),
+        Err(_) => None,
+    };
+    let Some(ext) = found else {
+        let user = auth.user(&key.0).is_ok();
+        let who = if user { "" } else { "unknown users" };
+        auth.login_failed(typed, who, "console");
+        return Err(match auth.counts.failed(&key, now, user) {
+            (n, None) => crate::Error::LoginFailed(lockout::delay(n)),
+            (n, Some((until, started))) => {
+                if started {
+                    auth.lock(&key, user, n, until, "console", now);
+                }
+                crate::Error::LoginLocked(super::left(until, now))
+            }
+        });
+    };
+    if let Some((until, _)) = auth.counts.held(&key, now) {
+        return Err(crate::Error::LoginLocked(super::left(until, now)));
+    }
+    auth.counts.clear(&key);
+    Ok(ext)
 }
 
 /// The server's `two_factor`, as [`Auth::check_password`] reads it.

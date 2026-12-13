@@ -339,6 +339,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/me/keys/{id}/rename", Change),
     ("/c/me/keys/{id}/delete", Change),
     ("/c/me/identities/{id}/delete", Change),
+    // Lane a (P10e): one's entry at a directory linked.
+    ("/c/me/directory/{name}", Change),
     ("/c/me/sessions/{id}/delete", Change),
     ("/c/me/sessions/delete", Change),
     // Lane b (P10c): a grant removed from the access review.

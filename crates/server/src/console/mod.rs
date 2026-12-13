@@ -291,6 +291,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/login/sso/{name}", get(sso::sso_start))
         .route("/login/sso/{name}/callback", get(sso::sso_callback))
         .route("/account/linked", get(sso::linked_part))
+        // Lane a (P10e): one's entry at a directory linked.
+        .route("/c/me/directory/{name}", post(sso::link_directory))
         // lane c (P10b): a device's login approved or denied
         .route(
             "/device",

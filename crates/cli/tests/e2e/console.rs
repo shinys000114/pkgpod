@@ -646,6 +646,11 @@ fn console_changes_need_their_rights() {
         // Lane x (P10d): an app set up by one who has a second step,
         // one of them given first (boss has none: none is asked).
         ch(Anyone, "/c/me/totp/begin", "Code the app shows now").form("code="),
+        // Lane a (P10e): one's entry at a directory linked, by anyone
+        // signed in (there is no directory here: the answer says so;
+        // e2e signin_more.rs links one).
+        ch(Anyone, "/c/me/directory/:name=nodir", "no directory nodir")
+            .form("user=boss password=made-up"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a
