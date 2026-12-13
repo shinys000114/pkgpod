@@ -787,9 +787,10 @@ below. A user made here with a password of their own signs in with it,
 not at the directory. With auto sign-up off, a person made here links
 their entry under My account, Linked accounts ("Link NAME…", their
 user name and password at the directory, counted as a sign-in with that
-name is; an entry linked to someone else is refused). With no password
-here, they then sign in with their name here and the directory's
-password; one with a password here keeps signing in with it. A name
+name is; an entry linked to someone else is refused). They then sign
+in with their name here and the directory's password: linking drops
+their password here, after asking it (or one of their second steps, if
+they sign in in two), and ends their console sessions. A name
 typed in another case or with spaces around it, which the directory
 takes for the same person, is
 counted and locked as that user's ([Passwords](usage/sign-in.md#passwords)),

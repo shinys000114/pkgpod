@@ -103,15 +103,11 @@ pub fn used(db: &Db, i: &Integration, ext: &ExternalUser) -> Result<()> {
     Ok(())
 }
 
-/// Links account `ext` at `i` to `user` (by `actor`): refused when it is
-/// another user's, or `user` has another account there.
-pub fn link(
-    app: &App,
-    actor: &str,
-    user: &User,
-    i: &Integration,
-    ext: &ExternalUser,
-) -> Result<()> {
+/// Whether `user` may link account `ext` at `i`: refused when it is
+/// linked already (to them or another user), or they have another
+/// account there. Asked before a link costs anything else (lane a,
+/// P10e: one of the user's steps), and again by [`link`].
+pub fn may_link(app: &App, user: &User, i: &Integration, ext: &ExternalUser) -> Result<()> {
     let had: Option<(i64, String)> = app.db.read(|c| {
         c.query_row(
             "SELECT i.user, i.subject FROM identities i
@@ -123,27 +119,49 @@ pub fn link(
         .optional()
     })?;
     match had {
-        Some((u, s)) if u == user.id && s == ext.subject => {
-            return Err(Error::Conflict(format!(
-                "This {} account is already linked to your account.",
-                i.name
-            )));
-        }
-        Some((u, s)) if s == ext.subject && u != user.id => {
-            return Err(Error::Conflict(format!(
-                "This {} account is linked to another user. Sign in with it, or ask a server \
-                 admin to unlink it.",
-                i.name
-            )));
-        }
-        Some(_) => {
-            return Err(Error::Conflict(format!(
-                "Your account is linked to another {} account. Unlink it under My account first.",
-                i.name
-            )));
-        }
-        None => {}
+        Some((u, s)) if u == user.id && s == ext.subject => Err(Error::Conflict(format!(
+            "This {} account is already linked to your account.",
+            i.name
+        ))),
+        Some((u, s)) if s == ext.subject && u != user.id => Err(Error::Conflict(format!(
+            "This {} account is linked to another user. Sign in with it, or ask a server admin \
+             to unlink it.",
+            i.name
+        ))),
+        Some(_) => Err(Error::Conflict(format!(
+            "Your account is linked to another {} account. Unlink it under My account first.",
+            i.name
+        ))),
+        None => Ok(()),
     }
+}
+
+/// Links account `ext` at `i` to `user` (by `actor`): refused when it is
+/// another user's, or `user` has another account there.
+pub fn link(
+    app: &App,
+    actor: &str,
+    user: &User,
+    i: &Integration,
+    ext: &ExternalUser,
+) -> Result<()> {
+    link_as(app, actor, user, i, ext, false)
+}
+
+/// [`link`], and with `drop_password` (lane a, P10e: a directory's entry
+/// linked becomes its user's way in) the user's password here taken
+/// away in the same write: their sessions end and an authenticator app
+/// being set up goes, as at a password change; their tokens stay.
+/// Audited (password).
+pub fn link_as(
+    app: &App,
+    actor: &str,
+    user: &User,
+    i: &Integration,
+    ext: &ExternalUser,
+    drop_password: bool,
+) -> Result<()> {
+    may_link(app, user, i, ext)?;
     let t = now();
     app.db
         .write(|tx| {
@@ -151,7 +169,16 @@ pub fn link(
                 "INSERT INTO identities (user, idp, subject, username, created, used)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                 params![user.id, i.id, ext.subject, ext.username, t],
-            )
+            )?;
+            if drop_password {
+                tx.execute("UPDATE users SET password = NULL WHERE id = ?1", [user.id])?;
+                tx.execute("DELETE FROM sessions WHERE user = ?1", [user.id])?;
+                tx.execute(
+                    "DELETE FROM user_totp WHERE user = ?1 AND confirmed IS NULL",
+                    [user.id],
+                )?;
+            }
+            Ok(())
         })
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _)
@@ -166,6 +193,10 @@ pub fn link(
         })?;
     let detail = format!("{} {}", i.name, ext.username);
     audit(&app.db, actor, "identity link", "user", &user.name, &detail);
+    if drop_password {
+        let detail = format!("dropped: signs in through {}", i.name);
+        app.auth.audit(actor, "password", &user.name, &detail);
+    }
     Ok(())
 }
 

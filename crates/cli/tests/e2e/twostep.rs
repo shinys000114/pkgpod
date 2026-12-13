@@ -1526,6 +1526,60 @@ fn two_step_a_first_password_asks_a_step() {
     assert_eq!(h["hx-redirect"], "/login");
 }
 
+/// Lane a (P10e): one who signs in in two steps links their entry at a
+/// directory with one of those steps, not their password here, which
+/// goes with it: the directory's then signs them in, still in two
+/// steps. Without a step nothing is linked.
+#[test]
+fn two_step_linking_a_directory_entry_asks_a_step() {
+    use pkgpod_server::sso::ldap::testutil::{Mode, fake};
+    let s = Server::start();
+    let (url, _) = fake(Mode::Answer);
+    s.pkgpod(&format!(
+        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+         --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
+    ));
+    s.add_user("gus", &[]);
+    let gus = Session::of(&s, "gus", "gus-password");
+    let (_, codes) = gus.turn_on_app();
+    let (_, page) = gus.page("/account");
+    let modal = between(&page, "id=\"m-dir-1\"", "</form>");
+    for want in [
+        "<form hx-post=\"/c/me/directory/dir\" hx-target=\"#m-dir-1-result\" data-step-form>",
+        "Linking drops your password here, and you log in again.",
+        "Then show it is you, with a step you have now.",
+        "name=\"code\"",
+    ] {
+        assert!(modal.contains(want), "{want}: {modal}");
+    }
+    assert!(!modal.contains("name=\"old\""), "{modal}");
+    let entry = [("user", "alice"), ("password", "hello123")];
+    let with = |more: &[(&'static str, &str)]| {
+        let mut f: Vec<(&str, &str)> = entry.to_vec();
+        f.extend_from_slice(more);
+        gus.form("/c/me/directory/dir", &f)
+    };
+    let (_, said) = with(&[("old", "gus-password")]);
+    assert!(
+        said.contains("one of your current steps is needed"),
+        "{said}"
+    );
+    let (_, said) = with(&[("code", "000000")]);
+    assert!(said.contains("Enter the code"), "{said}");
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["0"]);
+    let (h, said) = with(&[("code", &codes[0])]);
+    assert!(
+        said.contains("Linked your dir account alice. Log in again with your dir password."),
+        "{said}"
+    );
+    assert_eq!(h["hx-redirect"], "/login");
+    let (st, v) = login(&s, json!({"user": "gus", "password": "gus-password"}));
+    assert_eq!(st, 401, "{v}");
+    assert_ne!(v["code"], "second_factor", "{v}");
+    let (st, v) = login(&s, json!({"user": "gus", "password": "hello123"}));
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+}
+
 /// `pkgpod admin <args>` on `s`'s data with `stdin`: (ok, output).
 fn admin_in(s: &Server, args: &[&str], stdin: &str) -> (bool, String) {
     use std::io::Write;

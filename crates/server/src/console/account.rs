@@ -253,7 +253,7 @@ fn me_of(app: &App, user: &crate::auth::User, sid: Option<&str>) -> Result<Me> {
         required: t.required,
         policy,
         keys_ok: app.relying_party().is_ok(),
-        linked: super::sso::linked_html(app, password, &mine)?,
+        linked: super::sso::linked_html(app, user, password, &mine)?,
         sessions,
         ldap,
     })
@@ -494,7 +494,7 @@ fn own_of(app: &App, v: &Viewer, h: &HeaderMap) -> Result<Own> {
 
 /// The current step a form sends: a security key's answer (the page's
 /// script put it in the hidden fields), else the code typed.
-fn step_of(form: &[(String, String)]) -> StepReq {
+pub(super) fn step_of(form: &[(String, String)]) -> StepReq {
     let key = match form_get(form, "credential_id") {
         "" => None,
         id => Some(Assertion {
@@ -564,10 +564,10 @@ struct AppStepPart {
 /// The ways a current step may be given, as `account_step.html` asks
 /// for one: the user's security keys (where they can be used here) and
 /// authenticator app.
-struct StepWays {
-    keys: Vec<i64>,
-    keys_ok: bool,
-    app: bool,
+pub(super) struct StepWays {
+    pub(super) keys: Vec<i64>,
+    pub(super) keys_ok: bool,
+    pub(super) app: bool,
 }
 
 pub(crate) async fn me_app_part(State(app): St, v: Viewer, h: HeaderMap) -> Response {

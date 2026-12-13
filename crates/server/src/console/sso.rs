@@ -604,21 +604,33 @@ struct LinkedPart {
     /// Lane a (P10e): the enabled LDAP integrations the user may link
     /// their entry at, with its name and password there.
     dirs: Vec<String>,
-    /// The user has a password here, which then still signs them in
-    /// (not the directory's).
+    /// The user has a password here: linking an entry takes it away,
+    /// their current password asked first (or one of their steps).
     password: bool,
+    /// The user signs in in two steps: linking an entry asks one of
+    /// them, as `account_step.html` does ([`super::account::StepWays`]).
+    two_step: bool,
+    me: super::account::StepWays,
     /// Why Unlink is off (empty: it is not): the only way in of one
     /// who has no password.
     why_off: String,
 }
 
-/// My account's linked accounts of a user who has a `password` (or
+/// My account's linked accounts of `user`, who has a `password` (or
 /// not) and the accounts `mine`, drawn.
 pub(crate) fn linked_html(
     app: &App,
+    user: &User,
     password: bool,
     mine: &[accounts::Identity],
 ) -> Result<String> {
+    let t = app.auth.two_step(user)?;
+    let me = super::account::StepWays {
+        keys: t.keys.iter().map(|k| k.id).collect(),
+        keys_ok: app.relying_party().is_ok(),
+        app: t.app,
+    };
+    let two_step = app.auth.two_step_on(user.id)?;
     let offers = offered(app)?
         .into_iter()
         .filter(|i| !mine.iter().any(|m| m.integration == i.name))
@@ -658,6 +670,8 @@ pub(crate) fn linked_html(
         offers,
         dirs,
         password,
+        two_step,
+        me,
         why_off,
     };
     Ok(part.render().unwrap_or_else(|e| {
@@ -673,7 +687,7 @@ pub(crate) async fn linked_part(State(app): St, v: Viewer) -> Response {
         let user = app.require_user(&c)?;
         let mine = accounts::of_user(app, user.id)?;
         let password = app.auth.has_password(user.id)?;
-        linked_html(app, password, &mine)
+        linked_html(app, user, password, &mine)
     })
     .await;
     match got {
@@ -687,12 +701,20 @@ pub(crate) async fn linked_part(State(app): St, v: Viewer) -> Response {
 /// directory ([`crate::auth::ldap::entry`]: counted as a sign-in with
 /// that name is) and linked as an outside provider's account is
 /// ([`accounts::link`]: refused when it is another user's; audited),
-/// whether the integration lets new people in or not.
+/// whether the integration lets new people in or not. Their password
+/// here goes with it: a directory's user holds none (its password is
+/// the directory's), and two that both sign in would be weaker than
+/// one. So it asks what a password change asks ([`api::my_password`]):
+/// their current password before the directory is asked, or, if they
+/// sign in in two steps (one with no password too, as adding a way in
+/// does), one of their current steps once the entry is known to be
+/// linkable; their sessions then end, their tokens stay.
 pub(crate) async fn link_directory(
     State(app): St,
     v: Viewer,
     Path(name): Path<String>,
     ClientAddr(addr): ClientAddr,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let Some(user) = v.caller.user.clone() else {
@@ -700,8 +722,8 @@ pub(crate) async fn link_directory(
     };
     let typed = form_get(&form, "user").to_string();
     let password = form_get(&form, "password").to_string();
-    let n = name.clone();
-    let done = api::blocking(&app, move |app| {
+    let (n, me) = (name.clone(), user.clone());
+    let found = api::blocking(&app, move |app| {
         let i = match store::named(&app.db, &n) {
             Ok(i) if i.enabled && !i.oauth() => i,
             Ok(_) | Err(Error::NotFound(_)) => {
@@ -711,20 +733,73 @@ pub(crate) async fn link_directory(
             }
             Err(e) => return Err(e),
         };
-        let ext = crate::auth::ldap::entry(&app.auth, &i, &typed, &password, &addr)?;
-        accounts::link(app, &user.name, &user, &i, &ext)?;
+        let has = app.auth.has_password(me.id)?;
+        Ok((i, has, app.auth.two_step_on(me.id)?))
+    })
+    .await;
+    let (i, has, two_step) = match found {
+        Ok(f) => f,
+        Err(e) => return err_part(e),
+    };
+    // The current password first: it costs nothing, and the directory's
+    // bind, which clears the count of the name typed (the person's own,
+    // often), would otherwise clear its wrong guesses each time.
+    if !two_step
+        && has
+        && let Err(e) = api::current_password(&app, &user.name, form_get(&form, "old"), &addr).await
+    {
+        return err_part(e);
+    }
+    let (me, at) = (user.clone(), addr.clone());
+    let bound = api::blocking(&app, move |app| {
+        let ext = crate::auth::ldap::entry(&app.auth, &i, &typed, &password, &at)?;
+        accounts::may_link(app, &me, &i, &ext)?;
+        Ok((i, ext))
+    })
+    .await;
+    let (i, ext) = match bound {
+        Ok(b) => b,
+        Err(e) => {
+            return match crate::auth::lockout::after_delay(e).await {
+                Error::LoginFailed(_) => msg(
+                    false,
+                    format!("{name} does not know that user name and password."),
+                ),
+                e => err_part(e),
+            };
+        }
+    };
+    // A step last: a code or a touch is spent, so not on an entry the
+    // directory refused or that cannot be linked.
+    if two_step {
+        let sid = api::cookie(&headers, api::session_cookie(&app, &headers)).unwrap_or_default();
+        let (step, me, at) = (super::account::step_of(&form), user.clone(), addr.clone());
+        let checked =
+            api::blocking(&app, move |app| app.step_for_change(&me, &sid, &step, &at)).await;
+        if let Err(e) = checked {
+            return err_part(crate::auth::lockout::after_delay(e).await);
+        }
+    }
+    let me = user.clone();
+    let done = api::blocking(&app, move |app| {
+        accounts::link_as(app, &me.name, &me, &i, &ext, has)?;
         Ok(ext.username)
     })
     .await;
     match done {
+        Ok(there) if has => {
+            let mut r = msg(
+                true,
+                format!(
+                    "Linked your {name} account {there}. Log in again with your {name} password."
+                ),
+            );
+            r.headers_mut()
+                .insert("HX-Redirect", HeaderValue::from_static("/login"));
+            r
+        }
         Ok(there) => super::states::done_again(&format!("Linked your {name} account {there}.")),
-        Err(e) => match crate::auth::lockout::after_delay(e).await {
-            Error::LoginFailed(_) => msg(
-                false,
-                format!("{name} does not know that user name and password."),
-            ),
-            e => err_part(e),
-        },
+        Err(e) => err_part(e),
     }
 }
 

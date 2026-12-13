@@ -1,7 +1,8 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Lane b (P10b), lane a (P10c): My account's linked accounts; Unlink of
    the last way in off, with why. Lane a (P10e): an entry at a directory
-   linked by its name and password there. #}
+   linked by its name and password there; the password here goes, so
+   one of the person's steps, else that password, is asked first. #}
 <h2>Linked accounts</h2>
 <p class="why">Accounts elsewhere you sign in with, from the login page's “Continue with” buttons.</p>
 {% if rows.is_empty() %}<p class="empty-hint">No linked accounts.</p>{% else %}
@@ -14,10 +15,12 @@
 {% for d in dirs %}
 <div class="modal" id="m-dir-{{ loop.index }}" role="dialog" aria-modal="true" aria-labelledby="m-dir-{{ loop.index }}-h">
   <h2 id="m-dir-{{ loop.index }}-h">Link your {{ d }} account</h2>
-  <p>Type your user name and password at the {{ d }} directory.{% if password %} Your password here still signs you in: the directory's signs in only people who have none here.{% else %} Once linked, you sign in here with your name here and your {{ d }} password.{% endif %}</p>
-  <form hx-post="/c/me/directory/{{ d|urlencode }}" hx-target="#m-dir-{{ loop.index }}-result">
+  <p>Type your user name and password at the {{ d }} directory. Once linked, you sign in here with your name here and your {{ d }} password.{% if password %} Linking drops your password here, and you log in again.{% endif %}</p>
+  <form hx-post="/c/me/directory/{{ d|urlencode }}" hx-target="#m-dir-{{ loop.index }}-result"{% if two_step %} data-step-form{% endif %}>
     <label class="field"><span>User name at {{ d }}</span><input class="in" name="user" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
     <label class="field"><span>Password at {{ d }}</span><input class="in" type="password" name="password" required autocomplete="off"></label>
+    {% if two_step %}<p class="why">Then show it is you, with a step you have now.</p>
+    {% include "account_step.html" %}{% else if password %}<label class="field"><span>Your current password here</span><input class="in" type="password" name="old" required autocomplete="current-password"></label>{% endif %}
     <div class="result" id="m-dir-{{ loop.index }}-result"></div>
     <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="submit">Link</button></div>
   </form>

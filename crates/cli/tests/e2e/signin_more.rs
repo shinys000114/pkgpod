@@ -512,8 +512,10 @@ fn signin_a_limited_token_unlinks_nothing() {
 /// directory entry under My account by its name and password there. A
 /// wrong password counts with the login form's guesses at that name;
 /// an entry linked to someone else, and a second one there, are
-/// refused. One with no password here then signs in with the
-/// directory's; one with a password keeps signing in with theirs.
+/// refused. They then sign in with the directory's password: linking
+/// asks for their password here and drops it (their sessions end, their
+/// tokens stay); a wrong one, or a wrong one at the directory, changes
+/// nothing. One with no password here is asked none.
 #[test]
 fn signin_a_directory_entry_is_linked_without_auto_signup() {
     let s = Server::start();
@@ -530,21 +532,35 @@ fn signin_a_directory_entry_is_linked_without_auto_signup() {
     assert_eq!(form(&s, "alice", "hello123"), (200, None));
     assert_eq!(binds(), 0);
 
-    let link = |c: &Console, user: &str, password: &str| {
+    let link = |c: &Console, user: &str, password: &str, old: &str| {
         c.send(
             "/c/me/directory/dir",
-            &[("user", user), ("password", password)],
+            &[("user", user), ("password", password), ("old", old)],
         )
     };
+    let (st, _, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        As::User("carol", "carol-password"),
+        json!({"name": "ci"}),
+    );
+    assert_eq!(st, 201);
+    let tokens = "SELECT count(*) FROM tokens t JOIN users u ON u.id = t.user \
+                  WHERE u.name = 'carol'";
     let carol = Console::login(&s, "carol", "carol-password");
     let page = carol.text("/account");
     assert!(
         page.contains("data-modal=\"m-dir-1\">Link dir…</button>")
             && page.contains("hx-post=\"/c/me/directory/dir\"")
-            && page.contains("Your password here still signs you in"),
+            && page.contains("Linking drops your password here, and you log in again.")
+            && page.contains(
+                "<span>Your current password here</span><input class=\"in\" \
+                 type=\"password\" name=\"old\""
+            ),
         "{page}"
     );
-    let said = link(&carol, "alice", "wrong-password");
+    let said = link(&carol, "alice", "wrong-password", "carol-password");
     assert!(
         said.contains("dir does not know that user name and password"),
         "{said}"
@@ -554,24 +570,52 @@ fn signin_a_directory_entry_is_linked_without_auto_signup() {
         &[("user", "alice"), ("password", "hello123")],
     );
     assert!(said.contains("no directory nodir"), "{said}");
-    let said = link(&carol, "alice", "hello123");
-    assert!(said.contains("Linked your dir account alice."), "{said}");
+    // A wrong password here links nothing, and keeps the session.
+    let said = link(&carol, "alice", "hello123", "wrong-password");
+    assert!(said.contains("current password is wrong"), "{said}");
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["0"]);
+    assert!(carol.text("/account").contains("Link dir…"));
+    assert!(form(&s, "carol", "carol-password").1.is_some());
+    let r = carol
+        .post("/c/me/directory/dir")
+        .form(&[
+            ("user", "alice"),
+            ("password", "hello123"),
+            ("old", "carol-password"),
+        ])
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-redirect"], "/login");
+    let said = r.text().unwrap();
+    assert!(
+        said.contains("Linked your dir account alice. Log in again with your dir password."),
+        "{said}"
+    );
     assert_eq!(audited_rows(&s, "carol", "identity link"), ["dir alice"]);
+    assert_eq!(
+        audited_rows(&s, "carol", "password"),
+        ["dropped: signs in through dir"]
+    );
+    // Her password here is gone, her sessions with it; the directory's
+    // signs her in, and her token stays.
+    assert_eq!(db_rows(&s, tokens), ["1"]);
+    assert!(!carol.text("/account").contains("Linked accounts"));
+    assert_eq!(form(&s, "carol", "carol-password"), (200, None));
+    assert!(form(&s, "carol", "hello123").1.is_some());
+    let carol = Console::login(&s, "carol", "hello123");
     let page = carol.text("/account");
     assert!(!page.contains("m-dir-"), "linked: offered no more");
     assert!(page.contains("<td class=\"name\">dir</td><td>alice</td>"));
-    let said = link(&carol, "bob", "bob12345");
+    let said = link(&carol, "bob", "bob12345", "");
     assert!(
         said.contains("Your account is linked to another dir account"),
         "{said}"
     );
     let dave = Console::login(&s, "dave", "dave-password");
-    let said = link(&dave, "alice", "hello123");
+    let said = link(&dave, "alice", "hello123", "dave-password");
     assert!(said.contains("linked to another user"), "{said}");
     assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["1"]);
-    // carol's password here still signs her in, not the directory's.
-    assert_eq!(form(&s, "carol", "hello123"), (200, None));
-    assert!(form(&s, "carol", "carol-password").1.is_some());
+    assert!(form(&s, "dave", "dave-password").1.is_some());
 
     // erin, with no password here, links bob's entry and signs in with
     // its password from then on.
@@ -582,25 +626,60 @@ fn signin_a_directory_entry_is_linked_without_auto_signup() {
         page.contains("Once linked, you sign in here with your name here and your dir password."),
         "{page}"
     );
-    let said = link(&erin, "bob", "bob12345");
+    assert!(!page.contains("Linking drops"), "{page}");
+    let said = link(&erin, "bob", "bob12345", "");
     assert!(said.contains("Linked your dir account bob."), "{said}");
+    assert!(!said.contains("Log in again"), "{said}");
     assert!(form(&s, "erin", "bob12345").1.is_some());
 
     // Wrong passwords of Alice through Link count as the login form's
     // of alice: eleven lock both, the right password too.
     std::thread::scope(|sc| {
         for _ in 0..11 {
-            sc.spawn(|| link(&dave, "Alice", "wrong-password"));
+            sc.spawn(|| link(&dave, "Alice", "wrong-password", "dave-password"));
         }
     });
-    let said = link(&dave, "alice", "hello123");
+    let said = link(&dave, "alice", "hello123", "dave-password");
     assert!(said.contains("failed logins"), "{said}");
     assert_eq!(form(&s, "alice", "hello123").0, 429);
     // A name no user may have is not sent to the directory.
     let n = binds();
-    let said = link(&dave, "a b", "hello123");
+    let said = link(&dave, "a b", "hello123", "dave-password");
     assert!(said.contains("does not know"), "{said}");
     assert_eq!(binds(), n);
+}
+
+/// Lane a (P10e): wrong current passwords sent with Link count toward
+/// the person's lock, though the directory takes their entry's (of
+/// their own name, whose count a taken password clears): ten, then an
+/// eleventh, lock them, and the right one then links nothing.
+#[test]
+fn signin_linking_counts_wrong_current_passwords() {
+    let s = Server::start();
+    let (url, _) = fake(Mode::Answer);
+    s.pkgpod(&format!(
+        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+         --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
+    ));
+    s.add_user("alice", &[]);
+    let alice = Console::login(&s, "alice", "alice-password");
+    let link = |old: &str| {
+        alice.send(
+            "/c/me/directory/dir",
+            &[("user", "alice"), ("password", "hello123"), ("old", old)],
+        )
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..10 {
+            sc.spawn(|| link("wrong-password"));
+        }
+    });
+    let said = link("wrong-password");
+    assert!(said.contains("failed logins"), "{said}");
+    let said = link("alice-password");
+    assert!(said.contains("failed logins"), "{said}");
+    assert_eq!(db_rows(&s, "SELECT count(*) FROM identities"), ["0"]);
+    assert_eq!(form(&s, "alice", "alice-password").0, 429);
 }
 
 /// Lane a (P10e): once a rule goes, the last one or one of several, the

@@ -3386,6 +3386,37 @@ pub(crate) struct PasswordReq {
     pub(crate) key: Option<two_step::Assertion>,
 }
 
+/// The current password of user `name`, as a change of a signed-in
+/// person's asks it (their password's, lane a (P10e): their directory
+/// entry's linking, which takes it away): a password login's check
+/// from `addr`, counted and locked as one is
+/// ([`crate::auth::lockout`]). Refused 403 when wrong (once the wait
+/// its failures ask for has passed), 429 when locked.
+pub(crate) async fn current_password(
+    app: &Arc<App>,
+    name: &str,
+    old: &str,
+    addr: &str,
+) -> Result<()> {
+    use crate::auth::lockout::Refused;
+    let (n2, old, addr) = (name.to_string(), old.to_string(), addr.to_string());
+    let checked = blocking(app, move |app| {
+        Ok(app.auth.sign_in(&n2, &old, "api", &addr))
+    })
+    .await?;
+    match checked {
+        Ok((x, _)) if x.scope.is_none() => Ok(()),
+        Err(r @ Refused::Locked(_)) => Err(r.into()),
+        Err(Refused::Wrong(d)) => {
+            tokio::time::sleep(d).await;
+            Err(Error::Forbidden("the current password is wrong".into()))
+        }
+        Ok(_) | Err(Refused::SecondFactor | Refused::Enroll) => {
+            Err(Error::Forbidden("the current password is wrong".into()))
+        }
+    }
+}
+
 pub(crate) async fn my_password(
     State(app): St,
     Who(c): Who,
@@ -3393,7 +3424,6 @@ pub(crate) async fn my_password(
     headers: axum::http::HeaderMap,
     Json(mut req): Json<PasswordReq>,
 ) -> Result<StatusCode> {
-    use crate::auth::lockout::Refused;
     let user = app.require_user(&c)?.clone();
     let name = user.name.clone();
     let me = user.clone();
@@ -3452,25 +3482,8 @@ pub(crate) async fn my_password(
             }
         }
     } else {
-        // The current password is a password login's: counted, and
-        // locked as one is ([`crate::auth::lockout`]); the session
-        // took its second step already, so none is asked.
-        let (n2, old) = (name.clone(), req.old.clone());
-        let checked = blocking(&app, move |app| {
-            Ok(app.auth.sign_in(&n2, &old, "api", &addr))
-        })
-        .await?;
-        match checked {
-            Ok((x, _)) if x.scope.is_none() => {}
-            Err(r @ Refused::Locked(_)) => return Err(r.into()),
-            Err(Refused::Wrong(d)) => {
-                tokio::time::sleep(d).await;
-                return Err(Error::Forbidden("the current password is wrong".into()));
-            }
-            Ok(_) | Err(Refused::SecondFactor | Refused::Enroll) => {
-                return Err(Error::Forbidden("the current password is wrong".into()));
-            }
-        }
+        // The session took its second step already, so none is asked.
+        current_password(&app, &name, &req.old, &addr).await?;
     }
     blocking(&app, move |app| {
         let n = app.auth.set_password(&name, &req.new, req.revoke_tokens)?;

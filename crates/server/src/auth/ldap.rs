@@ -10,9 +10,9 @@
 //! Only a sign-in binds ([`Auth::sign_in`]: the console's login,
 //! `POST /api/v1/login`, a password change), and lane a (P10e) a
 //! signed-in person's linking of their entry ([`entry`]) at any enabled
-//! LDAP integration, counted as a sign-in with that name is: a password
-//! sent with Basic to the API or a serving listener never reaches the
-//! directory.
+//! LDAP integration, counted as a sign-in with that name is (their
+//! password here then dropped): a password sent with Basic to the API
+//! or a serving listener never reaches the directory.
 //! Lane s (P10c): Basic of an LDAP user is refused as Basic of a name
 //! no user has is, a wrong password after a check of the same length,
 //! counted toward a lock the same: what it answers never tells the
