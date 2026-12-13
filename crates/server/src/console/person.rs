@@ -405,7 +405,12 @@ pub(crate) fn rule_teams(app: &App, user: i64) -> Result<HashMap<String, String>
 
 /// The person's drawer again, `toast` said: what a change from it
 /// answers (the drawer stays open, as it is now).
-async fn drawer_again(app: &Arc<App>, v: &Viewer, user: &str, toast: String) -> Response {
+pub(crate) async fn drawer_again(
+    app: &Arc<App>,
+    v: &Viewer,
+    user: &str,
+    toast: String,
+) -> Response {
     let c = v.caller.clone();
     let me = v.s.user.clone();
     let subject = format!("user:{user}");
@@ -470,7 +475,23 @@ pub(crate) async fn identity_unlink(
         api::signin::user_identity_delete(State(app.clone()), v.who(), Path((user.clone(), id)));
     match r.await {
         Ok(_) => {
-            let toast = format!("Unlinked an account of {user}.");
+            // Lane p (P10e): their last way in gone, said as Let back
+            // in says it (the drawer said it first, as it does now).
+            let name = user.clone();
+            let none = api::blocking(&app, move |app| {
+                let u = app.auth.user(&name)?;
+                app.auth.no_way_in(u.id)
+            })
+            .await
+            .unwrap_or(false);
+            let toast = if none {
+                format!(
+                    "Unlinked an account of {user}: they have no way to sign in now. Give them a \
+                     password, then they link their accounts again."
+                )
+            } else {
+                format!("Unlinked an account of {user}.")
+            };
             drawer_again(&app, &v, &user, toast).await
         }
         Err(e) => err_part(e),

@@ -1129,6 +1129,13 @@ fn schemas() -> Value {
                             "How many linked accounts the change unlinked: let back in (disabled false), a user loses those kept while it was locked out.",
                         ),
                     ),
+                    // Lane p (P10e).
+                    (
+                        "no_way_in",
+                        text_bool(
+                            "The user may sign in but has no way to: no password, and no account linked at an enabled sign-in integration (as one who had none is once let back in). A warning, not a refusal: give it a password (password), then it links its accounts again.",
+                        ),
+                    ),
                 ],
                 &[
                     "name",
@@ -1137,6 +1144,7 @@ fn schemas() -> Value {
                     "created",
                     "tokens_deleted",
                     "identities_unlinked",
+                    "no_way_in",
                 ],
             ),
         ),
@@ -2143,6 +2151,14 @@ fn schemas() -> Value {
                         "revoke_tokens",
                         json!({"type": "boolean", "description": "Delete every token of the user too; left out: they are kept."}),
                     ),
+                    // Lane p (P10e).
+                    (
+                        "code",
+                        text(
+                            "One who has no password and signs in in two steps, setting a first one: a code from the authenticator app, or a recovery code (or key).",
+                        ),
+                    ),
+                    ("key", sref("KeyAssertion")),
                 ],
                 &["new"],
             ),
@@ -2799,7 +2815,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "The packages the caller may read.", array(sref("Package"))),
         op("get", "/api/v1/me", "me", "The caller.")
             .reply(200, "The caller.", sref("Me")),
-        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens. The current password is checked alone (no second step); one who has none sets one from a console session without it. A user who signs in in two steps, or whom the server's two_factor asks to turn it on first, changes it from a session, not with a token (403).")
+        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens. The current password is checked alone (no second step); one who has none sets one from a console session without it, giving one of their second steps (code or key) if they sign in in two steps (400 without, 401 a wrong code). A user who signs in in two steps, or whom the server's two_factor asks to turn it on first, changes it from a session, not with a token (403).")
             .body("PasswordChange")
             .empty(204, "Changed."),
         op("post", "/api/v1/login", "login", "A login token (90 days, as pkgpod login makes; with destroy, one that may do what cannot be undone, for 1 day) for a user's password {user, password, code?, name?, admin?, destroy?}; no other credential; destroy only with admin (400). A user who signs in in two steps sends the code from their authenticator app or a recovery code too: without it, or with a wrong one, 401 code second_factor (wrong codes are counted toward a lock as wrong passwords are); a user the server's two_factor asks to turn it on first gets 403 code second_factor_setup. Its body, read before anyone is known, is at most 16 KiB (413) and comes whole within 10 seconds (408).")
@@ -2810,7 +2826,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/users", "user_create", "Create {name, password, admin?} (server admin).")
             .body("UserCreate")
             .reply(201, "The new user.", sref("User")),
-        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?, keep_tokens?} (server admin). A new password ends the user's console sessions and deletes its tokens unless keep_tokens. A user made a server admin loses its tokens of role admin that name no repository (made as a repository admin's, they would act as a server admin's): it makes a new one (pkgpod login --admin).")
+        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?, keep_tokens?} (server admin). A new password ends the user's console sessions and deletes its tokens unless keep_tokens. A user made a server admin loses its tokens of role admin that name no repository (made as a repository admin's, they would act as a server admin's): it makes a new one (pkgpod login --admin). Let back in (disabled false), it loses its linked accounts; no_way_in says when it is left with no way to sign in.")
             .body("UserPatch")
             .reply(200, "The user as changed, and how many of its tokens went.", sref("UserChanged")),
         op("delete", "/api/v1/users/{user}", "user_delete", "Delete a user (server admin).")

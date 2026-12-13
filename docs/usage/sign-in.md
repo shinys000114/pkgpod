@@ -49,9 +49,11 @@ their tokens, as for a password that may have leaked, unless
 
 Who has no password here (an account made at its first sign-in through
 another service) sets one under My account, Password, with "Set
-password": it asks for no current one. Who signs in with a directory's
-password has no Password section: the password is the directory's, and
-changes there.
+password": it asks for no current one, but one of their second steps
+if they sign in in two steps (a code, or a touch of their key), so that
+a browser left signed in sets no password. Who signs in with a
+directory's password has no Password section: the password is the
+directory's, and changes there.
 
 Password logins slow down and lock after failures: from the third
 wrong one in a row the answer waits a second, doubling up to 8; after
@@ -187,7 +189,8 @@ it again. The Unlink of your only way to sign in is off, with the
 reason under it: set a password, or link another account, first (the
 server refuses it too, 409). A server admin may unlink anyone's, even
 their last way in: the person then cannot sign in until it is linked
-again or they are given a password, and the console says so before.
+again or they are given a password, and the console says so before
+and after.
 
 ```sh
 pkgpod user identities                # yours
@@ -449,7 +452,12 @@ for what cannot be undone). The console makes no host token itself.
   and the repositories they alone manage, each with a link to fix it.
   "Let back in" gives back signing in alone: deleted tokens do not
   come back, and it unlinks their linked accounts, which they link
-  again. The last server admin who can sign in is not locked out.
+  again. One with no password here is then left with no way to sign
+  in: the console says so before and after, the API's answer has
+  `no_way_in: true` and `pkgpod user set <user> --disabled false`
+  prints a warning; give them a password, then they link their
+  accounts again. The last server admin who can sign in is not locked
+  out.
   From a terminal: `pkgpod user offboard <user>`, which shows the same
   plan and asks (`--yes`: without asking); the API, `GET` (the plan)
   and `POST` (done) `/api/v1/users/<user>/offboard`.

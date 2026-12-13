@@ -48,11 +48,14 @@
   <div class="result"></div>
   {% else %}
   <p class="why">You have no password here: you sign in with {% if me.sso.is_empty() %}a linked account{% else %}{{ me.sso }}{% endif %}. Set one to sign in without it too.</p>
-  <form hx-post="/c/password" hx-target="next .result">
+  <form hx-post="/c/password" hx-target="next .result"{% if me.on() %} data-step-form{% endif %}>
     <div class="row2">
       <label class="field acct-field"><span>New</span><input class="in" type="password" name="new" required minlength="8" autocomplete="new-password"></label>
       <label class="field acct-field"><span>Again</span><input class="in" type="password" name="again" required minlength="8" autocomplete="new-password"></label>
     </div>
+    {# Lane p (P10e): no Current to ask, so one of their second steps. #}
+    {% if me.on() %}<p class="why">Then show it is you, with a step you have now.</p>
+    {% include "account_step.html" %}{% endif %}
     <p class="acct-acts"><button class="btn primary" type="submit">Set password</button></p>
   </form>
   <div class="result"></div>

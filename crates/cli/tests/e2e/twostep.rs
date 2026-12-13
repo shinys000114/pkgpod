@@ -1483,6 +1483,49 @@ fn two_step_my_account_without_a_password() {
     assert!(page.contains("data-modal=\"m-unlink-"), "{page}");
 }
 
+/// Lane p (P10e): one who has no password and signs in in two steps
+/// sets a first one with one of those steps, not with their session
+/// alone: the API asks a code (or a key's touch) and counts a wrong
+/// one; My account's form asks it under New and Again.
+#[test]
+fn two_step_a_first_password_asks_a_step() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    gitea_integration(&s, "corp-sso");
+    s.add_user("fay", &[]);
+    let fay = Session::of(&s, "fay", "fay-password");
+    let (_, codes) = fay.turn_on_app();
+    passwordless(&s, "fay", "corp-sso");
+    let (_, page) = fay.page("/account");
+    for want in [
+        "<form hx-post=\"/c/password\" hx-target=\"next .result\" data-step-form>",
+        "Then show it is you, with a step you have now.",
+        "A code from your authenticator app, or a recovery code</span><input class=\"in\" \
+         name=\"code\"",
+        "Set password</button>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("name=\"old\""), "{page}");
+    let path = "/api/v1/me/password";
+    let (st, v) = fay.call(Method::POST, path, json!({"new": "fay-new-password"}));
+    assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
+    let wrong = json!({"new": "fay-new-password", "code": "000000"});
+    let (st, v) = fay.call(Method::POST, path, wrong);
+    assert_eq!((st, &v["code"]), (401, &json!("second_factor")), "{v}");
+    let (h, said) = fay.form(
+        "/c/password",
+        &[
+            ("new", "fay-new-password"),
+            ("again", "fay-new-password"),
+            ("code", &codes[0]),
+        ],
+    );
+    assert!(said.contains("Password set. Log in again"), "{said}");
+    assert_eq!(h["hx-redirect"], "/login");
+}
+
 /// `pkgpod admin <args>` on `s`'s data with `stdin`: (ok, output).
 fn admin_in(s: &Server, args: &[&str], stdin: &str) -> (bool, String) {
     use std::io::Write;

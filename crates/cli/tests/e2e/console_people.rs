@@ -371,8 +371,12 @@ fn people_sign_in_drawer_and_lock_out() {
         .send()
         .unwrap();
     assert_eq!(r.headers()["hx-retarget"], "#who-body");
+    // Lane p (P10e): and told she has no way in now, with the fix.
     assert!(
-        toast(&r).contains("Unlinked an account of carol."),
+        toast(&r).contains(
+            "Unlinked an account of carol: they have no way to sign in now. Give them a \
+             password, then they link their accounts again."
+        ),
         "{}",
         toast(&r)
     );
@@ -516,6 +520,103 @@ fn people_sign_in_drawer_and_lock_out() {
     let r = boss.post("/c/users/boss/offboard").send().unwrap();
     assert_eq!(r.headers()["hx-retarget"], "#offboard-result");
     assert!(r.text().unwrap().contains("class=\"error\""));
+}
+
+/// Lane p (P10e): Let back in of one who has no password leaves them no
+/// way to sign in (their linked accounts go): warned of, not refused,
+/// in the drawer before (with the browser's confirm) and after, in the
+/// API's answer (`no_way_in`) and by `pkgpod user set`; one with a
+/// password is not warned.
+#[test]
+fn people_let_back_in_with_no_way_in() {
+    let s = Server::start();
+    s.pkgpod(&format!("settings --console-url {}", s.api));
+    crate::twostep::gitea_integration(&s, "corp-sso");
+    s.add_user("gus", &[]);
+    s.add_user("hal", &[]);
+    crate::twostep::passwordless(&s, "gus", "corp-sso");
+    crate::twostep::passwordless(&s, "hal", "corp-sso");
+    sql(&s, "UPDATE users SET password = 'x' WHERE name = 'hal';");
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let set = |who: &str, off: bool| {
+        let path = format!("/api/v1/users/{who}");
+        let (st, v, _) = call(&s, Method::PATCH, &path, admin, json!({"disabled": off}));
+        assert_eq!(st, 200, "{v}");
+        v
+    };
+    for who in ["gus", "hal"] {
+        assert_eq!(set(who, true)["no_way_in"], false);
+    }
+    let v = set("gus", false);
+    assert_eq!(
+        (&v["identities_unlinked"], &v["no_way_in"]),
+        (&json!(1), &json!(true)),
+        "{v}"
+    );
+    let v = set("hal", false);
+    assert_eq!(
+        (&v["identities_unlinked"], &v["no_way_in"]),
+        (&json!(1), &json!(false)),
+        "{v}"
+    );
+
+    // The CLI prints it, with the fix.
+    s.cli(&["user", "set", "gus", "--disabled", "true"])
+        .unwrap();
+    let out = s
+        .cli(&["user", "set", "gus", "--disabled", "false"])
+        .unwrap();
+    assert!(
+        out.contains(
+            "warning: gus has no way to sign in: no password, and no linked account; give it a \
+             password (pkgpod user set gus --password), then it links its accounts again"
+        ),
+        "{out}"
+    );
+    let out = s
+        .cli(&["user", "set", "hal", "--disabled", "true"])
+        .unwrap();
+    assert!(!out.contains("no way to sign in"), "{out}");
+
+    // The drawer: said before, asked by the browser, said after.
+    s.cli(&["user", "set", "gus", "--disabled", "true"])
+        .unwrap();
+    let boss = Console::admin(&s, "boss");
+    let gus = boss.text("/people/rights?subject=user:gus");
+    for want in [
+        "<b>They have no password here, so they would have no way to sign in:</b> give them one \
+         first (Password, above), then they link their accounts again.",
+        "hx-confirm=\"Let gus back in with no way to sign in? They have no password here, and \
+         their linked accounts are unlinked. Give them a password first, or they cannot sign in \
+         to link them again.\">Let back in</button>",
+    ] {
+        assert!(gus.contains(want), "{want}: {gus}");
+    }
+    let hal = boss.text("/people/rights?subject=user:hal");
+    assert!(hal.contains(">Let back in</button>"), "{hal}");
+    assert!(!hal.contains("no way to sign in"), "{hal}");
+    let r = boss
+        .post("/c/users/gus")
+        .form(&[("disabled", "false")])
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-retarget"], "#who-body");
+    assert!(
+        toast(&r).contains(
+            "gus has no way to sign in: give them a password, then they link their accounts again."
+        ),
+        "{}",
+        toast(&r)
+    );
+    assert!(r.text().unwrap().contains("Can sign in."));
+    let r = boss
+        .post("/c/users/hal")
+        .form(&[("disabled", "false")])
+        .send()
+        .unwrap();
+    assert!(toast(&r).is_empty(), "{}", toast(&r));
+    assert_eq!(r.headers()["hx-refresh"], "true");
 }
 
 /// Make a token: a master token for many hosts reads alone whatever the

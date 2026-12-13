@@ -3375,17 +3375,28 @@ pub(crate) struct PasswordReq {
     /// Delete every token of the user too (left out: they are kept).
     #[serde(default)]
     pub(crate) revoke_tokens: bool,
+    /// Lane p (P10e): one current second step of one who has no
+    /// password and signs in in two steps, setting a first one: a code
+    /// (the authenticator app's, or a recovery code)...
+    #[serde(default)]
+    pub(crate) code: String,
+    /// ... or a security key's answer to the session's challenge
+    /// (`POST /api/v1/me/keys/challenge`).
+    #[serde(default)]
+    pub(crate) key: Option<two_step::Assertion>,
 }
 
 pub(crate) async fn my_password(
     State(app): St,
     Who(c): Who,
     ClientAddr(addr): ClientAddr,
-    Json(req): Json<PasswordReq>,
+    headers: axum::http::HeaderMap,
+    Json(mut req): Json<PasswordReq>,
 ) -> Result<StatusCode> {
     use crate::auth::lockout::Refused;
     let user = app.require_user(&c)?.clone();
     let name = user.name.clone();
+    let me = user.clone();
     let (has, two_step, enrol, ldap) = blocking(&app, move |app| {
         let two_step = app.auth.two_step_on(user.id)?;
         Ok((
@@ -3422,7 +3433,24 @@ pub(crate) async fn my_password(
     }
     if !has && c.scope.is_none() && req.old.is_empty() {
         // One who has no password (who signs in elsewhere) sets one
-        // from a session.
+        // from a session. Lane p (P10e): one who signs in in two steps
+        // gives one of them first, as for a change of their steps: a
+        // session alone (one stolen too) sets no password.
+        if two_step {
+            let sid = cookie(&headers, session_cookie(&app, &headers)).unwrap_or_default();
+            let step = two_step::StepReq {
+                code: std::mem::take(&mut req.code),
+                key: req.key.take(),
+            };
+            let addr = addr.clone();
+            let checked = blocking(&app, move |app| {
+                app.step_for_change(&me, &sid, &step, &addr)
+            })
+            .await;
+            if let Err(e) = checked {
+                return Err(crate::auth::lockout::after_delay(e).await);
+            }
+        }
     } else {
         // The current password is a password login's: counted, and
         // locked as one is ([`crate::auth::lockout`]); the session
@@ -3556,6 +3584,9 @@ pub(crate) async fn user_patch(
         let mut v = json!(u);
         v["tokens_deleted"] = json!(gone + admin_gone);
         v["identities_unlinked"] = json!(unlinked);
+        // Lane p (P10e): able to sign in, and no way to (let back in
+        // with no password: its links went): said, not refused.
+        v["no_way_in"] = json!(app.auth.no_way_in(u.id)?);
         Ok(Json(v))
     })
     .await

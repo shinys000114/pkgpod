@@ -302,6 +302,7 @@ pub(crate) async fn password(
     State(app): St,
     v: Viewer,
     addr: crate::auth::lockout::ClientAddr,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     if form_get(&form, "new") != form_get(&form, "again") {
@@ -312,12 +313,17 @@ pub(crate) async fn password(
     let had = api::blocking(&app, move |app| app.auth.has_password(id))
         .await
         .unwrap_or(true);
+    // Lane p (P10e): a first password of one who signs in in two
+    // steps carries one of them (the form's, as for a change of steps).
+    let step = step_of(&form);
     let req = api::PasswordReq {
         old: form_get(&form, "old").to_string(),
         new: form_get(&form, "new").to_string(),
         revoke_tokens: form_get(&form, "revoke_tokens") == "on",
+        code: step.code,
+        key: step.key,
     };
-    match api::my_password(State(app), v.who(), addr, Json(req)).await {
+    match api::my_password(State(app), v.who(), addr, headers, Json(req)).await {
         Ok(_) => {
             let mut r = msg(
                 true,

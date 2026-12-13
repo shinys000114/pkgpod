@@ -987,7 +987,17 @@ pub(crate) async fn user_change(
         // the old one, as with `pkgpod admin reset-password`.
         keep_tokens: false,
     };
-    match api::user_patch(State(app), v.who(), Path(user), Json(req)).await {
+    match api::user_patch(State(app.clone()), v.who(), Path(user.clone()), Json(req)).await {
+        // Lane p (P10e): left with no way to sign in (let back in with
+        // no password): said in the drawer, which stays open on the
+        // Password to give.
+        Ok(Json(done)) if done["no_way_in"] == true => {
+            let toast = format!(
+                "{user} has no way to sign in: give them a password, then they link their \
+                 accounts again."
+            );
+            super::person::drawer_again(&app, &v, &user, toast).await
+        }
         Ok(_) => refresh(),
         Err(e) => err_part(e),
     }

@@ -3,8 +3,9 @@
 //! A QR code drawn as SVG, for an authenticator app to scan: error
 //! correction level M, a quiet zone of four modules, the dark modules
 //! as one path coloured by its `fill` attribute (no `style`, which the
-//! console's CSP refuses). The ground is transparent: the page puts the
-//! code on a light background.
+//! console's CSP refuses). Lane p (P10e): on a white ground of its own,
+//! quiet zone and all, so that a phone's camera reads it wherever it is
+//! drawn (a dark page, or the API's `qr` in another program).
 
 use std::fmt::Write as _;
 
@@ -48,7 +49,8 @@ pub fn svg(text: &str) -> String {
     let dim = size + 2 * QUIET;
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {dim} {dim}\" \
-         shape-rendering=\"crispEdges\"><path fill=\"#000\" d=\"{d}\"/></svg>"
+         shape-rendering=\"crispEdges\"><rect width=\"{dim}\" height=\"{dim}\" fill=\"#fff\"/>\
+         <path fill=\"#000\" d=\"{d}\"/></svg>"
     )
 }
 
@@ -68,7 +70,7 @@ mod tests {
         assert!(svg.ends_with("</svg>"), "{svg}");
         assert!(!svg.contains("style"), "{svg}");
         assert_eq!(svg.matches("<path").count(), 1, "{svg}");
-        assert_eq!(svg.matches('<').count(), 3, "{svg}");
+        assert_eq!(svg.matches('<').count(), 4, "{svg}");
 
         // The size of the code at level M, with four modules each side.
         let segs = QrSegment::make_segments(&text);
@@ -87,6 +89,9 @@ mod tests {
             svg.contains(&format!("viewBox=\"0 0 {dim} {dim}\"")),
             "{svg}"
         );
+        // Lane p (P10e): white under it all, the quiet zone too.
+        let ground = format!("<rect width=\"{dim}\" height=\"{dim}\" fill=\"#fff\"/><path");
+        assert!(svg.contains(&ground), "{svg}");
         // The top-left finder pattern's first row starts inside the
         // quiet zone: seven dark modules at (4, 4).
         assert!(svg.contains("d=\"M4,4h7v1h-7z"), "{svg}");

@@ -926,6 +926,29 @@ impl Auth {
         Ok((self.user(name)?, gone, unlinked))
     }
 
+    /// Lane p (P10e): whether user `id` may sign in (not disabled) yet
+    /// has no way to: no password of its own, and no account linked at
+    /// an enabled sign-in integration (an LDAP one's included). So is
+    /// one who had none but linked accounts once let back in
+    /// ([`Auth::set_flags`] unlinks them), or once a server admin
+    /// unlinks the last; warned of, not refused.
+    pub fn no_way_in(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT NOT u.disabled AND u.password IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM identities i JOIN idps d ON d.id = i.idp
+                     WHERE i.user = u.id AND d.enabled)
+                 FROM users u WHERE u.id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .unwrap_or(false))
+    }
+
     pub(crate) fn keep_an_admin(&self, u: &User) -> Result<()> {
         let others: i64 = self.db.read(|c| {
             c.query_row(

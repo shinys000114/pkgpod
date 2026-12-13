@@ -4401,6 +4401,14 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 if let Some(n) = v["identities_unlinked"].as_u64().filter(|n| *n > 0) {
                     println!("{n} linked account(s) of {name} unlinked: it links them again");
                 }
+                // Lane p (P10e): left with no way to sign in (a warning).
+                if v["no_way_in"] == true {
+                    println!(
+                        "warning: {name} has no way to sign in: no password, and no linked \
+                         account; give it a password (pkgpod user set {name} --password), then \
+                         it links its accounts again"
+                    );
+                }
             });
         }
         UserCmd::Delete { name, yes } => {
