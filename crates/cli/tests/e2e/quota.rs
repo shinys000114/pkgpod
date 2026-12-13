@@ -753,3 +753,61 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
             .all(|l| !l.starts_with("carol"))
     );
 }
+
+// Lane c (P10e).
+/// An image's layer counts against its repository's quota as its upload
+/// completes, sent in chunks without a length too, not at the next
+/// measure: the manifest that names it and a measure count it once, and
+/// once a refusing quota is past, the next upload is refused before its
+/// body.
+#[test]
+fn quota_counts_an_image_layer_as_its_upload_completes() {
+    let s = Server::start();
+    repo(&s, "img -f oci");
+    let tok = token(&s, "ci", "img", true);
+    cli_ok(&s, "repo set img quota_mib=1");
+    cli_ok(&s, "repo usage img --measure");
+    let used = || usage(&s, "img")["used"].as_u64().unwrap();
+    assert_eq!(used(), 0);
+    let reg = Reg::of(&s, Some(&tok));
+    let cfg = reg.blob("img/app", b"{}");
+    let layer = noise(600 * KIB, 1);
+    let one = reg.blob("img/app", &layer);
+    assert_eq!(used(), 600 * KIB as u64 + 2);
+    // Again: nothing more.
+    reg.blob("img/app", &layer);
+    assert_eq!(used(), 600 * KIB as u64 + 2);
+    let m = image_manifest(&cfg, &[(&one, layer.len())], None);
+    let (st, out) = reg.manifest("img/app", "1.0", OCI_M, &m);
+    assert_eq!(st, 201, "{out}");
+    let pushed = used();
+    assert_eq!(pushed, 600 * KIB as u64 + 2 + m.len() as u64);
+    cli_ok(&s, "repo usage img --measure");
+    assert_eq!(used(), pushed);
+
+    // Refusing: a layer sent without a length passes (its chunks fit),
+    // and counts; the next upload is refused before its body.
+    cli_ok(&s, "repo set img quota_refuse=true");
+    let r = reg
+        .req(M::POST, "/v2/img/app/blobs/uploads/")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 202);
+    let at = r.headers()["location"].to_str().unwrap().to_string();
+    let two = noise(600 * KIB, 2);
+    let d = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(&two).sha256);
+    let chunked = reqwest::blocking::Body::new(std::io::Cursor::new(two.clone()));
+    let r = reg
+        .req(M::PUT, &format!("{at}?digest={d}"))
+        .body(chunked)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+    assert_eq!(used(), pushed + 600 * KIB as u64);
+    let r = reg
+        .req(M::POST, "/v2/img/app/blobs/uploads/")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 507);
+    assert!(refused(&r.text().unwrap(), "img"));
+}

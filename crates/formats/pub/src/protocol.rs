@@ -90,6 +90,33 @@ impl Refuse for Refusals {
             Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
+
+    /// Lane c (P10e): told at the finalizing URL, as the upload's other
+    /// errors are, where dart pub shows it once (of a 507 to the upload
+    /// it shows only that the upload failed, after asking seven times).
+    fn quota(&self, _repo: &RepoInfo, said: &str, address: &str) -> Option<Response> {
+        Some(finalize_at(address, "error", said))
+    }
+}
+
+/// The upload's answer: 204 to the finalizing URL under `base` (the
+/// repository's address as the client reached it), with `text` as its
+/// `key` (`message`, `error`), where dart pub reads it.
+fn finalize_at(base: &str, key: &str, text: &str) -> Response {
+    let mut q = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            q.push(b as char);
+        } else {
+            q.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let mut r = pkgpod_proto::reply::status(StatusCode::NO_CONTENT);
+    if let Ok(v) = HeaderValue::from_str(&format!("{base}api/packages/versions/finalize?{key}={q}"))
+    {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r
 }
 
 pub struct Ask {
@@ -281,21 +308,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             return error(f.status(), f.to_string());
         }
     };
-    let mut q = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            q.push(b as char);
-        } else {
-            q.push_str(&format!("%{b:02X}"));
-        }
-    }
-    let mut r = pkgpod_proto::reply::status(StatusCode::NO_CONTENT);
-    if let Ok(v) = HeaderValue::from_str(&format!(
-        "{}api/packages/versions/finalize?{key}={q}",
-        a.base
-    )) {
-        r.headers_mut().insert(header::LOCATION, v);
-    }
+    let mut r = finalize_at(&a.base, key, &text);
     if let Some(o) = &held {
         pkgpod_proto::reply::set_held(&mut r, o);
     }

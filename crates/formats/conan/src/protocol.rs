@@ -131,6 +131,13 @@ impl Refuse for Refusals {
             Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
+
+    /// Lane c (P10e): a 400 in plain text, which conan shows as it is
+    /// and does not send again (a 507 it sends five times more, and
+    /// shows urllib3's words).
+    fn quota(&self, _repo: &RepoInfo, said: &str, _address: &str) -> Option<Response> {
+        Some(text(StatusCode::BAD_REQUEST, format!("{said}\n")))
+    }
 }
 
 /// An answer about the caller (its token given back, its name): kept by

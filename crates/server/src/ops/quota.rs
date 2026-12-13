@@ -14,7 +14,9 @@
 //!
 //! A format's own answer to a refusal at commit (its 507 in fixed words)
 //! is made the server's ([`rewrite`]): the request's writer tells what
-//! it refused ([`told`]).
+//! it refused ([`told`]). Lane c (P10e): where a format's client would
+//! not show the server's 507 or would ask again for it, it is answered
+//! in the format's shape instead ([`answer_at`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -368,6 +370,30 @@ pub fn answer(said: &str, oci: bool) -> Response {
     r
 }
 
+/// Lane c (P10e): [`answer`] to a write to hosted repository `r` that
+/// its client reached at `address` (its URL, ending in `/`), by a route
+/// declared in `words`: in the shape the format's client shows and does
+/// not ask again for, where the format has one
+/// ([`pkgpod_proto::refuse::Refuse::quota`]), else the server's; marked
+/// [`Refused`] either way.
+pub fn answer_at(
+    app: &App,
+    r: &RepoInfo,
+    words: pkgpod_proto::route::Words,
+    said: &str,
+    address: &str,
+) -> Response {
+    let refuse = words.of(app.registry.refusals(&r.format));
+    let Some(own) = refuse.quota(r, said, address) else {
+        return answer(said, false);
+    };
+    let mut res = own.map(axum::body::Body::new);
+    let st = res.status();
+    cache::set(res.headers_mut(), Class::Error, st);
+    res.extensions_mut().insert(Refused);
+    res
+}
+
 /// Tells that `caller`'s write to repository `repo` (by id) met quota
 /// refusal `e` at commit: the format's answer to it is made the
 /// server's ([`rewrite`]).
@@ -386,8 +412,15 @@ pub fn told(app: &App, repo: i64, caller: &str, e: &pkgpod_engine::Error) {
 
 /// The answer `r` of a format to `caller`'s write to repository `repo`
 /// (by id, of name `name`): where it is a 507 and the write met a quota
-/// refusal ([`told`]), that refusal in its words ([`answer`]).
-pub fn rewrite(app: &App, repo: (i64, &str), caller: &str, oci: bool, r: Response) -> Response {
+/// refusal ([`told`]), that refusal in its words, as `refused` answers
+/// them ([`answer`], [`answer_at`]).
+pub fn rewrite(
+    app: &App,
+    repo: (i64, &str),
+    caller: &str,
+    r: Response,
+    refused: impl FnOnce(&str) -> Response,
+) -> Response {
     if r.status() != StatusCode::INSUFFICIENT_STORAGE {
         return r;
     }
@@ -400,7 +433,7 @@ pub fn rewrite(app: &App, repo: (i64, &str), caller: &str, oci: bool, r: Respons
     match said {
         Some((said, _)) => {
             counted(app, repo.1);
-            answer(&said, oci)
+            refused(&said)
         }
         None => r,
     }
@@ -471,12 +504,12 @@ mod tests {
 
         let fixed = || (StatusCode::INSUFFICIENT_STORAGE, "insufficient storage").into_response();
         told(&app, 7, "dev", &pkgpod_engine::Error::Quota(said.into()));
-        let r = rewrite(&app, (7, "acme"), "other", false, fixed());
+        let r = rewrite(&app, (7, "acme"), "other", fixed(), |s| answer(s, false));
         assert!(
             r.extensions().get::<Refused>().is_none(),
             "another caller's"
         );
-        let r = rewrite(&app, (7, "acme"), "dev", true, fixed());
+        let r = rewrite(&app, (7, "acme"), "dev", fixed(), |s| answer(s, true));
         assert!(r.extensions().get::<Refused>().is_some());
         let body = rt
             .block_on(axum::body::to_bytes(r.into_body(), 1 << 16))
@@ -486,8 +519,99 @@ mod tests {
             (&v["errors"][0]["code"], &v["errors"][0]["message"]),
             (&json!("DENIED"), &json!(said))
         );
-        let r = rewrite(&app, (7, "acme"), "dev", false, fixed());
+        let r = rewrite(&app, (7, "acme"), "dev", fixed(), |s| answer(s, false));
         assert!(r.extensions().get::<Refused>().is_none(), "told once");
         assert_eq!(refusals(&app).get("acme"), Some(&1));
+    }
+
+    /// Lane c (P10e): bytes a repository took outside a commit (an
+    /// image's layer) count at once and have no measure made, which
+    /// would forget them before a manifest names them; a commit has one
+    /// made.
+    #[test]
+    fn bytes_taken_outside_a_commit_are_not_measured_away() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "img".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"quota_mib": 1}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        app.engine.measure(&r).unwrap();
+        let due = |app: &App| app.quota.due.lock().unwrap().contains_key(&r.id);
+        app.quota.last.lock().unwrap().clear();
+        app.engine.quota_added(&r, 700 * 1024);
+        assert!(!due(&app));
+        assert_eq!(app.engine.quota_used(&r).unwrap(), Some(700 * 1024));
+        let (sha256, size) = r.store().put_bytes(b"hello").unwrap();
+        let up = pkgpod_engine::Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        app.engine
+            .upload(&r, &up, &json!({"path": "hello.txt"}), "test")
+            .unwrap();
+        assert!(due(&app));
+        assert_eq!(app.engine.quota_used(&r).unwrap(), Some(700 * 1024 + 5));
+    }
+
+    /// Lane c (P10e): a refusal is answered in the shape the format's
+    /// client shows and does not ask again for, where it has one
+    /// (conan's 400, galaxy's errors, pub's finalizing URL), else as the
+    /// server's 507; marked either way.
+    #[test]
+    fn a_refusal_is_answered_as_its_formats_client_shows_it() {
+        use pkgpod_proto::route::Words;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let said = "acme holds 2 MiB of its 1 MiB quota: refused.";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut got = Vec::new();
+        for format in ["files", "conan", "galaxy", "pub"] {
+            let n = pkgpod_engine::NewRepo {
+                name: format.into(),
+                format: format.into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings: json!({}),
+            };
+            let r = app.engine.create_repo(n, "test").unwrap();
+            let a = answer_at(&app, &r, Words::Format, said, "http://127.0.0.1:8080/acme/");
+            assert!(a.extensions().get::<Refused>().is_some(), "{format}");
+            let st = a.status().as_u16();
+            let at = a.headers().get("location").cloned();
+            let body = rt
+                .block_on(axum::body::to_bytes(a.into_body(), 1 << 16))
+                .unwrap();
+            got.push((st, at, String::from_utf8(body.to_vec()).unwrap()));
+        }
+        assert_eq!(
+            (got[0].0, got[0].2.as_str()),
+            (507, format!("{said}\n").as_str())
+        );
+        assert_eq!(
+            (got[1].0, got[1].2.as_str()),
+            (400, format!("{said}\n").as_str())
+        );
+        let v: Value = serde_json::from_str(&got[2].2).unwrap();
+        assert_eq!(got[2].0, 507);
+        assert_eq!(
+            (&v["errors"][0]["detail"], &v["errors"][0]["code"]),
+            (&json!(said), &json!("quota_exceeded"))
+        );
+        assert_eq!(got[3].0, 204);
+        // A route in the server's words: the server's 507.
+        let r = app.engine.repo("pub").unwrap();
+        let a = answer_at(&app, &r, Words::Server, said, "http://127.0.0.1:8080/acme/");
+        assert_eq!(a.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            got[3].1.as_ref().and_then(|v| v.to_str().ok()),
+            Some(
+                "http://127.0.0.1:8080/acme/api/packages/versions/finalize?error=acme%20holds%202%20MiB\
+                 %20of%20its%201%20MiB%20quota%3A%20refused."
+            )
+        );
     }
 }

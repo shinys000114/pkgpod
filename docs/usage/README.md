@@ -819,9 +819,13 @@ gives it too.
 With `quota_refuse=true`, an upload that would take the repository
 past its quota is refused with 507, code `quota_exceeded`: before its
 body, as the last measure and the length it says it sends tell, or at
-commit, as the files it adds that the repository did not hold tell. A
-promote or a hotfix from another repository is refused as it is
-planned. Deletes, yanks, rollbacks and cleanups always pass. Removing
+commit, as the files it adds that the repository did not hold tell. An
+image's layer counts as its upload completes, sent in chunks without a
+length too, so the next upload past the quota is refused. conan,
+ansible-galaxy and dart pub are answered in their own shapes (a 400,
+Galaxy's errors, pub's finalizing address), which they show once
+instead of asking again. A promote or a hotfix from another repository
+is refused as it is planned. Deletes, yanks, rollbacks and cleanups always pass. Removing
 packages frees room once the versions that held them are let go
 (`keep_versions`, `keep_days`): measure it again after. Without
 `quota_refuse`, an upload past 90% or past the quota passes, and its

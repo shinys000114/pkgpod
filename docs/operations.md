@@ -1158,7 +1158,9 @@ nothing is deleted.
 
 Refused, an upload is answered 507, code `quota_exceeded`, with what
 to do. Package clients stop at it, some after trying again a few
-times (npm, docker, helm). Removing, cleaning up and going back to an
+times (npm, docker, helm); conan, ansible-galaxy and dart pub, which
+would not show a 507's words or would ask again, are answered in their
+own shapes and show them once. Removing, cleaning up and going back to an
 older version always work, and free room once the versions that held
 the files are let go. What a repository holds is measured (after its
 commits, at most every 10 minutes, and nightly), not counted at each

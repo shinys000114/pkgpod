@@ -810,7 +810,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             None => status(StatusCode::NOT_FOUND),
         };
         if let Some((id, name)) = &quota_of {
-            r = crate::ops::quota::rewrite(&app, (*id, name), &who, true, r);
+            r = crate::ops::quota::rewrite(&app, (*id, name), &who, r, |said| {
+                crate::ops::quota::answer(said, true)
+            });
         }
         // What a tag names, the tags and referrers lists and the catalog
         // change in place: revalidated, as other indexes are (blobs say
@@ -1524,22 +1526,29 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         && route.adds_bytes
         && at.served.repo.kind == Kind::Hosted
         && pkgpod_engine::quota::refuses(&at.served.repo);
-    if quota && !axum::body::HttpBody::is_end_stream(req.body()) {
-        let (app2, r) = (app.clone(), at.served.repo.clone());
+    // Lane c (P10e): answered as the format's client shows it, at the
+    // address it reached.
+    let quota_of = quota.then(|| {
+        let r = at.served.repo.clone();
+        (r, labelled_base(&at, &req), at.caller.name().to_string())
+    });
+    let words = route.words;
+    if let Some((r, address, _)) = quota_of
+        .as_ref()
+        .filter(|_| !axum::body::HttpBody::is_end_stream(req.body()))
+    {
+        let (app2, r2) = (app.clone(), r.clone());
         let adding = content_length(req.headers());
         let refused =
-            tokio::task::spawn_blocking(move || crate::ops::quota::room(&app2, &r, adding).err())
+            tokio::task::spawn_blocking(move || crate::ops::quota::room(&app2, &r2, adding).err())
                 .await
                 .ok()
                 .flatten();
         if let Some(e) = refused {
-            return drained(req, crate::ops::quota::answer(&e.told(), false)).await;
+            let no = crate::ops::quota::answer_at(&app, r, words, &e.told(), address);
+            return drained(req, no).await;
         }
     }
-    let quota_of = quota.then(|| {
-        let r = &at.served.repo;
-        (r.id, r.name.clone(), at.caller.name().to_string())
-    });
     let r = match handler {
         Handler::Group => Box::pin(crate::serving::group::serve(app.clone(), at, req)).await,
         Handler::Proxy => crate::serving::proxy::serve(app.clone(), at, req).await,
@@ -1547,7 +1556,11 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         Handler::Tree => tree(app.clone(), at, req).await,
     };
     match quota_of {
-        Some((id, name, who)) => crate::ops::quota::rewrite(&app, (id, &name), &who, false, r),
+        Some((repo, address, who)) => {
+            crate::ops::quota::rewrite(&app, (repo.id, &repo.name), &who, r, |said| {
+                crate::ops::quota::answer_at(&app, &repo, words, said, &address)
+            })
+        }
         None => r,
     }
 }

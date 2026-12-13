@@ -8,8 +8,10 @@
 //! blobs of its new entries the repository did not hold, as its `seen`
 //! rows tell (a blob a version of it named once counts as held,
 //! though retention let that version go); what its entries reference
-//! (an image's layers) is counted as it is pushed, before its body
-//! ([`Engine::quota_room`]), and by the next measure.
+//! (an image's layers) is refused before its body as its length tells
+//! ([`Engine::quota_room`]), and counted as its upload completes
+//! ([`Engine::quota_added`]), sent in chunks or not: a commit that
+//! references it adds nothing more, the next measure counts it.
 //!
 //! An upload ([`gated`]: an upload, a format's operation, a promote, a
 //! hotfix, an import job) that adds bytes past a refusing quota is
@@ -357,6 +359,23 @@ impl Engine {
         }
     }
 
+    /// Lane c (P10e): counts `added` bytes that hosted repository `r`
+    /// took outside a commit (an image's layer uploaded, which no
+    /// version references yet) against its quota, as a commit's are,
+    /// but without telling the watch: a measure it would have made now
+    /// would forget them, as no version references them yet. The commit
+    /// that does (the image's manifest) tells it. A measure meanwhile
+    /// forgets them till then; a repository not measured has nothing to
+    /// add them to.
+    pub fn quota_added(&self, r: &RepoInfo, added: u64) {
+        if added == 0 || quota_of(r).is_none() || !matches!(self.usage(r), Ok(Some(_))) {
+            return;
+        }
+        let mut m = self.quotas.added.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(r.id).or_insert(0);
+        *n = n.saturating_add(added);
+    }
+
     /// `r` was measured as `u`: what was added before is in it.
     pub(crate) fn quota_measured(&self, r: &RepoInfo, u: &Usage) {
         self.quotas
@@ -448,5 +467,27 @@ mod tests {
         assert_eq!(Level::of(950, 1000), Level::Warn);
         assert_eq!(Level::of(899, 1000), Level::Under);
         assert_eq!(Level::of(1001, 1000), Level::Over);
+    }
+
+    /// Lane c (P10e): bytes taken outside a commit (an image's layer)
+    /// count as a commit's do, till the next measure.
+    #[test]
+    fn bytes_taken_outside_a_commit_count_till_a_measure() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let r = repo(
+            &e,
+            "hello",
+            Kind::Hosted,
+            json!({"quota_mib": 1, "quota_refuse": true}),
+        );
+        e.measure(&r).unwrap();
+        e.quota_added(&r, 700 * 1024);
+        assert_eq!(e.quota_used(&r).unwrap(), Some(700 * 1024));
+        assert!(e.quota_room(&r, 0).is_ok());
+        e.quota_added(&r, 700 * 1024);
+        assert!(e.quota_room(&r, 0).is_err());
+        e.measure(&r).unwrap();
+        assert_eq!(e.quota_used(&r).unwrap(), Some(0));
     }
 }

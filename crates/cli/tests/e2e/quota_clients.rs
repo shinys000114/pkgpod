@@ -4,7 +4,9 @@
 //! as the publishing clients 10b did not try see it (gem, dotnet nuget,
 //! mvn, conan, dart pub and ansible-galaxy, each in its image): each
 //! fails without asking again for ever, and nothing is published. How
-//! many times each asked is printed. twine is not here (no image holds
+//! many times each asked is printed. Lane c (P10e): conan, dart pub and
+//! ansible-galaxy show the server's words, asked once (conan, once for
+//! each file). twine is not here (no image holds
 //! it, nothing is fetched): quota.rs sends what it sends.
 
 use std::path::Path;
@@ -286,8 +288,11 @@ fn quota_refusal_stops_conan_upload() {
         );
         client(CONAN, &work, false, &[], &script)
     });
-    // Not the server's words: its own (urllib3's).
-    assert!(out.contains("too many 507 error responses"), "{out}");
+    // Lane c (P10e): the server's words, each file asked once (a 507 it
+    // asked for again, then said urllib3's).
+    assert!(out.contains("cpp holds "), "{out}");
+    let files = out.matches("Error uploading file: ").count() as u64;
+    assert_eq!(refusals(&s, &admin, "cpp"), files, "{out}");
 }
 
 #[test]
@@ -321,8 +326,10 @@ fn quota_refusal_stops_dart_pub_publish() {
         );
         client(DART, &work, false, &[], &script)
     });
-    // Not the server's words, nor its status.
-    assert!(out.contains("Failed to upload the package."), "{out}");
+    // Lane c (P10e): the server's words, asked once (of a 507 it said
+    // only that the upload failed, after asking again).
+    assert!(out.contains("dartpkgs holds "), "{out}");
+    assert_eq!(refusals(&s, &admin, "dartpkgs"), 1, "{out}");
 }
 
 #[test]
@@ -348,6 +355,12 @@ fn quota_refusal_stops_ansible_galaxy_publish() {
             client(ANSIBLE, &work, false, &[], &script)
         },
     );
-    // Not the server's words.
+    // Lane c (P10e): the server's words and code (of its plain text, it
+    // said only the status's reason).
     assert!(out.contains("HTTP Code: 507"), "{out}");
+    assert!(
+        out.contains("ans holds ") && out.contains("Code: quota_exceeded"),
+        "{out}"
+    );
+    assert_eq!(refusals(&s, &admin, "ans"), 1, "{out}");
 }

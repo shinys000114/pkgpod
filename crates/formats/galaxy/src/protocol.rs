@@ -82,6 +82,22 @@ impl Refuse for Refusals {
             Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
+
+    /// Lane c (P10e): its 507 as an error of the API's, whose detail
+    /// and code ansible-galaxy shows (of the server's plain text, only
+    /// the status's reason).
+    fn quota(&self, _repo: &RepoInfo, said: &str, _address: &str) -> Option<Response> {
+        let st = StatusCode::INSUFFICIENT_STORAGE;
+        Some(reply(
+            st,
+            json!({"errors": [{
+                "status": st.as_str(),
+                "code": "quota_exceeded",
+                "title": "Insufficient Storage",
+                "detail": said,
+            }]}),
+        ))
+    }
 }
 
 pub struct Ask {

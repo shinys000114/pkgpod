@@ -52,6 +52,14 @@ pub trait Refuse: Send + Sync {
     fn refusal(&self, r: &Refused<'_>) -> Response {
         server(r)
     }
+    /// Lane c (P10e): the answer to a write to `repo`, whose client
+    /// reached it at `address` (its URL, ending in `/`), refused for its
+    /// quota in words `said`, where the format's client would not show
+    /// the server's (a 507 in plain text) or would ask again for it:
+    /// what it shows and does not ask again for. None: the server's.
+    fn quota(&self, _repo: &RepoInfo, _said: &str, _address: &str) -> Option<Response> {
+        None
+    }
 }
 
 /// The server's words: of a format that has none of its own, and of

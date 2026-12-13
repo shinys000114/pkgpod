@@ -335,13 +335,21 @@ const UPLOAD_KEPT: i64 = pkgpod_engine::GRACE.as_secs() as i64;
 /// request's repository, for [`UPLOAD_KEPT`], and that it was pushed
 /// again ([`pushed_again`]). If that fails (the repository was deleted
 /// meanwhile, say), the reply, in the server's fixed words: the client
-/// is not told the blob is there.
+/// is not told the blob is there. Lane c (P10e): one the repository did
+/// not serve before ([`has_blob`]) counts against its quota now, sent
+/// in chunks or not, mounted too: the commit of a manifest that names
+/// it adds nothing more.
 async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
     let (app, r, key, d) = (cx.app.clone(), cx.r.clone(), upload_key(d), *d);
     let until = pkgpod_base::now() + UPLOAD_KEPT;
     let put = move || {
+        let new = !has_blob(&*app, &r, &d);
         uploaded(&*app, &r).put(&key, b"", Some(until))?;
-        pushed_again(&*app, &r, &d)
+        pushed_again(&*app, &r, &d)?;
+        if new && let Ok(m) = std::fs::metadata(r.store().path(&d)) {
+            app.engine().quota_added(&r, m.len());
+        }
+        Ok(())
     };
     let failed = match blocking(put).await {
         Some(Ok(())) => return Ok(()),
