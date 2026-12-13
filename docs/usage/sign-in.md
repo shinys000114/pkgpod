@@ -200,7 +200,9 @@ pkgpod user identities --unlink 3     # unlink one of yours
 
 The API: `GET /api/v1/me/identities`, `DELETE
 /api/v1/me/identities/<id>`; a server admin's `GET` and `DELETE` of
-`/api/v1/users/<user>/identities[/<id>]`. Unlinking yours takes all
+`/api/v1/users/<user>/identities[/<id>]`, whose unlink answers
+`no_way_in` (and `pkgpod user identities <user> --unlink <id>` warns)
+when it left the user no way to sign in. Unlinking yours takes all
 your rights: a session, your password, or a token of role admin that
 names no repository (`pkgpod login -u <user> --admin`); the token
 `pkgpod login` makes, which writes, unlinks nothing (403).

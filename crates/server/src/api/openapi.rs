@@ -3203,8 +3203,8 @@ fn ops() -> Vec<Op> {
             .empty(204, "Unlinked."),
         op("get", "/api/v1/users/{user}/identities", "user_identities", "A user's linked accounts (server admin).")
             .reply(200, "The linked accounts, by integration.", array(sref("Identity"))),
-        op("delete", "/api/v1/users/{user}/identities/{id}", "user_identity_delete", "Unlink a user's linked account (server admin), even their only way to sign in. Audited (identity unlink).")
-            .empty(204, "Unlinked."),
+        op("delete", "/api/v1/users/{user}/identities/{id}", "user_identity_delete", "Unlink a user's linked account (server admin), even their only way to sign in: no_way_in then says so. Audited (identity unlink).")
+            .reply(200, "Unlinked.", object("", vec![("no_way_in", text_bool("The user may sign in but has no way to: no password, and no account linked at an enabled sign-in integration. A warning, not a refusal: give it a password (password), then it links its accounts again."))], &["no_way_in"])),
         // Lane c (P10b): a master token's token for a host.
         op("post", "/api/v1/tokens/host", "host_token_create", "A host's token {host, expires_days?}, sent with a master token alone (Bearer): role read, the master's repositories, until the master expires at the latest (or expires_days, if sooner). The same host again replaces its token: the one made before is refused from then on. Deleting the master deletes its hosts' tokens. Any other credential is refused as a wrong token (401). Its body, read before anyone is known, is at most 64 KiB (413) and comes whole within 10 seconds (408). Audited.")
             .body("HostTokenCreate")

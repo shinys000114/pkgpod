@@ -474,17 +474,10 @@ pub(crate) async fn identity_unlink(
     let r =
         api::signin::user_identity_delete(State(app.clone()), v.who(), Path((user.clone(), id)));
     match r.await {
-        Ok(_) => {
+        Ok(Json(said)) => {
             // Lane p (P10e): their last way in gone, said as Let back
             // in says it (the drawer said it first, as it does now).
-            let name = user.clone();
-            let none = api::blocking(&app, move |app| {
-                let u = app.auth.user(&name)?;
-                app.auth.no_way_in(u.id)
-            })
-            .await
-            .unwrap_or(false);
-            let toast = if none {
+            let toast = if said["no_way_in"] == true {
                 format!(
                     "Unlinked an account of {user}: they have no way to sign in now. Give them a \
                      password, then they link their accounts again."

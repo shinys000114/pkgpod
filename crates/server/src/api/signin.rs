@@ -272,16 +272,19 @@ pub(crate) async fn user_identities(
     Ok(Json(v))
 }
 
+/// A user's linked account unlinked by a server admin, even their only
+/// way in: lane a (P10e) the answer says so (`no_way_in`, as
+/// [`super::user_patch`]'s), a warning, not a refusal.
 pub(crate) async fn user_identity_delete(
     State(app): St,
     Who(c): Who,
     Path((user, id)): Path<(String, i64)>,
-) -> Result<StatusCode> {
+) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     blocking(&app, move |app| {
         let u = app.auth.user(&user)?;
-        crate::sso::accounts::unlink(app, c.name(), &u, id, false)
+        crate::sso::accounts::unlink(app, c.name(), &u, id, false)?;
+        Ok(Json(json!({"no_way_in": app.auth.no_way_in(u.id)?})))
     })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
+    .await
 }

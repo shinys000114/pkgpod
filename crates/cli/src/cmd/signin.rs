@@ -423,10 +423,26 @@ pub(super) fn identities(
     };
     let who = name.as_deref().unwrap_or("you");
     if let Some(id) = unlink {
-        x.c.send(Method::DELETE, &format!("{at}/{id}"), &Value::Null)?;
-        if !x.json {
-            println!("linked account {id} of {who} unlinked");
-        }
+        let v =
+            x.c.send(Method::DELETE, &format!("{at}/{id}"), &Value::Null)?;
+        let Some(name) = &name else {
+            if !x.json {
+                println!("linked account {id} of {who} unlinked");
+            }
+            return Ok(());
+        };
+        // Lane a (P10e): a server admin's unlink says when it left the
+        // user no way to sign in, as `user set` does (a warning).
+        x.print(&v, |v| {
+            println!("linked account {id} of {name} unlinked");
+            if v["no_way_in"] == true {
+                println!(
+                    "warning: {name} has no way to sign in: no password, and no linked \
+                     account; give it a password (pkgpod user set {name} --password), then \
+                     it links its accounts again"
+                );
+            }
+        });
         return Ok(());
     }
     let v = x.c.get(&at)?;

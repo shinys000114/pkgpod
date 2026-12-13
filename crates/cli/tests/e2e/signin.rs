@@ -752,8 +752,14 @@ fn signin_auto_signup_makes_users() {
         Value::Null,
     );
     assert_eq!(st, 403);
-    s.cli(&["user", "identities", "newbie", "--unlink", &id.to_string()])
+    // Lane a (P10e): their only way in: said, not refused.
+    let out = s
+        .cli(&["user", "identities", "newbie", "--unlink", &id.to_string()])
         .unwrap();
+    assert!(
+        out.contains("linked account") && out.contains("warning: newbie has no way to sign in"),
+        "{out}"
+    );
     let v = s.json(&["user", "identities", "newbie"]);
     assert_eq!(v, json!([]));
 }
