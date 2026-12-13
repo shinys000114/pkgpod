@@ -587,6 +587,14 @@ pub struct RuleRow {
     pub now: String,
 }
 
+/// Lane a (P10e): a team the service's rules put people in, which no
+/// rule of it gives any more, and who is still there by them: taken out
+/// at their next sign-in through it that reads their groups.
+pub struct LeftRow {
+    pub team: String,
+    pub now: String,
+}
+
 #[derive(Template)]
 #[template(path = "server_signin_rules.html")]
 struct RulesPart {
@@ -594,6 +602,8 @@ struct RulesPart {
     name: String,
     names: Vec<String>,
     rows: Vec<RuleRow>,
+    /// The places of rules removed since ([`LeftRow`]).
+    left: Vec<LeftRow>,
     teams: Vec<String>,
     /// A refusal of the last change.
     said: String,
@@ -611,9 +621,29 @@ async fn rules_part(app: &Arc<App>, name: &str, said: String) -> String {
             false => name,
         };
         let mut rows = Vec::new();
+        let mut left: Vec<(String, Vec<String>)> = Vec::new();
         if !name.is_empty() {
             let i = store::named(&app.db, &name)?;
-            for (r, team) in store::rules_of(&app.db, i.id)? {
+            let rules = store::rules_of(&app.db, i.id)?;
+            let places: Vec<(i64, String, String)> = app.db.read(|c| {
+                c.prepare(
+                    "SELECT m.team, t.name, u.name FROM team_members m
+                     JOIN teams t ON t.id = m.team JOIN users u ON u.id = m.user
+                     WHERE m.source = ?1 ORDER BY t.name, u.name",
+                )?
+                .query_map([i.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()
+            })?;
+            for (team, team_name, user) in places {
+                if rules.iter().any(|(_, t)| *t == team) {
+                    continue;
+                }
+                match left.last_mut() {
+                    Some((t, who)) if *t == team_name => who.push(user),
+                    _ => left.push((team_name, vec![user])),
+                }
+            }
+            for (r, team) in rules {
                 let now: Vec<String> = app.db.read(|c| {
                     c.prepare(
                         "SELECT u.name FROM team_members m JOIN users u ON u.id = m.user
@@ -637,6 +667,13 @@ async fn rules_part(app: &Arc<App>, name: &str, said: String) -> String {
             name,
             names,
             rows,
+            left: left
+                .into_iter()
+                .map(|(team, who)| LeftRow {
+                    team,
+                    now: names_of(&who),
+                })
+                .collect(),
             teams: app.auth.teams()?.into_iter().map(|t| t.name).collect(),
             said,
         })

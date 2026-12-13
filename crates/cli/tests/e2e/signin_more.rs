@@ -602,3 +602,51 @@ fn signin_a_directory_entry_is_linked_without_auto_signup() {
     assert!(said.contains("does not know"), "{said}");
     assert_eq!(binds(), n);
 }
+
+/// Lane a (P10e): once a rule goes, the last one or one of several, the
+/// console's rules of its integration still show who that rule put in
+/// a team, until their next sign-in through it takes them out.
+#[test]
+fn signin_places_of_removed_rules_are_shown_until_taken_out() {
+    let s = Server::start();
+    let corp = oidc_signin(&s, "corp", true);
+    for t in ["devs", "ops"] {
+        s.pkgpod(&format!("team add {t}"));
+    }
+    s.pkgpod("signin groups corp --set acme:devs=devs --set acme:ops=ops");
+    let both = json!(["acme:devs", "acme:ops"]);
+    signs_in(&s, &corp, "corp", "c-1", "carol", both.clone());
+    signs_in(&s, &corp, "corp", "d-1", "dave", both);
+    let boss = Console::admin(&s, "boss");
+    let rules = || boss.text("/admin/server/signin/rules?name=corp");
+    let gone = "Put in by rules removed since, and taken out at their next sign-in with corp:";
+    let r = rules();
+    assert!(!r.contains(gone), "{r}");
+    s.pkgpod("signin groups corp --set acme:devs=devs");
+    let r = rules();
+    assert!(
+        r.contains(gone) && r.contains("<tr><td>ops</td><td>carol, dave</td></tr>"),
+        "{r}"
+    );
+    s.pkgpod("signin groups corp --clear");
+    let r = rules();
+    assert!(
+        r.contains("No rules: corp puts nobody in a team any more.")
+            && r.contains("<tr><td>devs</td><td>carol, dave</td></tr>")
+            && r.contains("<tr><td>ops</td><td>carol, dave</td></tr>"),
+        "{r}"
+    );
+    signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
+    let r = rules();
+    assert!(
+        r.contains("<tr><td>devs</td><td>dave</td></tr>")
+            && r.contains("<tr><td>ops</td><td>dave</td></tr>"),
+        "{r}"
+    );
+    signs_in(&s, &corp, "corp", "d-1", "dave", json!([]));
+    let r = rules();
+    assert!(
+        r.contains("No rules: corp puts nobody in a team.") && !r.contains(gone),
+        "{r}"
+    );
+}

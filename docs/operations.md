@@ -821,11 +821,14 @@ role of the rules that match, and taken out of the teams its rules put
 them in that no rule gives any more. Members added by hand are never
 changed, even when a rule matches them; a rule's member whose role an
 admin changes is then one added by hand. A provider that gives no list
-of groups (Google, an OpenID provider without the claim) leaves the
-teams as they are; an empty list takes the person out of the teams
-the rules gave. So does any list once the integration has no rule
-left: removing the last rule takes people out of its teams at their
-next sign-in, as removing one rule of several does. Each change is in the audit log, by `signin:<name>`.
+of groups (Google, an OpenID provider without the claim, or a claim
+that holds no list of names) leaves the teams as they are; an empty
+list takes the person out of the teams the rules gave. So does any list
+once the integration has no rule left: removing the last rule takes
+people out of its teams at their next sign-in, as removing one rule of
+several does. Until then the console lists them under the rules, as
+put in by rules removed since. Each change is in the audit log, by
+`signin:<name>`.
 The teams' rights are given as any team's, by the repositories'
 admins.
 

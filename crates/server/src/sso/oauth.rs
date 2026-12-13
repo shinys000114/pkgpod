@@ -345,11 +345,23 @@ async fn read(
 }
 
 /// Group names from a claim: a string or a list of them, each once.
-fn group_names(v: &Value) -> Vec<String> {
+/// Lane a (P10e): none (no list read) for a claim of no such shape
+/// (a number, an object, a list of objects alone), which would read as
+/// no groups and take its user out of the teams the rules gave. Null is
+/// an empty list: Gitea and Forgejo write a user in no organization's
+/// groups as null.
+fn group_names(v: &Value) -> Option<Vec<String>> {
     let all: Vec<&str> = match v {
         Value::String(s) => vec![s.as_str()],
-        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+        Value::Null => Vec::new(),
+        Value::Array(a) => {
+            let names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            if names.is_empty() && !a.is_empty() {
+                return None;
+            }
+            names
+        }
+        _ => return None,
     };
     let mut out: Vec<String> = Vec::new();
     for g in all {
@@ -357,7 +369,7 @@ fn group_names(v: &Value) -> Vec<String> {
             out.push(g.to_string());
         }
     }
-    out
+    Some(out)
 }
 
 /// The address claims say, unless they say it is not verified.
@@ -435,11 +447,12 @@ async fn finish_oidc(
         _ => "",
     };
     // None where the provider gives no list: neither the ID token nor
-    // userinfo has the claim (a list it gives, even empty, is a list).
+    // userinfo has the claim, or not as groups (a list it gives, even
+    // empty, is a list).
     let groups = if claim.is_empty() {
         None
-    } else if let Some(g) = claims.get(claim) {
-        Some(group_names(g))
+    } else if let Some(g) = claims.get(claim).and_then(group_names) {
+        Some(g)
     } else if let Some(url) = doc.userinfo_endpoint.as_deref() {
         let ep = address(url, allow_http, "its userinfo_endpoint")?;
         let token = tokens["access_token"].as_str().unwrap_or("");
@@ -447,7 +460,7 @@ async fn finish_oidc(
         if info["sub"].as_str() != Some(subject.as_str()) {
             return Err("its userinfo answer is of another subject than the ID token".into());
         }
-        info.get(claim).map(group_names)
+        info.get(claim).and_then(group_names)
     } else {
         None
     };
@@ -916,10 +929,32 @@ mod tests {
             .await
             .unwrap();
         assert!(u.groups.is_none());
-        let u = run(cfg, token, json!({"sub": "7", "groups": []}))
+        let u = run(cfg.clone(), token, json!({"sub": "7", "groups": []}))
             .await
             .unwrap();
         assert_eq!(u.groups, Some(vec![]));
+        // Lane a (P10e): a claim of no groups' shape is no list read,
+        // not an empty one; the ID token's of none, userinfo is asked.
+        let bare = json!({"sub": "7"});
+        for odd in [json!(7), json!({"a": 1}), json!([{"name": "acme"}])] {
+            let info = json!({"sub": "7", "groups": odd});
+            let u = run(cfg.clone(), bare.clone(), info).await.unwrap();
+            assert!(u.groups.is_none(), "{odd}: {u:?}");
+        }
+        let token = json!({"sub": "7", "groups": [7]});
+        let info = json!({"sub": "7", "groups": ["acme"]});
+        let u = run(cfg.clone(), token, info).await.unwrap();
+        assert_eq!(u.groups.unwrap(), ["acme"]);
+        // Null is no groups (Gitea's user in no organization), so one
+        // who left the last group is taken out of the teams it gave.
+        let info = json!({"sub": "7", "groups": null});
+        let u = run(cfg.clone(), bare.clone(), info).await.unwrap();
+        assert_eq!(u.groups, Some(vec![]));
+        // An ID token's null reads as no claim there: userinfo is asked.
+        let token = json!({"sub": "7", "groups": null});
+        let info = json!({"sub": "7", "groups": ["acme"]});
+        let u = run(cfg, token, info).await.unwrap();
+        assert_eq!(u.groups.unwrap(), ["acme"]);
     }
 
     /// What a sign-in cannot begin with, before any request.
