@@ -514,14 +514,6 @@ pub struct SyncRow {
 /// Syncs a chart shows at most.
 const SYNCS_SHOWN: usize = 20;
 
-/// What a sync's report says it fetched, in bytes: an HTTP sync's
-/// `downloaded_bytes`, rsync's `bytes`.
-fn fetched_bytes(report: &Value) -> Option<u64> {
-    report["downloaded_bytes"]
-        .as_u64()
-        .or_else(|| report["bytes"].as_u64())
-}
-
 /// A number of bytes in the unit of `unit` (a power of 1024), as the
 /// right axis says it.
 fn bytes_in(v: f64, unit: usize) -> String {
@@ -552,7 +544,7 @@ pub(crate) fn syncs(name: &str, jobs: &[Job]) -> Option<SyncChart> {
     let secs: Vec<i64> = ended.iter().map(|(_, a, b)| (b - a).max(0)).collect();
     let bytes: Vec<Option<u64>> = ended
         .iter()
-        .map(|(j, _, _)| fetched_bytes(&j.report))
+        .map(|(j, _, _)| super::repo_mirror::fetched_of(&j.report).map(|(b, _)| b))
         .collect();
     // Minutes, or seconds where every sync took under two minutes.
     let longest = secs.iter().copied().max().unwrap_or(0);
@@ -799,11 +791,27 @@ mod tests {
             }))
             .unwrap()
         };
+        // The reports as the syncs write them: an http mirror's, and
+        // rsync's, its passes summed.
+        let http = pkgpod_mirror::http::SyncReport {
+            downloaded_bytes: 2 << 30,
+            ..Default::default()
+        };
+        let pass = |stage: &str, bytes: u64| pkgpod_mirror::rsync::Pass {
+            stage: stage.into(),
+            bytes_transferred: bytes,
+            ..Default::default()
+        };
+        let rsync = pkgpod_mirror::rsync::RsyncReport {
+            passes: vec![pass("pool", 768 << 20), pass("indices", 256 << 20)],
+            ok: true,
+            ..Default::default()
+        };
         let jobs = vec![
             job(4, "running", 0, Value::Null),
-            job(3, "ok", 600, json!({"downloaded_bytes": 2u64 << 30})),
+            job(3, "ok", 600, serde_json::to_value(&http).unwrap()),
             job(2, "failed", 30, json!({})),
-            job(1, "ok", 300, json!({"bytes": 1u64 << 30})),
+            job(1, "ok", 300, serde_json::to_value(&rsync).unwrap()),
         ];
         let c = syncs("acme", &jobs).unwrap();
         assert_eq!((c.n, c.fetched, c.failed), (3, true, true));

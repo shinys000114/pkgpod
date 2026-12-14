@@ -263,14 +263,28 @@ pub(crate) fn warned(report: &Value) -> String {
     }
 }
 
-/// What a sync fetched, from its report: `1.2 GB, 1,402 files`; empty
-/// when its report does not say.
+/// What a sync fetched, from its report as the sync wrote it: bytes,
+/// and files where it says. An http mirror's `downloaded_bytes`
+/// (`downloaded`), a tree's `bytes` (`transferred`), rsync's passes
+/// summed (`bytes_transferred`, `files_transferred`); none when it
+/// says nothing of it (an rsync that failed before its first pass).
+pub(crate) fn fetched_of(report: &Value) -> Option<(u64, Option<i64>)> {
+    if let Some(b) = report["downloaded_bytes"].as_u64() {
+        return Some((b, report["downloaded"].as_i64()));
+    }
+    if let Some(b) = report["bytes"].as_u64() {
+        return Some((b, report["transferred"].as_i64()));
+    }
+    let passes = report["passes"].as_array().filter(|p| !p.is_empty())?;
+    let sum = |k: &str| passes.iter().filter_map(|p| p[k].as_u64()).sum::<u64>();
+    let files = i64::try_from(sum("files_transferred")).ok();
+    Some((sum("bytes_transferred"), files))
+}
+
+/// What a sync fetched, from its report ([`fetched_of`]): `1.2 GB,
+/// 1,402 files`; empty when its report does not say.
 pub(crate) fn fetched(report: &Value) -> String {
-    let (bytes, n) = if let Some(b) = report["downloaded_bytes"].as_u64() {
-        (b, report["downloaded"].as_i64())
-    } else if let Some(b) = report["bytes"].as_u64() {
-        (b, report["transferred"].as_i64())
-    } else {
+    let Some((bytes, n)) = fetched_of(report) else {
         return String::new();
     };
     match n {
@@ -704,10 +718,32 @@ mod tests {
     fn console_mirror_fetched_and_warned_in_words() {
         let r = json!({"downloaded": 1402, "downloaded_bytes": 1_288_490_189u64});
         assert_eq!(fetched(&r), "1.2 GiB, 1,402 files");
+        // A tree's (over http) and rsync's, as their syncs write them.
+        let tree = pkgpod_mirror::files::FilesReport {
+            transferred: 1,
+            bytes: 10,
+            ..Default::default()
+        };
         assert_eq!(
-            fetched(&json!({"bytes": 10, "transferred": 1})),
+            fetched(&serde_json::to_value(&tree).unwrap()),
             "10 B, 1 file"
         );
+        let pass = |files: u64, bytes: u64| pkgpod_mirror::rsync::Pass {
+            files_transferred: files,
+            bytes_transferred: bytes,
+            ..Default::default()
+        };
+        let rsync = pkgpod_mirror::rsync::RsyncReport {
+            passes: vec![pass(2, 1 << 30), pass(1, 0)],
+            ..Default::default()
+        };
+        assert_eq!(
+            fetched(&serde_json::to_value(&rsync).unwrap()),
+            "1.0 GiB, 3 files"
+        );
+        // An rsync that failed before its first pass says nothing.
+        let none = pkgpod_mirror::rsync::RsyncReport::default();
+        assert_eq!(fetched(&serde_json::to_value(&none).unwrap()), "");
         assert_eq!(fetched(&Value::Null), "");
         assert_eq!(warned(&json!({"warnings": [], "reruns": 0})), "");
         assert_eq!(
