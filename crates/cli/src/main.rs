@@ -174,6 +174,12 @@ pub(crate) enum Cmd {
         /// (If-Match), replacing it; otherwise refused, exit code 3.
         #[arg(long, value_name = "SHA256")]
         if_match: Option<String>,
+        // Lane c (P11b).
+        /// Upload nothing: say what each file is read as, and whether it
+        /// would go in or why not (exit 0 where all would, else the
+        /// refusal's exit code); no hook is called.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Run an operation of the repository's format (deb: dist-set,
     /// dist-remove, remove, copy, move, file-remove; `pkgpod repo

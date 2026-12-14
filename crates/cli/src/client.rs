@@ -230,6 +230,24 @@ impl Client {
         Ok((self.finish(r)?, date))
     }
 
+    /// Lane c (P11b): `GET url`, an address of its own (a repository's
+    /// on a serving listener), with the credential in use where `auth`:
+    /// its status and text.
+    pub fn fetch(&self, url: &str, auth: bool) -> Result<(u16, String), CliError> {
+        let r = self.sent(|| {
+            let b = self.http.get(url);
+            Ok(match (&self.auth, auth) {
+                (Some((t, None)), true) => b.bearer_auth(t),
+                (Some((u, Some(p))), true) => b.basic_auth(u, Some(p)),
+                _ => b,
+            })
+        })?;
+        let r = r.map_err(|e| CliError::other(format!("{url}: {}", chain(&e))))?;
+        let status = r.status().as_u16();
+        let text = r.text().map_err(|e| CliError::other(chain(&e)))?;
+        Ok((status, text))
+    }
+
     /// Whether a token or a password is sent.
     pub fn has_auth(&self) -> bool {
         self.auth.is_some()

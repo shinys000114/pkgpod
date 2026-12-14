@@ -2341,15 +2341,19 @@ is minutes, hours or days, `90m`, `12h`, `30d`; a number alone is days.
 | Command | What |
 | --- | --- |
 | `repo list`, `repo show <name>` | Repositories you may read; one with its visibility (a group's as it is read too) and settings. |
-| `repo create <name> --format <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
-| `repo set <name> key=value ...` | Change settings (`--release`: a group keeps none of the names of the members taken out). |
+| `repo create <name> --format <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage; `--preset <preset>` a mirror or proxy of a known upstream, its format, kind and settings (`-s` settings win). |
+| `repo preset list` | The presets: name, format, kind, what each fetches from. |
+| `repo set <name> key=value ...` | Change settings (`--release`: a group keeps none of the names of the members taken out). Names taken out of a group's `release` are named and asked about first (`-y`). |
+| `repo member list\|add\|remove\|move <group> ...` | A group's members one at a time ([Members one at a time](#members-one-at-a-time)). |
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too; `--release`: the groups that list it keep none of the names it held). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
 | `repo scan <name>` | Scan every version it keeps for secrets, changing nothing (repository admins; `--wait`: print the log, which ends with the `pkgpod redaction create` commands for what it found). |
 | `repo secret list\|set\|delete <name>` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
 | `repo token list\|create\|delete <name>` | Tokens that read one repository alone ([Repository tokens](supply-chain.md#repository-tokens)). |
 | `repo usage <name>` | What a hosted repository holds, and its quota ([Quotas](#quotas)). |
-| `upload <repo> <files>... -s key=value` | Upload; several files go in one version, each sent with its sha256, which the server checks ([Checksums](files.md#checksums)); files: `--if-absent`, `--if-match` ([Conditional uploads](files.md#conditional-uploads)). |
+| `repo address check <name>` | Whether each of its addresses (`urls`) reaches it here, a line each with why; exit 1 where one does not (its admins). |
+| `repo setup <name>` | The line that sets a machine up to install from it ([Setting a machine up](#setting-a-machine-up)). |
+| `upload <repo> <files>... -s key=value` | Upload; several files go in one version, each sent with its sha256, which the server checks ([Checksums](files.md#checksums)); files: `--if-absent`, `--if-match` ([Conditional uploads](files.md#conditional-uploads)); `--dry-run` uploads nothing ([Dry runs](#dry-runs)). |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |
@@ -2385,6 +2389,55 @@ installs all three where the shells look for them. Otherwise:
 pkgpod completion bash > ~/.local/share/bash-completion/completions/pkgpod
 pkgpod completion zsh > ~/.zfunc/_pkgpod    # with fpath+=(~/.zfunc) before compinit in ~/.zshrc
 pkgpod completion fish > ~/.config/fish/completions/pkgpod.fish
+```
+
+### Members one at a time
+
+`pkgpod repo member list <group>` lists a group's members in the order
+it reads them (and how many it lists that you may not see).
+`add <group> <member> [--at N]` puts one in, last or at place N (1 the
+first), `move <group> <member> N` moves one, `remove <group> <member>`
+takes one out (`--release`: the group keeps none of the names it
+held). Each change is sent as the whole list with the list it was made
+from (`expect_members`), so one made by someone else in between is
+refused and nothing is changed: the command says the members changed
+meanwhile and exits 3; run it again. A member's own admins may remove
+it from a group they may read but do not administer.
+
+```sh
+pkgpod repo member add npm-all team-npm --at 1
+pkgpod repo member move npm-all npmjs 3
+```
+
+### Dry runs
+
+`pkgpod upload <repo> <files>... --dry-run` sends the upload with
+`dry_run=1`: the server runs it up to its commit (the format's parse
+and name rules, `publish_rules`, what it replaces, the quota, the
+secret scanner), commits nothing and calls no hook. Each file's line
+says what it was read as (path, name, version, size, whether it
+replaces a file) and whether it would go in, be held for review, change
+nothing, or be refused, and why. It exits 0 where every one would go in
+(held counts), otherwise with the exit code the real upload would get,
+saying nothing was uploaded. `--json` prints the server's answers, an
+array.
+
+### Setting a machine up
+
+`pkgpod repo setup <repo>` prints the line that sets a machine up to
+install from a hosted deb, rpm or apk repository (or a deb mirror
+signed again with the server's key, `resign`): its `setup.sh`, piped to
+`sh` as root. The address is the repository's first `urls`, or
+`--address`; one with neither is written as `<serving address>/<repo>/`
+for you to fill in. A private repository's line takes a read token
+from `PKGPOD_TOKEN` (`pkgpod repo token create <repo> <name>`).
+`--script` prints the script instead, fetched with your credential
+where the address is on the server's host or one of the repository's
+`urls`.
+
+```sh
+pkgpod repo setup ppa
+curl -fsSL https://pkg.example.org/ppa/setup.sh | sudo sh
 ```
 
 ### The audit log
