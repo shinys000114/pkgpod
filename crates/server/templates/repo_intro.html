@@ -1,0 +1,13 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): what a repository's page says above its tabs
+   (IntroPart): the groups that read it, and Leave… for its admins who
+   do not administer the group. #}
+<div class="r-intro" id="r-intro">
+{% if !groups.is_empty() %}<div class="ingroups"><span>In groups:</span>{% for g in groups %}<a href="/r/{{ g.name }}?tab=members">{{ g.name }}</a><span class="kind">({{ g.place }})</span>{% if g.may_leave %}<button class="btn small" type="button" data-modal="m-leave-{{ loop.index }}">Leave {{ g.name }}…</button>{% else if g.manages %}<span class="kind">You manage {{ g.name }}: <a href="/r/{{ g.name }}?tab=members">change its members there</a>.</span>{% endif %}{% endfor %}</div>
+{% for g in groups %}{% if g.may_leave %}<div class="modal" id="m-leave-{{ loop.index }}" role="dialog" aria-modal="true" aria-labelledby="m-leave-{{ loop.index }}-h">
+  <h2 id="m-leave-{{ loop.index }}-h">Take {{ repo }} out of {{ g.name }}?</h2>
+  <p>{{ g.name }} reads {{ repo }} no more: what its clients installed from {{ repo }} through it is not found there after this. Only {{ g.name }}'s admins can add it back.</p>
+  <div id="m-leave-{{ loop.index }}-said"></div>
+  <div class="row"><button class="btn" type="button" data-close>Cancel</button><button class="btn danger solid" type="button" hx-post="/c/r/{{ repo }}/leave" hx-vals='{"group": "{{ g.name }}", "expect": "{{ g.expect }}"}' hx-target="#m-leave-{{ loop.index }}-said">Leave {{ g.name }}</button></div>
+</div>{% endif %}{% endfor %}{% endif %}
+</div>

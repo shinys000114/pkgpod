@@ -145,3 +145,134 @@ fn console_package_scripts_and_compare() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 303, "{:?}", r.headers());
 }
+
+/// A group's Members tab adds, takes out and offers members in place:
+/// a repository of another format offered dimmed with why, a proxy
+/// refused before a hosted member with the way to add it last.
+#[test]
+fn console_group_members_added_and_taken_out() {
+    let s = Server::start();
+    let dead = dead_port();
+    s.add_repo("team pypi");
+    s.add_repo(&format!(
+        "px pypi proxy upstream=http://127.0.0.1:{dead}/simple/"
+    ));
+    s.add_repo("other files");
+    s.add_repo("all pypi group members=team");
+    let boss = Console::admin(&s, "boss");
+    let m = boss.text("/r/all/members");
+    assert!(
+        m.contains("<button class=\"item\" type=\"submit\" name=\"name\" value=\"px\""),
+        "{m}"
+    );
+    assert!(m.contains("a group reads one format, and all reads"), "{m}");
+    assert!(m.contains("disabled role=\"listitem\">other"), "{m}");
+    let found = boss.text("/r/all/members/pick?q=ot");
+    assert!(found.contains(">other <small>"), "{found}");
+    assert!(!found.contains("value=\"px\""), "{found}");
+    let add = |at: &str, expect: &str| {
+        boss.send(
+            "/c/r/all/members",
+            &[
+                ("op", "add"),
+                ("name", "px"),
+                ("at", at),
+                ("expect", expect),
+            ],
+        )
+    };
+    let said = add("first", "team");
+    assert!(
+        said.contains("Not added. Your own packages come first"),
+        "{said}"
+    );
+    assert!(said.contains("Add it last instead"), "{said}");
+    let members = |s: &Server| s.json(&["repo", "show", "all"])["settings"]["members"].clone();
+    assert_eq!(members(&s), serde_json::json!(["team"]));
+    let said = add("last", "team");
+    assert!(
+        said.contains("<a class=\"name\" href=\"/r/px\">px</a>"),
+        "{said}"
+    );
+    assert_eq!(members(&s), serde_json::json!(["team", "px"]));
+    let said = boss.send(
+        "/c/r/all/members",
+        &[("op", "remove"), ("name", "px"), ("expect", "team,px")],
+    );
+    assert!(said.contains("<div id=\"members\">"), "{said}");
+    assert_eq!(members(&s), serde_json::json!(["team"]));
+}
+
+/// A member repository's page names the groups that read it; its admin
+/// who does not administer a group may leave it (a writer of it may
+/// not); a group's admin is sent to its Members tab.
+#[test]
+fn console_member_leaves_a_group() {
+    let s = Server::start();
+    s.add_repo("team files");
+    s.add_repo("theirs files");
+    s.add_repo("all files group members=team,theirs");
+    s.add_user("mine", &[("team", "admin"), ("all", "read")]);
+    s.add_user("wr", &[("team", "write"), ("all", "read")]);
+    let members = || s.json(&["repo", "show", "all"])["settings"]["members"].clone();
+    let wr = Console::login(&s, "wr", "wr-password");
+    let intro = wr.text("/r/team/intro");
+    assert!(intro.contains("In groups:"), "{intro}");
+    assert!(!intro.contains("Leave all"), "{intro}");
+    let said = wr.send("/c/r/team/leave", &[("group", "all"), ("expect", "team")]);
+    assert!(said.contains("class=\"error\""), "{said}");
+    assert_eq!(members(), serde_json::json!(["team", "theirs"]));
+    let mine = Console::login(&s, "mine", "mine-password");
+    let intro = mine.text("/r/team/intro");
+    assert!(intro.contains("(read first)"), "{intro}");
+    assert!(intro.contains("Leave all…"), "{intro}");
+    assert!(intro.contains("\"expect\": \"team\""), "{intro}");
+    let said = mine.send("/c/r/team/leave", &[("group", "all"), ("expect", "team")]);
+    assert!(said.contains("Left all"), "{said}");
+    assert_eq!(members(), serde_json::json!(["theirs"]));
+    let boss = Console::admin(&s, "boss");
+    let intro = boss.text("/r/theirs/intro");
+    assert!(intro.contains("You manage all"), "{intro}");
+}
+
+/// A proxy's Upstream settings say whether its address is trusted; a
+/// server admin trusts it or takes the trust back at once, a
+/// repository's admin only sees it, and is refused.
+#[test]
+fn console_upstream_trust_switch() {
+    let s = Server::start_without_allow();
+    let dead = dead_port();
+    s.add_repo(&format!("px files proxy upstream=http://127.0.0.1:{dead}/"));
+    s.add_user("pa", &[("px", "admin")]);
+    let trusted = || s.json(&["repo", "show", "px"])["address_trusted"].clone();
+    let boss = Console::admin(&s, "boss");
+    let set = boss.text("/r/px/settings");
+    assert!(set.contains("Address trusted by a server admin"), "{set}");
+    assert!(set.contains("hx-post=\"/c/r/px/trust\""), "{set}");
+    let said = boss.send("/c/r/px/trust", &[]);
+    assert!(
+        said.contains("Not trusted: a private or local address"),
+        "{said}"
+    );
+    assert_eq!(trusted(), false);
+    let pa = Console::login(&s, "pa", "pa-password");
+    let set = pa.text("/r/px/settings");
+    assert!(
+        set.contains("Only server admins trust an address: ask one."),
+        "{set}"
+    );
+    assert!(!set.contains("hx-post=\"/c/r/px/trust\""), "{set}");
+    let said = pa.send("/c/r/px/trust", &[("trust", "on")]);
+    assert!(said.contains("for server admins"), "{said}");
+    assert_eq!(trusted(), false);
+    let said = boss.send("/c/r/px/trust", &[("trust", "on")]);
+    assert!(said.contains("Address trusted by a server admin"), "{said}");
+    assert_eq!(trusted(), true);
+    // A repository admin's save keeps it.
+    let said = pa.send(
+        "/c/r/px/settings",
+        &[("_sparse", "1"), ("description", "x")],
+    );
+    assert!(said.contains("Saved."), "{said}");
+    assert_eq!(trusted(), true);
+}

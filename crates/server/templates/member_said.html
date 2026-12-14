@@ -1,0 +1,5 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): a change of a group's members refused (MemberSaid):
+   why; reload where someone changed the list meanwhile; add a proxy
+   last where it was refused first. #}
+<div class="notice {% if stale %}warn{% else %}bad{% endif %}"><p>{{ text }}</p>{% if stale %}<button class="btn small" type="button" hx-get="/r/{{ repo }}/members" hx-target="#members" hx-swap="outerHTML">Reload</button>{% endif %}{% if !last.is_empty() %}<button class="btn small" type="button" hx-post="/c/r/{{ repo }}/members" hx-vals='{"op": "add", "at": "last", "name": "{{ last }}", "expect": "{{ expect }}"}' hx-target="#members-said">Add it last instead</button>{% endif %}</div>

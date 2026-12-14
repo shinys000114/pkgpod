@@ -91,8 +91,13 @@ mod versions;
 mod audit_log;
 mod charts;
 mod paging;
-// Lane p (P12a): a package's scripts and two versions compared.
+// Lane p (P12a): a package's scripts and two versions compared; a
+// group's members changed in place, a member leaving; what a
+// repository's page says above its tabs; whether an upstream is trusted.
+mod member_edit;
 mod pkg_scripts;
+mod repo_intro;
+mod repo_trust;
 
 pub(crate) use account::*;
 pub(crate) use activity_page::*;
@@ -397,9 +402,16 @@ pub fn router() -> Router<Arc<App>> {
         // Lane l (P12a): charts of downloads, read after their pages.
         .route("/r/{repo}/chart/downloads", get(charts::downloads_part))
         .route("/r/{repo}/chart/package", get(charts::package_part))
-        // Lane p (P12a): a package's scripts and two versions compared.
+        // Lane p (P12a): a package's scripts and two versions compared;
+        // a group's members, a member leaving; the part above a
+        // repository's tabs; an upstream trusted.
         .route("/r/{repo}/scripts", get(pkg_scripts::scripts_part))
         .route("/r/{repo}/compare", get(pkg_scripts::compare_part))
+        .route("/c/r/{repo}/members", post(member_edit::members_change))
+        .route("/r/{repo}/members/pick", get(member_edit::pick_part))
+        .route("/c/r/{repo}/leave", post(member_edit::leave))
+        .route("/r/{repo}/intro", get(repo_intro::intro_part))
+        .route("/c/r/{repo}/trust", post(repo_trust::trust_save))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -613,9 +625,11 @@ pub(crate) const ANON_OK: &[&str] = &[
     // Lane l (P12a): charts of downloads, read as the page is.
     "/r/{repo}/chart/downloads",
     "/r/{repo}/chart/package",
-    // Lane p (P12a): a package's scripts and two versions compared.
+    // Lane p (P12a): a package's scripts and two versions compared;
+    // the part above a repository's tabs.
     "/r/{repo}/scripts",
     "/r/{repo}/compare",
+    "/r/{repo}/intro",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];

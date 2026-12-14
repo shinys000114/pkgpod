@@ -1794,3 +1794,24 @@ progress.usebar.bad { accent-color: var(--bad); }
 .diff .a .sg { color: var(--ok); font-weight: 700; }
 .diff .d { background: var(--bad-bg); }
 .diff .d .sg { color: var(--bad); font-weight: 700; }
+/* A group's members added in place; the groups a repository is in;
+   an upstream's trust (member_pick.html, repo_intro.html, repo_trust.html). */
+.addmember { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); padding: 12px 16px; margin-top: 14px; }
+.addmember .pick { flex: 1; min-width: 220px; max-width: 420px; display: flex; flex-direction: column; gap: 4px; }
+.addmember label { font-size: 13px; font-weight: 600; color: var(--muted); }
+.addmember .mb-at { display: flex; flex-direction: column; gap: 3px; }
+.addmember .mb-at .in { width: auto; }
+.mb-found { display: flex; flex-direction: column; margin-top: 4px; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.mb-found .item { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; text-align: left; border: 0; border-top: 1px solid var(--line); background: var(--paper); color: var(--ink); padding: 6px 10px; cursor: pointer; font: inherit; }
+.mb-found .item:first-child { border-top: 0; }
+.mb-found .item:hover:not(:disabled) { background: var(--accent-soft); }
+.mb-found .item:disabled { color: var(--faint); cursor: default; }
+.mb-found .item small { color: var(--muted); }
+.mb-found .why-off { flex-basis: 100%; margin: 0; font-size: 12.5px; }
+.mb-found .empty-hint { margin: 6px 10px; }
+#members-said .notice { margin: 0 0 12px; }
+.ingroups { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0 0; font-size: 14px; color: var(--muted); }
+.ingroups a { font-weight: 600; }
+.trust { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.trust-part .switch { margin-top: 8px; }
+.trust-part .switch .kind { display: block; }

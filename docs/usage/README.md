@@ -384,7 +384,11 @@ member taken out, one added or moved, a member named they may not read,
 nothing changed, or another setting given, even as it is. A token
 limited to some repositories (`--repos`) leaves only a group it names
 too. A leave makes no deploy member: one a dump kept as none, not
-first, that the leave would list first is emptied with it.
+first, that the leave would list first is emptied with it. In the
+console a repository's page says above its tabs which groups that you
+may read read it, and where; to its admins who do not administer a
+group it offers Leave <group>… (asked first), which sends that list
+with the list it was made from: only the repository's admins may.
 
 `pkgpod admin import` checks no rights, and takes a group's list as
 the group reads it: a member not there is kept and read without, and
@@ -754,7 +758,13 @@ trusted as who changed it is (a repository admin's new fallback makes
 an upstream a server admin set on an internal network unreachable, so
 it is refused). A server admin trusts the address a repository
 has as it is with `pkgpod repo set <name> --trust-address` (the API's
-`trust_address: true`). `repo show --json` (the API's repository)
+`trust_address: true`; `false` takes the trust back). The console's
+Upstream settings of a mirror or a proxy say, to who may see its
+address, what the address is by its form (public, a host name, private
+or local, what `upstream_allow` lists; nothing is resolved) and whether
+a server admin trusted it, with Trust this address, a switch saved at
+once, for server admins alone; others are told to ask one. Saving the
+other settings sends no trust either way. `repo show --json` (the API's repository)
 says whether it is trusted (`address_trusted`) to those who may see
 the address.
 
@@ -2133,7 +2143,7 @@ Its page has these tabs (which ones depends on its kind and your role):
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | A hosted repository's writers: Upload in a drawer (files dropped or chosen, all in one version, with the format's upload fields, each file said with the version it went into or why it was refused; not for OCI and npm, whose clients publish); More changes… under ⋮, the format's operations (each previewed as a plan before it is applied), Import (deb, files, oci) and Promote into another repository of the format (`?tab=actions` still opens them all). |
 | Syncs | Mirrors (opened first after a failed sync): a chart of the last 20 syncs that ended, the oldest on the left, how long each took in bars and what it fetched in a dotted line (as its report says, to those shown it), a failed one in its own colour and marked ✗, each bar saying its numbers when pointed at or focused, with Show as table; then each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it; the notice follows a running sync and the page shows its end. |
-| Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
+| Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first), take one out, add one found by name (read first or last; one of another format, a group, or one not public that they do not administer is listed dimmed with why; a proxy refused before a hosted or mirror member is offered to add last instead), and choose where uploads through it go. Each change is sent with the list as shown: one someone made meanwhile is not written over, and the tab says to reload. Where would a name come from? says which member would answer it, asking no upstream. |
 | Packages | Proxies: the packages kept, by name (opening the package's page), with their versions, size and last use, the most recently used first, in pages of packages as a hosted repository's (filtered by name or path, `q=`); pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
 | Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |
 | Settings | Repository admins (others read what they may at `/r/<name>/settings`, off): the settings in sections by kind, listed beside them: Basics (description, who can read it, its own address, which server admins change; a change that drops an address says which clients stop working); Who can use it (grants, each Can read, Can upload, Can manage or Can manage, not delete for good, a role changed or removed at once with Undo, Give access…, everyone who has access and why, trusted publishing; server admins also webhooks); Upstream (a mirror's or proxy's address, the password for it, set or removed at once, the upstream's signing keys, whether readers see it); What to copy and Schedule (mirrors; the schedule saved at once, with its next runs); Freshness, Cooldown (a proxy of npm, PyPI, Cargo, Go or Maven) and Offline (proxies); Checks before publishing (hosted: the secret scan and what a secret found does, the server's hooks that check each upload and what a failing one does, how long a held upload waits, how many are held now, and Scan for secrets); After publishing (hosted: the hooks told of each new version); Names and replacing (hosted: keeping proxies from fetching names published here and Claim a name…, new names only admins may publish, who may replace a version's file, an OCI repository's tags that never move; names only where the format has them); Members (groups, and where uploads through it go); Keeping versions (how many and for how long, with how many versions would go now, and more cleanup rules); Quota (hosted: server admins set it, others see it); Signing; Advanced (the format's own, Republish, Badges); Copy or delete (server admins). Cooldown, the checks, the hooks and the names are shown to the repository's admins alone. Save changes sends only what changed, and once saved the page's head shows the new description and who can read it; a value refused is said under its field; leaving with changes asks first. |

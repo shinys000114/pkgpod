@@ -713,6 +713,8 @@ pub(crate) struct SettingsPart {
     /// The upstream's password, drawn (the admins of a proxy or a
     /// mirror), and the origins one may be set for.
     pub(crate) secret: String,
+    /// Lane p (P12a): whether its address is trusted ([`super::repo_trust`]).
+    pub(crate) trust: String,
     pub(crate) origins: Vec<String>,
     pub(crate) sched: Sched,
     /// Who a proxy asks: its upstream's host, or "the upstream".
@@ -997,6 +999,7 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         old_urls: r.setting_list("urls").join(" "),
         access,
         secret,
+        trust: super::repo_trust::trust_html(app, c, &r),
         origins,
         sched: sched_of(r.setting_str("schedule")),
         host: host_words,
@@ -1579,7 +1582,6 @@ pub(crate) async fn settings_save(
         Query(crate::destroy::ConfirmQ { confirm }),
         Json(api::PatchReq {
             settings,
-            trust_address: false,
             release: false,
             ..Default::default()
         }),
@@ -1811,7 +1813,6 @@ mod tests {
                 Query(Default::default()),
                 Json(api::PatchReq {
                     settings: json!({"layout": {}}),
-                    trust_address: false,
                     release: false,
                     ..Default::default()
                 }),

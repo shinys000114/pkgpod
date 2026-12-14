@@ -294,6 +294,9 @@ fn console_changes_need_their_rights() {
     }
     // A name to claim (npm's names are keys), a hook nobody runs.
     s.add_repo("np npm");
+    // Lane p (P12a): a group whose member leaves it.
+    s.add_repo("lm files");
+    s.add_repo("lg files group members=lm");
     // P9d lane c: a repository token and a share link to revoke.
     let path = "/api/v1/repos/web/tokens";
     let (_, v, _) = call(&s, Method::POST, path, admin, json!({"name": "rt-old"}));
@@ -695,6 +698,13 @@ fn console_changes_need_their_rights() {
         // Lane l (P12a): how long the audit log keeps rows, on its own
         // tab (0: all kept, as it is: nothing is asked first).
         ch(ServerAdmin, "/c/settings/audit", "kept for good").form("audit_days=0"),
+        // Lane p (P12a): a group's members changed in place, by its
+        // admins; a member leaving it, by the member's; an upstream
+        // trusted, by server admins.
+        ch(RepoAdmin, "/c/r/:repo=lg/members", "href=\"/r/fl2\"")
+            .form("op=add name=fl2 at=last expect=lm"),
+        ch(RepoAdmin, "/c/r/:repo=lm/leave", "Left lg").form("group=lg expect=lm,fl2"),
+        ch(ServerAdmin, "/c/r/:repo=px/trust", "trust-part").form("trust=on"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a

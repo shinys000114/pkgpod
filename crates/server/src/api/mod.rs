@@ -1791,9 +1791,11 @@ pub(crate) struct PatchReq {
     #[serde(default = "no_settings")]
     pub(crate) settings: Value,
     /// A server admin trusts the address the repository fetches from as
-    /// it is (a mirror's source, a proxy's upstream), whoever set it.
+    /// it is (a mirror's source, a proxy's upstream), whoever set it, or
+    /// (false) takes that trust back; left out, it follows who changes
+    /// the address ([`Trust`]).
     #[serde(default)]
-    pub(crate) trust_address: bool,
+    pub(crate) trust_address: Option<bool>,
     /// A group's admin takes members out without the group keeping the
     /// names they held ([`Leave::Release`]).
     #[serde(default)]
@@ -2063,7 +2065,7 @@ pub(crate) fn patch_held(
     }
     // Where it fetches from, if anywhere.
     let address = crate::serving::address_setting(r0.kind);
-    if req.trust_address {
+    if req.trust_address.is_some() {
         if !c.is_admin() {
             return Err(Error::Forbidden(
                 "trusting an address is for server admins".into(),
@@ -2166,9 +2168,9 @@ pub(crate) fn patch_held(
         crate::serving::proxy::check_addresses(&r0.format, &addrs)?;
     }
     let trust = match (req.trust_address, c.is_admin()) {
-        (true, _) => Trust::Set(true),
-        (false, true) => Trust::Admin,
-        (false, false) => Trust::Other,
+        (Some(t), _) => Trust::Set(t),
+        (None, true) => Trust::Admin,
+        (None, false) => Trust::Other,
     };
     let was_trusted = app.engine.addr_trusted(r0.id)?;
     // Lane d (P10b): what keeping fewer versions loses, and what a quota

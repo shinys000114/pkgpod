@@ -33,6 +33,8 @@
 </div>{% endif %}
 <div class="addr">{% for u in h.urls %}<code>{{ u }}</code><button class="btn small copyx" type="button" data-copy="{{ u }}">Copy address</button>{% endfor %}
   {% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving listener; give it its own address in Settings.</span>{% endif %}</div>
+{# Lane p (P12a): what it says above its tabs. #}
+<div hx-get="/r/{{ h.name }}/intro" hx-trigger="load" hx-swap="outerHTML"></div>
 <nav class="tabs" role="tablist" aria-label="{{ h.name }}" data-x-tabs>
   {% for t in h.tabs %}{% if !t.label.is_empty() %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" data-tab="{{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.id == h.active %}true{% else %}false{% endif %}">{{ t.label }}</a>{% endif %}{% endfor %}
 </nav>

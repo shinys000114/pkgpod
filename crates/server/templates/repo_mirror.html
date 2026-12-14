@@ -24,6 +24,8 @@
 <div id="m-sync-result" class="results"></div>
 {% call mm::notice(h.name, x, false) %}{% endcall %}
 <div class="addr"><code>{{ x.url }}</code><button class="btn small copyx" type="button" data-copy="{{ x.url }}">Copy address</button>{% if h.routed_hint %}<span class="kind">Reached at /{{ h.name }}/ on every serving address; Settings gives it one of its own.</span>{% endif %}</div>
+{# Lane p (P12a): what it says above its tabs. #}
+<div hx-get="/r/{{ h.name }}/intro" hx-trigger="load" hx-swap="outerHTML"></div>
 <nav class="tabs" role="tablist" aria-label="{{ h.name }}" id="r-tabs">
   {% for t in x.bar %}<a role="tab" href="/r/{{ h.name }}?tab={{ t.id }}" hx-get="{{ t.part }}" hx-target="#tab" hx-push-url="/r/{{ h.name }}?tab={{ t.id }}" aria-selected="{% if t.on %}true{% else %}false{% endif %}">{{ t.label }}</a>{% endfor %}
 </nav>

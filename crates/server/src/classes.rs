@@ -386,6 +386,11 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/r/{repo}/addresses/check", Change),
     // Lane l (P12a): how long the audit log keeps rows.
     ("/c/settings/audit", Change),
+    // Lane p (P12a): a group's members changed in place, a member
+    // leaving one, an upstream trusted.
+    ("/c/r/{repo}/members", Change),
+    ("/c/r/{repo}/leave", Change),
+    ("/c/r/{repo}/trust", Change),
 ];
 
 /// What makes a repository's settings destroy.

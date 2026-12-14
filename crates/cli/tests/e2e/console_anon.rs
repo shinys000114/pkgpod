@@ -132,9 +132,13 @@ const ROUTES: &[(&str, Anon)] = &[
     // Lane l (P12a): charts of downloads, read as the page is.
     ("/r/{repo}/chart/downloads", Open),
     ("/r/{repo}/chart/package", Open),
-    // Lane p (P12a): a package's scripts and two versions compared.
+    // Lane p (P12a): a package's scripts and two versions compared; the
+    // repositories a group's admin may add; the part above a
+    // repository's tabs.
     ("/r/{repo}/scripts", Open),
     ("/r/{repo}/compare", Open),
+    ("/r/{repo}/members/pick", Login),
+    ("/r/{repo}/intro", Open),
 ];
 
 /// The console's GET routes as its router names them, and how many

@@ -259,9 +259,10 @@ fn s_of(v: &Value) -> &str {
 }
 
 /// A group's Members tab moves a member up or down as the engine lets
-/// it, saving the order alone; a move it refuses is off, with its
-/// reason. Where a name would come from is told without asking any
-/// upstream.
+/// it, saving the order alone from the list as shown (lane p, P12a:
+/// in place, a list changed meanwhile refused); a move it refuses is
+/// off, with its reason. Where a name would come from is told without
+/// asking any upstream.
 #[test]
 fn console_group_members_move_and_lookup() {
     let s = Server::start();
@@ -301,7 +302,7 @@ fn console_group_members_move_and_lookup() {
         "Uploads through this address go to</span>",
         "Nowhere (refuse uploads)",
         "hx-get=\"/r/all/which\"",
-        "Add a member…",
+        "<form class=\"addmember\" hx-post=\"/c/r/all/members\"",
     ] {
         assert!(m.contains(want), "{want}: {m}");
     }
@@ -310,16 +311,33 @@ fn console_group_members_move_and_lookup() {
         .split("hx-vals='")
         .skip(1)
         .filter_map(|v| v.split('\'').next())
-        .filter(|v| v.contains("members"))
+        .filter(|v| v.contains("&#34;move&#34;"))
         .collect();
-    let swap = "{&#34;_sparse&#34;:&#34;1&#34;,&#34;members&#34;:&#34;team,team2,px2,px&#34;}";
-    assert_eq!(moves, [swap, swap], "{m}");
-    assert_eq!(m.matches(" disabled aria-label=\"Move ").count(), 6, "{m}");
-    let said = boss.send(
-        "/c/r/all/settings",
-        &[("_sparse", "1"), ("members", "team,team2,px2,px")],
+    assert_eq!(moves.len(), 2, "{m}");
+    let shown = "&#34;expect&#34;:&#34;team,team2,px,px2&#34;";
+    assert!(moves.iter().all(|v| v.contains(shown)), "{moves:?}");
+    assert!(
+        moves[0].contains("&#34;name&#34;:&#34;px&#34;"),
+        "{moves:?}"
     );
-    assert!(said.contains("Saved."), "{said}");
+    assert!(
+        moves[0].contains("&#34;dir&#34;:&#34;down&#34;"),
+        "{moves:?}"
+    );
+    assert_eq!(m.matches(" disabled aria-label=\"Move ").count(), 6, "{m}");
+    let expect = ("expect", "team,team2,px,px2");
+    let said = boss.send(
+        "/c/r/all/members",
+        &[("op", "move"), ("name", "px"), ("dir", "down"), expect],
+    );
+    assert!(said.contains("<div id=\"members\">"), "{said}");
+    // Made from the list as it was: refused, and said to reload.
+    let said = boss.send(
+        "/c/r/all/members",
+        &[("op", "move"), ("name", "px"), ("dir", "down"), expect],
+    );
+    assert!(said.contains("Someone changed the members"), "{said}");
+    assert!(said.contains("hx-get=\"/r/all/members\""), "{said}");
     let v = s.json(&["repo", "show", "all"]);
     let set = &v["settings"];
     let order = json!(["team", "team2", "px2", "px"]);
@@ -355,7 +373,7 @@ fn console_group_members_move_and_lookup() {
     let rd = Console::login(&s, "rd", "rd-password");
     let m = rd.text("/r/all/members");
     assert!(
-        !m.contains("class=\"mv\"") && !m.contains("Add a member"),
+        !m.contains("class=\"mv\"") && !m.contains("addmember"),
         "{m}"
     );
     assert!(m.contains("This address takes no uploads."), "{m}");

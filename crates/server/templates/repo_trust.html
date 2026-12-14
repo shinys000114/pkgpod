@@ -1,0 +1,9 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): whether a mirror's or a proxy's address is trusted
+   (TrustPart), in its Upstream settings; the switch is a server
+   admin's, saved at once. #}
+<div class="set-f trust-part" id="trust-part">
+  <div class="trust"><span class="state{% if !state.is_empty() %} {{ state }}{% endif %}">{{ badge }}</span><span class="kind">{{ said }}</span></div>
+  {% if applies %}{% if can_set %}<label class="switch"><input type="checkbox" name="trust" hx-post="/c/r/{{ repo }}/trust" hx-trigger="change" hx-params="trust" hx-target="#trust-part" hx-swap="outerHTML"{% if trusted %} checked{% endif %}><span><b>Trust this address</b> (allow a private or local address)<span class="kind">For an upstream on your own network; it is saved at once. A cloud metadata address is never reached this way.</span></span></label>
+  {% else if !trusted %}<p class="empty-hint">Only server admins trust an address: ask one.</p>{% endif %}{% endif %}
+</div>

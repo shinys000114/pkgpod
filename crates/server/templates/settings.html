@@ -38,6 +38,7 @@
       </div>{% endif %}
     {% else if s.id() == "s-upstream" %}
       {% for f in s.fetched() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
+      {{ trust|safe }}
       {% if !secret.is_empty() %}<div class="set-f"><span class="lab">Password for the upstream</span>{{ secret|safe }}<div class="help">Saved at once. Changing other settings does not ask for it again.</div></div>{% endif %}
       {% for f in s.rest() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
     {% else if s.id() == "s-copy" %}

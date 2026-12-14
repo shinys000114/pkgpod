@@ -228,7 +228,6 @@ pub(crate) async fn schedule_set(
         Query(Default::default()),
         Json(api::PatchReq {
             settings: json!({ "schedule": expr }),
-            trust_address: false,
             release: false,
             ..Default::default()
         }),

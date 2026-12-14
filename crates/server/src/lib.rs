@@ -1965,7 +1965,6 @@ mod tests {
         let dev = dev_on_hello(&app, auth::Role::Admin);
         let req = api::PatchReq {
             settings: json!({"visibility": "public"}),
-            trust_address: false,
             release: false,
             ..Default::default()
         };
@@ -2034,7 +2033,6 @@ mod tests {
             Query(Default::default()),
             Json(api::PatchReq {
                 settings: json!({ "members": list }),
-                trust_address: false,
                 release: false,
                 ..Default::default()
             }),

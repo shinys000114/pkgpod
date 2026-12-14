@@ -1,0 +1,5 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): the repositories a group's admin may add (PickPart,
+   or the Members tab's `found`): each one a button that adds it; one
+   that cannot join, dimmed with why. #}
+<div class="mb-found" id="mb-found" role="list">{% for p in found %}{% if p.why.is_empty() %}<button class="item" type="submit" name="name" value="{{ p.name }}" role="listitem">{{ p.name }} <small>{{ p.what }}</small></button>{% else %}<button class="item" type="button" disabled role="listitem">{{ p.name }} <small>{{ p.what }}</small><span class="why-off">{{ p.why }}</span></button>{% endif %}{% endfor %}{% if found.is_empty() %}<p class="empty-hint">No repository you may read matches.</p>{% endif %}</div>

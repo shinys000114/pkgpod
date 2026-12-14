@@ -1,14 +1,17 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-{# A group's Members tab (MembersPart): what it reads, in order; where
-   uploads through it go; where a package would come from. #}
+{# A group's Members tab (MembersPart): what it reads, in order (its
+   admins move, take out and add members in place: member_edit.rs);
+   where uploads through it go; where a package would come from. #}
 <div id="members">
-  {% if rows.is_empty() && hidden.is_empty() %}<p class="empty-hint">No members yet{% if can_admin %}: <a href="/r/{{ repo }}?tab=settings">add them in Settings</a>{% endif %}.</p>{% else %}
+  <div id="members-said" aria-live="polite"></div>
+  {% if rows.is_empty() && hidden.is_empty() %}<p class="empty-hint">No members yet{% if can_admin %}: add the first below{% endif %}.</p>{% else %}
   {% if !rows.is_empty() %}<ul class="members">
     {% for m in rows %}<li><span class="ord">{{ m.ord }}</span>
       <div class="grow">{% if m.href.is_empty() %}<span class="name">{{ m.name }}</span>{% else %}<a class="name" href="{{ m.href }}">{{ m.name }}</a>{% endif %} <span class="kind">{{ m.kind }}</span><span class="sub"><span class="state{% if !m.state.state.is_empty() %} {{ m.state.state }}{% endif %}">{{ m.state.text }}</span></span></div>
       {% if can_admin %}<div class="mv">
-        {% if !m.up.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} up" hx-post="/c/r/{{ repo }}/settings" hx-vals='{{ m.up.vals }}' hx-swap="none" data-x-save="{{ m.up.said }}" data-x-reload="#tab" data-x-part="/r/{{ repo }}/members">↑</button>{% else if !m.up.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up" title="{{ m.up.why }}" aria-describedby="{{ m.up.off }}">↑</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up">↑</button>{% endif %}
-        {% if !m.down.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} down" hx-post="/c/r/{{ repo }}/settings" hx-vals='{{ m.down.vals }}' hx-swap="none" data-x-save="{{ m.down.said }}" data-x-reload="#tab" data-x-part="/r/{{ repo }}/members">↓</button>{% else if !m.down.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down" title="{{ m.down.why }}" aria-describedby="{{ m.down.off }}">↓</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down">↓</button>{% endif %}
+        {% if !m.up.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} up" hx-post="/c/r/{{ repo }}/members" hx-vals='{{ m.up.vals }}' hx-target="#members-said">↑</button>{% else if !m.up.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up" title="{{ m.up.why }}" aria-describedby="{{ m.up.off }}">↑</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} up">↑</button>{% endif %}
+        {% if !m.down.vals.is_empty() %}<button class="btn small" type="button" aria-label="Move {{ m.name }} down" hx-post="/c/r/{{ repo }}/members" hx-vals='{{ m.down.vals }}' hx-target="#members-said">↓</button>{% else if !m.down.off.is_empty() %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down" title="{{ m.down.why }}" aria-describedby="{{ m.down.off }}">↓</button>{% else %}<button class="btn small" type="button" disabled aria-label="Move {{ m.name }} down">↓</button>{% endif %}
+        {% if !m.remove.is_empty() %}<button class="btn small" type="button" hx-post="/c/r/{{ repo }}/members" hx-vals='{{ m.remove }}' hx-target="#members-said">Remove</button>{% endif %}
       </div>{% endif %}
     </li>{% endfor %}
   </ul>{% endif %}
@@ -23,6 +26,14 @@
   {% if lookup %}<form class="lookup" hx-get="/r/{{ repo }}/which" hx-target="#which-ans" hx-swap="innerHTML">
     <label for="which-q">Where would</label><input class="in" id="which-q" name="name" required autocomplete="off" spellcheck="false"><span>come from?</span><button class="btn small" type="submit">Check</button><span class="ans" id="which-ans" aria-live="polite"></span>
   </form>{% endif %}
-  {% if can_admin %}<p class="empty-hint"><a href="/r/{{ repo }}?tab=settings">Add a member…</a></p>{% endif %}
+  {% if can_admin %}<form class="addmember" hx-post="/c/r/{{ repo }}/members" hx-target="#members-said">
+    <input type="hidden" name="op" value="add"><input type="hidden" name="expect" value="{{ expect }}">
+    <button type="submit" disabled hidden aria-hidden="true"></button>{# Enter in the search adds nothing: a candidate is picked by its button. #}
+    <div class="pick"><label for="mb-q">Add member</label>
+      <input class="in" id="mb-q" name="q" placeholder="Find a repository" autocomplete="off" autocapitalize="off" spellcheck="false" hx-get="/r/{{ repo }}/members/pick" hx-trigger="input changed delay:300ms" hx-target="#mb-found" hx-swap="outerHTML">
+      {% include "member_pick.html" %}
+    </div>
+    <label class="mb-at">Read it<select class="in" name="at"><option value="last">last</option><option value="first">first</option></select></label>
+  </form>{% endif %}
   <p class="empty-hint">The group is no more open than its least open member: a public group with an internal member is read as internal, with a private one as private.</p>
 </div>

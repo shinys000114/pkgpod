@@ -197,6 +197,10 @@ pub(crate) struct MembersPart {
     pub(crate) deploy_said: String,
     /// The format names packages: where one would come from is asked.
     pub(crate) lookup: bool,
+    /// Lane p (P12a): the list as shown, which each change is made
+    /// from (comma-separated); the repositories offered to add.
+    pub(crate) expect: String,
+    pub(crate) found: Vec<super::member_edit::Pick>,
 }
 
 pub(crate) struct MemberLine {
@@ -209,6 +213,9 @@ pub(crate) struct MemberLine {
     pub(crate) state: Sentence,
     pub(crate) up: MemberMove,
     pub(crate) down: MemberMove,
+    /// Lane p (P12a): what taking it out sends (hx-vals; empty: not
+    /// the viewer's to).
+    pub(crate) remove: String,
 }
 
 /// A move of a member, one place up or down.
@@ -216,8 +223,6 @@ pub(crate) struct MemberLine {
 pub(crate) struct MemberMove {
     /// What the move saves (hx-vals); empty: no such move.
     pub(crate) vals: String,
-    /// Said once it is saved.
-    pub(crate) said: String,
     /// Why it is off: its reason's id in [`MembersPart::whys`] (empty:
     /// it is not).
     pub(crate) off: String,
@@ -227,7 +232,8 @@ pub(crate) struct MemberMove {
 
 /// The reason given where the engine refuses a proxy before a hosted
 /// or mirror member.
-const OWN_FIRST: &str = "Your own packages come first: a proxy cannot be read before them.";
+pub(crate) const OWN_FIRST: &str =
+    "Your own packages come first: a proxy cannot be read before them.";
 
 /// A sentence with no link.
 fn said(text: impl Into<String>, state: &'static str) -> Sentence {
@@ -298,7 +304,7 @@ pub(crate) async fn members_part(
 }
 
 /// Group `repo`'s Members part, as `c` is shown it. Blocking.
-fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
+pub(crate) fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
     let g = app.repo_for(c, repo, Role::Read)?;
     let now = pkgpod_base::now();
     let can_admin = crate::serving::role(app, c, &g) == Some(Role::Admin);
@@ -310,8 +316,6 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
     let mut moved = |i: usize, j: usize, dir: &str| -> MemberMove {
         let mut to = listed.clone();
         to.swap(i, j);
-        let name = member_repo(&listed[i]).to_string();
-        let said = format!("Moved {name} {dir}.");
         match app.engine.check_group(
             &g.name,
             &g.format,
@@ -320,8 +324,9 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
             &deploy,
         ) {
             Ok(()) => MemberMove {
-                vals: json!({"_sparse": "1", "members": to.join(",")}).to_string(),
-                said,
+                vals:
+                    json!({"op": "move", "name": listed[i], "dir": dir, "expect": listed.join(",")})
+                        .to_string(),
                 ..MemberMove::default()
             },
             Err(e) => {
@@ -391,6 +396,10 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
             },
             up,
             down,
+            remove: match can_admin {
+                true => json!({"op": "remove", "name": m, "expect": listed.join(",")}).to_string(),
+                false => String::new(),
+            },
         });
     }
     let s = if hidden == 1 { "" } else { "s" };
@@ -423,6 +432,11 @@ fn members_view(app: &App, c: &Caller, repo: &str) -> Result<Response> {
         whys,
         deploy: choices,
         deploy_said,
+        expect: listed.join(","),
+        found: match can_admin {
+            true => super::member_edit::picks(app, c, &g, &listed, ""),
+            false => Vec::new(),
+        },
     }))
 }
 
