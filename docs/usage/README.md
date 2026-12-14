@@ -2066,7 +2066,8 @@ architecture, and who uploaded it in which version; the line under it
 installs this version (for deb, apt with the version), and Install
 opens how to set the repository up on a machine. Its writers have Copy
 to another repository… and Remove… under ⋮. Its tabs: Files (each file
-with its size, SHA-256 to copy and a download; for deb, RPM, Arch and
+with its size, SHA-256 to copy and a download; its downloads a day
+over 30 days in a small line beside the count, with Show as table; for deb, RPM, Arch and
 Alpine what it depends on, linked where a repository or a mirror of
 its format you read has it (a mirror with its dists said short:
 `debian: trixie, bookworm, bullseye and 4 more`), a file, a library or
@@ -2098,7 +2099,12 @@ description, what a mirror copies and how often, what a proxy caches,
 which repositories a group reads) and who may install from it; under
 it, how much it holds, its versions, its downloads in 30 days and the
 key that signs it. To who may upload, under its address, a hosted
-repository's use of its quota ([Quotas](#quotas)). How to install
+repository's use of its quota ([Quotas](#quotas)). Under that, a
+hosted repository's Downloads: a bar a day over 30 days, or 1 year in
+52 bars of a week, each saying its day and number when pointed at or
+focused (Tab), with Show as table; only of the days counted
+(`downloads_days`, from the day counting began), none where nothing is
+counted. How to install
 opens the client commands in a drawer; Upload and More changes… (to
 who may write) open theirs; its address is under the head, with Copy.
 Scan for secrets (a hosted repository's admins, under ⋮) reads every
@@ -2116,7 +2122,7 @@ Its page has these tabs (which ones depends on its kind and your role):
 | Held for review | Hosted repositories' admins, while an upload is held (`?tab=held`): each held upload with what it brings, who uploaded it, why it is held and when it goes. Its page (`/r/<repository>/held/<id>`) says what each check found and said, the files with Download, and Release… (publishes it as uploaded, then opens the version it made) and Reject… (with an optional reason), each asked first. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | A hosted repository's writers: Upload in a drawer (files dropped or chosen, all in one version, with the format's upload fields, each file said with the version it went into or why it was refused; not for OCI and npm, whose clients publish); More changes… under ⋮, the format's operations (each previewed as a plan before it is applied), Import (deb, files, oci) and Promote into another repository of the format (`?tab=actions` still opens them all). |
-| Syncs | Mirrors (opened first after a failed sync): each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it; the notice follows a running sync and the page shows its end. |
+| Syncs | Mirrors (opened first after a failed sync): a chart of the last 20 syncs that ended, the oldest on the left, how long each took in bars and what it fetched in a dotted line (as its report says, to those shown it), a failed one in its own colour and marked ✗, each bar saying its numbers when pointed at or focused, with Show as table; then each sync with when it started, its result (why it failed in plain words, the summary as written under it, to those who may see the upstream), how long it took and what it fetched. Its log opens in a drawer: how it ended, the upstream (to those who may see it), the next sync, the files it found gone upstream (Allow these and sync again, to the mirror's admins) and the whole log. A mirror's head says what it copies (the upstream to those who may see it) and how often (admins change it there), and its last sync when it failed, runs or warned; Sync now (to who may sync it) is off while a sync runs, with Stop beside it; the notice follows a running sync and the page shows its end. |
 | Members | Groups: the repositories it reads, in order, each with its state; its admins move one up or down where the engine allows it (a proxy never before a hosted or mirror member, the deploy member first) and choose where uploads through it go. Where would a name come from? says which member would answer it, asking no upstream. |
 | Packages | Proxies: the packages kept, by name (opening the package's page), with their versions, size and last use, the most recently used first, in pages of packages as a hosted repository's (filtered by name or path, `q=`); pin, unpin, remove from the cache, and fetching paths now. Only what someone installed through it is listed. |
 | Requests | Proxies, to those shown its upstream: its last 100 requests to the upstream since the server started, and what came of each. |

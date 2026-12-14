@@ -2,6 +2,7 @@
 {# A repository's jobs (JobsPart): a mirror's Syncs tab, and the jobs
    under Sync & change. Its log opens in the page's drawer where it has
    one, else on the job's own page. #}
+{{ chart|safe }}
 {% if let Some(l) = live %}
 <div class="live-job">
   <div class="live-head"><span class="state run">Running</span> <a class="r-log" href="/jobs/{{ l.id }}">Watch the log</a>{% if let Some(p) = l.pct %} <progress max="100" value="{{ p }}"></progress> <span class="kind">{{ p }}% · {{ l.at }}</span>{% endif %}</div>

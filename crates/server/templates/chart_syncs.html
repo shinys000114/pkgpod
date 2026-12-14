@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): a mirror's last syncs (charts::SyncChart): how long each took in bars, what it fetched in a dotted line, a failed one marked ✗. #}
+{% import "chart_macros.html" as ch %}
+<section class="chart" aria-labelledby="sy-h">
+  <header><h2 id="sy-h">{% if n == 1 %}The last sync{% else %}The last {{ n }} syncs{% endif %}</h2><span class="kind">{{ said }}</span></header>
+  {% call ch::bars(c) %}{% endcall %}
+  <div class="foot"><span class="legend"><i aria-hidden="true"></i>How long it took (left)</span>{% if fetched %}<span class="legend"><i class="l" aria-hidden="true"></i>What it fetched (right)</span>{% endif %}{% if failed %}<span class="legend"><i class="f" aria-hidden="true"></i>✗ failed</span>{% endif %}</div>
+  <div class="readout" aria-live="polite">Point at a bar, or Tab to it, for its numbers.</div>
+  <details class="more"><summary>Show as table</summary><table class="table"><thead><tr><th>Started</th><th class="num">Took</th><th class="num">Fetched</th><th>Ended</th></tr></thead><tbody>{% for r in table %}<tr><td>{{ r.started }}</td><td class="num">{{ r.took }}</td><td class="num">{{ r.fetched }}</td><td>{{ r.ended }}</td></tr>{% endfor %}</tbody></table></details>
+</section>

@@ -104,6 +104,9 @@ pub(crate) struct JobsPart {
     pub(crate) rows: Vec<JobRow>,
     /// The job running, its last log lines and how far it got.
     pub(crate) live: Option<LiveJob>,
+    /// Lane l (P12a): a mirror's Syncs tab's chart of its last syncs,
+    /// drawn ([`super::charts::syncs`]); empty: none.
+    pub(crate) chart: String,
 }
 
 pub struct LiveJob {
@@ -153,7 +156,14 @@ pub(crate) fn live_job(app: &App, j: &crate::jobs::Job, whole: bool) -> LiveJob 
 
 /// A repository's jobs, and how far the running one got: its
 /// repository and log read on a blocking thread.
-pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
+pub(crate) async fn jobs_part(
+    State(app): St,
+    v: Viewer,
+    Path(repo): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    // Lane l (P12a): the Syncs tab itself (not a list polled elsewhere).
+    let tab = headers.get("hx-target").is_some_and(|t| t == "tab");
     let list = match api::repo_jobs(
         State(app.clone()),
         v.who(),
@@ -175,9 +185,21 @@ pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String
                 .is_ok_and(|r| whole_to(app, &c, &r, &j.kind));
             live_job(app, j, whole)
         });
+        let mirror = tab
+            && app
+                .engine
+                .repo(&repo)
+                .is_ok_and(|r| r.kind == pkgpod_engine::Kind::Mirror);
+        let chart = match mirror {
+            true => super::charts::syncs(&repo, &jobs)
+                .and_then(|c| c.render().ok())
+                .unwrap_or_default(),
+            false => String::new(),
+        };
         Ok(JobsPart {
             rows: jobs.iter().map(job_row).collect(),
             live,
+            chart,
         })
     })
     .await;

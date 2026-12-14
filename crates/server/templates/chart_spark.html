@@ -1,0 +1,4 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): a package's downloads a day over 30 days, a small line in its page's list (charts::SparkChart). #}
+<dd><span class="spark"><svg viewBox="0 0 150 30" role="img" aria-label="{{ said }}"><title>{{ said }}</title><polygon class="sa" points="{{ area }}"/><polyline class="sl" points="{{ line }}"/><circle class="sp" cx="{{ last.0 }}" cy="{{ last.1 }}" r="2.2"/></svg></span>
+<details class="more"><summary>Show as table</summary><table class="table"><thead><tr><th>Day</th><th class="num">Downloads</th></tr></thead><tbody>{% for (k, n) in table %}<tr><td>{{ k }}</td><td class="num">{{ n }}</td></tr>{% endfor %}</tbody></table></details></dd>

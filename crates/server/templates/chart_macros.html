@@ -1,0 +1,10 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): a bar chart (charts::Bars `c`), drawn by the server: its grid and axes, each bar with its words in a <title> and its number shown when focused, a line of a second number over them, and words under them. #}
+{% macro bars(c) %}
+<svg viewBox="0 0 720 {{ c.height }}" role="group" aria-label="{{ c.aria }}">
+{% for g in c.grid %}<line class="gl" x1="{{ c.x0 }}" x2="{{ c.x1 }}" y1="{{ g.y }}" y2="{{ g.y }}"/><text class="ax end" x="{{ c.lx }}" y="{{ g.ty }}">{{ g.left }}</text>{% if !g.right.is_empty() %}<text class="ax" x="{{ c.rx }}" y="{{ g.ty }}">{{ g.right }}</text>{% endif %}{% endfor %}
+{% for b in c.bars %}<g class="b{% if b.fail %} fail{% endif %}" tabindex="0" role="img" aria-label="{{ b.said }}"><title>{{ b.said }}</title><rect class="hit" x="{{ b.hx }}" y="{{ c.top }}" width="{{ b.hw }}" height="{{ c.span }}"/><rect class="v" x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" rx="2"/><text class="val" x="{{ b.cx }}" y="{{ b.vy }}">{{ b.val }}</text></g>{% endfor %}
+{% if !c.line.is_empty() %}<polyline class="ln" points="{{ c.line }}"/>{% for (x, y) in c.points %}<circle class="pt" cx="{{ x }}" cy="{{ y }}" r="3"/>{% endfor %}{% endif %}
+{% for m in c.marks %}<text class="ax mid" x="{{ m.x }}" y="{{ m.y }}">{{ m.text }}</text>{% endfor %}
+</svg>
+{% endmacro %}

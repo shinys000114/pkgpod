@@ -129,6 +129,9 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/admin/server/audit.csv", Login),
     ("/activity/audit", Login),
     ("/activity/audit.csv", Login),
+    // Lane l (P12a): charts of downloads, read as the page is.
+    ("/r/{repo}/chart/downloads", Open),
+    ("/r/{repo}/chart/package", Open),
 ];
 
 /// The console's GET routes as its router names them, and how many

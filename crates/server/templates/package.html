@@ -39,6 +39,7 @@
   <dl class="dl">
     {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
     <dt>Downloads</dt><dd>{{ downloads }} in 30 days</dd>
+    {% include "chart_spark_slot.html" %}
     <dt>Labels</dt><dd>{% if labels.is_empty() %}<span class="kind">none</span>{% else %}{% for l in labels %}<span class="lbl">{{ l }}</span>{% endfor %}{% endif %}</dd>
     {% if !origin.is_empty() %}<dt>Came from</dt><dd>{{ origin }}{% if !by.is_empty() %}, by {{ by }}{% endif %}{% if !published.is_empty() %}, {{ published }}{% endif %}</dd>{% endif %}
     {% for (k, v) in stated %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }} <span class="kind">(stated in the package, not checked)</span></dd>{% endfor %}

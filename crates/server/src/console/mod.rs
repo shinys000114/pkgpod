@@ -89,6 +89,7 @@ mod usage;
 mod versions;
 // Lane l (P12a): lists in pages, the audit log, charts.
 mod audit_log;
+mod charts;
 mod paging;
 
 pub(crate) use account::*;
@@ -391,6 +392,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/activity/audit", get(audit_log::activity_audit))
         .route("/activity/audit.csv", get(audit_log::activity_csv))
         .route("/c/settings/audit", post(audit_log::audit_days_save))
+        // Lane l (P12a): charts of downloads, read after their pages.
+        .route("/r/{repo}/chart/downloads", get(charts::downloads_part))
+        .route("/r/{repo}/chart/package", get(charts::package_part))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -601,6 +605,9 @@ pub(crate) const ANON_OK: &[&str] = &[
     // Lane k (P12a): the command palette's rows (the public
     // repositories, to who has not logged in).
     "/palette",
+    // Lane l (P12a): charts of downloads, read as the page is.
+    "/r/{repo}/chart/downloads",
+    "/r/{repo}/chart/package",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];

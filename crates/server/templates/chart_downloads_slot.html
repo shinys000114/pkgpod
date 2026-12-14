@@ -1,0 +1,3 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): where a hosted repository's page shows its downloads chart (charts::downloads_part), read after the page. #}
+<div hx-get="/r/{{ h.name }}/chart/downloads" hx-trigger="load" hx-swap="outerHTML"></div>

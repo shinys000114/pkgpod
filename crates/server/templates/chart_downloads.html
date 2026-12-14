@@ -1,0 +1,13 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): a repository's downloads a day over 30 days, or a year by week (charts::DownloadsChart). #}
+{% import "chart_macros.html" as ch %}
+<section class="chart" id="r-chart" aria-labelledby="r-chart-h">
+  <header><h2 id="r-chart-h">Downloads</h2><span class="kind">{{ said }}</span>
+    <div class="seg" role="group" aria-label="Span"><button type="button" aria-pressed="{% if year %}false{% else %}true{% endif %}" hx-get="/r/{{ repo }}/chart/downloads" hx-target="#r-chart" hx-swap="outerHTML">30 days</button><button type="button" aria-pressed="{% if year %}true{% else %}false{% endif %}" hx-get="/r/{{ repo }}/chart/downloads?span=year" hx-target="#r-chart" hx-swap="outerHTML">1 year</button></div>
+  </header>
+  {% if !none %}
+  {% call ch::bars(c) %}{% endcall %}
+  <div class="readout" aria-live="polite">Point at a bar, or Tab to it, for its number.</div>
+  <details class="more"><summary>Show as table</summary><table class="table"><thead><tr><th>{{ unit }}</th><th class="num">Downloads</th></tr></thead><tbody>{% for (k, n) in table %}<tr><td>{{ k }}</td><td class="num">{{ n }}</td></tr>{% endfor %}</tbody></table></details>
+  {% endif %}
+</section>

@@ -2623,4 +2623,13 @@
     b.textContent = open ? "▾" : "▸";
     d.hidden = !open;
   });
+  // A chart's bar pointed at or focused says its words under the chart.
+  function chartSay(ev) {
+    var g = ev.target.closest && ev.target.closest(".chart g.b");
+    if (!g) return;
+    var r = g.closest(".chart").querySelector(".readout");
+    if (r) r.textContent = g.getAttribute("aria-label");
+  }
+  document.addEventListener("focusin", chartSay);
+  document.addEventListener("mouseover", chartSay);
 })();
