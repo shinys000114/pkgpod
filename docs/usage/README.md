@@ -381,14 +381,20 @@ its members named to each viewer as above. Anything else from one who
 is not the group's admin is refused as before, 404 `no repository
 <group>` to one who may not read it and 403 to one who may: another
 member taken out, one added or moved, a member named they may not read,
-nothing changed, or another setting given, even as it is. A token
+nothing changed, or another setting given, even as it is. A leave sent
+with the list it was made from (`expect_members`, as the console and
+`pkgpod repo member remove` send it) by one who may read the group,
+after its members changed, is answered 409 with the list as they are
+shown it now, as the group's admins are ([Lists changed
+whole](#lists-changed-whole)). A token
 limited to some repositories (`--repos`) leaves only a group it names
 too. A leave makes no deploy member: one a dump kept as none, not
 first, that the leave would list first is emptied with it. In the
 console a repository's page says above its tabs which groups that you
 may read read it, and where; to its admins who do not administer a
 group it offers Leave <group>… (asked first), which sends that list
-with the list it was made from: only the repository's admins may.
+with the list it was made from: only the repository's admins may. From
+a page shown before the members changed it says to reload the page.
 
 `pkgpod admin import` checks no rights, and takes a group's list as
 the group reads it: a member not there is kept and read without, and

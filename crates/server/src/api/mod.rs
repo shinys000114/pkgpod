@@ -2060,6 +2060,35 @@ pub(crate) fn check_deps_from(
     Ok(())
 }
 
+/// Lane s (P12b): why a change of repository `repo` by `c`, who is not
+/// its admin, is refused when it is no leave of a group
+/// ([`crate::serving::group::leaving`]): a group's members changed since
+/// the list it was made from (`expect`, as a stale page sends it), told
+/// as they are to its admins ([`Error::Stale`], the list as `c` is
+/// shown it) where `c` may read the group; else `e`, the refusal by
+/// rights, as it was.
+fn not_left(app: &App, c: &Caller, repo: &str, expect: Option<&Vec<String>>, e: Error) -> Error {
+    let Some(want) = expect else {
+        return e;
+    };
+    if c.is_anonymous() || !c.in_scope(repo) {
+        return e;
+    }
+    match app.repo_for(c, repo, Role::Read) {
+        Ok(g) if g.kind == Kind::Group => {
+            let members = PatchReq {
+                expect_members: Some(want.clone()),
+                ..Default::default()
+            };
+            match members.check_expected(app, c, &g) {
+                Err(stale @ Error::Stale { .. }) => stale,
+                _ => e,
+            }
+        }
+        _ => e,
+    }
+}
+
 /// [`repo_patch`]'s change of `repo`'s settings by `c`, with the names
 /// and `repo`'s settings held by the caller ([`App::hold_names`], then
 /// [`App::hold_settings`]), from before it read anything the change is
@@ -2081,8 +2110,10 @@ pub(crate) fn patch_held(
     let (r0, mut req, left) = match app.repo_for(c, repo, Role::Admin) {
         Ok(r) => (r, req, false),
         Err(e) => {
-            let (g, settings) =
-                crate::serving::group::leaving(app, c, repo, &req.settings).ok_or(e)?;
+            let Some((g, settings)) = crate::serving::group::leaving(app, c, repo, &req.settings)
+            else {
+                return Err(not_left(app, c, repo, req.expect_members.as_ref(), e));
+            };
             // What a group holds of a member that leaves it is the
             // group's: its admins release it, not the member's.
             if req.release {

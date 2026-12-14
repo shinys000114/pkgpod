@@ -235,6 +235,51 @@ fn console_member_leaves_a_group() {
     assert!(intro.contains("You manage all"), "{intro}");
 }
 
+/// Lane s (P12b): Leave from a page shown before the group's members
+/// changed (one added that the leaver reads but does not administer;
+/// the repository taken out already) says to reload the page, as a
+/// change of the members does, not that it is not allowed; nothing is
+/// changed. One who may not read the group is refused as before.
+#[test]
+fn console_member_leave_from_a_stale_page_says_reload() {
+    let s = Server::start();
+    s.add_repo("team files");
+    s.add_repo("theirs files");
+    s.add_repo("all files group members=team");
+    s.add_user(
+        "mine",
+        &[("team", "admin"), ("theirs", "read"), ("all", "read")],
+    );
+    s.add_user("blind", &[("team", "admin")]);
+    let members = || s.json(&["repo", "show", "all"])["settings"]["members"].clone();
+    let mine = Console::login(&s, "mine", "mine-password");
+    let intro = mine.text("/r/team/intro");
+    assert!(intro.contains("\"expect\": \"team\""), "{intro}");
+    s.pkgpod("repo set all members=team,theirs");
+    let reload = "members changed since this page was shown: reload it, then leave.";
+    let said = mine.send("/c/r/team/leave", &[("group", "all"), ("expect", "team")]);
+    assert!(said.contains(reload), "{said}");
+    assert_eq!(members(), serde_json::json!(["team", "theirs"]));
+    let intro = mine.text("/r/team/intro");
+    assert!(intro.contains("\"expect\": \"team,theirs\""), "{intro}");
+    let said = mine.send(
+        "/c/r/team/leave",
+        &[("group", "all"), ("expect", "team,theirs")],
+    );
+    assert!(said.contains("Left all"), "{said}");
+    assert_eq!(members(), serde_json::json!(["theirs"]));
+    let said = mine.send(
+        "/c/r/team/leave",
+        &[("group", "all"), ("expect", "team,theirs")],
+    );
+    assert!(said.contains(reload), "{said}");
+    // One who may not read the group is told nothing of it.
+    let blind = Console::login(&s, "blind", "blind-password");
+    let said = blind.send("/c/r/team/leave", &[("group", "all"), ("expect", "team")]);
+    assert!(said.contains("no repository all"), "{said}");
+    assert_eq!(members(), serde_json::json!(["theirs"]));
+}
+
 /// A proxy's Upstream settings say whether its address is trusted; a
 /// server admin trusts it or takes the trust back at once, a
 /// repository's admin only sees it, and is refused.
