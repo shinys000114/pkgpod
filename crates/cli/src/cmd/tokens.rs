@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Ctx, enc, s, table, when};
+use super::{Ctx, Out, enc, s, table, when};
 use crate::client::{CliError, Client, Saved, save};
 use crate::term;
 
@@ -81,7 +81,7 @@ pub(super) fn host(
         "/api/v1/tokens/host",
         &json!({"host": host, "expires_days": expires_days}),
     )?;
-    x.print(&v, |v| {
+    x.show(&v, |v| {
         let token = s(&v["token"]);
         match &file {
             Some((name, machine)) => print!("{}", apt_auth_text(name, machine, &token)),
@@ -134,7 +134,7 @@ fn apt_auth_text(name: &str, machine: &str, token: &str) -> String {
 /// `pkgpod login --device`: codes asked of the server at `url`, the
 /// address and code to approve them at printed, then asks until someone
 /// approves (the token saved) or denies, or the code expires.
-pub(super) fn login_device(url: &str) -> Result<(), CliError> {
+pub(super) fn login_device(url: &str, out: Out) -> Result<(), CliError> {
     use std::io::Write;
     let c = Client::new(url, None)?;
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
@@ -146,13 +146,18 @@ pub(super) fn login_device(url: &str) -> Result<(), CliError> {
     let (Some(code), Some(device)) = (v["user_code"].as_str(), v["device_code"].as_str()) else {
         return Err(CliError::other("no device code in the reply"));
     };
-    println!(
+    let ask = format!(
         "To log in, open {} and approve code {code} (signed in to the console),
          or open {} and type it. Waiting for {} minutes ...",
         s(&v["verification_uri_complete"]),
         s(&v["verification_uri"]),
         v["expires_in"].as_i64().unwrap_or(600) / 60
     );
+    // Shown with --json and -q too: on stderr then, stdout kept for them.
+    match out.plain() {
+        true => println!("{ask}"),
+        false => eprintln!("{ask}"),
+    }
     let _ = std::io::stdout().flush();
     let http = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -179,6 +184,12 @@ pub(super) fn login_device(url: &str) -> Result<(), CliError> {
                 url: c.base.clone(),
                 token: token.to_string(),
             })?;
+            let who = json!({
+                "user": v["info"]["user"], "expires": v["info"]["expires"], "saved_in": p,
+            });
+            if out.logged_in(&who) {
+                return Ok(());
+            }
             println!(
                 "logged in as {} until {}; token saved in {}",
                 s(&v["info"]["user"]),
@@ -293,14 +304,19 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
             println!("{}", serde_json::to_string_pretty(&plan).expect("json"));
             return Ok(());
         }
-        show(&plan);
+        // With -q too where it is asked about.
+        if !x.quiet || term::interactive() {
+            show(&plan);
+        }
         if !term::interactive() {
             return Err(CliError::usage(
                 "not offboarded: no terminal to ask on (run again with -y to apply)",
             ));
         }
         if !term::confirm("Offboard?") {
-            println!("not applied (run again with -y to apply)");
+            if !x.quiet {
+                println!("not applied (run again with -y to apply)");
+            }
             return Ok(());
         }
     }

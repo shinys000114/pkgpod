@@ -254,7 +254,7 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
     match cmd {
         SigninCmd::List => {
             let v = c.get("/api/v1/signin")?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["name"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "NAME".into(),
                     "KIND".into(),
@@ -368,7 +368,7 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             x.print(&v, show);
         }
         SigninCmd::Delete { name, yes } => {
-            crate::confirm::send(
+            let r = crate::confirm::send(
                 c,
                 Method::DELETE,
                 &at(&name),
@@ -377,9 +377,8 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
                 &format!("Delete sign-in integration {name}?"),
                 "not deleted",
             )?;
-            if !x.json {
-                println!("sign-in integration {name} deleted");
-            }
+            let text = format!("sign-in integration {name} deleted");
+            x.done(&r, json!({"deleted": name}), &text);
         }
         SigninCmd::Group(g) => {
             let (name, rules) = match g {
@@ -392,6 +391,7 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
                 }
             };
             let path = format!("{}/groups", at(&name));
+            let listing = rules.is_none();
             let v = if let Some(rules) = rules {
                 let mut list = Vec::new();
                 for r in &rules {
@@ -414,7 +414,7 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             } else {
                 c.get(&path)?
             };
-            x.print(&v, |v| {
+            let human = |v: &Value| {
                 let list = v.as_array().cloned().unwrap_or_default();
                 if list.is_empty() {
                     println!("{name}: no group rules");
@@ -425,7 +425,11 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
                     rows.push(vec![s(&r["pattern"]), s(&r["team"]), s(&r["role"])]);
                 }
                 table(rows);
-            });
+            };
+            match listing {
+                true => x.rows("", |r| s(&r["pattern"])).print(&v, human),
+                false => x.print(&v, human),
+            }
         }
     }
     Ok(())
@@ -447,9 +451,8 @@ pub(super) fn identities(
         let v =
             x.c.send(Method::DELETE, &format!("{at}/{id}"), &Value::Null)?;
         let Some(name) = &name else {
-            if !x.json {
-                println!("linked account {id} of {who} unlinked");
-            }
+            let text = format!("linked account {id} of {who} unlinked");
+            x.done(&v, json!({"unlinked": id}), &text);
             return Ok(());
         };
         // Lane a (P10e): a server admin's unlink says when it left the
@@ -467,7 +470,7 @@ pub(super) fn identities(
         return Ok(());
     }
     let v = x.c.get(&at)?;
-    x.print(&v, |v| {
+    x.rows("", |r| s(&r["id"])).print(&v, |v| {
         let list = v.as_array().cloned().unwrap_or_default();
         if list.is_empty() {
             println!("{who}: no linked accounts");

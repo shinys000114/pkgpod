@@ -38,7 +38,7 @@ Hosted repositories have the common settings and cleanup rules:
 | `cleanup_max` | `50` | Cleanup: when the daily run would remove more versions than this, it removes none; preview and apply such a cleanup by hand. |
 
 A version cleanup removes goes with its `go.mod`. Builds whose `go.sum`
-names it break; `pkgpod cleanup gomods` shows what the rules remove now,
+names it break; `pkgpod cleanup gomods --plan` shows what the rules remove now,
 `-y` applies it.
 
 Proxies and groups: see [Proxy of

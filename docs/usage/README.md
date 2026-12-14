@@ -2155,8 +2155,16 @@ curl -u token:<token> -F file=@hello_1.0-1.dsc -F file=@hello_1.0.orig.tar.gz \
 management listener's API: `--url` (or `PKGPOD_URL`), else the saved
 login, else port 8090 of the loopback address over http; `--token` (or `PKGPOD_TOKEN`),
 else the saved login's token when the URL is the saved login's server
-(another server gets none). `--json` prints the API's JSON instead
-of tables. `pkgpod <command> --help` describes every command.
+(another server gets none). `pkgpod <command> --help` describes every
+command.
+
+Output is for a person by default, a pipe or not. `--json` prints JSON
+instead, from every command: the API's answer, or what was done
+(`{"deleted": "ppa"}`); a login's says who logged in, never the token.
+`-q` (`--quiet`) prints less: a list a name or id a line (`pkgpod repo
+list -q`), a plan with `--plan` its id alone, any other command nothing
+when it succeeds but a token or link it makes; warnings still go to
+stderr. With both, `--json` wins.
 
 What deletes something or cannot be undone asks first on the terminal
 (`-y` goes ahead without asking), as plans do. Where no one can

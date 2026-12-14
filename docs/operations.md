@@ -1910,7 +1910,7 @@ it back, until retention lets them go.
 
 ```sh
 pkgpod repo set ppa cleanup_keep_last=5
-pkgpod cleanup ppa               # the plan: what goes and why
+pkgpod cleanup ppa --plan        # the plan: what goes and why
 pkgpod cleanup ppa -y            # apply it
 pkgpod cleanup                   # the daily run, now (server admins): old jobs,
                                  #   the audit log checked and pruned, the rules

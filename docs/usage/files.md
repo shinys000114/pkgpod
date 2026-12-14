@@ -339,7 +339,7 @@ version before.
 
 ```sh
 pkgpod repo set tools cleanup_dirs=master,nightly cleanup_keep_last=20
-pkgpod cleanup tools        # what would go
+pkgpod cleanup tools --plan # what would go
 pkgpod cleanup tools -y     # now; otherwise daily
 ```
 

@@ -19,13 +19,19 @@ const SKEW: i64 = 30;
 const TOKEN_SOON: i64 = 7 * 86400;
 
 /// `pkgpod admin doctor` of configuration file `config`.
-pub(crate) fn admin(config: &Path, json: bool, strict: bool) -> Result<(), CliError> {
-    finish(pkgpod_server::ops::doctor::offline(config), json, strict)
+pub(crate) fn admin(config: &Path, json: bool, quiet: bool, strict: bool) -> Result<(), CliError> {
+    finish(
+        pkgpod_server::ops::doctor::offline(config),
+        json,
+        quiet,
+        strict,
+    )
 }
 
-/// Prints `items` (as a report with `json`) and exits as they say: 1 on
-/// a failure, and with `strict` on a warning.
-fn finish(items: Vec<Item>, json: bool, strict: bool) -> Result<(), CliError> {
+/// Prints `items` (as a report with `json`; with `quiet` the warnings
+/// and failures alone) and exits as they say: 1 on a failure, and with
+/// `strict` on a warning.
+fn finish(items: Vec<Item>, json: bool, quiet: bool, strict: bool) -> Result<(), CliError> {
     let count = |l: Level| items.iter().filter(|i| i.level == l).count();
     let (warns, fails) = (count(Level::Warn), count(Level::Fail));
     if json {
@@ -34,7 +40,7 @@ fn finish(items: Vec<Item>, json: bool, strict: bool) -> Result<(), CliError> {
             serde_json::to_string_pretty(&report(&items)).expect("json")
         );
     } else {
-        for i in &items {
+        for i in items.iter().filter(|i| !quiet || i.level != Level::Ok) {
             let level = match i.level {
                 Level::Ok => "ok",
                 Level::Warn => "warn",
@@ -45,7 +51,9 @@ fn finish(items: Vec<Item>, json: bool, strict: bool) -> Result<(), CliError> {
                 println!("      fix: {r}");
             }
         }
-        println!("{}, {}", plural(fails, "failure"), plural(warns, "warning"));
+        if !quiet {
+            println!("{}, {}", plural(fails, "failure"), plural(warns, "warning"));
+        }
     }
     if fails > 0 {
         return Err(CliError::other(plural(fails, "failure")));
@@ -161,7 +169,7 @@ fn loopback(url: &str) -> bool {
 }
 
 /// `pkgpod doctor` against the server of `c`.
-pub(crate) fn client(c: &Client, json: bool, strict: bool) -> Result<(), CliError> {
+pub(crate) fn client(c: &Client, json: bool, quiet: bool, strict: bool) -> Result<(), CliError> {
     let mut items = Vec::new();
     let base = c.base.clone();
     let mut sent = now();
@@ -197,7 +205,7 @@ pub(crate) fn client(c: &Client, json: bool, strict: bool) -> Result<(), CliErro
                 e.message,
                 remedy,
             ));
-            return finish(items, json, strict);
+            return finish(items, json, quiet, strict);
         }
     };
     let server = status["pkgpod"].as_str().unwrap_or("?").to_string();
@@ -251,7 +259,7 @@ pub(crate) fn client(c: &Client, json: bool, strict: bool) -> Result<(), CliErro
             )),
         }
     }
-    finish(items, json, strict)
+    finish(items, json, quiet, strict)
 }
 
 #[cfg(test)]

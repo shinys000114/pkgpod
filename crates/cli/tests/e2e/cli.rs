@@ -573,3 +573,84 @@ fn cli_no_input_asks_nothing_on_a_terminal() {
     assert_eq!(code, 2, "{said}");
     assert!(said.contains("--password-stdin"), "{said}");
 }
+
+/// -q: a list prints a name or id a line and nothing else; any other
+/// command nothing when it succeeds, but a token or link it makes (and
+/// a plan's id with --plan). --json prints JSON from every command: a
+/// delete, and a login (who, never the token).
+#[test]
+fn cli_quiet_lists_and_json_everywhere() {
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "repo create b --format files");
+    cli_ok(&s, "repo create a --format files");
+    // A list of names, and one of ids.
+    let (code, out, e) = run_cli(&s, "repo list -q", &[]);
+    assert_eq!((code, out.as_str(), e.as_str()), (0, "a\nb\n", ""));
+    let mut ids = Vec::new();
+    for name in ["ci-1", "ci-2"] {
+        let made = cli_ok(&s, &format!("--json repo token create a {name}"));
+        let made: Value = serde_json::from_str(&made).unwrap();
+        ids.push(made["info"]["id"].to_string());
+    }
+    let (code, out, e) = run_cli(&s, "-q repo token list a", &[]);
+    assert_eq!(code, 0, "{e}");
+    let mut got: Vec<&str> = out.lines().collect();
+    got.sort();
+    ids.sort();
+    assert_eq!(got, ids, "{out}");
+    // The rest: nothing, but what is shown once.
+    let (code, out, e) = run_cli(&s, "-q grant set a user:dev read", &[]);
+    assert_eq!((code, out.as_str(), e.as_str()), (0, "", ""));
+    let (code, out, e) = run_cli(&s, "repo token create a ci-3 -q", &[]);
+    assert_eq!((code, e.as_str()), (0, ""), "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(!out.trim().is_empty() && !out.contains(' '), "{out}");
+    upload_text(&s, "a", "x.txt", "hello");
+    let (code, id, e) = run_cli(&s, "-q rm a x.txt --plan", &[]);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(id.lines().count(), 1, "{id}");
+    let (code, out, e) = run_cli(&s, &format!("-q apply {}", id.trim()), &[]);
+    assert_eq!((code, out.as_str(), e.as_str()), (0, "", ""));
+    assert!(!cli_ok(&s, "ls a").contains("x.txt"));
+    // --json on a delete; -q on one says nothing.
+    let (code, out, e) = run_cli(&s, "--json repo delete b -y", &[]);
+    assert_eq!(code, 0, "{e}");
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+    assert_eq!(v["deleted"], "b", "{out}");
+    // (What it lost is said on stderr still.)
+    let (code, out, e) = run_cli(&s, "repo delete a -y -q", &[]);
+    assert_eq!((code, out.as_str()), (0, ""), "{e}");
+    assert!(e.contains("Deleting a loses"), "{e}");
+    assert_eq!(cli_ok(&s, "repo list -q"), "");
+    // A login: who it is, never the token (saved, not printed).
+    let cfg = s.dir.path().join("json-login");
+    let login = |args: &[&str]| {
+        let mut c = s.cmd();
+        c.env("XDG_CONFIG_HOME", &cfg)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"dev-password\n").unwrap();
+        drop(stdin);
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{args:?}: {err}");
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    let out = login(&["login", "-u", "dev", "--password-stdin", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+    assert_eq!(v["user"], "dev", "{out}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.join("pkgpod/client.json")).unwrap())
+            .unwrap();
+    let token = saved["token"].as_str().unwrap();
+    assert!(!token.is_empty() && !out.contains(token), "{out}");
+    assert!(v.get("token").is_none(), "{out}");
+    let out = login(&["-q", "login", "-u", "dev", "--password-stdin"]);
+    assert_eq!(out, "");
+}

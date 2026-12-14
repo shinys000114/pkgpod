@@ -1215,14 +1215,106 @@ fn count(n: &Value, one: &str) -> String {
 struct Ctx {
     c: Client,
     json: bool,
+    /// -q: a list prints a name or id a line, the rest nothing but a
+    /// one-time value (a token, a link).
+    quiet: bool,
+}
+
+/// The JSON a command prints with --json.
+fn print_json(v: &Value) {
+    println!("{}", serde_json::to_string_pretty(v).expect("json"));
+}
+
+/// A list to print: see [`Ctx::rows`].
+struct Rows<'a> {
+    x: &'a Ctx,
+    rows: &'a str,
+    key: fn(&Value) -> String,
+}
+
+impl Rows<'_> {
+    fn print(&self, v: &Value, human: impl FnOnce(&Value)) {
+        if !self.x.quiet || self.x.json {
+            return self.x.print(v, human);
+        }
+        let list = if self.rows.is_empty() {
+            v
+        } else {
+            &v[self.rows]
+        };
+        for r in list.as_array().into_iter().flatten() {
+            println!("{}", (self.key)(r));
+        }
+    }
+}
+
+/// What `pkgpod ls -q` prints of an entry: its name, a directory's
+/// with a `/`.
+fn ls_key(e: &Value) -> String {
+    match e["type"].as_str() {
+        Some("dir") => format!("{}/", s(&e["name"])),
+        _ => s(&e["name"]),
+    }
+}
+
+/// --json and -q, for the commands that run before a [`Ctx`] (login).
+#[derive(Clone, Copy)]
+pub(crate) struct Out {
+    json: bool,
+    quiet: bool,
+}
+
+impl Out {
+    /// Prints `v` (who is logged in, never the token) with --json; true
+    /// where nothing more is to be printed (--json or -q).
+    pub(crate) fn logged_in(self, v: &Value) -> bool {
+        if self.json {
+            print_json(v);
+        }
+        self.json || self.quiet
+    }
+
+    /// Neither --json nor -q: lines for a person.
+    pub(crate) fn plain(self) -> bool {
+        !self.json && !self.quiet
+    }
 }
 
 impl Ctx {
+    /// The reply: its JSON with --json, nothing with -q, else `human`.
     fn print(&self, v: &Value, human: impl FnOnce(&Value)) {
         if self.json {
-            println!("{}", serde_json::to_string_pretty(v).expect("json"));
+            print_json(v);
+        } else if !self.quiet {
+            human(v);
+        }
+    }
+
+    /// A list: the reply, or its array `rows`; with -q `key` of each
+    /// entry, a line each.
+    fn rows<'a>(&'a self, rows: &'a str, key: fn(&Value) -> String) -> Rows<'a> {
+        Rows { x: self, rows, key }
+    }
+
+    /// A reply that holds what is shown once (a token, a link): printed
+    /// with -q too.
+    fn show(&self, v: &Value, human: impl FnOnce(&Value)) {
+        if self.json {
+            print_json(v);
         } else {
             human(v);
+        }
+    }
+
+    /// A command with nothing to list, done: with --json the reply, or
+    /// `what` where the reply holds nothing; with -q nothing; else `text`
+    /// (none where empty).
+    fn done(&self, reply: &Value, what: Value, text: &str) {
+        if self.json {
+            let empty = reply.is_null() || reply.as_object().is_some_and(|o| o.is_empty());
+            print_json(if empty { &what } else { reply });
+        } else if !self.quiet && !text.is_empty() {
+            println!("{text}");
         }
     }
 
@@ -1263,18 +1355,28 @@ impl Ctx {
         let p = send(path)?;
         if self.json {
             // The plan, for a script to apply (pkgpod apply <plan>).
-            println!("{}", serde_json::to_string_pretty(&p).expect("json"));
+            print_json(&p);
             return Ok(());
         }
-        first(&p);
-        show_plan(&p);
         let id = p["plan"].as_str().unwrap_or_default();
-        if p["total_changes"].as_u64() == Some(0) {
-            println!("nothing to change");
+        let none = p["total_changes"].as_u64() == Some(0);
+        // With -q too where it is asked about: no one applies it unseen.
+        if !self.quiet || (!none && !yes.plan && term::interactive()) {
+            first(&p);
+            show_plan(&p);
+        }
+        if none {
+            if !self.quiet {
+                println!("nothing to change");
+            }
             return Ok(());
         }
         if yes.plan {
-            println!("plan {id}: apply it with pkgpod apply {id} (kept for an hour)");
+            // With -q the id alone, for `pkgpod apply`.
+            match self.quiet {
+                true => println!("{id}"),
+                false => println!("plan {id}: apply it with pkgpod apply {id} (kept for an hour)"),
+            }
             return Ok(());
         }
         if !term::interactive() {
@@ -1288,7 +1390,7 @@ impl Ctx {
                 .c
                 .post(&format!("/api/v1/plans/{id}/apply"), &Value::Null)?;
             self.print(&out, show_outcome);
-        } else {
+        } else if !self.quiet {
             println!("not applied (plan {id} is kept for an hour)");
         }
         Ok(())
@@ -1339,6 +1441,7 @@ pub fn run(
     url: Option<String>,
     token: Option<String>,
     json: bool,
+    quiet: bool,
     cmd: Cmd,
 ) -> Result<(), CliError> {
     let saved = load_saved();
@@ -1356,16 +1459,17 @@ pub fn run(
         device,
     } = &cmd
     {
+        let out = Out { json, quiet };
         if *oidc {
-            return login_oidc(&url, audience.as_deref(), rule.as_deref());
+            return login_oidc(&url, audience.as_deref(), rule.as_deref(), out);
         }
         // Lane c (P10b): a device's login.
         if *device {
-            return tokens::login_device(&url);
+            return tokens::login_device(&url, out);
         }
         return match user {
-            Some(user) => login(&url, user, *password_stdin, *admin, *destroy),
-            None => login_with_token(&url, *password_stdin),
+            Some(user) => login(&url, user, *password_stdin, *admin, *destroy, out),
+            None => login_with_token(&url, *password_stdin, out),
         };
     }
     // The saved token goes only to the server it was made by: another
@@ -1386,6 +1490,7 @@ pub fn run(
     let x = Ctx {
         c: Client::new(&url, token.map(|t| (t, None)))?,
         json,
+        quiet,
     };
     let c = &x.c;
     match cmd {
@@ -1458,7 +1563,7 @@ pub fn run(
                 }
             });
         }
-        Cmd::Doctor(d) => crate::doctor::client(c, json, d.strict)?,
+        Cmd::Doctor(d) => crate::doctor::client(c, json, quiet, d.strict)?,
         Cmd::Status { repo: None, .. } => {
             let v = c.get("/api/v1/status")?;
             x.print(&v, |v| {
@@ -1597,7 +1702,7 @@ pub fn run(
                 q.push_str("&served=1");
             }
             let v = c.get(&format!("/api/v1/repos/{}/tree?{q}", enc(&repo)))?;
-            x.print(&v, |v| {
+            x.rows("entries", ls_key).print(&v, |v| {
                 let mut rows = Vec::new();
                 for e in v["entries"].as_array().into_iter().flatten() {
                     let name = s(&e["name"]);
@@ -1647,7 +1752,7 @@ pub fn run(
                 enc(&repo),
                 enc(&path)
             ))?;
-            x.print(&v, |v| {
+            x.rows("versions", |r| s(&r["seq"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "VERSION".into(),
                     "DATE".into(),
@@ -1689,7 +1794,7 @@ pub fn run(
         }
         Cmd::Versions { repo, graph: false } => {
             let v = c.get(&format!("/api/v1/repos/{}/versions", enc(&repo)))?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["seq"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "VERSION".into(),
                     "WHEN".into(),
@@ -1819,7 +1924,7 @@ pub fn run(
         }
         Cmd::Label(LabelCmd::List { repo }) => {
             let v = c.get(&format!("/api/v1/repos/{}/labels", enc(&repo)))?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["name"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "LABEL".into(),
                     "VERSION".into(),
@@ -1847,11 +1952,12 @@ pub fn run(
                 &format!("Delete label {name} of {repo}?"),
                 "not deleted",
             )?;
-            c.send(
+            let r = c.send(
                 Method::DELETE,
                 &format!("/api/v1/repos/{}/labels/{}", enc(&repo), enc(&name)),
                 &Value::Null,
             )?;
+            x.done(&r, json!({"repo": repo, "deleted": name}), "");
         }
         Cmd::Rollback { repo, version, yes } => {
             x.plan(
@@ -1899,7 +2005,8 @@ pub fn run(
                 q.push_str(&format!("&limit={n}"));
             }
             let (v, more) = c.get_list(&format!("/api/v1/search?{q}"))?;
-            x.print(&v, |v| print_packages(v, more));
+            x.rows("", |r| s(&r["name"]))
+                .print(&v, |v| print_packages(v, more));
         }
         Cmd::Apply { plan } => {
             let v = c.post(&format!("/api/v1/plans/{}/apply", enc(&plan)), &Value::Null)?;
@@ -1911,7 +2018,7 @@ pub fn run(
         Cmd::Team(t) => match t {
             TeamCmd::List => {
                 let v = c.get("/api/v1/teams")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec!["NAME".into(), "ADMINS".into(), "MEMBERS".into()]];
                     for t in v.as_array().into_iter().flatten() {
                         let admins = strs(&t["admins"]);
@@ -1947,10 +2054,11 @@ pub fn run(
                 });
             }
             TeamCmd::Create { name, admin } => {
-                c.post("/api/v1/teams", &json!({"name": name, "admin": admin}))?;
+                let r = c.post("/api/v1/teams", &json!({"name": name, "admin": admin}))?;
+                x.done(&r, json!({"created": name}), "");
             }
             TeamCmd::Delete { name, yes } => {
-                crate::confirm::send(
+                let r = crate::confirm::send(
                     c,
                     Method::DELETE,
                     &format!("/api/v1/teams/{}", enc(&name)),
@@ -1959,20 +2067,23 @@ pub fn run(
                     &format!("Delete team {name}?"),
                     "not deleted",
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
             TeamCmd::Add { team, users, admin } => {
                 let list = if admin { "admins" } else { "members" };
-                team_change(c, Method::PUT, list, &team, &users)?
+                team_change(c, Method::PUT, list, &team, &users)?;
+                x.done(&Value::Null, json!({"team": team, list: users}), "");
             }
             TeamCmd::Remove { team, users, admin } => {
                 let list = if admin { "admins" } else { "members" };
-                team_change(c, Method::DELETE, list, &team, &users)?
+                team_change(c, Method::DELETE, list, &team, &users)?;
+                x.done(&Value::Null, json!({"team": team, "removed": users}), "");
             }
         },
         Cmd::Grant(g) => match g {
             GrantCmd::List { repo } => {
                 let v = c.get(&format!("/api/v1/repos/{}/grants", enc(&repo)))?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["subject"])).print(&v, |v| {
                     let mut rows = vec![vec!["SUBJECT".into(), "ROLE".into()]];
                     for g in v.as_array().into_iter().flatten() {
                         // Lane d (P10b): an admin grant that may not destroy.
@@ -1995,20 +2106,22 @@ pub fn run(
                 if no_destroy {
                     body["destroy"] = json!(false);
                 }
-                c.send(
+                let r = c.send(
                     Method::PUT,
                     &format!("/api/v1/repos/{}/grants", enc(&repo)),
                     &body,
                 )?;
+                x.done(&r, json!({"repo": repo, "grant": body}), "");
             }
             GrantCmd::Delete { repo, subject, yes } => {
                 let q = format!("Delete the role of {subject} on {repo}?");
                 term::ask(yes.yes, &q, "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/repos/{}/grants/{}", enc(&repo), enc(&subject)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"repo": repo, "deleted": subject}), "");
             }
         },
         Cmd::Token(t) => match t {
@@ -2018,7 +2131,7 @@ pub fn run(
                 } else {
                     "/api/v1/tokens"
                 })?;
-                x.print(&v, tokens::list);
+                x.rows("", |r| s(&r["id"])).print(&v, tokens::list);
             }
             TokenCmd::Create {
                 name,
@@ -2039,7 +2152,7 @@ pub fn run(
                 // Lane c (P10b): a master token, destroy.
                 tokens::create_body(&mut body, master, destroy);
                 let v = c.post("/api/v1/tokens", &body)?;
-                x.print(&v, |v| println!("{}", s(&v["token"])));
+                x.show(&v, |v| println!("{}", s(&v["token"])));
             }
             // Lane c (P10b): a host's token.
             TokenCmd::Host {
@@ -2049,84 +2162,86 @@ pub fn run(
             } => tokens::host(&x, &host, apt_auth.as_deref(), expires)?,
             TokenCmd::Delete { id, yes } => {
                 term::ask(yes.yes, &format!("Delete token {id}?"), "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/tokens/{id}"),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": id}), "");
             }
         },
         Cmd::Schedule(sc) => match sc {
             ScheduleCmd::List { plan } => {
                 let v = c.get("/api/v1/schedules")?;
-                x.print(&v, |v| {
-                    if v["paused"] == true {
-                        println!("schedules are paused: no scheduled sync starts");
-                    }
-                    println!("time zone: {}", s(&v["time_zone"]));
-                    if plan {
+                x.rows(if plan { "planned" } else { "mirrors" }, |r| s(&r["repo"]))
+                    .print(&v, |v| {
+                        if v["paused"] == true {
+                            println!("schedules are paused: no scheduled sync starts");
+                        }
+                        println!("time zone: {}", s(&v["time_zone"]));
+                        if plan {
+                            let mut rows = vec![vec![
+                                "STARTS".into(),
+                                "MIRROR".into(),
+                                "STORAGE".into(),
+                                "UNTIL".into(),
+                                "".into(),
+                            ]];
+                            for p in v["planned"].as_array().into_iter().flatten() {
+                                rows.push(vec![
+                                    when(p["at"].as_i64()),
+                                    s(&p["repo"]),
+                                    s(&p["storage"]),
+                                    match p["until"].as_i64() {
+                                        Some(_) => when(p["until"].as_i64()),
+                                        None => "-".into(),
+                                    },
+                                    match p["meets"].as_str() {
+                                        Some("slot") => "waits for a slot".into(),
+                                        Some("busy") => "skipped: still syncing".into(),
+                                        _ => String::new(),
+                                    },
+                                ]);
+                            }
+                            table(rows);
+                            return;
+                        }
                         let mut rows = vec![vec![
-                            "STARTS".into(),
                             "MIRROR".into(),
                             "STORAGE".into(),
-                            "UNTIL".into(),
-                            "".into(),
+                            "SCHEDULE".into(),
+                            "NEXT".into(),
+                            "LAST SYNC".into(),
                         ]];
-                        for p in v["planned"].as_array().into_iter().flatten() {
+                        for m in v["mirrors"].as_array().into_iter().flatten() {
+                            let sched = s(&m["schedule"]);
                             rows.push(vec![
-                                when(p["at"].as_i64()),
-                                s(&p["repo"]),
-                                s(&p["storage"]),
-                                match p["until"].as_i64() {
-                                    Some(_) => when(p["until"].as_i64()),
+                                s(&m["repo"]),
+                                s(&m["storage"]),
+                                match (sched.is_empty(), m["error"].as_str()) {
+                                    (true, _) => "-".into(),
+                                    (false, Some(e)) => format!("{sched} (not valid: {e})"),
+                                    (false, None) => sched,
+                                },
+                                match m["next"].as_i64() {
+                                    Some(t) => when(Some(t)),
                                     None => "-".into(),
                                 },
-                                match p["meets"].as_str() {
-                                    Some("slot") => "waits for a slot".into(),
-                                    Some("busy") => "skipped: still syncing".into(),
-                                    _ => String::new(),
+                                // None listed (pruned, or taken in from a
+                                // dump): the last good one it serves.
+                                match (m["last"].as_object(), m["synced"].as_i64()) {
+                                    (Some(l), _) => format!(
+                                        "{} {}",
+                                        s(&l["state"]),
+                                        when(l["finished"].as_i64().or(l["started"].as_i64()))
+                                    ),
+                                    (None, Some(t)) => format!("ok {}", when(Some(t))),
+                                    (None, None) => "never".into(),
                                 },
                             ]);
                         }
                         table(rows);
-                        return;
-                    }
-                    let mut rows = vec![vec![
-                        "MIRROR".into(),
-                        "STORAGE".into(),
-                        "SCHEDULE".into(),
-                        "NEXT".into(),
-                        "LAST SYNC".into(),
-                    ]];
-                    for m in v["mirrors"].as_array().into_iter().flatten() {
-                        let sched = s(&m["schedule"]);
-                        rows.push(vec![
-                            s(&m["repo"]),
-                            s(&m["storage"]),
-                            match (sched.is_empty(), m["error"].as_str()) {
-                                (true, _) => "-".into(),
-                                (false, Some(e)) => format!("{sched} (not valid: {e})"),
-                                (false, None) => sched,
-                            },
-                            match m["next"].as_i64() {
-                                Some(t) => when(Some(t)),
-                                None => "-".into(),
-                            },
-                            // None listed (pruned, or taken in from a
-                            // dump): the last good one it serves.
-                            match (m["last"].as_object(), m["synced"].as_i64()) {
-                                (Some(l), _) => format!(
-                                    "{} {}",
-                                    s(&l["state"]),
-                                    when(l["finished"].as_i64().or(l["started"].as_i64()))
-                                ),
-                                (None, Some(t)) => format!("ok {}", when(Some(t))),
-                                (None, None) => "never".into(),
-                            },
-                        ]);
-                    }
-                    table(rows);
-                });
+                    });
             }
             ScheduleCmd::Set { repo, schedule } => {
                 let v = c.send(
@@ -2161,7 +2276,7 @@ pub fn run(
         Cmd::Host(h) => match h {
             HostCmd::List => {
                 let v = c.get("/api/v1/hosts")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["host"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "HOST".into(),
                         "ROOT".into(),
@@ -2267,17 +2382,18 @@ pub fn run(
                     &format!("Delete the page of {host}?"),
                     "not deleted",
                 )?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/hosts/{}", enc(&host)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": host}), "");
             }
         },
         Cmd::Hook(h) => match h {
             HookCmd::List => {
                 let v = c.get("/api/v1/hooks")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "NAME".into(),
                         "KIND".into(),
@@ -2352,11 +2468,12 @@ pub fn run(
             }
             HookCmd::Delete { name, yes } => {
                 term::ask(yes.yes, &format!("Delete hook {name}?"), "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/hooks/{}", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
             HookCmd::Test { name } => {
                 let v = c.post(&format!("/api/v1/hooks/{}/test", enc(&name)), &Value::Null)?;
@@ -2379,7 +2496,7 @@ pub fn run(
             }
             HookCmd::Deliveries { name } => {
                 let v = c.get(&format!("/api/v1/hooks/{}/deliveries", enc(&name)))?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["id"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "ID".into(),
                         "VERSION".into(),
@@ -2413,10 +2530,11 @@ pub fn run(
                 });
             }
             HookCmd::Retry { name, id } => {
-                c.post(
+                let r = c.post(
                     &format!("/api/v1/hooks/{}/deliveries/{id}/retry", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"hook": name, "retried": id}), "");
             }
         },
         Cmd::Held(h) => match h.cmd {
@@ -2452,7 +2570,7 @@ pub fn run(
             }
             HeldCmd::List { repo } => {
                 let v = c.get(&format!("/api/v1/repos/{}/held", enc(&repo)))?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["id"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "ID".into(),
                         "WHAT".into(),
@@ -2502,7 +2620,7 @@ pub fn run(
         Cmd::Webhook(w) => match w {
             WebhookCmd::List => {
                 let v = c.get("/api/v1/webhooks")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "NAME".into(),
                         "KIND".into(),
@@ -2613,15 +2731,16 @@ pub fn run(
             }
             WebhookCmd::Delete { name, yes } => {
                 term::ask(yes.yes, &format!("Delete webhook {name}?"), "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/webhooks/{}", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
             WebhookCmd::Deliveries { name } => {
                 let v = c.get(&format!("/api/v1/webhooks/{}/deliveries", enc(&name)))?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["id"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "ID".into(),
                         "EVENT".into(),
@@ -2659,16 +2778,17 @@ pub fn run(
                 });
             }
             WebhookCmd::Retry { name, id } => {
-                c.post(
+                let r = c.post(
                     &format!("/api/v1/webhooks/{}/deliveries/{id}/retry", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"webhook": name, "retried": id}), "");
             }
         },
         Cmd::Trust(t) => match t {
             TrustCmd::List => {
                 let v = c.get("/api/v1/trust")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "NAME".into(),
                         "TRUSTS".into(),
@@ -2811,17 +2931,18 @@ pub fn run(
                     &format!("Delete trust rule {name}?"),
                     "not deleted",
                 )?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/trust/{}", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
         },
         Cmd::Listener(l) => match l {
             ListenerCmd::List => {
                 let v = c.get("/api/v1/listeners")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec![
                         "NAME".into(),
                         "ADDRESS".into(),
@@ -2861,25 +2982,28 @@ pub fn run(
                 key,
                 disabled,
             } => {
-                c.send(
+                let body = json!({"addr": addr, "cert": cert, "key": key, "enabled": !disabled});
+                let r = c.send(
                     Method::PUT,
                     &format!("/api/v1/listeners/{}", enc(&name)),
-                    &json!({"addr": addr, "cert": cert, "key": key, "enabled": !disabled}),
+                    &body,
                 )?;
+                x.done(&r, json!({"listener": name, "set": body}), "");
             }
             ListenerCmd::Delete { name, yes } => {
                 term::ask(yes.yes, &format!("Delete listener {name}?"), "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/listeners/{}", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
         },
         Cmd::Key(k) => match k {
             KeyCmd::List => {
                 let v = c.get("/api/v1/keys")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let mut rows = vec![vec!["NAME".into(), "FINGERPRINT".into(), "".into()]];
                     for k in v.as_array().into_iter().flatten() {
                         rows.push(vec![
@@ -2987,13 +3111,14 @@ pub fn run(
                 });
             }
             KeyCmd::Default { name } => {
-                c.post(
+                let r = c.post(
                     &format!("/api/v1/keys/{}/default", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"default": name}), "");
             }
             KeyCmd::Delete { name, force, yes } => {
-                crate::confirm::send(
+                let r = crate::confirm::send(
                     c,
                     Method::DELETE,
                     &format!(
@@ -3006,12 +3131,15 @@ pub fn run(
                     &format!("Delete key {name}?"),
                     "not deleted",
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
             KeyCmd::Public { name } => {
-                print!(
-                    "{}",
-                    c.get_text(&format!("/api/v1/keys/{}/public", enc(&name)))?
-                );
+                // The key itself: with -q too.
+                let key = c.get_text(&format!("/api/v1/keys/{}/public", enc(&name)))?;
+                match x.json {
+                    true => print_json(&json!({"key": name, "public": key})),
+                    false => print!("{key}"),
+                }
             }
             KeyCmd::Rotate {
                 name,
@@ -3021,8 +3149,9 @@ pub fn run(
             } => {
                 let at = format!("/api/v1/keys/{}/rotate", enc(&name));
                 if cancel {
-                    c.send(Method::DELETE, &at, &Value::Null)?;
-                    println!("key {name} signs alone again");
+                    let r = c.send(Method::DELETE, &at, &Value::Null)?;
+                    let text = format!("key {name} signs alone again");
+                    x.done(&r, json!({"key": name, "rotation": "cancelled"}), &text);
                 } else {
                     let v = c.post(&at, &json!({"to": to, "days": days}))?;
                     x.print(&v, |v| {
@@ -3040,7 +3169,7 @@ pub fn run(
         Cmd::Storage(st) => match st {
             StorageCmd::List => {
                 let v = c.get("/api/v1/storages")?;
-                x.print(&v, |v| {
+                x.rows("", |r| s(&r["name"])).print(&v, |v| {
                     let head = ["NAME", "PATH", "USED", "FREE", "DISK", "STATE"];
                     let mut rows = vec![head.map(String::from).to_vec()];
                     for st in v.as_array().into_iter().flatten() {
@@ -3064,19 +3193,22 @@ pub fn run(
                 });
             }
             StorageCmd::Set { name, path, empty } => {
-                c.send(
+                let body = json!({"path": path, "empty": empty});
+                let r = c.send(
                     Method::PUT,
                     &format!("/api/v1/storages/{}", enc(&name)),
-                    &json!({"path": path, "empty": empty}),
+                    &body,
                 )?;
+                x.done(&r, json!({"storage": name, "set": body}), "");
             }
             StorageCmd::Delete { name, yes } => {
                 term::ask(yes.yes, &format!("Delete storage {name}?"), "not deleted")?;
-                c.send(
+                let r = c.send(
                     Method::DELETE,
                     &format!("/api/v1/storages/{}", enc(&name)),
                     &Value::Null,
                 )?;
+                x.done(&r, json!({"deleted": name}), "");
             }
             StorageCmd::Adopt { name } => {
                 let v = c.post(
@@ -3170,17 +3302,24 @@ pub fn run(
             };
             let v = c.get(&q(0, lines))?;
             if !follow {
-                x.print(&v, |v| {
+                x.rows("entries", |e| s(&e["message"])).print(&v, |v| {
                     for e in v["entries"].as_array().into_iter().flatten() {
                         println!("{}", line(e));
                     }
                 });
                 return Ok(());
             }
+            // Followed: a line an entry, with --json its JSON on one line,
+            // with -q its message alone.
+            let emit = |e: &Value| match (x.json, x.quiet) {
+                (true, _) => println!("{e}"),
+                (false, true) => println!("{}", s(&e["message"])),
+                _ => println!("{}", line(e)),
+            };
             let mut started = v["started"].as_i64();
             let mut last = 0;
             for e in v["entries"].as_array().into_iter().flatten() {
-                println!("{}", line(e));
+                emit(e);
                 last = e["id"].as_u64().unwrap_or(last);
             }
             loop {
@@ -3194,13 +3333,15 @@ pub fn run(
                     Err(e) => return Err(e),
                 };
                 if v["started"].as_i64() != started {
-                    println!("-- the server started again --");
+                    if !x.json && !x.quiet {
+                        println!("-- the server started again --");
+                    }
                     started = v["started"].as_i64();
                     last = 0;
                     continue;
                 }
                 for e in v["entries"].as_array().into_iter().flatten() {
-                    println!("{}", line(e));
+                    emit(e);
                     last = e["id"].as_u64().unwrap_or(last);
                 }
             }
@@ -3236,7 +3377,7 @@ pub fn run(
                 }
                 c.get(&format!("/api/v1/jobs?{}", p.join("&")))?
             };
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["id"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "JOB".into(),
                     "KIND".into(),
@@ -3261,8 +3402,12 @@ pub fn run(
             });
         }
         Cmd::Job(JobCmd::Cancel { id }) => {
-            c.post(&format!("/api/v1/jobs/{id}/cancel"), &Value::Null)?;
-            println!("asked job {id} to stop");
+            let r = c.post(&format!("/api/v1/jobs/{id}/cancel"), &Value::Null)?;
+            x.done(
+                &r,
+                json!({"job": id, "cancel": true}),
+                &format!("asked job {id} to stop"),
+            );
         }
         Cmd::Job(JobCmd::Show { id }) => {
             let j = c.get(&format!("/api/v1/jobs/{id}"))?;
@@ -3322,7 +3467,7 @@ pub fn run(
                 enc(&repo),
                 enc(&prefix)
             ))?;
-            x.print(&v, |v| {
+            x.rows("rows", |r| s(&r["path"])).print(&v, |v| {
                 println!("{} bytes of files cached", s(&v["files_bytes"]));
                 let mut rows = vec![vec![
                     "PATH".into(),
@@ -3406,7 +3551,8 @@ pub fn run(
             let q = format!("Delete the badge token of {repo}? Its badges stop showing.");
             term::ask(yes.yes, &q, "not deleted")?;
             let path = format!("/api/v1/repos/{}/badge-token", enc(&repo));
-            c.send(Method::DELETE, &path, &Value::Null)?;
+            let r = c.send(Method::DELETE, &path, &Value::Null)?;
+            x.done(&r, json!({"repo": repo, "badge_token": "deleted"}), "");
         }
         Cmd::Badge(b @ (BadgeCmd::Show { .. } | BadgeCmd::Create { .. })) => {
             let (repo, new) = match b {
@@ -3424,10 +3570,12 @@ pub fn run(
                 }
                 v = c.post(&path, &Value::Null)?;
             }
-            x.print(&v, |v| match v["token"].as_str() {
+            x.show(&v, |v| match v["token"].as_str() {
+                Some(t) if x.quiet => println!("{t}"),
                 Some(t) => println!(
                     "{t}\n  <serving address>/.well-known/pkgpod/badges/{repo}/status.svg?token={t}"
                 ),
+                None if x.quiet => {}
                 None => println!("no badge token (make one with pkgpod badge create {repo})"),
             });
         }
@@ -3643,10 +3791,13 @@ pub fn run(
                     }
                 }
             };
-            c.send(Method::DELETE, &format!("{at}/{}", enc(&sha)), &Value::Null)?;
-            if !x.json {
-                println!("sha256:{sha} served again");
-            }
+            let r = c.send(Method::DELETE, &format!("{at}/{}", enc(&sha)), &Value::Null)?;
+            let text = format!("sha256:{sha} served again");
+            x.done(
+                &r,
+                json!({"repo": repo, "deleted": format!("sha256:{sha}")}),
+                &text,
+            );
         }
         Cmd::Name(crate::NameCmd::Claim { repo, name }) => {
             let at = format!("/api/v1/repos/{}/names/claim", enc(&repo));
@@ -3667,27 +3818,28 @@ pub fn run(
         }
         Cmd::Redaction(RedactionCmd::List { repo }) => {
             let v = c.get(&format!("/api/v1/repos/{}/redactions", enc(&repo)))?;
-            x.print(&v, |v| {
-                let mut rows = vec![vec![
-                    "SHA256".into(),
-                    "WHEN".into(),
-                    "BY".into(),
-                    "REASON".into(),
-                    "PATHS".into(),
-                ]];
-                for e in v.as_array().into_iter().flatten() {
-                    let paths: Vec<String> =
-                        e["paths"].as_array().into_iter().flatten().map(s).collect();
-                    rows.push(vec![
-                        s(&e["sha256"]),
-                        when(e["at"].as_i64()),
-                        s(&e["actor"]),
-                        s(&e["reason"]),
-                        paths.join(" "),
-                    ]);
-                }
-                table(rows);
-            });
+            x.rows("", |r| format!("sha256:{}", s(&r["sha256"])))
+                .print(&v, |v| {
+                    let mut rows = vec![vec![
+                        "SHA256".into(),
+                        "WHEN".into(),
+                        "BY".into(),
+                        "REASON".into(),
+                        "PATHS".into(),
+                    ]];
+                    for e in v.as_array().into_iter().flatten() {
+                        let paths: Vec<String> =
+                            e["paths"].as_array().into_iter().flatten().map(s).collect();
+                        rows.push(vec![
+                            s(&e["sha256"]),
+                            when(e["at"].as_i64()),
+                            s(&e["actor"]),
+                            s(&e["reason"]),
+                            paths.join(" "),
+                        ]);
+                    }
+                    table(rows);
+                });
         }
         // Lane x (P9c): explain.
         Cmd::Explain { repo, package } => {
@@ -3757,7 +3909,7 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
     match a {
         crate::ShareCmd::List { repo } => {
             let v = c.get(&at(&repo))?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["id"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "ID".into(),
                     "PATH".into(),
@@ -3789,10 +3941,9 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
                 &format!("Delete share link {id} of {repo}?"),
                 "not deleted",
             )?;
-            c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
-            if !x.json {
-                println!("share link {id} of {repo} deleted");
-            }
+            let r = c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
+            let text = format!("share link {id} of {repo} deleted");
+            x.done(&r, json!({"repo": repo, "deleted": id}), &text);
         }
         crate::ShareCmd::Create {
             repo,
@@ -3806,8 +3957,11 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
                 body["max_uses"] = json!(n);
             }
             let v = c.post(&at(&repo), &body)?;
-            x.print(&v, |v| {
+            x.show(&v, |v| {
                 println!("{}", s(&v["url"]));
+                if x.quiet {
+                    return;
+                }
                 let most = match v["max_uses"].as_i64() {
                     Some(m) => format!(", {m} download(s) at most"),
                     None => String::new(),
@@ -3903,7 +4057,7 @@ fn state_cmd(
     let at = format!("/api/v1/repos/{}/states", enc(repo));
     let Some(package) = package else {
         let v = x.c.get(&at)?;
-        x.print(&v, |v| {
+        x.rows("", |r| s(&r["name"])).print(&v, |v| {
             let mut rows = vec![vec![
                 "NAME".into(),
                 "VERSION".into(),
@@ -4196,15 +4350,25 @@ fn follow(x: &Ctx, v: &Value, wait: bool) -> Result<(), CliError> {
         });
         return Ok(());
     }
-    // The log in parts, each from where the last ended.
+    // The log in parts, each from where the last ended; with --json
+    // the job as it ended (its log not in it), with -q nothing.
     let mut from = 0;
     loop {
-        let j = x.c.get(&format!("/api/v1/jobs/{id}?from={from}"))?;
-        print!("{}", j["log"].as_str().unwrap_or(""));
+        let mut j = x.c.get(&format!("/api/v1/jobs/{id}?from={from}"))?;
+        if !x.json && !x.quiet {
+            print!("{}", j["log"].as_str().unwrap_or(""));
+        }
         let next = j["log_next"].as_u64().unwrap_or(from);
         let more = next > from && next < j["log_size"].as_u64().unwrap_or(0);
         from = next;
-        match j["state"].as_str() {
+        let state = j["state"].as_str().map(String::from);
+        if !more && !matches!(state.as_deref(), Some("running" | "queued")) && x.json {
+            if let Some(o) = j.as_object_mut() {
+                o.remove("log");
+            }
+            print_json(&j);
+        }
+        match state.as_deref() {
             _ if more => {}
             Some("running" | "queued") => std::thread::sleep(std::time::Duration::from_secs(1)),
             Some("ok") => return Ok(()),
@@ -4285,7 +4449,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
     match cmd {
         RepoCmd::List => {
             let v = c.get("/api/v1/repos")?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["name"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "NAME".into(),
                     "FORMAT".into(),
@@ -4425,7 +4589,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 format!("?{}", q.join("&"))
             };
             // Lane d (P10b): what it loses, shown and asked first.
-            crate::confirm::send(
+            let r = crate::confirm::send(
                 c,
                 Method::DELETE,
                 &format!("/api/v1/repos/{}{q}", enc(&name)),
@@ -4434,7 +4598,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 &format!("Delete {name} with all its versions?"),
                 "not deleted",
             )?;
-            println!("deleted {name}");
+            x.done(&r, json!({"deleted": name}), &format!("deleted {name}"));
         }
         RepoCmd::Republish { name } => {
             let v = c.post(
@@ -4454,7 +4618,8 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 enc(&query),
                 limit.map(|n| format!("&limit={n}")).unwrap_or_default()
             ))?;
-            x.print(&v, |v| print_packages(v, more));
+            x.rows("", |r| s(&r["name"]))
+                .print(&v, |v| print_packages(v, more));
         }
         RepoCmd::Secret(cmd) => secret(x, cmd)?,
         RepoCmd::Token(t) => repo_token_cmd(x, t)?,
@@ -4530,8 +4695,11 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
             expires,
         } => {
             let v = c.post(&at(&repo), &json!({"name": name, "expires_in": expires}))?;
-            x.print(&v, |v| {
+            x.show(&v, |v| {
                 println!("{}", s(&v["token"]));
+                if x.quiet {
+                    return;
+                }
                 let i = &v["info"];
                 let until = match i["expires"].as_i64() {
                     Some(e) => format!("until {}", when(Some(e))),
@@ -4546,7 +4714,7 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
         }
         RepoTokenCmd::List { repo } => {
             let v = c.get(&at(&repo))?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["id"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "ID".into(),
                     "NAME".into(),
@@ -4572,10 +4740,9 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
                 &format!("Delete token {id} of {repo}?"),
                 "not deleted",
             )?;
-            c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
-            if !x.json {
-                println!("token {id} of {repo} deleted");
-            }
+            let r = c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
+            let text = format!("token {id} of {repo} deleted");
+            x.done(&r, json!({"repo": repo, "deleted": id}), &text);
         }
     }
     Ok(())
@@ -4588,7 +4755,7 @@ fn secret(x: &Ctx, cmd: SecretCmd) -> Result<(), CliError> {
         SecretCmd::List { repo } => {
             let at = at(&repo);
             let v = c.get(&at)?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["origin"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "ORIGIN".into(),
                     "KIND".into(),
@@ -4665,10 +4832,12 @@ fn secret(x: &Ctx, cmd: SecretCmd) -> Result<(), CliError> {
                 "not deleted",
             )?;
             let q = origin
-                .map(|o| format!("?origin={}", enc(&o)))
+                .as_ref()
+                .map(|o| format!("?origin={}", enc(o)))
                 .unwrap_or_default();
-            c.send(Method::DELETE, &format!("{}{q}", at(&repo)), &Value::Null)?;
-            println!("{repo}: secret deleted");
+            let r = c.send(Method::DELETE, &format!("{}{q}", at(&repo)), &Value::Null)?;
+            let text = format!("{repo}: secret deleted");
+            x.done(&r, json!({"repo": repo, "deleted": origin}), &text);
         }
     }
     Ok(())
@@ -4687,7 +4856,7 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
     match cmd {
         UserCmd::List => {
             let v = c.get("/api/v1/users")?;
-            x.print(&v, |v| {
+            x.rows("", |r| s(&r["name"])).print(&v, |v| {
                 let mut rows = vec![vec![
                     "NAME".into(),
                     "ADMIN".into(),
@@ -4711,11 +4880,12 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             password_stdin,
         } => {
             let pw = read_pw(password_stdin, &format!("Password for {name}: "))?;
-            c.post(
+            let r = c.post(
                 "/api/v1/users",
                 &json!({"name": name, "password": pw, "admin": admin}),
             )?;
-            println!("user {name} created");
+            let text = format!("user {name} created");
+            x.done(&r, json!({"created": name, "admin": admin}), &text);
         }
         UserCmd::Set {
             name,
@@ -4774,7 +4944,7 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             });
         }
         UserCmd::Delete { name, yes } => {
-            crate::confirm::send(
+            let r = crate::confirm::send(
                 c,
                 Method::DELETE,
                 &format!("/api/v1/users/{}", enc(&name)),
@@ -4783,6 +4953,7 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 &format!("Delete user {name}?"),
                 "not deleted",
             )?;
+            x.done(&r, json!({"deleted": name}), "");
         }
         UserCmd::Reset2fa { name, yes } => {
             let q = format!(
@@ -4795,7 +4966,8 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 &format!("/api/v1/users/{}/two-step", enc(&name)),
                 &Value::Null,
             )?;
-            println!("two-step sign-in of {name} turned off: {}", s(&v["said"]));
+            let text = format!("two-step sign-in of {name} turned off: {}", s(&v["said"]));
+            x.done(&v, json!({"user": name, "two_step": false}), &text);
         }
         // Lane c (P10b): a user who leaves.
         UserCmd::Offboard { name, yes } => tokens::offboard(x, &name, yes.yes)?,
@@ -4805,15 +4977,19 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
         } => {
             let old = read_pw(password_stdin, "Current password: ")?;
             let new = read_pw(password_stdin, "New password: ")?;
-            c.post(
+            let r = c.post(
                 "/api/v1/me/password",
                 &json!({"old": old, "new": new, "revoke_tokens": revoke_tokens}),
             )?;
-            if revoke_tokens {
-                println!("password changed; your tokens are deleted (log in again)");
-            } else {
-                println!("password changed");
-            }
+            let text = match revoke_tokens {
+                true => "password changed; your tokens are deleted (log in again)",
+                false => "password changed",
+            };
+            x.done(
+                &r,
+                json!({"password": "changed", "tokens_deleted": revoke_tokens}),
+                text,
+            );
         }
         // Lane b (P10b): linked accounts.
         UserCmd::Identity(IdentityCmd::List { name }) => signin::identities(x, name, None)?,
@@ -4880,7 +5056,12 @@ fn server_audience(url: &str) -> String {
 }
 
 /// Logs in with the CI's OIDC token, as a trust rule allows.
-fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(), CliError> {
+fn login_oidc(
+    url: &str,
+    audience: Option<&str>,
+    rule: Option<&str>,
+    out: Out,
+) -> Result<(), CliError> {
     let audience = audience.map_or_else(|| server_audience(url), String::from);
     let jwt = ci_token(&audience)?;
     let c = Client::new(url, None)?;
@@ -4892,6 +5073,12 @@ fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(
         url: c.base.clone(),
         token: token.to_string(),
     })?;
+    if out.logged_in(&json!({
+        "user": v["user"], "rule": v["rule"], "repos": v["repos"],
+        "expires": v["expires"], "saved_in": p,
+    })) {
+        return Ok(());
+    }
     println!(
         "logged in as {} by trust rule {} (for {}; until {}); token saved in {}",
         v["user"]
@@ -4915,7 +5102,14 @@ fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(
 /// asked for when the server says the account uses two-step sign-in:
 /// from $PKGPOD_OTP with --password-stdin), and saves the login token
 /// the server makes (with destroy, for a day, with --destroy).
-fn login(url: &str, user: &str, stdin: bool, admin: bool, destroy: bool) -> Result<(), CliError> {
+fn login(
+    url: &str,
+    user: &str,
+    stdin: bool,
+    admin: bool,
+    destroy: bool,
+    out: Out,
+) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
             .map_err(|e| CliError::other(format!("reading the password: {e}")))?
@@ -4964,6 +5158,12 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool, destroy: bool) -> Resu
         url: c.base.clone(),
         token: token.to_string(),
     })?;
+    if out.logged_in(&json!({
+        "user": user, "role": if admin { "admin" } else { "user" }, "destroy": destroy,
+        "expires": v["info"]["expires"], "saved_in": p,
+    })) {
+        return Ok(());
+    }
     println!(
         "logged in as {user}{}{} until {}; token saved in {}",
         if admin { " (role admin)" } else { "" },
@@ -4989,7 +5189,7 @@ fn token_name() -> String {
 
 /// Logs in with a token made in the console, pasted (from stdin with
 /// --password-stdin): checked with the server, then saved.
-fn login_with_token(url: &str, stdin: bool) -> Result<(), CliError> {
+fn login_with_token(url: &str, stdin: bool, out: Out) -> Result<(), CliError> {
     let base = Client::new(url, None)?.base;
     let token = if stdin {
         term::read_stdin_line().map_err(|e| CliError::other(format!("reading the token: {e}")))?
@@ -5007,6 +5207,9 @@ fn login_with_token(url: &str, stdin: bool) -> Result<(), CliError> {
         url: c.base.clone(),
         token,
     })?;
+    if out.logged_in(&json!({"user": me["user"]["name"], "saved_in": p})) {
+        return Ok(());
+    }
     println!(
         "logged in as {} with a token; saved in {}",
         s(&me["user"]["name"]),

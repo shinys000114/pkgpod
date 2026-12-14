@@ -39,6 +39,10 @@ struct Cli {
     /// Print the API's JSON instead of tables.
     #[arg(long, global = true)]
     json: bool,
+    /// Print less: a list a name or id a line, any other command nothing
+    /// when it succeeds but a token or link it made (--json wins).
+    #[arg(long, short, global = true)]
+    quiet: bool,
     /// Ask nothing (no password, code or confirmation): what would need
     /// an answer exits 2 saying what to give instead (-y,
     /// --password-stdin, PKGPOD_OTP). Without a terminal it is so too.
@@ -833,9 +837,9 @@ fn main() -> ExitCode {
         Cmd::Admin {
             server,
             cmd: AdminCmd::Doctor(d),
-        } => doctor::admin(&server.config, cli.json, d.strict),
-        Cmd::Admin { server, cmd } => admin(&server, cmd),
-        cmd => cmd::run(cli.url, cli.token, cli.json, cmd),
+        } => doctor::admin(&server.config, cli.json, cli.quiet, d.strict),
+        Cmd::Admin { server, cmd } => admin(&server, cmd, Out::new(cli.json, cli.quiet)),
+        cmd => cmd::run(cli.url, cli.token, cli.json, cli.quiet, cmd),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -931,25 +935,65 @@ fn stdout_is_journal() -> bool {
     m.is_ok_and(|m| j.to_str() == Some(&format!("{}:{}", m.dev(), m.ino())))
 }
 
-fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
+/// What an offline command prints: lines for a person, the JSON of
+/// the outcome with --json, nothing but warnings (on stderr) with -q.
+#[derive(Clone, Copy)]
+struct Out {
+    json: bool,
+    quiet: bool,
+}
+
+impl Out {
+    fn new(json: bool, quiet: bool) -> Self {
+        Self { json, quiet }
+    }
+
+    /// A line for a person.
+    fn line(self, t: impl std::fmt::Display) {
+        if !self.json && !self.quiet {
+            println!("{t}");
+        }
+    }
+
+    /// A warning or a problem: on stderr when stdout is JSON or quiet.
+    fn note(self, t: impl std::fmt::Display) {
+        match self.json || self.quiet {
+            true => eprintln!("{t}"),
+            false => println!("{t}"),
+        }
+    }
+
+    /// The outcome, with --json.
+    fn json(self, v: serde_json::Value) {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&v).expect("json"));
+        }
+    }
+}
+
+fn admin(a: &ServerArgs, cmd: AdminCmd, out: Out) -> Result<(), client::CliError> {
+    use serde_json::json;
     let cfg = load(a)?;
     let err = |e: pkgpod_server::Error| client::CliError::other(e.to_string());
-    let show = |rep: &pkgpod_server::jobs::backup::Report| {
-        println!(
+    let show = |rep: &pkgpod_server::jobs::backup::Report, done: &str, to: &std::path::Path| {
+        out.line(format!(
             "{} file(s) ({} linked, {} bytes copied)",
             rep.files, rep.linked, rep.bytes
-        );
+        ));
         for w in &rep.warnings {
-            println!("warning: {w}");
+            out.note(format!("warning: {w}"));
         }
+        out.line(format!("{done} {}", to.display()));
+        out.json(json!({
+            "into": to, "files": rep.files, "linked": rep.linked,
+            "bytes": rep.bytes, "warnings": rep.warnings,
+        }));
     };
     if let AdminCmd::Restore { from } = &cmd {
         // Before the server's data is opened, which would make it.
-        let rep =
-            pkgpod_server::jobs::backup::restore(from, &cfg.data_dir, &mut |m| println!("{m}"))
-                .map_err(err)?;
-        show(&rep);
-        println!("restored into {}", cfg.data_dir.display());
+        let rep = pkgpod_server::jobs::backup::restore(from, &cfg.data_dir, &mut |m| out.line(m))
+            .map_err(err)?;
+        show(&rep, "restored into", &cfg.data_dir);
         return Ok(());
     }
     if let AdminCmd::Import {
@@ -959,7 +1003,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
         keep_listeners,
     } = &cmd
     {
-        return import(cfg, from, blobs_from, storages, *keep_listeners);
+        return import(cfg, from, blobs_from, storages, *keep_listeners, out);
     }
     if matches!(cmd, AdminCmd::Export { .. } | AdminCmd::Token { .. }) && !cfg.db_path().is_file() {
         // Opening would make a new, empty data directory to export, or
@@ -1014,7 +1058,13 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                     &user,
                     &format!("reset on the server's machine; {said}; {locks} lock(s) lifted"),
                 );
-                println!("password of {user} changed; {said}; {locks} lock(s) lifted");
+                out.line(format!(
+                    "password of {user} changed; {said}; {locks} lock(s) lifted"
+                ));
+                out.json(json!({
+                    "user": user, "created": false, "tokens_kept": keep_tokens,
+                    "tokens_deleted": n, "locks_lifted": locks,
+                }));
             } else {
                 app.auth.create_user(&user, &pw, true).map_err(err)?;
                 app.auth.audit(
@@ -1023,7 +1073,8 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                     &user,
                     "admin, on the server's machine",
                 );
-                println!("admin {user} created");
+                out.line(format!("admin {user} created"));
+                out.json(json!({"user": user, "created": true, "admin": true}));
             }
         }
         AdminCmd::Reset2fa { user } => {
@@ -1035,7 +1086,8 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 &user,
                 &format!("{said}; on the server's machine"),
             );
-            println!("two-step sign-in of {user} turned off: {said}");
+            out.line(format!("two-step sign-in of {user} turned off: {said}"));
+            out.json(json!({"user": user, "two_step": false, "said": said}));
         }
         AdminCmd::Token {
             user,
@@ -1062,12 +1114,22 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                     format!(", until {}", at.strftime("%Y-%m-%d %H:%M"))
                 })
                 .unwrap_or_default();
-            eprintln!(
-                "token {} ({}) of {user}, role {}{may}, for {reach}{ends}: shown once",
-                info.id,
-                info.name,
-                info.role.as_str()
-            );
+            if out.json {
+                out.json(json!({
+                    "token": token, "id": info.id, "name": info.name, "user": user,
+                    "role": info.role.as_str(), "repos": info.repos,
+                    "destroy": info.destroy, "expires": info.expires,
+                }));
+                return Ok(());
+            }
+            if !out.quiet {
+                eprintln!(
+                    "token {} ({}) of {user}, role {}{may}, for {reach}{ends}: shown once",
+                    info.id,
+                    info.name,
+                    info.role.as_str()
+                );
+            }
             println!("{token}");
         }
         AdminCmd::Unlock { user } => {
@@ -1078,18 +1140,17 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 &user,
                 &format!("{n} lock(s), on the server's machine"),
             );
-            match n {
-                0 => println!("{user} was not locked; its count of failed logins is cleared"),
-                1 => println!("{user} unlocked (1 lock lifted)"),
-                n => println!("{user} unlocked ({n} locks lifted)"),
-            }
+            out.line(match n {
+                0 => format!("{user} was not locked; its count of failed logins is cleared"),
+                1 => format!("{user} unlocked (1 lock lifted)"),
+                n => format!("{user} unlocked ({n} locks lifted)"),
+            });
+            out.json(json!({"user": user, "locks_lifted": n}));
         }
         AdminCmd::Backup { to, mirrors } => {
-            let rep =
-                pkgpod_server::jobs::backup::backup(&app, &to, mirrors, &mut |m| println!("{m}"))
-                    .map_err(err)?;
-            show(&rep);
-            println!("backed up into {}", to.display());
+            let rep = pkgpod_server::jobs::backup::backup(&app, &to, mirrors, &mut |m| out.line(m))
+                .map_err(err)?;
+            show(&rep, "backed up into", &to);
         }
         AdminCmd::Restore { .. } | AdminCmd::Import { .. } | AdminCmd::Doctor(_) => {
             unreachable!("handled above")
@@ -1112,18 +1173,28 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 audit,
                 drop_protected_labels,
             };
-            let rep = dump::export(&app, &to, opt, &mut |m| println!("{m}")).map_err(err)?;
-            println!(
+            let rep = dump::export(&app, &to, opt, &mut |m| out.line(m)).map_err(err)?;
+            out.line(format!(
                 "{} blob(s) named, {} bytes; {} linked, {} copied into the dump",
                 rep.blobs, rep.bytes, rep.linked, rep.copied
-            );
+            ));
             for w in &rep.warnings {
-                println!("warning: {w}");
+                out.note(format!("warning: {w}"));
             }
             for m in &rep.missing {
-                println!("missing: {} {} {}: {}", m.repo, m.path, m.sha256, m.problem);
+                out.note(format!(
+                    "missing: {} {} {}: {}",
+                    m.repo, m.path, m.sha256, m.problem
+                ));
             }
-            println!("exported into {}", to.display());
+            out.line(format!("exported into {}", to.display()));
+            out.json(json!({
+                "into": to, "blobs": rep.blobs, "bytes": rep.bytes, "linked": rep.linked,
+                "copied": rep.copied, "warnings": rep.warnings,
+                "missing": rep.missing.iter().map(|m| json!({
+                    "repo": m.repo, "path": m.path, "sha256": m.sha256, "problem": m.problem,
+                })).collect::<Vec<_>>(),
+            }));
             if !rep.missing.is_empty() {
                 return Err(client::CliError::other(format!(
                     "{} blob(s) the dump names are missing (listed in DUMP.json)",
@@ -1144,53 +1215,58 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                     " (hashed; {n} of versioned mirrors by their size alone: --mirrors hashes them)"
                 ),
             };
-            println!(
+            out.line(format!(
                 "{} repositories, {} versions, {} tree objects, {} blobs{hashed}; {} audit rows",
                 rep.repos, rep.versions, rep.objects, rep.blobs, audit.rows
-            );
+            ));
             // Skipped, not every file of it missing.
             for o in &rep.offline {
-                println!("not checked: {}", o.said());
+                out.note(format!("not checked: {}", o.said()));
             }
             for p in &rep.problems {
-                println!("problem: {p}");
+                out.note(format!("problem: {p}"));
             }
             if rep.more() > 0 {
-                println!("... and {} more", rep.more());
+                out.note(format!("... and {} more", rep.more()));
             }
             // What each blob damaged or missing affects: the versions,
             // with their labels, and the proxies' caches that name it.
             for b in &rep.bad {
-                println!(
+                out.note(format!(
                     "blob {} on storage {} {}, named by:",
                     b.sha256,
                     b.storage,
                     b.damage.said()
-                );
+                ));
                 for u in &b.uses {
-                    println!("  {}", u.said());
+                    out.note(format!("  {}", u.said()));
                 }
                 if b.more > 0 {
-                    println!("  ... and {} more versions", b.more);
+                    out.note(format!("  ... and {} more versions", b.more));
                 }
             }
             if rep.bad_total > rep.bad.len() {
                 let more = rep.bad_total - rep.bad.len();
-                println!("... and {more} more blobs damaged or missing");
+                out.note(format!("... and {more} more blobs damaged or missing"));
             }
             // The audit log's hash chain: its first row that does not
             // follow from the one before.
             if audit.broken.is_some() {
-                println!("problem: {}", audit.said());
+                out.note(format!("problem: {}", audit.said()));
             }
             let total = rep.total + usize::from(audit.broken.is_some());
+            out.json(json!({
+                "repositories": rep.repos, "versions": rep.versions, "objects": rep.objects,
+                "blobs": rep.blobs, "audit_rows": audit.rows, "problems": total,
+                "not_checked": rep.offline.iter().map(|o| o.said()).collect::<Vec<_>>(),
+            }));
             if total > 0 {
                 return Err(client::CliError::other(format!("{total} problem(s) found")));
             }
-            match rep.offline.len() {
-                0 => println!("ok"),
-                n => println!("ok, but for {n} storage(s) offline, not checked"),
-            }
+            out.line(match rep.offline.len() {
+                0 => "ok".to_string(),
+                n => format!("ok, but for {n} storage(s) offline, not checked"),
+            });
         }
     }
     Ok(())
@@ -1203,6 +1279,7 @@ fn import(
     blobs_from: &[PathBuf],
     storages: &[String],
     keep_listeners: bool,
+    out: Out,
 ) -> Result<(), client::CliError> {
     use pkgpod_server::jobs::dump;
     if !from.join("DUMP.json").is_file() {
@@ -1254,7 +1331,7 @@ fn import(
         ))
     };
     let app = pkgpod_server::App::open(cfg).map_err(&half)?;
-    let rep = dump::import(&app, from, &opt, &mut |m| println!("{m}")).map_err(&half)?;
+    let rep = dump::import(&app, from, &opt, &mut |m| out.line(m)).map_err(&half)?;
     for r in &rep.repos {
         let mut line = format!("{} ({})", r.name, r.kind);
         if r.kind == "hosted" {
@@ -1274,27 +1351,32 @@ fn import(
             Some(false) => line.push_str("; a tree other than the one exported"),
             None => {}
         }
-        println!("{line}");
+        out.line(line);
     }
     for l in &rep.internal {
-        println!("on an internal network, trusted as imported: {l}");
+        out.note(format!("on an internal network, trusted as imported: {l}"));
     }
     for (n, why) in &rep.failed {
-        println!("not taken in: {n}: {why}");
+        out.note(format!("not taken in: {n}: {why}"));
     }
     for w in &rep.warnings {
-        println!("warning: {w}");
+        out.note(format!("warning: {w}"));
     }
     for p in &rep.problems {
-        println!("problem: {p}");
+        out.note(format!("problem: {p}"));
     }
     for m in &rep.remake {
-        println!("to make again: {m}");
+        out.note(format!("to make again: {m}"));
     }
     // Taken over in place: offline as the server starts, until adopted.
     for o in &rep.offline {
-        println!("{}", o.said());
+        out.note(o.said());
     }
+    out.json(serde_json::json!({
+        "repositories": rep.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
+        "not_taken_in": rep.failed.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "problems": rep.problems.len(),
+    }));
     if !rep.failed.is_empty() || !rep.problems.is_empty() {
         return Err(client::CliError::other(format!(
             "{} repositories not taken in, {} problem(s) found",
@@ -1302,7 +1384,7 @@ fn import(
             rep.problems.len()
         )));
     }
-    println!("imported {} repositories", rep.repos.len());
+    out.line(format!("imported {} repositories", rep.repos.len()));
     Ok(())
 }
 
