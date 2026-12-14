@@ -443,13 +443,15 @@ pub const SCRIPTS: [&str; 6] = [
 
 /// A maintainer script of a package ([`maintainer_scripts`]): its text
 /// as far as it is read (bytes not UTF-8 shown as U+FFFD), its whole
-/// size, and whether it was cut at the cap.
+/// size, whether it was cut at the cap, and the sha256 of all of it
+/// (two told apart past the cap).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     pub name: String,
     pub text: String,
     pub size: u64,
     pub cut: bool,
+    pub sha256: pkgpod_base::Digest,
 }
 
 /// The maintainer scripts of a `.deb` ([`SCRIPTS`], those it has, in
@@ -478,7 +480,7 @@ fn scripts_of_tar(r: impl Read, cap: u64) -> Result<Vec<Script>, Error> {
     // Raw entries, as for the control file: a long name or a pax header
     // is not read whole.
     for entry in tar.entries()?.raw(true) {
-        let entry = entry?;
+        let mut entry = entry?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -490,12 +492,15 @@ fn scripts_of_tar(r: impl Read, cap: u64) -> Result<Vec<Script>, Error> {
         let size = entry.header().size()?;
         let name = name.to_string();
         let mut bytes = Vec::new();
-        entry.take(cap).read_to_end(&mut bytes)?;
+        entry.by_ref().take(cap).read_to_end(&mut bytes)?;
+        // The rest hashed, not kept.
+        let (sha256, _) = pkgpod_base::Digest::of_reader(bytes.as_slice().chain(&mut entry))?;
         found.push(Script {
             text: String::from_utf8_lossy(&bytes).into_owned(),
             cut: size > cap,
             size,
             name,
+            sha256,
         });
     }
     found.sort_by_key(|s| SCRIPTS.iter().position(|n| *n == s.name));
@@ -852,6 +857,9 @@ mod tests {
         assert_eq!((s[0].size, s[0].cut), (21, false));
         let cut = maintainer_scripts(&ar[..], 4).unwrap();
         assert_eq!((cut[0].text.as_str(), cut[0].cut), ("#!/b", true));
+        // The sha256 of the whole script, cut or not.
+        let whole = pkgpod_base::Digest::of(b"#!/bin/sh\necho hello\n");
+        assert_eq!((s[0].sha256, cut[0].sha256), (whole, whole));
         let none = ar_of(&[binary, ("data.tar", b"")]);
         assert!(maintainer_scripts(&none[..], 4).is_err());
         let gz = {

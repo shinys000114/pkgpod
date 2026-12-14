@@ -376,11 +376,14 @@ pub(crate) async fn package_page(
     Query(q): Query<PkgQ>,
     headers: HeaderMap,
 ) -> Response {
-    let s = super::brand::og_package(v.shell("repos").await, &v, &app, &headers, &repo, &name);
+    // Lane r (P12b): a link's preview (Open Graph) only for a package
+    // that is shown, not for an address of one that is not there.
+    let s = v.shell("repos").await;
     let host = host_of(&headers);
-    let (app2, caller, repo2) = (app.clone(), v.caller.clone(), repo.clone());
+    let (app2, caller, repo2, name2) = (app.clone(), v.caller.clone(), repo.clone(), name.clone());
     let s2 = s.clone();
     let res = pkgpod_proto::client::spawn_blocking(move || {
+        let name = name2;
         let r = app2.repo_for(&caller, &repo2, Role::Read)?;
         if r.kind == Kind::Proxy {
             // Lane p (P12a): one nobody has asked for yet, said so.
@@ -405,14 +408,14 @@ pub(crate) async fn package_page(
     // explain API's answer.
     match res {
         Ok(Ok(mut p)) => {
+            p.s = super::brand::og_package(s, &v, &app, &headers, &repo, &name);
             let shown = Some(p.version.as_str());
             (p.why_head, p.why) = states::why_box(app, &v, &repo, &p.name, shown).await;
-            p.s = s;
             render(&p)
         }
         Ok(Err(mut p)) => {
+            p.s = super::brand::og_package(s, &v, &app, &headers, &repo, &name);
             (p.why_head, p.why) = states::why_box(app, &v, &repo, &p.name, None).await;
-            p.s = s;
             render(&p)
         }
         Err(e) => page_err(s, e),

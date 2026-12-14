@@ -2135,8 +2135,10 @@ version here, Compare sets the version shown beside another: for deb
 the files added and removed (as their uploads listed them; an RPM's
 files are not compared), the package's size before and after, and
 each script that differs as a unified diff whose lines carry their
-`+` and `-` signs. The scripts of a quarantined or redacted file are
-not shown. A version's state (Hidden, Quarantined) and a
+`+` and `-` signs. Scripts are compared whole: two whose first 64 KiB
+are alike but which differ further on are said to differ after the
+first 64 KiB, not to be the same. The scripts of a quarantined or
+redacted file are not shown. A version's state (Hidden, Quarantined) and a
 redacted file are shown to every reader with why; a quarantined or
 redacted file has no Download. The repository's admins also see who
 set it and when, uploads of it held for review (with Review), and a ⋮

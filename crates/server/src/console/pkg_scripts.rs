@@ -216,8 +216,9 @@ fn when_of(format: &str, name: &str) -> &'static str {
     }
 }
 
-/// A script read: its name, what runs it, its text, whole size, cut.
-type Read = (String, String, String, u64, bool);
+/// A script read: its name, what runs it, its text, whole size, cut,
+/// and the sha256 of all of it.
+type Read = (String, String, String, u64, bool, pkgpod_base::Digest);
 
 /// The scripts of the package stored at `file`, of `format`; why not
 /// where they cannot be read. Blocks.
@@ -232,7 +233,7 @@ fn read_scripts(format: &str, file: &std::path::Path) -> std::result::Result<Vec
             let s = pkgpod_deb::deb::maintainer_scripts(std::io::BufReader::new(f), SCRIPT_CAP)
                 .map_err(|e| unread(&e))?;
             Ok(s.into_iter()
-                .map(|s| (s.name, String::new(), s.text, s.size, s.cut))
+                .map(|s| (s.name, String::new(), s.text, s.size, s.cut, s.sha256))
                 .collect())
         }
         _ => {
@@ -250,7 +251,7 @@ fn read_scripts(format: &str, file: &std::path::Path) -> std::result::Result<Vec
                     Ok(s) => {
                         return Ok(s
                             .into_iter()
-                            .map(|s| (s.name, s.prog, s.text, s.size, s.cut))
+                            .map(|s| (s.name, s.prog, s.text, s.size, s.cut, s.sha256))
                             .collect());
                     }
                     Err(e) if (data.len() as u64) < want || want >= RPM_HEAD_CAP => {
@@ -356,7 +357,7 @@ fn scripts_of(app: &App, caller: &Caller, repo: &str, q: &ScriptsQ) -> Result<Sc
     }
     part.scripts = read
         .into_iter()
-        .map(|(name, prog, text, size, cut)| ShownScript {
+        .map(|(name, prog, text, size, cut, _)| ShownScript {
             when: when_of(&r.format, &name),
             lines: text.lines().count(),
             size: crate::serving::human(size),
@@ -461,17 +462,35 @@ fn compare_of(app: &App, caller: &Caller, repo: &str, q: &ScriptsQ) -> Result<Co
             return Ok(part);
         }
     };
+    let (diffs, same) = compared(&a, &b);
+    part.diffs = diffs;
+    if a.is_empty() && b.is_empty() {
+        part.scripts_none = "Neither has scripts.".into();
+    } else if !same.is_empty() {
+        part.same = format!("{} the same in both.", words_both(&same));
+    }
+    Ok(part)
+}
+
+/// The scripts of two versions, `a` the older and `b` the newer, by
+/// name in the order found: each that changed as a diff, and the names
+/// of those the same in both. Lane r (P12b): compared whole, by the
+/// sha256 of each whole text: two alike as far as they are read but not
+/// after it are said to differ past the cap, never the same.
+fn compared<'a>(a: &'a [Read], b: &'a [Read]) -> (Vec<ScriptDiff>, Vec<&'a str>) {
     let mut names: Vec<&str> = a.iter().map(|s| s.0.as_str()).collect();
-    for s in &b {
+    for s in b {
         if !names.contains(&s.0.as_str()) {
             names.push(&s.0);
         }
     }
-    let mut same = Vec::new();
+    let (mut diffs, mut same) = (Vec::new(), Vec::new());
     for n in names {
-        let text = |l: &[Read]| l.iter().find(|s| s.0 == n).map(|s| s.2.clone());
-        let (ta, tb) = (text(&a), text(&b));
-        if ta == tb {
+        let of = |l: &'a [Read]| l.iter().find(|s| s.0 == n);
+        let (sa, sb) = (of(a), of(b));
+        if let (Some(x), Some(y)) = (sa, sb)
+            && x.5 == y.5
+        {
             same.push(n);
             continue;
         }
@@ -482,20 +501,27 @@ fn compare_of(app: &App, caller: &Caller, repo: &str, q: &ScriptsQ) -> Result<Co
             hunks: Vec::new(),
             none: String::new(),
         };
-        match unified(&ta.unwrap_or_default(), &tb.unwrap_or_default()) {
-            Some((hunks, added, removed)) => {
-                (d.hunks, d.added, d.removed) = (hunks, added, removed)
+        let (ta, tb) = (
+            sa.map_or("", |s| s.2.as_str()),
+            sb.map_or("", |s| s.2.as_str()),
+        );
+        if sa.is_some() && sb.is_some() && ta == tb {
+            d.none = format!(
+                "The same in the first {} KiB, which is all that is read here; \
+                 they differ after it.",
+                SCRIPT_CAP >> 10
+            );
+        } else {
+            match unified(ta, tb) {
+                Some((hunks, added, removed)) => {
+                    (d.hunks, d.added, d.removed) = (hunks, added, removed)
+                }
+                None => d.none = "Too large to compare here.".into(),
             }
-            None => d.none = "Too large to compare here.".into(),
         }
-        part.diffs.push(d);
+        diffs.push(d);
     }
-    if a.is_empty() && b.is_empty() {
-        part.scripts_none = "Neither has scripts.".into();
-    } else if !same.is_empty() {
-        part.same = format!("{} the same in both.", words_both(&same));
-    }
-    Ok(part)
+    (diffs, same)
 }
 
 /// `preinst is`, `preinst and prerm are`.
@@ -595,5 +621,41 @@ mod tests {
         assert_eq!(size_change(1000, 1536).0, "1000 B → 1.5 KiB (+536 B)");
         assert_eq!(words_and(&["config", "triggers"]), "config or triggers");
         assert_eq!(words_both(&["preinst", "prerm"]), "preinst and prerm are");
+    }
+
+    /// Lane r (P12b): scripts are compared whole. Two alike in what is
+    /// read of them but not after it differ past the cap, never "the
+    /// same in both"; one whole alike in both is the same.
+    #[test]
+    fn console_compare_tells_scripts_apart_past_the_cap() {
+        let read = |name: &str, shown: &str, whole: &str| -> Read {
+            let cut = shown.len() < whole.len();
+            let size = whole.len() as u64;
+            let sha = pkgpod_base::Digest::of(whole.as_bytes());
+            (name.into(), String::new(), shown.into(), size, cut, sha)
+        };
+        let a = [
+            read("preinst", "exit 0\n", "exit 0\n"),
+            read("postinst", "echo hello\n", "echo hello\necho 1.0\n"),
+            read("prerm", "echo old\n", "echo old\n"),
+        ];
+        let b = [
+            read("preinst", "exit 0\n", "exit 0\n"),
+            read("postinst", "echo hello\n", "echo hello\necho 1.1\n"),
+            read("prerm", "echo new\n", "echo new\n"),
+            read("postrm", "", ""),
+        ];
+        let (diffs, same) = compared(&a, &b);
+        assert_eq!(same, ["preinst"]);
+        let names: Vec<&str> = diffs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["postinst", "prerm", "postrm"]);
+        assert!(diffs[0].hunks.is_empty());
+        assert_eq!(
+            diffs[0].none,
+            "The same in the first 64 KiB, which is all that is read here; \
+             they differ after it."
+        );
+        assert_eq!((diffs[1].added, diffs[1].removed), (1, 1));
+        assert!(diffs[1].none.is_empty() && diffs[2].none.is_empty());
     }
 }

@@ -274,6 +274,28 @@ fn console_branding_and_link_previews() {
         pkg.contains("<meta property=\"og:title\" content=\"hello.txt · pub\">"),
         "{pkg}"
     );
+    // Lane r (P12b): none for a package that is not there, nor for a
+    // public proxy's package nobody has asked for yet.
+    let r = anon
+        .get(format!("{}/r/pub/p/anything-at-all", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    let missing = r.text().unwrap();
+    assert!(missing.contains("Nothing here"), "{missing}");
+    assert!(!missing.contains("og:"), "{missing}");
+    s.add_repo(&format!(
+        "px files proxy upstream=http://127.0.0.1:{}/ visibility=public",
+        dead_port()
+    ));
+    let r = anon
+        .get(format!("{}/r/px/p/anything-at-all", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let miss = r.text().unwrap();
+    assert!(miss.contains("Not in the cache yet"), "{miss}");
+    assert!(!miss.contains("og:"), "{miss}");
 
     // Back to pkgpod's own: no name, accent or logo.
     let said = boss.send("/c/settings/branding", &[("reset", "1")]);

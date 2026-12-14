@@ -8,8 +8,9 @@ use crate::header::{self, Header};
 use pkgpod_engine::Result;
 
 /// A scriptlet ([`scripts`]): what it is called, what it is run with,
-/// its text as far as it is read, its whole size, and whether it was
-/// cut at the cap.
+/// its text as far as it is read, its whole size, whether it was cut
+/// at the cap, and the sha256 of its whole text (two told apart past
+/// the cap).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     pub name: String,
@@ -20,6 +21,7 @@ pub struct Script {
     pub text: String,
     pub size: u64,
     pub cut: bool,
+    pub sha256: pkgpod_base::Digest,
 }
 
 /// The header's script tags, and their interpreters' (rpm's rpmtag.h),
@@ -74,6 +76,7 @@ fn capped(name: String, prog: String, text: &str, cap: usize) -> Script {
         text: text[..end].to_string(),
         size,
         cut: end < text.len(),
+        sha256: pkgpod_base::Digest::of(text.as_bytes()),
     }
 }
 
@@ -234,6 +237,9 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(scripts(&data, 1024).unwrap(), []);
         assert!(scripts(b"not an rpm", 1024).is_err());
+        // The whole text's sha256, cut or not.
+        let whole = pkgpod_base::Digest::of(b"echo hello installed");
+        assert_eq!((got[1].sha256, cut[1].sha256), (whole, whole));
     }
 
     /// A header may claim 200,000 triggers, each on 200,000 names, in a
