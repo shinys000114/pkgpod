@@ -2813,46 +2813,6 @@ pub(crate) fn searched_repos(app: &App, c: &Caller, q: &SearchQ) -> Result<Vec<R
         .collect())
 }
 
-/// The packages proxies `ids` keep whose names hold `q`, a row a
-/// version of a package (its files' sizes summed), at most `limit`
-/// rows: a proxy has no catalog, and lists only what it fetched.
-pub(crate) fn search_cached(
-    app: &App,
-    q: &str,
-    ids: &[i64],
-    limit: usize,
-) -> Result<Vec<pkgpod_engine::Found>> {
-    let like = format!(
-        "%{}%",
-        q.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
-    let ids = json!(ids).to_string();
-    Ok(app.engine.db().read(|c| {
-        let mut st = c.prepare(
-            "SELECT r.name, r.format, min(c.path), c.name, c.version, sum(c.size)
-             FROM cache c JOIN repos r ON r.id = c.repo
-             WHERE c.kind = 'file' AND c.name != '' AND c.name LIKE ?1 ESCAPE '\\'
-               AND c.repo IN (SELECT value FROM json_each(?2))
-             GROUP BY c.repo, c.name, c.version
-             ORDER BY c.name, r.name LIMIT ?3",
-        )?;
-        st.query_map(rusqlite::params![like, ids, limit as i64], |r| {
-            Ok(pkgpod_engine::Found {
-                repo: r.get(0)?,
-                format: r.get(1)?,
-                path: r.get(2)?,
-                name: r.get(3)?,
-                version: r.get(4)?,
-                extra: String::new(),
-                size: r.get::<_, i64>(5)? as u64,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-    })?)
-}
-
 /// Packages by name, said to be cut when they were.
 pub(crate) async fn search(
     State(app): St,

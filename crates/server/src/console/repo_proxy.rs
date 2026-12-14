@@ -407,10 +407,31 @@ pub(crate) fn cache_view(
     (part, href)
 }
 
+/// Lane r (P12b): the filter, page and size of proxy `repo`'s Packages
+/// tab as the address bar shows them (htmx sends it), where it shows
+/// that tab: what a change draws again, not the first page unfiltered.
+fn shown_at(headers: &HeaderMap, repo: &str) -> Option<CacheQ> {
+    let uri: axum::http::Uri = headers.get("hx-current-url")?.to_str().ok()?.parse().ok()?;
+    if uri.path() != format!("/r/{}", crate::serving::percent_encode(repo)) {
+        return None;
+    }
+    let Query(mut got) = Query::<HashMap<String, String>>::try_from_uri(&uri).ok()?;
+    let mut take = |k: &str| got.remove(k).unwrap_or_default();
+    if !matches!(take("tab").as_str(), "" | "cache") {
+        return None;
+    }
+    Some(CacheQ {
+        q: take("q"),
+        page: take("page"),
+        per: take("per"),
+    })
+}
+
 pub(crate) async fn cache_change(
     State(app): St,
     v: Viewer,
     Path((repo, action)): Path<(String, String)>,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let paths: Vec<String> = form
@@ -471,7 +492,18 @@ pub(crate) async fn cache_change(
         // place would leave no list and no form to try again.
         Err(e) => (told(e), true),
     };
-    cache_view(&app, &v, repo, CacheQ::default(), note, bad).0
+    // The page and filter shown drawn again, and the address said
+    // again where that page is no longer there (the last one emptied).
+    let at = shown_at(&headers, &repo);
+    let again = at.is_some();
+    let (mut r, href) = cache_view(&app, &v, repo, at.unwrap_or_default(), note, bad);
+    if again
+        && !href.is_empty()
+        && let Ok(h) = HeaderValue::from_str(&href)
+    {
+        r.headers_mut().insert("HX-Replace-Url", h);
+    }
+    r
 }
 
 // ---- Requests: its last requests to its upstream ----
@@ -691,7 +723,7 @@ mod tests {
         let (_, total, page) = app.engine.cache_page("px", "", 9, 100).unwrap();
         assert_eq!((total, page), (131, 2));
         let u = app.auth.create_user("ann", "ann-password", true).unwrap();
-        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let (sid, csrf) = app.auth.create_session(&u).unwrap();
         let req = axum::http::Request::builder()
             .uri("/r/px/cache?per=50&page=2")
             .header(header::HOST, "localhost")
@@ -711,5 +743,60 @@ mod tests {
                 && page.contains("href=\"/r/px?tab=cache&#38;page=3&#38;per=50\""),
             "{page}"
         );
+        // Lane r (P12b): a change draws again the page and filter the
+        // address shows; past the last page, the last, said again.
+        let pin = |at: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/c/r/px/cache/pin")
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+                .header("x-csrf-token", &csrf)
+                .header("hx-request", "true")
+                .header("hx-current-url", at)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from("path=f%2Fhello000-1.0.0.tar.gz"))
+                .unwrap()
+        };
+        let at = "http://localhost/r/px?tab=cache&q=hello&page=2&per=50";
+        let resp = crate::web::router(app.clone())
+            .oneshot(pin(at))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers()["hx-replace-url"],
+            "/r/px?tab=cache&q=hello&page=2&per=50"
+        );
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let part = String::from_utf8_lossy(&b);
+        assert!(
+            part.contains("1 file pinned.") && part.contains("51–100 of 130"),
+            "{part}"
+        );
+        let at = "http://localhost/r/px?q=hello&page=9&per=50";
+        let resp = crate::web::router(app.clone())
+            .oneshot(pin(at))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers()["hx-replace-url"],
+            "/r/px?tab=cache&q=hello&page=3&per=50"
+        );
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&b).contains("101–130 of 130"));
+        // Another tab's address, or none: the first page, as before.
+        let resp = crate::web::router(app.clone())
+            .oneshot(pin("http://localhost/r/px?tab=requests&page=2"))
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key("hx-replace-url"));
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&b).contains("1–100 of 131"));
     }
 }

@@ -16,6 +16,5 @@
   </tr>{% endfor %}</tbody>
 </table>
 {% include "pager_pages.html" %}
-{% if r.more %}<p class="empty-hint">More match than were looked through: give more of the name, or a filter.</p>{% endif %}
 <p class="empty-hint">Paste a sha256 to go straight to the file.{% if !r.hint.is_empty() %} Proxies list only what has been fetched: if a name is missing, try installing it through {{ r.hint }}.{% endif %}</p>
 {% endif %}

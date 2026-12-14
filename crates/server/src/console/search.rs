@@ -10,10 +10,6 @@
 
 use super::*;
 
-/// The most rows a search reads, of the catalog and of the proxies'
-/// caches each (lane l, P12a: the names found are shown in pages).
-const LIMIT: usize = 2000;
-
 /// What a search asks: words, its filters (empty: any), and `in=files`
 /// for which packages hold a file of that path.
 #[derive(Deserialize, Default, Clone)]
@@ -100,14 +96,15 @@ pub struct NameRow {
     pub found: Vec<FoundIn>,
 }
 
-/// The rows of a search by name.
+/// The rows of a search by name: a page of them (lane r, P12b).
 #[derive(Default)]
 pub struct SearchRows {
     /// Something was asked.
     pub asked: bool,
     pub rows: Vec<NameRow>,
-    /// More matched than were read.
-    pub more: bool,
+    /// How many names match in all, and the page shown (from 1).
+    pub total: usize,
+    pub page: usize,
     /// The rows are of more than one format.
     pub formats: bool,
     /// A group or a proxy to install a name through (proxies list only
@@ -147,20 +144,13 @@ pub(crate) struct SearchRowsPart {
     pub(crate) pager: super::paging::Pager,
 }
 
-/// Lane l (P12a): the page of names `a` asks of those of `r` (the rest
-/// left out), and the pager of the page `/search`.
-fn paged_rows(r: &mut SearchRows, a: &SearchArgs) -> super::paging::Pager {
-    let (page, per) = super::paging::asked(&a.page, &a.per);
-    let total = r.rows.len();
-    let (page, shown) = super::paging::window(page, per, total);
-    r.rows = std::mem::take(&mut r.rows)
-        .into_iter()
-        .skip(shown.start)
-        .take(shown.len())
-        .collect();
+/// Lane l (P12a): the pager of the page `/search` of the names `r`
+/// found, a page of them ([`name_rows`]).
+fn paged_rows(r: &SearchRows, a: &SearchArgs) -> super::paging::Pager {
+    let (_, per) = super::paging::asked(&a.page, &a.per);
     super::paging::Paged {
-        total,
-        page,
+        total: r.total,
+        page: r.page,
         per,
         page_base: "/search",
         part_base: "",
@@ -228,7 +218,7 @@ async fn search_of(app: Arc<App>, v: &Viewer, s: Shell, a: SearchArgs) -> Result
         .await?;
     }
     let set = !a.format.is_empty() || !a.kind.is_empty() || !a.repo.is_empty();
-    let pager = paged_rows(&mut r, &a);
+    let pager = paged_rows(&r, &a);
     Ok(render(&SearchPage {
         pager,
         s,
@@ -277,10 +267,12 @@ pub(crate) fn sha256_asked(q: &str) -> Option<String> {
 /// format, newest version first found; the groups the caller reads
 /// that have a member of the row in it; then only where the kind and
 /// repository asked are. Only what may be shown is looked through
-/// (so counts to the limit): what the groups asked read, members the
-/// caller does not read and members pinned at a label, are looked
-/// through only where groups are shown ([`api::searched_groups`]),
-/// and where groups are asked, their members alone. Blocking.
+/// and counted: what the groups asked read, members the caller does
+/// not read and members pinned at a label, are looked through only
+/// where groups are shown ([`api::searched_groups`]), and where groups
+/// are asked, their members alone. Lane r (P12b): every name that
+/// matches is counted and in a page, its versions read for the page
+/// asked alone (`page=`, `per=`). Blocking.
 fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     let q = a.q.trim();
     if q.is_empty() {
@@ -290,7 +282,7 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
     let ask = api::SearchQ {
         q: q.to_string(),
         repo: some(&a.repo),
-        limit: Some(LIMIT),
+        limit: None,
         format: some(&a.format),
         kind: some(&a.kind),
     };
@@ -326,32 +318,13 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
         .filter(|r| r.kind == Kind::Proxy)
         .map(|r| r.id)
         .collect();
-    let mut hits = app.engine.search_in(q, Some(&ids), LIMIT + 1)?;
-    // What a member pinned at a label has there, by its entry.
-    let mut pinned = Vec::new();
-    for t in &through {
-        let Some(at) = &t.pinned else {
-            continue;
-        };
-        let found = app.engine.search_version(&t.repo, at, q, LIMIT + 1)?;
-        pinned.extend(found.into_iter().map(|h| pkgpod_engine::Found {
-            repo: t.entry.clone(),
-            ..h
-        }));
-    }
-    pinned.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut cached = if proxies.is_empty() {
-        Vec::new()
-    } else {
-        api::search_cached(app, q, &proxies, LIMIT + 1)?
-    };
-    let mut more = hits.len() > LIMIT || cached.len() > LIMIT || pinned.len() > LIMIT;
-    hits.truncate(LIMIT);
-    cached.truncate(LIMIT);
-    // A mirror's names, a row a version, from its listing; how many
-    // dists each is in, and where it is first. One not listed yet is
-    // said.
-    let mut dists: HashMap<(String, String), (usize, String)> = HashMap::new();
+    // Every name that matches and where it is (name, format,
+    // repository): the catalogs', the proxies' caches', the mirrors'
+    // listings' (one not listed yet said), and what a member pinned at a
+    // label has there, by its entry.
+    let mut keys = catalog_names(app, q, &ids)?;
+    keys.extend(cached_names(app, q, &proxies)?);
+    let mut lists: HashMap<String, Arc<crate::jobs::mirror_index::Listing>> = HashMap::new();
     let mut preparing = Vec::new();
     for m in repos
         .iter()
@@ -361,65 +334,47 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             preparing.push(m.name.clone());
             continue;
         };
-        for (n, i) in x.matching(q).enumerate() {
-            if n == LIMIT {
-                more = true;
-                break;
-            }
-            let name = x.name(i).to_string();
-            let on = x.dists_of(i);
-            let first = x.first_place(i).to_string();
-            dists.insert((name.clone(), m.name.clone()), (on.len(), first));
-            let mut seen: Vec<&str> = Vec::new();
-            for f in x.files(i) {
-                if !seen.contains(&f.version) {
-                    seen.push(f.version);
-                    cached.push(pkgpod_engine::Found {
-                        repo: m.name.clone(),
-                        format: m.format.clone(),
-                        path: String::new(),
-                        name: name.clone(),
-                        version: f.version.to_string(),
-                        extra: String::new(),
-                        size: f.size,
-                    });
-                }
-            }
-        }
+        keys.extend(
+            x.matching(q)
+                .map(|i| (x.name(i).to_string(), m.format.clone(), m.name.clone())),
+        );
+        lists.insert(m.name.clone(), x);
     }
+    let mut pinned = Vec::new();
+    for t in &through {
+        let Some(at) = &t.pinned else {
+            continue;
+        };
+        let found = app.engine.search_version(&t.repo, at, q, usize::MAX)?;
+        pinned.extend(found.into_iter().map(|h| pkgpod_engine::Found {
+            repo: t.entry.clone(),
+            ..h
+        }));
+    }
+    pinned.sort_by(|a, b| a.name.cmp(&b.name));
+    keys.extend(
+        pinned
+            .iter()
+            .map(|h| (h.name.clone(), h.format.clone(), h.repo.clone())),
+    );
     // A member read through a group alone is named nowhere.
     preparing.retain(|m| !hidden.contains(m));
     let kinds: HashMap<&str, Kind> = repos.iter().map(|r| (r.name.as_str(), r.kind)).collect();
-    // By (name, format), in the order found (by name), each repository's
-    // versions.
-    let mut rows: Vec<(String, String, Vec<Versions>)> = Vec::new();
+    let kind_of = |repo: &str| kinds.get(repo).copied().unwrap_or(Kind::Hosted);
+    // By (name, format), in the order found (by name), the repositories
+    // it is in.
+    let mut rows: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut at: HashMap<(String, String), usize> = HashMap::new();
-    pinned.truncate(LIMIT);
-    for h in hits.into_iter().chain(cached).chain(pinned) {
-        let i = *at
-            .entry((h.name.clone(), h.format.clone()))
-            .or_insert_with(|| {
-                rows.push((h.name.clone(), h.format.clone(), Vec::new()));
-                rows.len() - 1
-            });
-        let found = &mut rows[i].2;
-        let j = match found.iter().position(|(r, _)| *r == h.repo) {
-            Some(j) => j,
-            None => {
-                found.push((h.repo.clone(), Vec::new()));
-                found.len() - 1
-            }
-        };
-        if !found[j].1.contains(&h.version) {
-            found[j].1.push(h.version);
+    for (name, format, repo) in keys {
+        let i = *at.entry((name.clone(), format.clone())).or_insert_with(|| {
+            rows.push((name, format, Vec::new()));
+            rows.len() - 1
+        });
+        if !rows[i].2.contains(&repo) {
+            rows[i].2.push(repo);
         }
     }
     rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let titles: HashMap<String, String> = app
-        .engine
-        .formats()
-        .map(|f| (f.id().to_string(), f.title().to_string()))
-        .collect();
     // The groups the caller reads, and what they read: each member by
     // its entry, so that one pinned at a label has a name there only
     // where it had at the label.
@@ -433,65 +388,119 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             (g.name, g.format, members)
         })
         .collect();
+    // Where a row is found as it is shown: its repositories and the
+    // groups that read one of them, only where the kind and the
+    // repository asked are, and the caller may be told of.
+    let shown_in = |format: &str, found: &[String]| -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> = found
+            .iter()
+            .map(|r| (r.clone(), kind_said(kind_of(r))))
+            .collect();
+        for (g, gf, members) in &groups {
+            if gf == format && found.iter().any(|r| members.contains(r)) {
+                out.push((g.clone(), "Group"));
+            }
+        }
+        out.retain(|(r, k)| {
+            (a.kind.is_empty() || k.eq_ignore_ascii_case(&a.kind))
+                && (a.repo.is_empty() || *r == a.repo)
+                && !hidden.contains(r)
+        });
+        out
+    };
+    rows.retain(|(_, format, found)| !shown_in(format, found).is_empty());
+    let formats = rows.iter().any(|r| r.1 != rows[0].1);
+    // The format a proxy is named for: the one asked, else the rows'
+    // one; none for rows of several, or none.
+    let format = match (a.format.as_str(), rows.first()) {
+        ("", Some(r)) if !formats => r.1.clone(),
+        (f, _) => f.to_string(),
+    };
+    // The page asked, and the versions of its names alone.
+    let total = rows.len();
+    let (page, per) = super::paging::asked(&a.page, &a.per);
+    let (page, window) = super::paging::window(page, per, total);
+    let rows: Vec<(String, String, Vec<String>)> = rows.drain(window).collect();
+    let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let mut versions: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut add = |name: String, repo: String, version: String| {
+        let v = versions.entry((name, repo)).or_default();
+        if !v.contains(&version) {
+            v.push(version);
+        }
+    };
+    for (name, repo, version) in catalog_named(app, &names, &ids)? {
+        add(name, repo, version);
+    }
+    for (name, repo, version) in cached_named(app, &names, &proxies)? {
+        add(name, repo, version);
+    }
+    for h in pinned {
+        if names.contains(&h.name) {
+            add(h.name, h.repo, h.version);
+        }
+    }
+    // A mirror's: from its listing, in how many dists, and where first.
+    let mut dists: HashMap<(String, String), (usize, String)> = HashMap::new();
+    for (name, _, found) in &rows {
+        for r in found {
+            let Some((x, i)) = lists.get(r).and_then(|x| Some((x, x.find(name)?))) else {
+                continue;
+            };
+            dists.insert(
+                (name.clone(), r.clone()),
+                (x.dists_of(i).len(), x.first_place(i).to_string()),
+            );
+            for f in x.files(i) {
+                add(name.clone(), r.clone(), f.version.to_string());
+            }
+        }
+    }
+    let titles: HashMap<String, String> = app
+        .engine
+        .formats()
+        .map(|f| (f.id().to_string(), f.title().to_string()))
+        .collect();
     let mut out = Vec::new();
     for (name, format, found) in rows {
         let f = app.engine.format(&format).ok();
+        let of = |r: &str| versions.get(&(name.clone(), r.to_string()));
         let newest = found
             .iter()
-            .flat_map(|(_, v)| v.iter())
+            .filter_map(|r| of(r))
+            .flatten()
             .filter(|v| !v.is_empty())
             .max_by(|x, y| f.map_or(x.cmp(y), |f| f.version_cmp(x, y)))
             .cloned()
             .unwrap_or_default();
-        let mut found: Vec<FoundIn> = found
+        // Its page in the first hosted repository that has it.
+        let href = found
+            .iter()
+            .find(|r| kind_of(r) == Kind::Hosted && !hidden.contains(*r))
+            .map(|r| pkg_href(r, &name))
+            .unwrap_or_default();
+        let found = shown_in(&format, &found)
             .into_iter()
-            .map(|(repo, versions)| {
-                let kind = kinds.get(repo.as_str()).copied().unwrap_or(Kind::Hosted);
+            .map(|(repo, kind)| {
                 let (n, dist) = dists
                     .get(&(name.clone(), repo.clone()))
                     .cloned()
                     .unwrap_or_default();
                 FoundIn {
                     href: match kind {
-                        Kind::Hosted => pkg_href(&repo, &name),
+                        "Hosted" => pkg_href(&repo, &name),
                         // Its Packages tab filtered by the name, in the
                         // first dist it is in.
-                        Kind::Mirror => mirror_list_href(&repo, &name, &dist),
+                        "Mirror" => mirror_list_href(&repo, &name, &dist),
                         _ => format!("/r/{}", crate::serving::percent_encode(&repo)),
                     },
-                    kind: kind_said(kind),
-                    versions: versions.len(),
+                    kind,
+                    versions: of(&repo).map_or(0, Vec::len),
                     dists: n,
                     repo,
                 }
             })
             .collect();
-        let href = found
-            .iter()
-            .find(|x| x.kind == "Hosted" && !hidden.contains(&x.repo))
-            .map(|x| x.href.clone())
-            .unwrap_or_default();
-        for (g, gf, members) in &groups {
-            if *gf == format && found.iter().any(|x| members.contains(&x.repo)) {
-                found.push(FoundIn {
-                    repo: g.clone(),
-                    href: format!("/r/{}", crate::serving::percent_encode(g)),
-                    kind: "Group",
-                    versions: 0,
-                    dists: 0,
-                });
-            }
-        }
-        // Only where the kind and the repository asked are, and the
-        // caller may be told of.
-        found.retain(|x| {
-            (a.kind.is_empty() || x.kind.eq_ignore_ascii_case(&a.kind))
-                && (a.repo.is_empty() || x.repo == a.repo)
-                && !hidden.contains(&x.repo)
-        });
-        if found.is_empty() {
-            continue;
-        }
         out.push(NameRow {
             format_title: titles
                 .get(&format)
@@ -504,25 +513,107 @@ fn name_rows(app: &App, c: &Caller, a: &SearchArgs) -> Result<SearchRows> {
             found,
         });
     }
-    let formats = out.iter().any(|r| r.format != out[0].format);
-    // The format a proxy is named for: the one asked, else the rows'
-    // one; none for rows of several, or none.
-    let format = match (a.format.as_str(), out.first()) {
-        ("", Some(r)) if !formats => r.format.clone(),
-        (f, _) => f.to_string(),
-    };
     Ok(SearchRows {
         asked: true,
         hint: install_through(app, c, &format, &groups)?,
         rows: out,
-        more,
+        total,
+        page,
         formats,
         preparing,
     })
 }
 
-/// A repository's name and the versions found there of a name.
-type Versions = (String, Vec<String>);
+/// `%q%` as SQLite's LIKE reads it, `\` escaping.
+fn holding(q: &str) -> String {
+    format!(
+        "%{}%",
+        q.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+/// What a search asks of the database: rows of three texts.
+type Rows3 = Vec<(String, String, String)>;
+
+/// Lane r (P12b): the names in the catalogs of the repositories of ids
+/// `ids` that hold `q` (any case), with where each is: (name, format,
+/// repository), by name.
+fn catalog_names(app: &App, q: &str, ids: &[i64]) -> Result<Rows3> {
+    three(
+        app,
+        "SELECT DISTINCT c.name, r.format, r.name
+         FROM catalog c JOIN repos r ON r.id = c.repo
+         WHERE c.name LIKE ?1 ESCAPE '\\'
+           AND c.repo IN (SELECT value FROM json_each(?2))
+         ORDER BY c.name, r.name",
+        holding(q),
+        ids,
+    )
+}
+
+/// The names of packages the proxies of ids `ids` keep files of that
+/// hold `q`, as [`catalog_names`].
+fn cached_names(app: &App, q: &str, ids: &[i64]) -> Result<Rows3> {
+    three(
+        app,
+        "SELECT DISTINCT c.name, r.format, r.name
+         FROM cache c JOIN repos r ON r.id = c.repo
+         WHERE c.kind = 'file' AND c.name != '' AND c.name LIKE ?1 ESCAPE '\\'
+           AND c.repo IN (SELECT value FROM json_each(?2))
+         ORDER BY c.name, r.name",
+        holding(q),
+        ids,
+    )
+}
+
+/// The versions of packages `names` in the catalogs of the
+/// repositories of ids `ids`: (name, repository, version).
+fn catalog_named(app: &App, names: &[String], ids: &[i64]) -> Result<Rows3> {
+    three(
+        app,
+        "SELECT c.name, r.name, c.version
+         FROM catalog c JOIN repos r ON r.id = c.repo
+         WHERE c.name IN (SELECT value FROM json_each(?1))
+           AND c.repo IN (SELECT value FROM json_each(?2))
+         ORDER BY c.name, r.name, c.path",
+        json!(names).to_string(),
+        ids,
+    )
+}
+
+/// The versions of packages `names` the proxies of ids `ids` keep files
+/// of, as [`catalog_named`].
+fn cached_named(app: &App, names: &[String], ids: &[i64]) -> Result<Rows3> {
+    three(
+        app,
+        "SELECT c.name, r.name, c.version
+         FROM cache c JOIN repos r ON r.id = c.repo
+         WHERE c.kind = 'file' AND c.name IN (SELECT value FROM json_each(?1))
+           AND c.repo IN (SELECT value FROM json_each(?2))
+         GROUP BY c.repo, c.name, c.version
+         ORDER BY c.name, r.name",
+        json!(names).to_string(),
+        ids,
+    )
+}
+
+/// The rows of three texts query `sql` answers to `first` and the ids
+/// `ids` (as JSON).
+fn three(app: &App, sql: &str, first: String, ids: &[i64]) -> Result<Rows3> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = json!(ids).to_string();
+    Ok(app.engine.db().read(|c| {
+        let mut st = c.prepare_cached(sql)?;
+        st.query_map(rusqlite::params![first, ids], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })?)
+}
 
 /// A kind as the rows say it.
 fn kind_said(k: Kind) -> &'static str {
@@ -770,8 +861,8 @@ pub(crate) async fn search_rows(
     let c = v.caller.clone();
     let a2 = a.clone();
     match api::blocking(&app, move |app| name_rows(app, &c, &a2)).await {
-        Ok(mut r) => {
-            let pager = paged_rows(&mut r, &a);
+        Ok(r) => {
+            let pager = paged_rows(&r, &a);
             render(&SearchRowsPart { r, pager })
         }
         Err(e) => v.part_err(e),
@@ -1027,8 +1118,8 @@ mod tests {
             per: "50".into(),
             ..SearchArgs::default()
         };
-        let mut rows = name_rows(&app, &admin, &a).unwrap();
-        let pager = paged_rows(&mut rows, &a);
+        let rows = name_rows(&app, &admin, &a).unwrap();
+        let pager = paged_rows(&rows, &a);
         let names: Vec<&str> = rows.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!((names.len(), names[0]), (20, "hello100"));
         assert_eq!(pager.count, "101–120 of 120");
@@ -1036,5 +1127,59 @@ mod tests {
             a.href(|a| a.kind = "hosted".into()),
             "/search?q=hello&kind=hosted&per=50"
         );
+    }
+
+    /// Lane r (P12b): every name that matches is counted and paged, not
+    /// those of the first rows read: 2,100 names of three versions each
+    /// (6,300 rows), the last page with each name's versions read.
+    #[test]
+    fn console_search_pages_every_name() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        app.engine
+            .db()
+            .write(|tx| {
+                for i in 0..2100 {
+                    for v in ["1.0.0", "1.1.0", "2.0.0"] {
+                        tx.execute(
+                            "INSERT INTO catalog (repo, path, name, version, extra, size)
+                             VALUES (?1, ?2, ?3, ?4, '', 4)",
+                            rusqlite::params![
+                                r.id,
+                                format!("f/{i}/{v}"),
+                                format!("hello{i:04}"),
+                                v
+                            ],
+                        )?;
+                    }
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let a = SearchArgs {
+            q: "hello".into(),
+            page: "21".into(),
+            ..SearchArgs::default()
+        };
+        let rows = name_rows(&app, &admin, &a).unwrap();
+        assert_eq!(paged_rows(&rows, &a).count, "2,001–2,100 of 2,100");
+        let first = &rows.rows[0];
+        assert_eq!((first.name.as_str(), rows.rows.len()), ("hello2000", 100));
+        assert_eq!(
+            (first.newest.as_str(), first.found[0].versions),
+            ("2.0.0", 3)
+        );
+        assert_eq!(first.href, "/r/acme/p/hello2000");
     }
 }
