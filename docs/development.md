@@ -218,31 +218,39 @@ Both run in CI; a warning fails it. rustfmt runs with its defaults (no
 (a newer push cancels the run before it), with the toolchain pinned in
 it and in `.github/actions/build`:
 
-- `check`: formatting, clippy with `-D warnings` and `--locked`.
-- `msrv`: `cargo check` of every target with the `rust-version`
-  toolchain.
+- `check`: formatting, clippy with `-D warnings` and `--locked`; the
+  client alone (`-p pkgpod --no-default-features`) through clippy and
+  its unit tests.
+- `msrv`: `cargo check` of every target, and of the client alone, with
+  the `rust-version` toolchain.
 - `deny`: `cargo deny check` (advisories, licences, bans, sources), as
   `deny.toml` says; an advisory ignored there says why.
 - `e2e`: the host tools, the client images, and `cargo test --workspace
   --locked` with `PKGPOD_REQUIRE_TOOLS=1` and `PKGPOD_E2E=1`.
 - `debian`: the source package and, from it and without network, the
   binary packages for amd64 and arm64 (cross), through
-  `.github/actions/build`; lintian (`--fail-on error`); the install test
-  (`debian/tests/install-check`) in Debian bookworm and trixie and
-  Ubuntu jammy and noble containers, and arm64 under emulation. The
-  packages are kept as the run's artifact for 7 days.
+  `.github/actions/build`, which checks that the server's binary has
+  `serve` and the client's neither `serve` nor `admin`; lintian
+  (`--fail-on error`); the install test (`debian/tests/install-check`)
+  in Debian bookworm and trixie and Ubuntu jammy and noble containers,
+  and arm64 under emulation. The packages are kept as the run's
+  artifact for 7 days.
 
 `.github/workflows/release.yml`, on tags `v*`: all of `ci.yml` (it is
 called, with the packages built as the tag's version), then a release
 with the packages it tested: the `.deb` files, the source package, the
 bare binaries (`pkgpod_<version>_linux_x86_64`,
-`pkgpod_<version>_linux_aarch64`), `THIRD-PARTY-NOTICES` and
+`pkgpod_<version>_linux_aarch64`, and the client alone
+`pkgpod-cli_<version>_linux_x86_64`, `pkgpod-cli_<version>_linux_aarch64`),
+`THIRD-PARTY-NOTICES` and
 `checksums.txt`, each with a build provenance attestation
 (`actions/attest-build-provenance`, before the release is made). Of
 its jobs, only the one that makes the release may write to the
 repository or ask for an OIDC token (which signs the attestations).
 `.github/workflows/publish.yml` calls `ci.yml` the same way before it
-uploads master's packages. Dependabot
+uploads master's packages, each binary in its own request (a CDN in
+front may refuse one over 100 MB), the `master/latest` link moved with
+the last. Dependabot
 (`.github/dependabot.yml`) proposes new versions of the crates and the
 actions.
 
@@ -258,9 +266,11 @@ binary, for every Debian and Ubuntu release.
   is dropped); Debian's has `~` for `-`. The same input gives the same
   bytes.
 - `debian/rules` builds `cargo build --release --locked -p pkgpod` for
-  `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`, with
-  `cargo zigbuild` when it and zig are there (required for arm64), and
-  offline from `vendor/` when the source package has it. It needs the
+  `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`, and the
+  client alone (`--no-default-features`, into `target/client`) for both,
+  installed in `/usr/lib/pkgpod/cli/`: with `cargo zigbuild` and zig,
+  which every package needs (one client is a cross build), and offline
+  from `vendor/` when the source package has it. It needs the
   Rust toolchain from rustup with the musl targets on `PATH` (Debian's
   rustc has no musl standard library). The test suite is not run in the
   package build (it needs dpkg-deb, gpg, rsync and apt): CI runs it.
@@ -274,7 +284,8 @@ binary, for every Debian and Ubuntu release.
   configuration installed in `/etc/pkgpod/` (mode 0640).
 - `debian/pkgpod.lintian-overrides` lists the tags overridden, each with
   why: the static binary, the libyaml messages of the YAML parser, the
-  configuration's mode, and those of a package not in the archive (no
+  clients (static, one of another architecture), the configuration's
+  mode, and those of a package not in the archive (no
   bug closed, no manual page: `pkgpod --help` documents every command);
   `debian/source/lintian-overrides` those of the source package (the
   console templates' long lines). A new lintian finding is fixed, or
@@ -283,7 +294,8 @@ binary, for every Debian and Ubuntu release.
   the console ships (`crates/server/assets/htmx.min.js`).
 - `debian/tests/install-check` installs the package in a fresh system,
   checks what postinst made, runs the server as its user, makes a
-  repository with the CLI and installs a package from it with apt. It
+  repository with the CLI and installs a package from it with apt, then
+  installs the client from `/cli/install.sh` and runs it. It
   runs as an autopkgtest, or in a container:
 
   ```sh

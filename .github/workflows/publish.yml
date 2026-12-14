@@ -50,12 +50,14 @@ jobs:
         id: at
         run: echo "dir=master/${GITHUB_SHA::7}/" >> "$GITHUB_OUTPUT"
       # The action in this repository: the pkgpod command from the server,
-      # the job's OIDC token, an upload. Three uploads into one directory,
+      # the job's OIDC token, an upload. Five uploads into one directory,
       # since a CDN in front may limit a request (100 MB at Cloudflare's
-      # free plan) and all of it is about 120 MB: the packages with the
-      # notices and checksums (about 31 MB), then each binary (48 and
-      # 41 MB). The link moves with the last, so master/latest names only
-      # a directory with every file in it.
+      # free plan) and all of it is more than that: the packages with the
+      # notices and checksums (31 MB before each package carried the two
+      # clients; with them about 45 MB), then each server binary (48 and
+      # 41 MB), then each client binary (about 12 MB). The link moves with
+      # the last, so master/latest names only a directory with every file
+      # in it.
       - uses: ./
         with:
           url: ${{ vars.PKGPOD_URL }}
@@ -73,6 +75,18 @@ jobs:
           url: ${{ vars.PKGPOD_URL }}
           repository: ${{ vars.PKGPOD_REPO }}
           files: dist/pkgpod_0.0.0-ci_linux_aarch64
+          path: ${{ steps.at.outputs.dir }}
+      - uses: ./
+        with:
+          url: ${{ vars.PKGPOD_URL }}
+          repository: ${{ vars.PKGPOD_REPO }}
+          files: dist/pkgpod-cli_0.0.0-ci_linux_x86_64
+          path: ${{ steps.at.outputs.dir }}
+      - uses: ./
+        with:
+          url: ${{ vars.PKGPOD_URL }}
+          repository: ${{ vars.PKGPOD_REPO }}
+          files: dist/pkgpod-cli_0.0.0-ci_linux_aarch64
           path: ${{ steps.at.outputs.dir }}
           link: master/latest
       - name: Summary

@@ -15,6 +15,10 @@ One package per architecture (amd64, arm64) for every Debian and Ubuntu
 release: the binary is static. It installs:
 
 - `/usr/bin/pkgpod`
+- `/usr/lib/pkgpod/cli/pkgpod-linux-x86_64` and `pkgpod-linux-aarch64`:
+  the client alone (no `serve`, no `admin`), static, for both
+  architectures whatever the package's; the server hands them out at
+  `/cli/` (`cli_dir`)
 - `/etc/pkgpod/pkgpod.toml`, mode 0640, group `pkgpod` (it may name TLS
   key files)
 - the systemd unit `pkgpod.service`
@@ -47,19 +51,25 @@ start it on install and restart it when the package is upgraded.
 ### The bare binary
 
 A release also has the static binaries (`pkgpod_<version>_linux_x86_64`,
-`pkgpod_<version>_linux_aarch64`), `THIRD-PARTY-NOTICES` (the licences
-of the crates they link, which go with a copy of the binary) and
-`checksums.txt`. Set up what the package would:
+`pkgpod_<version>_linux_aarch64`), the client alone for each
+(`pkgpod-cli_<version>_linux_x86_64`, `pkgpod-cli_<version>_linux_aarch64`),
+`THIRD-PARTY-NOTICES` (the licences of the crates they link, which go
+with a copy of the binary) and `checksums.txt`. Set up what the package
+would:
 
 ```sh
 install -m 0755 pkgpod_<version>_linux_x86_64 /usr/local/bin/pkgpod
+install -D -m 0755 pkgpod-cli_<version>_linux_x86_64 /usr/lib/pkgpod/cli/pkgpod-linux-x86_64
+install -D -m 0755 pkgpod-cli_<version>_linux_aarch64 /usr/lib/pkgpod/cli/pkgpod-linux-aarch64
 adduser --system --group --home /var/lib/pkgpod --no-create-home pkgpod
 install -d -o pkgpod -g pkgpod -m 0750 /var/lib/pkgpod
 install -D -m 0640 -g pkgpod debian/pkgpod.toml /etc/pkgpod/pkgpod.toml
 ```
 
 and a unit like `debian/pkgpod.service`, with `ExecStart` naming
-`/usr/local/bin/pkgpod`.
+`/usr/local/bin/pkgpod`. The clients may be elsewhere, named by
+`cli_dir` in the configuration; without them, `/cli/` hands out the
+server's own binary for its own platform alone.
 
 ### Checking a download
 
@@ -2755,11 +2765,17 @@ unit.
 
 With the bare binary, put the new one beside the old under a temporary
 name and rename it over the old (a rename is atomic: the path always
-holds a whole binary), then restart:
+holds a whole binary), then restart. Copy the client builds of the same
+version the same way, or `/cli/` goes on handing out the old ones (it
+reads them as they are asked for, and says their new SHA-256 at once):
 
 ```sh
 install -m 0755 pkgpod_<version>_linux_x86_64 /usr/local/bin/.pkgpod.new
 mv /usr/local/bin/.pkgpod.new /usr/local/bin/pkgpod
+for a in x86_64 aarch64; do
+  install -m 0755 pkgpod-cli_<version>_linux_$a /usr/lib/pkgpod/cli/.new
+  mv /usr/lib/pkgpod/cli/.new /usr/lib/pkgpod/cli/pkgpod-linux-$a
+done
 systemctl restart pkgpod
 ```
 

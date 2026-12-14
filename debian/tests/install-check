@@ -5,13 +5,18 @@
 # -v debian/tests:/t debian:trixie sh /t/install-check), or uses the
 # installed one (autopkgtest), checks what postinst set up, runs the
 # server as its service user, makes a repository with the CLI, uploads a
-# package and installs it with apt from the serving listener.
+# package and installs it with apt from the serving listener, and
+# installs the client alone the server hands out at /cli/.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 fail() { echo "FAIL: $*" >&2; [ -f /tmp/server.log ] && cat /tmp/server.log >&2; exit 1; }
 
 arch=$(dpkg --print-architecture)
 apt-get update -qq
+# For /cli/install.sh below, while the distribution's sources are
+# there: the apt-get update of the test repository can drop their
+# lists.
+apt-get install -y -qq curl >/dev/null
 if ls /dist/pkgpod_*_"$arch".deb >/dev/null 2>&1; then
     apt-get install -y -qq /dist/pkgpod_*_"$arch".deb >/dev/null
 fi
@@ -21,6 +26,9 @@ getent passwd pkgpod >/dev/null || fail "no pkgpod user"
 [ "$(stat -c '%U:%G %a' /var/lib/pkgpod)" = "pkgpod:pkgpod 750" ] || fail "data dir: $(stat -c '%U:%G %a' /var/lib/pkgpod)"
 [ "$(stat -c '%G %a' /etc/pkgpod/pkgpod.toml)" = "pkgpod 640" ] || fail "config: $(stat -c '%G %a' /etc/pkgpod/pkgpod.toml)"
 pkgpod --version
+for p in linux-x86_64 linux-aarch64; do
+    [ -x "/usr/lib/pkgpod/cli/pkgpod-$p" ] || fail "no client build for $p"
+done
 
 # setpriv execs the server itself, so $! is the server.
 setpriv --reuid=pkgpod --regid=pkgpod --init-groups pkgpod serve >/tmp/server.log 2>&1 &
@@ -52,5 +60,16 @@ echo 'deb [trusted=yes] http://127.0.0.1:8080/t stable main' >/etc/apt/sources.l
 apt-get update -qq -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/etc/apt/sources.list.d
 apt-get install -y -qq hello-pkgpod >/dev/null
 [ -f /usr/share/hello-pkgpod/marker ] || fail "not installed"
+
+# The client alone, as /cli/install.sh installs it on this machine: the
+# package's build for its platform, which runs, has no serve or admin,
+# and talks to the server.
+curl -fsSL http://127.0.0.1:8090/cli/install.sh | PKGPOD_BIN=/tmp/cli sh
+cmp /tmp/cli/pkgpod "/usr/lib/pkgpod/cli/pkgpod-linux-$(uname -m)" || fail "/cli/ did not hand out the package's client"
+/tmp/cli/pkgpod --version
+if /tmp/cli/pkgpod --help | grep -qE '^ +(serve|admin)( |$)'; then
+    fail "the client has serve or admin"
+fi
+/tmp/cli/pkgpod search hello | grep -q 'hello-pkgpod' || fail "the client did not find it"
 kill "$server"
 echo "install-check: ok"

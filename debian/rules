@@ -6,7 +6,10 @@
 # --preserve-envvar PATH) and cargo-zigbuild when it is there (required
 # for cross builds: dpkg-buildpackage -a arm64). The vendor/ directory of
 # the source package (orig-vendor component) is used when present, so
-# the build needs no network.
+# the build needs no network. Each package also carries the client alone
+# (built without the server) for x86_64 and aarch64, which /cli/ hands
+# out: one of them is always a cross build, so cargo-zigbuild and zig
+# are needed for every package.
 
 include /usr/share/dpkg/architecture.mk
 
@@ -23,6 +26,10 @@ VENDORED := --offline --config 'source.crates-io.replace-with="vendored"' \
 	--config 'source.vendored.directory="vendor"'
 endif
 OUT := target/$(RUST_TARGET)/release
+# The clients: a target directory of their own, as their binary has the
+# server's name.
+CLIENT_TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+CLIENT_DIR := target/client
 
 %:
 	dh $@
@@ -32,9 +39,19 @@ override_dh_auto_configure:
 # dpkg-buildflags are for the host's gcc (-flto=auto ...); the C parts of
 # crates are built by zig cc (or musl-gcc) with their own flags.
 override_dh_auto_build:
+ifneq ($(CARGO_BUILD),zigbuild)
+	@echo "debian/rules: the client for both x86_64 and aarch64 needs cargo-zigbuild and zig" >&2
+	@exit 1
+endif
 	env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
 	cargo $(CARGO_BUILD) --release --locked $(VENDORED) \
 		--target $(RUST_TARGET) -p pkgpod
+	set -e; for t in $(CLIENT_TARGETS); do \
+		env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
+		cargo $(CARGO_BUILD) --release --locked $(VENDORED) \
+			--target $$t -p pkgpod --no-default-features \
+			--target-dir $(CLIENT_DIR); \
+	done
 	sh debian/third-party-notices.sh $(RUST_TARGET) $(VENDORED) \
 		>$(OUT)/THIRD-PARTY-NOTICES
 
@@ -43,12 +60,16 @@ override_dh_auto_test:
 
 override_dh_auto_install:
 	install -D -m 0755 $(OUT)/pkgpod debian/pkgpod/usr/bin/pkgpod
+	install -D -m 0755 $(CLIENT_DIR)/x86_64-unknown-linux-musl/release/pkgpod \
+		debian/pkgpod/usr/lib/pkgpod/cli/pkgpod-linux-x86_64
+	install -D -m 0755 $(CLIENT_DIR)/aarch64-unknown-linux-musl/release/pkgpod \
+		debian/pkgpod/usr/lib/pkgpod/cli/pkgpod-linux-aarch64
 	install -D -m 0644 $(OUT)/THIRD-PARTY-NOTICES \
 		debian/pkgpod/usr/share/doc/pkgpod/THIRD-PARTY-NOTICES
 	install -D -m 0640 debian/pkgpod.toml debian/pkgpod/etc/pkgpod/pkgpod.toml
 
 override_dh_auto_clean:
-	rm -rf target/$(RUST_TARGET)
+	rm -rf target/$(RUST_TARGET) $(CLIENT_DIR)/$(RUST_TARGET)
 
 # dh_clean deletes *.orig files everywhere: the vendored crates'
 # Cargo.toml.orig are checksummed.
@@ -60,5 +81,6 @@ override_dh_fixperms:
 	chmod 0640 debian/pkgpod/etc/pkgpod/pkgpod.toml
 
 # Static and stripped by cargo (profile.release): nothing to strip, no
-# shared libraries (and no cross binutils needed for arm64).
+# shared libraries (and no cross binutils needed for arm64, nor for the
+# client of the other architecture).
 override_dh_strip override_dh_dwz override_dh_shlibdeps override_dh_makeshlibs:

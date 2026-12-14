@@ -42,6 +42,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The client alone (built without the server, as /cli/ hands it
+      # out): it builds without warnings and its own tests pass.
+      - run: cargo clippy -p pkgpod --no-default-features --bins --locked -- -D warnings
+      - run: cargo test -p pkgpod --no-default-features --bins --locked
 
   # The oldest Rust that builds it: Cargo.toml's rust-version.
   msrv:
@@ -54,6 +58,7 @@ jobs:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
+      - run: cargo check -p pkgpod --no-default-features --locked
 
   # Advisories, licences, bans and sources of the dependencies (deny.toml).
   deny:
@@ -133,7 +138,8 @@ jobs:
         with:
           platforms: arm64
       # The package in fresh containers: the server as its service user, a
-      # repository made and filled with the CLI, apt-get install from it.
+      # repository made and filled with the CLI, apt-get install from it,
+      # the client alone installed from the server's /cli/.
       - name: Install test
         run: |
           set -eu

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Builds the Debian source package and, from it and without network, the
 # static (musl) binary packages for amd64 and arm64, into dist/: the .deb
-# files, the source package, the bare binaries, THIRD-PARTY-NOTICES (the
-# licences of the crates they link) and checksums.txt.
+# files, the source package, the bare binaries (the server's, and the
+# client alone that the packages carry and /cli/ hands out),
+# THIRD-PARTY-NOTICES (the licences of the crates they link) and
+# checksums.txt.
 name: build
 description: build pkgpod release artifacts
 inputs:
@@ -49,9 +51,22 @@ runs:
         mv build/*.deb dist/
         for t in x86_64 aarch64; do
           cp "build/src/target/$t-unknown-linux-musl/release/pkgpod" "dist/pkgpod_${v}_linux_$t"
+          cp "build/src/target/client/$t-unknown-linux-musl/release/pkgpod" "dist/pkgpod-cli_${v}_linux_$t"
         done
+        # Each file is what it says (the x86_64 ones run here; the
+        # install test runs the aarch64 client under emulation): the
+        # server's has serve, the client's neither serve nor admin.
+        server="dist/pkgpod_${v}_linux_x86_64"; client="dist/pkgpod-cli_${v}_linux_x86_64"
+        "$client" --version
+        "$server" --help | grep -qE '^ +serve( |$)' || { echo "$server: no serve" >&2; exit 1; }
+        if "$client" --help | grep -qE '^ +(serve|admin)( |$)'; then
+          echo "$client: has serve or admin" >&2
+          exit 1
+        fi
+        ls -l dist/*.deb dist/pkgpod_"${v}"_linux_* dist/pkgpod-cli_"${v}"_linux_*
         # One file for both binaries, which link the same crates (cmp fails
-        # the build when they stop doing so, and the diff says how).
+        # the build when they stop doing so, and the diff says how); the
+        # clients link some of those crates.
         n=release/THIRD-PARTY-NOTICES
         a="build/src/target/x86_64-unknown-linux-musl/$n"
         b="build/src/target/aarch64-unknown-linux-musl/$n"

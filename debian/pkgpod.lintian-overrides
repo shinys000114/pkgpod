@@ -4,6 +4,11 @@ pkgpod: statically-linked-binary [usr/bin/pkgpod]
 # yaml-rust2 (Helm, RubyGems, Pub metadata) is a Rust parser ported from
 # libyaml and keeps its messages; there is no C library to link instead.
 pkgpod: embedded-library libyaml [usr/bin/pkgpod]
+# The client alone, for x86_64 and aarch64 whatever the package's
+# architecture: files the server hands out at /cli/ to the machines
+# that talk to it, static for the same reason as the server's binary.
+pkgpod: statically-linked-binary [usr/lib/pkgpod/cli/pkgpod-linux-*]
+pkgpod: binary-from-other-architecture [usr/lib/pkgpod/cli/pkgpod-linux-*]
 # It may name TLS key files: not for everyone.
 pkgpod: non-standard-file-perm 0640 != 0644 [etc/pkgpod/pkgpod.toml]
 # Not in the Debian archive; `pkgpod --help` documents every command.
