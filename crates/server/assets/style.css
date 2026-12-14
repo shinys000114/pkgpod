@@ -1711,3 +1711,13 @@ progress.usebar.bad { accent-color: var(--bad); }
   .checked li { grid-template-columns: 22px 1fr; }
   .checked li span:last-child { grid-column: 2; }
 }
+/* == lane l (P12a): lists in pages, the audit log, charts == */
+.pager { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.pager .grow { flex: 1; }
+.pager .count { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+.pager a.btn[aria-current] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: 600; }
+.pager .gap { color: var(--faint); }
+.pager.pg-top { margin: 0 0 10px; }
+.pager .pg-per { font-size: 14px; display: inline-flex; gap: 6px; align-items: center; }
+.pager .pg-per select { height: 30px; width: auto; }
+.pager form.pg-per.js button { display: none; }

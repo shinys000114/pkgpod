@@ -87,6 +87,8 @@ mod syncs;
 mod tree;
 mod usage;
 mod versions;
+// Lane l (P12a): lists in pages, the audit log, charts.
+mod paging;
 
 pub(crate) use account::*;
 pub(crate) use activity_page::*;

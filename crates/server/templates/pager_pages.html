@@ -1,0 +1,9 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): under a list in pages (Pager `pager`): Previous, the
+   page numbers, Next. A part's links load the part in its place and put
+   the page's address in the address bar. #}
+{% if pager.pages > 1 %}<nav class="pager pg-pages" aria-label="Pages">
+  {% if let Some(l) = pager.prev %}<a class="btn small" rel="prev" href="{{ l.href }}"{% if !l.part.is_empty() %} hx-get="{{ l.part }}" hx-target="{{ pager.target }}" hx-swap="{{ pager.swap }}" hx-push-url="{{ l.href }}"{% endif %}>← {{ l.label }}</a>{% else %}<button class="btn small" type="button" disabled>← Previous</button>{% endif %}
+  {% for x in pager.links %}{% if let Some(l) = x %}<a class="btn small" href="{{ l.href }}"{% if !l.part.is_empty() %} hx-get="{{ l.part }}" hx-target="{{ pager.target }}" hx-swap="{{ pager.swap }}" hx-push-url="{{ l.href }}"{% endif %}{% if l.on %} aria-current="page"{% endif %}>{{ l.label }}</a>{% else %}<span class="gap" aria-hidden="true">…</span>{% endif %}{% endfor %}
+  {% if let Some(l) = pager.next %}<a class="btn small" rel="next" href="{{ l.href }}"{% if !l.part.is_empty() %} hx-get="{{ l.part }}" hx-target="{{ pager.target }}" hx-swap="{{ pager.swap }}" hx-push-url="{{ l.href }}"{% endif %}>{{ l.label }} →</a>{% else %}<button class="btn small" type="button" disabled>Next →</button>{% endif %}
+</nav>{% endif %}

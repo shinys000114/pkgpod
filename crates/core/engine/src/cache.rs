@@ -588,6 +588,59 @@ impl Engine {
         })?)
     }
 
+    /// Lane l (P12a): page `page` (from 1; past the last, the last) of
+    /// `per` of the packages repository `repo` keeps files of: a package
+    /// by its name, a file of none by its path, the most recently used
+    /// first; of the files whose name or path holds `q` (ASCII letters
+    /// in either case; all where empty). Returns those files of the
+    /// page's packages, the newest use first, how many packages there
+    /// are in all, and the page read; counted and read in one snapshot.
+    pub fn cache_page(
+        &self,
+        repo: &str,
+        q: &str,
+        page: usize,
+        per: usize,
+    ) -> Result<(Vec<CacheRow>, usize, usize)> {
+        self.flush_used()?;
+        let id = self.repo_id(repo)?;
+        let q = q.trim().to_ascii_lowercase();
+        let per = per.max(1);
+        // A file's package, or itself.
+        const KEY: &str = "CASE name WHEN '' THEN path ELSE name END";
+        const WHERE: &str = "repo = ?1 AND kind = 'file'
+            AND (?2 = '' OR instr(lower(name), ?2) > 0 OR instr(lower(path), ?2) > 0)";
+        Ok(self.db().read(|c| {
+            let tx = c.unchecked_transaction()?;
+            let total: i64 = tx.query_row(
+                &format!("SELECT COUNT(DISTINCT {KEY}) FROM cache WHERE {WHERE}"),
+                params![id, q],
+                |r| r.get(0),
+            )?;
+            let total = total.max(0) as usize;
+            let page = page.clamp(1, total.div_ceil(per).max(1));
+            let mut st = tx.prepare(&format!(
+                "SELECT {KEY} AS k FROM cache WHERE {WHERE}
+                 GROUP BY k ORDER BY MAX(used) DESC, k LIMIT ?3 OFFSET ?4"
+            ))?;
+            let keys = st
+                .query_map(params![id, q, per as i64, ((page - 1) * per) as i64], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let keys = serde_json::json!(keys).to_string();
+            let mut st = tx.prepare(&format!(
+                "SELECT {COLS} FROM cache WHERE {WHERE}
+                   AND {KEY} IN (SELECT value FROM json_each(?3))
+                 ORDER BY used DESC, path"
+            ))?;
+            let rows = st
+                .query_map(params![id, q, keys], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, rusqlite::Error>((rows, total, page))
+        })?)
+    }
+
     /// Pins or unpins files, with the other files of their package
     /// version (a Go module's .info and .mod with its .zip); returns how
     /// many there were.

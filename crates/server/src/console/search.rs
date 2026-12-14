@@ -11,8 +11,8 @@
 use super::*;
 
 /// The most rows a search reads, of the catalog and of the proxies'
-/// caches each.
-const LIMIT: usize = 500;
+/// caches each (lane l, P12a: the names found are shown in pages).
+const LIMIT: usize = 2000;
 
 /// What a search asks: words, its filters (empty: any), and `in=files`
 /// for which packages hold a file of that path.
@@ -28,6 +28,12 @@ pub(crate) struct SearchArgs {
     pub(crate) repo: String,
     #[serde(default, rename = "in")]
     pub(crate) within: String,
+    /// Lane l (P12a): the page of names shown (from 1) and its size, as
+    /// text.
+    #[serde(default)]
+    pub(crate) page: String,
+    #[serde(default)]
+    pub(crate) per: String,
 }
 
 impl SearchArgs {
@@ -35,10 +41,16 @@ impl SearchArgs {
         self.within == "files"
     }
 
-    /// This search's address with `change` made to it.
+    /// This search's address with `change` made to it, at its first
+    /// page (lane l, P12a), of the page size asked.
     fn href(&self, change: impl FnOnce(&mut SearchArgs)) -> String {
         let mut a = self.clone();
         change(&mut a);
+        let (_, per) = super::paging::asked("", &a.per);
+        let per = match per {
+            super::paging::SIZE => String::new(),
+            n => n.to_string(),
+        };
         let mut parts = Vec::new();
         for (k, v) in [
             ("q", &a.q),
@@ -46,6 +58,7 @@ impl SearchArgs {
             ("kind", &a.kind),
             ("repo", &a.repo),
             ("in", &a.within),
+            ("per", &per),
         ] {
             if !v.is_empty() {
                 let v = crate::serving::percent_encode(v).replace('+', "%2B");
@@ -123,12 +136,45 @@ pub(crate) struct SearchPage {
     pub(crate) limit: usize,
     /// The filters set, kept by the page's own box.
     pub(crate) keep: Vec<(&'static str, String)>,
+    /// Lane l (P12a): the names' place in their pages.
+    pub(crate) pager: super::paging::Pager,
 }
 
 #[derive(Template)]
 #[template(path = "search_rows.html")]
 pub(crate) struct SearchRowsPart {
     pub(crate) r: SearchRows,
+    pub(crate) pager: super::paging::Pager,
+}
+
+/// Lane l (P12a): the page of names `a` asks of those of `r` (the rest
+/// left out), and the pager of the page `/search`.
+fn paged_rows(r: &mut SearchRows, a: &SearchArgs) -> super::paging::Pager {
+    let (page, per) = super::paging::asked(&a.page, &a.per);
+    let total = r.rows.len();
+    let (page, shown) = super::paging::window(page, per, total);
+    r.rows = std::mem::take(&mut r.rows)
+        .into_iter()
+        .skip(shown.start)
+        .take(shown.len())
+        .collect();
+    super::paging::Paged {
+        total,
+        page,
+        per,
+        page_base: "/search",
+        part_base: "",
+        params: vec![
+            ("q", a.q.trim().to_string()),
+            ("format", a.format.clone()),
+            ("kind", a.kind.clone()),
+            ("repo", a.repo.clone()),
+        ],
+        id: "search",
+        target: "",
+        swap: "",
+    }
+    .pager()
 }
 
 pub(crate) async fn search_page(
@@ -182,7 +228,9 @@ async fn search_of(app: Arc<App>, v: &Viewer, s: Shell, a: SearchArgs) -> Result
         .await?;
     }
     let set = !a.format.is_empty() || !a.kind.is_empty() || !a.repo.is_empty();
+    let pager = paged_rows(&mut r, &a);
     Ok(render(&SearchPage {
+        pager,
         s,
         toggle: a.href(|x| {
             x.within = if x.files() { "" } else { "files" }.into();
@@ -720,8 +768,12 @@ pub(crate) async fn search_rows(
         };
     }
     let c = v.caller.clone();
-    match api::blocking(&app, move |app| name_rows(app, &c, &a)).await {
-        Ok(r) => render(&SearchRowsPart { r }),
+    let a2 = a.clone();
+    match api::blocking(&app, move |app| name_rows(app, &c, &a2)).await {
+        Ok(mut r) => {
+            let pager = paged_rows(&mut r, &a);
+            render(&SearchRowsPart { r, pager })
+        }
         Err(e) => v.part_err(e),
     }
 }
@@ -938,5 +990,51 @@ mod tests {
         ] {
             assert_eq!(sha256_asked(not), None, "{not}");
         }
+    }
+    /// Lane l (P12a): the names found come in pages, the size asked kept
+    /// by a filter's address, the page not.
+    #[test]
+    fn console_search_pages_the_names_found() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        app.engine
+            .db()
+            .write(|tx| {
+                for i in 0..120 {
+                    tx.execute(
+                        "INSERT INTO catalog (repo, path, name, version, extra, size)
+                         VALUES (?1, ?2, ?3, '1.0.0', '', 4)",
+                        rusqlite::params![r.id, format!("f/{i}"), format!("hello{i:03}")],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let a = SearchArgs {
+            q: "hello".into(),
+            page: "3".into(),
+            per: "50".into(),
+            ..SearchArgs::default()
+        };
+        let mut rows = name_rows(&app, &admin, &a).unwrap();
+        let pager = paged_rows(&mut rows, &a);
+        let names: Vec<&str> = rows.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!((names.len(), names[0]), (20, "hello100"));
+        assert_eq!(pager.count, "101–120 of 120");
+        assert_eq!(
+            a.href(|a| a.kind = "hosted".into()),
+            "/search?q=hello&kind=hosted&per=50"
+        );
     }
 }

@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): above a list in pages (Pager `pager`): which rows of
+   how many, and the page size. A part's size menu loads the part with
+   its filter's values (the form `ID-f`, which takes the menu along); a
+   whole page's sends its own form. #}
+<div class="pager pg-top">
+  <span class="count" aria-live="polite">{{ pager.count }}</span>
+  <span class="grow"></span>
+  {% if pager.part.is_empty() %}<form class="pg-per" method="get" action="{{ pager.action }}" data-pg-auto>{% for (k, v) in pager.keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<label class="kind">Per page <select class="filter" name="per" id="{{ pager.id }}-per">{% for (n, on) in pager.sizes %}<option{% if *on %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label> <button class="btn small" type="submit">Show</button></form>
+  {% else %}<label class="kind pg-per">Per page <select class="filter" name="per" id="{{ pager.id }}-per" form="{{ pager.id }}-f" hx-get="{{ pager.part }}" hx-include="#{{ pager.id }}-f" hx-target="{{ pager.target }}" hx-swap="{{ pager.swap }}">{% for (n, on) in pager.sizes %}<option{% if *on %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>{% endif %}
+</div>

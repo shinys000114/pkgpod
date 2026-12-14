@@ -156,6 +156,20 @@ pub(crate) struct TabQ {
     pub(crate) q: String,
     #[serde(default)]
     pub(crate) dist: String,
+    /// Lane l (P12a): the rest of the Packages and Cache tabs' filters,
+    /// and the page they show (from 1) and its size.
+    #[serde(default)]
+    pub(crate) component: String,
+    #[serde(default)]
+    pub(crate) arch: String,
+    #[serde(default)]
+    pub(crate) at: String,
+    #[serde(default)]
+    pub(crate) place: String,
+    #[serde(default)]
+    pub(crate) page: String,
+    #[serde(default)]
+    pub(crate) per: String,
 }
 
 /// Whether a viewer who has not logged in may load `part`, a part of
@@ -262,15 +276,25 @@ async fn repo_page_of(
     if let (true, Ok(n)) = (active_id == "versions", q.v.parse::<i64>()) {
         active_part.push_str(&format!("?v={n}"));
     }
-    // The Packages tab filtered as asked.
-    if active_id == "packages" {
+    // The Packages tab filtered as asked (lane l, P12a: and a proxy's,
+    // at the page asked).
+    if active_id == "packages" || active_id == "cache" {
         let enc = |v: &str| crate::serving::percent_encode(v).replace('+', "%2B");
-        let asked = [("q", &q.q), ("dist", &q.dist)]
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, v)| format!("{k}={}", enc(v)))
-            .collect::<Vec<_>>()
-            .join("&");
+        let asked = [
+            ("q", &q.q),
+            ("dist", &q.dist),
+            ("component", &q.component),
+            ("arch", &q.arch),
+            ("at", &q.at),
+            ("place", &q.place),
+            ("page", &q.page),
+            ("per", &q.per),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={}", enc(v)))
+        .collect::<Vec<_>>()
+        .join("&");
         if !asked.is_empty() {
             let sep = if active_part.contains('?') { '&' } else { '?' };
             active_part.push_str(&format!("{sep}{asked}"));

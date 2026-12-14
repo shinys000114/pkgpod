@@ -2595,3 +2595,20 @@
     placeTips(document);
   }
 })();
+
+// == lane l (P12a): lists in pages, the audit log, charts ==
+// A whole page's page size (form[data-pg-auto]) is sent once picked,
+// its button then not needed.
+(function () {
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("form[data-pg-auto]").forEach(function (f) {
+      f.classList.add("js");
+    });
+  });
+  document.addEventListener("change", function (ev) {
+    var f = ev.target.closest && ev.target.closest("form[data-pg-auto]");
+    if (f) {
+      if (f.requestSubmit) f.requestSubmit(); else f.submit();
+    }
+  });
+})();

@@ -72,8 +72,6 @@ pub(crate) struct PackagesPart {
     /// Some name has several files: they are folded under it (and the
     /// table is not sorted by column).
     pub(crate) grouped: bool,
-    /// Rows in all.
-    pub(crate) total: usize,
     pub(crate) show_repo: bool,
     pub(crate) can_write: bool,
     pub(crate) repo: String,
@@ -83,9 +81,8 @@ pub(crate) struct PackagesPart {
     pub(crate) wheres: Vec<(String, bool)>,
     /// Repositories the chosen rows can be promoted into.
     pub(crate) others: Vec<String>,
-    pub(crate) limit_hit: bool,
-    /// [`READ_ROWS`] when more match than it (the rest not read), else 0.
-    pub(crate) capped: usize,
+    /// Lane l (P12a): its place in its pages.
+    pub(crate) pager: super::paging::Pager,
     /// The card's title and the columns' names, by format.
     pub(crate) title: &'static str,
     pub(crate) cols: [&'static str; 3],
@@ -153,31 +150,73 @@ pub(crate) fn catalog_words(format: &str) -> (&'static str, [&'static str; 3], b
     }
 }
 
-/// Catalog rows a repository's Packages tab reads at most, of those whose
-/// name matches its filter: its choices (releases, components, places)
-/// are of these, and past them it says to filter.
-pub(crate) const READ_ROWS: usize = 5000;
+/// Lane l (P12a): the places a Packages tab reads at most to offer
+/// its filters by: a deb or RPM repository's releases and components;
+/// another format's "where", offered while there are 80 at most.
+const PLACES: usize = 2000;
+const WHERES: usize = 80;
 
-/// Repository `name`'s catalog rows whose name holds `q`, [`READ_ROWS`]
-/// at most (by name), and [`READ_ROWS`] when more match, else 0.
+/// The filters' choices from `all`, sorted, `on` chosen.
+fn choices(all: impl Iterator<Item = String>, on: &str) -> Vec<(String, bool)> {
+    let mut all: Vec<String> = all.filter(|x| !x.is_empty()).collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().map(|x| (x.clone(), x == on)).collect()
+}
+
+/// Page `page` of `per` of repository `r`'s catalog rows whose name
+/// holds `mq.q`, of the release and component (deb, RPM) or the place
+/// (`at`) asked; the places of the rows of that name, to filter by (none
+/// where the format's rows have none to offer); how many in all, and
+/// the page read ([`pkgpod_engine::Engine::catalog_page`]).
+type CatalogPage = (
+    Vec<pkgpod_engine::Found>,
+    Vec<(String, usize)>,
+    usize,
+    usize,
+);
+
 async fn catalog_read(
     app: &Arc<App>,
-    name: &str,
-    q: &str,
-) -> Result<(Vec<pkgpod_engine::Found>, usize)> {
-    let (app2, name, q) = (app.clone(), name.to_string(), q.to_string());
-    let mut found = pkgpod_proto::client::spawn_blocking(move || {
-        app2.engine.search(&q, Some(&name), READ_ROWS + 1)
+    r: &pkgpod_engine::RepoInfo,
+    mq: &MirrorQ,
+    page: usize,
+    per: usize,
+) -> Result<CatalogPage> {
+    let (r, mq) = (r.clone(), mq.clone());
+    api::blocking(app, move |app| {
+        let placed = matches!(r.format.as_str(), "deb" | "rpm");
+        let wheres = catalog_words(&r.format).1[2] == "Where";
+        let places = match (placed, wheres) {
+            (true, _) => app.engine.catalog_places(r.id, &mq.q, PLACES)?,
+            (false, true) => app.engine.catalog_places(r.id, &mq.q, WHERES + 1)?,
+            _ => Vec::new(),
+        };
+        let chosen: Option<Vec<String>> =
+            if placed && (!mq.dist.is_empty() || !mq.component.is_empty()) {
+                Some(
+                    places
+                        .iter()
+                        .map(|(e, _)| e)
+                        .filter(|e| {
+                            let (d, c, _) = place_parts(&r.format, e);
+                            (mq.dist.is_empty() || d == mq.dist)
+                                && (mq.component.is_empty() || c == mq.component)
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else if !placed && !mq.at.is_empty() {
+                Some(vec![mq.at.clone()])
+            } else {
+                None
+            };
+        let (found, total, page) =
+            app.engine
+                .catalog_page(r.id, &mq.q, chosen.as_deref(), page, per)?;
+        Ok((found, places, total, page))
     })
     .await
-    .map_err(Error::from)??;
-    let capped = if found.len() > READ_ROWS {
-        READ_ROWS
-    } else {
-        0
-    };
-    found.truncate(READ_ROWS);
-    Ok((found, capped))
 }
 
 pub(crate) fn pkg_rows(v: &Value) -> Vec<PkgRow> {
@@ -202,7 +241,7 @@ pub(crate) fn pkg_rows(v: &Value) -> Vec<PkgRow> {
         .collect()
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub(crate) struct MirrorQ {
     #[serde(default)]
     pub(crate) q: String,
@@ -218,6 +257,11 @@ pub(crate) struct MirrorQ {
     /// RPM, Arch and Alpine mirrors: which index.
     #[serde(default)]
     pub(crate) place: String,
+    /// Lane l (P12a): the page shown (from 1) and its size, as text.
+    #[serde(default)]
+    pub(crate) page: String,
+    #[serde(default)]
+    pub(crate) per: String,
 }
 
 #[derive(Template)]
@@ -234,6 +278,8 @@ pub(crate) struct MirrorIndex {
     pub(crate) note: String,
     /// It has no listing yet: the tab asks again in a moment.
     pub(crate) preparing: bool,
+    /// Lane l (P12a): its place in its pages.
+    pub(crate) pager: super::paging::Pager,
 }
 
 /// What the Packages tab says while a mirror's listing is made.
@@ -274,6 +320,7 @@ pub(crate) async fn mirror_index_packages(
         total: 0,
         note: String::new(),
         preparing: false,
+        pager: Default::default(),
         repo,
     };
     let Some(x) = listing_of(&app, &r).await else {
@@ -309,10 +356,19 @@ pub(crate) async fn mirror_index_packages(
         out.note = format!("This mirror's index of {} could not be read.", place.dist);
         return render(&out);
     }
+    // Lane l (P12a): counted, then the page's rows read.
+    let on = chosen as u16;
+    out.total = x
+        .matching(&q.q)
+        .map(|i| x.files(i).filter(|f| f.on(on)).count())
+        .sum();
+    let (page, per) = super::paging::asked(&q.page, &q.per);
+    let (page, shown) = super::paging::window(page, per, out.total);
+    let mut n = 0;
     for i in x.matching(&q.q) {
-        for f in x.files(i).filter(|f| f.on(chosen as u16)) {
-            out.total += 1;
-            if out.rows.len() >= 500 {
+        for f in x.files(i).filter(|f| f.on(on)) {
+            n += 1;
+            if !shown.contains(&(n - 1)) {
                 continue;
             }
             let path = f.filename();
@@ -338,7 +394,24 @@ pub(crate) async fn mirror_index_packages(
             });
         }
     }
-    render(&out)
+    let (page_base, part_base) = (
+        format!("/r/{}?tab=packages", out.repo),
+        format!("/r/{}/packages", out.repo),
+    );
+    let paged = super::paging::Paged {
+        total: out.total,
+        page,
+        per,
+        page_base: &page_base,
+        part_base: &part_base,
+        params: vec![("q", q.q.clone()), ("place", out.place.clone())],
+        id: "mpk",
+        target: "#tab",
+        swap: "innerHTML",
+    };
+    out.pager = paged.pager();
+    let href = paged.href();
+    super::paging::addressed(render(&out), &headers, &["mpk-f", "mpk-per"], &href)
 }
 
 #[derive(Template)]
@@ -361,11 +434,14 @@ pub(crate) struct MirrorPackages {
     pub(crate) note: String,
     /// It has no listing yet: the tab asks again in a moment.
     pub(crate) preparing: bool,
+    /// Lane l (P12a): its place in its pages.
+    pub(crate) pager: super::paging::Pager,
 }
 
 pub(crate) async fn mirror_packages(
     app: Arc<App>,
     v: Viewer,
+    headers: HeaderMap,
     repo: String,
     q: MirrorQ,
 ) -> Response {
@@ -405,6 +481,7 @@ pub(crate) async fn mirror_packages(
         total: 0,
         note: String::new(),
         preparing: false,
+        pager: Default::default(),
     };
     let Some(x) = listing else {
         // Asked again as asked.
@@ -479,10 +556,18 @@ pub(crate) async fn mirror_packages(
         out.note = format!("This mirror's index of {d} {c} {a} could not be read.");
         return render(&out);
     }
+    // Lane l (P12a): counted, then the page's rows read.
+    out.total = x
+        .matching(&q.q)
+        .map(|i| x.files(i).filter(|f| f.on(place)).count())
+        .sum();
+    let (page, per) = super::paging::asked(&q.page, &q.per);
+    let (page, shown) = super::paging::window(page, per, out.total);
+    let mut n = 0;
     for i in x.matching(&q.q) {
         for f in x.files(i).filter(|f| f.on(place)) {
-            out.total += 1;
-            if out.rows.len() < 500 {
+            n += 1;
+            if shown.contains(&(n - 1)) {
                 let path = f.filename();
                 out.rows.push(PkgRow {
                     repo: String::new(),
@@ -499,7 +584,29 @@ pub(crate) async fn mirror_packages(
             }
         }
     }
-    render(&out)
+    let (page_base, part_base) = (
+        format!("/r/{}?tab=packages", out.repo),
+        format!("/r/{}/packages", out.repo),
+    );
+    let paged = super::paging::Paged {
+        total: out.total,
+        page,
+        per,
+        page_base: &page_base,
+        part_base: &part_base,
+        params: vec![
+            ("q", q.q.clone()),
+            ("dist", d),
+            ("component", c),
+            ("arch", a),
+        ],
+        id: "mpk",
+        target: "#tab",
+        swap: "innerHTML",
+    };
+    out.pager = paged.pager();
+    let href = paged.href();
+    super::paging::addressed(render(&out), &headers, &["mpk-f", "mpk-per"], &href)
 }
 
 pub(crate) async fn packages_part(
@@ -517,7 +624,7 @@ pub(crate) async fn packages_part(
     };
     match r.kind {
         Kind::Mirror if r.format == "deb" => {
-            return mirror_packages(app, v, repo, mq).await;
+            return mirror_packages(app, v, headers, repo, mq).await;
         }
         Kind::Mirror if crate::jobs::mirror_index::listed(&r) => {
             return mirror_index_packages(app, v, headers, repo, mq).await;
@@ -525,35 +632,21 @@ pub(crate) async fn packages_part(
         Kind::Mirror => {
             return msg(false, "A file tree: see Browse.".to_string());
         }
-        Kind::Hosted => return hosted_packages(app, v, r, mq).await,
+        Kind::Hosted => return hosted_packages(app, v, headers, r, mq).await,
         _ => {}
     }
-    let limit = 500;
     let (title, cols, show_size) = catalog_words(&r.format);
-    // Filtered before the rows are cut to the limit.
-    let at = mq.at.clone();
-    let (found, capped) = match catalog_read(&app, &repo, &mq.q).await {
+    // Lane l (P12a): a page of the rows filtered, and their count.
+    let (page, per) = super::paging::asked(&mq.page, &mq.per);
+    let (found, places, total, page) = match catalog_read(&app, &r, &mq, page, per).await {
         Ok(f) => f,
         Err(e) => return v.part_err(e),
     };
-    let wheres: Vec<(String, bool)> = if cols[2] == "Where" {
-        let mut w: Vec<String> = found.iter().map(|f| f.extra.clone()).collect();
-        w.sort();
-        w.dedup();
-        if w.len() > 1 && w.len() <= 80 {
-            w.into_iter().map(|x| (x.clone(), x == at)).collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+    let wheres = match places.len() {
+        2..=WHERES => choices(places.into_iter().map(|p| p.0), &mq.at),
+        _ => Vec::new(),
     };
-    let hits: Vec<_> = found
-        .into_iter()
-        .filter(|f| at.is_empty() || f.extra == at)
-        .take(limit)
-        .collect();
-    let mut rows = pkg_rows(&json!(hits));
+    let mut rows = pkg_rows(&json!(found));
     let (app2, name2) = (app.clone(), repo.clone());
     let counts = pkgpod_proto::client::spawn_blocking(move || {
         // As last written: the counts are written every few seconds.
@@ -592,17 +685,30 @@ pub(crate) async fn packages_part(
     } else {
         Vec::new()
     };
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    let total = rows.len();
     let show_version = r.format != "files" || rows.iter().any(|x| !x.version.is_empty());
     // Files of one name in two directories are two files, not two
     // versions of one package.
     let groups = pkg_groups(rows, r.format != "files");
-    render(&PackagesPart {
-        limit_hit: total >= limit,
-        capped,
-        grouped: groups.iter().any(|g| g.rows.len() > 1),
+    let (page_base, part_base) = (
+        format!("/r/{repo}?tab=packages"),
+        format!("/r/{repo}/packages"),
+    );
+    let paged = super::paging::Paged {
         total,
+        page,
+        per,
+        page_base: &page_base,
+        part_base: &part_base,
+        params: vec![("q", mq.q.clone()), ("at", mq.at.clone())],
+        id: "pkg",
+        target: "#tab",
+        swap: "innerHTML",
+    };
+    let pager = paged.pager();
+    let href = paged.href();
+    let part = render(&PackagesPart {
+        pager,
+        grouped: groups.iter().any(|g| g.rows.len() > 1),
         groups,
         show_repo: false,
         can_write,
@@ -616,7 +722,8 @@ pub(crate) async fn packages_part(
         show_version,
         show_size,
         show_downloads: true,
-    })
+    });
+    super::paging::addressed(part, &headers, &["pkg-f", "pkg-per"], &href)
 }
 
 /// A package file in a hosted repository's list.
@@ -645,11 +752,8 @@ pub(crate) struct HostedPackages {
     pub(crate) repo: String,
     pub(crate) format: String,
     pub(crate) rows: Vec<ListRow>,
-    /// Rows matching, before the list is cut to its limit.
-    pub(crate) total: usize,
-    pub(crate) limit_hit: bool,
-    /// [`READ_ROWS`] when more match than it (the rest not read), else 0.
-    pub(crate) capped: usize,
+    /// Lane l (P12a): the list's place in its pages.
+    pub(crate) pager: super::paging::Pager,
     pub(crate) can_write: bool,
     pub(crate) q: String,
     /// Release and component filters (deb, RPM), each with its choices;
@@ -705,46 +809,36 @@ pub(crate) fn toggle_words(format: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// A hosted repository's package files, filtered by name and place
-/// before they are cut to the list's limit; what each was downloaded in
-/// the last 30 days; to its writers, boxes to pick them by.
+/// A hosted repository's package files, filtered by name and place, a
+/// page of them (lane l, P12a: read a page at a time, with the count
+/// of those filtered); what each was downloaded in the last 30 days; to
+/// its writers, boxes to pick them by.
 async fn hosted_packages(
     app: Arc<App>,
     v: Viewer,
+    headers: HeaderMap,
     r: pkgpod_engine::RepoInfo,
     mq: MirrorQ,
 ) -> Response {
-    let limit = 500;
     if let Err(e) = app.repo_for(&v.caller, &r.name, Role::Read) {
         return v.part_err(e);
     }
     let (_, cols, show_size) = catalog_words(&r.format);
-    let (found, capped) = match catalog_read(&app, &r.name, &mq.q).await {
+    let (page, per) = super::paging::asked(&mq.page, &mq.per);
+    let (found, places, total, page) = match catalog_read(&app, &r, &mq, page, per).await {
         Ok(f) => f,
         Err(e) => return v.part_err(e),
     };
     let placed = matches!(r.format.as_str(), "deb" | "rpm");
-    let parts: Vec<(String, String, String)> = found
+    let parts: Vec<(String, String, String)> = places
         .iter()
-        .map(|f| place_parts(&r.format, &f.extra))
+        .map(|(e, _)| place_parts(&r.format, e))
         .collect();
-    let choices = |all: Vec<String>, on: &str| -> Vec<(String, bool)> {
-        let mut all: Vec<String> = all.into_iter().filter(|x| !x.is_empty()).collect();
-        all.sort();
-        all.dedup();
-        all.into_iter().map(|x| (x.clone(), x == on)).collect()
-    };
-    let dists = choices(parts.iter().map(|p| p.0.clone()).collect(), &mq.dist);
-    let comps = choices(parts.iter().map(|p| p.1.clone()).collect(), &mq.component);
-    let wheres = if !placed && cols[2] == "Where" {
-        let w = choices(found.iter().map(|f| f.extra.clone()).collect(), &mq.at);
-        if w.len() > 1 && w.len() <= 80 {
-            w
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+    let dists = choices(parts.iter().map(|p| p.0.clone()), &mq.dist);
+    let comps = choices(parts.iter().map(|p| p.1.clone()), &mq.component);
+    let wheres = match (placed, places.len()) {
+        (false, 2..=WHERES) => choices(places.iter().map(|p| p.0.clone()), &mq.at),
+        _ => Vec::new(),
     };
     let counts = {
         let (app2, name2) = (app.clone(), r.name.clone());
@@ -756,47 +850,63 @@ async fn hosted_packages(
         .and_then(|x| x.ok())
         .unwrap_or_default()
     };
-    let mut rows: Vec<ListRow> = found
+    let rows: Vec<ListRow> = found
         .iter()
-        .zip(parts)
-        .filter(|(_, p)| mq.dist.is_empty() || p.0 == mq.dist)
-        .filter(|(_, p)| mq.component.is_empty() || p.1 == mq.component)
-        .filter(|(f, _)| mq.at.is_empty() || f.extra == mq.at)
-        .map(|(f, (release, component, arch))| ListRow {
-            href: pkg_href(&r.name, &f.name),
-            spec: match arch.as_str() {
-                "" => String::new(),
-                a => format!("{}_{}_{a}", f.name, f.version),
-            },
-            downloads: counts
-                .get(&(f.name.clone(), f.version.clone()))
-                .copied()
-                .unwrap_or(0),
-            name: f.name.clone(),
-            version: f.version.clone(),
-            extra: if r.format == "oci" && f.extra.len() > 19 {
-                // A digest's first 12 hex digits tell images apart.
-                format!("{}…", &f.extra[..19])
-            } else {
-                f.extra.clone()
-            },
-            release,
-            component,
-            arch,
-            size: crate::serving::human(f.size),
-            path: package_path(&f.path),
+        .map(|f| {
+            let (release, component, arch) = place_parts(&r.format, &f.extra);
+            ListRow {
+                href: pkg_href(&r.name, &f.name),
+                spec: match arch.as_str() {
+                    "" => String::new(),
+                    a => format!("{}_{}_{a}", f.name, f.version),
+                },
+                downloads: counts
+                    .get(&(f.name.clone(), f.version.clone()))
+                    .copied()
+                    .unwrap_or(0),
+                name: f.name.clone(),
+                version: f.version.clone(),
+                extra: if r.format == "oci" && f.extra.len() > 19 {
+                    // A digest's first 12 hex digits tell images apart.
+                    format!("{}…", &f.extra[..19])
+                } else {
+                    f.extra.clone()
+                },
+                release,
+                component,
+                arch,
+                size: crate::serving::human(f.size),
+                path: package_path(&f.path),
+            }
         })
         .collect();
-    rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.release.cmp(&b.release)));
-    let total = rows.len();
-    rows.truncate(limit);
     let can_write = !matches!(r.format.as_str(), "npm" | "go" | "maven")
         && crate::serving::role(&app, &v.caller, &r) >= Some(Role::Write);
     let (list_word, tree_word) = toggle_words(&r.format);
-    render(&HostedPackages {
-        limit_hit: total > limit,
-        capped,
+    let (page_base, part_base) = (
+        format!("/r/{}?tab=packages", r.name),
+        format!("/r/{}/packages", r.name),
+    );
+    let paged = super::paging::Paged {
         total,
+        page,
+        per,
+        page_base: &page_base,
+        part_base: &part_base,
+        params: vec![
+            ("q", mq.q.clone()),
+            ("dist", mq.dist.clone()),
+            ("component", mq.component.clone()),
+            ("at", mq.at.clone()),
+        ],
+        id: "pkg",
+        target: "#tab",
+        swap: "innerHTML",
+    };
+    let pager = paged.pager();
+    let href = paged.href();
+    let part = render(&HostedPackages {
+        pager,
         can_write,
         q: mq.q,
         show_version: r.format != "files" || rows.iter().any(|x| !x.version.is_empty()),
@@ -821,7 +931,8 @@ async fn hosted_packages(
         tree_word,
         format: r.format,
         repo: r.name,
-    })
+    });
+    super::paging::addressed(part, &headers, &["pkg-f", "pkg-per"], &href)
 }
 
 #[cfg(test)]
@@ -1122,14 +1233,16 @@ mod tests {
         assert!(p.relations_read && p.used_read && p.used_hosted);
     }
 
-    /// A Packages tab reads [`READ_ROWS`] rows at most, and says when
-    /// more match.
+    /// Lane l (P12a): a Packages tab reads a page of the rows filtered,
+    /// with their count: "1–100 of 1,240"; past the last page, the last;
+    /// a release filtered before the page is cut; the page's address put
+    /// in the address bar for a filter typed, not for a page's link.
     #[tokio::test]
-    async fn packages_tab_reads_a_capped_number_of_rows() {
+    async fn packages_tab_reads_a_page_and_counts_the_rest() {
         let (_d, app) = crate::serving::proxy::tests::app();
         let n = pkgpod_engine::NewRepo {
             name: "acme".into(),
-            format: "files".into(),
+            format: "deb".into(),
             kind: Kind::Hosted,
             storage: None,
             settings: json!({}),
@@ -1140,18 +1253,69 @@ mod tests {
             .write(|tx| {
                 let mut st = tx.prepare(
                     "INSERT INTO catalog (repo, path, name, version, extra, size)
-                     VALUES (?1, ?2, ?3, '1.0.0', '', 4)",
+                     VALUES (?1, ?2, ?3, '1.0.0', ?4, 4)",
                 )?;
-                for i in 0..=READ_ROWS {
-                    let name = if i < 10 { "hello" } else { "other" };
-                    st.execute(rusqlite::params![r.id, format!("f/{i}"), name])?;
+                for i in 0..1240 {
+                    let name = format!("hello{i:04}");
+                    let dist = if i % 2 == 0 { "noble" } else { "jammy" };
+                    let extra = format!("{dist}/main amd64");
+                    st.execute(rusqlite::params![r.id, format!("f/{i}"), name, extra])?;
                 }
                 Ok::<_, rusqlite::Error>(())
             })
             .unwrap();
-        let (all, capped) = catalog_read(&app, "acme", "").await.unwrap();
-        assert_eq!((all.len(), capped), (READ_ROWS, READ_ROWS));
-        let (some, capped) = catalog_read(&app, "acme", "hello").await.unwrap();
-        assert_eq!((some.len(), capped), (10, 0));
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let page = shown(&app, &sid, "/r/acme/packages").await;
+        assert!(
+            page.contains("1–100 of 1,240")
+                && page.contains("hello0099<")
+                && !page.contains("hello0100<")
+                && page.contains("hx-get=\"/r/acme/packages?page=2\" hx-target=\"#tab\" hx-swap=\"innerHTML\" hx-push-url=\"/r/acme?tab=packages&#38;page=2\""),
+            "{page}"
+        );
+        // Past the last: the last.
+        let last = shown(&app, &sid, "/r/acme/packages?page=99&per=500").await;
+        assert!(
+            last.contains("1,001–1,240 of 1,240") && last.contains("hello1239<"),
+            "{last}"
+        );
+        // Filtered by release before the page is cut.
+        let jammy = shown(&app, &sid, "/r/acme/packages?dist=jammy&per=50").await;
+        assert!(
+            jammy.contains("1–50 of 620")
+                && jammy.contains("hello0001<")
+                && !jammy.contains("hello0000<"),
+            "{jammy}"
+        );
+        let (found, places, total, page) = {
+            let mq = MirrorQ {
+                q: "hello12".into(),
+                ..Default::default()
+            };
+            catalog_read(&app, &r, &mq, 1, 50).await.unwrap()
+        };
+        assert_eq!((found.len(), total, page), (40, 40, 1));
+        assert_eq!(
+            places,
+            [
+                ("jammy/main amd64".to_string(), 20),
+                ("noble/main amd64".to_string(), 20)
+            ]
+        );
+        // A filter typed: the page's address in the bar.
+        let req = axum::http::Request::builder()
+            .uri("/r/acme/packages?q=hello1&dist=")
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+            .header("hx-request", "true")
+            .header("hx-trigger", "pkg-f")
+            .body(Body::empty())
+            .unwrap();
+        let resp = crate::web::router(app.clone()).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers()["hx-replace-url"],
+            "/r/acme?tab=packages&q=hello1"
+        );
     }
 }

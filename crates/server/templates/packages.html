@@ -2,15 +2,16 @@
 {% if !show_repo %}
 <div class="card" id="pkgs">
   <div class="card-head"><h2>{{ title }}</h2>
-    <form class="inline pkg-filter" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="input delay:300ms, change">
+    <form class="inline pkg-filter" id="pkg-f" hx-get="/r/{{ repo }}/packages" hx-target="#tab" hx-trigger="input delay:300ms, change">
       <input type="search" id="pkg-q" name="q" value="{{ q }}" placeholder="filter by name" autocomplete="off" spellcheck="false">
       {% if !wheres.is_empty() %}<select id="pkg-at" name="at" aria-label="Where"><option value="">everywhere</option>{% for (w, on) in wheres %}<option{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select>{% endif %}
     </form>
   </div>
 {% endif %}
-  {% if groups.is_empty() %}<p class="empty">{% if capped > 0 %}More than {{ capped }} match, so not all are shown; filter to narrow.{% else if !q.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet{% if !show_repo %}: see How to install for uploading{% endif %}.{% endif %}</p>{% else %}
+  {% if groups.is_empty() %}<p class="empty">{% if !q.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet{% if !show_repo %}: see How to install for uploading{% endif %}.{% endif %}</p>{% else %}
+  {% if !show_repo %}{% include "pager_top.html" %}{% endif %}
   <form id="pkg-pick" hx-target="#pkg-result">
-  <div class="table-wrap"><table class="{% if grouped %}pkg-groups{% else %}sortable{% endif %}">
+  <div class="table-wrap"><table class="{% if grouped %}pkg-groups{% else if pager.pages == 1 %}sortable{% endif %}">
     <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="choose all"></th>{% endif %}{% if show_repo %}<th>Repository</th>{% endif %}<th>{{ cols[0] }}</th>{% if show_version %}<th>{{ cols[1] }}</th>{% endif %}<th>{{ cols[2] }}</th>{% if show_size %}<th class="num">Size</th>{% endif %}{% if show_downloads %}<th class="num" title="Downloads in the last 30 days">Downloads</th>{% endif %}<th></th></tr></thead>
     {% if !grouped %}<tbody>{% endif %}
     {% for g in groups %}
@@ -40,8 +41,7 @@
   </div>
   {% endif %}
   </form>
-  {% if capped > 0 %}<p class="muted card-body">More than {{ capped }} match, so not all are shown; filter to narrow.</p>
-  {% else if limit_hit %}<p class="muted card-body">Only the first {{ total }} are shown; narrow the filter.</p>{% endif %}
+  {% if !show_repo %}{% include "pager_pages.html" %}{% endif %}
   {% endif %}
 {% if !show_repo %}
   <div id="pkg-result" class="card-body results"></div>

@@ -3,14 +3,15 @@
    a files proxy's Files tab: its files. #}
 <div id="cache">
   <p class="greyline">{% if files %}Only files someone has fetched through here are listed; they take {{ total }}.{% else %}Only packages someone has installed through here are listed; the files kept take {{ total }}.{% endif %}</p>
-  <div class="bar">
-    <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter {% if files %}files{% else %}packages{% endif %}" aria-label="Filter {% if files %}files{% else %}packages{% endif %}" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
-  </div>
+  <form class="bar" id="cache-f">
+    <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter {% if files %}files{% else %}packages{% endif %}" aria-label="Filter {% if files %}files{% else %}packages{% endif %}" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-include="#cache-per" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
+  </form>
   {% if !note.is_empty() %}<div class="notice {% if bad %}bad{% else %}ok{% endif %}" role="status"><p>{% if bad %}<span class="error">{{ note }}</span>{% else %}{{ note }}{% endif %}</p></div>{% endif %}
   {% if pkgs.is_empty() %}<p class="empty-hint">Nothing kept{% if !q.is_empty() %} by that name{% endif %} yet: clients fetch through it{% if can_write && !example.is_empty() %}, or fetch paths now below{% endif %}.</p>{% else %}
+  {% include "pager_top.html" %}
   <form id="cache-pick">
   <table class="table cache-t">
-    <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all"></th>{% endif %}<th>{% if files %}File{% else %}Package{% endif %}</th>{% if !files %}<th>Versions kept</th>{% endif %}<th class="num hide-s">Size</th><th class="nowrap">Last used</th></tr></thead>
+    <thead><tr>{% if can_write %}<th class="pick"><input type="checkbox" class="pick-all" aria-label="Choose all{% if pager.pages > 1 %} on this page{% endif %}"></th>{% endif %}<th>{% if files %}File{% else %}Package{% endif %}</th>{% if !files %}<th>Versions kept</th>{% endif %}<th class="num hide-s">Size</th><th class="nowrap">Last used</th></tr></thead>
     <tbody>{% for p in pkgs %}<tr>
       {% if can_write %}<td><input type="checkbox" name="path" value="{{ p.paths }}" aria-label="Choose {{ p.name }}"></td>{% endif %}
       <td class="name">{% if !p.href.is_empty() %}<a class="name" href="{{ p.href }}">{% endif %}{% for x in crate::console::tree::name_parts(p.name.as_str()) %}{{ x }}{% if !loop.last %}<wbr>{% endif %}{% endfor %}{% if !p.href.is_empty() %}</a>{% endif %}{% if p.pinned %} <span class="kind">pinned</span>{% endif %}</td>
@@ -24,6 +25,7 @@
   </div>
   <p class="empty-hint">Pinned files stay over the size limit; files removed are fetched again when next asked for.</p>{% endif %}
   </form>
+  {% include "pager_pages.html" %}
   {% endif %}
   {% if can_write && !example.is_empty() %}
   <details class="more">

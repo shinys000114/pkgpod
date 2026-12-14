@@ -3630,12 +3630,7 @@ impl Engine {
     /// with `None`): those a caller may read, so that the limit, and
     /// whether it cut the list, count nothing of the others.
     pub fn search_in(&self, q: &str, ids: Option<&[i64]>, limit: usize) -> Result<Vec<Found>> {
-        let like = format!(
-            "%{}%",
-            q.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let like = like_holding(q);
         let ids = ids.map(|v| serde_json::json!(v).to_string());
         let v = self.db.read(|c| {
             let mut st = c.prepare(
@@ -3661,6 +3656,81 @@ impl Engine {
             Ok::<_, rusqlite::Error>(v)
         })?;
         Ok(v)
+    }
+
+    /// Lane l (P12a): page `page` (from 1; past the last, the last) of
+    /// `per` rows of the catalog of the repository of id `repo`: the
+    /// rows whose name holds `q` as [`search_in`](Self::search_in)
+    /// matches it, and whose place (`extra`) is one of `places` where
+    /// given; by name and path, as its index has them. Returns the
+    /// rows, how many there are in all, and the page read; counted and
+    /// read in one snapshot.
+    pub fn catalog_page(
+        &self,
+        repo: i64,
+        q: &str,
+        places: Option<&[String]>,
+        page: usize,
+        per: usize,
+    ) -> Result<(Vec<Found>, usize, usize)> {
+        let like = like_holding(q);
+        let places = places.map(|p| serde_json::json!(p).to_string());
+        let per = per.max(1);
+        Ok(self.db.read(|c| {
+            let tx = c.unchecked_transaction()?;
+            const WHERE: &str = "c.repo = ?1 AND c.name LIKE ?2 ESCAPE '\\'
+                   AND (?3 IS NULL OR c.extra IN (SELECT value FROM json_each(?3)))";
+            let total: i64 = tx.query_row(
+                &format!("SELECT COUNT(*) FROM catalog c WHERE {WHERE}"),
+                params![repo, like, places],
+                |r| r.get(0),
+            )?;
+            let total = total.max(0) as usize;
+            let page = page.clamp(1, total.div_ceil(per).max(1));
+            let mut st = tx.prepare_cached(&format!(
+                "SELECT r.name, r.format, c.path, c.name, c.version, c.extra, c.size
+                 FROM catalog c JOIN repos r ON r.id = c.repo
+                 WHERE {WHERE}
+                 ORDER BY c.name, c.path LIMIT ?4 OFFSET ?5"
+            ))?;
+            let rows = st
+                .query_map(
+                    params![repo, like, places, per as i64, ((page - 1) * per) as i64],
+                    |r| {
+                        Ok(Found {
+                            repo: r.get(0)?,
+                            format: r.get(1)?,
+                            path: r.get(2)?,
+                            name: r.get(3)?,
+                            version: r.get(4)?,
+                            extra: r.get(5)?,
+                            size: r.get::<_, i64>(6)? as u64,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, rusqlite::Error>((rows, total, page))
+        })?)
+    }
+
+    /// Lane l (P12a): the places (`extra`) of the catalog rows of the
+    /// repository of id `repo` whose name holds `q`
+    /// ([`catalog_page`](Self::catalog_page)), each with how many rows
+    /// it has, by place; at most `max` of them (a repository whose rows
+    /// have more places is not filtered by them).
+    pub fn catalog_places(&self, repo: i64, q: &str, max: usize) -> Result<Vec<(String, usize)>> {
+        let like = like_holding(q);
+        Ok(self.db.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT extra, COUNT(*) FROM catalog
+                 WHERE repo = ?1 AND name LIKE ?2 ESCAPE '\\'
+                 GROUP BY extra ORDER BY extra LIMIT ?3",
+            )?;
+            st.query_map(params![repo, like, max as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
     }
 
     /// [`search_in`](Self::search_in) of version `v` of repository `r`
@@ -3916,6 +3986,16 @@ pub struct LabelSet<'a> {
 }
 
 /// What a move or removal of protected label `label` is answered.
+/// A `LIKE` pattern (escaped by a backslash) of what holds `q`.
+fn like_holding(q: &str) -> String {
+    format!(
+        "%{}%",
+        q.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
 fn protected(label: &str) -> Error {
     Error::Conflict(format!("label {label} is protected"))
 }

@@ -218,6 +218,8 @@ pub(crate) struct CachePart {
     pub(crate) bad: bool,
     /// A files proxy: its files are listed, by path, without versions.
     pub(crate) files: bool,
+    /// Lane l (P12a): the list's place in its pages.
+    pub(crate) pager: super::paging::Pager,
 }
 
 /// A package it keeps files of.
@@ -243,15 +245,22 @@ pub(crate) struct CachePkg {
 pub(crate) struct CacheQ {
     #[serde(default)]
     pub(crate) q: String,
+    /// Lane l (P12a): the page (from 1) and its size, as text.
+    #[serde(default)]
+    pub(crate) page: String,
+    #[serde(default)]
+    pub(crate) per: String,
 }
 
 pub(crate) async fn cache_part(
     State(app): St,
     AnonOk(v): AnonOk,
+    headers: HeaderMap,
     Path(repo): Path<String>,
     Query(q): Query<CacheQ>,
 ) -> Response {
-    cache_view(&app, &v, repo, q.q, String::new(), false)
+    let (r, href) = cache_view(&app, &v, repo, q, String::new(), false);
+    super::paging::addressed(r, &headers, &["cache-q", "cache-per"], &href)
 }
 
 /// At most this many versions of a package are listed in its row.
@@ -338,34 +347,45 @@ fn packages_of(repo: &str, rows: Vec<pkgpod_engine::cache::CacheRow>, now: i64) 
         .collect()
 }
 
+/// A proxy's Packages tab, and its page's address (lane l, P12a:
+/// none for a refusal).
 pub(crate) fn cache_view(
     app: &App,
     v: &Viewer,
     repo: String,
-    q: String,
+    q: CacheQ,
     note: String,
     bad: bool,
-) -> Response {
+) -> (Response, String) {
     let r = match app.repo_for(&v.caller, &repo, Role::Read) {
         Ok(r) => r,
-        Err(e) => return v.part_err(e),
+        Err(e) => return (v.part_err(e), String::new()),
     };
     let (files, _) = app.engine.cache_size(&repo).unwrap_or_default();
-    // A package's name or a path, anywhere in it.
-    let want = q.trim().to_lowercase();
-    let limit = if want.is_empty() { 500 } else { 5000 };
-    let rows = app
+    // Lane l (P12a): a page of its packages (by name, a file of none by
+    // its path) of the files whose name or path holds what was typed,
+    // and how many there are.
+    let (page, per) = super::paging::asked(&q.page, &q.per);
+    let (rows, total, page) = app
         .engine
-        .cache_list(&repo, "", limit)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| {
-            want.is_empty()
-                || c.name.to_lowercase().contains(&want)
-                || c.path.to_lowercase().contains(&want)
-        })
-        .collect();
-    render(&CachePart {
+        .cache_page(&repo, &q.q, page, per)
+        .unwrap_or_default();
+    let (page_base, part_base) = (format!("/r/{repo}?tab=cache"), format!("/r/{repo}/cache"));
+    let paged = super::paging::Paged {
+        total,
+        page,
+        per,
+        page_base: &page_base,
+        part_base: &part_base,
+        params: vec![("q", q.q.clone())],
+        id: "cache",
+        target: "#cache",
+        swap: "outerHTML",
+    };
+    let href = paged.href();
+    let q = q.q;
+    let part = render(&CachePart {
+        pager: paged.pager(),
         example: match r.format.as_str() {
             "go" => "example.com/mod/@v/v1.2.3.zip",
             "npm" => "lodash/-/lodash-4.17.21.tgz",
@@ -383,7 +403,8 @@ pub(crate) fn cache_view(
         q,
         note,
         bad,
-    })
+    });
+    (part, href)
 }
 
 pub(crate) async fn cache_change(
@@ -450,7 +471,7 @@ pub(crate) async fn cache_change(
         // place would leave no list and no form to try again.
         Err(e) => (told(e), true),
     };
-    cache_view(&app, &v, repo, String::new(), note, bad)
+    cache_view(&app, &v, repo, CacheQ::default(), note, bad).0
 }
 
 // ---- Requests: its last requests to its upstream ----
@@ -617,5 +638,78 @@ mod tests {
         }
         let p = packages_of("px", rows, 100);
         assert_eq!((p[0].versions.len(), p[0].more), (5, 2));
+    }
+    /// Lane l (P12a): a proxy's Packages tab, a page of its packages (a
+    /// file of none by its path), the most recently used first, of the
+    /// files whose name or path holds what was typed; counted by
+    /// package, not by file; its lists none.
+    #[tokio::test]
+    async fn cache_tab_pages_packages_not_files() {
+        use pkgpod_engine::cache::{CacheKind, CacheRow};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "px".into(),
+            format: "pypi".into(),
+            kind: Kind::Proxy,
+            storage: None,
+            settings: json!({"upstream": "http://127.0.0.1:9/"}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        let row = |path: String, kind, name: String, version: &str, used| CacheRow {
+            path,
+            kind,
+            sha256: None,
+            size: 10,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: used,
+            used,
+            pinned: false,
+            name,
+            version: version.into(),
+        };
+        for i in 0..130i64 {
+            let name = format!("hello{i:03}");
+            for v in ["1.0.0", "2.0.0"] {
+                let path = format!("f/{name}-{v}.tar.gz");
+                let r = row(path, CacheKind::File, name.clone(), v, 1000 + i);
+                app.engine.cache_put("px", &r).unwrap();
+            }
+            let meta = row(format!("simple/{name}/"), CacheKind::Meta, name, "", 5000);
+            app.engine.cache_put("px", &meta).unwrap();
+        }
+        let loose = row("loose.bin".into(), CacheKind::File, String::new(), "", 1);
+        app.engine.cache_put("px", &loose).unwrap();
+        let (rows, total, page) = app.engine.cache_page("px", "", 3, 50).unwrap();
+        // 131 packages; the third page of 50 is the oldest 31.
+        assert_eq!((rows.len(), total, page), (61, 131, 3));
+        assert_eq!(rows[0].name, "hello029");
+        assert_eq!(rows.last().unwrap().path, "loose.bin");
+        let (rows, total, _) = app.engine.cache_page("px", "HELLO12", 1, 50).unwrap();
+        assert_eq!((rows.len(), total), (20, 10));
+        let (_, total, page) = app.engine.cache_page("px", "", 9, 100).unwrap();
+        assert_eq!((total, page), (131, 2));
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, _) = app.auth.create_session(&u).unwrap();
+        let req = axum::http::Request::builder()
+            .uri("/r/px/cache?per=50&page=2")
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        use tower::ServiceExt;
+        let resp = crate::web::router(app.clone()).oneshot(req).await.unwrap();
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let page = String::from_utf8_lossy(&b);
+        assert!(
+            page.contains("51–100 of 131")
+                && page.contains(">hello079<")
+                && !page.contains(">hello080<")
+                && page.contains("href=\"/r/px?tab=cache&#38;page=3&#38;per=50\""),
+            "{page}"
+        );
     }
 }
