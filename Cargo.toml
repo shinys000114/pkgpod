@@ -40,6 +40,7 @@ pkgpod-swift = { path = "crates/formats/swift" }
 pkgpod-mirror = { path = "crates/mirror" }
 pkgpod-server = { path = "crates/server" }
 clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
 ar = "0.9"
 tar = { version = "0.4", default-features = false }
 flate2 = "1.1"

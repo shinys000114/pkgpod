@@ -17,6 +17,7 @@ pkgpod-base.workspace = true
 pkgpod-deb.workspace = true
 pkgpod-server.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true
 serde_json.workspace = true
