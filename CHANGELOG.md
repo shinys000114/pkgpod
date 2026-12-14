@@ -131,6 +131,18 @@ scripts see (each is described below):
   replaces a package file only admins may replace, brings in a name
   `publish_rules` give to admins, or moves an OCI immutable tag, fails
   naming it.
+- CLI commands follow one rule, a singular noun and then `list`,
+  `show`, `create`, `set` or `delete` (`add` and `remove` for a place
+  in a list), and the old names are gone: `user add` is `user create`,
+  `jobs` is `job list`, `logs` is `job log`, `labels` and `unlabel` are
+  `label list` and `label delete`, `hooks` is `hook`, `redact` is
+  `redaction create` (the help lists them all). `--expires` takes a
+  duration (`90m`, `12h`, `30d`; a number alone is days) where
+  `--expires-days` and `trust --minutes` were. A command that deletes
+  or cannot be undone, a plan included, does nothing without a
+  terminal unless given `-y`, and exits 2 (a plan exited 0).
+- `GET /api/v1/audit` answers `{"rows", "next"}`, newest first, 100
+  rows unless `limit` says otherwise.
 
 Formats:
 
@@ -727,6 +739,35 @@ against the quota as its upload completes, and conan, dart pub and
 galaxy are answered at a full quota in the form each shows once (conan
 gets a 400). terraform's signed download addresses hash an HMAC key
 longer than a block first, as RFC 2104 says.
+
+The CLI: a global `--no-input` (`PKGPOD_NO_INPUT=1`) asks nothing, even
+on a terminal; `--plan` makes a plan, prints it and its id, and applies
+nothing; a global `-q` prints one name or id a line for lists and
+nothing else on success; every command answers `--json`, logins too
+(never the token). Human output stays the default when the output is a
+pipe.
+
+For clients: `GET /api/v1/me` tells every kind of credential what it is
+(its id, kind, role, repositories and end), and `DELETE
+/api/v1/me/token` deletes the token in use, whatever its kind. `GET
+/api/v1/presets` lists the upstreams a mirror or proxy may start from
+(Debian, Ubuntu, PyPI, npm, Docker Hub and more), which `POST
+/api/v1/repos` takes as `preset` and the console's new repository uses.
+A group's lists may be changed from what was read (`expect_members`,
+`expect_reserve`, `expect_block`, `expect_release`): a stale edit is 409
+with the current list. `GET /api/v1/settings/schema` describes each
+server setting. An upload with `dry_run=1` runs up to its commit, calls
+no hook, commits nothing and tells inside a 200 what it would get; a
+registry's or another format's own write asked dry is refused (400).
+`POST /api/v1/repos/<repo>/addresses/check` tells whether each of a
+repository's addresses resolves, has the right certificate and reaches
+this server. Hosted deb, rpm and apk repositories serve a generated
+`setup.sh` that sets a machine up to install from them (`curl -fsSL
+<address>/setup.sh | sudo sh`; a private one's takes `PKGPOD_TOKEN`).
+The audit log keeps each request's client address, shown to server
+admins only and held in the hash chain, and is read by who, kind,
+repository, target, time and a cursor; a repository's admins read
+their repository's at `GET /api/v1/repos/<repo>/audit`.
 
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
