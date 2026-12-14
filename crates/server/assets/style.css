@@ -1766,3 +1766,31 @@ progress.usebar.bad { accent-color: var(--bad); }
 .spark .sl { fill: none; stroke: var(--accent); stroke-width: 1.6; }
 .spark .sa { fill: var(--accent-soft); }
 .spark .sp { fill: var(--accent); }
+/* == lane p (P12a) == */
+/* A package's Scripts and Compare tabs (pkg_scripts.html, pkg_compare.html). */
+.scripts details { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); margin-bottom: 8px; }
+.scripts summary { cursor: pointer; padding: 9px 14px; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.scripts summary b { font-family: var(--mono); font-size: 14px; }
+.scripts summary .kind { font-size: 13.5px; }
+.scripts details .log { margin: 0 14px 12px; max-height: 340px; }
+.scripts details .empty-hint { margin: 0 14px 12px; }
+.cmpbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); padding: 10px 14px; margin-bottom: 14px; }
+.cmpbar .in { width: auto; height: 32px; }
+.diffsum { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+.diffsum:empty { display: none; }
+.sizeup { color: var(--warn); }
+.sizedn { color: var(--ok); }
+.diff { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); overflow: hidden; margin-top: 10px; }
+.diff > header { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 8px 14px; background: var(--head-bg); border-bottom: 1px solid var(--line); font-size: 14px; }
+.diff > header b { font-family: var(--mono); font-size: 13.5px; }
+.diff .kind { font-size: 13.5px; }
+.diff .legend { margin-left: auto; font-size: 13px; color: var(--muted); }
+.diff > .empty-hint { margin: 10px 14px; }
+.diff pre { margin: 0; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.diff pre > span { display: block; padding: 0 14px 0 0; white-space: pre; min-width: max-content; }
+.diff pre .sg { display: inline-block; width: 28px; text-align: center; color: var(--faint); }
+.diff pre .h { background: var(--accent-soft); color: var(--muted); padding-left: 28px; }
+.diff .a { background: var(--ok-bg); }
+.diff .a .sg { color: var(--ok); font-weight: 700; }
+.diff .d { background: var(--bad-bg); }
+.diff .d .sg { color: var(--bad); font-weight: 700; }

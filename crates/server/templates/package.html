@@ -1,7 +1,8 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# A package's page (PackagePage): its head, the line that installs it,
    and its tabs: Files (with what it says of itself, what it depends on,
-   what depends on it), Versions, Also in. #}
+   what depends on it), Versions, Also in; a deb or rpm package's
+   Scripts and Compare (pkg_scripts.html, pkg_compare.html). #}
 {% extends "base.html" %}
 {% block title %}{{ name }} · {{ repo }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span>{% if choices.len() > 1 %}<button class="sw" type="button" data-pop="pop-ver" aria-haspopup="true" aria-expanded="false">{{ name }} {{ version }} ▾</button>
@@ -29,6 +30,8 @@
   <button role="tab" type="button" aria-selected="true" aria-controls="pp-files">Files</button>
   <button role="tab" type="button" aria-selected="false" aria-controls="pp-versions">Versions <small>{{ choices.len() }}</small></button>
   <button role="tab" type="button" aria-selected="false" aria-controls="pp-also">Also in <small>{{ also.len() }}</small></button>
+  {% if format == "deb" || format == "rpm" %}<button role="tab" type="button" aria-selected="false" aria-controls="pp-scripts" hx-get="/r/{{ repo }}/scripts?name={{ name|urlencode }}&amp;v={{ version|urlencode }}" hx-target="#pp-scripts" hx-trigger="click once">Scripts</button>
+  {% if choices.len() > 1 %}<button role="tab" type="button" aria-selected="false" aria-controls="pp-compare">Compare</button>{% endif %}{% endif %}
 </nav>
 <section id="pp-files" role="tabpanel" data-panel>
   <table class="table">
@@ -88,6 +91,16 @@
   </table>{% endif %}
 </section>
 
+{% if format == "deb" || format == "rpm" %}<section id="pp-scripts" role="tabpanel" data-panel hidden><p class="empty">Loading…</p></section>
+{% if choices.len() > 1 %}<section id="pp-compare" role="tabpanel" data-panel hidden>
+  <form class="cmpbar" hx-get="/r/{{ repo }}/compare" hx-target="#pp-cmp-out">
+    <input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="v" value="{{ version }}">
+    <span>Compare <b>{{ version }}</b> with</span>
+    <select class="in" name="with" aria-label="Compare {{ version }} with">{% for (v, words, on) in choices %}{% if !on %}<option value="{{ v }}">{{ words }}</option>{% endif %}{% endfor %}</select>
+    <button class="btn small" type="submit">Compare</button>
+  </form>
+  <div id="pp-cmp-out"><p class="empty-hint">Pick a version: its files, size and scripts are set beside {{ version }}'s.</p></div>
+</section>{% endif %}{% endif %}
 <div id="tab" hidden></div>
 <aside class="drawer" id="d-install" role="dialog" aria-modal="true" aria-label="Install from {{ repo }}" data-src="/r/{{ repo }}/use">
   <button class="btn small x" type="button" data-close>Close</button>

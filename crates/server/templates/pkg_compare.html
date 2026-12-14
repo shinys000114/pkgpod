@@ -1,0 +1,22 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): two versions of a deb or rpm package compared
+   (ComparePart): the files a deb holds, the sizes, the scripts. #}
+<div class="cmp-out">
+{% if !note.is_empty() %}<p class="empty-hint">{{ note }}</p>{% else %}
+<div class="diffsum">{% if !rpm && files_none.is_empty() %}<span class="state ok">+ {{ added_n }} file{% if added_n != 1 %}s{% endif %} added</span><span class="state bad">− {{ removed_n }} file{% if removed_n != 1 %}s{% endif %} removed</span>{% endif %}{% for d in diffs %}<span class="state warn">{{ d.name }} changed</span>{% endfor %}</div>
+<p class="empty-hint">From {{ with }} to {{ version }}. The package: <span class="{% if grew == Some(true) %}sizeup{% else if grew == Some(false) %}sizedn{% endif %}">{{ size }}</span>.{% if rpm %} An rpm's files are not compared here, only its scriptlets.{% else if !files_none.is_empty() %} Files not compared: {{ files_none }}{% else %} Files in both are not told apart: the list keeps their paths, not their sizes.{% endif %}</p>
+{% if !added.is_empty() || !removed.is_empty() %}
+<table class="table">
+  <thead><tr><th>Change</th><th>Path</th></tr></thead>
+  <tbody>{% for p in added %}<tr><td><span class="state ok">+ Added</span></td><td><code>/{{ p }}</code></td></tr>{% endfor %}{% for p in removed %}<tr><td><span class="state bad">− Removed</span></td><td><code>/{{ p }}</code></td></tr>{% endfor %}</tbody>
+</table>
+{% if added.len() < added_n || removed.len() < removed_n %}<p class="empty-hint">Only the first {{ added.len() }} added and {{ removed.len() }} removed are listed.</p>{% endif %}
+{% endif %}
+{% for d in diffs %}<div class="diff">
+  <header><b>{{ d.name }}</b><span class="kind">{{ with }} → {{ version }}{% if d.none.is_empty() %} · {{ d.added }} line{% if d.added != 1 %}s{% endif %} added, {{ d.removed }} removed{% endif %}</span><span class="legend">+ added · - removed</span></header>
+  {% if !d.none.is_empty() %}<p class="empty-hint">{{ d.none }}</p>{% else %}<pre>{% for h in d.hunks %}<span class="h">{{ h.head }}</span>{% for (sign, line) in h.lines %}<span class="{% if *sign == '+' %}a{% else if *sign == '-' %}d{% endif %}"><span class="sg">{{ sign }}</span>{{ line }}</span>{% endfor %}{% endfor %}</pre>{% endif %}
+</div>{% endfor %}
+{% if !scripts_none.is_empty() %}<p class="empty-hint">Scripts not compared: {{ scripts_none }}</p>{% endif %}
+{% if !same.is_empty() %}<p class="empty-hint">{{ same }}</p>{% endif %}
+{% endif %}
+</div>

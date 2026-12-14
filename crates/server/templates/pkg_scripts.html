@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): a deb or rpm package's scripts (ScriptsPart), read
+   from the stored package when its Scripts tab is opened. #}
+<div class="scripts">
+{% if !none.is_empty() && scripts.is_empty() %}<p class="empty-hint">{{ none }}</p>{% else %}
+<p class="empty-hint">{% if format == "deb" %}What dpkg runs as root when {{ version }} is installed, upgraded or removed, as the package has them.{% else %}What rpm runs as root when {{ version }} is installed, upgraded or erased, as its header has them.{% endif %} Read them before you install from somewhere new.</p>
+{% for x in scripts %}<details><summary><b>{{ x.name }}</b><span class="kind">{{ x.when }} · {{ x.lines }} line{% if x.lines != 1 %}s{% endif %}, {{ x.size }}{% if !x.prog.is_empty() %} · run by {{ x.prog }}{% endif %}</span></summary>{% if x.text.is_empty() %}<p class="empty-hint">No text: rpm runs {{ x.prog }} itself.</p>{% else %}<pre class="log">{{ x.text }}</pre>{% endif %}{% if x.cut %}<p class="empty-hint">Only its first {{ cap }} are shown.</p>{% endif %}</details>
+{% endfor %}
+{% if !missing.is_empty() %}<p class="empty-hint">No {{ missing }} in this package.</p>{% endif %}
+{% endif %}
+</div>

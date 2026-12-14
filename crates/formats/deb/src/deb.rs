@@ -435,6 +435,73 @@ fn list_data_tar(ext: &str, r: impl Read) -> Result<Vec<String>, NotListed> {
     Ok(out)
 }
 
+/// The maintainer scripts dpkg runs, debconf's `config` and the
+/// `triggers` file, in the order a package page shows them.
+pub const SCRIPTS: [&str; 6] = [
+    "preinst", "postinst", "prerm", "postrm", "config", "triggers",
+];
+
+/// A maintainer script of a package ([`maintainer_scripts`]): its text
+/// as far as it is read (bytes not UTF-8 shown as U+FFFD), its whole
+/// size, and whether it was cut at the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    pub name: String,
+    pub text: String,
+    pub size: u64,
+    pub cut: bool,
+}
+
+/// The maintainer scripts of a `.deb` ([`SCRIPTS`], those it has, in
+/// that order), each read up to `cap` bytes. Only the ar members up to
+/// control.tar are read, and of control.tar no more than the control
+/// file's own bound: what dpkg would run, read when someone looks, not
+/// kept.
+pub fn maintainer_scripts<R: Read>(r: R, cap: u64) -> Result<Vec<Script>, Error> {
+    let mut archive = ar::Archive::new(ArGuard::new(r));
+    while let Some(entry) = archive.next_entry() {
+        let mut entry = entry.map_err(|e| Error::Format(format!("not an ar archive: {e}")))?;
+        let id = String::from_utf8_lossy(entry.header().identifier()).to_string();
+        let id = id.trim_end_matches('/');
+        if id == "control.tar" || id.starts_with("control.tar.") {
+            let compression = id.strip_prefix("control.tar").unwrap_or_default();
+            return scripts_of_tar(decompressor(compression, &mut entry)?, cap);
+        }
+    }
+    Err(Error::Format("missing control.tar member".into()))
+}
+
+/// The scripts of control.tar `r` ([`maintainer_scripts`]).
+fn scripts_of_tar(r: impl Read, cap: u64) -> Result<Vec<Script>, Error> {
+    let mut tar = tar::Archive::new(r.take(MAX_CONTROL_TAR));
+    let mut found: Vec<Script> = Vec::new();
+    // Raw entries, as for the control file: a long name or a pax header
+    // is not read whole.
+    for entry in tar.entries()?.raw(true) {
+        let entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().to_string();
+        let name = path.trim_start_matches("./");
+        if !SCRIPTS.contains(&name) || found.iter().any(|s| s.name == name) {
+            continue;
+        }
+        let size = entry.header().size()?;
+        let name = name.to_string();
+        let mut bytes = Vec::new();
+        entry.take(cap).read_to_end(&mut bytes)?;
+        found.push(Script {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            cut: size > cap,
+            size,
+            name,
+        });
+    }
+    found.sort_by_key(|s| SCRIPTS.iter().position(|n| *n == s.name));
+    Ok(found)
+}
+
 /// The control file of control.tar. What follows it is not read: the ar
 /// entry passes the rest of its bytes to the hasher when dropped.
 fn read_control_tar(r: impl Read) -> Result<Paragraph, Error> {
@@ -758,6 +825,43 @@ mod tests {
         let (info, files) = read_deb_listed(&ar[..]).unwrap();
         assert_eq!(info.name(), "x");
         assert!(files.unwrap_err().starts_with("data.tar: "));
+    }
+
+    /// The maintainer scripts, in dpkg's order whatever the tar's, each
+    /// cut at the cap and said so; nothing else of control.tar, and
+    /// nothing past it.
+    #[test]
+    fn maintainer_scripts_are_read_capped_in_order() {
+        let control = tar_of(&[
+            ("./control", tar::EntryType::Regular, b"Package: x\n"),
+            ("./postrm", tar::EntryType::Regular, b"#!/bin/sh\nexit 0\n"),
+            ("./md5sums", tar::EntryType::Regular, b"0  usr/x\n"),
+            (
+                "./preinst",
+                tar::EntryType::Regular,
+                b"#!/bin/sh\necho hello\n",
+            ),
+            ("./config", tar::EntryType::Directory, b""),
+        ]);
+        let binary = ("debian-binary", &b"2.0\n"[..]);
+        let ar = ar_of(&[binary, ("control.tar", &control), ("data.tar.xz", b"no xz")]);
+        let s = maintainer_scripts(&ar[..], 1024).unwrap();
+        let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["preinst", "postrm"]);
+        assert_eq!(s[0].text, "#!/bin/sh\necho hello\n");
+        assert_eq!((s[0].size, s[0].cut), (21, false));
+        let cut = maintainer_scripts(&ar[..], 4).unwrap();
+        assert_eq!((cut[0].text.as_str(), cut[0].cut), ("#!/b", true));
+        let none = ar_of(&[binary, ("data.tar", b"")]);
+        assert!(maintainer_scripts(&none[..], 4).is_err());
+        let gz = {
+            use std::io::Write as _;
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&control).unwrap();
+            e.finish().unwrap()
+        };
+        let ar = ar_of(&[binary, ("control.tar.gz", &gz)]);
+        assert_eq!(maintainer_scripts(&ar[..], 1024).unwrap(), s);
     }
 
     #[test]

@@ -1049,7 +1049,7 @@ fn also_in(app: &App, caller: &Caller, r: &pkgpod_engine::RepoInfo, name: &str) 
 /// in Settings reads them: not to who has not logged in). A list that
 /// cannot be read now is said in fixed words (its error names the
 /// store's paths) and logged.
-fn files_of(
+pub(crate) fn files_of(
     store: &pkgpod_base::store::Store,
     sha: &pkgpod_base::Digest,
     how: bool,
@@ -1111,7 +1111,7 @@ fn pool_path(
 
 /// The catalog rows of the package named `name` (that name, not a part
 /// of one) in the repositories of `ids`: by repository, then path.
-fn named(app: &App, name: &str, ids: &[i64]) -> Result<Vec<pkgpod_engine::Found>> {
+pub(crate) fn named(app: &App, name: &str, ids: &[i64]) -> Result<Vec<pkgpod_engine::Found>> {
     let ids = json!(ids).to_string();
     Ok(app.db.read(|c| {
         let mut st = c.prepare_cached(

@@ -91,6 +91,8 @@ mod versions;
 mod audit_log;
 mod charts;
 mod paging;
+// Lane p (P12a): a package's scripts and two versions compared.
+mod pkg_scripts;
 
 pub(crate) use account::*;
 pub(crate) use activity_page::*;
@@ -395,6 +397,9 @@ pub fn router() -> Router<Arc<App>> {
         // Lane l (P12a): charts of downloads, read after their pages.
         .route("/r/{repo}/chart/downloads", get(charts::downloads_part))
         .route("/r/{repo}/chart/package", get(charts::package_part))
+        // Lane p (P12a): a package's scripts and two versions compared.
+        .route("/r/{repo}/scripts", get(pkg_scripts::scripts_part))
+        .route("/r/{repo}/compare", get(pkg_scripts::compare_part))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -608,6 +613,9 @@ pub(crate) const ANON_OK: &[&str] = &[
     // Lane l (P12a): charts of downloads, read as the page is.
     "/r/{repo}/chart/downloads",
     "/r/{repo}/chart/package",
+    // Lane p (P12a): a package's scripts and two versions compared.
+    "/r/{repo}/scripts",
+    "/r/{repo}/compare",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];

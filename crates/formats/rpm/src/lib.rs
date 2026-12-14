@@ -28,6 +28,7 @@
 //! `repo_gpgcheck=1`.
 
 pub mod header;
+pub mod scripts;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
