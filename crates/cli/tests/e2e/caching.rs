@@ -585,7 +585,7 @@ fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
     );
     sql(&s, &aged);
     assert_eq!(sha_of(&by_hash("", &old)), (200, Some(old.clone())));
-    s.cli(&["label", "delete", "busy", "first"]).unwrap();
+    s.cli(&["label", "delete", "busy", "first", "-y"]).unwrap();
     let taken = format!("DELETE FROM versions WHERE repo = {busy} AND seq < {second}");
     sql(&s, &taken);
     assert_eq!(sha_of(&by_hash("", &old)).0, 404, "its versions taken");
@@ -724,7 +724,7 @@ fn cache_class_rpm_repodata_kept_with_its_versions_while_versions_change() {
     );
     sql(&s, &aged);
     assert_eq!(get("", &old[0]), 200);
-    s.cli(&["label", "delete", "rp", "first"]).unwrap();
+    s.cli(&["label", "delete", "rp", "first", "-y"]).unwrap();
     let taken = format!("DELETE FROM versions WHERE repo = {rp} AND seq < {second}");
     sql(&s, &taken);
     assert_eq!(get("", &old[0]), 404, "its versions taken");

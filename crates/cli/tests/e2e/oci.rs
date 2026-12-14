@@ -833,7 +833,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     assert_eq!(paths(true), sorted(&index));
     let all = paths(false);
     assert!(all.contains(&"app/manifests/multi".to_string()), "{all:?}");
-    s.cli(&["cache", "evict", "op", "app/manifests/multi"])
+    s.cli(&["cache", "evict", "op", "app/manifests/multi", "-y"])
         .unwrap();
     let left: Vec<String> = all
         .into_iter()
@@ -3068,7 +3068,7 @@ fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
 
     // The other tag's row goes: no kept tag but the quarantined one
     // reaches the shared layer.
-    p.cli(&["cache", "evict", "op", "app/manifests/1.1"])
+    p.cli(&["cache", "evict", "op", "app/manifests/1.1", "-y"])
         .unwrap();
     refused(&shared_layer, "multi");
     refused(&format!("/v2/op/app/blobs/{cfg}"), "multi");

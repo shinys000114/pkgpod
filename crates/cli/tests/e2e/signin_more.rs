@@ -371,7 +371,7 @@ fn signin_the_last_rule_removed_takes_its_places_out() {
         places(&s, "carol"),
         ["devs member corp", "hand member hand"]
     );
-    s.pkgpod("signin group delete corp");
+    s.pkgpod("signin group delete corp -y");
     let none = json!({"sub": "c-1", "preferred_username": "carol"});
     let (st, page, _) = sso_sign_in(&s, &corp, "corp", none);
     assert_eq!(st, 200, "{page}");
@@ -705,7 +705,7 @@ fn signin_places_of_removed_rules_are_shown_until_taken_out() {
         r.contains(gone) && r.contains("<tr><td>ops</td><td>carol, dave</td></tr>"),
         "{r}"
     );
-    s.pkgpod("signin group delete corp");
+    s.pkgpod("signin group delete corp -y");
     let r = rules();
     assert!(
         r.contains("No rules: corp puts nobody in a team any more.")

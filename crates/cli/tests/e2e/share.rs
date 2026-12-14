@@ -187,9 +187,9 @@ fn share_a_file_until_its_uses_are_gone() {
     );
     assert_eq!(fetch(&third).status, 200);
     cli_ok(&s, "repo create other --format files");
-    let e = cli_fails(&s, &format!("share delete other {id}"));
+    let e = cli_fails(&s, &format!("share delete other {id} -y"));
     assert!(e.contains(&format!("no share link {id} in other")), "{e}");
-    let out = cli_ok(&s, &format!("share delete docs {id}"));
+    let out = cli_ok(&s, &format!("share delete docs {id} -y"));
     assert!(
         out.contains(&format!("share link {id} of docs deleted")),
         "{out}"
@@ -262,7 +262,7 @@ fn share_repositories_named_list_and_revoke() {
         let listed = s.json(&["share", "list", name]);
         assert_eq!(listed[0]["path"], "a.txt", "{listed}");
         let id = listed[0]["id"].to_string();
-        cli_ok(&s, &format!("share delete {name} {id}"));
+        cli_ok(&s, &format!("share delete {name} {id} -y"));
         assert_eq!(fetch(&url).status, 404);
     }
     let (_, e) = s.unparsed("share list");
@@ -343,7 +343,7 @@ fn share_links_keep_redactions_and_states() {
         Some("redacted: holds a key")
     );
     assert_eq!(r.h("cache-control").as_deref(), Some("no-store"));
-    cli_ok(&s, "redaction delete docs conf/a.txt");
+    cli_ok(&s, "redaction delete docs conf/a.txt -y");
     assert_eq!(fetch(&url).status, 200, "its one use left");
     assert_eq!(fetch(&url).status, 404);
 

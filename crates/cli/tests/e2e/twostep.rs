@@ -1658,7 +1658,7 @@ fn two_step_an_admin_resets_it_and_previews_the_policy() {
     assert_eq!(st, 403, "server admins only");
 
     // Through the API, by a server admin.
-    let out = s.pkgpod("user reset-2fa dev");
+    let out = s.pkgpod("user reset-2fa dev -y");
     assert!(
         out.contains("the authenticator app, 10 recovery codes"),
         "{out}"

@@ -206,7 +206,10 @@ fn labels_protect_with_the_cli() {
         (&json!("stable"), &json!(true))
     );
     s.cli_upload_text("hello-2.txt", "hello again", "acme");
-    for line in ["label set acme stable --force", "label delete acme stable"] {
+    for line in [
+        "label set acme stable --force",
+        "label delete acme stable -y",
+    ] {
         let e = s.try_pkgpod(line).unwrap_err();
         assert!(e.contains("label stable is protected"), "{line}: {e}");
     }
@@ -221,7 +224,7 @@ fn labels_protect_with_the_cli() {
         s.pkgpod("label set acme stable --force").trim(),
         "stable -> version 3"
     );
-    s.pkgpod("label delete acme stable");
+    s.pkgpod("label delete acme stable -y");
     assert_eq!(s.json(&["label", "list", "acme"]), json!([]));
 }
 
@@ -732,7 +735,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         "dev",
         path,
     ];
-    let out = s.cli(&args).unwrap();
+    let out = s.cli(&[&args[..], &["--plan"]].concat()).unwrap();
     assert!(
         out.contains(
             "promoted 1 path(s) as hotfix prod-fix2 on prod (version 3) from dev version 3"
@@ -743,7 +746,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         out.contains("warning: hello 1.0.2 (amd64) in stable needs libnone"),
         "{out}"
     );
-    assert!(out.contains("not applied"), "{out}");
+    assert!(out.contains("pkgpod apply "), "{out}");
     let out = s.cli(&[&args[..], &["-y"]].concat()).unwrap();
     assert!(out.contains("version 8"), "{out}");
     let v = s.json(&["versions", "acme"]);

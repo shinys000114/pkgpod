@@ -162,7 +162,7 @@ fn tokens_master_makes_host_tokens_that_go_with_it() {
     );
 
     // Deleting the master deletes its hosts' tokens.
-    s.pkgpod(&format!("token delete {master_id}"));
+    s.pkgpod(&format!("token delete {master_id} -y"));
     for t in [&again, &web2] {
         assert_eq!(get(&s.url("/hello/a.txt"), Some(("token", t))).0, 401);
     }
@@ -733,11 +733,22 @@ fn offboard_plans_then_applies() {
     assert_eq!(plan["trust_rules"], json!(["ci"]), "{plan}");
     assert_eq!(plan["only_admin_of"], json!(["hello"]), "{plan}");
     assert_eq!(plan["teams"], json!([]), "{plan}");
-    // Asked first: not applied without a terminal.
-    let out = s.pkgpod("user offboard leaver");
+    // Asked first: shown, and not applied without a terminal (exit 2).
+    let out = s
+        .cmd()
+        .args(["user", "offboard", "leaver"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let (said, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(2), "{said} {err}");
+    assert!(said.contains("trust rules acting as it"), "{said}");
     assert!(
-        out.contains("not applied") && out.contains("trust rules acting as it"),
-        "{out}"
+        err.contains("not offboarded") && err.contains("-y"),
+        "{err}"
     );
     let (st, _, _) = call(
         &s,

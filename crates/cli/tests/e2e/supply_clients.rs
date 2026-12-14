@@ -505,7 +505,7 @@ fn redacted_files_are_gone_for_apt_and_pip() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.bytes().unwrap().as_ref(), data.as_slice());
-        s.cli(&["redaction", "delete", "ppa", &pool]).unwrap();
+        s.cli(&["redaction", "delete", "ppa", &pool, "-y"]).unwrap();
         for (n, base) in bases.iter().enumerate() {
             let a = s.dir.path().join(format!("apt{n}"));
             succeeded(apt_at(&a, base, &["download", "hello"]));
@@ -529,7 +529,7 @@ fn redacted_files_are_gone_for_apt_and_pip() {
             let (ok, out) = pip(&["--index-url", &index, "hello"], &t);
             assert!(!ok && out.contains("410"), "{r}: {out}");
         }
-        s.cli(&["redaction", "delete", "py", &sha]).unwrap();
+        s.cli(&["redaction", "delete", "py", &sha, "-y"]).unwrap();
         for r in ["py", "pg"] {
             let index = s.url(&format!("/{r}/simple/"));
             succeeded(pip(&["--index-url", &index, "hello"], &t));

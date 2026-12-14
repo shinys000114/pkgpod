@@ -129,8 +129,7 @@ fn deb_repository_with_apt() {
     }
 
     // Rollback through a plan.
-    let plan = s.cli(&["rollback", "ppa", "before-two"]).unwrap();
-    assert!(plan.contains("not applied"), "{plan}");
+    let plan = s.cli(&["rollback", "ppa", "before-two", "--plan"]).unwrap();
     let id = plan.split("pkgpod apply ").nth(1).unwrap();
     s.cli(&["apply", id.split_whitespace().next().unwrap()])
         .unwrap();
@@ -1016,7 +1015,7 @@ fn deb_snapshot_by_hash_of_an_older_version() {
     );
     assert_eq!(get(&s.url(&none), None).0, 404);
     // Retention took the older versions: their names are gone.
-    s.cli(&["label", "delete", "ppa", "first"]).unwrap();
+    s.cli(&["label", "delete", "ppa", "first", "-y"]).unwrap();
     sql(
         &s,
         "DELETE FROM versions WHERE seq < (SELECT max(seq) FROM versions)",
@@ -1112,12 +1111,12 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     let extra = deb("hello-extra", "1.0.0", "Depends: libnone\n");
     s.cli(&["upload", "base", &extra]).unwrap();
     let path = "dists/stable/main/hello-extra_1.0.0_amd64.deb";
-    let out = s.cli(&["promote", "base", "acme", path]).unwrap();
+    let out = s.cli(&["promote", "base", "acme", path, "--plan"]).unwrap();
     assert!(
         out.contains("warning: hello-extra 1.0.0 (amd64) in stable needs libnone"),
         "{out}"
     );
-    assert!(out.contains("not applied"), "{out}");
+    assert!(out.contains("pkgpod apply "), "{out}");
     s.cli(&["repo", "set", "acme", "deps_check=block"]).unwrap();
     let before = s.json(&["versions", "acme"]).as_array().unwrap().len();
     let err = s.cli(&["promote", "base", "acme", path, "-y"]).unwrap_err();

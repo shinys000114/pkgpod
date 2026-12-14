@@ -341,7 +341,7 @@ fn cli_commands_in_scripts() {
         .unwrap()
         .iter()
         .find(|t| t["name"] == "follow");
-    cli_ok(&s, &format!("token delete {}", id.unwrap()["id"]));
+    cli_ok(&s, &format!("token delete {} -y", id.unwrap()["id"]));
     let t0 = Instant::now();
     let status = loop {
         if let Some(st) = ch.try_wait().unwrap() {
@@ -443,4 +443,133 @@ fn cli_expires_takes_a_duration() {
     let (code, e) = s.unparsed("token create nightly --expires-days 30");
     assert_eq!(code, 2, "{e}");
     assert!(e.contains("'--expires-days'"), "{e}");
+}
+
+/// `pkgpod <line>` with `env`, stdin no terminal: its exit code, output
+/// and errors (it may fail).
+fn run_cli(s: &Server, line: &str, env: &[(&str, &str)]) -> (i32, String, String) {
+    let out = s
+        .cmd()
+        .args(line.split_whitespace())
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// What deletes something or cannot be undone asks first. Where no one
+/// can answer (no terminal, --no-input, PKGPOD_NO_INPUT=1) nothing is
+/// done: exit 2 and a line naming -y. A plan is shown and not applied
+/// (exit 2, naming pkgpod apply); --plan shows it with its id and exits
+/// 0, as --json prints it, neither applying it; -y applies.
+#[test]
+fn cli_asks_first_and_exits_2_where_no_one_answers() {
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "repo create r --format files");
+    upload_text(&s, "r", "a.txt", "hello");
+    cli_ok(&s, "grant set r user:dev read");
+    let granted = || cli_ok(&s, "grant list r").contains("user:dev");
+    // A delete the server does not ask about, and one it does.
+    let no = [("PKGPOD_NO_INPUT", "1")];
+    for (line, env) in [
+        ("grant delete r user:dev", &[][..]),
+        ("--no-input grant delete r user:dev", &[]),
+        ("grant delete r user:dev", &no),
+        ("repo delete r", &[]),
+        ("repo delete r --no-input", &[]),
+    ] {
+        let (code, _, e) = run_cli(&s, line, env);
+        assert_eq!(code, 2, "{line}: {e}");
+        assert!(e.contains("not deleted") && e.contains("-y"), "{line}: {e}");
+        assert_eq!(
+            e.trim().lines().last().map(|l| l.contains("-y")),
+            Some(true)
+        );
+    }
+    assert!(granted() && cli_ok(&s, "repo list").contains('r'));
+    // A password is not asked for either: it says how to give it.
+    let (code, _, e) = run_cli(&s, "login -u dev --no-input", &[]);
+    assert_eq!(code, 2, "{e}");
+    assert!(e.contains("--password-stdin"), "{e}");
+    // A plan: shown, not applied.
+    let kept = || cli_ok(&s, "ls r").contains("a.txt");
+    let (code, out, e) = run_cli(&s, "rm r a.txt", &[]);
+    assert_eq!(code, 2, "{out} {e}");
+    assert!(
+        out.contains("a.txt") && e.contains("pkgpod apply"),
+        "{out} {e}"
+    );
+    assert!(kept());
+    let (code, out, e) = run_cli(&s, "rm r a.txt --plan", &[]);
+    assert_eq!(code, 0, "{out} {e}");
+    let id = out
+        .split("pkgpod apply ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no plan id: {out}"))
+        .to_string();
+    assert!(out.contains(&format!("plan {id}")), "{out}");
+    let v = s.json(&["rm", "r", "a.txt"]);
+    assert!(v["plan"].is_string(), "{v}");
+    assert!(kept());
+    cli_ok(&s, &format!("apply {id}"));
+    assert!(!kept());
+    cli_ok(&s, "grant delete r user:dev -y");
+    assert!(!granted());
+}
+
+/// On a terminal the question is asked and its answer taken; with
+/// --no-input (or PKGPOD_NO_INPUT=1) nothing is asked there either.
+#[test]
+fn cli_no_input_asks_nothing_on_a_terminal() {
+    if !pkgpod_deb::testutil::have("script") {
+        return;
+    }
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "repo create r --format files");
+    for u in ["dev", "admin"] {
+        cli_ok(&s, &format!("grant set r user:{u} read"));
+    }
+    // `pkgpod <args>` on a pseudo-terminal (script(1)), `answer` typed.
+    let on_tty = |args: &str, answer: &str, env: &[(&str, &str)]| {
+        use std::io::Write;
+        let mut sh = Command::new("script");
+        sh.args(["-qec", &format!("exec \"$PKGPOD\" {args}"), "/dev/null"])
+            .env("PKGPOD", env!("CARGO_BIN_EXE_pkgpod"))
+            .env("SHELL", "/bin/sh")
+            .env("XDG_CONFIG_HOME", s.dir.path().join("cfg"))
+            .env("PKGPOD_URL", &s.api)
+            .env_remove("PKGPOD_TOKEN")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = sh.spawn().unwrap();
+        let _ = ch.stdin.take().unwrap().write_all(answer.as_bytes());
+        let out = ch.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        (out.status.code().unwrap_or(-1), said)
+    };
+    let granted = |u: &str| cli_ok(&s, "grant list r").contains(&format!("user:{u}"));
+    let (code, said) = on_tty("grant delete r user:dev", "y\n", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("[y/N]"), "{said}");
+    assert!(!granted("dev"));
+    let (code, said) = on_tty("--no-input grant delete r user:admin", "y\n", &[]);
+    assert_eq!(code, 2, "{said}");
+    assert!(!said.contains("[y/N]") && said.contains("add -y"), "{said}");
+    let no = [("PKGPOD_NO_INPUT", "1")];
+    let (code, said) = on_tty("grant delete r user:admin", "y\n", &no);
+    assert_eq!(code, 2, "{said}");
+    assert!(granted("admin"));
+    let (code, said) = on_tty("login -u dev", "dev-password\n", &no);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("--password-stdin"), "{said}");
 }

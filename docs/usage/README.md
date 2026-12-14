@@ -939,8 +939,11 @@ read that repository; to others its summary ends `from a repository
 not shown` (in the versions, the status and the Activity tab).
 
 Changes to a repository's tree are **plans**: the CLI first shows what
-would change and asks; `-y` applies without asking; when not run on a
-terminal it prints `pkgpod apply <plan>` instead. A plan is kept for an
+would change and asks; `-y` applies without asking; `--plan` prints the
+plan and its id and applies nothing (exit 0), as `--json` prints its
+JSON; with no one to ask (no terminal, or `--no-input`) it prints the
+plan, applies nothing and exits 2 naming `pkgpod apply <plan>` and
+`-y`. A plan is kept for an
 hour and is applied only if the repository has not changed meanwhile.
 Uploads are applied at once. A plan that leaves a link (a files
 repository's link, an image's or a package's tag) pointing at nothing
@@ -2154,6 +2157,16 @@ login, else port 8090 of the loopback address over http; `--token` (or `PKGPOD_T
 else the saved login's token when the URL is the saved login's server
 (another server gets none). `--json` prints the API's JSON instead
 of tables. `pkgpod <command> --help` describes every command.
+
+What deletes something or cannot be undone asks first on the terminal
+(`-y` goes ahead without asking), as plans do. Where no one can
+answer, standard input not a terminal or `--no-input` given
+(`PKGPOD_NO_INPUT=1`), nothing is asked and nothing of that is done: the
+command exits 2 with a line saying what to add (`-y`, or `pkgpod apply
+<plan>`), and a password or a code it would ask for names
+`--password-stdin` or `PKGPOD_OTP` instead. Exit codes: 0 done, 1 any
+other failure, 2 a usage error, an invalid request or an answer needed,
+3 a conflict (plan again), 4 not found, 7 not allowed.
 
 ```sh
 pkgpod login --url https://pkg.example.org:8090 -u admin --admin   # asks for the password

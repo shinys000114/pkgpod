@@ -39,6 +39,16 @@ struct Cli {
     /// Print the API's JSON instead of tables.
     #[arg(long, global = true)]
     json: bool,
+    /// Ask nothing (no password, code or confirmation): what would need
+    /// an answer exits 2 saying what to give instead (-y,
+    /// --password-stdin, PKGPOD_OTP). Without a terminal it is so too.
+    #[arg(
+        long,
+        global = true,
+        env = "PKGPOD_NO_INPUT",
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
+    no_input: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -158,7 +168,7 @@ pub(crate) enum Cmd {
         /// Parameters (lists comma-separated).
         params: Vec<String>,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// List a directory of a repository.
     Ls {
@@ -204,7 +214,7 @@ pub(crate) enum Cmd {
         repo: String,
         version: String,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// Copy paths of one repository into another of the same format; from
     /// a deb mirror, packages (name or name=version) of one of its dists.
@@ -237,7 +247,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         replace: bool,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// Remove paths from a repository.
     Rm {
@@ -245,7 +255,7 @@ pub(crate) enum Cmd {
         #[arg(required = true)]
         paths: Vec<String>,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// Search packages by name.
     Search {
@@ -375,7 +385,7 @@ pub(crate) enum Cmd {
     Cleanup {
         repo: Option<String>,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// A proxy's cache: list it (by path prefix), pin, unpin, evict or
     /// prefetch paths, or forget its cached lists (kept files stay).
@@ -463,7 +473,7 @@ pub(crate) enum Cmd {
         )]
         params: Vec<String>,
         #[command(flatten)]
-        yes: cmd::Yes,
+        yes: cmd::PlanYes,
     },
     /// A version of a repository as one tar, to serve elsewhere with any
     /// web server (offline): its served tree as its snapshot address
@@ -602,7 +612,12 @@ pub(crate) enum ShareCmd {
     List { repo: String },
     /// Delete a share link, by its id (pkgpod share list): it stops
     /// working.
-    Delete { repo: String, id: i64 },
+    Delete {
+        repo: String,
+        id: i64,
+        #[command(flatten)]
+        yes: cmd::Yes,
+    },
 }
 
 /// `pkgpod name`.
@@ -800,6 +815,7 @@ enum AdminCmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    term::set_no_input(cli.no_input);
     if !matches!(cli.cmd, Cmd::Serve(_)) {
         quiet_when_output_is_cut();
     }
@@ -973,10 +989,14 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
         } => {
             let pw = if password_stdin {
                 term::read_stdin_line()
+                    .map_err(|e| client::CliError::other(format!("reading the password: {e}")))?
             } else {
-                term::read_password(&format!("New password for {user}: "), "--password-stdin")
-            }
-            .map_err(|e| client::CliError::other(format!("reading the password: {e}")))?;
+                term::secret(
+                    &format!("New password for {user}: "),
+                    "--password-stdin",
+                    "password",
+                )?
+            };
             if app.auth.user(&user).is_ok() {
                 let n = app
                     .auth

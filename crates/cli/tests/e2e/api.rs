@@ -198,7 +198,7 @@ fn changes_that_would_break_something() {
         let e = listener("extra", &addr).unwrap_err();
         assert!(e.contains(said), "{addr}: {e}");
     }
-    s.cli(&["listener", "delete", "named"]).unwrap();
+    s.cli(&["listener", "delete", "named", "-y"]).unwrap();
 
     // Lists cut at their limit say so.
     s.mkrepo("many --format files");
@@ -1641,7 +1641,7 @@ fn status_badges_and_metrics() {
     assert_eq!(badge(&format!("priv/status.svg?token={tok}")).0, 404);
     assert!(s.json(&["badge", "show", "priv"])["token"].is_null());
     let new_badge_token = || {
-        let v = s.json(&["badge", "create", "priv"]);
+        let v = s.json(&["badge", "create", "priv", "-y"]);
         v["token"].as_str().unwrap().to_string()
     };
     let bt = new_badge_token();
@@ -1660,7 +1660,7 @@ fn status_badges_and_metrics() {
     assert_ne!(bt, bt2);
     assert_eq!(badge(&format!("priv/status.svg?token={bt}")).0, 404);
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 200);
-    s.cli(&["badge", "delete", "priv"]).unwrap();
+    s.cli(&["badge", "delete", "priv", "-y"]).unwrap();
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 404);
     // Only a repository admin manages it.
     let reader = s.mktoken("r --repos priv");
@@ -2000,7 +2000,7 @@ fn webhooks_send_what_happens() {
         Some(("u", "u-password-12345")),
     );
     assert_eq!(st, 403);
-    s.cli(&["webhook", "delete", "gh"]).unwrap();
+    s.cli(&["webhook", "delete", "gh", "-y"]).unwrap();
     assert!(!s.cli(&["webhook", "list"]).unwrap().contains("dispatches"));
 }
 

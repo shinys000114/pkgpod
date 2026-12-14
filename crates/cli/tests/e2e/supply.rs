@@ -334,7 +334,7 @@ fn redacted_file_of_a_hosted_repository() {
     let e = cli_fails(&s, &format!("redaction create docs {other}"));
     assert!(e.contains("holds no file"), "{e}");
 
-    cli_ok(&s, "redaction delete docs conf/a.txt");
+    cli_ok(&s, "redaction delete docs conf/a.txt -y");
     assert_eq!(anon(&s, "/docs/conf/a.txt").status, 200);
     assert_eq!(s.json(&["redaction", "list", "docs"]), json!([]));
     assert_eq!(
@@ -384,7 +384,7 @@ fn redacted_wheel_takes_its_metadata() {
     assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
     assert_eq!(audited_rows(&s, "ph", "redact").len(), 2);
 
-    cli_ok(&s, &format!("redaction delete ph {at}"));
+    cli_ok(&s, &format!("redaction delete ph {at} -y"));
     for p in [&whl, &meta] {
         assert_eq!(anon(&s, p).status, 200, "{p}");
     }
@@ -422,7 +422,7 @@ fn redacted_and_quarantined_on_a_proxy() {
     let r = anon(&s, "/fp/a.txt");
     assert_eq!(r.status, 410, "{}", r.body);
     assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("redacted: leaked"));
-    cli_ok(&s, "redaction delete fp a.txt");
+    cli_ok(&s, "redaction delete fp a.txt -y");
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
 
     cli_ok(
@@ -483,7 +483,7 @@ fn oci_redacted_and_quarantined() {
     cli_ok(&s, &format!("redaction create img {l1} --reason leaked"));
     let r = ask(&anon_reg, &blob);
     assert_eq!(r.status, 410, "{}", r.body);
-    cli_ok(&s, &format!("redaction delete img {l1}"));
+    cli_ok(&s, &format!("redaction delete img {l1} -y"));
     assert_eq!(ask(&anon_reg, &blob).status, 200);
 
     cli_ok(&s, "state set img app@1.0.0 quarantined --reason bad");
@@ -498,7 +498,7 @@ fn oci_redacted_and_quarantined() {
     assert_eq!(ask(&anon_reg, "/v2/img/app/manifests/1.0.0").status, 200);
     cli_ok(&s, &format!("redaction create img {d1}"));
     assert_eq!(ask(&anon_reg, "/v2/img/app/manifests/1.0.0").status, 410);
-    cli_ok(&s, &format!("redaction delete img {d1}"));
+    cli_ok(&s, &format!("redaction delete img {d1} -y"));
 
     // A proxy of it.
     let p = Server::start();
@@ -524,7 +524,7 @@ fn oci_redacted_and_quarantined() {
         ask(&preg, &format!("/v2/op/app/manifests/{d1}")).status,
         410
     );
-    cli_ok(&p, &format!("redaction delete op {d1}"));
+    cli_ok(&p, &format!("redaction delete op {d1} -y"));
     cli_ok(&p, "state set op app@1.0.0 quarantined");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 403);
     // Asked for by its digest: refused as its tag is.
@@ -803,7 +803,7 @@ fn oci_held_image_blobs_and_referrers() {
     // Nor one redacted there.
     cli_ok(&s, &format!("redaction create src {gone}"));
     assert_eq!(mount(&gone), 202);
-    cli_ok(&s, &format!("redaction delete src {gone}"));
+    cli_ok(&s, &format!("redaction delete src {gone} -y"));
     assert_eq!(mount(&gone), 201);
 
     // A referrer pushed by digest, then kept by a held index: listed to

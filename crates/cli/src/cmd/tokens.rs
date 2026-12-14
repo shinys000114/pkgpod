@@ -254,7 +254,6 @@ pub(super) fn review(x: &Ctx, repo: Option<&str>) -> Result<(), CliError> {
 /// `pkgpod user offboard USER`: the plan shown, then applied once asked
 /// (or with `--yes`).
 pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
-    use std::io::IsTerminal;
     let path = format!("/api/v1/users/{}/offboard", enc(user));
     let plan = x.c.get(&path)?;
     let show = |v: &Value| {
@@ -295,7 +294,12 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
             return Ok(());
         }
         show(&plan);
-        if !std::io::stdin().is_terminal() || !term::confirm("Offboard?") {
+        if !term::interactive() {
+            return Err(CliError::usage(
+                "not offboarded: no terminal to ask on (run again with -y to apply)",
+            ));
+        }
+        if !term::confirm("Offboard?") {
             println!("not applied (run again with -y to apply)");
             return Ok(());
         }

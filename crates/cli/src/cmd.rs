@@ -2,8 +2,6 @@
 
 //! Client commands: each one a call (or a plan and its apply) of the API.
 
-use std::io::IsTerminal;
-
 use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -20,9 +18,22 @@ pub(crate) use tokens::warn_token_ends;
 
 #[derive(Args)]
 pub struct Yes {
-    /// Apply without asking.
+    /// Go ahead without asking (needed where no one can be asked).
     #[arg(long, short)]
     yes: bool,
+}
+
+/// A plan's choices: apply it at once, show it and apply nothing, or
+/// (neither) show it and ask.
+#[derive(Args)]
+pub struct PlanYes {
+    /// Apply without asking (needed where no one can be asked).
+    #[arg(long, short)]
+    yes: bool,
+    /// Print the plan and its id, and apply nothing (pkgpod apply ID
+    /// applies it).
+    #[arg(long, conflicts_with = "yes")]
+    plan: bool,
 }
 
 #[derive(Subcommand)]
@@ -149,7 +160,12 @@ pub enum RepoTokenCmd {
     /// The repository's tokens, none's secret.
     List { repo: String },
     /// Delete one, by its id (pkgpod repo token list): it stops working.
-    Delete { repo: String, id: i64 },
+    Delete {
+        repo: String,
+        id: i64,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 #[derive(Subcommand)]
@@ -190,6 +206,8 @@ pub enum SecretCmd {
         /// upstream's).
         #[arg(long)]
         origin: Option<String>,
+        #[command(flatten)]
+        yes: Yes,
     },
 }
 
@@ -238,7 +256,11 @@ pub enum UserCmd {
     /// security keys and recovery codes (server admins). On the server's
     /// machine without a login: `pkgpod admin reset-2fa`.
     #[command(name = "reset-2fa")]
-    Reset2fa { name: String },
+    Reset2fa {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Change your own password; your console sessions end, your
     /// tokens are kept unless --revoke-tokens.
     Passwd {
@@ -282,6 +304,8 @@ pub enum IdentityCmd {
         /// The user whose account it is (default: you).
         #[arg(long)]
         user: Option<String>,
+        #[command(flatten)]
+        yes: Yes,
     },
 }
 
@@ -358,7 +382,12 @@ pub enum GrantCmd {
         no_destroy: bool,
     },
     /// Delete `user:<name>`'s or `team:<name>`'s role on a repository.
-    Delete { repo: String, subject: String },
+    Delete {
+        repo: String,
+        subject: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 #[derive(Subcommand)]
@@ -405,7 +434,11 @@ pub enum TokenCmd {
         destroy: bool,
     },
     /// Delete a token (by the id list shows).
-    Delete { id: i64 },
+    Delete {
+        id: i64,
+        #[command(flatten)]
+        yes: Yes,
+    },
     // Lane c (P10b): a host's token.
     /// A host's token, made by the master token in PKGPOD_TOKEN (or
     /// --token): it reads what the master names, as long as the master
@@ -449,7 +482,11 @@ pub enum HostCmd {
     /// Show a host's page settings (its Markdown as written).
     Show { host: String },
     /// Delete a host's page (the list of repositories stays).
-    Delete { host: String },
+    Delete {
+        host: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 #[derive(Subcommand)]
@@ -520,7 +557,11 @@ pub enum WebhookCmd {
         disabled: bool,
     },
     /// Delete a webhook.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// The last deliveries, newest first.
     Deliveries { name: String },
     /// Send a ping.
@@ -563,7 +604,11 @@ pub enum HookCmd {
         timeout: Option<i64>,
     },
     /// Delete a hook no repository runs.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Run a hook on a sample upload (one made-up file) and say what it
     /// said.
     Test { name: String },
@@ -672,7 +717,11 @@ pub enum TrustCmd {
         expires: i64,
     },
     /// Delete a trust rule.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 #[derive(Subcommand)]
@@ -694,7 +743,11 @@ pub enum ListenerCmd {
         disabled: bool,
     },
     /// Delete a listener.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 #[derive(Subcommand)]
@@ -781,7 +834,11 @@ pub enum StorageCmd {
     /// mark there, and bring it online.
     Adopt { name: String },
     /// Delete a storage no repository uses.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 /// `pkgpod label`.
@@ -809,7 +866,12 @@ pub enum LabelCmd {
         rolling: bool,
     },
     /// Delete a label (not a protected one).
-    Delete { repo: String, name: String },
+    Delete {
+        repo: String,
+        name: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Protect a label (repository admins): it is neither moved nor
     /// deleted until it is unprotected.
     Protect { repo: String, name: String },
@@ -907,6 +969,8 @@ pub enum CacheCmd {
         repo: String,
         #[arg(required = true)]
         paths: Vec<String>,
+        #[command(flatten)]
+        yes: Yes,
     },
     /// Fetch paths now, as a client asking would.
     Prefetch {
@@ -924,10 +988,19 @@ pub enum CacheCmd {
 pub enum BadgeCmd {
     /// A repository's badge token and its address.
     Show { repo: String },
-    /// Make a new badge token (the one before stops working).
-    Create { repo: String },
+    /// Make a new badge token (the one before stops working: asked
+    /// first where there is one).
+    Create {
+        repo: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
     /// Delete the badge token: the badges are not shown.
-    Delete { repo: String },
+    Delete {
+        repo: String,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 /// `pkgpod state`.
@@ -978,6 +1051,8 @@ pub enum RedactionCmd {
         /// A path a redacted file was at (as pkgpod redaction list
         /// lists it), or sha256:<hex>.
         path: String,
+        #[command(flatten)]
+        yes: Yes,
     },
 }
 
@@ -1152,7 +1227,7 @@ impl Ctx {
     }
 
     /// Shows a plan, asks, applies.
-    fn plan(&self, path: &str, body: &Value, yes: &Yes) -> Result<(), CliError> {
+    fn plan(&self, path: &str, body: &Value, yes: &PlanYes) -> Result<(), CliError> {
         self.plan_with(path, body, yes, |_| {})
     }
 
@@ -1161,7 +1236,7 @@ impl Ctx {
         &self,
         path: &str,
         body: &Value,
-        yes: &Yes,
+        yes: &PlanYes,
         first: impl Fn(&Value),
     ) -> Result<(), CliError> {
         self.plan_by(path, yes, first, |p| self.c.post(p, body))
@@ -1172,7 +1247,7 @@ impl Ctx {
     fn plan_by(
         &self,
         path: &str,
-        yes: &Yes,
+        yes: &PlanYes,
         first: impl Fn(&Value),
         send: impl Fn(&str) -> Result<Value, CliError>,
     ) -> Result<(), CliError> {
@@ -1198,9 +1273,15 @@ impl Ctx {
             println!("nothing to change");
             return Ok(());
         }
-        if !std::io::stdin().is_terminal() {
-            println!("not applied; apply with: pkgpod apply {id} (or run again with -y)");
+        if yes.plan {
+            println!("plan {id}: apply it with pkgpod apply {id} (kept for an hour)");
             return Ok(());
+        }
+        if !term::interactive() {
+            return Err(CliError::usage(format!(
+                "plan {id} not applied: no terminal to ask on (apply it with pkgpod apply \
+                 {id}, or run again with -y)"
+            )));
         }
         if term::confirm("Apply?") {
             let out = self
@@ -1760,7 +1841,12 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Label(LabelCmd::Delete { repo, name }) => {
+        Cmd::Label(LabelCmd::Delete { repo, name, yes }) => {
+            term::ask(
+                yes.yes,
+                &format!("Delete label {name} of {repo}?"),
+                "not deleted",
+            )?;
             c.send(
                 Method::DELETE,
                 &format!("/api/v1/repos/{}/labels/{}", enc(&repo), enc(&name)),
@@ -1915,7 +2001,9 @@ pub fn run(
                     &body,
                 )?;
             }
-            GrantCmd::Delete { repo, subject } => {
+            GrantCmd::Delete { repo, subject, yes } => {
+                let q = format!("Delete the role of {subject} on {repo}?");
+                term::ask(yes.yes, &q, "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/repos/{}/grants/{}", enc(&repo), enc(&subject)),
@@ -1959,7 +2047,8 @@ pub fn run(
                 apt_auth,
                 expires,
             } => tokens::host(&x, &host, apt_auth.as_deref(), expires)?,
-            TokenCmd::Delete { id } => {
+            TokenCmd::Delete { id, yes } => {
+                term::ask(yes.yes, &format!("Delete token {id}?"), "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/tokens/{id}"),
@@ -2172,7 +2261,12 @@ pub fn run(
                     }
                 });
             }
-            HostCmd::Delete { host } => {
+            HostCmd::Delete { host, yes } => {
+                term::ask(
+                    yes.yes,
+                    &format!("Delete the page of {host}?"),
+                    "not deleted",
+                )?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/hosts/{}", enc(&host)),
@@ -2256,7 +2350,8 @@ pub fn run(
                     )
                 });
             }
-            HookCmd::Delete { name } => {
+            HookCmd::Delete { name, yes } => {
+                term::ask(yes.yes, &format!("Delete hook {name}?"), "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/hooks/{}", enc(&name)),
@@ -2516,7 +2611,8 @@ pub fn run(
                     )
                 });
             }
-            WebhookCmd::Delete { name } => {
+            WebhookCmd::Delete { name, yes } => {
+                term::ask(yes.yes, &format!("Delete webhook {name}?"), "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/webhooks/{}", enc(&name)),
@@ -2709,7 +2805,12 @@ pub fn run(
                     )
                 });
             }
-            TrustCmd::Delete { name } => {
+            TrustCmd::Delete { name, yes } => {
+                term::ask(
+                    yes.yes,
+                    &format!("Delete trust rule {name}?"),
+                    "not deleted",
+                )?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/trust/{}", enc(&name)),
@@ -2766,7 +2867,8 @@ pub fn run(
                     &json!({"addr": addr, "cert": cert, "key": key, "enabled": !disabled}),
                 )?;
             }
-            ListenerCmd::Delete { name } => {
+            ListenerCmd::Delete { name, yes } => {
+                term::ask(yes.yes, &format!("Delete listener {name}?"), "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/listeners/{}", enc(&name)),
@@ -2968,7 +3070,8 @@ pub fn run(
                     &json!({"path": path, "empty": empty}),
                 )?;
             }
-            StorageCmd::Delete { name } => {
+            StorageCmd::Delete { name, yes } => {
+                term::ask(yes.yes, &format!("Delete storage {name}?"), "not deleted")?;
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/storages/{}", enc(&name)),
@@ -3248,7 +3351,11 @@ pub fn run(
                 CacheCmd::List { .. } => unreachable!("handled above"),
                 CacheCmd::Pin { repo, paths } => ("pin", repo, paths),
                 CacheCmd::Unpin { repo, paths } => ("unpin", repo, paths),
-                CacheCmd::Evict { repo, paths } => ("evict", repo, paths),
+                CacheCmd::Evict { repo, paths, yes } => {
+                    let q = format!("Evict {} path(s) from {repo}'s cache?", paths.len());
+                    term::ask(yes.yes, &q, "not evicted")?;
+                    ("evict", repo, paths)
+                }
                 CacheCmd::Prefetch { repo, paths } => ("prefetch", repo, paths),
                 CacheCmd::ForgetLists { repo } => ("forget-lists", repo, Vec::new()),
             };
@@ -3295,21 +3402,28 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Badge(BadgeCmd::Delete { repo }) => {
+        Cmd::Badge(BadgeCmd::Delete { repo, yes }) => {
+            let q = format!("Delete the badge token of {repo}? Its badges stop showing.");
+            term::ask(yes.yes, &q, "not deleted")?;
             let path = format!("/api/v1/repos/{}/badge-token", enc(&repo));
             c.send(Method::DELETE, &path, &Value::Null)?;
         }
         Cmd::Badge(b @ (BadgeCmd::Show { .. } | BadgeCmd::Create { .. })) => {
-            let new = matches!(b, BadgeCmd::Create { .. });
-            let (BadgeCmd::Show { repo } | BadgeCmd::Create { repo }) = b else {
-                unreachable!("matched above")
+            let (repo, new) = match b {
+                BadgeCmd::Show { repo } => (repo, None),
+                BadgeCmd::Create { repo, yes } => (repo, Some(yes.yes)),
+                BadgeCmd::Delete { .. } => unreachable!("matched above"),
             };
             let path = format!("/api/v1/repos/{}/badge-token", enc(&repo));
-            let v = if new {
-                c.post(&path, &Value::Null)?
-            } else {
-                c.get(&path)?
-            };
+            let mut v = c.get(&path)?;
+            if let Some(yes) = new {
+                if v["token"].is_string() {
+                    let q =
+                        format!("Replace the badge token of {repo}? The one before stops working.");
+                    term::ask(yes, &q, "not replaced")?;
+                }
+                v = c.post(&path, &Value::Null)?;
+            }
             x.print(&v, |v| match v["token"].as_str() {
                 Some(t) => println!(
                     "{t}\n  <serving address>/.well-known/pkgpod/badges/{repo}/status.svg?token={t}"
@@ -3503,7 +3617,9 @@ pub fn run(
                 }
             });
         }
-        Cmd::Redaction(RedactionCmd::Delete { repo, path }) => {
+        Cmd::Redaction(RedactionCmd::Delete { repo, path, yes }) => {
+            let q = format!("Delete the redaction of {path} in {repo}? It is served again.");
+            term::ask(yes.yes, &q, "not deleted")?;
             let at = format!("/api/v1/repos/{}/redactions", enc(&repo));
             let sha = match path.strip_prefix("sha256:") {
                 Some(h) => h.to_string(),
@@ -3667,7 +3783,12 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        crate::ShareCmd::Delete { repo, id } => {
+        crate::ShareCmd::Delete { repo, id, yes } => {
+            term::ask(
+                yes.yes,
+                &format!("Delete share link {id} of {repo}?"),
+                "not deleted",
+            )?;
             c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
             if !x.json {
                 println!("share link {id} of {repo} deleted");
@@ -4445,7 +4566,12 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        RepoTokenCmd::Delete { repo, id } => {
+        RepoTokenCmd::Delete { repo, id, yes } => {
+            term::ask(
+                yes.yes,
+                &format!("Delete token {id} of {repo}?"),
+                "not deleted",
+            )?;
             c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
             if !x.json {
                 println!("token {id} of {repo} deleted");
@@ -4509,13 +4635,14 @@ fn secret(x: &Ctx, cmd: SecretCmd) -> Result<(), CliError> {
             };
             let value = if secret_stdin {
                 term::read_stdin_line()
+                    .map_err(|e| CliError::other(format!("reading the {what}: {e}")))?
             } else {
-                term::read_password(
+                term::secret(
                     &format!("The {what} for {repo}'s upstream: "),
                     "--secret-stdin",
-                )
-            }
-            .map_err(|e| CliError::other(format!("reading the {what}: {e}")))?;
+                    what,
+                )?
+            };
             let body = json!({"kind": kind, "user": user, "secret": value, "origin": origin});
             let v = c.send(Method::PUT, &at, &body)?;
             x.print(&v, |v| {
@@ -4531,7 +4658,12 @@ fn secret(x: &Ctx, cmd: SecretCmd) -> Result<(), CliError> {
                 }
             });
         }
-        SecretCmd::Delete { repo, origin } => {
+        SecretCmd::Delete { repo, origin, yes } => {
+            term::ask(
+                yes.yes,
+                &format!("Delete a secret of {repo}?"),
+                "not deleted",
+            )?;
             let q = origin
                 .map(|o| format!("?origin={}", enc(&o)))
                 .unwrap_or_default();
@@ -4547,10 +4679,10 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
     let read_pw = |stdin: bool, prompt: &str| {
         if stdin {
             term::read_stdin_line()
+                .map_err(|e| CliError::other(format!("reading the password: {e}")))
         } else {
-            term::read_password(prompt, "--password-stdin")
+            term::secret(prompt, "--password-stdin", "password")
         }
-        .map_err(|e| CliError::other(format!("reading the password: {e}")))
     };
     match cmd {
         UserCmd::List => {
@@ -4652,7 +4784,12 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 "not deleted",
             )?;
         }
-        UserCmd::Reset2fa { name } => {
+        UserCmd::Reset2fa { name, yes } => {
+            let q = format!(
+                "Turn off the two-step sign-in of {name}? Its authenticator app, security \
+                 keys and recovery codes are deleted."
+            );
+            term::ask(yes.yes, &q, "not turned off")?;
             let v = c.send(
                 Method::DELETE,
                 &format!("/api/v1/users/{}/two-step", enc(&name)),
@@ -4680,7 +4817,12 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
         }
         // Lane b (P10b): linked accounts.
         UserCmd::Identity(IdentityCmd::List { name }) => signin::identities(x, name, None)?,
-        UserCmd::Identity(IdentityCmd::Delete { id, user }) => {
+        UserCmd::Identity(IdentityCmd::Delete { id, user, yes }) => {
+            term::ask(
+                yes.yes,
+                &format!("Unlink linked account {id}?"),
+                "not unlinked",
+            )?;
             signin::identities(x, user, Some(id))?
         }
     }
@@ -4776,13 +4918,14 @@ fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(
 fn login(url: &str, user: &str, stdin: bool, admin: bool, destroy: bool) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
+            .map_err(|e| CliError::other(format!("reading the password: {e}")))?
     } else {
-        term::read_password(
+        term::secret(
             &format!("Password for {user} at {url}: "),
             "--password-stdin",
-        )
-    }
-    .map_err(|e| CliError::other(format!("reading the password: {e}")))?;
+            "password",
+        )?
+    };
     let c = Client::new(url, None)?;
     let mut body = json!({
         "user": user,
@@ -4802,11 +4945,11 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool, destroy: bool) -> Resu
                      app (or a recovery code) in PKGPOD_OTP",
                 ));
             }
-            _ => term::read_password(
+            _ => term::secret(
                 "Code from your authenticator app (or a recovery code): ",
                 "--password-stdin and PKGPOD_OTP",
-            )
-            .map_err(|e| CliError::other(format!("reading the code: {e}")))?,
+                "code",
+            )?,
         };
         body["code"] = json!(code.trim());
         (st, v) = c.post_status("/api/v1/login", &body)?;
@@ -4849,12 +4992,11 @@ fn token_name() -> String {
 fn login_with_token(url: &str, stdin: bool) -> Result<(), CliError> {
     let base = Client::new(url, None)?.base;
     let token = if stdin {
-        term::read_stdin_line()
+        term::read_stdin_line().map_err(|e| CliError::other(format!("reading the token: {e}")))?
     } else {
         eprintln!("Make a token in the console, under My account: {base}/account#tokens");
-        term::read_password("Paste the token: ", "--password-stdin")
-    }
-    .map_err(|e| CliError::other(format!("reading the token: {e}")))?;
+        term::secret("Paste the token: ", "--password-stdin", "token")?
+    };
     let token = token.trim().to_string();
     if token.is_empty() {
         return Err(CliError::usage("no token given"));

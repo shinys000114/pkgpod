@@ -516,7 +516,7 @@ integration. The API answers the first call 428, code
 what each kind counts) and an id (`confirm`); the same call with
 `?confirm=<id>`, by the same caller within 10 minutes, does it, once.
 The CLI shows what goes and asks; `-y` does it without asking (with no
-terminal and no `-y`, nothing is done).
+terminal or with `--no-input`, and no `-y`, nothing is done: exit 2).
 
 **Tokens.** A console session may delete for good as its user may; a
 token only if it was made to:

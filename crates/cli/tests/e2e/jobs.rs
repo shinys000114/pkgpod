@@ -1286,7 +1286,7 @@ fn link(s: &Server, path: &str, to: &str) {
 #[track_caller]
 fn clean_builds(s: &Server, gone: &[&str], reads: &[(&str, &str)]) {
     s.pkgpod("repo set b cleanup_dirs=builds cleanup_keep_last=1");
-    let plan = s.pkgpod("cleanup b");
+    let plan = s.pkgpod("cleanup b --plan");
     for b in ["b1", "b2", "b3", "b4"] {
         let goes = plan.contains(&format!("builds/{b}"));
         assert_eq!(goes, gone.contains(&b), "{b}: {plan}");
@@ -1479,8 +1479,8 @@ fn deb_mirror_of_a_hosted_repository() {
     assert!(e.contains("nothere"), "{e}");
     let e = promote("mirrored -y").unwrap_err();
     assert!(e.contains("no dist stable"), "{e}");
-    let plan = promote("--into pinned mirr*=1.0").unwrap();
-    assert!(plan.contains("not applied"), "{plan}");
+    let plan = promote("--into pinned mirr*=1.0 --plan").unwrap();
+    assert!(plan.contains("pkgpod apply "), "{plan}");
     promote("--into pinned mirrored -y").unwrap();
     let v = s.json(&["versions", "kept"]);
     let summary = v[0]["summary"].as_str().unwrap();
@@ -4774,7 +4774,7 @@ fn versioned_files_mirror_over_rsync_pinned_in_a_group() {
     for n in ["README", "extra.txt", "releases/"] {
         assert!(top.contains(&format!("href=\"{n}\"")), "{n}: {top}");
     }
-    let e = s.try_pkgpod("label delete m first").unwrap_err();
+    let e = s.try_pkgpod("label delete m first -y").unwrap_err();
     let said = "label first of m is pinned by group g: take m@first out of its members first";
     assert!(e.contains(said), "{e}");
     // The label moved: the group follows.

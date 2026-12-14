@@ -124,7 +124,7 @@ fn host_pages() {
     assert!(ok, "{l}");
     let sh = s.pkgpod("host show pkgs.test");
     assert!(sh.contains("# Team packages"), "{sh}");
-    s.pkgpod("host delete pkgs.test");
+    s.pkgpod("host delete pkgs.test -y");
     let p = page(None);
     let cleared = !p.contains("Team packages") && p.contains("<title>pkgs.test</title>");
     assert!(cleared, "{p}");

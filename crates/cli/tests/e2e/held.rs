@@ -351,11 +351,11 @@ fn hooks_decide_what_is_published() {
     ] {
         assert!(v["settings"].get(k).is_none(), "{k}: {v}");
     }
-    let e = cli_fails(&s, "hook delete r");
+    let e = cli_fails(&s, "hook delete r -y");
     assert!(e.contains("acme"), "{e}");
     // Named after publishing only: kept too, the repository named.
     repo(&s, "later --format files -s hooks_after=w");
-    let e = cli_fails(&s, "hook delete w");
+    let e = cli_fails(&s, "hook delete w -y");
     assert!(e.contains("hooks_after of later"), "{e}");
 
     // A reject: refused, the hook's words.
@@ -497,7 +497,7 @@ fn hooks_decide_what_is_published() {
     let out = cli_ok(&s, "hook list");
     assert!(out.contains("web") && out.contains("acme"), "{out}");
     cli_ok(&s, "repo set acme hooks_before=");
-    cli_ok(&s, "hook delete r");
+    cli_ok(&s, "hook delete r -y");
     assert_eq!(audited_rows(&s, "acme", "upload rejected").len(), 2);
     // A hook that echoes what it was given and exits with 1 rejects,
     // whatever JSON it echoed; its reason, from all of its JSON, is

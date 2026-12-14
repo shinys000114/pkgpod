@@ -367,7 +367,7 @@ fn files_links_and_cleanup() {
         "cleanup_keep_last=2",
     ])
     .unwrap();
-    let plan = s.cli(&["cleanup", "b"]).unwrap();
+    let plan = s.cli(&["cleanup", "b", "--plan"]).unwrap();
     assert!(
         plan.contains("master/r2") && !plan.contains("master/r1") && !plan.contains("master/r3"),
         "{plan}"
@@ -415,10 +415,10 @@ fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
     }
     let said = "link stable points at rel/1.0, which is not there";
     let warning = format!("warning: {said}");
-    // Shown with the plan (not applied: no terminal), and in its JSON.
-    let plan = s.cli(&["rm", "b", "rel/1.0/app.bin"]).unwrap();
+    // Shown with the plan (--plan: not applied), and in its JSON.
+    let plan = s.cli(&["rm", "b", "rel/1.0/app.bin", "--plan"]).unwrap();
     assert!(
-        plan.contains(&warning) && plan.contains("not applied"),
+        plan.contains(&warning) && plan.contains("pkgpod apply "),
         "{plan}"
     );
     let p = s.json(&["rm", "b", "rel/1.0/app.bin"]);
@@ -428,14 +428,14 @@ fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
     assert!(part.contains(&format!("Warning: {said}")), "{part}");
     // What no link points at: nothing to say.
     upload_text(&s, "b", "notes.txt", "notes");
-    let plan = s.cli(&["rm", "b", "notes.txt"]).unwrap();
+    let plan = s.cli(&["rm", "b", "notes.txt", "--plan"]).unwrap();
     assert!(!plan.contains("warning"), "{plan}");
     // Applied at once: said with what was done.
     let done = s.cli(&["rm", "b", "rel/1.0/app.bin", "-y"]).unwrap();
     assert!(done.contains(&warning), "{done}");
     assert_eq!(get(&s.url("/b/stable/app.bin"), None).0, 404);
     // A lone link promoted; with its target, nothing to say.
-    let lone = s.cli(&["promote", "b", "c", "latest"]).unwrap();
+    let lone = s.cli(&["promote", "b", "c", "latest", "--plan"]).unwrap();
     assert!(
         lone.contains("warning: link latest points at rel/2.0, which is not there"),
         "{lone}"

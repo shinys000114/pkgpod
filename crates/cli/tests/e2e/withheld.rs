@@ -35,7 +35,7 @@ fn redacted_file_of_a_proxy_stays_refused_once_evicted() {
     );
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
     cli_ok(&s, "redaction create fp a.txt --reason leaked");
-    cli_ok(&s, "cache evict fp a.txt");
+    cli_ok(&s, "cache evict fp a.txt -y");
     assert!(!s.cli(&["cache", "list", "fp"]).unwrap().contains("a.txt"));
     let before = asked.lock().unwrap().len();
     let r = anon(&s, "/fp/a.txt");
@@ -50,7 +50,7 @@ fn redacted_file_of_a_proxy_stays_refused_once_evicted() {
     );
     let r = anon(&s, "/fp/b.txt");
     assert_eq!((r.status, r.body.as_str()), (200, "acme upstream\n"));
-    cli_ok(&s, "redaction delete fp a.txt");
+    cli_ok(&s, "redaction delete fp a.txt -y");
     let r = anon(&s, "/fp/a.txt");
     assert_eq!((r.status, r.body.as_str()), (200, "hello upstream\n"));
 }
@@ -556,7 +556,7 @@ fn maven_checksums_and_signature_go_with_their_file() {
     for f in &pom {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
-    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar -y"));
     for f in jar.iter().chain(&asc) {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
@@ -618,14 +618,14 @@ fn unredact_keeps_a_file_redacted_on_its_own() {
         (answers(&jar), answers(&asc)),
         (gone("leaked"), gone("forged"))
     );
-    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar -y"));
     assert_eq!(
         (answers(&jar), answers(&asc)),
         (served.clone(), gone("forged"))
     );
     cli_ok(
         &s,
-        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc"),
+        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc -y"),
     );
     assert_eq!(answers(&asc), served);
     // With the jar, then on its own: its own from then, its checksums
@@ -633,14 +633,14 @@ fn unredact_keeps_a_file_redacted_on_its_own() {
     redact("hello-1.0.0.jar", "leaked");
     assert_eq!(answers(&asc), gone("leaked"));
     redact("hello-1.0.0.jar.asc", "forged");
-    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar -y"));
     assert_eq!(answers(&jar), served);
     let mut kept = gone("leaked");
     kept[0] = (410, Some("redacted: forged".into()));
     assert_eq!(answers(&asc), kept);
     cli_ok(
         &s,
-        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc"),
+        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc -y"),
     );
     assert_eq!(answers(&asc), served);
 }
@@ -701,7 +701,7 @@ fn files_proxy_head_of_a_redacted_file_not_kept() {
     );
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
     cli_ok(&s, "redaction create fp a.txt --reason leaked");
-    cli_ok(&s, "cache evict fp a.txt");
+    cli_ok(&s, "cache evict fp a.txt -y");
     let head = |p: &str| send_as(Method::HEAD, &s.url(p), Who::Anon, "");
     let r = head("/fp/a.txt");
     assert_eq!(r.status, 410, "{:?}", r.headers);

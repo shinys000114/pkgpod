@@ -97,7 +97,7 @@ fn a_repo_token_reads_its_repository_alone() {
         "{all}"
     );
     let id = l["id"].as_i64().unwrap();
-    let e = cli_fails(&s, &format!("token delete {id}"));
+    let e = cli_fails(&s, &format!("token delete {id} -y"));
     assert!(e.contains(&format!("no token {id}")), "{e}");
 
     // Its repository's admins only; a name once; no group's.
@@ -131,9 +131,9 @@ fn a_repo_token_reads_its_repository_alone() {
     let never = v["token"].as_str().unwrap().to_string();
 
     // Revoked: refused; by its id, in its repository only.
-    let e = cli_fails(&s, &format!("repo token delete inner {id}"));
+    let e = cli_fails(&s, &format!("repo token delete inner {id} -y"));
     assert!(e.contains(&format!("inner has no token {id}")), "{e}");
-    let out = cli_ok(&s, &format!("repo token delete docs {id}"));
+    let out = cli_ok(&s, &format!("repo token delete docs {id} -y"));
     assert!(
         out.contains(&format!("token {id} of docs deleted")),
         "{out}"

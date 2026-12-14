@@ -16,7 +16,7 @@ const NAMES: usize = 50;
 
 /// Sends `m` `path` with `body` by `c`; where the server asks first, what
 /// goes is shown on standard error and, unless `yes`, `question` is
-/// asked (no terminal: not done, `not` said).
+/// asked (none may be asked: not done, `not` said, exit 2).
 pub fn send(
     c: &Client,
     m: Method,
@@ -46,11 +46,7 @@ pub fn send(
     if names.len() > NAMES {
         eprintln!("  and {} more", names.len() - NAMES);
     }
-    if !yes && !term::confirm(&format!("{question} This cannot be undone.")) {
-        return Err(CliError::usage(format!(
-            "{not} (use -y to skip the question)"
-        )));
-    }
+    term::ask(yes, &format!("{question} This cannot be undone."), not)?;
     let id = asked["confirm"].as_str().unwrap_or_default();
     let sep = if path.contains('?') { '&' } else { '?' };
     c.send(m, &format!("{path}{sep}confirm={id}"), body)

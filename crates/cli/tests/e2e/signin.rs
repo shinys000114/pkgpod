@@ -260,7 +260,7 @@ fn signin_integrations_through_the_cli() {
         v[1],
         json!({"pattern": "acme:ops", "team": "ops", "role": "admin"})
     );
-    let out = s.cli(&["signin", "group", "delete", "corp"]).unwrap();
+    let out = s.cli(&["signin", "group", "delete", "corp", "-y"]).unwrap();
     assert!(out.contains("no group rules"), "{out}");
 
     s.cli(&["signin", "delete", "dir", "-y"]).unwrap();
@@ -771,6 +771,7 @@ fn signin_auto_signup_makes_users() {
             &id.to_string(),
             "--user",
             "newbie",
+            "-y",
         ])
         .unwrap();
     assert!(

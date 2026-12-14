@@ -91,7 +91,11 @@ pub enum GroupCmd {
         rules: Vec<String>,
     },
     /// Delete every group rule of an integration.
-    Delete { name: String },
+    Delete {
+        name: String,
+        #[command(flatten)]
+        yes: super::Yes,
+    },
 }
 
 /// What `add` and `set` set.
@@ -184,11 +188,10 @@ fn without_nulls(v: Value) -> Value {
 
 fn read_secret(stdin: bool, name: &str, what: &str) -> Result<String, CliError> {
     if stdin {
-        term::read_stdin_line()
+        term::read_stdin_line().map_err(|e| CliError::other(format!("reading the {what}: {e}")))
     } else {
-        term::read_password(&format!("The {what} of {name}: "), "--secret-stdin")
+        term::secret(&format!("The {what} of {name}: "), "--secret-stdin", what)
     }
-    .map_err(|e| CliError::other(format!("reading the {what}: {e}")))
 }
 
 /// What a secret of `kind` is called.
@@ -382,7 +385,11 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             let (name, rules) = match g {
                 GroupCmd::List { name } => (name, None),
                 GroupCmd::Set { name, rules } => (name, Some(rules)),
-                GroupCmd::Delete { name } => (name, Some(Vec::new())),
+                GroupCmd::Delete { name, yes } => {
+                    let q = format!("Delete every group rule of {name}?");
+                    term::ask(yes.yes, &q, "not deleted")?;
+                    (name, Some(Vec::new()))
+                }
             };
             let path = format!("{}/groups", at(&name));
             let v = if let Some(rules) = rules {

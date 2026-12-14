@@ -798,15 +798,15 @@ fn secret_sealed_at_rest_and_never_echoed() {
 
     // Removed: the upstream's, then the one named.
     assert_eq!(
-        s.pkgpod("repo secret delete px").trim(),
+        s.pkgpod("repo secret delete px -y").trim(),
         "px: secret deleted"
     );
-    let err = cli_fails(&s, "repo secret delete px");
+    let err = cli_fails(&s, "repo secret delete px -y");
     assert!(
         err.contains("no upstream secret for http://127.0.0.1:9"),
         "{err}"
     );
-    s.pkgpod("repo secret delete px --origin https://other.example.org/");
+    s.pkgpod("repo secret delete px --origin https://other.example.org/ -y");
     assert_eq!(s.json(&["repo", "secret", "list", "px"]), json!([]));
 }
 

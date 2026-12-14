@@ -1385,7 +1385,7 @@ fn trust_tokens_go_with_their_rule() {
     let (_, v) = exchange(&s, &iss.token(ci_claims("again")));
     let tok = v["token"].as_str().unwrap().to_string();
     assert_eq!(put(&tok, "three.txt"), 201);
-    cli_ok(&s, "trust delete ci-rule");
+    cli_ok(&s, "trust delete ci-rule -y");
     assert!(matches!(put(&tok, "four.txt"), 401 | 403));
 }
 
@@ -1530,7 +1530,7 @@ fn tokens_editing_a_trust_rule_drops_its_tokens_alone() {
     // Removed: the same.
     let t = given("two");
     assert!(tokens_work(&s, &t));
-    cli_ok(&s, "trust delete rel");
+    cli_ok(&s, "trust delete rel -y");
     assert!(!tokens_work(&s, &t));
     assert!(tokens_work(&s, &own));
 }
@@ -2933,7 +2933,7 @@ fn trusted_publishing_without_a_user() {
     cli_ok(&s, &format!("{add} out,theirs"));
     assert!(matches!(put("theirs"), 401 | 403));
     assert!(matches!(put("out"), 401 | 403));
-    cli_ok(&s, "trust delete pub");
+    cli_ok(&s, "trust delete pub -y");
 
     // A repository's admin: rules without a user, GitHub's, for what they
     // admin; nothing else, nor others' rules.
@@ -3376,7 +3376,7 @@ fn trusted_publishing() {
     assert!(out.contains("id-token: write"), "{out}");
 
     // A removed rule trusts no one.
-    cli_ok(&s, "trust delete release");
+    cli_ok(&s, "trust delete release -y");
     assert_eq!(exchange(&s, &iss.token(claims(json!({"jti": "9"})))).0, 403);
     // Others see the rules for repositories they admin (none here) and
     // make none.

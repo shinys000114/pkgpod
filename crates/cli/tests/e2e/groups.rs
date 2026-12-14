@@ -200,7 +200,7 @@ fn group_members_are_checked_where_added_not_where_kept() {
     assert_eq!(g_setting(&s, "members"), moved);
     // Kept and moved back by one with no role on acme at all: through
     // the API with another setting, and the console's save.
-    cli_ok(&s, "grant delete acme user:u");
+    cli_ok(&s, "grant delete acme user:u -y");
     let (st, v) = patch_g(&s, U, json!({"description": "api", "members": moved}));
     assert_eq!(st, 200, "{v}");
     assert_eq!(g_setting(&s, "description"), json!("api"));
@@ -2536,7 +2536,7 @@ fn group_pinned_member_serves_its_label_s_version() {
     let (st, v, _) = call(&s, Method::DELETE, del, admin, Value::Null);
     let said = "label stable of h is pinned by group g: take h@stable out of its members first";
     assert_eq!((st, &v["error"]), (409, &json!(said)), "{v}");
-    let e = cli_fails(&s, "label delete h stable");
+    let e = cli_fails(&s, "label delete h stable -y");
     assert!(e.contains(said), "{e}");
     // A label it has not, a member not hosted: refused.
     let e = cli_fails(&s, "repo set g members=h@nosuch,h2");
@@ -2556,7 +2556,7 @@ fn group_pinned_member_serves_its_label_s_version() {
     // Unpinned, it reads the current version, and the label goes.
     cli_ok(&s, "repo set g members=h,h2");
     assert_eq!(anon_get(&s, "/g/a.txt"), (200, "two".into()));
-    cli_ok(&s, "label delete h stable");
+    cli_ok(&s, "label delete h stable -y");
     // Pinned again, then deleted: it leaves the group.
     cli_ok(&s, "repo set g members=h2@stable,h");
     assert_eq!(anon_get(&s, "/g/new.txt"), (200, "from h2".into()));
@@ -2677,7 +2677,7 @@ fn group_pin_unlabel_names_only_groups_the_writer_reads() {
     let said = "label stable of h is pinned by group seen-g and 1 other group: \
                 take h@stable out of their members first";
     assert_eq!(refused(w), said);
-    cli_ok(&s, "grant delete seen-g user:w");
+    cli_ok(&s, "grant delete seen-g user:w -y");
     let said = "label stable of h is pinned by 2 groups: take h@stable out of their members first";
     assert_eq!(refused(w), said);
     let pw = admin_password(&s);

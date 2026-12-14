@@ -261,7 +261,13 @@ fn go_proxy_cache() {
     let greet = listed(&home2, &app2, &reg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.0.0 v1.1.0");
     // Evicted: gone until the upstream is back.
-    let evict = ["cache", "evict", "gp", "example.com/greet/@v/v1.0.0.zip"];
+    let evict = [
+        "cache",
+        "evict",
+        "gp",
+        "example.com/greet/@v/v1.0.0.zip",
+        "-y",
+    ];
     let out = s.cli(&evict).unwrap();
     assert!(out.contains("1 changed"), "{out}");
     let zip = s.url("/gp/example.com/greet/@v/v1.0.0.zip");
