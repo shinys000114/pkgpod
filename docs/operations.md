@@ -1327,9 +1327,12 @@ The directory is to be there, the server's to write and on another
 filesystem than the storage's (one on the same disk would read the same
 disk); the server makes `blobs/`, `tree/` and `tmp/` in it, closed to
 others (private repositories' files are copied there too). A storage
-named once, each its own directory. The server reads the setting and
-the storages again every 2 seconds: a cache named, changed or taken
-out is used, or not, from then on, without a restart. When the setting
+named once, each its own directory. A cache named, changed or taken
+out is used, or not, from then on, without a restart: at once when the
+setting is changed through the server (the console's Server › Storage,
+`pkgpod settings set`, `PATCH /api/v1/settings`), else within 2
+seconds, as the server reads the setting and the storages again every
+2 seconds (a storage gone offline or back). When the setting
 or the storages do not read (the database failing), each cache stays
 as it was, and the log says so once (`read cache: ... does not read`)
 and again when they read.

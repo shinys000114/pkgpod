@@ -520,18 +520,35 @@ impl Setting {
             Kind::Count { .. } => json!(self.count(db)),
             Kind::Flag => json!(self.flag(db)),
             Kind::Text(_) => json!(self.stored(db).and_then(|v| self.read(&v).ok().flatten())),
-            Kind::Items(_) => {
-                let v = self.stored(db).and_then(|v| self.read(&v).ok().flatten());
-                let items: Vec<&str> = v
-                    .as_deref()
-                    .unwrap_or("")
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|i| !i.is_empty())
-                    .collect();
-                json!(items)
-            }
+            Kind::Items(_) => json!(self.items_of(self.stored(db))),
         }
+    }
+
+    /// Items stored as `stored`, as the API shows them: none when it
+    /// does not read.
+    fn items_of(&self, stored: Option<String>) -> Vec<String> {
+        let v = stored.and_then(|v| self.read(&v).ok().flatten());
+        v.as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    /// Lane s (P12b): its items as shown ([`Setting::shown`]), read in
+    /// `c` (a write transaction's, which a change of them is made in).
+    pub fn items_read_in(&self, c: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+        use rusqlite::OptionalExtension;
+        let stored = c
+            .query_row(
+                "SELECT value FROM settings WHERE name = ?1",
+                [self.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(self.items_of(stored))
     }
 
     /// Lane s (P11a): the values a text setting takes, where they are a

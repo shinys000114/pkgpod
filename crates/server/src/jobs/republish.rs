@@ -203,16 +203,27 @@ pub(crate) fn end_rotations(app: &App) {
 /// Ends rotation `r` now, as its end does: the next key in its place
 /// as the default and as the key of the repositories that named it,
 /// audited under `actor` (`server` at its end). Lane p (P12a): a
-/// server admin's End now too ([`crate::api::rotation`]).
+/// server admin's End now too ([`crate::api::rotation`]). Lane s
+/// (P12b): each repository's settings are changed as any other change
+/// of them is, held ([`App::hold_settings`]) and read again once held,
+/// so that neither change writes over the other.
 pub(crate) fn end_rotation(app: &App, r: &Rotation, actor: &str) -> Result<()> {
-    let mut moved = Vec::new();
-    for repo in app.engine.repos()? {
+    let named = |repo: &RepoInfo| {
         let names = repo.settings.get("key").and_then(Value::as_str);
-        if names.map(str::trim) == Some(r.from.as_str()) {
-            app.engine
-                .update_settings(&repo.name, &json!({"key": r.to}))?;
-            moved.push(repo.name);
+        names.map(str::trim) == Some(r.from.as_str())
+    };
+    let mut moved = Vec::new();
+    for repo in app.engine.repos()?.into_iter().filter(|x| named(x)) {
+        let _names = app.hold_names();
+        let _settings = app.hold_settings(&repo.name);
+        match app.engine.repo(&repo.name) {
+            Ok(now) if named(&now) => {}
+            Ok(_) | Err(pkgpod_engine::Error::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
         }
+        app.engine
+            .update_settings(&repo.name, &json!({"key": r.to}))?;
+        moved.push(repo.name);
     }
     let default = app.keys.get(&r.from)?.default;
     if default {
@@ -473,6 +484,64 @@ mod tests {
         assert_eq!(app.engine.repo("own").unwrap().setting_str("key"), "b");
         assert_eq!(k.fingerprints(Some("a")), vec![fpr("a")]);
         k.remove("a").unwrap();
+    }
+
+    /// Lane s (P12b): a rotation ended while a change of the settings
+    /// of a repository that names its key is under way: the end waits for
+    /// that change, having read nothing, then gives the repository the
+    /// next key in the settings it wrote, so both stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_race_a_rotation_end_keeps_a_change_made_meanwhile() {
+        use axum::Json;
+        use axum::extract::{Path, Query, State};
+        let (_d, app) = app();
+        for n in ["a", "b"] {
+            app.keys
+                .generate(n, &format!("acme <{n}@example.invalid>"), false)
+                .unwrap();
+        }
+        app.create_repo(
+            pkgpod_engine::NewRepo {
+                name: "own".into(),
+                format: "deb".into(),
+                kind: pkgpod_engine::Kind::Hosted,
+                storage: None,
+                settings: json!({"key": "a"}),
+            },
+            "test",
+        )
+        .unwrap();
+        app.keys.rotate("a", "b", 30).unwrap();
+        let user = app.auth.users().unwrap().into_iter().next().unwrap();
+        let admin = crate::auth::Caller {
+            user: Some(user),
+            scope: None,
+        };
+        let change = crate::api::repo_patch(
+            State(app.clone()),
+            crate::api::Who(admin),
+            Path("own".into()),
+            Query(Default::default()),
+            Json(crate::api::PatchReq {
+                settings: json!({"description": "hello"}),
+                ..Default::default()
+            }),
+        );
+        let a = app.clone();
+        let end = async move {
+            crate::api::blocking(&a, |app| {
+                let r = app.keys.rotations()?.remove(0);
+                end_rotation(app, &r, "admin").map(|_| Json(json!(r.to)))
+            })
+            .await
+        };
+        let (changed, ended) = crate::tests::settings_race(&app, "own", change, end).await;
+        changed.unwrap();
+        assert_eq!(ended.unwrap(), json!("b"));
+        let own = app.engine.repo("own").unwrap();
+        assert_eq!(own.setting_str("key"), "b");
+        assert_eq!(own.setting_str("description"), "hello");
+        assert!(app.keys.rotations().unwrap().is_empty());
     }
 
     /// A republish the server stopped under three times (it was killed

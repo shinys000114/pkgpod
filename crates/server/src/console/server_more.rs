@@ -287,6 +287,8 @@ fn count(form: &[(String, String)], k: &str) -> std::result::Result<i64, String>
 
 /// POST `/c/server/allow` (`op` add or remove, `item`): an item of
 /// `upstream_allow` added or taken out, refused in the check's words.
+/// Lane s (P12b): the list changed as it is stored at the time
+/// ([`api::settings_edit`]), so that two changes at once both stay.
 pub(crate) async fn allow_save(
     State(app): St,
     v: Viewer,
@@ -296,28 +298,27 @@ pub(crate) async fn allow_save(
         return err_part(e);
     }
     let item = form_get(&form, "item").trim().to_string();
-    let mut list = items_of(&app, &settings::UPSTREAM_ALLOW);
-    let res = match form_get(&form, "op") {
-        _ if item.is_empty() => Err("Write a host name, *.name, a network or an address.".into()),
-        "remove" => {
-            list.retain(|i| *i != item);
-            Ok(format!("Took {item} off the list."))
+    let remove = form_get(&form, "op") == "remove";
+    let res = match item.is_empty() {
+        true => Err("Write a host name, *.name, a network or an address.".into()),
+        false => {
+            let c = v.caller.clone();
+            api::blocking(&app, move |app| {
+                api::settings_edit(app, &c, &settings::UPSTREAM_ALLOW, |list| {
+                    if remove {
+                        list.retain(|i| *i != item);
+                        return Ok(format!("Took {item} off the list."));
+                    }
+                    if list.contains(&item) {
+                        return Err(Error::Invalid(format!("{item} is listed already.")));
+                    }
+                    list.push(item.clone());
+                    Ok(format!("Allowed {item}."))
+                })
+            })
+            .await
+            .map_err(told)
         }
-        _ if list.contains(&item) => Err(format!("{item} is listed already.")),
-        _ => {
-            list.push(item.clone());
-            Ok(format!("Allowed {item}."))
-        }
-    };
-    let res = match res {
-        Ok(t) => save(
-            &app,
-            &v,
-            Change(vec![(&settings::UPSTREAM_ALLOW, Val::Items(list))]),
-        )
-        .await
-        .map(|_| t),
-        Err(e) => Err(e),
     };
     answer(&app, &v, "outbound", "allow", res).await
 }
@@ -376,7 +377,9 @@ pub(crate) async fn disk_save(
 }
 
 /// POST `/c/server/cache` (`op` add: `storage`, `dir`, `gib`; remove:
-/// `item`): a storage's read cache added or taken off.
+/// `item`): a storage's read cache added or taken off, used at once.
+/// Lane s (P12b): the list changed as it is stored at the time
+/// ([`api::settings_edit`]), so that two changes at once both stay.
 pub(crate) async fn cache_save(
     State(app): St,
     v: Viewer,
@@ -385,42 +388,27 @@ pub(crate) async fn cache_save(
     if let Err(e) = app.require_admin(&v.caller) {
         return err_part(e);
     }
-    let mut list = items_of(&app, &settings::STORAGE_CACHE);
-    let res = match form_get(&form, "op") {
-        "remove" => {
-            let item = form_get(&form, "item");
-            list.retain(|i| i != item);
-            Ok("Took the cache off: its directory is left as it is.".to_string())
-        }
-        _ => {
-            let (st, dir, gib) = (
-                form_get(&form, "storage").trim(),
-                form_get(&form, "dir").trim(),
-                form_get(&form, "gib").trim(),
-            );
-            list.push(format!("{st}={dir}:{gib}"));
-            Ok(format!("Storage {st} is read through a cache in {dir}."))
-        }
-    };
-    let res = match res {
-        Ok(t) => save(
-            &app,
-            &v,
-            Change(vec![(&settings::STORAGE_CACHE, Val::Items(list))]),
-        )
-        .await
-        .map(|_| t),
-        Err(e) => Err(e),
-    };
-    if res.is_ok() {
-        // As it is used: read at once, not at the next look.
-        let app2 = app.clone();
-        let _ = api::blocking(&app, move |_| {
-            app2.read_cache.configure(&app2);
-            Ok(())
+    let remove = (form_get(&form, "op") == "remove").then(|| form_get(&form, "item").to_string());
+    let (st, dir, gib) = (
+        form_get(&form, "storage").trim().to_string(),
+        form_get(&form, "dir").trim().to_string(),
+        form_get(&form, "gib").trim().to_string(),
+    );
+    let c = v.caller.clone();
+    let res = api::blocking(&app, move |app| {
+        api::settings_edit(app, &c, &settings::STORAGE_CACHE, |list| match remove {
+            Some(item) => {
+                list.retain(|i| *i != item);
+                Ok("Took the cache off: its directory is left as it is.".to_string())
+            }
+            None => {
+                list.push(format!("{st}={dir}:{gib}"));
+                Ok(format!("Storage {st} is read through a cache in {dir}."))
+            }
         })
-        .await;
-    }
+    })
+    .await
+    .map_err(told);
     answer(&app, &v, "storage", "cache", res).await
 }
 
@@ -511,5 +499,91 @@ mod tests {
         );
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(256), "256");
+    }
+
+    /// The test server's first admin, as a caller.
+    fn admin(app: &App) -> Caller {
+        let user = app.auth.users().unwrap().into_iter().next().unwrap();
+        assert!(user.admin);
+        Caller {
+            user: Some(user),
+            scope: None,
+        }
+    }
+
+    /// Lane s (P12b): an item added to upstream_allow while another
+    /// change of the list comes: the list is read and written in one
+    /// write transaction, so the other may not write between the read
+    /// and the write (and lose this one, or be lost); it adds to the
+    /// list this one wrote, and both stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn console_allow_items_added_at_once_both_stay() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let c = admin(&app);
+        // Between the read and the write: another admin's change of the
+        // list, written if it may be.
+        let wrote = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, w) = (app.clone(), wrote.clone());
+        *app.settings_read.lock().unwrap() = Some(Arc::new(move |of: &str| {
+            let done = a.db.try_write(|tx| {
+                crate::auth::keys::set_setting_in(tx, "upstream_allow", Some("10.0.0.0/8"))
+            });
+            w.lock().unwrap().push((of.to_string(), done.is_some()));
+        }));
+        let add = |item: &'static str| {
+            let c = c.clone();
+            api::blocking(&app, move |app| {
+                api::settings_edit(app, &c, &settings::UPSTREAM_ALLOW, |l| {
+                    l.push(item.into());
+                    Ok(())
+                })
+            })
+        };
+        add("mirror.lan").await.unwrap();
+        *app.settings_read.lock().unwrap() = None;
+        let between = wrote.lock().unwrap().clone();
+        assert_eq!(between, [(String::new(), false)], "written in between");
+        // The other change, which waited: made from the list as it is.
+        add("10.0.0.0/8").await.unwrap();
+        assert_eq!(
+            items_of(&app, &settings::UPSTREAM_ALLOW),
+            ["mirror.lan", "10.0.0.0/8"]
+        );
+        // The server's fetches allowed as it says, at once.
+        let (_, egress) = app.egress_now();
+        assert_eq!(egress.allow().items(), ["mirror.lan", "10.0.0.0/8"]);
+    }
+
+    /// Lane s (P12b): a storage's read cache set through the API is
+    /// used at once, as the console's Storage tab sets it, not at the
+    /// server's next look at the setting (which does not run here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_cache_set_through_the_api_is_used_at_once() {
+        let (d, app) = crate::serving::proxy::tests::app();
+        let dir = d.path().join("rcache");
+        std::fs::create_dir(&dir).unwrap();
+        let patch = |v: serde_json::Value| {
+            api::settings_patch(
+                State(app.clone()),
+                api::Who(admin(&app)),
+                Query(Default::default()),
+                Json(Change::of(json!({ "storage_cache": v })).unwrap()),
+            )
+        };
+        let caches = || -> Vec<String> {
+            app.read_cache
+                .report()
+                .into_iter()
+                .map(|r| format!("{}={}", r.storage, r.dir.display()))
+                .collect()
+        };
+        assert!(caches().is_empty());
+        let item = format!("main={}:1", dir.display());
+        let Json(v) = patch(json!([item])).await.unwrap();
+        assert_eq!(v["storage_cache"], json!([item]));
+        assert_eq!(caches(), [format!("main={}", dir.display())]);
+        let Json(v) = patch(json!([])).await.unwrap();
+        assert_eq!(v["storage_cache"], json!([]));
+        assert!(caches().is_empty());
     }
 }

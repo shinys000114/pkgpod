@@ -1767,27 +1767,76 @@ pub(crate) async fn settings_patch(
             }
             Ok::<_, rusqlite::Error>(())
         })?;
-        for (s, v) in &set {
-            app.auth
-                .audit(c.name(), "settings", "", &s.detail(v.as_deref()));
-        }
-        if req.sets(&settings::UPSTREAM_ALLOW) || req.sets(&settings::EGRESS_PROXY) {
-            app.egress_changed()?;
-        }
-        if req.sets(&settings::TRUSTED_PROXIES) {
-            app.auth.trusted_changed();
-        }
-        if req.sets(&settings::DOWNLOADS_DAYS) {
-            let d = crate::serving::stats::days_kept(app);
-            crate::serving::stats::days_changed(app, old_days, d)?;
-        }
-        // The disks' states by the new thresholds, at once.
-        if req.sets(&settings::DISK_WARN_PERCENT) || req.sets(&settings::DISK_REFUSE_PERCENT) {
-            app.disk.sample(app);
-        }
+        settings_written(app, &c, &set, old_days)?;
         Ok(Json(settings_json(app)))
     })
     .await
+}
+
+/// What follows a change of the server's settings `set` (each as now
+/// stored) by `c`: its audit rows, and what reads them told
+/// (`old_days`: the download days kept before it).
+fn settings_written(
+    app: &App,
+    c: &Caller,
+    set: &[(&'static settings::Setting, Option<String>)],
+    old_days: i64,
+) -> Result<()> {
+    let sets = |x: &settings::Setting| set.iter().any(|(s, _)| s.name == x.name);
+    for (s, v) in set {
+        app.auth
+            .audit(c.name(), "settings", "", &s.detail(v.as_deref()));
+    }
+    if sets(&settings::UPSTREAM_ALLOW) || sets(&settings::EGRESS_PROXY) {
+        app.egress_changed()?;
+    }
+    if sets(&settings::TRUSTED_PROXIES) {
+        app.auth.trusted_changed();
+    }
+    if sets(&settings::DOWNLOADS_DAYS) {
+        let d = crate::serving::stats::days_kept(app);
+        crate::serving::stats::days_changed(app, old_days, d)?;
+    }
+    // The disks' states by the new thresholds, at once.
+    if sets(&settings::DISK_WARN_PERCENT) || sets(&settings::DISK_REFUSE_PERCENT) {
+        app.disk.sample(app);
+    }
+    // Lane s (P12b): the storages' read caches as set, at once, not at
+    // the next look ([`crate::ops::cache::watch`]), however it was set.
+    if sets(&settings::STORAGE_CACHE) {
+        app.read_cache.configure(app);
+    }
+    Ok(())
+}
+
+/// Lane s (P12b): a change by server admin `c` of list setting `s`
+/// made from its items as stored now: `edit` changes them (or says why
+/// not, and nothing is written) and says what it did. They are read,
+/// changed, checked and written in one write transaction, so that a
+/// change of them made meanwhile (another admin's, the API's) is
+/// changed further, not written over; then audited and taken in as
+/// [`settings_patch`]'s are.
+pub(crate) fn settings_edit<T>(
+    app: &App,
+    c: &Caller,
+    s: &'static settings::Setting,
+    edit: impl FnOnce(&mut Vec<String>) -> Result<T>,
+) -> Result<T> {
+    app.require_admin(c)?;
+    let old_days = crate::serving::stats::days_kept(app);
+    let (out, stored) = app.db.write(|tx| {
+        let mut items = s.items_read_in(tx)?;
+        #[cfg(test)]
+        app.before_settings_write("");
+        let out = edit(&mut items)?;
+        let stored = s
+            .input(&settings::Val::Items(items))
+            .map_err(at_field(s.name))?;
+        crate::auth::keys::set_setting_in(tx, s.name, stored.as_deref())?;
+        Ok::<_, Error>((out, stored))
+    })?;
+    settings_written(app, c, &[(s, stored)], old_days)?;
+    Ok(out)
 }
 
 #[derive(Deserialize, Default)]

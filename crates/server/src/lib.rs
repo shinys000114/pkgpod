@@ -363,7 +363,8 @@ pub struct App {
     changed: Mutex<Option<Checked>>,
     /// Tests: called with a repository's name once a change of its
     /// settings has read what it changes, before it writes
-    /// ([`App::before_settings_write`]).
+    /// ([`App::before_settings_write`]); with "" for the server's
+    /// settings, in the write's transaction ([`api::settings_edit`]).
     #[cfg(test)]
     settings_read: Mutex<Option<Checked>>,
     /// Tests: called with a repository's name when a change of its
@@ -794,7 +795,8 @@ impl App {
     }
 
     /// Tests: what runs once a change of `repo`'s settings has read what
-    /// it changes, before it writes ([`App::hold_settings`]).
+    /// it changes, before it writes ([`App::hold_settings`]); `repo` ""
+    /// for the server's settings ([`api::settings_edit`]).
     #[cfg(test)]
     pub(crate) fn before_settings_write(&self, repo: &str) {
         let f = self
