@@ -97,10 +97,12 @@ fn deb_export_served_elsewhere_works_with_apt() {
         let deb = build_deb(&debs, "hello-export", v, "all", "xz", "");
         s.cli(&["upload", "acme", deb.to_str().unwrap()]).unwrap();
         if v == "1.0.0" {
-            s.cli(&["label", "acme", "stable"]).unwrap();
+            s.cli(&["label", "set", "acme", "stable"]).unwrap();
         }
     }
-    let stable = s.json(&["labels", "acme"])[0]["version"].as_i64().unwrap();
+    let stable = s.json(&["label", "list", "acme"])[0]["version"]
+        .as_i64()
+        .unwrap();
     let tar = s.dir.path().join("acme-stable.tar");
     let out = s
         .cli(&["export", "acme@stable", "-o", tar.to_str().unwrap()])
@@ -165,11 +167,13 @@ fn export_needs_read_and_a_version() {
         return;
     }
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.upload_text("f", "docs/readme.txt", "hello\n");
-    s.cli(&["label", "f", "one"]).unwrap();
+    s.cli(&["label", "set", "f", "one"]).unwrap();
     s.upload_text("f", "docs/news.txt", "acme 1.0.0\n");
-    let one = s.json(&["labels", "f"])[0]["version"].as_i64().unwrap();
+    let one = s.json(&["label", "list", "f"])[0]["version"]
+        .as_i64()
+        .unwrap();
     let at = |q: &str| format!("{}/api/v1/repos/f/export{q}", s.api);
     let c = reqwest::blocking::Client::new();
     let r = c.get(at("?version=one")).send().unwrap();
@@ -213,8 +217,8 @@ fn export_needs_read_and_a_version() {
         .unwrap_err();
     assert!(e.contains("exit status: 4") && e.contains("two"), "{e}");
     assert!(!gone.exists() && !PathBuf::from(format!("{}.part", gone.display())).exists());
-    s.mkrepo("g -f files -k group -s members=f");
-    s.mkrepo("p -f go -k proxy -s upstream=http://127.0.0.1:9/");
+    s.mkrepo("g --format files -k group -s members=f");
+    s.mkrepo("p --format go -k proxy -s upstream=http://127.0.0.1:9/");
     s.mkrepo("m -k mirror -s source=http://127.0.0.1:9/ -s dists=x");
     for (repo, why) in [("g", "group"), ("p", "proxy"), ("m", "keeps no versions")] {
         let e = s.cli(&["export", repo, "-o", "-"]).unwrap_err();
@@ -232,7 +236,7 @@ fn export_needs_read_and_a_version() {
 #[test]
 fn export_runs_two_at_once_one_for_each_client() {
     let s = Server::start();
-    s.mkrepo("big -f files -s visibility=public");
+    s.mkrepo("big --format files -s visibility=public");
     // More than the answer's pipe, the connection and the client hold:
     // each tar waits for its reader, its place held.
     s.upload_text("big", "data/big.txt", &"hello acme 1.0.0 ".repeat(3 << 20));
@@ -285,7 +289,7 @@ fn export_runs_two_at_once_one_for_each_client() {
 #[test]
 fn export_of_a_mirror_whose_versions_went_off_is_refused() {
     let s = Server::start();
-    s.mkrepo("src -f files -s visibility=public");
+    s.mkrepo("src --format files -s visibility=public");
     s.upload_text("src", "iso/a.iso", "acme 1.0.0\n");
     let src = s.url("/src/");
     s.add_repo(&format!(

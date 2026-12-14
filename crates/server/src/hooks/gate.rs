@@ -61,7 +61,7 @@ const GRACE: i64 = 60;
 
 /// Why an HTTP hook is not added, tested or run: it could not download
 /// the files it checks.
-pub const NO_CONSOLE_URL: &str = "an HTTP hook downloads the files it checks from the server's console_url, which is not set: set it first (pkgpod settings --console-url)";
+pub const NO_CONSOLE_URL: &str = "an HTTP hook downloads the files it checks from the server's console_url, which is not set: set it first (pkgpod settings set --console-url)";
 
 /// The files of the changes being checked now, which a hook may
 /// download by a signed address: by repository and sha256, the file in

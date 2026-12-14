@@ -94,13 +94,18 @@ fn ask_oci(s: &Server, m: &Method, p: &str, who: &str, admin: &str) -> Refused {
 #[test]
 fn oci_anon_write_to_a_proxy_or_group_and_a_reader_s() {
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
-    s.mkrepo("mine -f oci -s visibility=public");
+    s.cli_in(
+        &["user", "create", "dev", "--password-stdin"],
+        "dev-password",
+    )
+    .unwrap();
+    s.mkrepo("mine --format oci -s visibility=public");
     let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
-    s.mkrepo(&format!("op -f oci -k proxy -s {up} -s visibility=public"));
-    s.mkrepo("og -f oci -k group -s members=mine,op -s visibility=public");
-    s.mkrepo("ogp -f oci -k group -s members=mine -s visibility=private");
+    s.mkrepo(&format!(
+        "op --format oci -k proxy -s {up} -s visibility=public"
+    ));
+    s.mkrepo("og --format oci -k group -s members=mine,op -s visibility=public");
+    s.mkrepo("ogp --format oci -k group -s members=mine -s visibility=private");
     let admin = s.mktoken("a --write");
     let ask = |m: &Method, p: &str, who: &str| ask_oci(&s, m, p, who, &admin);
     for repo in ["op", "og"] {
@@ -139,14 +144,16 @@ fn oci_name_invalid_only_after_the_rights() {
     let s = Server::start();
     for u in ["dev", "rd"] {
         let pw = format!("{u}-password");
-        s.cli_in(&["user", "add", u, "--password-stdin"], &pw)
+        s.cli_in(&["user", "create", u, "--password-stdin"], &pw)
             .unwrap();
     }
-    s.mkrepo("opub -f oci -s visibility=public");
-    s.mkrepo("opriv -f oci -s visibility=private");
+    s.mkrepo("opub --format oci -s visibility=public");
+    s.mkrepo("opriv --format oci -s visibility=private");
     let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
-    s.mkrepo(&format!("op -f oci -k proxy -s {up} -s visibility=public"));
-    s.mkrepo("og -f oci -k group -s members=opub,op -s visibility=public");
+    s.mkrepo(&format!(
+        "op --format oci -k proxy -s {up} -s visibility=public"
+    ));
+    s.mkrepo("og --format oci -k group -s members=opub,op -s visibility=public");
     s.cli(&["grant", "set", "opriv", "user:rd", "read"])
         .unwrap();
     let admin = s.mktoken("a --write");
@@ -208,10 +215,13 @@ fn oci_name_invalid_only_after_the_rights() {
 #[test]
 fn oci_unknown_name_is_answered_as_a_private_repository() {
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
-    s.mkrepo("opriv -f oci -s visibility=private");
-    s.mkrepo("site -f files -s visibility=public -s urls=http://files.test/");
+    s.cli_in(
+        &["user", "create", "dev", "--password-stdin"],
+        "dev-password",
+    )
+    .unwrap();
+    s.mkrepo("opriv --format oci -s visibility=private");
+    s.mkrepo("site --format files -s visibility=public -s urls=http://files.test/");
     let c = reqwest::blocking::Client::new();
     // (status, the headers but Date, the body)
     type Answer = (u16, Vec<(String, String)>, String);
@@ -380,16 +390,16 @@ fn oci_proxy_and_group_with_docker() {
         return;
     }
     let up = Server::start();
-    up.mkrepo("img -f oci -s visibility=public");
+    up.mkrepo("img --format oci -s visibility=public");
     let ut = up.mktoken("w --repos img --write");
     let s = Server::start();
-    s.mkrepo("mine -f oci -s visibility=public");
+    s.mkrepo("mine --format oci -s visibility=public");
     let st = s.mktoken("w --repos mine --write");
     let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
-    s.mkrepo("og -f oci -k group -s members=mine,op -s visibility=public");
+    s.mkrepo("og --format oci -k group -s members=mine,op -s visibility=public");
     let unique = format!("pkgpod {} {}", up.serve_port, s.serve_port);
     let uhost = format!("127.0.0.1:{}", up.serve_port);
     let host = format!("127.0.0.1:{}", s.serve_port);
@@ -415,7 +425,7 @@ fn oci_proxy_and_group_with_docker() {
     // Through the proxy, anonymous.
     d.ok(&["pull", &tags[2]]);
     assert!(d.content(&tags[2]).contains(&format!("{unique} upstream")));
-    let cache = s.json(&["cache", "op"]).to_string();
+    let cache = s.json(&["cache", "list", "op"]).to_string();
     assert!(
         cache.contains("up/manifests/1") && cache.contains("up/blobs/sha256:"),
         "{cache}"
@@ -437,19 +447,19 @@ fn oci_proxy_and_group_with_docker() {
     assert!(!d.run(&["push", &tags[3]]).0);
     // A pinned tag keeps its manifests and layers over the size limit;
     // what the cache names passes the deep check.
-    let out = s.cli(&["cache", "op", "pin", "up/manifests/1"]).unwrap();
+    let out = s.cli(&["cache", "pin", "op", "up/manifests/1"]).unwrap();
     let n: usize = out.split_whitespace().next().unwrap().parse().unwrap();
     assert!(n >= 1, "the tag's manifest and what it names: {out}");
     // (docker fetched only what its own store lacked: what the cached
     // manifests name and the cache has is pinned.)
-    let cache = s.json(&["cache", "op"]);
+    let cache = s.json(&["cache", "list", "op"]);
     let rows = cache["rows"].as_array().unwrap();
     let pinned = rows.iter().filter(|r| r["pinned"] == true).count();
     assert!(pinned >= 1 && n >= pinned, "{cache}");
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok && !out.contains("missing"), "{out}");
     // A registry named by its host, as docker names it.
-    s.mkrepo("hub -f oci -k proxy -s upstream=docker.io");
+    s.mkrepo("hub --format oci -k proxy -s upstream=docker.io");
 }
 
 /// A group of registries with a private member, as
@@ -461,10 +471,10 @@ fn oci_proxy_and_group_with_docker() {
 fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
     let s = Server::start();
     // opriv is made private once the public group lists it.
-    s.mkrepo("opriv -f oci -s visibility=public");
-    s.mkrepo("opub -f oci -s visibility=public");
-    s.mkrepo("ogrp -f oci -k group -s members=opriv,opub -s visibility=public");
-    s.mkrepo("oall -f oci -k group -s members=opub -s visibility=public");
+    s.mkrepo("opriv --format oci -s visibility=public");
+    s.mkrepo("opub --format oci -s visibility=public");
+    s.mkrepo("ogrp --format oci -k group -s members=opriv,opub -s visibility=public");
+    s.mkrepo("oall --format oci -k group -s members=opub -s visibility=public");
     s.cli(&["repo", "set", "opriv", "visibility=private"])
         .unwrap();
     let tok = s.mktoken("ci --repos opriv,opub,ogrp --write");
@@ -505,7 +515,7 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
 #[test]
 fn oci_tags_are_revalidated() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok = s.mktoken("ci --repos img --write");
     let reg = Reg::of(&s, Some(&tok));
     let (_, _, layer) = reg.push_image("img/app", "1.0", &[7u8; 1000]);
@@ -532,7 +542,7 @@ fn oci_tags_are_revalidated() {
 #[test]
 fn oci_cache_a_public_blob_is_immutable() {
     let s = Server::start();
-    s.mkrepo("opub -f oci -s visibility=public");
+    s.mkrepo("opub --format oci -s visibility=public");
     let tok = s.mktoken("ci --repos opub --write");
     let (reg, anon) = (Reg::of(&s, Some(&tok)), Reg::of(&s, None));
     let (m, digest, layer) = reg.push_image("opub/app", "1.0.0", b"hello layer");
@@ -574,8 +584,8 @@ fn oci_cache_a_public_blob_is_immutable() {
 #[test]
 fn oci_cache_a_private_blob_is_private() {
     let s = Server::start();
-    s.mkrepo("opriv -f oci");
-    s.mkrepo("ogrp -f oci -k group -s members=opriv");
+    s.mkrepo("opriv --format oci");
+    s.mkrepo("ogrp --format oci -k group -s members=opriv");
     let tok = s.mktoken("ci --repos opriv,ogrp --write");
     let reg = Reg::of(&s, Some(&tok));
     let (_, digest, layer) = reg.push_image("opriv/app", "1.0.0", b"hello layer");
@@ -607,7 +617,7 @@ fn oci_cache_a_private_blob_is_private() {
 #[test]
 fn oci_cache_a_manifest_by_tag_is_revalidated_by_its_etag() {
     let s = Server::start();
-    s.mkrepo("opub -f oci -s visibility=public");
+    s.mkrepo("opub --format oci -s visibility=public");
     let tok = s.mktoken("ci --repos opub --write");
     let (reg, anon) = (Reg::of(&s, Some(&tok)), Reg::of(&s, None));
     let (m, digest, _) = reg.push_image("opub/app", "1.0.0", b"hello layer");
@@ -679,17 +689,17 @@ fn oci_cache_a_manifest_by_tag_is_revalidated_by_its_etag() {
 #[test]
 fn oci_cache_a_proxied_manifest_has_an_etag() {
     let up = Server::start();
-    up.mkrepo("img -f oci -s visibility=public");
+    up.mkrepo("img --format oci -s visibility=public");
     let ut = up.mktoken("w --repos img --write");
     let upreg = Reg::of(&up, Some(&ut));
     let (_, digest, layer) = upreg.push_image("img/app", "1.0.0", b"hello layer");
     let s = Server::start();
-    s.mkrepo("mine -f oci -s visibility=public");
+    s.mkrepo("mine --format oci -s visibility=public");
     let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
-    s.mkrepo("og -f oci -k group -s members=mine,op -s visibility=public");
+    s.mkrepo("og --format oci -k group -s members=mine,op -s visibility=public");
     let wt = s.mktoken("w --repos mine --write");
     let reg = Reg::of(&s, Some(&wt));
     let (_, own_digest, own_layer) = reg.push_image("mine/own", "1.0.0", b"own layer!!");
@@ -733,7 +743,7 @@ fn oci_cache_a_proxied_manifest_has_an_etag() {
 #[test]
 fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     let up = Server::start();
-    up.mkrepo("img -f oci -s visibility=public");
+    up.mkrepo("img --format oci -s visibility=public");
     let ut = up.mktoken("w --repos img --write");
     let upreg = Reg::of(&up, Some(&ut));
     let (m1, d1, l1) = upreg.push_image("img/app", "1.0.0", b"hello layer");
@@ -753,7 +763,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     let s = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
     let anon = Reg::of(&s, None);
     let asked = [
@@ -773,14 +783,14 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     }
     cached_all(&s, "op", &asked.iter().collect::<Vec<_>>());
     // The image's manifest by its digest is named by the later tag.
-    let cache = s.json(&["cache", "op"]);
+    let cache = s.json(&["cache", "list", "op"]);
     let by_digest = format!("app/manifests/{d1}");
     let rows = cache["rows"].as_array().unwrap();
     let row = rows.iter().find(|r| r["path"] == by_digest.as_str());
     assert_eq!(row.unwrap()["version"], "latest", "{cache}");
     // The cache's paths, and those of them pinned.
     let paths = |pinned: bool| -> Vec<String> {
-        let cache = s.json(&["cache", "op"]);
+        let cache = s.json(&["cache", "list", "op"]);
         let mut v: Vec<String> = cache["rows"]
             .as_array()
             .unwrap()
@@ -797,7 +807,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
         v
     };
     assert_eq!(paths(true), Vec::<String>::new());
-    s.cli(&["cache", "op", "pin", "app/manifests/1.0.0"])
+    s.cli(&["cache", "pin", "op", "app/manifests/1.0.0"])
         .unwrap();
     let image = [
         "app/manifests/1.0.0".to_string(),
@@ -806,10 +816,10 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
         format!("app/blobs/{l1}"),
     ];
     assert_eq!(paths(true), sorted(&image));
-    s.cli(&["cache", "op", "unpin", "app/manifests/1.0.0"])
+    s.cli(&["cache", "unpin", "op", "app/manifests/1.0.0"])
         .unwrap();
     assert_eq!(paths(true), Vec::<String>::new());
-    s.cli(&["cache", "op", "pin", "app/manifests/multi"])
+    s.cli(&["cache", "pin", "op", "app/manifests/multi"])
         .unwrap();
     let index = [
         "app/manifests/multi".to_string(),
@@ -823,7 +833,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     assert_eq!(paths(true), sorted(&index));
     let all = paths(false);
     assert!(all.contains(&"app/manifests/multi".to_string()), "{all:?}");
-    s.cli(&["cache", "op", "evict", "app/manifests/multi"])
+    s.cli(&["cache", "evict", "op", "app/manifests/multi"])
         .unwrap();
     let left: Vec<String> = all
         .into_iter()
@@ -843,7 +853,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
 #[test]
 fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them() {
     let up = Server::start();
-    up.mkrepo("img -f oci -s visibility=public");
+    up.mkrepo("img --format oci -s visibility=public");
     let ut = up.mktoken("w --repos img --write");
     let upreg = Reg::of(&up, Some(&ut));
     // Two images of one config and one shared layer, each with a
@@ -869,7 +879,7 @@ fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them()
     let s = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s metadata_minutes=0 -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s metadata_minutes=0 -s visibility=public"
     ));
     let anon = Reg::of(&s, None);
     let pull = |p: &str| {
@@ -887,7 +897,7 @@ fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them()
     }
     cached_all(&s, "op", &pulled);
     let pinned = || -> Vec<String> {
-        let cache = s.json(&["cache", "op"]);
+        let cache = s.json(&["cache", "list", "op"]);
         let mut v: Vec<String> = cache["rows"]
             .as_array()
             .unwrap()
@@ -904,7 +914,7 @@ fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them()
         v
     };
     let cache = |action: &str, p: &str| {
-        s.cli(&["cache", "op", action, p]).unwrap();
+        s.cli(&["cache", action, "op", p]).unwrap();
     };
     cache("pin", &t1);
     cache("pin", &t2);
@@ -957,7 +967,7 @@ fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them()
 #[test]
 fn oci_error_bodies_name_no_path() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok = s.mktoken("ci --repos img --write");
     let reg = Reg::of(&s, Some(&tok));
     let cfg = reg.blob("img/app", b"{}");
@@ -979,9 +989,9 @@ fn oci_error_bodies_name_no_path() {
 #[test]
 fn oci_registry_protocol() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
-    let v2 = s.cli(&["repo", "create", "v2", "-f", "files"]);
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
+    let v2 = s.cli(&["repo", "create", "v2", "--format", "files"]);
     assert!(v2.is_err(), "v2 is kept");
     let tok = s.mktoken("ci --repos img --write");
     let tok2 = s.mktoken("ci2 --repos other --write");
@@ -1123,9 +1133,9 @@ fn oci_registry_protocol() {
 #[test]
 fn oci_mounts_name_a_repository_of_the_same_registry() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
-    s.mkrepo("rooted -f oci -s urls=http://reg.test/");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
+    s.mkrepo("rooted --format oci -s urls=http://reg.test/");
     let tok = s.mktoken("ci --repos img,other,rooted --write");
     let reg = Reg::of(&s, Some(&tok));
     let mount = |reg: &Reg, into: &str, d: &str, from: &str| {
@@ -1155,8 +1165,8 @@ fn oci_mounts_name_a_repository_of_the_same_registry() {
 #[test]
 fn scrub_oci_a_layer_marked_damaged_is_pushed_again() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img,other --write");
     let reg = Reg::of(&s, Some(&tok));
     let body = b"hello layer 1.0.0";
@@ -1201,8 +1211,8 @@ fn scrub_oci_a_layer_marked_damaged_is_pushed_again() {
 #[test]
 fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img,other --write");
     let reg = Reg::of(&s, Some(&tok));
     // One in chunks, one in a single request.
@@ -1240,7 +1250,7 @@ fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
 
     // Deleted and made again: what was uploaded before is not its.
     s.cli(&["repo", "delete", "img", "-y"]).unwrap();
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok2 = s.mktoken("ci2 --repos img,other --write");
     let reg2 = Reg::of(&s, Some(&tok2));
     for d in [&layer, &one] {
@@ -1266,8 +1276,8 @@ fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
 #[test]
 fn oci_rekey_format_state_of_a_deleted_repository_is_not_a_new_ones() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img,other --write");
     // The bytes are in the store, uploaded to img and other.
     let data: &[u8] = b"hello, a layer of acme 1.0.0";
@@ -1281,7 +1291,7 @@ fn oci_rekey_format_state_of_a_deleted_repository_is_not_a_new_ones() {
     assert_eq!(kept(&of_old), 1, "img's upload");
     s.cli(&["repo", "delete", "img", "-y"]).unwrap();
     assert_eq!(kept(&of_old), 0, "gone with img");
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok2 = s.mktoken("ci2 --repos img,other --write");
     let reg2 = Reg::of(&s, Some(&tok2));
     let at = format!("/v2/img/app/blobs/{layer}");
@@ -1303,8 +1313,8 @@ fn oci_rekey_format_state_of_a_deleted_repository_is_not_a_new_ones() {
 #[test]
 fn oci_kv_an_upload_is_recorded_until_the_gc_grace() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img,other --write");
     let reg = Reg::of(&s, Some(&tok));
     let data: &[u8] = b"hello, a layer of acme 1.0.0";
@@ -1390,8 +1400,8 @@ fn oci_kv_an_upload_is_recorded_until_the_gc_grace() {
 #[test]
 fn oci_kv_an_upload_not_recorded_is_a_500_in_fixed_words() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img,other --write");
     let reg = Reg::of(&s, Some(&tok));
     let data: &[u8] = b"hello, a layer of acme 1.0.0";
@@ -1469,7 +1479,7 @@ fn oci_kv_an_upload_not_recorded_is_a_500_in_fixed_words() {
 #[test]
 fn oci_uploads_begun_in_a_deleted_repository_are_unknown_in_a_new_one() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok = s.mktoken("ci --repos img --write");
     let reg = Reg::of(&s, Some(&tok));
     let data: &[u8] = b"hello, a layer of acme 1.0.0";
@@ -1499,7 +1509,7 @@ fn oci_uploads_begun_in_a_deleted_repository_are_unknown_in_a_new_one() {
     assert_eq!(st, 429, "img's uploads at the bound");
 
     s.cli(&["repo", "delete", "img", "-y"]).unwrap();
-    s.mkrepo("img -f oci");
+    s.mkrepo("img --format oci");
     let tok2 = s.mktoken("ci2 --repos img --write");
     let reg2 = Reg::of(&s, Some(&tok2));
     // The old uploads, none used yet, do not count against the new
@@ -1533,8 +1543,8 @@ fn oci_uploads_begun_in_a_deleted_repository_are_unknown_in_a_new_one() {
 #[test]
 fn oci_upload_sessions_referrers_and_index_children() {
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("other -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("other --format oci");
     let tok = s.mktoken("ci --repos img --write");
     let tok2 = s.mktoken("ci2 --repos other --write");
     let (reg, reg2) = (Reg::of(&s, Some(&tok)), Reg::of(&s, Some(&tok2)));
@@ -1591,9 +1601,9 @@ fn oci_with_docker() {
         return;
     }
     let s = Server::start();
-    s.mkrepo("img -f oci");
-    s.mkrepo("pub -f oci -s visibility=public");
-    s.mkrepo("copy -f oci");
+    s.mkrepo("img --format oci");
+    s.mkrepo("pub --format oci -s visibility=public");
+    s.mkrepo("copy --format oci");
     let tok = s.mktoken("ci --repos img,pub,copy --write");
     let host = format!("127.0.0.1:{}", s.serve_port);
     let mine = ["img/hello:1", "pub/hello:1", "copy/hello:1"].map(|t| format!("{host}/{t}"));
@@ -1646,8 +1656,8 @@ fn oci_with_docker() {
 #[test]
 fn oci_import_of_chosen_images() {
     let s = Server::start();
-    s.mkrepo("src -f oci");
-    s.mkrepo("dst -f oci");
+    s.mkrepo("src --format oci");
+    s.mkrepo("dst --format oci");
     let tok = s.mktoken("ci --repos src,dst --write");
     let reg = Reg::of(&s, Some(&tok));
     // A two-platform image upstream.
@@ -1713,8 +1723,8 @@ fn oci_import_of_chosen_images() {
 #[test]
 fn oci_import_ref_under_a_registry_s_path_and_sha256_digests_only() {
     let s = Server::start();
-    s.mkrepo("team -f oci -s visibility=public");
-    s.mkrepo("dst -f oci -s visibility=public");
+    s.mkrepo("team --format oci -s visibility=public");
+    s.mkrepo("dst --format oci -s visibility=public");
     let tok = s.mktoken("ci --repos team --write");
     let (_, d, layer) = Reg::of(&s, Some(&tok)).push_image("team/app", "1.0", b"hello layer");
     let source = s.url("/team");
@@ -1747,7 +1757,7 @@ fn oci_import_ref_under_a_registry_s_path_and_sha256_digests_only() {
         let e = import(image, &[]).unwrap_err();
         assert!(e.contains("name@sha256"), "{image}: {e}");
     }
-    let jobs = s.json(&["jobs", "dst"]);
+    let jobs = s.json(&["job", "list", "dst"]);
     assert_eq!(jobs.as_array().map(Vec::len), Some(2), "{jobs}");
 }
 
@@ -1826,10 +1836,10 @@ fn dribbling_registry() -> (
 fn oci_import_cancel_while_a_blob_is_read_and_a_blob_past_16_gib() {
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("dst -f oci");
+    s.mkrepo("dst --format oci");
     let (up, seen) = dribbling_registry();
     let state = |id: &str| -> (String, String) {
-        let j = s.json(&["job", id]);
+        let j = s.json(&["job", "show", id]);
         let f = |k: &str| j[k].as_str().unwrap_or("").to_string();
         (f("state"), f("summary"))
     };
@@ -1858,7 +1868,7 @@ fn oci_import_cancel_while_a_blob_is_read_and_a_blob_past_16_gib() {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(300));
-    s.cli(&["job", &id, "--cancel"]).unwrap();
+    s.cli(&["job", "cancel", &id]).unwrap();
     let cancelled = Instant::now();
     assert_eq!(ended(&id).0, "cancelled");
     assert!(cancelled.elapsed() < Duration::from_secs(5));
@@ -1889,11 +1899,11 @@ fn oci_import_cancel_while_a_blob_is_read_and_a_blob_past_16_gib() {
 #[test]
 fn oci_at_a_host_root() {
     let s = Server::start();
-    s.mkrepo("rootreg -f oci -s urls=http://reg.test/");
+    s.mkrepo("rootreg --format oci -s urls=http://reg.test/");
     // A file tree at another host's root, with a registry under a path
     // on that host too.
-    s.mkrepo("site -f files -s visibility=public -s urls=http://both.test/");
-    s.mkrepo("imgs -f oci -s urls=http://both.test/team/");
+    s.mkrepo("site --format files -s visibility=public -s urls=http://both.test/");
+    s.mkrepo("imgs --format oci -s urls=http://both.test/team/");
     let tok = s.mktoken("ci --repos rootreg,imgs,site --write");
     for (host, name) in [("reg.test", "app"), ("both.test", "team/app")] {
         let reg = Reg {
@@ -1935,7 +1945,7 @@ fn oci_with_docker_on_its_own_host() {
     // talks plain HTTP to localhost only, so the host is localhost:<port>.
     let s = Server::start();
     let host = format!("localhost:{}", s.serve_port);
-    s.mkrepo(&format!("images -f oci -s urls=http://{host}/"));
+    s.mkrepo(&format!("images --format oci -s urls=http://{host}/"));
     let tok = s.mktoken("ci --repos images --write");
     let image = format!("{host}/app:1");
     let d = Docker::new(s.dir.path().join("docker"), std::slice::from_ref(&image));
@@ -2059,11 +2069,11 @@ fn oci_upstream_not_there_is_404_and_a_failure_502() {
         }
     });
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     let dead = format!("http://127.0.0.1:{}", dead_port());
     s.mkrepo(&format!(
-        "odead -f oci -k proxy -s upstream={dead} -s visibility=public"
+        "odead --format oci -k proxy -s upstream={dead} -s visibility=public"
     ));
     let blob = format!("blobs/sha256:{}", "0".repeat(64));
     let failed = "the proxy's upstream could not be asked";
@@ -2116,7 +2126,7 @@ fn oci_upstream_a_store_failure_is_the_server_s() {
         ("404 Not Found", String::new(), Vec::new())
     });
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     let store = s.dir.path().join("data/storages/main/store");
     std::fs::create_dir_all(&store).unwrap();
@@ -2164,7 +2174,7 @@ fn oci_upstream_a_tag_not_there_is_kept_while_it_fails() {
         }
     });
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s metadata_minutes=0 -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s metadata_minutes=0 -s visibility=public"
     ));
     let tag = format!("/v2/op/app/manifests/sha256-{}", "1".repeat(64));
     assert_eq!(oci_said(&s, Method::GET, &tag).0, 404);
@@ -2189,7 +2199,7 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     let s = Server::start();
     // It leaves its image names to proxies (protect_names off): theirs
     // are asked for app too.
-    s.mkrepo("img -f oci -s visibility=public -s protect_names=false");
+    s.mkrepo("img --format oci -s visibility=public -s protect_names=false");
     let tok = s.mktoken("ci --repos img --write");
     let (_, md, layer) = Reg::of(&s, Some(&tok)).push_image("img/app", "1", b"hello layer");
     let (none, _) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
@@ -2213,7 +2223,7 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
         ("pdead", dead),
     ] {
         s.mkrepo(&format!(
-            "{name} -f oci -k proxy -s upstream={up} -s visibility=public"
+            "{name} --format oci -k proxy -s upstream={up} -s visibility=public"
         ));
     }
     for (g, members) in [
@@ -2225,7 +2235,7 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
         ("gnext", "pnone,phas"),
     ] {
         s.mkrepo(&format!(
-            "{g} -f oci -k group -s members={members} -s visibility=public"
+            "{g} --format oci -k group -s members={members} -s visibility=public"
         ));
     }
     let failed = "the proxy's upstream could not be asked";
@@ -2279,7 +2289,7 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
 #[test]
 fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
+    s.mkrepo("img --format oci -s visibility=public");
     let tok = s.mktoken("ci --repos img --write");
     Reg::of(&s, Some(&tok)).push_image("img/app", "1", b"hello layer");
     let (none, _) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
@@ -2299,7 +2309,7 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
         ("pdead", dead),
     ] {
         s.mkrepo(&format!(
-            "{name} -f oci -k proxy -s upstream={up} -s visibility=public"
+            "{name} --format oci -k proxy -s upstream={up} -s visibility=public"
         ));
     }
     for (g, members) in [
@@ -2308,7 +2318,7 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
         ("ghas", "img,phas"),
     ] {
         s.mkrepo(&format!(
-            "{g} -f oci -k group -s members={members} -s visibility=public"
+            "{g} --format oci -k group -s members={members} -s visibility=public"
         ));
     }
     let unknown = format!("sha256:{}", "1".repeat(64));
@@ -2388,9 +2398,9 @@ fn oci_upstream_a_reference_is_checked_before_it_is_sent() {
     let s = Server::start();
     let (up, asked) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
-    s.mkrepo("og -f oci -k group -s members=op -s visibility=public");
+    s.mkrepo("og --format oci -k group -s members=op -s visibility=public");
     let short = format!("sha256:{}", "a".repeat(60));
     let long = "t".repeat(129);
     for repo in ["op", "og"] {
@@ -2462,7 +2472,7 @@ fn oci_upstream_a_token_is_never_sent_to_another_upstream() {
     let (a, _) = tokened_registry("made-up-word-a", image_manifest(&cfg, &[], None));
     let (b, asked_b) = tokened_registry("made-up-word-b", image_manifest(&cfg, &[], None));
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={a}/x -s metadata_minutes=0 -s visibility=public"
+        "op --format oci -k proxy -s upstream={a}/x -s metadata_minutes=0 -s visibility=public"
     ));
     assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/1").0, 200);
     s.cli(&["repo", "set", "op", &format!("upstream={b}/x")])
@@ -2507,7 +2517,7 @@ fn oci_upstream_caps_a_blob_past_16_gib_is_not_read() {
         }
     });
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     let p = format!("/v2/op/app/blobs/{}", digest_of(b"hello layer"));
     let failed = "the proxy's upstream could not be asked";
@@ -2522,7 +2532,7 @@ fn oci_upstream_caps_a_blob_past_16_gib_is_not_read() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(closed, "the proxy waited for the body");
-    assert_eq!(s.json(&["cache", "op"])["rows"], json!([]));
+    assert_eq!(s.json(&["cache", "list", "op"])["rows"], json!([]));
 }
 
 /// A proxy reads a manifest up to 4 MiB, and the token its registry
@@ -2555,7 +2565,7 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
     });
     base.set(up.clone()).unwrap();
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     assert_eq!(oci_said(&s, Method::GET, "/v2/op/fit/manifests/1").0, 200);
     let failed = "the proxy's upstream could not be asked";
@@ -2564,7 +2574,7 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
         let said = oci_said(&s, Method::GET, &p);
         assert_eq!(said, (502, "UNKNOWN".into(), failed.into()), "{p}");
     }
-    let rows = s.json(&["cache", "op"])["rows"].clone();
+    let rows = s.json(&["cache", "list", "op"])["rows"].clone();
     let kept: Vec<&str> = rows
         .as_array()
         .unwrap()
@@ -2581,7 +2591,7 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
 pub(crate) fn cached_all(s: &Server, repo: &str, paths: &[&String]) -> Value {
     let t = std::time::Instant::now();
     loop {
-        let rows = s.json(&["cache", repo])["rows"].clone();
+        let rows = s.json(&["cache", "list", repo])["rows"].clone();
         let have: Vec<&str> = rows
             .as_array()
             .unwrap()
@@ -2678,7 +2688,7 @@ fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
         ("400 Bad Request", String::new(), oci_error("BLOB_UNKNOWN"))
     });
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     let p = format!("/v2/op/app/blobs/{d}");
     let r = send_as(Method::HEAD, &s.url(&p), Who::Anon, "");
@@ -2689,7 +2699,7 @@ fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
     let want = format!("/v2/x/app/blobs/{d}");
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!((asked[0].0.as_str(), asked[0].1.as_str()), ("HEAD", &*want));
-    assert_eq!(s.json(&["cache", "op"])["rows"], json!([]));
+    assert_eq!(s.json(&["cache", "list", "op"])["rows"], json!([]));
     // Not there: a 404, as a GET's.
     let gone = format!("/v2/op/gone/blobs/{d}");
     assert_eq!(oci_said(&s, Method::HEAD, &gone).0, 404);
@@ -2748,9 +2758,9 @@ fn oci_fetch_a_secret_goes_to_the_registry_s_own_realm_only() {
     for (name, realm_host, sent) in [("own", "127.0.0.1", true), ("away", "localhost", false)] {
         let (up, heard) = registry(realm_host);
         s.mkrepo(&format!(
-            "{name} -f oci -k proxy -s upstream={up}/x -s visibility=public"
+            "{name} --format oci -k proxy -s upstream={up}/x -s visibility=public"
         ));
-        let set = ["repo", "secret", name, "set", "basic", "--user", "hello"];
+        let set = ["repo", "secret", "set", name, "basic", "--user", "hello"];
         s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme")
             .unwrap();
         let p = format!("/v2/{name}/app/manifests/1");
@@ -2777,10 +2787,10 @@ fn oci_fetch_a_secret_goes_to_the_registry_s_own_realm_only() {
     let (up, _) = stand_in(|_, _| ("401 Unauthorized", String::new(), oci_error("UNAUTHORIZED")));
     for (name, secret, want) in [("osecret", true, 502), ("oanon", false, 404)] {
         s.mkrepo(&format!(
-            "{name} -f oci -k proxy -s upstream={up}/x -s visibility=public"
+            "{name} --format oci -k proxy -s upstream={up}/x -s visibility=public"
         ));
         if secret {
-            let set = ["repo", "secret", name, "set", "basic", "--user", "hello"];
+            let set = ["repo", "secret", "set", name, "basic", "--user", "hello"];
             s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme")
                 .unwrap();
         }
@@ -2835,13 +2845,13 @@ fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
     });
     let fb = fb.replace("127.0.0.1", "localhost");
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream={up}/x -s fallbacks={fb}/y -s visibility=public"
+        "op --format oci -k proxy -s upstream={up}/x -s fallbacks={fb}/y -s visibility=public"
     ));
     let set = [
         "repo",
         "secret",
-        "op",
         "set",
+        "op",
         "bearer",
         "--origin",
         &fb,
@@ -2882,7 +2892,7 @@ fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
 #[test]
 fn choose_an_oci_group_asks_no_upstream_for_kept_or_blocked_images() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
+    s.mkrepo("img --format oci -s visibility=public");
     let tok = s.mktoken("ci --repos img --write");
     Reg::of(&s, Some(&tok)).push_image("img/evil", "1", b"evil layer");
     let (up, asked) = stand_in(|_, _| {
@@ -2893,15 +2903,15 @@ fn choose_an_oci_group_asks_no_upstream_for_kept_or_blocked_images() {
         )
     });
     s.mkrepo(&format!(
-        "px -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        "px --format oci -k proxy -s upstream={up}/x -s visibility=public"
     ));
     s.mkrepo(&format!(
-        "pv -f oci -k proxy -s upstream={up}/v -s visibility=public -s include=vendor/*"
+        "pv --format oci -k proxy -s upstream={up}/v -s visibility=public -s include=vendor/*"
     ));
     s.mkrepo(
-        "g -f oci -k group -s members=img,px -s visibility=public -s reserve=acme/* -s block=evil",
+        "g --format oci -k group -s members=img,px -s visibility=public -s reserve=acme/* -s block=evil",
     );
-    s.mkrepo("gv -f oci -k group -s members=img,pv -s visibility=public");
+    s.mkrepo("gv --format oci -k group -s members=img,pv -s visibility=public");
     let digest = format!("sha256:{}", "1".repeat(64));
     let kept = "kept for this group's own members; not looked up upstream";
     for (p, want) in [
@@ -2950,7 +2960,7 @@ fn oci_push_held_for_review_with_docker() {
         return;
     }
     let s = Server::start();
-    s.mkrepo("mine -f oci -s visibility=public");
+    s.mkrepo("mine --format oci -s visibility=public");
     let tok = s.mktoken("w --repos mine --write");
     crate::held::hold_uploads(&s, "mine");
     let host = format!("127.0.0.1:{}", s.serve_port);
@@ -2981,7 +2991,7 @@ fn oci_push_held_for_review_with_docker() {
 #[test]
 fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
+    s.mkrepo("img --format oci -s visibility=public");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let cfg = reg.blob("img/app", b"{}");
@@ -3011,7 +3021,7 @@ fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
     let p = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/img", s.serve_port);
     p.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
     let preg = Reg::of(&p, None);
     let get = |path: &str| seen(preg.req(Method::GET, path).send().unwrap());
@@ -3044,21 +3054,21 @@ fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
         assert_eq!(r.status, 200, "{path}: {}", r.body);
     };
 
-    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    cli_ok(&p, "state set op app@multi quarantined --reason broken");
     for _ in 0..2 {
         refused(&own_layer, "multi");
         served(&shared_layer);
     }
-    cli_ok(&p, "state op app@multi available");
+    cli_ok(&p, "state set op app@multi available");
     served(&own_layer);
     served(&shared_layer);
-    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    cli_ok(&p, "state set op app@multi quarantined --reason broken");
     refused(&own_layer, "multi");
     served(&shared_layer);
 
     // The other tag's row goes: no kept tag but the quarantined one
     // reaches the shared layer.
-    p.cli(&["cache", "op", "evict", "app/manifests/1.1"])
+    p.cli(&["cache", "evict", "op", "app/manifests/1.1"])
         .unwrap();
     refused(&shared_layer, "multi");
     refused(&format!("/v2/op/app/blobs/{cfg}"), "multi");
@@ -3067,10 +3077,10 @@ fn oci_proxy_quarantine_follows_the_tags_it_keeps() {
     served(&shared_layer);
 
     // The other tag quarantined too, then available.
-    cli_ok(&p, "state op app@1.1 quarantined --reason old");
+    cli_ok(&p, "state set op app@1.1 quarantined --reason old");
     let r = get(&shared_layer);
     assert_eq!(r.status, 403, "{}", r.body);
-    cli_ok(&p, "state op app@1.1 available");
+    cli_ok(&p, "state set op app@1.1 available");
     served(&shared_layer);
     refused(&own_layer, "multi");
 }

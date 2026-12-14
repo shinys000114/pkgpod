@@ -20,13 +20,13 @@ fn files_proxy_listing_read_is_marked_used() {
         b"<html><body><a href=\"a.txt\">a.txt</a></body></html>\n".to_vec(),
     )]);
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
     ));
-    s.mkrepo("fg -f files -k group -s members=fp -s visibility=public");
+    s.mkrepo("fg --format files -k group -s members=fp -s visibility=public");
     // The root's row (fetched, used), as the cache lists it (the marks
     // of use are written then).
     let row = || {
-        let v = s.json(&["cache", "fp"]);
+        let v = s.json(&["cache", "list", "fp"]);
         v["rows"]
             .as_array()
             .unwrap()
@@ -68,7 +68,7 @@ fn files_proxy_listing_read_is_marked_used() {
 #[test]
 fn files_hosted() {
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     let tok = s.mktoken("ci --repos f --write");
     let c = reqwest::blocking::Client::new();
     let put =
@@ -161,7 +161,7 @@ fn files_hosted() {
     ])
     .unwrap();
     assert_eq!(s.json(&["versions", "f"]).as_array().unwrap().len(), n + 1);
-    s.cli(&["label", "f", "first"]).unwrap();
+    s.cli(&["label", "set", "f", "first"]).unwrap();
     s.cli(&["op", "f", "move", "from=docs", "to=manual", "-y"])
         .unwrap();
     assert_eq!(get(&s.url("/f/manual/b.txt"), None).1, "b");
@@ -182,7 +182,7 @@ fn files_proxy_shared_and_grouped() {
     let s = Server::start();
     let (up, asked) = slow_files_counted(Duration::from_millis(1500));
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream={up}/ -s visibility=public"
+        "p --format files -k proxy -s upstream={up}/ -s visibility=public"
     ));
     // GETs of `path` at once, each begun after its delay in ms: their
     // statuses and bodies.
@@ -209,7 +209,7 @@ fn files_proxy_shared_and_grouped() {
     }
     let fetched = |path: &str| asked.lock().unwrap().iter().filter(|p| *p == path).count();
     assert_eq!(fetched("/a/x.txt"), 1, "{:?}", asked.lock().unwrap());
-    assert!(s.cli(&["cache", "p"]).unwrap().contains("a/x.txt"));
+    assert!(s.cli(&["cache", "list", "p"]).unwrap().contains("a/x.txt"));
     // A large one arriving slowly: those who come while it does read it
     // as it is written, whole.
     let want: Vec<u8> = (0..64u32)
@@ -222,9 +222,9 @@ fn files_proxy_shared_and_grouped() {
 
     // In a group, after a hosted repository: what that has comes from it,
     // the rest from the upstream; listings show both.
-    s.mkrepo("h -f files -s visibility=public");
+    s.mkrepo("h --format files -s visibility=public");
     s.upload_text("h", "a/own.txt", "own");
-    s.mkrepo("g -f files -k group -s members=h,p -s visibility=public");
+    s.mkrepo("g --format files -k group -s members=h,p -s visibility=public");
     assert_eq!(get(&s.url("/g/a/own.txt"), None).1, "own");
     assert_eq!(get(&s.url("/g/a/x.txt"), None).1, "x");
     let (st, l) = get(&s.url("/g/a/"), None);
@@ -249,7 +249,7 @@ fn files_proxy_shared_and_grouped() {
 #[test]
 fn files_links_and_cleanup() {
     let s = Server::start();
-    s.mkrepo("b -f files -s visibility=public");
+    s.mkrepo("b --format files -s visibility=public");
     let link = |path: &str, to: &str| {
         let (path, to) = (format!("path={path}"), format!("to={to}"));
         s.cli(&["op", "b", "link", &path, &to, "-y"])
@@ -405,8 +405,8 @@ fn files_links_and_cleanup() {
 #[test]
 fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
     let s = Server::start();
-    s.mkrepo("b -f files -s visibility=public");
-    s.mkrepo("c -f files -s visibility=public");
+    s.mkrepo("b --format files -s visibility=public");
+    s.mkrepo("c --format files -s visibility=public");
     upload_text(&s, "b", "rel/1.0/app.bin", "app 1.0");
     upload_text(&s, "b", "rel/2.0/app.bin", "app 2.0");
     for (path, to) in [("stable", "rel/1.0"), ("latest", "rel/2.0")] {
@@ -453,7 +453,7 @@ fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
 #[test]
 fn files_proxy() {
     let s = Server::start();
-    s.mkrepo("src -f files -s visibility=public");
+    s.mkrepo("src --format files -s visibility=public");
     let tok = s.mktoken("ci --repos src --write");
     let c = reqwest::blocking::Client::new();
     let put = |path: &str, body: Vec<u8>| {
@@ -466,11 +466,11 @@ fn files_proxy() {
     put("README.txt", b"read me".to_vec());
 
     let e = s
-        .cli(&["repo", "create", "nop", "-f", "files", "-k", "proxy"])
+        .cli(&["repo", "create", "nop", "--format", "files", "-k", "proxy"])
         .unwrap_err();
     assert!(e.contains("needs upstream"), "{e}");
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
+        "p --format files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
         s.url("/src/")
     ));
 
@@ -485,7 +485,11 @@ fn files_proxy() {
     let r = c.head(s.url("/p/img/disk.qcow2")).send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["content-length"], "3145728");
-    assert!(!s.cli(&["cache", "p"]).unwrap().contains("disk.qcow2"));
+    assert!(
+        !s.cli(&["cache", "list", "p"])
+            .unwrap()
+            .contains("disk.qcow2")
+    );
     // A part of what is not here: fetched whole, then the part.
     let r = c
         .get(s.url("/p/README.txt"))
@@ -500,7 +504,7 @@ fn files_proxy() {
     assert_eq!(r.headers()["content-length"], "3145728");
     assert_eq!(r.headers()["content-security-policy"], "sandbox");
     assert!(r.bytes().unwrap().as_ref() == image.as_slice());
-    let cache = s.cli(&["cache", "p"]).unwrap();
+    let cache = s.cli(&["cache", "list", "p"]).unwrap();
     assert!(cache.contains("img/disk.qcow2"), "{cache}");
     let (_, img) = get(&s.url("/p/img/"), None);
     assert!(
@@ -542,18 +546,18 @@ fn files_proxy() {
 #[test]
 fn files_d16_a_pinned_proxy_file_stays_when_the_upstream_drops_it() {
     let s = Server::start();
-    s.mkrepo("src -f files -s visibility=public");
+    s.mkrepo("src --format files -s visibility=public");
     upload_text(&s, "src", "img/a.iso", "image a");
     upload_text(&s, "src", "img/b.iso", "image b");
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
+        "p --format files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
         s.url("/src/")
     ));
     for f in ["a", "b"] {
         let (st, body) = get(&s.url(&format!("/p/img/{f}.iso")), None);
         assert_eq!((st, body), (200, format!("image {f}")));
     }
-    s.cli(&["cache", "p", "pin", "img/a.iso"]).unwrap();
+    s.cli(&["cache", "pin", "p", "img/a.iso"]).unwrap();
     s.cli(&["rm", "src", "img/a.iso", "img/b.iso", "-y"])
         .unwrap();
     // Asked for again at once (metadata_minutes=0): the upstream has
@@ -568,7 +572,7 @@ fn files_d16_a_pinned_proxy_file_stays_when_the_upstream_drops_it() {
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["content-length"], "7");
     let row = |path: &str| {
-        let v = s.json(&["cache", "p"]);
+        let v = s.json(&["cache", "list", "p"]);
         let rows = v["rows"].as_array().unwrap();
         let r = rows.iter().find(|r| r["path"] == path);
         let r = r.unwrap_or_else(|| panic!("{path}: {v}"));
@@ -577,7 +581,7 @@ fn files_d16_a_pinned_proxy_file_stays_when_the_upstream_drops_it() {
     assert_eq!(row("img/a.iso"), (json!("file"), json!(true)));
     assert_eq!(row("img/b.iso"), (json!("miss"), json!(false)));
     // No longer pinned: it goes as the other did.
-    s.cli(&["cache", "p", "unpin", "img/a.iso"]).unwrap();
+    s.cli(&["cache", "unpin", "p", "img/a.iso"]).unwrap();
     assert_eq!(get(&s.url("/p/img/a.iso"), None).0, 404);
     assert_eq!(row("img/a.iso"), (json!("miss"), json!(false)));
 }
@@ -598,14 +602,14 @@ fn files_proxy_head_says_what_its_get_does() {
         ("/a.bin".into(), b"hello bytes\n".to_vec()),
     ]);
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
     ));
     let c = reqwest::blocking::Client::new();
     let headers = headers_but_date;
     let r = c.head(s.url("/fp/a.bin")).send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let head = headers(&r);
-    assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.bin"));
+    assert!(!s.cli(&["cache", "list", "fp"]).unwrap().contains("a.bin"));
     let r = c.get(s.url("/fp/a.bin")).send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let get = headers(&r);
@@ -693,7 +697,7 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
         }
     });
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
     ));
     let c = reqwest::blocking::Client::new();
     let headers = headers_but_date;
@@ -737,7 +741,7 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
 #[test]
 fn files_directory_notes() {
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     let tok = s.mktoken("ci --repos f --write");
     let c = reqwest::blocking::Client::new();
     let put = |path: &str, body: Vec<u8>| {
@@ -809,7 +813,7 @@ fn files_directory_notes() {
     );
 
     // A label keeps the notes of its version.
-    s.cli(&["label", "f", "before"]).unwrap();
+    s.cli(&["label", "set", "f", "before"]).unwrap();
     put(".HEADER.md", b"# Changed".to_vec());
     assert!(page("/f/").1.contains("<h1>Changed</h1>"));
     let (_, old) = page("/f/@before/");
@@ -826,7 +830,7 @@ fn files_directory_notes() {
 #[test]
 fn listing_head_says_the_get_length() {
     let s = Server::start();
-    s.mkrepo("h -f files -s visibility=public");
+    s.mkrepo("h --format files -s visibility=public");
     s.upload_text("h", "hello.txt", "hello");
     s.upload_text("h", "a/hello.txt", "hello");
     s.upload_text("h", ".HEADER.md", "# Acme files\n\nThe *team's* builds.\n");
@@ -835,17 +839,17 @@ fn listing_head_says_the_get_length() {
         b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
     )]);
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
+        "p --format files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
     ));
     let source = s.url("/h/");
     s.mkrepo(&format!(
-        "m -f files -k mirror -s source={source} -s visibility=public"
+        "m --format files -k mirror -s source={source} -s visibility=public"
     ));
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
     assert!(out.contains("2 file(s) transferred"), "{out}");
     let tree = s.dir.path().join("data/storages/main/trees/m");
     std::fs::write(tree.join(".HEADER.md"), "# Mirrored *files*").unwrap();
-    s.mkrepo("g -f files -k group -s members=h,m,p -s visibility=public");
+    s.mkrepo("g --format files -k group -s members=h,m,p -s visibility=public");
     let c = reqwest::blocking::Client::new();
     let same = |path: &str| {
         let r = c.get(s.url(path)).send().unwrap();
@@ -966,7 +970,7 @@ impl Held {
 /// Waits until files proxy `repo` keeps `path`.
 fn kept_soon(s: &Server, repo: &str, path: &str) {
     let t = Instant::now();
-    while !s.cli(&["cache", repo]).unwrap().contains(path) {
+    while !s.cli(&["cache", "list", repo]).unwrap().contains(path) {
         assert!(t.elapsed() < Duration::from_secs(20), "{path} not kept");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -983,7 +987,7 @@ fn files_fetch_a_client_leaving_cuts_no_other() {
     let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
     let up = Held::start(body.clone(), 256 << 10);
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
         up.port
     ));
     let c = reqwest::blocking::Client::new();
@@ -1006,7 +1010,7 @@ fn files_fetch_a_client_leaving_cuts_no_other() {
     // from here.
     let up = Held::start(body.clone(), 256 << 10);
     s.mkrepo(&format!(
-        "fq -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        "fq --format files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
         up.port
     ));
     let mut only = c.get(s.url("/fq/b.bin")).send().unwrap();
@@ -1030,7 +1034,7 @@ fn files_fetch_a_part_of_a_file_not_kept_comes_as_it_arrives() {
     let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
     let up = Held::start(body.clone(), 256 << 10);
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
         up.port
     ));
     let c = reqwest::blocking::Client::new();
@@ -1073,7 +1077,7 @@ fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
     let s = Server::start();
     let up = Held::start(b"hello head\n".to_vec(), 11);
     s.mkrepo(&format!(
-        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        "fp --format files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
         up.port
     ));
     let c = reqwest::blocking::Client::new();
@@ -1088,7 +1092,7 @@ fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
         "the upstream had: {:?}",
         up.requests()
     );
-    assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.txt"));
+    assert!(!s.cli(&["cache", "list", "fp"]).unwrap().contains("a.txt"));
     let (st, got) = get(&s.url("/fp/a.txt"), None);
     assert_eq!((st, got.as_str()), (200, "hello head\n"));
     assert_eq!(up.asked("GET"), 1);
@@ -1101,7 +1105,7 @@ fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
 #[test]
 fn errors_a_write_that_changes_nothing_writes_no_audit_row() {
     let s = Server::start();
-    cli_ok(&s, "repo create acme -f files");
+    cli_ok(&s, "repo create acme --format files");
     let tok = cli_token(&s, "writer --write");
     let put = || {
         let r = send_as(
@@ -1265,7 +1269,7 @@ fn history_uploads_keep_versions_served_by_number_date_and_name() {
     );
 
     // The API and the CLI: newest first, the current one marked.
-    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    let h = s.json(&["history", "list", "storage", "monthly/acme/hello.img.xz"]);
     let seqs: Vec<(i64, bool, String)> = h["versions"]
         .as_array()
         .unwrap()
@@ -1287,13 +1291,16 @@ fn history_uploads_keep_versions_served_by_number_date_and_name() {
         ]
     );
     let out = s
-        .cli(&["history", "storage", "monthly/acme/hello.img.xz"])
+        .cli(&["history", "list", "storage", "monthly/acme/hello.img.xz"])
         .unwrap();
     assert!(
         out.contains("4 *") && out.contains(&named("20261101")),
         "{out}"
     );
-    assert!(s.cli(&["history", "storage", "monthly/none"]).is_err());
+    assert!(
+        s.cli(&["history", "list", "storage", "monthly/none"])
+            .is_err()
+    );
 
     // A path of status/ keeps one: replaced freely, nothing kept; one
     // no rule matches needs replace.
@@ -1301,7 +1308,7 @@ fn history_uploads_keep_versions_served_by_number_date_and_name() {
     let put = |p: &str, b: &str| put_with(&s.url(&format!("/storage/{p}")), ("token", &tok), b);
     assert_eq!(put("status/now.json", "1").0, 201);
     assert_eq!(put("status/now.json", "2").0, 201);
-    let h = s.json(&["history", "storage", "status/now.json"]);
+    let h = s.json(&["history", "list", "storage", "status/now.json"]);
     assert_eq!(h["versions"].as_array().unwrap().len(), 1);
     assert_eq!(put("other/x.txt", "1").0, 201);
     assert_eq!(put("other/x.txt", "2").0, 409);
@@ -1331,7 +1338,7 @@ fn history_uploads_keep_versions_served_by_number_date_and_name() {
     assert_eq!(get("hello.img.xz").0, 404);
     assert_eq!(get("hello.img.xz?version=4").2, "image 20270101");
     assert_eq!(get("hello-20261201.img.xz").2, "image 20261201");
-    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    let h = s.json(&["history", "list", "storage", "monthly/acme/hello.img.xz"]);
     let v = h["versions"].as_array().unwrap();
     assert_eq!(v.len(), 3);
     assert!(v.iter().all(|v| v["current"] == false), "{h}");
@@ -1394,7 +1401,7 @@ fn history_fold_dates_turns_dated_files_into_versions() {
         "m/acme/hello-20261101.img",
         "m/acme/hello-20261101.img.sha256",
     ] {
-        let e = s.cli(&["history", "storage", p]).unwrap_err();
+        let e = s.cli(&["history", "list", "storage", p]).unwrap_err();
         assert!(e.contains("nor versions of it"), "{p}: {e}");
     }
 
@@ -1409,7 +1416,7 @@ fn history_fold_dates_turns_dated_files_into_versions() {
         "path=m/acme/hello.img",
     ])
     .unwrap();
-    let h = s.json(&["history", "storage", "m/acme/hello.img"]);
+    let h = s.json(&["history", "list", "storage", "m/acme/hello.img"]);
     let names: Vec<&str> = h["versions"]
         .as_array()
         .unwrap()
@@ -1478,7 +1485,7 @@ fn history_fold_dates_keeps_each_dated_file_of_one_content() {
         disposition(&h).contains("filename=\"hello-20261101.manifest\""),
         "{h:?}"
     );
-    let h = s.json(&["history", "storage", "m/acme/hello.manifest"]);
+    let h = s.json(&["history", "list", "storage", "m/acme/hello.manifest"]);
     let v: Vec<(i64, &str, bool)> = h["versions"]
         .as_array()
         .unwrap()
@@ -1560,7 +1567,7 @@ fn history_uploads_of_one_content_under_a_new_name_add_a_version() {
         );
     }
     let names = || -> Vec<String> {
-        let h = s.json(&["history", "storage", "monthly/acme/hello.manifest"]);
+        let h = s.json(&["history", "list", "storage", "monthly/acme/hello.manifest"]);
         h["versions"]
             .as_array()
             .unwrap()
@@ -1610,7 +1617,7 @@ fn history_uploads_of_one_content_under_a_new_name_add_a_version() {
 }
 
 /// One version of a file is deleted by its number (S3's
-/// DeleteObjectVersion), by the API and `pkgpod history --rm`: a
+/// DeleteObjectVersion), by the API and `pkgpod history rm`: a
 /// writer's, with an audit row; its addresses answer 404 after. The
 /// file there now is not deleted so (409) until it is removed; a
 /// number deleted is not given again; what is not a version's number,
@@ -1639,7 +1646,7 @@ fn history_delete_takes_one_version_never_the_current_file() {
     }
     let path = "monthly/acme/hello.img";
     let seqs = || -> Vec<i64> {
-        let h = s.json(&["history", "storage", path]);
+        let h = s.json(&["history", "list", "storage", path]);
         h["versions"]
             .as_array()
             .unwrap()
@@ -1647,7 +1654,7 @@ fn history_delete_takes_one_version_never_the_current_file() {
             .map(|v| v["seq"].as_i64().unwrap())
             .collect()
     };
-    let rm = |n: &str| s.cli(&["history", "storage", path, "--rm", n, "-y"]);
+    let rm = |n: &str| s.cli(&["history", "rm", "storage", path, n, "-y"]);
     let e = rm("3").unwrap_err();
     assert!(e.contains("remove or replace the file first"), "{e}");
     let out = rm("2").unwrap();
@@ -1849,14 +1856,14 @@ fn meta_uploads_keep_type_cache_and_keys_served_listed_and_versioned() {
         out.contains("content_type=text/plain; charset=utf-8 meta.board=acme-2"),
         "{out}"
     );
-    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    let h = s.json(&["history", "list", "storage", "monthly/acme/hello.img.xz"]);
     assert_eq!(
         h["versions"][1]["meta"]["content_type"], "application/x-xz",
         "{h}"
     );
     assert_eq!(h["versions"][1]["meta"]["meta"]["os"], "noble", "{h}");
     let out = s
-        .cli(&["history", "storage", "monthly/acme/hello.img.xz"])
+        .cli(&["history", "list", "storage", "monthly/acme/hello.img.xz"])
         .unwrap();
     assert!(out.contains("meta.os=noble"), "{out}");
 
@@ -2170,7 +2177,7 @@ fn console_file_versions_listed_and_one_deleted() {
     s.add_user("lead", &[]);
     s.pkgpod("grant set storage user:lead admin --no-destroy");
     let seqs = || -> Vec<i64> {
-        let h = s.json(&["history", "storage", "m/a.txt"]);
+        let h = s.json(&["history", "list", "storage", "m/a.txt"]);
         let v = h["versions"].as_array().unwrap().iter();
         v.map(|v| v["seq"].as_i64().unwrap()).collect()
     };

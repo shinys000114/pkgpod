@@ -271,7 +271,7 @@ fn password_table_every_user_at_every_way_in() {
     let (url, ldap) = fake(Mode::Answer);
     let binds = || ldap.lock().unwrap().binds.len();
     s.pkgpod(&format!(
-        "signin add dir --kind ldap --auto-signup true --config ldap.url={url} \
+        "signin create dir --kind ldap --auto-signup true --config ldap.url={url} \
          --config ldap.plain=true --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
     ));
     let a = attempt(&s, Form, "alice", "hello123", "");
@@ -303,7 +303,7 @@ fn password_table_every_user_at_every_way_in() {
         s.add_user(u, &[]);
     }
     s.cli_in(
-        &["user", "add", "enid", "--admin", "--password-stdin"],
+        &["user", "create", "enid", "--admin", "--password-stdin"],
         "enid-password",
     )
     .unwrap();
@@ -346,7 +346,7 @@ fn password_table_every_user_at_every_way_in() {
     let out = s.pkgpod("user offboard olga --yes");
     assert!(out.contains("offboarded olga"), "{out}");
     assert_eq!(olga.get("/account").0, 303, "olga's session ended");
-    s.pkgpod("settings --two-factor admins");
+    s.pkgpod("settings set --two-factor admins");
 
     // What a wrong one gets at each way.
     let mut wrong: Vec<Answer> = Vec::new();

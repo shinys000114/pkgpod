@@ -409,7 +409,7 @@ fn console_proxy_package_page() {
     });
     let s = Server::start();
     s.mkrepo(&format!(
-        "np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public -s cooldown_days=7"
+        "np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public -s cooldown_days=7"
     ));
     assert_eq!(get(&s.url("/np/hello"), None).0, 200);
     assert_eq!(get(&s.url("/np/hello/-/hello-1.0.0.tgz"), None).0, 200);
@@ -528,13 +528,14 @@ fn console_settings_group_checks_names_and_cooldown() {
     s.add_repo("fl files");
     s.add_repo("np npm proxy upstream=http://127.0.0.1:9/");
     s.add_repo("fp files proxy upstream=http://127.0.0.1:9/");
-    s.cli(&["hooks", "add", "lc", "--command", "/bin/true"])
+    s.cli(&["hook", "create", "lc", "--command", "/bin/true"])
         .unwrap();
     // Where an HTTP hook downloads what it checks.
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     s.cli(&[
-        "hooks",
-        "add",
+        "hook",
+        "create",
         "ms",
         "--timeout",
         "300",
@@ -705,7 +706,8 @@ fn console_server_hooks_page() {
         !again && said.contains("console_url, which is not set"),
         "{said}"
     );
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     let (again, said) = changed(&boss, "/c/hooks", &ms);
     assert!(again && said.contains("Added hook ms."), "{said}");
     let h = hooks();
@@ -818,7 +820,7 @@ fn console_scan_finds_secrets_and_redacts() {
     );
     assert!(!reader.text("/r/acme").contains("Scan for secrets"));
     s.pkgpod("repo scan acme --wait");
-    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
+    let job = s.json(&["job", "list", "acme"])[0]["id"].as_i64().unwrap();
     let p = boss.text(&format!("/jobs/{job}"));
     for want in [
         "<h2>Secrets in acme</h2>",
@@ -1042,7 +1044,7 @@ fn console_versions_checks_and_held_uploads() {
     let s = Server::start();
     s.add_repo("acme files");
     let warn = "echo '{\"result\":\"warn\",\"message\":\"look again\"}'";
-    s.cli(&["hooks", "add", "w", "--command", "/bin/sh", "-c", warn])
+    s.cli(&["hook", "create", "w", "--command", "/bin/sh", "-c", warn])
         .unwrap();
     s.cli(&["repo", "set", "acme", "hooks_before=w"]).unwrap();
     s.upload_text("acme", "hello/1.0.0/hello.txt", "hello one");

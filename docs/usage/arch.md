@@ -67,7 +67,7 @@ status](../operations.md#mirror-status-and-lag)).
 In the console (server admins): New repository, Arch. With the CLI:
 
 ```sh
-pkgpod repo create archrepo -f arch -s urls=https://pkg.example.org/archrepo/
+pkgpod repo create archrepo --format arch -s urls=https://pkg.example.org/archrepo/
 ```
 
 ## Uploading
@@ -106,7 +106,7 @@ A mirror follows an Arch Linux (or Arch Linux ARM) mirror and serves
 it as received, upstream's signatures included:
 
 ```sh
-pkgpod repo create archlinux -f arch -k mirror \
+pkgpod repo create archlinux --format arch -k mirror \
   -s source=https://geo.mirror.pkgbuild.com/ \
   -s repos=core,extra -s architectures=x86_64 \
   -s schedule='0 */6 * * *'
@@ -161,7 +161,7 @@ Server = https://token:<token>@pkg.example.org/archrepo/@<label>/$repo/$arch
 
 ```sh
 pkgpod key generate main "Team packages <packages@example.invalid>"   # once per server (then 409; --replace)
-pkgpod repo create archrepo -f arch
+pkgpod repo create archrepo --format arch
 pkgpod token create ci --repos archrepo --write
 pkgpod upload archrepo hello-1.0-1-x86_64.pkg.tar.zst -s repository=team
 pkgpod token create pacman --repos archrepo

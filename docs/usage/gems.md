@@ -35,7 +35,7 @@ In the console: **New repository**, then **RubyGems**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create rubygems -f gems -s urls=https://pkg.example.org/rubygems/
+pkgpod repo create rubygems --format gems -s urls=https://pkg.example.org/rubygems/
 pkgpod token create ci --repos rubygems --write      # for pushing
 pkgpod token create dev --repos rubygems             # read only, for installs
 ```
@@ -137,13 +137,13 @@ source "https://token:<token>@pkg.example.org/rubygems/@release-1/"
 
 ```sh
 # The repository and its tokens.
-pkgpod repo create rubygems -f gems -s urls=https://pkg.example.org/rubygems/
+pkgpod repo create rubygems --format gems -s urls=https://pkg.example.org/rubygems/
 W=$(pkgpod token create ci --repos rubygems --write)
 R=$(pkgpod token create dev --repos rubygems)
 
 # Push 1.0.0, label it, push 1.1.0.
 GEM_HOST_API_KEY=$W gem push --host https://pkg.example.org/rubygems/ hello-pk-1.0.0.gem
-pkgpod label rubygems release-1
+pkgpod label set rubygems release-1
 GEM_HOST_API_KEY=$W gem push --host https://pkg.example.org/rubygems/ hello-pk-1.1.0.gem
 
 # Install with bundler.

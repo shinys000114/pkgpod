@@ -23,8 +23,8 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     add_users(&s, &["dev"]);
     cli_each(
         &s,
-        "repo create hello -f files
-         repo create all -f files -k group -s members=hello
+        "repo create hello --format files
+         repo create all --format files -k group -s members=hello
          grant set hello user:dev write",
     );
     // The rest of what is kept by its name, as the server keeps it.
@@ -68,12 +68,12 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     let show = || s.cli(&["repo", "show", "hello"]);
     assert!(show().is_err(), "hello is deleted");
     assert_eq!(kept(), (0, 0, 1, 0, 0), "all but its badge token dropped");
-    let made = s.cli(&["repo", "create", "hello", "-f", "files"]);
+    let made = s.cli(&["repo", "create", "hello", "--format", "files"]);
     let refused = "hello made again while the deleted one's badge token is there";
     assert!(made.is_err(), "{refused}");
     assert!(show().is_err(), "{made:?}");
     sql(&s, "DROP TRIGGER keep_badge");
-    cli_ok(&s, "repo create hello -f files");
+    cli_ok(&s, "repo create hello --format files");
     assert_eq!(dev(), 404, "dev's grant was the deleted hello's");
     let gone = "grants, trust rule, badge token, downloads, formats' state";
     assert_eq!(kept(), (0, 0, 0, 0, 0), "{gone}");
@@ -97,7 +97,8 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
     let s = Server::start();
     add_users(&s, &["dev"]);
     let auth = base64::engine::general_purpose::STANDARD.encode("dev:dev-password");
-    let make = |repo: &str, format: &str| cli_ok(&s, &format!("repo create {repo} -f {format}"));
+    let make =
+        |repo: &str, format: &str| cli_ok(&s, &format!("repo create {repo} --format {format}"));
     // A PUT of `path` in `repo` whose body is sent once the server has
     // found the repository and asks for the body (100 Continue): by
     // then the repository is deleted and made again. Its answer.
@@ -193,12 +194,12 @@ fn activity_actions(s: &Server, repo: &str) -> (Vec<String>, String) {
 fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     let s = Server::start();
     let pw = admin_password(&s);
-    cli_ok(&s, "repo create hello -f files");
+    cli_ok(&s, "repo create hello --format files");
     upload_text(&s, "hello", "gone.txt", "hello, acme 1.0.0\n");
     s.cli(&["repo", "set", "hello", "description=the deleted one"])
         .unwrap();
     cli_ok(&s, "repo delete hello -y");
-    cli_ok(&s, "repo create hello -f files");
+    cli_ok(&s, "repo create hello --format files");
 
     // Other things named hello, and what is done to them.
     add_users(&s, &["hello"]);
@@ -222,10 +223,10 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     cli_each(
         &s,
         &format!(
-            "team add hello
-             team join hello hello
-             webhook add hello {hook} --events label
-             trust add hello --github acme/hello-ci --repos hello --audience pkgpod
+            "team create hello
+             team add hello hello
+             webhook create hello {hook} --events label
+             trust create hello --github acme/hello-ci --repos hello --audience pkgpod
              storage set hello {}",
             extra.display()
         ),
@@ -335,7 +336,7 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     };
     mirror("old-source");
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
-    let jobs = s.json(&["jobs", "mir"]);
+    let jobs = s.json(&["job", "list", "mir"]);
     assert_eq!(jobs[0]["state"], "failed", "{jobs}");
     let id = jobs[0]["id"].as_i64().unwrap();
     let log = s.dir.path().join(format!("data/jobs/{id}.log"));
@@ -350,7 +351,7 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     assert!(!state.exists(), "the deleted mir's state is kept");
     mirror("new-source");
 
-    assert_eq!(s.json(&["jobs", "mir"]), json!([]), "mir's jobs");
+    assert_eq!(s.json(&["job", "list", "mir"]), json!([]), "mir's jobs");
     let st = s.json(&["status", "mir"]);
     let sync = (&st["sync"]["state"], &st["sync"]["summary"]);
     assert_eq!(sync, (&Value::Null, &Value::Null), "mir's status: {st}");
@@ -407,12 +408,12 @@ fn rekey_a_repository_made_again_has_nothing_of_the_deleted_one() {
 
     cli_ok(&s, "repo delete hello -y");
     assert_eq!(of(old), 0, "gone with the deleted hello");
-    cli_ok(&s, "repo create hello -f files");
+    cli_ok(&s, "repo create hello --format files");
     let new = one("SELECT id FROM repos WHERE name = 'hello'");
     assert_ne!(new, old);
     assert_eq!(of(new), 0, "the new hello's");
     assert_eq!(dev(), 404, "dev's grant was the deleted hello's");
-    assert_eq!(s.json(&["jobs", "hello"]), json!([]), "hello's jobs");
+    assert_eq!(s.json(&["job", "list", "hello"]), json!([]), "hello's jobs");
     // The user hello's rows.
     let (st, v, _) = call(
         &s,
@@ -457,10 +458,10 @@ fn rekey_a_repository_made_again_has_nothing_of_the_deleted_one() {
 #[test]
 fn repo_ids_never_reused_after_a_restart() {
     let mut s = Server::start();
-    cli_ok(&s, "repo create hello -f files");
+    cli_ok(&s, "repo create hello --format files");
     cli_ok(
         &s,
-        "repo create acme -f files -k proxy -s upstream=http://127.0.0.1:1/",
+        "repo create acme --format files -k proxy -s upstream=http://127.0.0.1:1/",
     );
     let id = |s: &Server, name: &str| -> i64 {
         let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
@@ -473,7 +474,7 @@ fn repo_ids_never_reused_after_a_restart() {
     s.restart();
     cli_ok(
         &s,
-        "repo create acme -f files -k proxy -s upstream=http://127.0.0.1:1/",
+        "repo create acme --format files -k proxy -s upstream=http://127.0.0.1:1/",
     );
     let new = id(&s, "acme");
     assert!(new > old, "acme made again: id {new} after {old}");

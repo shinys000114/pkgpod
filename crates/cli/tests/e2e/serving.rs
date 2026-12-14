@@ -124,7 +124,7 @@ fn host_pages() {
     assert!(ok, "{l}");
     let sh = s.pkgpod("host show pkgs.test");
     assert!(sh.contains("# Team packages"), "{sh}");
-    s.pkgpod("host clear pkgs.test");
+    s.pkgpod("host delete pkgs.test");
     let p = page(None);
     let cleared = !p.contains("Team packages") && p.contains("<title>pkgs.test</title>");
     assert!(cleared, "{p}");
@@ -476,8 +476,8 @@ fn tree_gate_label_puts_are_refused_before_their_body() {
     assert_eq!(st, 201, "{out}");
     let (st, _, out) = put("/f/a.txt", Some(&tok), b"a".to_vec());
     assert_eq!(st, 201, "{out}");
-    s.pkgpod("label php first");
-    s.pkgpod("label f first");
+    s.pkgpod("label set php first");
+    s.pkgpod("label set f first");
     let before = store_files(&s);
     let l = zip("l");
     // (path, a writer's, a reader's, an anonymous caller's)
@@ -615,7 +615,7 @@ fn console_public_root_page_of_a_repository() {
         let deb = pkgpod_deb::testutil::build_deb(s.dir.path(), "hello", "1.0", "all", "gzip", "");
         s.pkgpod(&format!("upload web {} -s dists=noble", deb.display()));
     }
-    s.pkgpod("label web stable");
+    s.pkgpod("label set web stable");
     let fpr = s.json(&["key", "list"])[0]["fingerprint"]
         .as_str()
         .unwrap()

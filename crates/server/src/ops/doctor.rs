@@ -1129,7 +1129,7 @@ fn stored_settings(db: &Db) -> Vec<Item> {
                     Item::warn(
                         "settings",
                         format!("going away: {why}"),
-                        "set what replaces it, then clear it (pkgpod settings --help says how)",
+                        "set what replaces it, then clear it (pkgpod settings set --help says how)",
                     )
                 };
                 out.push(item.of(name));
@@ -1146,7 +1146,7 @@ fn stored_settings(db: &Db) -> Vec<Item> {
         None => Item::warn(
             "console_url",
             "not set: the CLI's install script and the CI examples name whatever address a request came to",
-            "pkgpod settings --console-url https://pkg.example.org (the console's public address)",
+            "pkgpod settings set --console-url https://pkg.example.org (the console's public address)",
         ),
     });
     out
@@ -1265,7 +1265,7 @@ fn listening(app: &App, all: &[Listener]) -> Vec<Item> {
         .map(|l| {
             let remedy = || {
                 format!(
-                    "pkgpod listener set {} HOST:PORT (another address, or files that load); pkgpod logs --grep listener",
+                    "pkgpod listener set {} HOST:PORT (another address, or files that load); pkgpod job log --grep listener",
                     l.name
                 )
             };
@@ -1318,7 +1318,7 @@ fn long_jobs(app: &App, now: i64) -> Vec<Item> {
                     date(since)
                 ),
                 format!(
-                    "pkgpod job {} shows its log; pkgpod job {} --cancel stops it",
+                    "pkgpod job show {} shows its log; pkgpod job cancel {} stops it",
                     j.id, j.id
                 ),
             )
@@ -1373,7 +1373,7 @@ fn proxies(app: &App) -> Item {
             "a password login came with X-Forwarded-For from {peer} ({}), and trusted_proxies {said}",
             date(f.time)
         ),
-        format!("pkgpod settings --trusted-proxies '{list}' (if that is your reverse proxy)"),
+        format!("pkgpod settings set --trusted-proxies '{list}' (if that is your reverse proxy)"),
     )
 }
 
@@ -1412,7 +1412,7 @@ fn here(app: &App) -> Vec<Item> {
         Err(e) => out.push(Item::fail(
             "database",
             format!("it does not read: {e}"),
-            "pkgpod logs --level error",
+            "pkgpod job log --level error",
         )),
     }
     out.extend(storages_running(app));
@@ -1519,7 +1519,7 @@ async fn upstreams(app: &Arc<App>) -> Vec<Item> {
                 Item::warn(
                     "upstream",
                     format!("{}: not reached: {e}", addr.url()),
-                    "check the address, the network, and upstream_allow and egress_proxy (pkgpod settings); its fetches fail meanwhile",
+                    "check the address, the network, and upstream_allow and egress_proxy (pkgpod settings set); its fetches fail meanwhile",
                 )
                 .of(name)
             })
@@ -1547,7 +1547,7 @@ pub async fn running(app: &Arc<App>) -> Vec<Item> {
         Err(e) => vec![Item::fail(
             "doctor",
             format!("the checks failed: {e}"),
-            "pkgpod logs --level error",
+            "pkgpod job log --level error",
         )],
     };
     out.extend(upstreams(app).await);
@@ -1696,7 +1696,7 @@ mod tests {
             url.remedy
                 .as_ref()
                 .unwrap()
-                .starts_with("pkgpod settings --console-url")
+                .starts_with("pkgpod settings set --console-url")
         );
 
         let main = app.cfg.default_storage();
@@ -2142,7 +2142,9 @@ mod tests {
         assert!(t.said.contains(off), "{t:?}");
         assert_eq!(
             t.remedy.as_deref(),
-            Some("pkgpod settings --trusted-proxies '10.0.0.9' (if that is your reverse proxy)")
+            Some(
+                "pkgpod settings set --trusted-proxies '10.0.0.9' (if that is your reverse proxy)"
+            )
         );
         let j = items
             .iter()

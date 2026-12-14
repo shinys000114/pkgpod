@@ -77,13 +77,13 @@ fn trio(s: &Server) -> Arc<Mutex<Vec<String>>> {
         ),
         ("/simple/a%3Fb/".into(), pypi_doc("a?b", "a_b-1.0.tar.gz")),
     ]);
-    repo(s, "ph -f pypi -s visibility=public");
+    repo(s, "ph --format pypi -s visibility=public");
     let w = make_dist(&dists(s, "dists"), "hello", "1.0", "wheel", "", 0);
     s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
     let up = format!("upstream=http://127.0.0.1:{port}/simple/");
-    let spec = format!("pp -f pypi -k proxy -s {up} -s visibility=public");
+    let spec = format!("pp --format pypi -k proxy -s {up} -s visibility=public");
     repo(s, &spec);
-    let spec = "pg -f pypi -k group -s members=ph,pp -s visibility=public";
+    let spec = "pg --format pypi -k group -s members=ph,pp -s visibility=public";
     repo(s, spec);
     asked
 }
@@ -122,7 +122,7 @@ fn pypi_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let w = repo_token(&s, "py -f pypi");
+    let w = repo_token(&s, "py --format pypi");
     let f = make_dist(&dists(&s, "py"), "hello", "1.0.0", "wheel", "", 0);
     no_versions(&s);
     let said = twine_upload(&s.url("/py/"), Some(("__token__", &w)), &f);
@@ -135,9 +135,9 @@ fn group_of_pypi_repositories() {
         return;
     }
     let s = Server::start();
-    repo(&s, "py1 -f pypi");
-    repo(&s, "py2 -f pypi");
-    repo(&s, "pyg -f pypi -k group -s members=py1,py2");
+    repo(&s, "py1 --format pypi");
+    repo(&s, "py2 --format pypi");
+    repo(&s, "pyg --format pypi -k group -s members=py1,py2");
     let w = token(&s, "w", "py1,py2", true);
     for (r, n, v) in [
         ("py1", "Shared_Pkg", "1.0"),
@@ -186,7 +186,7 @@ fn pypi_proxy_cache() {
         return;
     }
     let up = Server::start();
-    let ut = repo_token(&up, "py -f pypi -s visibility=public");
+    let ut = repo_token(&up, "py --format pypi -s visibility=public");
     for (v, kind) in [("1.0", "wheel"), ("1.0", "sdist"), ("1.1", "wheel")] {
         let f = make_dist(&dists(&up, "dists"), "Foo.Bar_baz", v, kind, "", 0);
         let (st, body) = twine_upload(&up.url("/py/"), Some(("__token__", &ut)), &f);
@@ -194,7 +194,7 @@ fn pypi_proxy_cache() {
     }
     let s = Server::start();
     let upstream = format!("upstream={}", up.url("/py/simple/"));
-    let spec = format!("pp -f pypi -k proxy -s {upstream} -s visibility=public");
+    let spec = format!("pp --format pypi -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);
     let index = s.url("/pp/simple/");
     let t = s.dir.path().join("t1");
@@ -225,10 +225,10 @@ fn pypi_proxy_cache() {
         ]
     });
     let upstream = format!("upstream=http://127.0.0.1:{sport}/simple/");
-    let spec = format!("bp -f pypi -k proxy -s {upstream} -s visibility=public");
+    let spec = format!("bp --format pypi -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);
     assert_eq!(get(&s.url("/bp/files/bad/bad-1.0.tar.gz"), None).0, 502);
-    let cache = s.json(&["cache", "bp"]).to_string();
+    let cache = s.json(&["cache", "list", "bp"]).to_string();
     assert!(!cache.contains("bad-1.0.tar.gz"), "{cache}");
 }
 
@@ -238,14 +238,14 @@ fn pypi_with_pip() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "py -f pypi");
+    let tok = repo_token(&s, "py --format pypi");
     let auth = Some(("__token__", tok.as_str()));
     let up = s.url("/py/");
     let d = dists(&s, "dists");
     let w10 = make_dist(&d, "Foo.Bar_baz", "1.0", "wheel", "", 0);
     let (st, body) = twine_upload(&up, auth, &w10);
     assert_eq!(st, 200, "{body}");
-    s.cli(&["label", "py", "first"]).unwrap();
+    s.cli(&["label", "set", "py", "first"]).unwrap();
     for (v, req) in [("1.1", ""), ("2.0", ">=99")] {
         let w = make_dist(&d, "Foo.Bar_baz", v, "wheel", req, 0);
         assert_eq!(twine_upload(&up, auth, &w).0, 200, "{v}");

@@ -2930,7 +2930,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/repos/{repo}/import", "import", "Import into a hosted repository as one version (write): an apt archive (deb), a tree (files) or images (oci); returns the job.")
             .body("Import")
             .reply(202, "Started.", sref("JobStarted")),
-        op("post", "/api/v1/repos/{repo}/scan", "scan", "Scan every version a hosted repository keeps for secrets with the server's scanner, each file once, changing nothing (admin); returns the job. Its log names each file with a secret, every path and version it is at, and ends with the pkgpod redact commands for them (by path in the current version, else by sha256); its report is {versions, files, read, findings: [{file, path, line, rule, preview, sha256, at: [{path, versions}]}], redacted, incomplete, commands}. Its summary, report and log are shown to the repository's admins alone.")
+        op("post", "/api/v1/repos/{repo}/scan", "scan", "Scan every version a hosted repository keeps for secrets with the server's scanner, each file once, changing nothing (admin); returns the job. Its log names each file with a secret, every path and version it is at, and ends with the pkgpod redaction create commands for them (by path in the current version, else by sha256); its report is {versions, files, read, findings: [{file, path, line, rule, preview, sha256, at: [{path, versions}]}], redacted, incomplete, commands}. Its summary, report and log are shown to the repository's admins alone.")
             .reply(202, "Started.", sref("JobStarted")),
         op("get", "/api/v1/repos/{repo}/jobs", "repo_jobs", "Recent jobs of a repository.")
             .query("before", integer(), "Only jobs older than this one (the next page).")

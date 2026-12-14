@@ -60,7 +60,7 @@ fn nuget_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "feed -f nuget");
+    let tok = repo_token(&s, "feed --format nuget");
     let key = basic(&tok);
     let work = s.dir.path().join("nugetfail");
     let push = |v: &str| {
@@ -85,7 +85,7 @@ fn nuget_with_dotnet() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "feed -f nuget");
+    let tok = repo_token(&s, "feed --format nuget");
     let base = s.url("/feed/");
     let work = s.dir.path().join("nugetwork");
     let config = |at: &str| {
@@ -125,7 +125,7 @@ fn nuget_with_dotnet() {
     // The symbols go along, to SymbolPackagePublish.
     let symbols = out.contains("Hello.Pk.1.0.0.snupkg") && !out.contains("warn");
     assert!(ok && symbols, "{out}");
-    s.cli(&["label", "feed", "first"]).unwrap();
+    s.cli(&["label", "set", "feed", "first"]).unwrap();
     succeeded(pack_push("1.1.0"));
     // A version is pushed once.
     let (ok, out) = pack_push("1.0.0");
@@ -176,7 +176,7 @@ fn nuget_symbols_once_and_registration_leaves() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "feed -f nuget");
+    let tok = repo_token(&s, "feed --format nuget");
     let key = basic(&tok);
     let work = s.dir.path().join("nuget");
     let push = |what: &str, data| {
@@ -262,7 +262,13 @@ fn nuget_symbols_once_and_registration_leaves() {
 #[test]
 fn nuget_key_cache_keeps_a_key_holders_answer_private() {
     let s = Server::start();
-    repos(&s, &["feed -f nuget", "open -f nuget -s visibility=public"]);
+    repos(
+        &s,
+        &[
+            "feed --format nuget",
+            "open --format nuget -s visibility=public",
+        ],
+    );
     let tok = token(&s, "ci", "feed,open", false);
     let c = reqwest::blocking::Client::new();
     // The status, Cache-Control and the names Vary gives (on any of
@@ -315,7 +321,13 @@ fn nuget_key_label_is_taken_with_the_key_s_role() {
         return;
     }
     let s = Server::start();
-    repos(&s, &["feed -f nuget", "open -f nuget -s visibility=public"]);
+    repos(
+        &s,
+        &[
+            "feed --format nuget",
+            "open --format nuget -s visibility=public",
+        ],
+    );
     let write = token(&s, "ci", "feed", true);
     let read = token(&s, "ro", "feed", false);
     let elsewhere = token(&s, "other", "open", false);
@@ -338,7 +350,7 @@ fn nuget_key_label_is_taken_with_the_key_s_role() {
         (r.status().as_u16(), r.text().unwrap())
     };
     answered(201, push("/feed/api/v2/package", &write));
-    s.cli(&["label", "feed", "first"]).unwrap();
+    s.cli(&["label", "set", "feed", "first"]).unwrap();
 
     // The label with the key alone: its own feed.
     let (st, index) = get("/feed/@first/index.json", Some(&read));

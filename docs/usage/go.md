@@ -52,7 +52,7 @@ In the console: **New repository**, then **Go**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create gomods -f go -s urls=https://pkg.example.org/gomods/
+pkgpod repo create gomods --format go -s urls=https://pkg.example.org/gomods/
 pkgpod token create ci --repos gomods --write      # for uploads
 pkgpod token create build --repos gomods           # read only, for builds
 ```
@@ -159,7 +159,7 @@ upstream is not asked for it.
 | `exclude` | none | Module paths never asked for upstream (a `*` at the end matches the rest): your own, such as `example.com/team/*`. It wins over `include`. |
 
 ```sh
-pkgpod repo create go-public -f go -k proxy -s 'exclude=example.com/team/*' \
+pkgpod repo create go-public --format go -k proxy -s 'exclude=example.com/team/*' \
   -s urls=https://pkg.example.org/go-public/
 go env -w GOPROXY=https://pkg.example.org/go-public/,direct
 ```
@@ -170,9 +170,9 @@ unpins, evicts or fetches ahead of time. Pinning a zip pins its `.info`
 and `.mod` with it:
 
 ```sh
-pkgpod cache go-public list <module>
-pkgpod cache go-public pin <module>/@v/<version>.zip
-pkgpod cache go-public prefetch <module>/@v/<version>.zip
+pkgpod cache list go-public <module>
+pkgpod cache pin go-public <module>/@v/<version>.zip
+pkgpod cache prefetch go-public <module>/@v/<version>.zip
 ```
 
 ## Groups
@@ -215,7 +215,7 @@ asking a later entry about them: the group then refuses them 403.
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
-pkgpod repo create go-all -f go -k group -s members=gomods,go-public \
+pkgpod repo create go-all --format go -k group -s members=gomods,go-public \
   -s urls=https://pkg.example.org/go-all/
 pkgpod token create build --repos go-all
 go env -w GOPROXY=https://pkg.example.org/go-all/
@@ -251,14 +251,14 @@ refuses uploads (405).
 
 ```sh
 # The repository and its tokens.
-pkgpod repo create gomods -f go -s urls=https://pkg.example.org/gomods/
+pkgpod repo create gomods --format go -s urls=https://pkg.example.org/gomods/
 W=$(pkgpod token create ci --repos gomods --write)
 R=$(pkgpod token create build --repos gomods)
 
 # Upload v1.0.0 from its tag, label it, then v1.1.0.
 git archive --format=zip --prefix=example.com/team/greet@v1.0.0/ -o module.zip v1.0.0
 curl -u "token:$W" -T module.zip https://pkg.example.org/gomods/upload
-pkgpod label gomods release-1
+pkgpod label set gomods release-1
 git archive --format=zip --prefix=example.com/team/greet@v1.1.0/ -o module.zip v1.1.0
 curl -u "token:$W" -T module.zip https://pkg.example.org/gomods/upload
 

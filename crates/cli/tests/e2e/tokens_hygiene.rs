@@ -35,7 +35,7 @@ fn host_token(s: &Server, master: &str, host: &str) -> (u16, Value) {
 fn tokens_master_makes_host_tokens_that_go_with_it() {
     let s = Server::start();
     // Addresses are kept where the server knows them.
-    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    s.pkgpod("settings set --trusted-proxies 127.0.0.1");
     s.add_repo("hello files");
     s.upload_text("hello", "a.txt", "hello\n");
     s.add_repo("acme files");
@@ -185,9 +185,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
         .unwrap_err();
     assert!(e.contains("pkgpod login --admin --destroy"), "{e}");
     // Lane p (P10e): destroy goes with --admin, as the server asks.
-    let e = s
-        .try_pkgpod("token create d --write --destroy")
-        .unwrap_err();
+    let (_, e) = s.unparsed("token create d --write --destroy");
     assert!(e.contains("--admin"), "{e}");
     // dev logs in with it (elsewhere: the admin's login stays).
     let cfg = s.dir.path().join("dev-cfg");
@@ -281,9 +279,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
     assert_eq!(r.status().as_u16(), 400);
     let v: Value = r.json().unwrap();
     assert_eq!(v["field"], "destroy", "{v}");
-    let e = s
-        .try_pkgpod("login -u dev --destroy --password-stdin")
-        .unwrap_err();
+    let (_, e) = s.unparsed("login -u dev --destroy --password-stdin");
     assert!(e.contains("--admin"), "{e}");
     let body = json!({"user": "dev", "password": "dev-password", "destroy": true,
                       "admin": true});
@@ -303,7 +299,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
     // A trust rule's token never may, nor makes one that may.
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
     s.pkgpod(&format!(
-        "trust add ci --issuer {issuer} --claim repository=org/app --audience pkgpod --user dev --repos hello"
+        "trust create ci --issuer {issuer} --claim repository=org/app --audience pkgpod --user dev --repos hello"
     ));
     let jwt = iss.token(json!({"aud": "pkgpod", "repository": "org/app", "jti": "one"}));
     let v: Value = reqwest::blocking::Client::new()
@@ -331,7 +327,7 @@ fn tokens_destroy_is_asked_for_and_kept() {
 fn tokens_master_by_the_cli() {
     let s = Server::start();
     s.add_repo("hello files");
-    let m = s.add_token("fleet --master --repos hello --expires-days 30");
+    let m = s.add_token("fleet --master --repos hello --expires 30d");
     let all = s.json(&["token", "list"]);
     let t = all
         .as_array()
@@ -423,11 +419,11 @@ fn tokens_ending_are_told() {
     let (hook, _) = receiver(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200)));
     let e = s
         .try_pkgpod(&format!(
-            "webhook add some {hook} --events token --repos hello"
+            "webhook create some {hook} --events token --repos hello"
         ))
         .unwrap_err();
     assert!(e.contains("event token"), "{e}");
-    s.pkgpod(&format!("webhook add w {hook} --events token"));
+    s.pkgpod(&format!("webhook create w {hook} --events token"));
     sql(&s, &format!("UPDATE webhooks SET created = {}", ago(1)));
     let out = s.pkgpod("cleanup");
     assert!(
@@ -529,7 +525,7 @@ fn tokens_idle_revoked_as_previewed() {
     );
     assert_eq!(st, 400);
 
-    s.pkgpod("settings --token-idle-days 30");
+    s.pkgpod("settings set --token-idle-days 30");
     let out = s.pkgpod("cleanup");
     assert!(
         out.contains("(tokens): applied revoked 1 unused for 30 days: dev/old (user, never used)"),
@@ -568,8 +564,8 @@ fn access_review_flags_what_looks_forgotten() {
     s.add_user("lead", &[("hello", "admin")]);
     s.add_user("dev", &[("hello", "write"), ("acme", "write")]);
     s.add_user("other", &[("acme", "read")]);
-    s.pkgpod("team add devs");
-    s.pkgpod("team join devs other");
+    s.pkgpod("team create devs");
+    s.pkgpod("team add devs other");
     s.pkgpod("grant set hello team:devs read");
     let (_, v) = as_dev(
         &s,
@@ -597,10 +593,10 @@ fn access_review_flags_what_looks_forgotten() {
         Value::Null,
     );
     assert_eq!(st, 200);
-    s.pkgpod("trust add ci --github org/app --user dev --repos hello --audience pkgpod");
+    s.pkgpod("trust create ci --github org/app --user dev --repos hello --audience pkgpod");
     let (hook, _) = receiver(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200)));
     s.pkgpod(&format!(
-        "webhook add w {hook} --events version --repos hello"
+        "webhook create w {hook} --events version --repos hello"
     ));
 
     let lead = As::User("lead", "lead-password");
@@ -714,9 +710,9 @@ fn offboard_plans_then_applies() {
     let s = Server::start();
     s.add_repo("hello files");
     s.add_user("leaver", &[("hello", "admin")]);
-    s.pkgpod("team add devs");
-    s.pkgpod("team join devs leaver");
-    s.pkgpod("trust add ci --github org/app --user leaver --repos hello --audience pkgpod");
+    s.pkgpod("team create devs");
+    s.pkgpod("team add devs leaver");
+    s.pkgpod("trust create ci --github org/app --user leaver --repos hello --audience pkgpod");
     let tok = token_of(&s, "leaver", "leaver-password");
     let session = ConsoleUser::login(&s, "leaver", "leaver-password");
     assert_eq!(session.get("/account").0, 200);

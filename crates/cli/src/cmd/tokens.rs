@@ -308,7 +308,7 @@ pub(super) fn offboard(x: &Ctx, user: &str, yes: bool) -> Result<(), CliError> {
 }
 
 /// What `token_idle_days` at `days` would revoke, printed on stderr
-/// (stdout keeps the command's own answer): for `pkgpod settings
+/// (stdout keeps the command's own answer): for `pkgpod settings set
 /// --token-idle-days N` to show before it sets it (as for two_factor).
 pub(crate) fn idle_preview(c: &Client, days: i64) -> Result<usize, CliError> {
     let v = c.get(&format!("/api/v1/settings/token-idle-preview?days={days}"))?;

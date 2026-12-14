@@ -34,8 +34,9 @@ fn exchange(s: &Server, token: &str) -> (u16, Value) {
 /// for audience pkgpod, with `more` (its user and repositories).
 fn trust_rule(s: &Server, rule: &str, more: &str) -> (String, Arc<Issuer>) {
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
-    let add =
-        format!("trust add {rule} --issuer {issuer} --claim repository=org/app --audience pkgpod");
+    let add = format!(
+        "trust create {rule} --issuer {issuer} --claim repository=org/app --audience pkgpod"
+    );
     cli_ok(s, &format!("{add} {more}"));
     (issuer, iss)
 }
@@ -218,10 +219,10 @@ fn private_repositories_of_every_format() {
         };
         let r = format!("p-{format}");
         if format == "deb" {
-            cli_ok(&s, &format!("repo create {r} -f deb -s sign=false"));
+            cli_ok(&s, &format!("repo create {r} --format deb -s sign=false"));
             cli_ok(&s, &format!("op {r} dist-set name=noble -y"));
         } else {
-            cli_ok(&s, &format!("repo create {r} -f {format}"));
+            cli_ok(&s, &format!("repo create {r} --format {format}"));
         }
         cli_ok(&s, &format!("grant set {r} user:reader read"));
         cli_ok(&s, &format!("grant set {r} user:writer write"));
@@ -286,7 +287,7 @@ fn private_repositories_of_every_format() {
 fn visibility_internal_repositories_are_read_by_every_user() {
     let s = Server::start();
     add_users(&s, &["dev"]);
-    cli_ok(&s, "repo create other -f files");
+    cli_ok(&s, "repo create other --format files");
     cli_ok(&s, "grant set other user:dev read");
     // Each format's internal repository and a path its readers are
     // answered 200 at besides its address.
@@ -302,7 +303,7 @@ fn visibility_internal_repositories_are_read_by_every_user() {
     for (f, _) in reads {
         cli_ok(
             &s,
-            &format!("repo create i-{f} -f {f} -s visibility=internal"),
+            &format!("repo create i-{f} --format {f} -s visibility=internal"),
         );
     }
     let pw = admin_password(&s);
@@ -412,7 +413,7 @@ fn visibility_of_a_group_is_its_least_open_member() {
     for r in ["hello", "acme", "tools"] {
         cli_ok(
             &s,
-            &format!("repo create {r} -f files -s visibility=public"),
+            &format!("repo create {r} --format files -s visibility=public"),
         );
         let url = s.url(&format!("/{r}/{r}.txt"));
         let put = send_as(
@@ -425,9 +426,9 @@ fn visibility_of_a_group_is_its_least_open_member() {
     }
     cli_each(
         &s,
-        "repo create g-pub -f files -k group -s members=hello -s visibility=public
-         repo create g-int -f files -k group -s members=hello,acme -s visibility=public
-         repo create g-priv -f files -k group -s members=hello,acme,tools -s visibility=public",
+        "repo create g-pub --format files -k group -s members=hello -s visibility=public
+         repo create g-int --format files -k group -s members=hello,acme -s visibility=public
+         repo create g-priv --format files -k group -s members=hello,acme,tools -s visibility=public",
     );
     let ask = |path: &str, who: Who| {
         let r = send_as(Method::GET, &s.url(path), who, "");
@@ -470,7 +471,7 @@ fn visibility_of_a_group_is_its_least_open_member() {
     assert_eq!((st, body.as_str()), (200, "from acme"));
     assert!(cc.starts_with("private"), "{cc}");
     // An internal group of public and internal members is internal.
-    let line = "repo create g-int2 -f files -k group -s members=hello,acme";
+    let line = "repo create g-int2 --format files -k group -s members=hello,acme";
     cli_ok(&s, &format!("{line} -s visibility=internal"));
     assert_eq!(read_as("g-int2"), "internal");
     assert_eq!(ask("/g-int2/acme.txt", Who::Anon).0, 401);
@@ -488,11 +489,11 @@ fn visibility_of_a_group_is_refused_more_open_than_a_member() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create hello -f files -s visibility=public
-         repo create acme -f files -s visibility=internal
-         repo create tools -f files -s visibility=private",
+        "repo create hello --format files -s visibility=public
+         repo create acme --format files -s visibility=internal
+         repo create tools --format files -s visibility=private",
     );
-    let group = "repo create g -f files -k group -s members";
+    let group = "repo create g --format files -k group -s members";
     let why = "(a group is no more open than any of its members)";
     let refused = |line: &str, words: &str| {
         let e = cli_fails(&s, line);
@@ -561,8 +562,8 @@ fn visibility_surface_api_and_cli_show_set_and_list_it() {
     let admin = As::User("admin", &pw);
     // hello and lib public, acme internal (through the API), tools
     // private (the default).
-    cli_ok(&s, "repo create hello -f files -s visibility=public");
-    cli_ok(&s, "repo create lib -f files -s visibility=public");
+    cli_ok(&s, "repo create hello --format files -s visibility=public");
+    cli_ok(&s, "repo create lib --format files -s visibility=public");
     let create = |name: &str, vis: &str| {
         let body = json!({"name": name, "format": "files", "settings": {"visibility": vis}});
         call(&s, Method::POST, "/api/v1/repos", admin, body)
@@ -571,14 +572,14 @@ fn visibility_surface_api_and_cli_show_set_and_list_it() {
     assert_eq!((st, &v["visibility"]), (201, &json!("internal")), "{v}");
     assert!(v.get("effective_visibility").is_none(), "{v}");
     assert_eq!(create("nope", "open").0, 400);
-    cli_ok(&s, "repo create tools -f files");
+    cli_ok(&s, "repo create tools --format files");
     for r in ["hello", "lib", "acme", "tools"] {
         let url = s.url(&format!("/{r}/{r}-file.txt"));
         let put = send_as(Method::PUT, &url, Who::Pw("admin", &pw), r);
         assert_eq!(put.status, 201, "{r}");
     }
     // A public group of hello and lib, read as internal once lib is.
-    let line = "repo create pkgs -f files -k group -s members=hello,lib";
+    let line = "repo create pkgs --format files -k group -s members=hello,lib";
     cli_ok(&s, &format!("{line} -s visibility=public"));
     cli_ok(&s, "repo set lib visibility=internal");
     let shown = s.json(&["repo", "show", "pkgs"]);
@@ -667,11 +668,11 @@ fn visibility_surface_console_shows_how_it_is_read() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create hello -f files -s visibility=public
-         repo create lib -f files -s visibility=public
-         repo create acme -f files -s visibility=internal
-         repo create tools -f files -s visibility=private
-         repo create pkgs -f files -k group -s members=hello,lib -s visibility=public
+        "repo create hello --format files -s visibility=public
+         repo create lib --format files -s visibility=public
+         repo create acme --format files -s visibility=internal
+         repo create tools --format files -s visibility=private
+         repo create pkgs --format files -k group -s members=hello,lib -s visibility=public
          repo set lib visibility=internal",
     );
     let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
@@ -740,7 +741,7 @@ fn visibility_surface_console_shows_how_it_is_read() {
 #[test]
 fn a_disabled_user_gets_in_no_way() {
     let s = Server::start();
-    cli_ok(&s, "repo create priv -f files");
+    cli_ok(&s, "repo create priv --format files");
     upload_text(&s, "priv", "d/f.txt", "f");
     add_users(&s, &["dev"]);
     cli_ok(&s, "grant set priv user:dev write");
@@ -827,12 +828,12 @@ fn a_disabled_user_gets_in_no_way() {
 #[test]
 fn cli_uploads_with_trust_tokens() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
-    cli_ok(&s, "repo create other -f files");
+    cli_ok(&s, "repo create out --format files");
+    cli_ok(&s, "repo create other --format files");
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set * user:ci write");
     let (issuer, _iss) = trust_rule(&s, "pub", "--repos out");
-    let add = format!("trust add user --issuer {issuer} --claim repository=org/app");
+    let add = format!("trust create user --issuer {issuer} --claim repository=org/app");
     cli_ok(
         &s,
         &format!("{add} --repos out --user ci --audience pkgpod"),
@@ -907,7 +908,7 @@ fn release_claims() -> Value {
 #[test]
 fn provenance_of_deploys_by_trust_tokens() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files -s visibility=public");
+    cli_ok(&s, "repo create out --format files -s visibility=public");
     add_users(&s, &["ci", "dev"]);
     cli_each(
         &s,
@@ -915,7 +916,7 @@ fn provenance_of_deploys_by_trust_tokens() {
          grant set out user:dev read",
     );
     let (issuer, iss) = fake_issuer(release_claims());
-    let add = format!("trust add {{}} --issuer {issuer} --claim repository=org/app");
+    let add = format!("trust create {{}} --issuer {issuer} --claim repository=org/app");
     let add = |rule: &str, more: &str| {
         let line = add.replace("{}", rule);
         cli_ok(&s, &format!("{line} --audience pkgpod --repos out {more}"));
@@ -1031,7 +1032,7 @@ fn provenance_of_deploys_by_trust_tokens() {
 #[test]
 fn provenance_survives_a_restart_of_the_server() {
     let mut s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set out user:ci write");
     let (issuer, iss) = fake_issuer(release_claims());
@@ -1039,7 +1040,7 @@ fn provenance_survives_a_restart_of_the_server() {
         cli_ok(
             &s,
             &format!(
-                "trust add {rule} --issuer {issuer} --claim repository=org/app \
+                "trust create {rule} --issuer {issuer} --claim repository=org/app \
                  --audience pkgpod --repos out {more}"
             ),
         );
@@ -1113,8 +1114,8 @@ fn provenance_survives_a_restart_of_the_server() {
 #[test]
 fn repository_admins_and_tokens_keep_to_their_rights() {
     let s = Server::start();
-    cli_ok(&s, "repo create team -f files -s visibility=public");
-    cli_ok(&s, "repo create bobs -f files");
+    cli_ok(&s, "repo create team --format files -s visibility=public");
+    cli_ok(&s, "repo create bobs --format files");
     add_users(&s, &["bob"]);
     cli_ok(&s, "grant set bobs user:bob admin");
     let bob = As::User("bob", "bob-password");
@@ -1128,7 +1129,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     // another repository's paths.
     let (st, v) = patch(json!({"urls": s.url("/team/")}));
     assert_eq!(st, 403, "{v}");
-    cli_ok(&s, "repo create hidden -f files");
+    cli_ok(&s, "repo create hidden --format files");
     cli_ok(&s, "repo set hidden urls=http://secret.example.org/h/");
     let (st, v) = patch(json!({"urls": "http://secret.example.org/h/"}));
     assert_eq!(st, 403, "{v}");
@@ -1197,7 +1198,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     // A password that reads as a token is refused.
     let e = s
         .cli_in(
-            &["user", "add", "tok", "--password-stdin"],
+            &["user", "create", "tok", "--password-stdin"],
             "pkgpod_0123456789",
         )
         .unwrap_err();
@@ -1207,11 +1208,11 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     // webhook or trust rule named in a form without the right to it.
     cli_each(
         &s,
-        "team add ops
-         team add secret
-         team join ops bob
-         webhook add secrethook https://hooks.example.invalid/x --events version
-         trust add secretrule --github org/app --repos team --audience pkgpod",
+        "team create ops
+         team create secret
+         team add ops bob
+         webhook create secrethook https://hooks.example.invalid/x --events version
+         trust create secretrule --github org/app --repos team --audience pkgpod",
     );
     let (_, v, _) = call(&s, Method::GET, "/api/v1/teams", bob, Value::Null);
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
@@ -1241,7 +1242,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     let hidden = !t.contains("there is a trust rule") && t.contains("repositories you admin");
     assert!(hidden, "{t}");
     if have("cargo") {
-        cli_ok(&s, "repo create crates -f cargo -s visibility=public");
+        cli_ok(&s, "repo create crates --format cargo -s visibility=public");
         cli_ok(&s, "grant set crates user:bob write");
         let tok = cli_token(&s, "ci --repos crates --write");
         let home = s.dir.path().join("cargohome");
@@ -1295,7 +1296,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
 #[test]
 fn failed_logins_are_counted_whole() {
     let mut s = Server::start();
-    cli_ok(&s, "repo create nug -f nuget");
+    cli_ok(&s, "repo create nug --format nuget");
     let c = reqwest::blocking::Client::new();
     let status = |r: reqwest::blocking::RequestBuilder| r.send().unwrap().status().as_u16();
     let bearer = |i: usize| {
@@ -1349,7 +1350,7 @@ fn failed_logins_are_counted_whole() {
 #[test]
 fn trust_tokens_go_with_their_rule() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set out user:ci write");
     let (issuer, iss) = trust_rule(&s, "ci-rule", "--user ci --repos out");
@@ -1375,7 +1376,7 @@ fn trust_tokens_go_with_their_rule() {
     let (st, ..) = call(&s, Method::POST, "/api/v1/tokens", As::Token(&tok), body);
     assert_eq!(st, 403);
     // The rule saved again, or removed, takes its tokens.
-    let add = format!("trust add ci-rule --issuer {issuer} --claim repository=org/app");
+    let add = format!("trust create ci-rule --issuer {issuer} --claim repository=org/app");
     cli_ok(
         &s,
         &format!("{add} --user ci --repos out --audience pkgpod"),
@@ -1384,7 +1385,7 @@ fn trust_tokens_go_with_their_rule() {
     let (_, v) = exchange(&s, &iss.token(ci_claims("again")));
     let tok = v["token"].as_str().unwrap().to_string();
     assert_eq!(put(&tok, "three.txt"), 201);
-    cli_ok(&s, "trust remove ci-rule");
+    cli_ok(&s, "trust delete ci-rule");
     assert!(matches!(put(&tok, "four.txt"), 401 | 403));
 }
 
@@ -1393,7 +1394,7 @@ fn trust_tokens_go_with_their_rule() {
 #[test]
 fn oidc_seen_refused_again_after_a_restart() {
     let mut s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     let (_, iss) = trust_rule(&s, "rel", "--repos out");
     let t = iss.token(ci_claims("once"));
     let (st, v) = exchange(&s, &t);
@@ -1417,15 +1418,15 @@ fn oidc_seen_refused_again_after_a_restart() {
 #[test]
 fn oidc_d7_rule_audience_is_the_server_the_cli_talks_to() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
-    let add = format!("trust add rel --issuer {issuer} --claim repository=org/app --repos out");
+    let add = format!("trust create rel --issuer {issuer} --claim repository=org/app --repos out");
     let e = cli_fails(&s, &add);
     assert!(e.contains("console_url"), "{e}");
-    cli_ok(&s, &format!("settings --console-url {}/", s.api));
+    cli_ok(&s, &format!("settings set --console-url {}/", s.api));
     cli_ok(&s, &add);
     // Kept as it was when made.
-    cli_ok(&s, "settings --console-url https://pkg.example.org");
+    cli_ok(&s, "settings set --console-url https://pkg.example.org");
     let rules = s.json(&["trust", "list"]);
     assert_eq!(rules[0]["audience"], json!(s.api), "{rules}");
     let cfg = s.dir.path().join("ci-cfg");
@@ -1452,7 +1453,7 @@ fn oidc_d7_rule_audience_is_the_server_the_cli_talks_to() {
 #[test]
 fn schema_tokens_are_rows_of_their_kind_and_role() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     add_users(&s, &["dev", "ci"]);
     cli_ok(&s, "grant set out user:ci write");
     dev_token(&s, "laptop", &[]);
@@ -1495,7 +1496,7 @@ fn schema_tokens_are_rows_of_their_kind_and_role() {
 #[test]
 fn tokens_editing_a_trust_rule_drops_its_tokens_alone() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
+    cli_ok(&s, "repo create out --format files");
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set out user:ci write");
     let (issuer, iss) = trust_rule(&s, "rel", "--user ci --repos out");
@@ -1521,15 +1522,15 @@ fn tokens_editing_a_trust_rule_drops_its_tokens_alone() {
         .unwrap()
     };
     let before = id(&s);
-    let add = format!("trust add rel --issuer {issuer} --claim repository=org/app");
-    cli_ok(&s, &format!("{add} --user ci --repos out --minutes 5"));
+    let add = format!("trust create rel --issuer {issuer} --claim repository=org/app");
+    cli_ok(&s, &format!("{add} --user ci --repos out --expires 5m"));
     assert_eq!(id(&s), before);
     assert!(!tokens_work(&s, &t));
     assert!(tokens_work(&s, &own));
     // Removed: the same.
     let t = given("two");
     assert!(tokens_work(&s, &t));
-    cli_ok(&s, "trust remove rel");
+    cli_ok(&s, "trust delete rel");
     assert!(!tokens_work(&s, &t));
     assert!(tokens_work(&s, &own));
 }
@@ -1730,7 +1731,7 @@ fn tokens_a_password_change_keeps_or_revokes_them() {
 fn tokens_role_is_a_ceiling_and_admin_acts_as_its_user() {
     let s = Server::start();
     add_users(&s, &["dev", "root2"]);
-    cli_ok(&s, "repo create ppa -f deb");
+    cli_ok(&s, "repo create ppa --format deb");
     cli_ok(&s, "grant set ppa user:dev admin");
     let get = |path: &str, who: As| call(&s, Method::GET, path, who, Value::Null);
     let write = cli_token(&s, "w --write");
@@ -1978,7 +1979,7 @@ fn tokens_repo_admin_token_is_no_more_than_its_user() {
     assert_eq!(at(Method::PATCH, "/api/v1/settings", settings).0, 403);
     let every = json!({"subject": "user:dev", "role": "admin"});
     assert_eq!(at(Method::PUT, "/api/v1/repos/*/grants", every).0, 403);
-    let e = tokens_with(&s, &tok, &["repo", "create", "new", "-f", "files"]).unwrap_err();
+    let e = tokens_with(&s, &tok, &["repo", "create", "new", "--format", "files"]).unwrap_err();
     assert!(e.contains("server admins only"), "{e}");
     s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
         .unwrap();
@@ -2079,16 +2080,16 @@ fn write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only() {
     cli_each(
         &s,
         &format!(
-            "repo create fa -f files -s visibility=public
-             repo create na -f npm -s visibility=public
-             repo create other -f npm
-             repo create fp -f files -k proxy -s {up} -s visibility=public
-             repo create np -f npm -k proxy -s {up} -s visibility=public
-             repo create npriv -f npm -k proxy -s {up} -s visibility=private
-             repo create fg -f files -k group -s members=fa -s visibility=public
-             repo create ng -f npm -k group -s members=na -s visibility=public
-             repo create nsec -f npm -s visibility=public
-             repo create nsg -f npm -k group -s members=nsec,na -s visibility=public
+            "repo create fa --format files -s visibility=public
+             repo create na --format npm -s visibility=public
+             repo create other --format npm
+             repo create fp --format files -k proxy -s {up} -s visibility=public
+             repo create np --format npm -k proxy -s {up} -s visibility=public
+             repo create npriv --format npm -k proxy -s {up} -s visibility=private
+             repo create fg --format files -k group -s members=fa -s visibility=public
+             repo create ng --format npm -k group -s members=na -s visibility=public
+             repo create nsec --format npm -s visibility=public
+             repo create nsg --format npm -k group -s members=nsec,na -s visibility=public
              repo set nsec visibility=private
              grant set nsg user:dev read"
         ),
@@ -2185,9 +2186,9 @@ fn anon_write_to_a_label_is_asked_to_log_in() {
     add_users(&s, &["dev"]);
     cli_each(
         &s,
-        "repo create crates -f cargo -s visibility=public
-         repo create cpp -f conan -s visibility=public
-         repo create sw -f swift -s visibility=public",
+        "repo create crates --format cargo -s visibility=public
+         repo create cpp --format conan -s visibility=public
+         repo create sw --format swift -s visibility=public",
     );
     let tok = cli_token(&s, "w --repos crates,cpp,sw --write");
     let work = s.dir.path().join("labelled");
@@ -2228,7 +2229,7 @@ fn anon_write_to_a_label_is_asked_to_log_in() {
     let upload = format!("upload sw {} -s scope=team", zip.display());
     cli_ok(&s, &format!("{upload} -s name=Greeting -s version=1.0.0"));
     for r in ["crates", "cpp", "sw"] {
-        cli_ok(&s, &format!("label {r} first"));
+        cli_ok(&s, &format!("label set {r} first"));
     }
     // (status, challenge, body)
     let ask = |m: &Method, p: &str, who: Who, body: &[u8]| {
@@ -2307,11 +2308,11 @@ fn anon_reader_write_is_asked_to_log_in_in_the_format_s_words() {
     ] {
         cli_ok(
             &s,
-            &format!("repo create {name} -f {format} -s visibility=public"),
+            &format!("repo create {name} --format {format} -s visibility=public"),
         );
     }
-    cli_ok(&s, "repo create dpriv -f pub");
-    cli_ok(&s, "repo create hpriv -f helm");
+    cli_ok(&s, "repo create dpriv --format pub");
+    cli_ok(&s, "repo create hpriv --format helm");
     // (status, challenge, body)
     let ask = |m: &Method, p: &str, who: Who| {
         let r = send_as(m.clone(), &s.url(p), who, "hello");
@@ -2400,11 +2401,11 @@ fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
     cli_each(
         &s,
         &format!(
-            "repo create swpriv -f swift
-             repo create galpriv -f galaxy
-             repo create crates -f cargo -s visibility=public
-             repo create cp -f cargo -k proxy -s {up} -s visibility=public
-             repo create cg -f cargo -k group -s members=crates -s visibility=public"
+            "repo create swpriv --format swift
+             repo create galpriv --format galaxy
+             repo create crates --format cargo -s visibility=public
+             repo create cp --format cargo -k proxy -s {up} -s visibility=public
+             repo create cg --format cargo -k group -s members=crates -s visibility=public"
         ),
     );
     // (status, (content type, Content-Version, Allow, challenge), body)
@@ -2462,9 +2463,9 @@ fn no_repository_headers() {
     add_users(&s, &["dev"]);
     cli_each(
         &s,
-        "repo create fpriv -f files -s visibility=private
-         repo create feed -f nuget -s visibility=private
-         repo create open -f nuget -s visibility=public",
+        "repo create fpriv --format files -s visibility=private
+         repo create feed --format nuget -s visibility=private
+         repo create open --format nuget -s visibility=public",
     );
     // A key that may read another feed only: no role on `feed`.
     let key = cli_token(&s, "other --repos open");
@@ -2546,7 +2547,7 @@ fn no_repository_headers() {
 fn hidden_like_nothing_in_every_format() {
     let s = Server::start();
     add_users(&s, &["dev"]);
-    cli_ok(&s, "repo create open -f files -s visibility=public");
+    cli_ok(&s, "repo create open --format files -s visibility=public");
     // A token that may read another repository only: no role here.
     let tok = cli_token(&s, "other --repos open");
     let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
@@ -2558,13 +2559,16 @@ fn hidden_like_nothing_in_every_format() {
         let [format, index, _, _, upload] = f[..] else {
             continue;
         };
-        let mut made = vec![("p", format!("-f {format}"))];
+        let mut made = vec![("p", format!("--format {format}"))];
         if format == "deb" {
             made[0].1.push_str(" -s sign=false");
         }
         if format == "npm" || format == "cargo" {
-            made.push(("pp", format!("-f {format} -k proxy -s {up}")));
-            made.push(("pg", format!("-f {format} -k group -s members=p-{format}")));
+            made.push(("pp", format!("--format {format} -k proxy -s {up}")));
+            made.push((
+                "pg",
+                format!("--format {format} -k group -s members=p-{format}"),
+            ));
         }
         for (prefix, spec) in made {
             let r = format!("{prefix}-{format}");
@@ -2653,8 +2657,8 @@ fn hidden_like_nothing_in_every_format() {
 fn search_tells_nothing_of_private_repositories() {
     let s = Server::start();
     add_users(&s, &["dev"]);
-    cli_ok(&s, "repo create hidden -f files");
-    cli_ok(&s, "repo create open -f files -s visibility=public");
+    cli_ok(&s, "repo create hidden --format files");
+    cli_ok(&s, "repo create open --format files -s visibility=public");
     let upload = |repo: &str, name: &str| upload_text(&s, repo, &format!("lib/{name}"), name);
     upload("hidden", "classified-tool.txt");
     for n in 1..=5 {
@@ -2709,7 +2713,7 @@ fn search_finds_through_a_group_naming_no_member_unread() {
     s.add_repo("vault files");
     s.add_repo("open files visibility=public");
     s.upload_text("vault", "lib/zeta.txt", "zeta");
-    s.pkgpod("label vault stable");
+    s.pkgpod("label set vault stable");
     s.upload_text("vault", "lib/zeta-later.txt", "later");
     s.upload_text("open", "lib/zeta-open.txt", "open");
     s.add_repo("inner-all files group members=vault");
@@ -2818,10 +2822,10 @@ fn refusals_tell_nothing_of_what_is_there() {
         ("mpriv", "maven"),
         ("ppriv", "pypi"),
     ] {
-        cli_ok(&s, &format!("repo create {name} -f {format}"));
+        cli_ok(&s, &format!("repo create {name} --format {format}"));
     }
-    cli_ok(&s, "repo create dpriv -f deb -s sign=false");
-    cli_ok(&s, "repo create fpub -f files -s visibility=public");
+    cli_ok(&s, "repo create dpriv --format deb -s sign=false");
+    cli_ok(&s, "repo create fpub --format files -s visibility=public");
     let tok = cli_token(&s, "ci --repos cpp --write");
     let rev = "/cpp/v2/conans/hello/1.0/_/_/revisions/0123abcd/files";
     for (file, body) in [
@@ -2835,7 +2839,7 @@ fn refusals_tell_nothing_of_what_is_there() {
             "{file}"
         );
     }
-    cli_ok(&s, "label cpp first");
+    cli_ok(&s, "label set cpp first");
     let status = |m: Method, path: &str, dev: bool| {
         let who = if dev { Who::User("dev") } else { Who::Anon };
         send_as(m, &s.url(path), who, "").status
@@ -2893,12 +2897,12 @@ fn refusals_tell_nothing_of_what_is_there() {
 fn trusted_publishing_without_a_user() {
     let s = Server::start();
     for r in ["out", "mine", "theirs"] {
-        cli_ok(&s, &format!("repo create {r} -f files"));
+        cli_ok(&s, &format!("repo create {r} --format files"));
     }
     // A server admin's rule, no user (the fake issuer is not GitHub's).
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
     let add = format!(
-        "trust add pub --issuer {issuer} --claim repository=org/app --audience pkgpod --repos"
+        "trust create pub --issuer {issuer} --claim repository=org/app --audience pkgpod --repos"
     );
     let out = cli_ok(&s, &format!("{add} out"));
     assert!(out.contains("token of trust:pub for out"), "{out}");
@@ -2929,7 +2933,7 @@ fn trusted_publishing_without_a_user() {
     cli_ok(&s, &format!("{add} out,theirs"));
     assert!(matches!(put("theirs"), 401 | 403));
     assert!(matches!(put("out"), 401 | 403));
-    cli_ok(&s, "trust remove pub");
+    cli_ok(&s, "trust delete pub");
 
     // A repository's admin: rules without a user, GitHub's, for what they
     // admin; nothing else, nor others' rules.
@@ -2970,8 +2974,8 @@ fn trusted_publishing_without_a_user() {
     // admin; neither replaced nor removed.
     cli_each(
         &s,
-        "trust add admins --github org/app --user ci --repos mine --audience pkgpod
-         trust add elsewhere --github org/app --repos theirs --audience pkgpod",
+        "trust create admins --github org/app --user ci --repos mine --audience pkgpod
+         trust create elsewhere --github org/app --repos theirs --audience pkgpod",
     );
     for name in ["admins", "elsewhere"] {
         let (st, t) = lead(Method::POST, "/api/v1/trust", rule(name, json!({})));
@@ -3051,7 +3055,7 @@ fn trust_rule_names() {
         s.add_repo(&format!("{r} files"));
     }
     s.add_user("lead", &[("zqmine", "admin"), ("zqread", "read")]);
-    s.pkgpod("trust add wide --github org/app --repos zqmine,zqread,zqhidden --audience pkgpod");
+    s.pkgpod("trust create wide --github org/app --repos zqmine,zqread,zqhidden --audience pkgpod");
     let rules = |who: As| {
         let (st, v, _) = call(&s, Method::GET, "/api/v1/trust", who, Value::Null);
         assert_eq!(st, 200, "{v}");
@@ -3151,10 +3155,10 @@ fn trust_token_logs_in_as_its_rule() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create na -f npm -s visibility=public
-         repo create img -f oci -s visibility=public
-         repo create cpp -f conan -s visibility=public
-         repo create out -f files",
+        "repo create na --format npm -s visibility=public
+         repo create img --format oci -s visibility=public
+         repo create cpp --format conan -s visibility=public
+         repo create out --format files",
     );
     let tok = publisher_token_of(&s, "ci", "out");
     // (status, body): anonymous, as npm sends a token (Bearer), or as
@@ -3197,11 +3201,11 @@ fn trust_token_has_its_rule_s_rights_only() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create out -f files
-         repo create secret -f files
-         repo create dp -f pub
-         repo create open -f files -s visibility=public
-         repo create fg -f files -k group -s members=open -s visibility=public",
+        "repo create out --format files
+         repo create secret --format files
+         repo create dp --format pub
+         repo create open --format files -s visibility=public
+         repo create fg --format files -k group -s members=open -s visibility=public",
     );
     let tok = publisher_token_of(&s, "ci", "out");
     let ask = |m: Method, url: String, who: Who| send_as(m, &url, who, "hello\n").status;
@@ -3236,10 +3240,10 @@ fn trust_token_has_its_rule_s_rights_only() {
 #[test]
 fn trusted_publishing() {
     let s = Server::start();
-    cli_ok(&s, "repo create out -f files");
-    cli_ok(&s, "repo create other -f files");
+    cli_ok(&s, "repo create out --format files");
+    cli_ok(&s, "repo create other --format files");
     // Rules made without an audience take the server's address.
-    cli_ok(&s, &format!("settings --console-url {}", s.api));
+    cli_ok(&s, &format!("settings set --console-url {}", s.api));
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set out user:ci write");
     cli_ok(&s, "grant set other user:ci write");
@@ -3260,13 +3264,13 @@ fn trusted_publishing() {
             "https address",
         ),
     ] {
-        let e = cli_fails(&s, &format!("trust add {args} --user ci --repos out"));
+        let e = cli_fails(&s, &format!("trust create {args} --user ci --repos out"));
         assert!(e.contains(why), "{e}");
     }
-    let add = format!("trust add release --issuer {issuer} --claim repository=org/app");
+    let add = format!("trust create release --issuer {issuer} --claim repository=org/app");
     let out = cli_ok(
         &s,
-        &format!("{add} --ref refs/tags/v* --user ci --repos out --minutes 5"),
+        &format!("{add} --ref refs/tags/v* --user ci --repos out --expires 5m"),
     );
     let said = out.contains("trust rule release") && out.contains("5-minute token of ci for out");
     assert!(said, "{out}");
@@ -3372,7 +3376,7 @@ fn trusted_publishing() {
     assert!(out.contains("id-token: write"), "{out}");
 
     // A removed rule trusts no one.
-    cli_ok(&s, "trust remove release");
+    cli_ok(&s, "trust delete release");
     assert_eq!(exchange(&s, &iss.token(claims(json!({"jti": "9"})))).0, 403);
     // Others see the rules for repositories they admin (none here) and
     // make none.
@@ -3609,7 +3613,7 @@ fn token_prefix_operations_and_removals_change_only_paths_under_them() {
     // Not a change of paths: refused, saying what it may do.
     for args in [
         &["rollback", "storage", "1", "-y"][..],
-        &["label", "storage", "x", "--note", "n"],
+        &["label", "set", "storage", "x", "--note", "n"],
     ] {
         let e = with(args).unwrap_err();
         assert!(
@@ -3694,12 +3698,12 @@ fn token_prefix_fold_dates_and_version_deletes_only_under_its_prefixes() {
 
     // A version: not under its prefixes either; the admin deletes it.
     for p in ["monthly/acme/hello.img", "other/hello.img"] {
-        let e = with(&["history", "storage", p, "--rm", "1", "-y"]).unwrap_err();
+        let e = with(&["history", "rm", "storage", p, "1", "-y"]).unwrap_err();
         assert!(e.contains(TOKEN_PREFIX_SAID), "{p}: {e}");
     }
-    cli_ok(&s, "history storage monthly/acme/hello.img --rm 1 -y");
+    cli_ok(&s, "history rm storage monthly/acme/hello.img 1 -y");
     let n = |p: &str| {
-        s.json(&["history", "storage", p])["versions"]
+        s.json(&["history", "list", "storage", p])["versions"]
             .as_array()
             .unwrap()
             .len()
@@ -3921,8 +3925,8 @@ fn admin_token_makes_a_user_s_token_on_the_host() {
 #[test]
 fn admin_token_may_destroy_when_asked() {
     let s = Server::start();
-    crate::formats::repo(&s, "storage -f files -s file_history=monthly/=3");
-    crate::formats::repo(&s, "other -f files -s file_history=monthly/=3");
+    crate::formats::repo(&s, "storage --format files -s file_history=monthly/=3");
+    crate::formats::repo(&s, "other --format files -s file_history=monthly/=3");
     for repo in ["storage", "other"] {
         for body in ["one", "two", "three"] {
             upload_text(&s, repo, "monthly/hello.img", body);

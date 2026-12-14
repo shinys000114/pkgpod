@@ -423,7 +423,7 @@ fn two_step_the_policy_asks_for_an_app_first() {
     use reqwest::Method;
     let s = Server::start();
     s.add_user("qa", &[]);
-    s.pkgpod("settings --two-factor everyone");
+    s.pkgpod("settings set --two-factor everyone");
     let (st, v, _) = call(
         &s,
         Method::GET,
@@ -487,7 +487,7 @@ fn two_step_the_policy_asks_for_an_app_first() {
         json!({"code": phone.code()}),
     );
     assert_eq!(st, 403, "{v}");
-    s.pkgpod("settings --two-factor off");
+    s.pkgpod("settings set --two-factor off");
 }
 
 /// The CLI: a password and the code from PKGPOD_OTP (--password-stdin);
@@ -603,7 +603,7 @@ fn two_step_security_keys_register_and_sign_in() {
     let (st, v) = me.call(Method::POST, options, Value::Null);
     assert_eq!(st, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("console_url"), "{v}");
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let origin = s.api.trim_end_matches('/').to_string();
     let key = SoftKey::new(5);
     let (st, o) = me.call(Method::POST, options, Value::Null);
@@ -676,7 +676,7 @@ fn two_step_security_keys_register_and_sign_in() {
     // The policy: one with no second step registers a key at the
     // enrolment, which then is a full session.
     s.add_user("lee", &[]);
-    s.pkgpod("settings --two-factor everyone");
+    s.pkgpod("settings set --two-factor everyone");
     let (b, to, _) = Signing::start(&s, "lee", "lee-password", "");
     let (_, page) = b.get(&to);
     assert!(page.contains("Use a security key instead"), "{page}");
@@ -693,7 +693,7 @@ fn two_step_security_keys_register_and_sign_in() {
     // any step is asked.
     let (st, v) = me.call(Method::DELETE, &path, Value::Null);
     assert_eq!(st, 403, "{v}");
-    s.pkgpod("settings --two-factor off");
+    s.pkgpod("settings set --two-factor off");
     // Removed with a touch of the key itself (lane a, P10c).
     let (st, v) = me.call(Method::DELETE, &path, Value::Null);
     assert_eq!((st, &v["field"]), (400, &json!("code")), "{v}");
@@ -720,7 +720,7 @@ fn two_step_changes_ask_one_current_step() {
     use pkgpod_server::mfa::soft_key::SoftKey;
     use reqwest::Method;
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let origin = s.api.trim_end_matches('/').to_string();
     s.add_user("rho", &[]);
     let me = Session::of(&s, "rho", "rho-password");
@@ -798,7 +798,7 @@ fn two_step_changes_ask_one_current_step() {
 
     // The last step while the policy asks for one: refused first, the
     // code not taken.
-    s.pkgpod("settings --two-factor everyone");
+    s.pkgpod("settings set --two-factor everyone");
     let code = phone.code();
     let (st, v) = me.call(Method::DELETE, "/api/v1/me/totp", json!({"code": code}));
     assert_eq!(st, 403, "{v}");
@@ -826,7 +826,7 @@ fn two_step_a_setup_is_its_session_s_and_adding_asks_a_step() {
     use pkgpod_server::mfa::soft_key::SoftKey;
     use reqwest::Method;
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let origin = s.api.trim_end_matches('/').to_string();
     s.add_user("ana", &[]);
     let mallory = Session::of(&s, "ana", "ana-password");
@@ -925,7 +925,7 @@ fn two_step_a_setup_is_its_session_s_and_adding_asks_a_step() {
 #[test]
 fn two_step_wrong_codes_from_many_addresses_lock_the_user() {
     let s = Server::start();
-    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    s.pkgpod("settings set --trusted-proxies 127.0.0.1");
     s.add_user("eve", &[]);
     let me = Session::of(&s, "eve", "eve-password");
     let (_, codes) = me.turn_on_app();
@@ -975,7 +975,7 @@ pub(crate) fn passwordless(s: &Server, user: &str, idp: &str) {
 pub(crate) fn ldap_integration(s: &Server, name: &str) {
     s.cli(&[
         "signin",
-        "add",
+        "create",
         name,
         "--kind",
         "ldap",
@@ -1034,7 +1034,7 @@ pub(crate) fn gitea_integration(s: &Server, name: &str) {
     s.cli_in(
         &[
             "signin",
-            "add",
+            "create",
             name,
             "--kind",
             "gitea",
@@ -1061,7 +1061,7 @@ fn two_step_console_pages_of_signing_in() {
     use pkgpod_server::mfa::soft_key::SoftKey;
     use reqwest::Method;
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let origin = s.api.trim_end_matches('/').to_string();
     ldap_integration(&s, "corp-ldap");
     gitea_integration(&s, "corp-sso");
@@ -1115,9 +1115,9 @@ fn two_step_console_pages_of_signing_in() {
     assert!(!page.contains("style="), "{page}");
 
     // The policy asks server admins: one turns a step on, a key here.
-    s.pkgpod("settings --two-factor admins");
+    s.pkgpod("settings set --two-factor admins");
     s.cli_in(
-        &["user", "add", "gina", "--admin", "--password-stdin"],
+        &["user", "create", "gina", "--admin", "--password-stdin"],
         "gina-password",
     )
     .unwrap();
@@ -1158,7 +1158,7 @@ fn two_step_console_pages_of_signing_in() {
         page.contains("A server admin turns it on under Server, Sign-in."),
         "{page}"
     );
-    s.pkgpod("settings --device-login true");
+    s.pkgpod("settings set --device-login true");
     let (st, page) = b.get("/device");
     assert_eq!(st, 200, "{page}");
     assert!(page.contains("placeholder=\"BCDF-GHJK\""), "{page}");
@@ -1257,7 +1257,7 @@ fn two_step_my_account_in_the_console() {
     use pkgpod_server::mfa::soft_key::SoftKey;
     use reqwest::Method;
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let origin = s.api.trim_end_matches('/').to_string();
     s.add_user("dev", &[]);
     let me = Session::of(&s, "dev", "dev-password");
@@ -1396,7 +1396,7 @@ fn two_step_my_account_in_the_console() {
     ] {
         assert!(page.contains(want), "{want}: {page}");
     }
-    s.pkgpod("settings --two-factor everyone");
+    s.pkgpod("settings set --two-factor everyone");
     let (_, page) = dave.page("/account");
     assert!(page.contains("This server asks it of everyone."), "{page}");
     assert!(
@@ -1440,7 +1440,7 @@ fn two_step_my_account_in_the_console() {
 #[test]
 fn two_step_my_account_without_a_password() {
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     ldap_integration(&s, "corp-ldap");
     gitea_integration(&s, "corp-sso");
     s.add_user("carol", &[]);
@@ -1491,7 +1491,7 @@ fn two_step_my_account_without_a_password() {
 fn two_step_a_first_password_asks_a_step() {
     use reqwest::Method;
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     gitea_integration(&s, "corp-sso");
     s.add_user("fay", &[]);
     let fay = Session::of(&s, "fay", "fay-password");
@@ -1536,7 +1536,7 @@ fn two_step_linking_a_directory_entry_asks_a_step() {
     let s = Server::start();
     let (url, _) = fake(Mode::Answer);
     s.pkgpod(&format!(
-        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+        "signin create dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
          --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
     ));
     s.add_user("gus", &[]);
@@ -1679,7 +1679,7 @@ fn two_step_an_admin_resets_it_and_previews_the_policy() {
     // On the server's machine, whatever the policy: the admin's own.
     let me = Session::of(&s, "admin", &admin_password(&s));
     me.turn_on_app();
-    s.pkgpod("settings --two-factor admins");
+    s.pkgpod("settings set --two-factor admins");
     let (ok, out) = s.admin(&["reset-2fa", "admin"]);
     assert!(ok, "{out}");
     assert!(out.contains("the authenticator app"), "{out}");
@@ -1690,7 +1690,7 @@ fn two_step_an_admin_resets_it_and_previews_the_policy() {
         (403, &json!("second_factor_setup")),
         "{v}"
     );
-    s.pkgpod("settings --two-factor off");
+    s.pkgpod("settings set --two-factor off");
     let audited = audited_rows(&s, "admin", "two-step reset");
     assert_eq!(
         audited,

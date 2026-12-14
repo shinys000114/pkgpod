@@ -42,7 +42,7 @@ The settings are the repository's admins' to see and change:
 | --- | --- | --- |
 | `scan_secrets` | true | Look through the upload's files, and the packages and archives in them, for credentials. |
 | `scan_verdict` | `quarantine` | What a credential found does: `warn`, `quarantine` or `reject`. |
-| `hooks_before` | none | Server hooks (`pkgpod hooks list`) that check each upload, all at once. |
+| `hooks_before` | none | Server hooks (`pkgpod hook list`) that check each upload, all at once. |
 | `hooks_on_failure` | `reject` | What a hook that fails (runs past its time, crashes, answers nothing it can read) counts as: `pass` or `reject`. |
 | `held_days` | 14 | Days a held upload waits for a release (1 to 365); then it is rejected. |
 
@@ -73,10 +73,10 @@ finding does, `scan_verdict`, and is named.
 Server admins keep the hooks; a repository names those it runs.
 
 ```sh
-pkgpod hooks add lint --timeout 30 --command /usr/local/bin/lint --strict
-pkgpod hooks add scan --http https://scan.example.org/hook --secret-file scan.key
-pkgpod hooks test lint
-pkgpod hooks list
+pkgpod hook create lint --timeout 30 --command /usr/local/bin/lint --strict
+pkgpod hook create scan --http https://scan.example.org/hook --secret-file scan.key
+pkgpod hook test lint
+pkgpod hook list
 ```
 
 A hook is given the upload as JSON: `event` (`upload`), `repo`,
@@ -89,7 +89,7 @@ directory, with `PATH` and `LANG` alone in its environment, the JSON
 on its standard input; an HTTP hook gets it in a POST signed as a
 webhook is (`X-Pkgpod-Signature-256` with the hook's secret). Its time
 is 1 to 600 seconds (60 unless set). The signed addresses are the
-server's `console_url` (`pkgpod settings --console-url`): without one
+server's `console_url` (`pkgpod settings set --console-url`): without one
 an HTTP hook is not added or tested, and one run fails, saying so.
 
 It answers with JSON, `{"result": "warn", "message": "...",
@@ -102,7 +102,7 @@ counted as `hooks_on_failure` says. A client whose upload a hook
 refused is told which hook, and the first line of the `message` it
 gave, or that it failed; what a command wrote, an HTTP hook's answer
 and why a hook failed are for admins (the held change, the audit log).
-`pkgpod hooks test` runs one on a made-up upload and prints all it
+`pkgpod hook test` runs one on a made-up upload and prints all it
 said.
 
 An OCI push by tag is checked as the image the tag names: its
@@ -131,7 +131,7 @@ download), and release or reject it:
 
 ```sh
 pkgpod held list js
-pkgpod held list js 7
+pkgpod held show js 7
 pkgpod held release js 7
 pkgpod held reject js 8 --reason "holds a deploy key"
 ```
@@ -183,13 +183,12 @@ A package version's **state** is one of:
 | `quarantined` | Left out of the indexes, and its files refused (403, with the reason in the body and in `X-Pkgpod-Why`) in every version kept (`@<n>/`, labels, share links, exports), with the files served beside them (a wheel's `.metadata`, a NuGet `.nuspec`, a source package's tarballs, a Maven artifact's jar, its checksums and its `.asc` signature, a Terraform provider version's `SHA256SUMS` and its signature). |
 
 ```sh
-pkgpod state js hello@1.0.0 quarantined --reason "a bad build"
-pkgpod state js
-pkgpod state js hello@1.0.0 available
+pkgpod state set js hello@1.0.0 quarantined --reason "a bad build"
+pkgpod state list js
+pkgpod state set js hello@1.0.0 available
 ```
 
-Without `NAME@VERSION`, `pkgpod state` lists the versions not
-available. A hosted repository is published again at each change, its
+`pkgpod state list` lists the versions not available. A hosted repository is published again at each change, its
 indexes made without the versions not available; the formats whose
 indexes are made per request read the states as they answer. Which
 formats leave versions out of their indexes, and which only refuse a
@@ -208,9 +207,9 @@ fixed or was a false alarm; a file beside it that was redacted on its
 own stays redacted until it is served again itself:
 
 ```sh
-pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
-pkgpod redactions ppa
-pkgpod unredact ppa pool/main/h/hello/hello_1.0_amd64.deb
+pkgpod redaction create ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
+pkgpod redaction list ppa
+pkgpod redaction delete ppa pool/main/h/hello/hello_1.0_amd64.deb
 ```
 
 A file is named by its path in the current version (or a proxy's
@@ -252,7 +251,7 @@ served. A repository admin opens one early by making it available
 (audited):
 
 ```sh
-pkgpod state npm-proxy left-pad@1.3.0 available
+pkgpod state set npm-proxy left-pad@1.3.0 available
 ```
 
 ## Package names
@@ -270,8 +269,8 @@ format:
   proxy served one of its files: a version a lock file pins too, its
   index read or not, as a Maven jar, a Go module's `.mod` or `.zip`,
   or an OCI manifest pulled by its digest).
-- `pkgpod names claim REPO NAME` claims a name before its first
-  upload; `pkgpod names release REPO NAME` lets one with no version
+- `pkgpod name claim REPO NAME` claims a name before its first
+  upload; `pkgpod name release REPO NAME` lets one with no version
   left go, for proxies to fetch again, once no version the repository
   keeps (`keep_versions`, `keep_days`, a label) has it either (`POST
   /api/v1/repos/<repo>/names/claim` with `{"name": ...}`, `DELETE
@@ -358,7 +357,7 @@ if given, at most so many times:
 ```sh
 pkgpod share create docs manual/install.pdf --expires 2d --uses 5 --note "for acme"
 pkgpod share list docs
-pkgpod share revoke docs 3
+pkgpod share delete docs 3
 ```
 
 `share create` prints the link's address once; only its hash is kept.
@@ -401,7 +400,7 @@ admins make, list and revoke them:
 ```sh
 pkgpod repo token create docs build-farm --expires 30d
 pkgpod repo token list docs
-pkgpod repo token revoke docs 2
+pkgpod repo token delete docs 2
 ```
 
 The token is printed once. It reads that repository and nothing more:
@@ -418,7 +417,7 @@ The checks before publishing see new uploads only. `pkgpod repo scan
 REPO` reads every file of every version a hosted repository keeps for
 secrets, as the scanner reads an upload (an OCI image's configs and
 layers too, each named by its sha256 in the commands), changes nothing,
-and ends its log with the `pkgpod redact` commands for what it found,
+and ends its log with the `pkgpod redaction create` commands for what it found,
 for a repository admin to run after a look
 ([Jobs: syncs and imports](README.md#jobs-syncs-and-imports)):
 
@@ -465,5 +464,5 @@ tag's quarantine refuses its whole image, by tag and by digest: its
 platform manifests, config and layers, in a hosted repository and in a
 proxy that keeps them, except a blob a tag not quarantined reaches too.
 A redaction applies to every hosted repository and proxy.
-Package names are what `protect_names`, `pkgpod names` and
+Package names are what `protect_names`, `pkgpod name` and
 `publish_rules` work on.

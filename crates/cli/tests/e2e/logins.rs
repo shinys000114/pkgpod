@@ -148,7 +148,7 @@ fn login_lock_after_ten_failures_until_unlocked() {
 fn login_lock_by_client_address_behind_trusted_proxies() {
     let s = Server::start();
     s.add_user("dev", &[]);
-    let out = s.pkgpod("settings --trusted-proxies 127.0.0.1,10.0.0.0/8");
+    let out = s.pkgpod("settings set --trusted-proxies 127.0.0.1,10.0.0.0/8");
     assert!(
         out.contains("trusted_proxies = 127.0.0.1, 10.0.0.0/8"),
         "{out}"
@@ -176,7 +176,8 @@ fn login_lock_by_client_address_behind_trusted_proxies() {
     let rows = audited_rows(&s, "dev", "login unlock");
     assert_eq!(rows.len(), 1, "{rows:?}");
     // Cleared, a user's failures lock it from every address.
-    s.cli(&["settings", "--trusted-proxies", ""]).unwrap();
+    s.cli(&["settings", "set", "--trusted-proxies", ""])
+        .unwrap();
     assert_eq!(
         eleven_wrong(&me, "dev", Some("198.51.100.9")).last(),
         Some(&429)
@@ -440,7 +441,7 @@ fn logins_two_step_basic_and_the_login_api() {
     assert_eq!(get_as(&me, "hello", "hello-password", None).0, 200);
     let hello = json!({"user": "hello", "password": "hello-password"});
     assert_eq!(api_login(&s, hello.clone()).0, 201);
-    s.pkgpod("settings --two-factor everyone");
+    s.pkgpod("settings set --two-factor everyone");
     let (st, v) = api_login(&s, hello.clone());
     assert_eq!(
         (st, &v["code"]),
@@ -451,7 +452,7 @@ fn logins_two_step_basic_and_the_login_api() {
     let (st, _, body) = get_as(&me, "hello", "hello-password", None);
     assert_eq!(st, 401);
     assert!(body.contains("\"token_required\""), "{body}");
-    s.pkgpod("settings --two-factor off");
+    s.pkgpod("settings set --two-factor off");
     assert_eq!(api_login(&s, hello).0, 201);
     assert_eq!(get_as(&me, "hello", "hello-password", None).0, 200);
 }
@@ -484,11 +485,11 @@ fn login_device_codes_approved_denied_and_expired() {
         v["error"].as_str().unwrap().contains("--device-login true"),
         "{v}"
     );
-    s.pkgpod("settings --device-login true");
+    s.pkgpod("settings set --device-login true");
     let (st, v) = device_post(&s, "", json!({"name": "box"}));
     assert_eq!(st, 404, "{v}");
     assert!(v["error"].as_str().unwrap().contains("console_url"), "{v}");
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
 
     let (st, v) = device_post(&s, "", json!({"name": "box"}));
     assert_eq!(st, 200, "{v}");
@@ -616,7 +617,7 @@ fn login_device_codes_approved_denied_and_expired() {
     assert_eq!((st, &v["code"]), (400, &json!("expired_token")), "{v}");
 
     // Off again: the page says so too.
-    s.pkgpod("settings --device-login false");
+    s.pkgpod("settings set --device-login false");
     let (st, body) = dev.get("/device");
     assert_eq!(st, 403, "{body}");
     assert!(body.contains("Device login is off"), "{body}");
@@ -630,7 +631,7 @@ fn login_device_with_the_cli() {
     let s = Server::start();
     s.add_user("dev", &[]);
     s.pkgpod(&format!(
-        "settings --device-login true --console-url {}",
+        "settings set --device-login true --console-url {}",
         s.api
     ));
     let cfg = s.dir.path().join("device-cfg");

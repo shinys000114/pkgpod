@@ -29,7 +29,7 @@ others.
 In the console (server admins): New repository, Helm. With the CLI:
 
 ```sh
-pkgpod repo create charts -f helm -s urls=https://pkg.example.org/charts/
+pkgpod repo create charts --format helm -s urls=https://pkg.example.org/charts/
 ```
 
 ## Uploading
@@ -111,11 +111,11 @@ helm repo add charts-<label> https://pkg.example.org/charts/@<label>/ --username
 ## Example
 
 ```sh
-pkgpod repo create charts -f helm
+pkgpod repo create charts --format helm
 pkgpod token create ci --repos charts --write
 helm create web && helm package web
 curl -u token:<token> --data-binary @web-0.1.0.tgz https://pkg.example.org/charts/api/charts
-pkgpod label charts release-1
+pkgpod label set charts release-1
 helm repo add charts https://pkg.example.org/charts/ --username token --password <token>
 helm install demo charts/web --version 0.1.0
 pkgpod repo set charts cleanup_keep_last=3    # keep the three newest versions of each chart

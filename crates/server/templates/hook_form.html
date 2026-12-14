@@ -14,7 +14,7 @@
     <label class="field"><span>Content type</span><input name="content_type" placeholder="application/json" autocomplete="off" spellcheck="false"><small>Kind template: what the body is sent as.</small></label>
     <fieldset class="field"><span>Events</span>
       {% for (ev, words) in crate::console::schedules::FORM_EVENTS %}{% if *ev != "server" || fixed_repo.is_empty() %}<label class="check-line"><input type="checkbox" name="events" value="{{ ev }}"{% if *ev == "version" %} checked{% endif %}> <span>{{ words }}</span></label>
-      {% endif %}{% endfor %}{% if fixed_repo.is_empty() %}<small>Its other events, set with the API or pkgpod webhook add (mirror-lag, held, state and more), are kept.</small>{% endif %}
+      {% endif %}{% endfor %}{% if fixed_repo.is_empty() %}<small>Its other events, set with the API or pkgpod webhook create (mirror-lag, held, state and more), are kept.</small>{% endif %}
     </fieldset>
     <label class="check field"><span class="check-line"><input type="checkbox" name="disabled"> <span>Disabled</span></span><small>Kept, but nothing sent.</small></label>
     {% if fixed_repo.is_empty() %}

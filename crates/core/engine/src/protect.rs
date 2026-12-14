@@ -357,7 +357,7 @@ pub(crate) fn check_commit(
         // not asked to claim them.
         if upload && protect && upstream_first(tx, &r.format, &key)? {
             return Err(Error::Conflict(format!(
-                "{} came from upstream first (a proxy of {} repositories here has fetched it): to publish it here, claim it first (pkgpod names claim {} {})",
+                "{} came from upstream first (a proxy of {} repositories here has fetched it): to publish it here, claim it first (pkgpod name claim {} {})",
                 it.name, r.format, r.name, it.name
             )));
         }
@@ -768,7 +768,7 @@ mod tests {
         // Which proxy is not said: the uploader may not read it.
         conflict(
             upload(&e, &r, "p/Left-Pad_1", Some(one.clone()), true),
-            "Left-Pad came from upstream first (a proxy of toy repositories here has fetched it): to publish it here, claim it first (pkgpod names claim acme Left-Pad)",
+            "Left-Pad came from upstream first (a proxy of toy repositories here has fetched it): to publish it here, claim it first (pkgpod name claim acme Left-Pad)",
         );
         upload(&e, &open, "p/left-pad_1", Some(one.clone()), false).unwrap();
         assert_eq!(

@@ -235,6 +235,7 @@ impl Server {
         sql(&s, "UPDATE tokens SET destroy = 1 WHERE kind = 'login'");
         let mut set = vec![
             "settings",
+            "set",
             "--disk-warn-percent",
             "0",
             "--disk-refuse-percent",
@@ -338,18 +339,42 @@ impl Server {
         let out = ch.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         if out.status.success() {
-            Ok(text)
-        } else {
-            Err(format!(
-                "{} {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ))
+            return Ok(text);
         }
+        let err = String::from_utf8_lossy(&out.stderr);
+        // A command line the CLI does not parse is the test's mistake,
+        // not the refusal it may expect: a test of the parser itself
+        // runs the command with cmd().
+        let unparsed = [
+            "error: unrecognized subcommand",
+            "error: unexpected argument",
+            "error: invalid value",
+            "error: the following required arguments were not provided",
+            "error: a value is required",
+            "requires a subcommand",
+        ];
+        if unparsed.iter().any(|p| err.contains(p)) {
+            panic!("pkgpod {}: not a command line: {err}", args.join(" "));
+        }
+        Err(format!("{} {err}", out.status))
     }
 
     pub(crate) fn cli(&self, args: &[&str]) -> Result<String, String> {
         self.cli_in(args, "")
+    }
+
+    /// A command line the CLI's parser refuses (`line` split at spaces):
+    /// its exit code and what it said.
+    pub(crate) fn unparsed(&self, line: &str) -> (i32, String) {
+        let out = self
+            .cmd()
+            .args(line.split_whitespace())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{line} was taken");
+        let code = out.status.code().unwrap_or(-1);
+        (code, String::from_utf8_lossy(&out.stderr).to_string())
     }
 
     pub(crate) fn json(&self, args: &[&str]) -> Value {
@@ -492,7 +517,7 @@ pub(crate) fn console_session(
     password: &str,
 ) -> (reqwest::blocking::Client, String, String) {
     s.cli_in(
-        &["user", "add", user, "--admin", "--password-stdin"],
+        &["user", "create", user, "--admin", "--password-stdin"],
         password,
     )
     .unwrap();
@@ -1553,7 +1578,8 @@ pub(crate) fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String
 /// disk at least that full.
 #[track_caller]
 pub(crate) fn disk_refusing(s: &Server) {
-    s.cli(&["settings", "--disk-refuse-percent", "1"]).unwrap();
+    s.cli(&["settings", "set", "--disk-refuse-percent", "1"])
+        .unwrap();
     let all = s.json(&["storage", "list"]);
     let main = &all.as_array().unwrap()[0];
     let st = &main["state"];
@@ -1604,7 +1630,7 @@ pub(crate) fn cli_fails(s: &Server, line: &str) -> String {
 pub(crate) fn add_users(s: &Server, names: &[&str]) {
     for u in names {
         s.cli_in(
-            &["user", "add", u, "--password-stdin"],
+            &["user", "create", u, "--password-stdin"],
             &format!("{u}-password"),
         )
         .unwrap();
@@ -1803,7 +1829,7 @@ impl Server {
     pub(crate) fn add_repo_with(&self, spec: &str, settings: &[&str]) {
         let mut words = spec.split_whitespace();
         let (name, format) = (words.next().unwrap(), words.next().unwrap());
-        let mut a = vec!["repo", "create", name, "-f", format];
+        let mut a = vec!["repo", "create", name, "--format", format];
         for w in words.chain(settings.iter().copied()) {
             a.extend([if w.contains('=') { "-s" } else { "-k" }, w]);
         }
@@ -1817,8 +1843,8 @@ impl Server {
     #[track_caller]
     pub(crate) fn add_user(&self, name: &str, grants: &[(&str, &str)]) {
         let pw = format!("{name}-password");
-        if let Err(e) = self.cli_in(&["user", "add", name, "--password-stdin"], &pw) {
-            panic!("user add {name}: {e}");
+        if let Err(e) = self.cli_in(&["user", "create", name, "--password-stdin"], &pw) {
+            panic!("user create {name}: {e}");
         }
         for (repo, role) in grants {
             self.pkgpod(&format!("grant set {repo} user:{name} {role}"));
@@ -1912,7 +1938,7 @@ pub(crate) fn put_as(
 
 impl Server {
     /// `repo create` with the rest of its arguments as typed, split at
-    /// spaces: `s.mkrepo("f -f files -s visibility=public")`.
+    /// spaces: `s.mkrepo("f --format files -s visibility=public")`.
     pub(crate) fn mkrepo(&self, args: &str) {
         let mut a = vec!["repo", "create"];
         a.extend(args.split_whitespace());
@@ -2167,11 +2193,11 @@ type Idp = pkgpod_server::auth::oidc::testutil::Idp;
 /// server for it (console_url set to the server's own address first),
 /// making users when `auto_signup`, its groups in the claim `groups`.
 pub(crate) fn oidc_signin(s: &Server, name: &str, auto_signup: bool) -> Idp {
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     let idp = Idp::new("pkgpod", "hello-secret", &[]);
     let add = [
         "signin",
-        "add",
+        "create",
         name,
         "--kind",
         "oidc",
@@ -2186,7 +2212,7 @@ pub(crate) fn oidc_signin(s: &Server, name: &str, auto_signup: bool) -> Idp {
         "--secret-stdin",
     ];
     s.cli_in(&add, "hello-secret")
-        .unwrap_or_else(|e| panic!("signin add {name}: {e}"));
+        .unwrap_or_else(|e| panic!("signin create {name}: {e}"));
     idp
 }
 

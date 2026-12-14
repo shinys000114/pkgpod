@@ -2,7 +2,7 @@
 
 //! Who the server's `two_factor` set to a value would ask to turn
 //! two-step sign-in on before their password does anything else (lane
-//! a, P10b): said before `pkgpod settings --two-factor` changes it.
+//! a, P10b): said before `pkgpod settings set --two-factor` changes it.
 
 use crate::client::{CliError, Client, enc};
 

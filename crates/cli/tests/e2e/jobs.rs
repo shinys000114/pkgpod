@@ -224,7 +224,7 @@ fn cleanup_rules_with_apt() {
     removed(&s.json(&["cleanup", "ppa", "-y"]), "2.0", "not downloaded");
     assert_eq!(packages("noble"), ["3.0"]);
     // Counting kept for fewer days than the rule: it waits.
-    s.pkgpod("settings --downloads-days 20 -y");
+    s.pkgpod("settings set --downloads-days 20 -y");
     let p = s.json(&["cleanup", "ppa"]);
     let note = p["notes"][0].as_str().unwrap();
     assert!(note.contains("kept 20 days"), "{p}");
@@ -328,7 +328,7 @@ fn job_logs_are_read_in_parts() {
     assert!(ty.starts_with("text/plain"), "{ty}");
     assert!(r.text().unwrap() == log);
     // The CLI shows the end and says where the rest is.
-    let out = s.pkgpod("job 1");
+    let out = s.pkgpod("job show 1");
     let says = out.contains("(the log's end; all of it: GET /api/v1/jobs/1/log)");
     assert!(says && out.len() < 300 << 10, "{}", out.len());
     // So does the console's job page.
@@ -464,7 +464,7 @@ fn jobs_d4_a_stopping_server_stops_its_syncs_and_runs_them_again() {
     }
     assert!(left.is_empty(), "rsync left running: {left:?}");
     s.restart();
-    let jobs = s.json(&["jobs", "rs"]);
+    let jobs = s.json(&["job", "list", "rs"]);
     let (again, stopped) = (&jobs[0], &jobs[1]);
     let ended = (stopped["state"].as_str(), stopped["summary"].as_str());
     assert_eq!(
@@ -475,7 +475,7 @@ fn jobs_d4_a_stopping_server_stops_its_syncs_and_runs_them_again() {
     assert_eq!(again["retry_of"], stopped["id"], "{again}");
     assert_eq!(again["actor"], "server", "{again}");
     // The run again is stopped here, and its rsync with it.
-    let _ = s.try_pkgpod(&format!("job {} --cancel", again["id"]));
+    let _ = s.try_pkgpod(&format!("job cancel {}", again["id"]));
     ended_job(&s, "rs");
     let t = Instant::now();
     while !rsyncs_in(s.dir.path()).is_empty() && t.elapsed() < Duration::from_secs(20) {
@@ -492,7 +492,7 @@ fn jobs_d4_a_stopping_server_stops_its_syncs_and_runs_them_again() {
 
 /// `repo`'s jobs, newest first.
 fn jobs_of(s: &Server, repo: &str) -> Vec<Value> {
-    s.json(&["jobs", repo]).as_array().unwrap().clone()
+    s.json(&["job", "list", repo]).as_array().unwrap().clone()
 }
 
 /// A server killed during a sync (its row left running) marks it
@@ -686,7 +686,7 @@ fn jobs_d9_a_release_about_to_lapse_is_published_again() {
     s.restart();
     let jobs = republished(&s, "ppa", 2);
     assert_eq!(jobs[0]["state"], "ok", "{jobs:?}");
-    let log = s.pkgpod(&format!("job {}", jobs[0]["id"]));
+    let log = s.pkgpod(&format!("job show {}", jobs[0]["id"]));
     assert!(
         log.contains("its Release files are valid for 1 day(s)"),
         "{log}"
@@ -810,7 +810,7 @@ fn jobs_d9_keyasc_follows_a_key_imported_again() {
     assert_eq!(served("mir").trim(), new.trim(), "at once");
     let jobs = republished(&s, "ppa", n + 1);
     assert_eq!(jobs[0]["state"], "ok", "{jobs:?}");
-    let log = s.pkgpod(&format!("job {}", jobs[0]["id"]));
+    let log = s.pkgpod(&format!("job show {}", jobs[0]["id"]));
     assert!(log.contains("its signing key changed"), "{log}");
     assert_eq!(served("ppa").trim(), new.trim());
     assert_eq!(versions(), seqs + 1);
@@ -870,7 +870,7 @@ fn trusted(s: &Server, repo: &str, yes: bool) {
 
 /// `repo`'s newest job: its state and summary.
 fn last_job(s: &Server, repo: &str) -> (String, String) {
-    let j = &s.json(&["jobs", repo])[0];
+    let j = &s.json(&["job", "list", repo])[0];
     let text = |k: &str| j[k].as_str().unwrap_or("").to_string();
     (text("state"), text("summary"))
 }
@@ -1024,7 +1024,7 @@ fn import_log_no_ip_names_the_rsync_source_alone() {
     let d = RsyncDaemon::start(up.path());
     let port = d.url.trim_end_matches("/up/").rsplit(':').next().unwrap();
     let reader = |src: &str| {
-        let j = &s.json(&["jobs", "f"])[0];
+        let j = &s.json(&["job", "list", "f"])[0];
         let at = format!("{}/api/v1/jobs/{}", s.api, j["id"]);
         let (st, log) = get(&format!("{at}/log"), Some(("r", "r-password")));
         assert_eq!(st, 200, "{log}");
@@ -1375,7 +1375,7 @@ fn deb_mirror_of_a_hosted_repository() {
     // The mirror verbatim: the upstream's signature, checked by apt.
     let (_, inrel) = get(&s.url("/mir/dists/stable/InRelease"), None);
     assert!(inrel.contains("BEGIN PGP SIGNED MESSAGE"));
-    let jobs = s.json(&["jobs", "mir"]);
+    let jobs = s.json(&["job", "list", "mir"]);
     assert_eq!(jobs[0]["state"], "ok");
     // The console streams a job's log (Server-Sent Events): its lines
     // from where the page had it, then the state, and the stream ends.
@@ -1393,7 +1393,7 @@ fn deb_mirror_of_a_hosted_repository() {
     assert_eq!(ct, "text/event-stream");
     assert!(all.contains("event: log") && all.contains("ok:"), "{all}");
     assert!(all.trim_end().ends_with("event: end\ndata: ok"), "{all}");
-    let log = s.json(&["job", &id.to_string()]);
+    let log = s.json(&["job", "show", &id.to_string()]);
     let (_, rest) = stream(log["log"].as_str().map_or(0, str::len));
     assert!(!rest.contains("event: log"), "{rest}");
     assert!(rest.contains("event: end"), "{rest}");
@@ -1423,7 +1423,7 @@ fn deb_mirror_of_a_hosted_repository() {
     std::fs::remove_file(&pooled).unwrap();
     mirror("mir2", "/mir/");
     assert!(s.try_pkgpod("sync mir2 --wait").is_err());
-    let jobs2 = s.json(&["jobs", "mir2"]);
+    let jobs2 = s.json(&["job", "list", "mir2"]);
     let failed = jobs2[0]["id"].as_i64().unwrap();
     let summary = jobs2[0]["summary"].as_str().unwrap();
     assert!(summary.contains("1 file(s) gone upstream"), "{jobs2}");
@@ -1458,7 +1458,7 @@ fn deb_mirror_of_a_hosted_repository() {
     assert_eq!(shown["settings"]["ignore_missing"][0], gone, "{shown}");
     let t = Instant::now();
     let again = loop {
-        let j = s.json(&["jobs", "mir2"]);
+        let j = s.json(&["job", "list", "mir2"]);
         if j[0]["id"].as_i64() != Some(failed) && j[0]["state"] != "running" {
             break j[0].clone();
         }
@@ -1551,7 +1551,7 @@ fn imports_from_addresses_with_secrets_are_refused() {
         let refused = e.contains("no user or password") && !e.contains("secret");
         assert!(refused, "{import}: {e}");
     }
-    assert!(s.json(&["jobs"]).as_array().unwrap().is_empty());
+    assert!(s.json(&["job", "list"]).as_array().unwrap().is_empty());
 }
 
 /// A deb mirror of a directory on the server: its source, written
@@ -1573,7 +1573,7 @@ fn addr_setting_deb_mirror_of_a_directory() {
     let tree = s.dir.path().join("data/storages/main/trees/m1");
     let src = format!("source=FILE://{}", tree.display());
     let m2 = [
-        "repo", "create", "m2", "-f", "deb", "-k", "mirror", "-s", &src,
+        "repo", "create", "m2", "--format", "deb", "-k", "mirror", "-s", &src,
     ];
     let e = s.cli(&m2).unwrap_err();
     assert!(e.contains("needs the dists"), "{e}");
@@ -1986,7 +1986,15 @@ fn resigned_deb_mirror_with_apt() {
     let with = |extra: &[&str]| {
         let mut words = mir.split(' ');
         let (name, format, kind) = (words.next().unwrap(), words.next().unwrap(), words.next());
-        let mut a = vec!["repo", "create", name, "-f", format, "-k", kind.unwrap()];
+        let mut a = vec![
+            "repo",
+            "create",
+            name,
+            "--format",
+            format,
+            "-k",
+            kind.unwrap(),
+        ];
         for x in words.chain(extra.iter().copied()) {
             a.extend(["-s", x]);
         }
@@ -2083,7 +2091,7 @@ fn job_ids_hide_names() {
     s.add_user("ann", &[("zqother", "read")]);
     let id = |m: &str| {
         assert!(s.try_pkgpod(&format!("sync {m} --wait")).is_err(), "{m}");
-        s.json(&["jobs", m])[0]["id"].as_i64().unwrap()
+        s.json(&["job", "list", m])[0]["id"].as_i64().unwrap()
     };
     let (private, internal) = (id("zqprivate"), id("zqinternal"));
     let missing = 4242;
@@ -2165,7 +2173,7 @@ fn sync_results_upstream_hidden_below_write() {
     s.add_user("wr", &[("fm", "write")]);
     // A sync that fails: nothing listens at the source.
     assert!(s.try_pkgpod("sync fm --wait").is_err());
-    let jobs = s.json(&["jobs", "fm"]);
+    let jobs = s.json(&["job", "list", "fm"]);
     let id = jobs[0]["id"].as_i64().unwrap();
     assert_eq!(jobs[0]["state"], "failed", "{jobs}");
     let pw = admin_password(&s);
@@ -2372,7 +2380,7 @@ fn mirror_pool_files_are_revalidated() {
 fn failed_mirror(s: &Server) -> i64 {
     s.add_repo("m files mirror source=http://127.0.0.1:1/x/");
     let _ = s.try_pkgpod("sync m --wait");
-    s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap()
+    s.json(&["job", "list", "m"])[0]["id"].as_i64().unwrap()
 }
 
 /// Ended jobs past jobs_days go with their logs (each repository's
@@ -2389,7 +2397,7 @@ fn job_logs_are_pruned_and_backed_up() {
             "INSERT INTO jobs (repo, kind, state, actor, created, started, finished, summary)
              SELECT repo, 'sync', 'failed', 'admin', created, started, finished, 'old' FROM jobs LIMIT 1",
         );
-        let id = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
+        let id = s.json(&["job", "list", "m"])[0]["id"].as_i64().unwrap();
         std::fs::write(logs.join(format!("{id}.log")), format!("log {i}")).unwrap();
     }
     let count = || std::fs::read_dir(&logs).unwrap().count();
@@ -2401,15 +2409,15 @@ fn job_logs_are_pruned_and_backed_up() {
     assert_eq!(count(), 13, "only the orphan went");
     // Old: all but the newest ten go, logs too.
     sql(&s, "UPDATE jobs SET finished = finished - 100 * 86400");
-    let out = s.pkgpod("settings --jobs-days 30 -y");
+    let out = s.pkgpod("settings set --jobs-days 30 -y");
     assert!(out.contains("jobs_days = 30"), "{out}");
     let out = s.pkgpod("cleanup");
     let ok = out.contains("(job logs): applied 3 jobs older than 30 days");
     assert!(ok, "{out}");
-    assert_eq!(s.json(&["jobs", "m"]).as_array().unwrap().len(), 10);
+    assert_eq!(s.json(&["job", "list", "m"]).as_array().unwrap().len(), 10);
     assert_eq!(count(), 10);
     // 0 keeps all.
-    s.pkgpod("settings --jobs-days 0");
+    s.pkgpod("settings set --jobs-days 0");
     let out = s.pkgpod("cleanup");
     assert!(out.contains("(job logs): nothing 0 jobs"), "{out}");
     // A backup has the logs; a restore brings them back.
@@ -2417,7 +2425,7 @@ fn job_logs_are_pruned_and_backed_up() {
     let (ok, out) = s.admin(&["backup", backup.to_str().unwrap()]);
     assert!(ok, "{out}");
     assert_eq!(std::fs::read_dir(backup.join("jobs")).unwrap().count(), 10);
-    let id = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
+    let id = s.json(&["job", "list", "m"])[0]["id"].as_i64().unwrap();
     let log = |dir: &Path| std::fs::read(dir.join(format!("{id}.log"))).unwrap();
     assert_eq!(log(&backup.join("jobs")), log(&logs));
 }
@@ -2436,7 +2444,7 @@ fn rekey_job_ids_are_not_given_again() {
     let second = failed_mirror(&s);
     assert!(second > first, "{second}: the deleted m's job's id");
     let ids: Vec<i64> = s
-        .json(&["jobs", "m"])
+        .json(&["job", "list", "m"])
         .as_array()
         .unwrap()
         .iter()
@@ -2445,7 +2453,7 @@ fn rekey_job_ids_are_not_given_again() {
     assert_eq!(ids, [second], "the new m's jobs");
     sql(&s, "DELETE FROM jobs");
     let _ = s.try_pkgpod("sync m --wait");
-    let third = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
+    let third = s.json(&["job", "list", "m"])[0]["id"].as_i64().unwrap();
     assert!(third > second, "{third}: the last job's id again");
 }
 
@@ -2526,14 +2534,14 @@ fn syncs_wait_for_a_slot_on_their_storage() {
     for m in ["m1", "m2", "m3"] {
         s.add_repo(&format!("{m} files mirror source={up}/{m}/"));
     }
-    let out = s.pkgpod("settings --syncs-per-storage 1");
+    let out = s.pkgpod("settings set --syncs-per-storage 1");
     assert!(out.contains("syncs_per_storage = 1"), "{out}");
     let job = |m: &str| -> i64 {
         let out = s.pkgpod(&format!("sync {m}"));
         out.split_whitespace().nth(1).unwrap().parse().unwrap()
     };
     let (j1, j2, j3) = (job("m1"), job("m2"), job("m3"));
-    let jobs = || s.json(&["jobs"]);
+    let jobs = || s.json(&["job", "list"]);
     let field = |jobs: &Value, id: i64, k: &str| {
         let mut all = jobs.as_array().unwrap().iter();
         all.find(|j| j["id"] == json!(id)).unwrap()[k].clone()
@@ -2551,7 +2559,7 @@ fn syncs_wait_for_a_slot_on_their_storage() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(state(j1), "running");
-    let log = s.pkgpod(&format!("job {j2}"));
+    let log = s.pkgpod(&format!("job show {j2}"));
     let ok = log.contains("waiting: 1 syncs run on storage main at once");
     assert!(ok, "{log}");
     // The console's stream of a waiting job says when it starts.
@@ -2571,7 +2579,7 @@ fn syncs_wait_for_a_slot_on_their_storage() {
             .unwrap()
     });
     // A queued job can be cancelled; the rest go one after another.
-    s.pkgpod(&format!("job {j3} --cancel"));
+    s.pkgpod(&format!("job cancel {j3}"));
     let t = Instant::now();
     while state(j1) != "ok" || state(j2) != "ok" || state(j3) != "cancelled" {
         let states = (state(j1), state(j2), state(j3));
@@ -2588,11 +2596,13 @@ fn syncs_wait_for_a_slot_on_their_storage() {
     let ok = queued < running && running < at("event: end\ndata: ok");
     assert!(ok, "{seen}");
     // 0: no limit.
-    s.pkgpod("settings --syncs-per-storage 0");
+    s.pkgpod("settings set --syncs-per-storage 0");
     let (a, b) = (job("m1"), job("m2"));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!((state(a), state(b)), ("running".into(), "running".into()));
-    let e = s.try_pkgpod("settings --syncs-per-storage 99").unwrap_err();
+    let e = s
+        .try_pkgpod("settings set --syncs-per-storage 99")
+        .unwrap_err();
     assert!(e.contains("0 (no limit) to 64"), "{e}");
 }
 
@@ -2606,7 +2616,7 @@ fn sync_order_syncs_waiting_on_a_storage_run_in_the_order_asked() {
     for m in ["m1", "m2", "m3", "m4"] {
         s.add_repo(&format!("{m} files mirror source={up}/{m}/"));
     }
-    s.pkgpod("settings --syncs-per-storage 1");
+    s.pkgpod("settings set --syncs-per-storage 1");
     let order = ["m3", "m1", "m4", "m2"];
     let ids: Vec<i64> = order
         .iter()
@@ -2617,7 +2627,7 @@ fn sync_order_syncs_waiting_on_a_storage_run_in_the_order_asked() {
         .collect();
     let t = Instant::now();
     let jobs = loop {
-        let jobs = s.json(&["jobs"]);
+        let jobs = s.json(&["job", "list"]);
         let ended = ids.iter().all(|id| {
             let j = jobs
                 .as_array()
@@ -2792,8 +2802,8 @@ fn files_mirror_and_import_over_http_listings() {
         before,
         "the directory is left as it was"
     );
-    let job = &s.json(&["jobs", "copy"])[0];
-    let log = s.json(&["job", &job["id"].to_string()]);
+    let job = &s.json(&["job", "list", "copy"])[0];
+    let log = s.json(&["job", "show", &job["id"].to_string()]);
     let said = log["log"]
         .as_str()
         .unwrap()
@@ -3070,8 +3080,8 @@ fn backup_while_working_then_restore() {
 #[test]
 fn secret_kept_across_a_backup_and_restore() {
     let mut s = Server::start();
-    s.pkgpod("repo create px -f files -k proxy -s upstream=http://127.0.0.1:9/files/");
-    let set = ["repo", "secret", "px", "set", "basic", "--user", "acme"];
+    s.pkgpod("repo create px --format files -k proxy -s upstream=http://127.0.0.1:9/files/");
+    let set = ["repo", "secret", "set", "px", "basic", "--user", "acme"];
     let pass = "hello-pass-1";
     s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), pass)
         .unwrap();
@@ -3119,7 +3129,7 @@ fn secret_kept_across_a_backup_and_restore() {
     let (cfg3, d3, _) = elsewhere(&s, "imported");
     let (ok, out) = admin_of(&cfg3, &["import", dump.to_str().unwrap()]);
     assert!(ok, "{out}");
-    let again = "to make again: pkgpod repo secret px set basic --user USER \
+    let again = "to make again: pkgpod repo secret set px basic --user USER \
                  --origin http://127.0.0.1:9 (its upstream secret is not in a dump made \
                  without --secrets)";
     assert!(out.contains(again), "{out}");
@@ -3139,14 +3149,14 @@ fn secret_kept_across_a_backup_and_restore() {
 #[test]
 fn group_check_import_takes_a_group_as_it_is_read() {
     let mut s = Server::start();
-    cli_ok(&s, "repo create h -f files -s visibility=public");
+    cli_ok(&s, "repo create h --format files -s visibility=public");
     upload_text(&s, "h", "a/own.txt", "own");
     let dead = format!("http://127.0.0.1:{}/", dead_port());
-    let proxy = format!("repo create px -f files -k proxy -s upstream={dead}");
+    let proxy = format!("repo create px --format files -k proxy -s upstream={dead}");
     cli_ok(&s, &format!("{proxy} -s visibility=public"));
     cli_ok(
         &s,
-        "repo create g -f files -k group -s members=h,px -s visibility=public",
+        "repo create g --format files -k group -s members=h,px -s visibility=public",
     );
     assert_eq!(get(&s.url("/g/a/own.txt"), None), (200, "own".into()));
     let _ = s.child.kill();
@@ -3257,13 +3267,13 @@ fn export_then_import_elsewhere() {
     // files are blobs the entries name.
     public_deb(&s, "ppa", "name=stable");
     upload_deb(&s, "ppa", "kept", "1.0", "amd64", "");
-    s.pkgpod("label ppa first");
+    s.pkgpod("label set ppa first");
     s.add_repo("alp apk visibility=public");
     let apk = pkgpod_apk::testutil::make_apk("kept", "1.0-r0", "x86_64", ("usr/bin/x", b"x"));
     let apk_file = s.dir.path().join("kept-1.0-r0.apk");
     std::fs::write(&apk_file, apk).unwrap();
     s.pkgpod(&format!("upload alp {}", apk_file.display()));
-    s.pkgpod("repo create f -f files --storage hdd -s visibility=public");
+    s.pkgpod("repo create f --format files --storage hdd -s visibility=public");
     s.cli_upload_text(
         "tool.tar.gz",
         "tool 1.0",
@@ -3277,7 +3287,7 @@ fn export_then_import_elsewhere() {
     let (st, body) = twine_upload(&s.url("/py/"), Some(("__token__", &tok)), &whl);
     assert_eq!(st, 200, "{body}");
     s.cli_in(
-        &["user", "add", "alice", "--password-stdin"],
+        &["user", "create", "alice", "--password-stdin"],
         "alice password 1",
     )
     .unwrap();
@@ -3285,11 +3295,11 @@ fn export_then_import_elsewhere() {
     // Trust rules, with a user and without: made again by the commands
     // the import prints.
     s.pkgpod(
-        "trust add release --github example/project --ref refs/tags/v* --workflow release.yml \
-         --user alice --repos ppa,f --minutes 20 --audience pkgpod",
+        "trust create release --github example/project --ref refs/tags/v* --workflow release.yml \
+         --user alice --repos ppa,f --expires 20m --audience pkgpod",
     );
     s.pkgpod(
-        "trust add builds --github example/project --ref refs/heads/main --repos f --read-only \
+        "trust create builds --github example/project --ref refs/heads/main --repos f --read-only \
          --audience pkgpod",
     );
     let rules = |s: &Server| {
@@ -3409,14 +3419,14 @@ fn export_then_import_elsewhere() {
     assert_eq!(s.json(&["trust", "list"]), json!([]));
     let remake: Vec<&str> = import_out
         .lines()
-        .filter_map(|l| l.strip_prefix("to make again: pkgpod trust add "))
+        .filter_map(|l| l.strip_prefix("to make again: pkgpod trust create "))
         .collect();
     assert_eq!(remake.len(), 2, "{import_out}");
     for line in remake {
         let mut sh = Command::new("sh");
         let sh = sh
             .arg("-c")
-            .arg(format!("\"$PKGPOD\" trust add {line}"))
+            .arg(format!("\"$PKGPOD\" trust create {line}"))
             .env("PKGPOD", env!("CARGO_BIN_EXE_pkgpod"))
             .env("XDG_CONFIG_HOME", s.dir.path().join("cfg"))
             .env("PKGPOD_URL", &s.api)
@@ -3471,9 +3481,9 @@ fn dump_names_go_over_with_their_times() {
     s.pkgpod(&format!("storage set hdd {}", hdd.display()));
     cli_each(
         &s,
-        "repo create js1 -f npm --storage hdd
-         repo create js2 -f npm
-         repo create g -f npm -k group -s members=js1,js2",
+        "repo create js1 --format npm --storage hdd
+         repo create js2 --format npm
+         repo create g --format npm -k group -s members=js1,js2",
     );
     let w = cli_token(&s, "w --repos js1,js2 --write");
     for (repo, name) in [("js1", "hello"), ("js2", "@acme/tools")] {
@@ -3572,7 +3582,7 @@ fn dump_tokens_go_over_and_work_with_their_secrets() {
     upload_text(&s, "storage", "top.txt", "top");
     let read = s.add_token("reader --repos storage");
     let pre = s.add_token("ci --repos storage:monthly/ --write");
-    let late = s.add_token("late --repos storage --expires-days 1");
+    let late = s.add_token("late --repos storage --expires 1d");
     sql(&s, "UPDATE tokens SET expires = 1 WHERE name = 'late'");
     let top = s.url("/storage/top.txt");
     assert_eq!(get(&top, None).0, 401);
@@ -3635,7 +3645,7 @@ fn schema_a_dump_carries_the_upstream_generation() {
     cli_ok(
         &s,
         &format!(
-            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
+            "repo create fp --format files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
         ),
     );
     assert_eq!(get(&s.url("/fp/f.txt"), None), (200, "hello".into()));
@@ -3784,7 +3794,7 @@ fn mirror_schedules_on_one_page() {
     let open = s.json(&["repo", "show", "open"]);
     assert_eq!(open["settings"]["schedule"], "0 */6 * * *");
     assert!(ops.text("/schedules").contains("Schedules are paused"));
-    let st = s.pkgpod("settings");
+    let st = s.pkgpod("settings show");
     assert!(st.contains("schedules_paused = true"), "{st}");
     let (_, st) = get(&format!("{}/api/v1/repos/open/status", s.api), None);
     let st: Value = serde_json::from_str(&st).unwrap();
@@ -3811,7 +3821,7 @@ fn d6_actor_and_import_log_shown_to_logged_in_readers() {
     s.add_repo("copy files visibility=public");
     s.pkgpod(&format!("import copy {} --wait", s.url("/src/")));
     s.add_user("rd", &[("copy", "read")]);
-    let id = s.json(&["jobs", "copy"])[0]["id"].as_i64().unwrap();
+    let id = s.json(&["job", "list", "copy"])[0]["id"].as_i64().unwrap();
     let api = |p: &str| format!("{}/api/v1{p}", s.api);
     let json_of = |p: &str, auth| -> Value {
         let (st, body) = get(&api(p), auth);
@@ -3939,9 +3949,9 @@ fn deb_mirror_trace_and_rsync_checks() {
         read("rs/project/trace/_hierarchy"),
         format!("{src_line}{rs_line}")
     );
-    let jobs = s.json(&["jobs", "rs"]);
+    let jobs = s.json(&["job", "list", "rs"]);
     assert_eq!(jobs[0]["report"]["reruns"], 0, "{jobs}");
-    let log = s.json(&["job", &jobs[0]["id"].to_string()])["log"].to_string();
+    let log = s.json(&["job", "show", &jobs[0]["id"].to_string()])["log"].to_string();
     assert!(
         log.contains("checked: the tree is what its Release files list"),
         "{log}"
@@ -3955,7 +3965,7 @@ fn deb_mirror_trace_and_rsync_checks() {
     std::fs::remove_file(up.join(plain)).unwrap();
     std::fs::write(trees.join("rs").join(plain), "an old index").unwrap();
     s.pkgpod("sync rs --wait");
-    let jobs = s.json(&["jobs", "rs"]);
+    let jobs = s.json(&["job", "list", "rs"]);
     assert_eq!(jobs[0]["state"], "ok", "{jobs}");
     assert_eq!(jobs[0]["report"]["reruns"], 1, "{jobs}");
     let warned = format!("are kept (prune is off) and not checked: {plain}");
@@ -3967,7 +3977,7 @@ fn deb_mirror_trace_and_rsync_checks() {
     std::fs::remove_file(&packages).unwrap();
     std::fs::write(&packages, "not the index").unwrap();
     assert!(s.try_pkgpod("sync rs --wait").is_err());
-    let jobs = s.json(&["jobs", "rs"]);
+    let jobs = s.json(&["job", "list", "rs"]);
     assert_eq!(jobs[0]["state"], "failed", "{jobs}");
     let summary = jobs[0]["summary"].as_str().unwrap();
     let said = summary.contains("the index pass ran again 2 time(s)")
@@ -3998,30 +4008,30 @@ fn http_mirror_logs_in_with_its_upstream_secret() {
     ));
     // Without one: the upstream answers 401.
     assert!(s.try_pkgpod("sync mir --wait").is_err());
-    let jobs = s.json(&["jobs", "mir"]);
+    let jobs = s.json(&["job", "list", "mir"]);
     let summary = jobs[0]["summary"].as_str().unwrap();
     assert!(summary.contains("401"), "{summary}");
-    let set = ["repo", "secret", "mir", "set", "basic", "--user", "acme"];
+    let set = ["repo", "secret", "set", "mir", "basic", "--user", "acme"];
     let out = s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme-password");
     let origin = s.url("/").trim_end_matches('/').to_string();
     assert_eq!(
         out.unwrap().trim(),
         format!("mir: basic secret set for {origin}")
     );
-    let rows = s.json(&["repo", "secret", "mir", "list"]);
+    let rows = s.json(&["repo", "secret", "list", "mir"]);
     assert_eq!(rows[0]["used"], true, "{rows}");
     s.pkgpod("sync mir --wait");
     let tree = s.dir.path().join("data/storages/main/trees/mir");
     assert!(
         tree.join("pool/main/h/hello/hello_1.0_amd64.deb").is_file(),
         "{}",
-        s.pkgpod("jobs mir")
+        s.pkgpod("job list mir")
     );
     // Never shown: not in the jobs, their logs, the repository.
     let basic = "YWNtZTphY21lLXBhc3N3b3Jk"; // acme:acme-password
-    let mut shown = s.json(&["jobs", "mir"]).to_string();
-    for j in s.json(&["jobs", "mir"]).as_array().unwrap() {
-        shown.push_str(&s.json(&["job", &j["id"].to_string()]).to_string());
+    let mut shown = s.json(&["job", "list", "mir"]).to_string();
+    for j in s.json(&["job", "list", "mir"]).as_array().unwrap() {
+        shown.push_str(&s.json(&["job", "show", &j["id"].to_string()]).to_string());
     }
     shown.push_str(&s.json(&["repo", "show", "mir"]).to_string());
     for v in ["acme-password", basic] {
@@ -4029,7 +4039,7 @@ fn http_mirror_logs_in_with_its_upstream_secret() {
     }
     // An rsync source has no http(s) origin of its own.
     s.add_repo("rs deb mirror source=rsync://127.0.0.1:9/m/");
-    let set = ["repo", "secret", "rs", "set", "bearer", "--secret-stdin"];
+    let set = ["repo", "secret", "set", "rs", "bearer", "--secret-stdin"];
     let e = s.cli_in(&set, "hello-token-1").unwrap_err();
     assert!(e.contains("no http(s) upstream"), "{e}");
 }
@@ -4100,7 +4110,7 @@ fn versioned_deb_mirror_serves_each_sync() {
         .collect();
     assert_eq!(seqs, [2, 1], "{v}");
     assert_eq!(v[0]["origin"]["kind"], "sync", "{v}");
-    let jobs = s.json(&["jobs", "mir"]);
+    let jobs = s.json(&["job", "list", "mir"]);
     assert_eq!(jobs[1]["report"]["version"], 2, "{jobs}");
     // Its trace, written by each sync: in the tree, in no version.
     let trace = "project/trace/127.0.0.1";
@@ -4135,7 +4145,7 @@ fn versioned_deb_mirror_serves_each_sync() {
         read(&format!("/mir/@{then}/{packages}")),
         (200, first.clone())
     );
-    s.pkgpod("label mir first --version 1");
+    s.pkgpod("label set mir first --version 1");
     assert_eq!(
         read(&format!("/mir/@first/{packages}")),
         (200, first.clone())
@@ -4211,7 +4221,7 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
     let sync = |name: &str| s.pkgpod(&format!("sync {name} --wait"));
     let out = sync("m");
     assert!(out.contains("; version 1"), "{out}");
-    s.pkgpod("label m first");
+    s.pkgpod("label set m first");
     put("iso/b.iso?replace=1", b"three");
     let out = sync("m");
     assert!(out.contains("; version 2"), "{out}");
@@ -4314,8 +4324,8 @@ fn versioned_mirror_backup_and_deep_check_follow_mirrors() {
     ));
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("; version 1"), "{out}");
-    s.pkgpod("label m first");
-    s.pkgpod("label m first --protect");
+    s.pkgpod("label set m first");
+    s.pkgpod("label protect m first");
     s.add_repo("g files group members=m@first,src visibility=public");
     put("b.txt?replace=1", b"three");
     let out = s.pkgpod("sync m --wait");
@@ -4423,13 +4433,13 @@ fn mirror_status_json_after_a_sync() {
     s.add_repo("acme deb mirror source=http://acme.example.org/debian/ dists=stable");
     s.pkgpod("sync mir --wait");
     // The tree is walked as the job has ended.
-    let mut jobs = s.json(&["jobs", "mir"]);
+    let mut jobs = s.json(&["job", "list", "mir"]);
     for _ in 0..100 {
         if jobs[0]["report"]["measure"]["tree_files"].is_u64() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        jobs = s.json(&["jobs", "mir"]);
+        jobs = s.json(&["job", "list", "mir"]);
     }
     let m = &jobs[0]["report"]["measure"];
     let measured = m["seconds"].is_u64()
@@ -4437,7 +4447,7 @@ fn mirror_status_json_after_a_sync() {
         && m["tree_files"].as_u64() > Some(0)
         && m["tree_bytes"].as_u64() > Some(0);
     assert!(measured, "{jobs}");
-    let log = s.json(&["job", &jobs[0]["id"].to_string()])["log"].to_string();
+    let log = s.json(&["job", "show", &jobs[0]["id"].to_string()])["log"].to_string();
     assert!(log.contains("measured: "), "{log}");
 
     let url = s.url("/.well-known/pkgpod/mirrors.json");
@@ -4560,7 +4570,7 @@ fn versioned_deb_mirror_snapshots_line_and_export() {
     }
 
     // Exported: version 1 by its label, and by its number.
-    s.pkgpod("label mir first --version 1");
+    s.pkgpod("label set mir first --version 1");
     for at in ["mir@first", "mir@1"] {
         let tar = s.dir.path().join(format!("{at}.tar"));
         let out = s.cli(&["export", at, "-o", tar.to_str().unwrap()]).unwrap();
@@ -4717,7 +4727,7 @@ fn versioned_files_mirror_over_rsync_pinned_in_a_group() {
     ));
     let out = s.pkgpod("sync m --wait");
     assert!(out.contains("; version 1"), "{out}");
-    s.pkgpod("label m first");
+    s.pkgpod("label set m first");
     write("releases/20261201/hello.img", "two");
     std::fs::remove_file(up.join("releases/current")).unwrap();
     std::os::unix::fs::symlink("20261201", up.join("releases/current")).unwrap();
@@ -4764,17 +4774,17 @@ fn versioned_files_mirror_over_rsync_pinned_in_a_group() {
     for n in ["README", "extra.txt", "releases/"] {
         assert!(top.contains(&format!("href=\"{n}\"")), "{n}: {top}");
     }
-    let e = s.try_pkgpod("unlabel m first").unwrap_err();
+    let e = s.try_pkgpod("label delete m first").unwrap_err();
     let said = "label first of m is pinned by group g: take m@first out of its members first";
     assert!(e.contains(said), "{e}");
     // The label moved: the group follows.
-    s.pkgpod("label m first --version 2 --force");
+    s.pkgpod("label set m first --version 2 --force");
     assert_eq!(
         read("/g/releases/current/hello.img"),
         (200, "two".to_string())
     );
     assert_eq!(read("/g/README"), (200, "readme 2".to_string()));
-    s.pkgpod("label m first --version 1 --force");
+    s.pkgpod("label set m first --version 1 --force");
     // A mirror that keeps none is not pinned.
     s.pkgpod("sync plain --wait");
     let e = s
@@ -4997,8 +5007,9 @@ fn jobs_repo_scan_finds_a_secret_in_a_package_and_changes_nothing() {
     );
     assert!(out.contains("etc/acme/credentials, line 2: AKIA…"), "{out}");
     assert!(!out.contains(&id) && !out.contains(&secret), "{out}");
-    let redact =
-        format!("pkgpod redact acme {deb} --reason 'secret found by repo scan: aws-access-key'");
+    let redact = format!(
+        "pkgpod redaction create acme {deb} --reason 'secret found by repo scan: aws-access-key'"
+    );
     let lines: Vec<&str> = out.lines().collect();
     let at = lines.iter().position(|l| l.ends_with(&redact));
     assert!(at.is_some_and(|i| i + 2 == lines.len()), "{out}");
@@ -5007,8 +5018,8 @@ fn jobs_repo_scan_finds_a_secret_in_a_package_and_changes_nothing() {
         "{out}"
     );
     assert_eq!(versions(), before, "changed nothing");
-    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
-    let j = s.json(&["job", &job.to_string()]);
+    let job = s.json(&["job", "list", "acme"])[0]["id"].as_i64().unwrap();
+    let j = s.json(&["job", "show", &job.to_string()]);
     assert_eq!(j["kind"], "scan", "{j}");
     let found = &j["report"]["findings"][0];
     assert_eq!(found["file"], deb, "{j}");
@@ -5076,12 +5087,12 @@ fn jobs_repo_scan_finds_a_secret_only_an_older_version_has() {
     assert!(!out.contains(&id) && !out.contains(&secret), "{out}");
     let sha = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;
     let why = "secret found by repo scan: aws-access-key";
-    let redact = format!("pkgpod redact acme sha256:{sha} --reason '{why}'");
+    let redact = format!("pkgpod redaction create acme sha256:{sha} --reason '{why}'");
     let lines: Vec<&str> = out.lines().collect();
     let at = lines.iter().position(|l| l.ends_with(&redact));
     assert!(at.is_some_and(|i| i + 2 == lines.len()), "{out}");
-    let job = s.json(&["jobs", "acme"])[0]["id"].as_i64().unwrap();
-    let j = s.json(&["job", &job.to_string()]);
+    let job = s.json(&["job", "list", "acme"])[0]["id"].as_i64().unwrap();
+    let j = s.json(&["job", "show", &job.to_string()]);
     let found = &j["report"]["findings"][0];
     assert_eq!(found["file"], format!("sha256:{sha}"), "{j}");
     assert_eq!(
@@ -5090,7 +5101,8 @@ fn jobs_repo_scan_finds_a_secret_only_an_older_version_has() {
         "{j}"
     );
     let file = format!("sha256:{sha}");
-    s.cli(&["redact", "acme", &file, "--reason", why]).unwrap();
+    s.cli(&["redaction", "create", "acme", &file, "--reason", why])
+        .unwrap();
     assert_eq!(get(&s.url(&old), None).0, 410);
 }
 

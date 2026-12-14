@@ -51,7 +51,7 @@ In the console: **New repository**, then **Cargo**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create crates -f cargo -s urls=https://pkg.example.org/crates/
+pkgpod repo create crates --format cargo -s urls=https://pkg.example.org/crates/
 pkgpod token create ci --repos crates --write      # for publishing
 pkgpod token create build --repos crates           # read only, for builds
 ```
@@ -182,7 +182,7 @@ only`), and `cargo search` fails, as a proxy has no search.
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own crates' names. It wins over `include`. Both read `-` and `_` as one, and upper case as lower. |
 
 ```sh
-pkgpod repo create crates-public -f cargo -k proxy -s urls=https://pkg.example.org/crates-public/
+pkgpod repo create crates-public --format cargo -k proxy -s urls=https://pkg.example.org/crates-public/
 ```
 
 ```toml
@@ -203,9 +203,9 @@ tab in the console, or `pkgpod cache`, lists what it keeps, and pins,
 unpins, evicts or fetches ahead of time:
 
 ```sh
-pkgpod cache crates-public list index/
-pkgpod cache crates-public pin api/v1/crates/<crate>/<version>/download
-pkgpod cache crates-public prefetch index/<prefix>/<crate>
+pkgpod cache list crates-public index/
+pkgpod cache pin crates-public api/v1/crates/<crate>/<version>/download
+pkgpod cache prefetch crates-public index/<prefix>/<crate>
 ```
 
 ## Groups
@@ -234,7 +234,7 @@ its first 100 are on no page of the group's.
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
-pkgpod repo create crates-all -f cargo -k group -s members=crates,crates-public \
+pkgpod repo create crates-all --format cargo -k group -s members=crates,crates-public \
   -s urls=https://pkg.example.org/crates-all/
 pkgpod token create build --repos crates-all
 ```
@@ -267,7 +267,7 @@ publish --registry crates`), not to the group, which refuses it (405,
 
 ```sh
 # The repository and a token that may publish.
-pkgpod repo create crates -f cargo -s urls=https://pkg.example.org/crates/
+pkgpod repo create crates --format cargo -s urls=https://pkg.example.org/crates/
 export CARGO_REGISTRIES_CRATES_TOKEN=$(pkgpod token create ci --repos crates --write)
 mkdir -p .cargo
 cat > .cargo/config.toml <<'EOF'
@@ -280,7 +280,7 @@ EOF
 
 # Publish 0.1.0 (publish = ["crates"] in Cargo.toml), label it, then 0.2.0.
 cargo publish --registry crates
-pkgpod label crates release-1
+pkgpod label set crates release-1
 cargo publish --registry crates        # after bumping the version
 
 # A broken release yanked: new lockfiles take 0.1.0.

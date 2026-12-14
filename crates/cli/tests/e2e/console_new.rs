@@ -557,7 +557,7 @@ fn console_new_search_rows_by_name_with_filters() {
     // A member read at a label: what it has there, in the group alone,
     // not what it has now; to who reads the member too, the group only
     // where the label has the name.
-    s.pkgpod("label vault stable");
+    s.pkgpod("label set vault stable");
     npm_publish(&s, &wi, "vault", "zeta-later", "1.0.0");
     s.add_repo("pinned-all npm group members=vault@stable");
     s.add_user("pr", &[("pinned-all", "read")]);

@@ -60,7 +60,7 @@ fn cli_from_the_server() {
     // nothing a cache keeps for others.
     cli_ok(
         &s,
-        "settings --console-url https://pkg.example.org/ --ci-action team/pkgpod@v1",
+        "settings set --console-url https://pkg.example.org/ --ci-action team/pkgpod@v1",
     );
     let r = reqwest::blocking::Client::new()
         .get(at("/cli/install.sh"))
@@ -72,7 +72,7 @@ fn cli_from_the_server() {
     let curl = "curl -fsSL \"https://pkg.example.org/cli/pkgpod\"";
     assert!(sh.contains(curl) && !sh.contains("evil"), "{sh}");
     let settings = |action: &str| {
-        let st = cli_ok(&s, "settings");
+        let st = cli_ok(&s, "settings show");
         let url = st.contains("console_url = https://pkg.example.org");
         assert!(url && st.contains(&format!("ci_action = {action}")), "{st}");
     };
@@ -82,9 +82,12 @@ fn cli_from_the_server() {
         "--console-url https://x/path",
         "--ci-action no-ref",
     ] {
-        cli_fails(&s, &format!("settings {bad}"));
+        cli_fails(&s, &format!("settings set {bad}"));
     }
-    assert!(s.cli(&["settings", "--ci-action", "a b/c@d"]).is_err());
+    assert!(
+        s.cli(&["settings", "set", "--ci-action", "a b/c@d"])
+            .is_err()
+    );
     // In the console: the address with the listener, the action beside
     // the example; saving one leaves the other.
     let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
@@ -95,7 +98,7 @@ fn cli_from_the_server() {
     let shown = serving.contains(r#"id="console-address""#)
         && serving.contains(r#"value="https://pkg.example.org""#);
     assert!(shown, "{serving}");
-    s.cli(&["settings", "--console-url", ""]).unwrap();
+    s.cli(&["settings", "set", "--console-url", ""]).unwrap();
     let sh = get(&at("/cli/install.sh"), None).1;
     assert!(sh.contains(&at("/cli/pkgpod")), "{sh}");
 }
@@ -146,7 +149,7 @@ fn fake_server(
 #[test]
 fn cli_says_why_an_upload_or_call_failed() {
     let s = Server::start();
-    cli_ok(&s, "repo create r -f files -s visibility=public");
+    cli_ok(&s, "repo create r --format files -s visibility=public");
     let (f, g) = (s.dir.path().join("a.bin"), s.dir.path().join("b.bin"));
     std::fs::write(&f, vec![1u8; 8 << 20]).unwrap();
     std::fs::write(&g, vec![2u8; 8 << 20]).unwrap();
@@ -326,7 +329,7 @@ fn cli_commands_in_scripts() {
     let mut ch = s
         .cmd()
         .env("PKGPOD_TOKEN", &follow)
-        .args(["logs", "-f"])
+        .args(["job", "log", "-f"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -366,8 +369,8 @@ fn cli_commands_in_scripts() {
 #[test]
 fn cli_tables_and_help() {
     let s = Server::start();
-    cli_ok(&s, "repo create r -f files");
-    cli_ok(&s, "team add t");
+    cli_ok(&s, "repo create r --format files");
+    cli_ok(&s, "team create t");
     s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
         .unwrap();
     let first = |line: &str| cli_ok(&s, line).lines().next().unwrap_or("").to_string();
@@ -377,7 +380,7 @@ fn cli_tables_and_help() {
     let head = first("storage list");
     let words: Vec<&str> = head.split_whitespace().collect();
     assert_eq!(words, ["NAME", "PATH", "USED", "FREE", "DISK", "STATE"]);
-    let jobs = first("jobs");
+    let jobs = first("job list");
     assert!(jobs.starts_with("JOB  KIND  REPO"), "{jobs}");
     // Each format's lists line up on its own names; no empty
     // operations list.
@@ -410,4 +413,34 @@ fn cli_tables_and_help() {
     assert!(help.contains("pkgpod repo formats"), "{help}");
     let help = cli_ok(&s, "status --help");
     assert!(help.contains("Server:") && help.contains("--url"), "{help}");
+}
+
+/// `--expires` takes a duration wherever a lifetime is given: 90m, 12h,
+/// 30d, a number alone being days. Where the server counts in days
+/// (user tokens), a part of a day is refused before anything is sent;
+/// the old `--expires-days` is gone.
+#[test]
+fn cli_expires_takes_a_duration() {
+    let s = Server::start();
+    cli_ok(&s, "repo create docs --format files");
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let lasts = |v: &Value| v["info"]["expires"].as_i64().unwrap() - now();
+    for (given, secs) in [("12h", 12 * 3600), ("90m", 5400), ("2", 2 * 86400)] {
+        let name = format!("ci-{given}");
+        let v = s.json(&["repo", "token", "create", "docs", &name, "--expires", given]);
+        assert!((lasts(&v) - secs).abs() < 120, "{given}: {v}");
+    }
+    let v = s.json(&["token", "create", "nightly", "--expires", "30d"]);
+    assert!((lasts(&v) - 30 * 86400).abs() < 120, "{v}");
+    let (code, e) = s.unparsed("token create nightly --expires 12h");
+    assert_eq!(code, 2, "{e}");
+    assert!(e.contains("whole days"), "{e}");
+    let (code, e) = s.unparsed("token create nightly --expires-days 30");
+    assert_eq!(code, 2, "{e}");
+    assert!(e.contains("'--expires-days'"), "{e}");
 }

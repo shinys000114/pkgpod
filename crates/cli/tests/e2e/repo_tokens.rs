@@ -18,9 +18,15 @@ use crate::common::*;
 fn a_repo_token_reads_its_repository_alone() {
     let s = Server::start();
     add_users(&s, &["dev"]);
-    cli_ok(&s, "repo create docs -f files");
-    cli_ok(&s, "repo create inner -f files -s visibility=internal");
-    cli_ok(&s, "repo create all -f files -k group -s members=docs");
+    cli_ok(&s, "repo create docs --format files");
+    cli_ok(
+        &s,
+        "repo create inner --format files -s visibility=internal",
+    );
+    cli_ok(
+        &s,
+        "repo create all --format files -k group -s members=docs",
+    );
     for r in ["docs", "inner"] {
         upload_text(&s, r, "a.txt", "hello");
     }
@@ -125,11 +131,11 @@ fn a_repo_token_reads_its_repository_alone() {
     let never = v["token"].as_str().unwrap().to_string();
 
     // Revoked: refused; by its id, in its repository only.
-    let e = cli_fails(&s, &format!("repo token revoke inner {id}"));
+    let e = cli_fails(&s, &format!("repo token delete inner {id}"));
     assert!(e.contains(&format!("inner has no token {id}")), "{e}");
-    let out = cli_ok(&s, &format!("repo token revoke docs {id}"));
+    let out = cli_ok(&s, &format!("repo token delete docs {id}"));
     assert!(
-        out.contains(&format!("token {id} of docs revoked")),
+        out.contains(&format!("token {id} of docs deleted")),
         "{out}"
     );
     assert_eq!(token("/docs/a.txt").status, 401);
@@ -146,7 +152,7 @@ fn a_repo_token_reads_its_repository_alone() {
     );
     // Gone with its repository, not read by one made again.
     cli_ok(&s, "repo delete docs -y");
-    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "repo create docs --format files");
     upload_text(&s, "docs", "a.txt", "hello");
     let r = send_as(Method::GET, &s.url("/docs/a.txt"), Who::Basic(&never), "");
     assert_eq!(r.status, 401);

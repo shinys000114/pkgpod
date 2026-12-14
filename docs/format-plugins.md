@@ -504,7 +504,7 @@ in its own crate (`src/rules.rs`), registered in its row with
   format's proxy names formats in (a test holds it to `proxy()`), and
   give `proxy_upstream()`. OCI does its groups and proxies in its format
   crate, `crates/formats/oci/src/protocol/group.rs` and `proxy.rs`.
-- Pins: `pkgpod cache <proxy> pin` (and `unpin`) pins the files kept
+- Pins: `pkgpod cache pin <proxy>` (and `unpin`) pins the files kept
   at the paths named, and the files of the same package and version
   (the `name` and `version` of the row at a path, as `classify` gave
   them); a document is not pinned.

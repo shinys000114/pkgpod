@@ -105,7 +105,11 @@ fn group_of_go_proxies() {
     let s = Server::start();
     repos(
         &s,
-        &["g1 -f go", "g2 -f go", "gg -f go -k group -s members=g1,g2"],
+        &[
+            "g1 --format go",
+            "g2 --format go",
+            "gg --format go -k group -s members=g1,g2",
+        ],
     );
     let w = token(&s, "w", "g1,g2", true);
     let src = s.dir.path().join("src");
@@ -154,7 +158,7 @@ fn go_proxy_cache() {
         return;
     }
     let mut up = Server::start();
-    let ut = repo_token(&up, "mods -f go -s visibility=public");
+    let ut = repo_token(&up, "mods --format go -s visibility=public");
     let src = up.dir.path().join("src");
     let upload = |s: &Server, repo: &str, tok: &str, m: &str, v: &str, body: &str| {
         let zip = go_module_zip(&src.join(repo), m, v, body);
@@ -177,10 +181,10 @@ fn go_proxy_cache() {
     let s = Server::start();
     let upstream = format!("http://127.0.0.1:{}/mods/", up.serve_port);
     let spec = format!(
-        "gp -f go -k proxy -s upstream={upstream} -s visibility=public -s exclude=example.com/internal/*"
+        "gp --format go -k proxy -s upstream={upstream} -s visibility=public -s exclude=example.com/internal/*"
     );
     repo(&s, &spec);
-    let np: Vec<&str> = "repo create np -f deb -k proxy -s upstream=http://x/"
+    let np: Vec<&str> = "repo create np --format deb -k proxy -s upstream=http://x/"
         .split(' ')
         .collect();
     let e = s.cli(&np).unwrap_err();
@@ -199,7 +203,7 @@ fn go_proxy_cache() {
     assert_eq!(list(), "example.com/greet v1.0.0");
     let d = s.json(&["downloads", "gp"]);
     assert_eq!(d["packages"][0]["name"], "example.com/greet", "{d}");
-    let cache = s.json(&["cache", "gp"]);
+    let cache = s.json(&["cache", "list", "gp"]);
     let rows = cache["rows"].as_array().unwrap();
     let paths: Vec<&str> = rows.iter().map(|r| r["path"].as_str().unwrap()).collect();
     for p in [
@@ -217,7 +221,7 @@ fn go_proxy_cache() {
     // An excluded name is not asked for upstream.
     let st = get(&s.url("/gp/example.com/internal/tool/@v/list"), None).0;
     assert_eq!(st, 404);
-    let kept = s.json(&["cache", "gp", "list", "example.com/internal"]);
+    let kept = s.json(&["cache", "list", "gp", "example.com/internal"]);
     assert!(!kept.to_string().contains("internal"), "{kept}");
     // Pinned, and the size limit: the least recently used unpinned go.
     succeeded(at(&["mod", "download", "example.com/big@v1.0.0"]));
@@ -226,17 +230,17 @@ fn go_proxy_cache() {
         "example.com/greet/@v/v1.0.0.zip",
     ];
     let out = s
-        .cli(&[&["cache", "gp", "pin"][..], &zips].concat())
+        .cli(&[&["cache", "pin", "gp"][..], &zips].concat())
         .unwrap();
     let with = "the zips with their .info and .mod";
     assert!(out.contains("6 changed"), "{with}: {out}");
     // go reads the latest version's go.mod for retractions: kept too.
     let info = "example.com/greet/@v/v1.1.0.info";
-    s.cli(&["cache", "gp", "pin", info]).unwrap();
+    s.cli(&["cache", "pin", "gp", info]).unwrap();
     s.cli(&["repo", "set", "gp", "max_mib=1"]).unwrap();
     let (ok, out) = at(&["mod", "download", "example.com/big2@v1.0.0"]);
     assert!(ok, "{out}");
-    let cache = s.json(&["cache", "gp"]).to_string();
+    let cache = s.json(&["cache", "list", "gp"]).to_string();
     assert!(cache.contains("example.com/big/@v/v1.0.0.zip"), "{cache}");
     assert!(!cache.contains("example.com/big2/@v/v1.0.0.zip"), "{cache}");
     s.cli(&["repo", "set", "gp", "max_mib=0"]).unwrap();
@@ -257,24 +261,24 @@ fn go_proxy_cache() {
     let greet = listed(&home2, &app2, &reg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.0.0 v1.1.0");
     // Evicted: gone until the upstream is back.
-    let evict = ["cache", "gp", "evict", "example.com/greet/@v/v1.0.0.zip"];
+    let evict = ["cache", "evict", "gp", "example.com/greet/@v/v1.0.0.zip"];
     let out = s.cli(&evict).unwrap();
     assert!(out.contains("1 changed"), "{out}");
     let zip = s.url("/gp/example.com/greet/@v/v1.0.0.zip");
     assert_eq!(get(&zip, None).0, 502);
     up.restart();
     assert_eq!(get(&zip, None).0, 200);
-    let prefetch = ["cache", "gp", "prefetch", "example.com/greet/@v/v1.1.0.zip"];
+    let prefetch = ["cache", "prefetch", "gp", "example.com/greet/@v/v1.1.0.zip"];
     let out = s.cli(&prefetch).unwrap();
     assert!(out.contains("cached"), "{out}");
     // In a group after a hosted repository: its own module wins; the
     // others come through the proxy. The proxy fetched it first: it is
     // claimed before its first upload (protect_names).
-    let ot = repo_token(&s, "own -f go -s visibility=public");
-    s.cli(&["names", "claim", "own", "example.com/greet"])
+    let ot = repo_token(&s, "own --format go -s visibility=public");
+    s.cli(&["name", "claim", "own", "example.com/greet"])
         .unwrap();
     upload(&s, "own", &ot, "example.com/greet", "v1.9.0", "ours");
-    let spec = "all -f go -k group -s members=own,gp -s visibility=public";
+    let spec = "all --format go -k group -s members=own,gp -s visibility=public";
     repo(&s, spec);
     let (home3, app3) = go_env(s.dir.path(), "h3");
     let greg = s.url("/all/");
@@ -321,7 +325,7 @@ fn go_modules_through_the_proxy() {
     let home = s.dir.path().join("gohome");
     std::fs::create_dir_all(&home).unwrap();
     let tls = tls_listener(&mut s, &home, "127.0.0.1");
-    let tok = repo_token(&s, "gomods -f go");
+    let tok = repo_token(&s, "gomods --format go");
     let src = s.dir.path().join("gosrc");
     let upload = |m: &str, v: &str, body: &str| {
         put_as(&s, "/gomods/upload", &tok, go_module_zip(&src, m, v, body))
@@ -332,7 +336,7 @@ fn go_modules_through_the_proxy() {
     ] {
         answered(201, upload(m, v, &format!("{m} {v}")));
     }
-    s.cli(&["label", "gomods", "first"]).unwrap();
+    s.cli(&["label", "set", "gomods", "first"]).unwrap();
     answered(201, upload("example.com/greet", "v1.1.0", "greet v1.1.0"));
     // A version is published once.
     answered(409, upload("example.com/greet", "v1.0.0", "changed"));
@@ -417,14 +421,16 @@ fn go_group_answers_404_in_and_above_a_hosted_module_and_403_to_kept_ones() {
         ("/example.com/hello/@v/list".into(), b"v1.0.0\n".to_vec()),
         ("/example.com/acme/to/@v/list".into(), b"v0.1.0\n".to_vec()),
     ]);
-    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    let up = format!(
+        "gp --format go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    );
     repos(
         &s,
         &[
-            "gh -f go -s visibility=public",
-            "gold -f go -s visibility=public",
+            "gh --format go -s visibility=public",
+            "gold --format go -s visibility=public",
             &up,
-            "gg -f go -k group -s members=gh,gold,gp -s visibility=public -s reserve=example.com/corp/* -s block=example.com/evil,example.com/acme/tool/bad,example.com/corp -s release=example.com/corp/kit",
+            "gg --format go -k group -s members=gh,gold,gp -s visibility=public -s reserve=example.com/corp/* -s block=example.com/evil,example.com/acme/tool/bad,example.com/corp -s release=example.com/corp/kit",
         ],
     );
     let w = token(&s, "w", "gh,gold", true);
@@ -536,13 +542,15 @@ fn go_group_gets_a_package_inside_a_hosted_module_with_go() {
     }
     let s = Server::start();
     let (port, log) = stub_upstream_log(Vec::new());
-    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    let up = format!(
+        "gp --format go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    );
     repos(
         &s,
         &[
-            "gh -f go -s visibility=public",
+            "gh --format go -s visibility=public",
             &up,
-            "gg -f go -k group -s members=gh,gp -s visibility=public",
+            "gg --format go -k group -s members=gh,gp -s visibility=public",
         ],
     );
     let w = token(&s, "w", "gh", true);
@@ -593,14 +601,16 @@ fn go_group_answers_404_above_a_hosted_module_and_asks_no_proxy() {
         ),
         ("/example.com/acme/tool/@latest".into(), b"{}".to_vec()),
     ]);
-    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    let up = format!(
+        "gp --format go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    );
     repos(
         &s,
         &[
-            "gh -f go -s visibility=public",
-            "gh2 -f go -s visibility=public",
+            "gh --format go -s visibility=public",
+            "gh2 --format go -s visibility=public",
             &up,
-            "gg -f go -k group -s members=gh,gp -s visibility=public",
+            "gg --format go -k group -s members=gh,gp -s visibility=public",
         ],
     );
     let w = token(&s, "w", "gh,gh2", true);
@@ -645,7 +655,7 @@ fn go_module_zip64_upload() {
         return;
     }
     let s = Server::start();
-    repo(&s, "gz -f go -s visibility=public");
+    repo(&s, "gz --format go -s visibility=public");
     let w = token(&s, "w", "gz", true);
     let dir = s.dir.path().join("z64");
     let top = dir.join("example.com/acme/big@v1.0.0");

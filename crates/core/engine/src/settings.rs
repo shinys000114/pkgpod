@@ -349,7 +349,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         ));
         v.push(Field::list(
             "hooks_before",
-            "Server hooks (pkgpod hooks list) that check each upload before it is published, all at once; the heaviest verdict holds.",
+            "Server hooks (pkgpod hook list) that check each upload before it is published, all at once; the heaviest verdict holds.",
         ));
         v.push(Field::choice(
             "hooks_on_failure",
@@ -443,7 +443,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         v.push(Field::bool(
             "protect_names",
             true,
-            "Names published here are not fetched by proxies of the same format (unless a proxy's include names one exactly), and a first upload of a name a proxy of the same format already saw upstream is refused until it is claimed (pkgpod names claim).",
+            "Names published here are not fetched by proxies of the same format (unless a proxy's include names one exactly), and a first upload of a name a proxy of the same format already saw upstream is refused until it is claimed (pkgpod name claim).",
         ));
         v.push(Field::json(
             "publish_rules",
@@ -484,7 +484,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
     if kind == crate::Kind::Hosted {
         v.push(Field::list(
             "hooks_after",
-            "Hooks of the server's (pkgpod hooks list) told of each new version once it is published, tried again when they fail; what each notes is kept with the version.",
+            "Hooks of the server's (pkgpod hook list) told of each new version once it is published, tried again when they fail; what each notes is kept with the version.",
         ));
     }
     // Lane d (P10b): a quota, which server admins set.

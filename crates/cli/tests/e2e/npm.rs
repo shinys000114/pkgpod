@@ -105,7 +105,7 @@ fn put_packument(s: &Server, path: &str, who: As, name: &str, version: &str) -> 
 #[test]
 fn npm_error_bodies_name_no_path() {
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     let publish = |v: &str| {
         let (st, out) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", v);
         (st, serde_json::from_str::<Value>(&out).unwrap())
@@ -157,9 +157,9 @@ fn group_of_npm_registries() {
         return;
     }
     let s = Server::start();
-    repo(&s, "js1 -f npm");
-    repo(&s, "js2 -f npm");
-    repo(&s, "jsg -f npm -k group -s members=js1,js2");
+    repo(&s, "js1 --format npm");
+    repo(&s, "js2 --format npm");
+    repo(&s, "jsg --format npm -k group -s members=js1,js2");
     let w = token(&s, "w", "js1,js2", true);
     let (dir, port) = (s.dir.path(), s.serve_port);
     for (r, n, v) in [
@@ -219,12 +219,12 @@ fn npm_audit_is_a_query_not_a_stale_rev_write() {
     repos(
         &s,
         &[
-            "na -f npm -s visibility=public",
-            "nsec -f npm -s visibility=private",
-            &format!("np -f npm -k proxy -s {up} -s visibility=public"),
-            "ng -f npm -k group -s members=na -s visibility=public",
-            &format!("nps -f npm -k proxy -s {up} -s visibility=private"),
-            "ngs -f npm -k group -s members=nsec -s visibility=private",
+            "na --format npm -s visibility=public",
+            "nsec --format npm -s visibility=private",
+            &format!("np --format npm -k proxy -s {up} -s visibility=public"),
+            "ng --format npm -k group -s members=na -s visibility=public",
+            &format!("nps --format npm -k proxy -s {up} -s visibility=private"),
+            "ngs --format npm -k group -s members=nsec -s visibility=private",
         ],
     );
     let c = reqwest::blocking::Client::new();
@@ -286,16 +286,18 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
     let s = Server::start();
     let (port, log) = stub_upstream_log(vec![]);
     let (up, down) = (port, dead_port());
-    let w = repo_token(&s, "nh -f npm -s visibility=public");
+    let w = repo_token(&s, "nh --format npm -s visibility=public");
     repos(
         &s,
         &[
-            &format!("nup -f npm -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"),
             &format!(
-                "ndown -f npm -k proxy -s upstream=http://127.0.0.1:{down}/ -s visibility=public"
+                "nup --format npm -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
             ),
-            "ng -f npm -k group -s members=nh,nup -s visibility=public",
-            "ngd -f npm -k group -s members=nh,ndown -s visibility=public",
+            &format!(
+                "ndown --format npm -k proxy -s upstream=http://127.0.0.1:{down}/ -s visibility=public"
+            ),
+            "ng --format npm -k group -s members=nh,nup -s visibility=public",
+            "ngd --format npm -k group -s members=nh,ndown -s visibility=public",
         ],
     );
     let said = put_packument(&s, "/nh/@team%2flib", As::Token(&w), "@team/lib", "1.0.0");
@@ -339,10 +341,10 @@ fn npm_refused_bodies_are_read_off() {
     repos(
         &s,
         &[
-            &format!("np -f npm -k proxy -s {up} -s visibility=public"),
-            "ng -f npm -k group -s members=np -s visibility=public",
-            "na -f npm -s visibility=public",
-            "nga -f npm -k group -s members=na -s visibility=public",
+            &format!("np --format npm -k proxy -s {up} -s visibility=public"),
+            "ng --format npm -k group -s members=np -s visibility=public",
+            "na --format npm -s visibility=public",
+            "nga --format npm -k group -s members=na -s visibility=public",
         ],
     );
     let t = token(&s, "t", "ng,np", false);
@@ -461,14 +463,14 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
     repos(
         &s,
         &[
-            &format!("np -f npm -k proxy -s {up} -s visibility=public"),
-            &format!("npp -f npm -k proxy -s {up} -s visibility=private"),
-            &format!("fp -f files -k proxy -s {up} -s visibility=private"),
-            "nh -f npm -s visibility=public",
-            "nhp -f npm -s visibility=private",
-            "ng -f npm -k group -s members=nh,np -s visibility=public",
-            "ngp -f npm -k group -s members=nh,np -s visibility=private",
-            "fg -f files -k group -s members=fp -s visibility=private",
+            &format!("np --format npm -k proxy -s {up} -s visibility=public"),
+            &format!("npp --format npm -k proxy -s {up} -s visibility=private"),
+            &format!("fp --format files -k proxy -s {up} -s visibility=private"),
+            "nh --format npm -s visibility=public",
+            "nhp --format npm -s visibility=private",
+            "ng --format npm -k group -s members=nh,np -s visibility=public",
+            "ngp --format npm -k group -s members=nh,np -s visibility=private",
+            "fg --format files -k group -s members=fp -s visibility=private",
         ],
     );
     // One who may read another repository alone.
@@ -631,12 +633,15 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
         ("/hidden-pkg".into(), doc("hidden-pkg")),
     ]);
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=hidden*");
-    let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
+    let spec = format!("np --format npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
     // It leaves its names to proxies (protect_names off): the proxy's
     // hello is the upstream's.
-    let w = repo_token(&s, "nh -f npm -s visibility=public -s protect_names=false");
-    let spec = "ng -f npm -k group -s members=nh,np -s visibility=public";
+    let w = repo_token(
+        &s,
+        "nh --format npm -s visibility=public -s protect_names=false",
+    );
+    let spec = "ng --format npm -k group -s members=nh,np -s visibility=public";
     repo(&s, spec);
     // The hosted registry's hello, of tags of its own.
     let (st, out) = put_packument(&s, "/nh/hello", As::Token(&w), "hello", "2.0.0");
@@ -718,9 +723,12 @@ fn npm_proxy_packument_is_revalidated_by_its_etag() {
     });
     let (port, log) = stub_upstream_log(vec![("/hello".into(), doc.to_string().into_bytes())]);
     let up = format!("upstream=http://127.0.0.1:{port}/");
-    let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
+    let spec = format!("np --format npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
-    repo(&s, "ng -f npm -k group -s members=np -s visibility=public");
+    repo(
+        &s,
+        "ng --format npm -k group -s members=np -s visibility=public",
+    );
     let c = reqwest::blocking::Client::new();
     // Status, (content-type, cache-control, etag, content-length), body.
     let ask = |head: bool, p: &str, inm: Option<&str>| {
@@ -791,7 +799,7 @@ fn npm_proxy_cache() {
         return;
     }
     let up = Server::start();
-    let ut = repo_token(&up, "js -f npm -s visibility=public");
+    let ut = repo_token(&up, "js --format npm -s visibility=public");
     let pubhome = npm_home(up.dir.path(), "pub", &up.url("/js/"), Some(&ut));
     for (n, v) in [("hello-pkg", "1.0.0"), ("@team/lib", "1.0.0")] {
         let d = npm_package(&up.dir.path().join("src"), n, v);
@@ -799,7 +807,7 @@ fn npm_proxy_cache() {
     }
     let s = Server::start();
     let upstream = format!("upstream={} -s exclude=@acme/*", up.url("/js/"));
-    let spec = format!("np -f npm -k proxy -s {upstream} -s visibility=public");
+    let spec = format!("np --format npm -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);
     let client = |name: &str| {
         let home = npm_home(s.dir.path(), name, &s.url("/np/"), None);
@@ -828,7 +836,11 @@ fn npm_proxy_cache() {
     ));
     // An excluded name is not asked for.
     assert_eq!(get(&s.url("/np/@acme%2fsecret"), None).0, 404);
-    assert!(!s.json(&["cache", "np"]).to_string().contains("acme"));
+    assert!(
+        !s.json(&["cache", "list", "np"])
+            .to_string()
+            .contains("acme")
+    );
     // A tarball whose integrity is not the document's.
     let integrity = format!("sha512-{}==", "A".repeat(86));
     let (sport, _) = stub_upstream_at(|sport| {
@@ -845,10 +857,10 @@ fn npm_proxy_cache() {
         ]
     });
     let up = format!("upstream=http://127.0.0.1:{sport}/r/");
-    let spec = format!("bp -f npm -k proxy -s {up} -s visibility=public");
+    let spec = format!("bp --format npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
     assert_eq!(get(&s.url("/bp/bad/-/bad-1.0.0.tgz"), None).0, 502);
-    let cache = s.json(&["cache", "bp"]).to_string();
+    let cache = s.json(&["cache", "list", "bp"]).to_string();
     assert!(!cache.contains("bad-1.0.0.tgz"), "{cache}");
 }
 
@@ -858,7 +870,7 @@ fn npm_publish_and_install() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     let port = s.serve_port;
     let reg = s.url("/js/");
     let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
@@ -866,7 +878,7 @@ fn npm_publish_and_install() {
     for (n, v) in [("hello-pkg", "1.0.0"), ("@team/lib", "1.0.0")] {
         succeeded(npm(&home, &npm_package(&src, n, v), &["publish"]));
     }
-    s.cli(&["label", "js", "first"]).unwrap();
+    s.cli(&["label", "set", "js", "first"]).unwrap();
     // A version is published once; another goes to beta, latest stays.
     let d = npm_package(&src, "hello-pkg", "1.0.0");
     std::fs::write(d.join("index.js"), "module.exports = 'changed';\n").unwrap();
@@ -963,7 +975,7 @@ fn npm_publish_and_install() {
     assert!(!npm(&rohome, &d, &["publish"]).0);
 
     // A public repository: anonymous installs, audit on.
-    let pt = repo_token(&s, "pubjs -f npm -s visibility=public");
+    let pt = repo_token(&s, "pubjs --format npm -s visibility=public");
     let preg = s.url("/pubjs/");
     let phome = npm_home(s.dir.path(), "phome", &preg, Some(&pt));
     let d = npm_package(&s.dir.path().join("pubsrc"), "open-pkg", "1.0.0");
@@ -976,7 +988,7 @@ fn npm_publish_and_install() {
 
     // A repository with an address: tarball URLs at that host, with the
     // port asked.
-    let spec = "rjs -f npm -s visibility=public -s urls=http://npm.test/";
+    let spec = "rjs --format npm -s visibility=public -s urls=http://npm.test/";
     let rt = repo_token(&s, spec);
     let tgz = b"not really a tarball".to_vec();
     let (sha1, integrity) = npm_hashes(&tgz);
@@ -1061,7 +1073,7 @@ fn npm_deprecate_and_unpublish_with_npm() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     let reg = s.url("/js/");
     let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
     let src = s.dir.path().join("npmsrc");
@@ -1122,7 +1134,7 @@ fn npm_deprecate_and_unpublish_with_npm() {
 #[test]
 fn npm_stale_rev_is_told_only_to_a_writer() {
     let s = Server::start();
-    let w = repo_token(&s, "js -f npm -s visibility=public");
+    let w = repo_token(&s, "js --format npm -s visibility=public");
     user(&s, "dev");
     let r = token(&s, "r", "js", false);
     let said = put_packument(&s, "/js/hello", As::Token(&w), "hello", "1.0.0");
@@ -1179,7 +1191,7 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
 #[test]
 fn npm_disk_guard_lets_unpublish_on() {
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     for v in ["1.0.0", "1.1.0"] {
         answered(
             201,
@@ -1221,7 +1233,7 @@ fn npm_disk_guard_lets_unpublish_on() {
 #[test]
 fn npm_dist_tag_audit_rows_name_the_change() {
     let s = Server::start();
-    repo(&s, "js -f npm -s visibility=public");
+    repo(&s, "js --format npm -s visibility=public");
     user(&s, "dev");
     s.cli(&["grant", "set", "js", "user:dev", "write"]).unwrap();
     let r = token(&s, "r", "js", false);
@@ -1309,7 +1321,7 @@ fn npm_publish_held_for_review() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     crate::held::hold_uploads(&s, "js");
     let reg = s.url("/js/");
     let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
@@ -1362,7 +1374,7 @@ fn npm_publish_held_for_review() {
 #[test]
 fn npm_publish_rejected_by_checks_is_forbidden_in_their_words() {
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     assert_eq!(
         put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.0.0").0,
         201
@@ -1372,7 +1384,7 @@ fn npm_publish_rejected_by_checks_is_forbidden_in_their_words() {
         "echo run >> {}; echo '{{\"result\":\"reject\",\"message\":\"r looked\"}}'",
         runs.display()
     );
-    s.cli(&["hooks", "add", "r", "--command", "/bin/sh", "-c", &say])
+    s.cli(&["hook", "create", "r", "--command", "/bin/sh", "-c", &say])
         .unwrap();
     s.cli(&["repo", "set", "js", "hooks_before=r"]).unwrap();
     let (st, body) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.1.0");
@@ -1403,7 +1415,7 @@ fn npm_publish_rejected_by_checks_is_forbidden_in_their_words() {
 #[test]
 fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     let d = s.dir.path().join("hook");
     std::fs::create_dir_all(&d).unwrap();
     let (beta, one) = (d.join("beta"), d.join("one"));
@@ -1415,7 +1427,7 @@ fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
         b = beta.display(),
         o = one.display()
     );
-    s.cli(&["hooks", "add", "w", "--command", "/bin/sh", "-c", &script])
+    s.cli(&["hook", "create", "w", "--command", "/bin/sh", "-c", &script])
         .unwrap();
     s.cli(&["repo", "set", "js", "hooks_before=w"]).unwrap();
     let put = |url: String, tok: String, version: &str, tag: &str| {
@@ -1479,7 +1491,7 @@ fn npm_first_publish_tagged_beta_leaves_a_latest_set_meanwhile() {
 #[test]
 fn npm_held_first_publish_tagged_beta_says_the_tags_it_has() {
     let s = Server::start();
-    let tok = repo_token(&s, "js -f npm");
+    let tok = repo_token(&s, "js --format npm");
     let put = |name: &str, version: &str, tag: &str| {
         let tgz = format!("{name} {version}").into_bytes();
         let file = format!("{name}-{version}.tgz");

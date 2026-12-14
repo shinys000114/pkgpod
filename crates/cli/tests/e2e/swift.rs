@@ -46,7 +46,7 @@ fn swift_registry_with_swiftpm() {
     std::fs::create_dir_all(&work).unwrap();
     // https, as SwiftPM wants: a listener with a certificate for 127.0.0.1.
     let port = tls_listener(&mut s, &work, "127.0.0.1");
-    let tok = repo_token(&s, "sw -f swift");
+    let tok = repo_token(&s, "sw --format swift");
     let url = format!("https://127.0.0.1:{port}/sw/");
     // In the container as root (the CA into its store), /work read-only:
     // the registry set, logged in, unsigned packages allowed.
@@ -113,7 +113,7 @@ fn swift_registry_with_swiftpm() {
     };
     let (ok, out) = publish("1.0.0", "hello 1.0.0");
     assert!(ok && out.contains("successfully published"), "{out}");
-    s.cli(&["label", "sw", "first"]).unwrap();
+    s.cli(&["label", "set", "sw", "first"]).unwrap();
     let (ok, out) = publish("1.1.0", "hello 1.1.0");
     assert!(ok && out.contains("successfully published"), "{out}");
     // An app that depends on it by id: built and run; or just resolved.
@@ -168,7 +168,7 @@ fn swift_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "sw -f swift");
+    let tok = repo_token(&s, "sw --format swift");
     let work = s.dir.path().join("swiftfail");
     let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";
     write_files(&work, &[("G/Package.swift", manifest)]);
@@ -199,7 +199,7 @@ fn swift_release_paths_versions_and_downloads() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "sw -f swift");
+    let tok = repo_token(&s, "sw --format swift");
     let work = s.dir.path().join("swiftbug");
     let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";
     let files = [
@@ -302,7 +302,7 @@ fn swift_publish_held_for_review_says_where() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "sw -f swift");
+    let tok = repo_token(&s, "sw --format swift");
     crate::held::hold_uploads(&s, "sw");
     let work = s.dir.path().join("swiftheld");
     let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";

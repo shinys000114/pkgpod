@@ -76,7 +76,7 @@ fn form(s: &Server, user: &str, password: &str) -> (u16, Option<String>) {
 fn directory(s: &Server) -> impl Fn() -> usize {
     let (url, seen) = fake(Mode::Answer);
     s.pkgpod(&format!(
-        "signin add dir --kind ldap --auto-signup true --config ldap.url={url} \
+        "signin create dir --kind ldap --auto-signup true --config ldap.url={url} \
          --config ldap.plain=true --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
     ));
     move || seen.lock().unwrap().binds.len()
@@ -92,11 +92,9 @@ fn signin_places_set_by_hand_outlive_the_rules() {
     let s = Server::start();
     let corp = oidc_signin(&s, "corp", true);
     for t in ["devs", "ops"] {
-        s.pkgpod(&format!("team add {t}"));
+        s.pkgpod(&format!("team create {t}"));
     }
-    s.pkgpod(
-        "signin groups corp --set acme:devs=devs --set acme:ops=ops --set acme:leads=ops:admin",
-    );
+    s.pkgpod("signin group set corp acme:devs=devs acme:ops=ops acme:leads=ops:admin");
     signs_in(
         &s,
         &corp,
@@ -107,7 +105,7 @@ fn signin_places_set_by_hand_outlive_the_rules() {
     );
     assert_eq!(places(&s, "carol"), ["devs member corp", "ops member corp"]);
     // An admin makes her devs' admin.
-    s.pkgpod("team admin devs carol");
+    s.pkgpod("team add devs carol --admin");
     assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member corp"]);
     signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:ops"]));
     assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member corp"]);
@@ -115,14 +113,14 @@ fn signin_places_set_by_hand_outlive_the_rules() {
     assert_eq!(places(&s, "carol"), ["devs admin hand"]);
     // Back in ops by the rule, then joined to it by hand: the hand's.
     signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:ops"]));
-    s.pkgpod("team join ops carol");
+    s.pkgpod("team add ops carol");
     assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member hand"]);
     signs_in(&s, &corp, "corp", "c-1", "carol", json!([]));
     assert_eq!(places(&s, "carol"), ["devs admin hand", "ops member hand"]);
 
     // dave, in ops by hand, then linked.
     s.add_user("dave", &[]);
-    s.pkgpod("team join ops dave");
+    s.pkgpod("team add ops dave");
     link(&s, &corp, "corp", "dave", "d-1");
     signs_in(&s, &corp, "corp", "d-1", "dave", json!(["acme:leads"]));
     assert_eq!(places(&s, "dave"), ["ops member hand"]);
@@ -131,7 +129,7 @@ fn signin_places_set_by_hand_outlive_the_rules() {
 
     // erin, linked to corp and to other, whose rules give ops.
     let other = oidc_signin(&s, "other", false);
-    s.pkgpod("signin groups other --set x:ops=ops");
+    s.pkgpod("signin group set other x:ops=ops");
     s.add_user("erin", &[]);
     link(&s, &corp, "corp", "erin", "e-1");
     link(&s, &other, "other", "erin", "x-1");
@@ -160,8 +158,8 @@ fn signin_places_set_by_hand_outlive_the_rules() {
 fn signin_a_disabled_user_is_refused_before_anything_changes() {
     let s = Server::start();
     let corp = oidc_signin(&s, "corp", true);
-    s.pkgpod("team add devs");
-    s.pkgpod("signin groups corp --set acme:devs=devs");
+    s.pkgpod("team create devs");
+    s.pkgpod("signin group set corp acme:devs=devs");
     signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
     assert_eq!(places(&s, "carol"), ["devs member corp"]);
     let users = db_rows(&s, "SELECT count(*) FROM users");
@@ -230,11 +228,11 @@ fn offboard_keeps_links_until_let_back_in_and_takes_the_places_rules_gave() {
     s.upload_text("hello", "a.txt", "a");
     let corp = oidc_signin(&s, "corp", true);
     for t in ["devs", "hand"] {
-        s.pkgpod(&format!("team add {t}"));
+        s.pkgpod(&format!("team create {t}"));
     }
-    s.pkgpod("signin groups corp --set acme:devs=devs");
+    s.pkgpod("signin group set corp acme:devs=devs");
     let sid = signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
-    s.pkgpod("team join hand carol");
+    s.pkgpod("team add hand carol");
     s.pkgpod("grant set hello user:carol read");
     let carol = console_of(&s, &sid);
     let v: Value = carol
@@ -364,16 +362,16 @@ fn signin_the_last_rule_removed_takes_its_places_out() {
     let s = Server::start();
     let corp = oidc_signin(&s, "corp", true);
     for t in ["devs", "hand"] {
-        s.pkgpod(&format!("team add {t}"));
+        s.pkgpod(&format!("team create {t}"));
     }
-    s.pkgpod("signin groups corp --set acme:devs=devs");
+    s.pkgpod("signin group set corp acme:devs=devs");
     signs_in(&s, &corp, "corp", "c-1", "carol", json!(["acme:devs"]));
-    s.pkgpod("team join hand carol");
+    s.pkgpod("team add hand carol");
     assert_eq!(
         places(&s, "carol"),
         ["devs member corp", "hand member hand"]
     );
-    s.pkgpod("signin groups corp --clear");
+    s.pkgpod("signin group delete corp");
     let none = json!({"sub": "c-1", "preferred_username": "carol"});
     let (st, page, _) = sso_sign_in(&s, &corp, "corp", none);
     assert_eq!(st, 200, "{page}");
@@ -398,7 +396,7 @@ fn signin_the_last_rule_removed_takes_its_places_out() {
 fn signin_flows_are_capped_per_client_address() {
     let s = Server::start();
     let corp = oidc_signin(&s, "corp", true);
-    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    s.pkgpod("settings set --trusted-proxies 127.0.0.1");
     let begin = |from: &str| {
         let r = plain_browser()
             .get(format!("{}/login/sso/corp", s.api))
@@ -521,7 +519,7 @@ fn signin_a_directory_entry_is_linked_without_auto_signup() {
     let s = Server::start();
     let (url, seen) = fake(Mode::Answer);
     s.pkgpod(&format!(
-        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+        "signin create dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
          --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
     ));
     let binds = move || seen.lock().unwrap().binds.len();
@@ -658,7 +656,7 @@ fn signin_linking_counts_wrong_current_passwords() {
     let s = Server::start();
     let (url, _) = fake(Mode::Answer);
     s.pkgpod(&format!(
-        "signin add dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
+        "signin create dir --kind ldap --config ldap.url={url} --config ldap.plain=true \
          --config ldap.user_dn=uid={{user}},ou=people,dc=example,dc=org"
     ));
     s.add_user("alice", &[]);
@@ -690,9 +688,9 @@ fn signin_places_of_removed_rules_are_shown_until_taken_out() {
     let s = Server::start();
     let corp = oidc_signin(&s, "corp", true);
     for t in ["devs", "ops"] {
-        s.pkgpod(&format!("team add {t}"));
+        s.pkgpod(&format!("team create {t}"));
     }
-    s.pkgpod("signin groups corp --set acme:devs=devs --set acme:ops=ops");
+    s.pkgpod("signin group set corp acme:devs=devs acme:ops=ops");
     let both = json!(["acme:devs", "acme:ops"]);
     signs_in(&s, &corp, "corp", "c-1", "carol", both.clone());
     signs_in(&s, &corp, "corp", "d-1", "dave", both);
@@ -701,13 +699,13 @@ fn signin_places_of_removed_rules_are_shown_until_taken_out() {
     let gone = "Put in by rules removed since, and taken out at their next sign-in with corp:";
     let r = rules();
     assert!(!r.contains(gone), "{r}");
-    s.pkgpod("signin groups corp --set acme:devs=devs");
+    s.pkgpod("signin group set corp acme:devs=devs");
     let r = rules();
     assert!(
         r.contains(gone) && r.contains("<tr><td>ops</td><td>carol, dave</td></tr>"),
         "{r}"
     );
-    s.pkgpod("signin groups corp --clear");
+    s.pkgpod("signin group delete corp");
     let r = rules();
     assert!(
         r.contains("No rules: corp puts nobody in a team any more.")

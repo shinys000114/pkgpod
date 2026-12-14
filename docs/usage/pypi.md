@@ -63,7 +63,7 @@ under **More settings** the addresses and its visibility.
 With the CLI:
 
 ```sh
-pkgpod repo create py -f pypi -s urls=https://pkg.example.org/py/
+pkgpod repo create py --format pypi -s urls=https://pkg.example.org/py/
 pkgpod token create ci --repos py --write      # for uploads
 pkgpod token create pip --repos py             # read only, for installs
 ```
@@ -198,7 +198,7 @@ gives.
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own projects' names. It wins over `include`. Both read a name as PEP 503 does, so `Acme_Tools` and `acme-tools` are one. |
 
 ```sh
-pkgpod repo create pypi-public -f pypi -k proxy -s urls=https://pkg.example.org/pypi-public/
+pkgpod repo create pypi-public --format pypi -k proxy -s urls=https://pkg.example.org/pypi-public/
 pip install --index-url https://__token__:<token>@pkg.example.org/pypi-public/simple/ <project>
 ```
 
@@ -209,9 +209,9 @@ or `pkgpod cache`, lists what it keeps, and pins, unpins, evicts or
 fetches ahead of time; paths are as the proxy serves them:
 
 ```sh
-pkgpod cache pypi-public list files/<project>/
-pkgpod cache pypi-public pin files/<project>/<file>
-pkgpod cache pypi-public prefetch simple/<project>/
+pkgpod cache list pypi-public files/<project>/
+pkgpod cache pin pypi-public files/<project>/<file>
+pkgpod cache prefetch pypi-public simple/<project>/
 ```
 
 ## Groups
@@ -239,7 +239,7 @@ revalidation) is answered 304.
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
-pkgpod repo create pypi-all -f pypi -k group -s members=py,pypi-public \
+pkgpod repo create pypi-all --format pypi -k group -s members=py,pypi-public \
   -s urls=https://pkg.example.org/pypi-all/
 pkgpod token create pip --repos pypi-all
 pip install --index-url https://__token__:<token>@pkg.example.org/pypi-all/simple/ <project>
@@ -266,7 +266,7 @@ member the group refuses uploads (405).
 
 ```sh
 # The repository and its tokens.
-pkgpod repo create py -f pypi -s urls=https://pkg.example.org/py/
+pkgpod repo create py --format pypi -s urls=https://pkg.example.org/py/
 W=$(pkgpod token create ci --repos py --write)
 R=$(pkgpod token create pip --repos py)
 
@@ -275,7 +275,7 @@ python3 -m build
 twine upload --repository-url https://pkg.example.org/py/ -u __token__ -p "$W" dist/*
 
 # A snapshot, then a bad release yanked.
-pkgpod label py release-1
+pkgpod label set py release-1
 twine upload --repository-url https://pkg.example.org/py/ -u __token__ -p "$W" dist/hello-1.1*
 pkgpod op py yank project=hello version=1.1 reason=broken -y
 

@@ -81,8 +81,8 @@ In the console (server admins): New repository, OCI images. With the
 CLI:
 
 ```sh
-pkgpod repo create img -f oci
-pkgpod repo create registry -f oci -s urls=https://registry.example.org/ -s visibility=public
+pkgpod repo create img --format oci
+pkgpod repo create registry --format oci -s urls=https://registry.example.org/ -s visibility=public
 ```
 
 ## Pushing
@@ -193,10 +193,10 @@ is put before the image names (`https://registry.example.org/team`:
 `team/<image>` there).
 
 ```sh
-pkgpod repo create hub -f oci -k proxy -s upstream=docker.io -s visibility=public
+pkgpod repo create hub --format oci -k proxy -s upstream=docker.io -s visibility=public
 docker pull pkg.example.org/hub/library/alpine:3.20
-pkgpod cache hub                          # what is kept
-pkgpod cache hub pin library/alpine/manifests/3.20
+pkgpod cache list hub                          # what is kept
+pkgpod cache pin hub library/alpine/manifests/3.20
 pkgpod repo set hub max_mib=20480
 ```
 
@@ -244,7 +244,7 @@ A proxy of a private registry logs in with its upstream secret, for
 the registry's origin (see [Repositories](README.md#repositories)):
 
 ```sh
-pkgpod repo secret ghcr set basic --user ci       # asks for the password or token
+pkgpod repo secret set ghcr basic --user ci       # asks for the password or token
 ```
 
 A Bearer secret is sent to the registry. A Basic one is sent to the
@@ -283,7 +283,7 @@ A proxy member is asked only for the images its `include` takes and its
 is refused, 400): the registry reads each member's current version.
 
 ```sh
-pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public
+pkgpod repo create all --format oci -k group -s members=img,hub -s visibility=public
 docker pull pkg.example.org/all/app:1.0                 # from img
 docker pull pkg.example.org/all/library/alpine:3.20     # through hub
 ```
@@ -302,11 +302,11 @@ the deploy member would then lack.
 ## Example
 
 ```sh
-pkgpod repo create img -f oci
+pkgpod repo create img --format oci
 pkgpod token create ci --repos img --write
 echo <token> | docker login pkg.example.org -u token --password-stdin
 docker push pkg.example.org/img/app:1.0
-pkgpod label img app-1.0
+pkgpod label set img app-1.0
 docker push pkg.example.org/img/app:1.0          # pushed again, other content
 pkgpod rollback img app-1.0 -y                   # app:1.0 as it was
 docker pull pkg.example.org/img/app:1.0

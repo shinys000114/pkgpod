@@ -38,7 +38,7 @@ under **More settings** the addresses and its visibility.
 With the CLI:
 
 ```sh
-pkgpod repo create dartpkgs -f pub -s urls=https://pkg.example.org/dartpkgs/
+pkgpod repo create dartpkgs --format pub -s urls=https://pkg.example.org/dartpkgs/
 pkgpod token create ci --repos dartpkgs --write      # for publishing
 pkgpod token create dev --repos dartpkgs             # read only, for dart pub get
 ```
@@ -158,13 +158,13 @@ A labelled version is a repository of its own:
 
 ```sh
 # The repository and a token that may publish.
-pkgpod repo create dartpkgs -f pub -s urls=https://pkg.example.org/dartpkgs/
+pkgpod repo create dartpkgs --format pub -s urls=https://pkg.example.org/dartpkgs/
 export PUB_TOKEN=$(pkgpod token create ci --repos dartpkgs --write)
 dart pub token add https://pkg.example.org/dartpkgs/ --env-var PUB_TOKEN
 
 # Publish 1.0.0 (publish_to as above), label it, then 1.1.0.
 dart pub publish --force
-pkgpod label dartpkgs release-1
+pkgpod label set dartpkgs release-1
 dart pub publish --force             # after setting version: 1.1.0
 
 # 1.1.0 turns out broken: retracted, apps resolve to 1.0.0.

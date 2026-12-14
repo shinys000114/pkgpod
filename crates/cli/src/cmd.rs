@@ -36,7 +36,7 @@ pub enum RepoCmd {
         name: String,
         /// The format: deb, rpm, npm, ... (`pkgpod repo formats` lists
         /// them, with their settings).
-        #[arg(long, short, default_value = "deb")]
+        #[arg(long, default_value = "deb")]
         format: String,
         /// hosted, mirror, proxy (-s upstream=...) or group (-s members=a,b).
         #[arg(long, short, default_value = "hosted")]
@@ -89,8 +89,8 @@ pub enum RepoCmd {
     /// Scan every version a hosted repository keeps for secrets
     /// (repository admins): a job that changes nothing; its log names
     /// each file with a secret, every path and version it is at, and
-    /// ends with the pkgpod redact commands for them, its report (--json
-    /// on pkgpod job) lists the findings.
+    /// ends with the pkgpod redaction create commands for them, its
+    /// report (--json on pkgpod job show) lists the findings.
     Scan {
         name: String,
         /// Wait for it and print its log.
@@ -110,12 +110,8 @@ pub enum RepoCmd {
     Formats,
     /// A proxy's upstream secrets: what it logs in to its upstream with
     /// (repository admins; values are never shown).
-    Secret {
-        /// The proxy.
-        repo: String,
-        #[command(subcommand)]
-        cmd: SecretCmd,
-    },
+    #[command(subcommand)]
+    Secret(SecretCmd),
     // Lane x (P9c): repository tokens.
     /// Tokens of no user that read one repository alone (its admins):
     /// for a machine that only downloads from it. Not a group's, never
@@ -144,31 +140,36 @@ pub enum RepoTokenCmd {
         repo: String,
         /// Its name, the repository's once.
         name: String,
-        /// How long it works, as 90m, 12h, 30d (or seconds); default:
-        /// until it is revoked. It stops when the token that makes it
-        /// does, at the latest (a login's, pkgpod login).
-        #[arg(long, value_parser = share_life)]
+        /// How long it works, as 90m, 12h, 30d (a number alone: days);
+        /// default: until it is deleted. It stops when the token that
+        /// makes it does, at the latest (a login's, pkgpod login).
+        #[arg(long, value_parser = duration)]
         expires: Option<i64>,
     },
     /// The repository's tokens, none's secret.
     List { repo: String },
-    /// Revoke one, by its id (pkgpod repo token list).
-    Revoke { repo: String, id: i64 },
+    /// Delete one, by its id (pkgpod repo token list): it stops working.
+    Delete { repo: String, id: i64 },
 }
 
 #[derive(Subcommand)]
 pub enum SecretCmd {
-    /// The secrets, by origin: kind, who set it, when, and whether the
-    /// upstream is there now.
-    List,
+    /// A proxy's secrets, by origin: kind, who set it, when, and
+    /// whether the upstream is there now.
+    List {
+        /// The proxy.
+        repo: String,
+    },
     /// Set the secret for the upstream's origin (or --origin's), in
     /// place of one there; the password or token is asked for on the
     /// terminal.
     ///
-    /// pkgpod repo secret npm-private set basic --user ci
+    /// pkgpod repo secret set npm-private basic --user ci
     ///
-    /// pkgpod repo secret ghcr set bearer --secret-stdin < token.txt
+    /// pkgpod repo secret set ghcr bearer --secret-stdin < token.txt
     Set {
+        /// The proxy.
+        repo: String,
         /// basic (a user and a password) or bearer (a token).
         kind: String,
         /// The user of a basic secret.
@@ -181,8 +182,10 @@ pub enum SecretCmd {
         #[arg(long)]
         secret_stdin: bool,
     },
-    /// Remove the secret for the upstream's origin (or --origin's).
-    Rm {
+    /// Delete the secret for the upstream's origin (or --origin's).
+    Delete {
+        /// The proxy.
+        repo: String,
         /// An address whose origin's secret goes (default: the
         /// upstream's).
         #[arg(long)]
@@ -194,8 +197,8 @@ pub enum SecretCmd {
 pub enum UserCmd {
     /// Every user.
     List,
-    /// Add a user (its password is asked for).
-    Add {
+    /// Create a user (its password is asked for).
+    Create {
         name: String,
         /// A server admin.
         #[arg(long)]
@@ -248,15 +251,10 @@ pub enum UserCmd {
         revoke_tokens: bool,
     },
     // Lane b (P10b): linked accounts.
-    /// Linked accounts: a user's (server admins), or yours without a
-    /// name; --unlink ID unlinks one (yours only while you keep a way
-    /// to sign in: a password or another linked account).
-    Identities {
-        name: Option<String>,
-        /// Unlink the linked account of this id.
-        #[arg(long, value_name = "ID")]
-        unlink: Option<i64>,
-    },
+    /// Linked accounts (sign-in identities): list a user's (server
+    /// admins) or yours, unlink one.
+    #[command(subcommand)]
+    Identity(IdentityCmd),
     // Lane c (P10b): a user who leaves.
     /// Offboard a user (server admins): disable it, end its sessions,
     /// revoke its tokens, unlink its sign-in identities, take it out of
@@ -267,6 +265,23 @@ pub enum UserCmd {
         name: String,
         #[command(flatten)]
         yes: Yes,
+    },
+}
+
+/// `pkgpod user identity`.
+#[derive(Subcommand)]
+pub enum IdentityCmd {
+    /// A user's linked accounts (server admins), or yours without a
+    /// name.
+    List { name: Option<String> },
+    /// Unlink a linked account, by its id: yours, or with --user a
+    /// user's (server admins); yours only while you keep a way to sign
+    /// in (a password or another linked account).
+    Delete {
+        id: i64,
+        /// The user whose account it is (default: you).
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 
@@ -287,8 +302,8 @@ pub enum TeamCmd {
     /// A team's members and what it reaches, its grants (server admins
     /// and the team's admins).
     Show { team: String },
-    /// Add a team (server admins).
-    Add {
+    /// Create a team (server admins).
+    Create {
         name: String,
         /// Its first admin, a user there is.
         #[arg(long)]
@@ -302,32 +317,26 @@ pub enum TeamCmd {
         #[command(flatten)]
         yes: Yes,
     },
-    /// Add users there are as members (server admins and the team's
-    /// admins); one in the team keeps their role.
-    Join {
+    /// Add users there are to a team (server admins and the team's
+    /// admins): as members (one in the team keeps their role), or with
+    /// --admin as its admins, who add and remove its members.
+    Add {
         team: String,
         #[arg(required = true)]
         users: Vec<String>,
+        /// To its admins (added to the team if not in it).
+        #[arg(long)]
+        admin: bool,
     },
-    /// Remove members, admins too (the last admin: server admins only).
-    Leave {
+    /// Remove users from a team, admins too; with --admin from its
+    /// admins only, members still (the last admin: server admins only).
+    Remove {
         team: String,
         #[arg(required = true)]
         users: Vec<String>,
-    },
-    /// Make users admins of the team, adding them if not in it: they
-    /// add and remove its members and make them admins.
-    Admin {
-        team: String,
-        #[arg(required = true)]
-        users: Vec<String>,
-    },
-    /// Make admins of the team members again (the last admin: server
-    /// admins only).
-    Unadmin {
-        team: String,
-        #[arg(required = true)]
-        users: Vec<String>,
+        /// From its admins only: they stay members.
+        #[arg(long)]
+        admin: bool,
     },
 }
 
@@ -348,8 +357,8 @@ pub enum GrantCmd {
         #[arg(long)]
         no_destroy: bool,
     },
-    /// Take `user:<name>`'s or `team:<name>`'s role on a repository away.
-    Revoke { repo: String, subject: String },
+    /// Delete `user:<name>`'s or `team:<name>`'s role on a repository.
+    Delete { repo: String, subject: String },
 }
 
 #[derive(Subcommand)]
@@ -379,9 +388,10 @@ pub enum TokenCmd {
         /// --admin (or such a token). Otherwise a token writes at most.
         #[arg(long)]
         admin: bool,
-        /// Days until it stops working (default: never).
-        #[arg(long)]
-        expires_days: Option<i64>,
+        /// How long it works, in whole days: 30d (a number alone: days;
+        /// default: never).
+        #[arg(long, value_name = "DURATION", value_parser = whole_days)]
+        expires: Option<i64>,
         // Lane c (P10b): a master token, destroy.
         /// A master token: it makes host tokens (pkgpod token host) and
         /// nothing else, of role read.
@@ -409,9 +419,10 @@ pub enum TokenCmd {
         /// 0600) instead of the token alone.
         #[arg(long, value_name = "REPO_URL")]
         apt_auth: Option<String>,
-        /// Days it works, if fewer than the master token has left.
-        #[arg(long)]
-        expires_days: Option<i64>,
+        /// How long it works, in whole days (30d; a number alone: days),
+        /// if less than the master token has left.
+        #[arg(long, value_name = "DURATION", value_parser = whole_days)]
+        expires: Option<i64>,
     },
 }
 
@@ -437,8 +448,8 @@ pub enum HostCmd {
     },
     /// Show a host's page settings (its Markdown as written).
     Show { host: String },
-    /// Remove a host's page (the list of repositories stays).
-    Clear { host: String },
+    /// Delete a host's page (the list of repositories stays).
+    Delete { host: String },
 }
 
 #[derive(Subcommand)]
@@ -463,14 +474,14 @@ pub enum ScheduleCmd {
 pub enum WebhookCmd {
     /// Webhooks and their last delivery.
     List,
-    /// Add a webhook, or change the one of the same name.
+    /// Create a webhook, or change the one of the same name.
     ///
-    /// `pkgpod webhook add deploy https://api.github.com/repos/org/app/dispatches
+    /// `pkgpod webhook create deploy https://api.github.com/repos/org/app/dispatches
     ///   --kind github --secret-stdin --events version --repos ppa`
     ///
-    /// `pkgpod webhook add chat https://chat.example.org/hooks/ID
+    /// `pkgpod webhook create chat https://chat.example.org/hooks/ID
     ///   --kind template --template body.json --events version,job-failed`
-    Add {
+    Create {
         name: String,
         /// Where deliveries are sent.
         #[arg(value_name = "URL")]
@@ -508,8 +519,8 @@ pub enum WebhookCmd {
         #[arg(long)]
         disabled: bool,
     },
-    /// Remove a webhook.
-    Remove { name: String },
+    /// Delete a webhook.
+    Delete { name: String },
     /// The last deliveries, newest first.
     Deliveries { name: String },
     /// Send a ping.
@@ -519,17 +530,17 @@ pub enum WebhookCmd {
 }
 
 #[derive(Subcommand)]
-pub enum HooksCmd {
+pub enum HookCmd {
     /// Hooks, with the repositories that run each.
     List,
-    /// Add a hook: a command run on the server with no shell, or an
+    /// Create a hook: a command run on the server with no shell, or an
     /// HTTP endpoint posted to (--http: --url names the server).
     /// --command takes the rest of the line.
     ///
-    /// `pkgpod hooks add lint --timeout 30 --command /usr/local/bin/lint --strict`
+    /// `pkgpod hook create lint --timeout 30 --command /usr/local/bin/lint --strict`
     ///
-    /// `pkgpod hooks add scan --http https://scan.example.org/hook --secret-file scan.key`
-    Add {
+    /// `pkgpod hook create scan --http https://scan.example.org/hook --secret-file scan.key`
+    Create {
         name: String,
         /// The program and its arguments: the rest of the line.
         #[arg(
@@ -551,8 +562,8 @@ pub enum HooksCmd {
         #[arg(long, value_name = "S")]
         timeout: Option<i64>,
     },
-    /// Remove a hook no repository runs.
-    Remove { name: String },
+    /// Delete a hook no repository runs.
+    Delete { name: String },
     /// Run a hook on a sample upload (one made-up file) and say what it
     /// said.
     Test { name: String },
@@ -561,7 +572,7 @@ pub enum HooksCmd {
     /// one's state, tries, the last one's status and error.
     Deliveries { name: String },
     /// Send a delivery after publishing again, now (its ID as
-    /// `pkgpod hooks deliveries NAME` lists it).
+    /// `pkgpod hook deliveries NAME` lists it).
     Retry { name: String, id: i64 },
 }
 
@@ -575,9 +586,10 @@ pub struct HeldArgs {
 
 #[derive(Subcommand)]
 pub enum HeldCmd {
-    /// A repository's held changes; with an id, one of them: what it
-    /// brings, its checks' findings, its files.
-    List { repo: String, id: Option<i64> },
+    /// A repository's held changes.
+    List { repo: String },
+    /// A held change: what it brings, its checks' findings, its files.
+    Show { repo: String, id: i64 },
     /// Publish a held change as it was uploaded (its checks are not run
     /// again; one written through a group is guarded by it again).
     Release { repo: String, id: i64 },
@@ -615,11 +627,11 @@ fn held_line(h: &Value) -> Vec<String> {
 pub enum TrustCmd {
     /// Trust rules.
     List,
-    /// Add a trust rule, or replace the one of the same name.
+    /// Create a trust rule, or replace the one of the same name.
     ///
-    /// pkgpod trust add release --github org/repo --ref 'refs/tags/v*'
+    /// pkgpod trust create release --github org/repo --ref 'refs/tags/v*'
     ///   --workflow release.yml --user ci --repos ppa
-    Add {
+    Create {
         name: String,
         /// A GitHub Actions repository (owner/name): the issuer is GitHub's.
         #[arg(long)]
@@ -654,12 +666,13 @@ pub enum TrustCmd {
         /// A token that only reads.
         #[arg(long)]
         read_only: bool,
-        /// How long the token lasts (1 to 60).
-        #[arg(long, default_value_t = 15)]
-        minutes: i64,
+        /// How long the token lasts, in whole minutes: 15m, 1h (1 to 60
+        /// minutes).
+        #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = whole_minutes)]
+        expires: i64,
     },
-    /// Remove a trust rule.
-    Remove { name: String },
+    /// Delete a trust rule.
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
@@ -769,6 +782,203 @@ pub enum StorageCmd {
     Adopt { name: String },
     /// Delete a storage no repository uses.
     Delete { name: String },
+}
+
+/// `pkgpod label`.
+#[derive(Subcommand)]
+pub enum LabelCmd {
+    /// The labels of a repository.
+    List { repo: String },
+    /// Name a version (default: the current one); --force moves a label
+    /// there is.
+    Set {
+        repo: String,
+        name: String,
+        /// The version to name: a number or label (default: the current one).
+        #[arg(long, short)]
+        version: Option<String>,
+        /// A note kept with the label.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Move an existing label.
+        #[arg(long)]
+        force: bool,
+        /// Follow the current version at each commit (moved by hand
+        /// later without --rolling, it stays where it is put).
+        #[arg(long)]
+        rolling: bool,
+    },
+    /// Delete a label (not a protected one).
+    Delete { repo: String, name: String },
+    /// Protect a label (repository admins): it is neither moved nor
+    /// deleted until it is unprotected.
+    Protect { repo: String, name: String },
+    /// Unprotect a protected label (repository admins).
+    Unprotect { repo: String, name: String },
+}
+
+/// `pkgpod history`.
+#[derive(Subcommand)]
+pub enum HistoryCmd {
+    /// The versions a files repository keeps of a file, newest first.
+    List { repo: String, path: String },
+    /// Delete version N of a file (its number), not the file there now:
+    /// S3's DeleteObjectVersion. Its blob goes at the next gc.
+    Rm {
+        repo: String,
+        path: String,
+        /// The version's number (pkgpod history list).
+        #[arg(value_name = "N")]
+        version: u64,
+        #[command(flatten)]
+        yes: Yes,
+    },
+}
+
+/// `pkgpod job`.
+#[derive(Subcommand)]
+pub enum JobCmd {
+    /// Recent jobs (of one repository, or all).
+    List {
+        repo: Option<String>,
+        /// Only those in this state: queued, running, ok, failed,
+        /// cancelled, stopped, or active (queued or running); server
+        /// admins.
+        #[arg(long)]
+        state: Option<String>,
+        /// Only syncs, imports, republishes, scans, full checks or
+        /// backups (check, backup: the server's own); server admins.
+        #[arg(long)]
+        kind: Option<String>,
+        /// At most this many, the newest first.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Only jobs older than this one (the next page).
+        #[arg(long)]
+        before: Option<i64>,
+    },
+    /// A job and its log.
+    Show { id: i64 },
+    /// Stop a job.
+    Cancel { id: i64 },
+    /// The server's recent log since it started, what its jobs and
+    /// requests logged (server admins).
+    Log {
+        /// error, warn, info, debug, trace: that or more severe.
+        #[arg(long, default_value = "info")]
+        level: String,
+        /// Only events with this text.
+        #[arg(long)]
+        grep: Option<String>,
+        /// How many of the newest.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Keep printing new events as they come.
+        #[arg(short, long)]
+        follow: bool,
+    },
+}
+
+/// `pkgpod cache`.
+#[derive(Subcommand)]
+pub enum CacheCmd {
+    /// What a proxy's cache holds, by path prefix.
+    List {
+        repo: String,
+        /// Only paths that start with it.
+        #[arg(default_value = "")]
+        prefix: String,
+    },
+    /// Pin paths: they stay over the cache's size limit.
+    Pin {
+        repo: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Unpin paths.
+    Unpin {
+        repo: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Evict paths: forgotten, fetched again when asked (their files go
+    /// at the next garbage collection).
+    Evict {
+        repo: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Fetch paths now, as a client asking would.
+    Prefetch {
+        repo: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Forget the lists kept (version lists, tags; the proxy's admins):
+    /// asked again at their next request, the files staying.
+    ForgetLists { repo: String },
+}
+
+/// `pkgpod badge`.
+#[derive(Subcommand)]
+pub enum BadgeCmd {
+    /// A repository's badge token and its address.
+    Show { repo: String },
+    /// Make a new badge token (the one before stops working).
+    Create { repo: String },
+    /// Delete the badge token: the badges are not shown.
+    Delete { repo: String },
+}
+
+/// `pkgpod state`.
+#[derive(Subcommand)]
+pub enum StateCmd {
+    /// The package versions of a repository that are not available.
+    List { repo: String },
+    /// Set a package version's state: hidden, left out of the indexes,
+    /// its files served still (as a yank); quarantined, left out, and
+    /// its files refused (403); available, neither. A hosted repository
+    /// is published again.
+    ///
+    /// pkgpod state set ppa hello@1.0.0 quarantined --reason "a bad build"
+    Set {
+        repo: String,
+        /// The package version, NAME@VERSION (the last @ splits them).
+        package: String,
+        /// hidden, quarantined or available.
+        #[arg(value_parser = ["hidden", "quarantined", "available"])]
+        state: String,
+        /// Why: said to a client refused a quarantined version's file.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+}
+
+/// `pkgpod redaction`.
+#[derive(Subcommand)]
+pub enum RedactionCmd {
+    /// The redacted files of a hosted repository or a proxy.
+    List { repo: String },
+    /// Redact a file: every address of the repository answers it 410
+    /// Gone, with why; its admins can still fetch it.
+    ///
+    /// pkgpod redaction create ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
+    Create {
+        repo: String,
+        /// The file's path in the current version (or a proxy's cache),
+        /// or sha256:<hex>.
+        path: String,
+        /// Why: said to a client refused the file.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Serve a redacted file again.
+    Delete {
+        repo: String,
+        /// A path a redacted file was at (as pkgpod redaction list
+        /// lists it), or sha256:<hex>.
+        path: String,
+    },
 }
 
 /// `key=value` pairs as a JSON object; lists comma-separated stay text
@@ -1320,12 +1530,12 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::History {
+        Cmd::History(HistoryCmd::Rm {
             repo,
             path,
-            rm: Some(n),
+            version: n,
             yes,
-        } => {
+        }) => {
             let v = crate::confirm::send(
                 c,
                 Method::DELETE,
@@ -1350,12 +1560,7 @@ pub fn run(
                 );
             });
         }
-        Cmd::History {
-            repo,
-            path,
-            rm: None,
-            ..
-        } => {
+        Cmd::History(HistoryCmd::List { repo, path }) => {
             let v = c.get(&format!(
                 "/api/v1/repos/{}/history?path={}",
                 enc(&repo),
@@ -1496,13 +1701,11 @@ pub fn run(
                 show_changes(v);
             });
         }
-        Cmd::Label {
-            repo,
-            name,
-            protect,
-            unprotect,
-            ..
-        } if protect || unprotect => {
+        Cmd::Label(l @ (LabelCmd::Protect { .. } | LabelCmd::Unprotect { .. })) => {
+            let protect = matches!(l, LabelCmd::Protect { .. });
+            let (LabelCmd::Protect { repo, name } | LabelCmd::Unprotect { repo, name }) = l else {
+                unreachable!("matched above")
+            };
             let v = c.send(
                 Method::PATCH,
                 &format!("/api/v1/repos/{}/labels/{}", enc(&repo), enc(&name)),
@@ -1517,15 +1720,14 @@ pub fn run(
                 println!("{name} -> version {}, {state}", s(&v["version"]))
             });
         }
-        Cmd::Label {
+        Cmd::Label(LabelCmd::Set {
             repo,
             name,
             version,
             note,
             force,
             rolling,
-            ..
-        } => {
+        }) => {
             let v = c.post(
                 &format!("/api/v1/repos/{}/labels", enc(&repo)),
                 &json!({"name": name, "version": version, "note": note, "force": force,
@@ -1534,7 +1736,7 @@ pub fn run(
             let kind = if rolling { ", rolling" } else { "" };
             x.print(&v, |v| println!("{name} -> version {}{kind}", s(&v["seq"])));
         }
-        Cmd::Labels { repo } => {
+        Cmd::Label(LabelCmd::List { repo }) => {
             let v = c.get(&format!("/api/v1/repos/{}/labels", enc(&repo)))?;
             x.print(&v, |v| {
                 let mut rows = vec![vec![
@@ -1558,7 +1760,7 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Unlabel { repo, name } => {
+        Cmd::Label(LabelCmd::Delete { repo, name }) => {
             c.send(
                 Method::DELETE,
                 &format!("/api/v1/repos/{}/labels/{}", enc(&repo), enc(&name)),
@@ -1658,7 +1860,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            TeamCmd::Add { name, admin } => {
+            TeamCmd::Create { name, admin } => {
                 c.post("/api/v1/teams", &json!({"name": name, "admin": admin}))?;
             }
             TeamCmd::Delete { name, yes } => {
@@ -1672,13 +1874,13 @@ pub fn run(
                     "not deleted",
                 )?;
             }
-            TeamCmd::Join { team, users } => team_change(c, Method::PUT, "members", &team, &users)?,
-            TeamCmd::Leave { team, users } => {
-                team_change(c, Method::DELETE, "members", &team, &users)?
+            TeamCmd::Add { team, users, admin } => {
+                let list = if admin { "admins" } else { "members" };
+                team_change(c, Method::PUT, list, &team, &users)?
             }
-            TeamCmd::Admin { team, users } => team_change(c, Method::PUT, "admins", &team, &users)?,
-            TeamCmd::Unadmin { team, users } => {
-                team_change(c, Method::DELETE, "admins", &team, &users)?
+            TeamCmd::Remove { team, users, admin } => {
+                let list = if admin { "admins" } else { "members" };
+                team_change(c, Method::DELETE, list, &team, &users)?
             }
         },
         Cmd::Grant(g) => match g {
@@ -1713,7 +1915,7 @@ pub fn run(
                     &body,
                 )?;
             }
-            GrantCmd::Revoke { repo, subject } => {
+            GrantCmd::Delete { repo, subject } => {
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/repos/{}/grants/{}", enc(&repo), enc(&subject)),
@@ -1735,7 +1937,7 @@ pub fn run(
                 repos,
                 write,
                 admin,
-                expires_days,
+                expires,
                 master,
                 destroy,
             } => {
@@ -1744,7 +1946,8 @@ pub fn run(
                     (false, true) => "write",
                     _ => "read",
                 };
-                let mut body = json!({"name": name, "repos": repos, "role": role, "expires_days": expires_days});
+                let mut body =
+                    json!({"name": name, "repos": repos, "role": role, "expires_days": expires});
                 // Lane c (P10b): a master token, destroy.
                 tokens::create_body(&mut body, master, destroy);
                 let v = c.post("/api/v1/tokens", &body)?;
@@ -1754,8 +1957,8 @@ pub fn run(
             TokenCmd::Host {
                 host,
                 apt_auth,
-                expires_days,
-            } => tokens::host(&x, &host, apt_auth.as_deref(), expires_days)?,
+                expires,
+            } => tokens::host(&x, &host, apt_auth.as_deref(), expires)?,
             TokenCmd::Delete { id } => {
                 c.send(
                     Method::DELETE,
@@ -1969,7 +2172,7 @@ pub fn run(
                     }
                 });
             }
-            HostCmd::Clear { host } => {
+            HostCmd::Delete { host } => {
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/hosts/{}", enc(&host)),
@@ -1977,8 +2180,8 @@ pub fn run(
                 )?;
             }
         },
-        Cmd::Hooks(h) => match h {
-            HooksCmd::List => {
+        Cmd::Hook(h) => match h {
+            HookCmd::List => {
                 let v = c.get("/api/v1/hooks")?;
                 x.print(&v, |v| {
                     let mut rows = vec![vec![
@@ -2022,7 +2225,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            HooksCmd::Add {
+            HookCmd::Create {
                 name,
                 command,
                 http,
@@ -2053,14 +2256,14 @@ pub fn run(
                     )
                 });
             }
-            HooksCmd::Remove { name } => {
+            HookCmd::Delete { name } => {
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/hooks/{}", enc(&name)),
                     &Value::Null,
                 )?;
             }
-            HooksCmd::Test { name } => {
+            HookCmd::Test { name } => {
                 let v = c.post(&format!("/api/v1/hooks/{}/test", enc(&name)), &Value::Null)?;
                 x.print(&v, |v| {
                     match v["failed"].as_str() {
@@ -2079,7 +2282,7 @@ pub fn run(
                     }
                 });
             }
-            HooksCmd::Deliveries { name } => {
+            HookCmd::Deliveries { name } => {
                 let v = c.get(&format!("/api/v1/hooks/{}/deliveries", enc(&name)))?;
                 x.print(&v, |v| {
                     let mut rows = vec![vec![
@@ -2114,7 +2317,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            HooksCmd::Retry { name, id } => {
+            HookCmd::Retry { name, id } => {
                 c.post(
                     &format!("/api/v1/hooks/{}/deliveries/{id}/retry", enc(&name)),
                     &Value::Null,
@@ -2152,7 +2355,7 @@ pub fn run(
                     println!("held change {id} rejected: {}", s(&v["summary"]))
                 });
             }
-            HeldCmd::List { repo, id: None } => {
+            HeldCmd::List { repo } => {
                 let v = c.get(&format!("/api/v1/repos/{}/held", enc(&repo)))?;
                 x.print(&v, |v| {
                     let mut rows = vec![vec![
@@ -2167,7 +2370,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            HeldCmd::List { repo, id: Some(id) } => {
+            HeldCmd::Show { repo, id } => {
                 let v = c.get(&format!("/api/v1/repos/{}/held/{id}", enc(&repo)))?;
                 x.print(&v, |v| {
                     println!("held change {}: {}", s(&v["id"]), s(&v["summary"]));
@@ -2252,7 +2455,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            WebhookCmd::Add {
+            WebhookCmd::Create {
                 name,
                 address,
                 kind,
@@ -2313,7 +2516,7 @@ pub fn run(
                     )
                 });
             }
-            WebhookCmd::Remove { name } => {
+            WebhookCmd::Delete { name } => {
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/webhooks/{}", enc(&name)),
@@ -2430,7 +2633,7 @@ pub fn run(
                     table(rows);
                 });
             }
-            TrustCmd::Add {
+            TrustCmd::Create {
                 name,
                 github,
                 git_ref,
@@ -2442,7 +2645,7 @@ pub fn run(
                 user,
                 repos,
                 read_only,
-                minutes,
+                expires,
             } => {
                 let mut m = serde_json::Map::new();
                 if let Some(g) = &github {
@@ -2474,7 +2677,7 @@ pub fn run(
                 };
                 let mut rule = json!({
                     "name": name, "issuer": issuer, "claims": m,
-                    "user": user.unwrap_or_default(), "repos": repos, "write": !read_only, "minutes": minutes,
+                    "user": user.unwrap_or_default(), "repos": repos, "write": !read_only, "minutes": expires,
                 });
                 if let Some(a) = audience {
                     rule["audience"] = json!(a);
@@ -2506,7 +2709,7 @@ pub fn run(
                     )
                 });
             }
-            TrustCmd::Remove { name } => {
+            TrustCmd::Delete { name } => {
                 c.send(
                     Method::DELETE,
                     &format!("/api/v1/trust/{}", enc(&name)),
@@ -2830,12 +3033,12 @@ pub fn run(
             )?;
             follow(&x, &v, wait)?;
         }
-        Cmd::Logs {
+        Cmd::Job(JobCmd::Log {
             level,
             grep,
             lines,
             follow,
-        } => {
+        }) => {
             let q = |after: u64, limit: usize| {
                 let mut p = format!("/api/v1/logs?level={}&limit={limit}", enc(&level));
                 if after > 0 {
@@ -2899,13 +3102,13 @@ pub fn run(
                 }
             }
         }
-        Cmd::Jobs {
+        Cmd::Job(JobCmd::List {
             repo,
             state,
             kind,
             limit,
             before,
-        } => {
+        }) => {
             let mut page = vec![];
             for (k, v) in [("limit", limit.map(|n| n as i64)), ("before", before)] {
                 if let Some(v) = v {
@@ -2954,12 +3157,11 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Job { id, cancel } => {
-            if cancel {
-                c.post(&format!("/api/v1/jobs/{id}/cancel"), &Value::Null)?;
-                println!("asked job {id} to stop");
-                return Ok(());
-            }
+        Cmd::Job(JobCmd::Cancel { id }) => {
+            c.post(&format!("/api/v1/jobs/{id}/cancel"), &Value::Null)?;
+            println!("asked job {id} to stop");
+        }
+        Cmd::Job(JobCmd::Show { id }) => {
             let j = c.get(&format!("/api/v1/jobs/{id}"))?;
             x.print(&j, |j| {
                 println!(
@@ -3011,56 +3213,58 @@ pub fn run(
                 }
             })?;
         }
-        Cmd::Cache {
-            repo,
-            action,
-            paths,
-        } => {
-            if action == "list" {
-                let prefix = paths.first().cloned().unwrap_or_default();
-                let v = c.get(&format!(
-                    "/api/v1/repos/{}/cache?prefix={}",
-                    enc(&repo),
-                    enc(&prefix)
-                ))?;
-                x.print(&v, |v| {
-                    println!("{} bytes of files cached", s(&v["files_bytes"]));
-                    let mut rows = vec![vec![
-                        "PATH".into(),
-                        "KIND".into(),
-                        "SIZE".into(),
-                        "PINNED".into(),
-                    ]];
-                    for r in v["rows"].as_array().into_iter().flatten() {
-                        rows.push(vec![
-                            s(&r["path"]),
-                            s(&r["kind"]),
-                            s(&r["size"]),
-                            if r["pinned"] == json!(true) {
-                                "yes"
-                            } else {
-                                ""
-                            }
-                            .into(),
-                        ]);
-                    }
-                    table(rows);
-                });
-            } else {
-                let v = c.post(
-                    &format!("/api/v1/repos/{}/cache/{}", enc(&repo), enc(&action)),
-                    &json!({"paths": paths}),
-                )?;
-                x.print(&v, |v| {
-                    if let Some(a) = v.as_array() {
-                        for r in a {
-                            println!("{}: {}", s(&r["path"]), s(&r["state"]));
+        Cmd::Cache(CacheCmd::List { repo, prefix }) => {
+            let v = c.get(&format!(
+                "/api/v1/repos/{}/cache?prefix={}",
+                enc(&repo),
+                enc(&prefix)
+            ))?;
+            x.print(&v, |v| {
+                println!("{} bytes of files cached", s(&v["files_bytes"]));
+                let mut rows = vec![vec![
+                    "PATH".into(),
+                    "KIND".into(),
+                    "SIZE".into(),
+                    "PINNED".into(),
+                ]];
+                for r in v["rows"].as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        s(&r["path"]),
+                        s(&r["kind"]),
+                        s(&r["size"]),
+                        if r["pinned"] == json!(true) {
+                            "yes"
+                        } else {
+                            ""
                         }
-                    } else {
-                        println!("{} changed", s(&v["changed"]));
+                        .into(),
+                    ]);
+                }
+                table(rows);
+            });
+        }
+        Cmd::Cache(a) => {
+            let (action, repo, paths) = match a {
+                CacheCmd::List { .. } => unreachable!("handled above"),
+                CacheCmd::Pin { repo, paths } => ("pin", repo, paths),
+                CacheCmd::Unpin { repo, paths } => ("unpin", repo, paths),
+                CacheCmd::Evict { repo, paths } => ("evict", repo, paths),
+                CacheCmd::Prefetch { repo, paths } => ("prefetch", repo, paths),
+                CacheCmd::ForgetLists { repo } => ("forget-lists", repo, Vec::new()),
+            };
+            let v = c.post(
+                &format!("/api/v1/repos/{}/cache/{action}", enc(&repo)),
+                &json!({"paths": paths}),
+            )?;
+            x.print(&v, |v| {
+                if let Some(a) = v.as_array() {
+                    for r in a {
+                        println!("{}: {}", s(&r["path"]), s(&r["state"]));
                     }
-                });
-            }
+                } else {
+                    println!("{} changed", s(&v["changed"]));
+                }
+            });
         }
         Cmd::Downloads { repo, days, name } => {
             let v = c.get(&format!(
@@ -3091,12 +3295,16 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Badge { repo, new, remove } => {
+        Cmd::Badge(BadgeCmd::Delete { repo }) => {
             let path = format!("/api/v1/repos/{}/badge-token", enc(&repo));
-            if remove {
-                c.send(Method::DELETE, &path, &Value::Null)?;
-                return Ok(());
-            }
+            c.send(Method::DELETE, &path, &Value::Null)?;
+        }
+        Cmd::Badge(b @ (BadgeCmd::Show { .. } | BadgeCmd::Create { .. })) => {
+            let new = matches!(b, BadgeCmd::Create { .. });
+            let (BadgeCmd::Show { repo } | BadgeCmd::Create { repo }) = b else {
+                unreachable!("matched above")
+            };
+            let path = format!("/api/v1/repos/{}/badge-token", enc(&repo));
             let v = if new {
                 c.post(&path, &Value::Null)?
             } else {
@@ -3106,13 +3314,16 @@ pub fn run(
                 Some(t) => println!(
                     "{t}\n  <serving address>/.well-known/pkgpod/badges/{repo}/status.svg?token={t}"
                 ),
-                None => println!("no badge token (make one with --new)"),
+                None => println!("no badge token (make one with pkgpod badge create {repo})"),
             });
         }
-        Cmd::Settings(a) => {
-            let v = if a.0.is_empty() {
-                c.get("/api/v1/settings")?
-            } else {
+        Cmd::Settings(cmd) => {
+            let v = if let crate::settings::SettingsCmd::Set(a) = cmd {
+                if a.0.is_empty() {
+                    return Err(CliError::usage(
+                        "nothing to change: give a setting as its flag (pkgpod settings set --help)",
+                    ));
+                }
                 // Who a two_factor value would ask to turn two-step
                 // sign-in on, and the tokens token_idle_days would
                 // revoke, said first (not with --json: stdout is the
@@ -3137,6 +3348,8 @@ pub fn run(
                     "Keep fewer days?",
                     "not changed",
                 )?
+            } else {
+                c.get("/api/v1/settings")?
             };
             x.print(&v, crate::settings::print);
         }
@@ -3260,13 +3473,14 @@ pub fn run(
             x.print(&v, print_contents);
         }
         // Lane s (P9b): states, redactions, names.
-        Cmd::State {
+        Cmd::State(StateCmd::List { repo }) => state_cmd(&x, &repo, None, "", "")?,
+        Cmd::State(StateCmd::Set {
             repo,
             package,
             state,
             reason,
-        } => state_cmd(&x, &repo, package.as_deref(), state.as_deref(), &reason)?,
-        Cmd::Redact { repo, path, reason } => {
+        }) => state_cmd(&x, &repo, Some(&package), &state, &reason)?,
+        Cmd::Redaction(RedactionCmd::Create { repo, path, reason }) => {
             let body = match path.strip_prefix("sha256:") {
                 Some(h) => json!({"sha256": h, "reason": reason}),
                 None => json!({"path": path, "reason": reason}),
@@ -3289,7 +3503,7 @@ pub fn run(
                 }
             });
         }
-        Cmd::Unredact { repo, path } => {
+        Cmd::Redaction(RedactionCmd::Delete { repo, path }) => {
             let at = format!("/api/v1/repos/{}/redactions", enc(&repo));
             let sha = match path.strip_prefix("sha256:") {
                 Some(h) => h.to_string(),
@@ -3307,7 +3521,7 @@ pub fn run(
                         Some(x) => s(&x["sha256"]),
                         None => {
                             return Err(CliError::other(format!(
-                                "no redacted file of {repo} was at {want} (pkgpod redactions {repo})"
+                                "no redacted file of {repo} was at {want} (pkgpod redaction list {repo})"
                             )));
                         }
                     }
@@ -3318,7 +3532,7 @@ pub fn run(
                 println!("sha256:{sha} served again");
             }
         }
-        Cmd::Names(crate::NamesCmd::Claim { repo, name }) => {
+        Cmd::Name(crate::NameCmd::Claim { repo, name }) => {
             let at = format!("/api/v1/repos/{}/names/claim", enc(&repo));
             let v = c.post(&at, &json!({ "name": name }))?;
             x.print(&v, |v| {
@@ -3330,12 +3544,12 @@ pub fn run(
                 println!("{} claimed for {repo}{again}", s(&v["name"]));
             });
         }
-        Cmd::Names(crate::NamesCmd::Release { repo, name }) => {
+        Cmd::Name(crate::NameCmd::Release { repo, name }) => {
             let at = format!("/api/v1/repos/{}/names/{}", enc(&repo), enc(&name));
             let v = c.send(Method::DELETE, &at, &Value::Null)?;
             x.print(&v, |v| println!("{} released by {repo}", s(&v["name"])));
         }
-        Cmd::Redactions { repo } => {
+        Cmd::Redaction(RedactionCmd::List { repo }) => {
             let v = c.get(&format!("/api/v1/repos/{}/redactions", enc(&repo)))?;
             x.print(&v, |v| {
                 let mut rows = vec![vec![
@@ -3379,25 +3593,42 @@ pub fn run(
     Ok(())
 }
 
-/// `pkgpod share`'s life of a link (`--expires`), and `pkgpod repo
-/// token create`'s of a token: seconds, or a number of minutes, hours
-/// or days (90m, 12h, 7d).
-pub(crate) fn share_life(s: &str) -> Result<i64, String> {
+/// A duration as `--expires` takes it everywhere: minutes, hours or
+/// days (90m, 12h, 30d), a number alone days; in seconds.
+pub(crate) fn duration(s: &str) -> Result<i64, String> {
     let t = s.trim();
-    let (n, unit) = match t.char_indices().last() {
-        Some((i, c @ ('s' | 'm' | 'h' | 'd'))) => (&t[..i], c),
-        _ => (t, 's'),
+    let (n, k) = match t.char_indices().last() {
+        Some((i, 'm')) => (&t[..i], 60),
+        Some((i, 'h')) => (&t[..i], 3_600),
+        Some((i, 'd')) => (&t[..i], 86_400),
+        _ => (t, 86_400),
     };
     let n: i64 = n
         .parse()
-        .map_err(|_| format!("{s}: a number of seconds, or as 90m, 12h, 7d"))?;
-    let k = match unit {
-        'm' => 60,
-        'h' => 3_600,
-        'd' => 86_400,
-        _ => 1,
-    };
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| format!("{s}: a duration, as 90m, 12h, 30d (a number alone: days)"))?;
     n.checked_mul(k).ok_or_else(|| format!("{s}: too long"))
+}
+
+/// [`duration`] in whole days, for what the server takes in days (an
+/// API token's life): a part of a day is refused, not rounded.
+pub(crate) fn whole_days(s: &str) -> Result<i64, String> {
+    match duration(s)? {
+        t if t % 86_400 == 0 => Ok(t / 86_400),
+        _ => Err(format!(
+            "{s}: whole days here, as 30d (the server takes this in days)"
+        )),
+    }
+}
+
+/// [`duration`] in whole minutes, for what the server takes in minutes
+/// (a trust rule's token).
+pub(crate) fn whole_minutes(s: &str) -> Result<i64, String> {
+    match duration(s)? {
+        t if t % 60 == 0 => Ok(t / 60),
+        _ => Err(format!("{s}: whole minutes here, as 15m")),
+    }
 }
 
 /// `pkgpod share`.
@@ -3436,10 +3667,10 @@ fn share_cmd(c: &Client, x: &Ctx, a: crate::ShareCmd) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        crate::ShareCmd::Revoke { repo, id } => {
+        crate::ShareCmd::Delete { repo, id } => {
             c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
             if !x.json {
-                println!("share link {id} of {repo} revoked");
+                println!("share link {id} of {repo} deleted");
             }
         }
         crate::ShareCmd::Create {
@@ -3545,7 +3776,7 @@ fn state_cmd(
     x: &Ctx,
     repo: &str,
     package: Option<&str>,
-    state: Option<&str>,
+    state: &str,
     reason: &str,
 ) -> Result<(), CliError> {
     let at = format!("/api/v1/repos/{}/states", enc(repo));
@@ -3573,11 +3804,6 @@ fn state_cmd(
             table(rows);
         });
         return Ok(());
-    };
-    let Some(state) = state else {
-        return Err(CliError::usage(
-            "say the state: hidden, quarantined or available",
-        ));
     };
     let (name, version) = match package.rsplit_once('@') {
         Some((n, v)) if !n.is_empty() && !v.is_empty() => (n, v),
@@ -3845,7 +4071,7 @@ fn follow(x: &Ctx, v: &Value, wait: bool) -> Result<(), CliError> {
     let id = v["job"].as_i64().unwrap_or(0);
     if !wait {
         x.print(v, |_| {
-            println!("job {id} started; follow it with: pkgpod job {id}")
+            println!("job {id} started; follow it with: pkgpod job show {id}")
         });
         return Ok(());
     }
@@ -4109,7 +4335,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             ))?;
             x.print(&v, |v| print_packages(v, more));
         }
-        RepoCmd::Secret { repo, cmd } => secret(x, &repo, cmd)?,
+        RepoCmd::Secret(cmd) => secret(x, cmd)?,
         RepoCmd::Token(t) => repo_token_cmd(x, t)?,
         // Lane d (P10b).
         RepoCmd::Usage { name, measure } => repo_usage(x, &name, measure)?,
@@ -4188,7 +4414,7 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
                 let i = &v["info"];
                 let until = match i["expires"].as_i64() {
                     Some(e) => format!("until {}", when(Some(e))),
-                    None => "until it is revoked".into(),
+                    None => "until it is deleted".into(),
                 };
                 eprintln!(
                     "token {} ({}) reads {repo} alone, {until}; it is shown once",
@@ -4219,21 +4445,22 @@ fn repo_token_cmd(x: &Ctx, cmd: RepoTokenCmd) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        RepoTokenCmd::Revoke { repo, id } => {
+        RepoTokenCmd::Delete { repo, id } => {
             c.send(Method::DELETE, &format!("{}/{id}", at(&repo)), &Value::Null)?;
             if !x.json {
-                println!("token {id} of {repo} revoked");
+                println!("token {id} of {repo} deleted");
             }
         }
     }
     Ok(())
 }
 
-fn secret(x: &Ctx, repo: &str, cmd: SecretCmd) -> Result<(), CliError> {
+fn secret(x: &Ctx, cmd: SecretCmd) -> Result<(), CliError> {
     let c = &x.c;
-    let at = format!("/api/v1/repos/{}/secrets", enc(repo));
+    let at = |repo: &str| format!("/api/v1/repos/{}/secrets", enc(repo));
     match cmd {
-        SecretCmd::List => {
+        SecretCmd::List { repo } => {
+            let at = at(&repo);
             let v = c.get(&at)?;
             x.print(&v, |v| {
                 let mut rows = vec![vec![
@@ -4260,11 +4487,13 @@ fn secret(x: &Ctx, repo: &str, cmd: SecretCmd) -> Result<(), CliError> {
             });
         }
         SecretCmd::Set {
+            repo,
             kind,
             user,
             origin,
             secret_stdin,
         } => {
+            let at = at(&repo);
             // Refused before the value is asked for.
             let what = match (kind.as_str(), &user) {
                 ("basic", Some(_)) => "password",
@@ -4302,12 +4531,12 @@ fn secret(x: &Ctx, repo: &str, cmd: SecretCmd) -> Result<(), CliError> {
                 }
             });
         }
-        SecretCmd::Rm { origin } => {
+        SecretCmd::Delete { repo, origin } => {
             let q = origin
                 .map(|o| format!("?origin={}", enc(&o)))
                 .unwrap_or_default();
-            c.send(Method::DELETE, &format!("{at}{q}"), &Value::Null)?;
-            println!("{repo}: secret removed");
+            c.send(Method::DELETE, &format!("{}{q}", at(&repo)), &Value::Null)?;
+            println!("{repo}: secret deleted");
         }
     }
     Ok(())
@@ -4344,7 +4573,7 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 table(rows);
             });
         }
-        UserCmd::Add {
+        UserCmd::Create {
             name,
             admin,
             password_stdin,
@@ -4450,7 +4679,10 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             }
         }
         // Lane b (P10b): linked accounts.
-        UserCmd::Identities { name, unlink } => signin::identities(x, name, unlink)?,
+        UserCmd::Identity(IdentityCmd::List { name }) => signin::identities(x, name, None)?,
+        UserCmd::Identity(IdentityCmd::Delete { id, user }) => {
+            signin::identities(x, user, Some(id))?
+        }
     }
     Ok(())
 }

@@ -29,7 +29,7 @@ pub(crate) fn device_page(app: &App) -> Result<String> {
     if !DEVICE_LOGIN.flag(&app.db) {
         return Err(Error::Forbidden(
             "device login is off: a server admin turns it on with \
-             pkgpod settings --device-login true"
+             pkgpod settings set --device-login true"
                 .into(),
         ));
     }
@@ -37,7 +37,7 @@ pub(crate) fn device_page(app: &App) -> Result<String> {
         Some(url) => Ok(format!("{}/device", url.trim_end_matches('/'))),
         None => Err(Error::NotFound(
             "device login needs the console's address: a server admin sets \
-             console_url (pkgpod settings --console-url https://...)"
+             console_url (pkgpod settings set --console-url https://...)"
                 .into(),
         )),
     }

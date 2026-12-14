@@ -300,7 +300,7 @@ fn console_mirror_failed_says_why_in_plain_words() {
         ],
     );
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
-    let job = s.json(&["jobs", "mir"])[0]["id"].as_i64().unwrap();
+    let job = s.json(&["job", "list", "mir"])[0]["id"].as_i64().unwrap();
     s.add_user("rd", &[("mir", "read")]);
     let boss = Console::admin(&s, "boss");
     let rd = Console::login(&s, "rd", "rd-password");

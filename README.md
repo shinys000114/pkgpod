@@ -138,7 +138,7 @@ echo 'deb [signed-by=/etc/apt/keyrings/ppa.asc] https://ppa.example.org/ noble m
   > /etc/apt/sources.list.d/ppa.list
 ```
 
-Snapshots: `pkgpod label ppa release-1`, then
+Snapshots: `pkgpod label set ppa release-1`, then
 `https://ppa.example.org/@release-1/` serves that version (npm
 repositories: `<address>/-/label/release-1/`); `@12/` serves version
 12, and `@20261101T000000Z/` (or `@20261101/`, the end of that day)
@@ -148,7 +148,7 @@ has an address and an `origin` or a `label` (one made with an address
 gets its name as `origin`); a snapshot's Release files do not expire
 and are signed by the current key.
 
-Other formats are made the same way (`pkgpod repo create <name> -f
+Other formats are made the same way (`pkgpod repo create <name> --format
 files|oci|pypi|npm|cargo|go|apk|rpm|helm|maven|gems|arch|nuget|composer|conda|cran|pub|ipk|terraform|galaxy|conan|swift`); each repository's page in the console says how its
 clients use it.
 

@@ -36,7 +36,7 @@ In the console: **New repository**, then **NuGet**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create feed -f nuget -s urls=https://pkg.example.org/feed/
+pkgpod repo create feed --format nuget -s urls=https://pkg.example.org/feed/
 pkgpod token create ci --repos feed --write      # for pushing
 pkgpod token create dev --repos feed             # read only, for restores
 ```
@@ -174,7 +174,7 @@ with its own `<packageSourceCredentials>` entry under its key.
 
 ```sh
 # The repository, a token that may push, and the feed as a source with it.
-pkgpod repo create feed -f nuget -s urls=https://pkg.example.org/feed/
+pkgpod repo create feed --format nuget -s urls=https://pkg.example.org/feed/
 T=$(pkgpod token create ci --repos feed --write)
 dotnet nuget add source https://pkg.example.org/feed/index.json -n feed \
   -u token -p "$T" --store-password-in-clear-text
@@ -182,7 +182,7 @@ dotnet nuget add source https://pkg.example.org/feed/index.json -n feed \
 # Pack and push 1.0.0, label it, then 1.1.0.
 dotnet pack hello -c Release -p:Version=1.0.0 -o out
 dotnet nuget push out/Hello.Pk.1.0.0.nupkg -s feed -k "$T"
-pkgpod label feed release-1
+pkgpod label set feed release-1
 dotnet pack hello -c Release -p:Version=1.1.0 -o out
 dotnet nuget push out/Hello.Pk.1.1.0.nupkg -s feed -k "$T"
 

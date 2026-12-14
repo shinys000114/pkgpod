@@ -36,7 +36,7 @@ fn labels_protect_refuses_moves_and_removal() {
         Some(("boss", "boss-password")),
     );
     s.cli_upload_text("hello.txt", "hello", "acme");
-    s.pkgpod("label acme stable");
+    s.pkgpod("label set acme stable");
     let protect =
         |who, on: bool| labels(&s, Method::PATCH, "/stable", who, json!({"protected": on}));
     assert_eq!(protect(None, true).0, 401);
@@ -65,7 +65,7 @@ fn labels_protect_refuses_moves_and_removal() {
     let (st, v) = labels(&s, Method::DELETE, "/stable", boss, Value::Null);
     is_protected(st, &v);
     // Server admins too.
-    let e = s.try_pkgpod("label acme stable --force").unwrap_err();
+    let e = s.try_pkgpod("label set acme stable --force").unwrap_err();
     assert!(e.contains("label stable is protected"), "{e}");
     let (st, list) = labels(&s, Method::GET, "", None, Value::Null);
     assert_eq!(st, 200);
@@ -101,13 +101,13 @@ fn labels_protect_same_version_move_writes_no_audit_row() {
     let s = Server::start();
     s.add_repo("acme files");
     s.cli_upload_text("hello.txt", "hello", "acme");
-    s.cli(&["label", "acme", "rel", "--note", "the first"])
+    s.cli(&["label", "set", "acme", "rel", "--note", "the first"])
         .unwrap();
-    s.pkgpod("label acme rel --force");
+    s.pkgpod("label set acme rel --force");
     assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 2"]);
-    assert_eq!(s.json(&["labels", "acme"])[0]["note"], "the first");
+    assert_eq!(s.json(&["label", "list", "acme"])[0]["note"], "the first");
     s.cli_upload_text("hello-2.txt", "hello again", "acme");
-    s.pkgpod("label acme rel --force");
+    s.pkgpod("label set acme rel --force");
     assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 3", "rel -> 2"]);
 }
 
@@ -120,7 +120,7 @@ fn labels_protect_keeps_its_version_through_cleanup_and_retention() {
     let pw = admin_password(&s);
     let admin = Some(("admin", pw.as_str()));
     s.cli_upload_text("tool.txt", "one", "acme -s path=builds/1/");
-    s.pkgpod("label acme rel");
+    s.pkgpod("label set acme rel");
     let on = json!({"protected": true});
     assert_eq!(labels(&s, Method::PATCH, "/rel", admin, on).0, 200);
     s.cli_upload_text("tool.txt", "two", "acme -s path=builds/2/");
@@ -151,7 +151,7 @@ fn labels_protect_in_the_console() {
     s.add_repo("acme files");
     s.add_user("dev", &[("acme", "write")]);
     s.cli_upload_text("hello.txt", "hello", "acme");
-    s.pkgpod("label acme first");
+    s.pkgpod("label set acme first");
     let v = adm.text("/r/acme/versions");
     assert!(
         v.contains("/c/r/acme/labels/first/protect")
@@ -187,46 +187,45 @@ fn labels_protect_in_the_console() {
     );
 }
 
-/// `pkgpod label --protect` and `--unprotect`, and `pkgpod labels`.
+/// `pkgpod label protect` and `unprotect`, and `pkgpod label list`.
 #[test]
 fn labels_protect_with_the_cli() {
     let s = Server::start();
     s.add_repo("acme files");
     s.cli_upload_text("hello.txt", "hello", "acme");
-    s.cli(&["label", "acme", "stable", "--note", "the first"])
+    s.cli(&["label", "set", "acme", "stable", "--note", "the first"])
         .unwrap();
-    let out = s.pkgpod("label acme stable --protect");
+    let out = s.pkgpod("label protect acme stable");
     assert_eq!(out.trim(), "stable -> version 2, protected");
-    let out = s.pkgpod("labels acme");
+    let out = s.pkgpod("label list acme");
     let row = out.lines().find(|l| l.starts_with("stable")).unwrap();
     assert!(row.contains(" yes ") && row.ends_with("the first"), "{out}");
-    let v = s.json(&["labels", "acme"]);
+    let v = s.json(&["label", "list", "acme"]);
     assert_eq!(
         (&v[0]["name"], &v[0]["protected"]),
         (&json!("stable"), &json!(true))
     );
     s.cli_upload_text("hello-2.txt", "hello again", "acme");
-    for line in ["label acme stable --force", "unlabel acme stable"] {
+    for line in ["label set acme stable --force", "label delete acme stable"] {
         let e = s.try_pkgpod(line).unwrap_err();
         assert!(e.contains("label stable is protected"), "{line}: {e}");
     }
-    let e = s
-        .try_pkgpod("label acme stable --protect --force")
-        .unwrap_err();
-    assert!(e.contains("cannot be used with"), "{e}");
-    let e = s.try_pkgpod("label acme other --protect").unwrap_err();
+    // Protecting moves nothing: it takes no --force.
+    let (_, e) = s.unparsed("label protect acme stable --force");
+    assert!(e.contains("'--force'"), "{e}");
+    let e = s.try_pkgpod("label protect acme other").unwrap_err();
     assert!(e.contains("acme has no label other"), "{e}");
-    let out = s.pkgpod("label acme stable --unprotect");
+    let out = s.pkgpod("label unprotect acme stable");
     assert_eq!(out.trim(), "stable -> version 2, not protected");
     assert_eq!(
-        s.pkgpod("label acme stable --force").trim(),
+        s.pkgpod("label set acme stable --force").trim(),
         "stable -> version 3"
     );
-    s.pkgpod("unlabel acme stable");
-    assert_eq!(s.json(&["labels", "acme"]), json!([]));
+    s.pkgpod("label delete acme stable");
+    assert_eq!(s.json(&["label", "list", "acme"]), json!([]));
 }
 
-/// A rolling label (`pkgpod label --rolling`) follows the current
+/// A rolling label (`pkgpod label set --rolling`) follows the current
 /// version at each upload and is served there; moved by hand without
 /// --rolling it is pinned and stays. A rolling label names the current
 /// version only; its setting is audited.
@@ -235,11 +234,11 @@ fn labels_rolling_follow_uploads_and_pin_when_moved() {
     let s = Server::start();
     s.add_repo("acme files visibility=public");
     s.upload_text("acme", "hello.txt", "hello");
-    let out = s.pkgpod("label acme edge --rolling");
+    let out = s.pkgpod("label set acme edge --rolling");
     assert_eq!(out.trim(), "edge -> version 2, rolling");
     s.upload_text("acme", "hello-2.txt", "hello again");
     let edge = |s: &Server| {
-        let v = s.json(&["labels", "acme"]);
+        let v = s.json(&["label", "list", "acme"]);
         (v[0]["version"].clone(), v[0]["kind"].clone())
     };
     assert_eq!(edge(&s), (json!(3), json!("rolling")));
@@ -247,21 +246,21 @@ fn labels_rolling_follow_uploads_and_pin_when_moved() {
         get(&s.url("/acme/@edge/hello-2.txt"), None).1,
         "hello again"
     );
-    let row = s.pkgpod("labels acme");
+    let row = s.pkgpod("label list acme");
     assert!(
         row.lines()
             .any(|l| l.starts_with("edge") && l.contains(" rolling ")),
         "{row}"
     );
     let e = s
-        .try_pkgpod("label acme edge --rolling --force -v 2")
+        .try_pkgpod("label set acme edge --rolling --force -v 2")
         .unwrap_err();
     assert!(
         e.contains("a rolling label names the current version"),
         "{e}"
     );
     assert_eq!(
-        s.pkgpod("label acme edge --force -v 2").trim(),
+        s.pkgpod("label set acme edge --force -v 2").trim(),
         "edge -> version 2"
     );
     s.upload_text("acme", "hello-3.txt", "and again");
@@ -283,9 +282,9 @@ fn labels_path_refuses_a_skip_and_a_note_is_required() {
     let s = Server::start();
     s.add_repo("acme files label_path=dev,staging,prod label_note_required=true");
     s.upload_text("acme", "hello.txt", "hello");
-    let e = s.try_pkgpod("label acme dev").unwrap_err();
+    let e = s.try_pkgpod("label set acme dev").unwrap_err();
     assert!(e.contains("acme needs a note with each label set"), "{e}");
-    s.cli(&["label", "acme", "dev", "--note", "first build"])
+    s.cli(&["label", "set", "acme", "dev", "--note", "first build"])
         .unwrap();
     let skip = json!({"name": "prod", "note": "go"});
     let pw = admin_password(&s);
@@ -295,18 +294,19 @@ fn labels_path_refuses_a_skip_and_a_note_is_required() {
         v["error"],
         "label prod follows staging on acme's label_path (dev,staging,prod): acme has no label staging"
     );
-    s.cli(&["label", "acme", "staging", "--note", "tested"])
+    s.cli(&["label", "set", "acme", "staging", "--note", "tested"])
         .unwrap();
     s.upload_text("acme", "hello-2.txt", "hello again");
-    s.cli(&["label", "acme", "dev", "--force", "--note", "next"])
+    s.cli(&["label", "set", "acme", "dev", "--force", "--note", "next"])
         .unwrap();
     let e = s
-        .cli(&["label", "acme", "prod", "--note", "go"])
+        .cli(&["label", "set", "acme", "prod", "--note", "go"])
         .unwrap_err();
     assert!(e.contains("staging names version 2"), "{e}");
     let e = s
         .cli(&[
             "label",
+            "set",
             "acme",
             "staging",
             "--force",
@@ -316,10 +316,10 @@ fn labels_path_refuses_a_skip_and_a_note_is_required() {
         ])
         .unwrap_err();
     assert!(e.contains("only dev may be rolling"), "{e}");
-    s.cli(&["label", "acme", "prod", "-v", "2", "--note", "go"])
+    s.cli(&["label", "set", "acme", "prod", "-v", "2", "--note", "go"])
         .unwrap();
     let at: Vec<(String, i64)> = s
-        .json(&["labels", "acme"])
+        .json(&["label", "list", "acme"])
         .as_array()
         .unwrap()
         .iter()
@@ -335,7 +335,9 @@ fn labels_path_refuses_a_skip_and_a_note_is_required() {
         [("dev".into(), 3), ("prod".into(), 2), ("staging".into(), 2)]
     );
     for name in ["20261101", "20261101T000000Z"] {
-        let e = s.cli(&["label", "acme", name, "--note", "x"]).unwrap_err();
+        let e = s
+            .cli(&["label", "set", "acme", name, "--note", "x"])
+            .unwrap_err();
         assert!(e.contains("looks like a time"), "{name}: {e}");
     }
     let e = s
@@ -413,7 +415,7 @@ fn labels_blob_api_says_where_and_when_a_file_appeared() {
         .map(|b| format!("{b:02x}"))
         .collect();
     s.upload_text("acme", "hello.txt", "hello");
-    s.pkgpod("label acme rel");
+    s.pkgpod("label set acme rel");
     s.upload_text_replacing("acme", "hello.txt", "hello 2");
     s.upload_text("pub", "dir/hello.txt", "hello");
     let v = s.json(&["blob", &sha]);
@@ -594,7 +596,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         return;
     }
     let s = Server::start();
-    s.mkrepo("acme -f deb -s sign=false");
+    s.mkrepo("acme --format deb -s sign=false");
     let dist = ["op", "acme", "dist-set", "name=stable", "components=main"];
     s.cli(&[&dist[..], &["architectures=amd64", "-y"]].concat())
         .unwrap();
@@ -606,9 +608,10 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
     };
     let up = |file: String| s.cli(&["upload", "acme", &file]).unwrap();
     up(deb("hello", "1.0.0", ""));
-    s.cli(&["label", "acme", "prod"]).unwrap();
+    s.cli(&["label", "set", "acme", "prod"]).unwrap();
     up(deb("libfoo", "2.0", ""));
-    s.cli(&["label", "acme", "edge", "--rolling"]).unwrap();
+    s.cli(&["label", "set", "acme", "edge", "--rolling"])
+        .unwrap();
     up(deb("hello", "1.1.0", "Depends: libfoo (>= 2)\n"));
     let current = |s: &Server| s.json(&["status", "acme"])["version"]["seq"].as_i64();
     assert_eq!(current(&s), Some(5));
@@ -653,7 +656,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         json!({"kind": "hotfix", "label": "prod", "version": 3}),
         "{v}"
     );
-    let labels = s.json(&["labels", "acme"]);
+    let labels = s.json(&["label", "list", "acme"]);
     let at: Vec<(String, i64, String)> = labels
         .as_array()
         .unwrap()
@@ -697,10 +700,10 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
     assert_eq!(current(&s), Some(7));
     let v = s.json(&["versions", "acme"]);
     assert_eq!((&v[0]["seq"], &v[0]["parent"]), (&json!(7), &json!(5)));
-    assert_eq!(s.json(&["labels", "acme"])[0]["version"], 7);
+    assert_eq!(s.json(&["label", "list", "acme"])[0]["version"], 7);
 
     // From another repository's paths: its plan first, then applied.
-    s.mkrepo("dev -f deb -s sign=false");
+    s.mkrepo("dev --format deb -s sign=false");
     s.cli(&[
         "op",
         "dev",
@@ -772,7 +775,7 @@ fn plan_package_diff_and_versions_graph() {
     }
     let s = Server::start();
     for r in ["dev", "prod"] {
-        s.mkrepo(&format!("{r} -f deb -s sign=false"));
+        s.mkrepo(&format!("{r} --format deb -s sign=false"));
         s.cli(&[
             "op",
             r,
@@ -852,7 +855,7 @@ fn plan_package_diff_and_versions_graph() {
     let path = "dists/stable/main/hello_1.1.0_amd64.deb";
     s.cli(&["promote", "dev", "prod", path, "-v", "5", "-y"])
         .unwrap();
-    s.cli(&["label", "prod", "prod"]).unwrap();
+    s.cli(&["label", "set", "prod", "prod"]).unwrap();
     s.cli(&["rollback", "prod", "2", "-y"]).unwrap();
     let fix = pkgpod_deb::testutil::build_deb(&debs, "hello", "1.1.1", "amd64", "xz", "");
     s.cli(&[
@@ -929,9 +932,9 @@ fn plan_package_diff_and_versions_graph() {
 fn a_signed_state_verifies_and_its_serial_grows() {
     let s = Server::start();
     crate::formats::main_key(&s);
-    s.mkrepo("acme -f files");
+    s.mkrepo("acme --format files");
     s.upload_text("acme", "docs/readme.txt", "hello\n");
-    s.cli(&["label", "acme", "stable"]).unwrap();
+    s.cli(&["label", "set", "acme", "stable"]).unwrap();
     let key = s.dir.path().join("acme.asc");
     std::fs::write(&key, s.cli(&["key", "public", "main"]).unwrap()).unwrap();
     let key = key.to_str().unwrap();
@@ -958,7 +961,8 @@ fn a_signed_state_verifies_and_its_serial_grows() {
     // A new version, the label moved to it: a higher serial, and the
     // state before refused to whoever saw it.
     s.upload_text("acme", "docs/news.txt", "acme 1.0.0\n");
-    s.cli(&["label", "acme", "stable", "--force"]).unwrap();
+    s.cli(&["label", "set", "acme", "stable", "--force"])
+        .unwrap();
     let floor = one.to_string();
     let v = s.json(&["verify-state", "acme", "--key", key, "--serial", &floor]);
     let two = v["serial"].as_i64().unwrap();

@@ -396,7 +396,7 @@ name a version asked lacks,
 in the kept versions (not detached) from the first that held one there
 on, `HELD_WALK` (50) of them at most.
 
-**Labels** name a version (`pkgpod label <repo> <label>`); a label
+**Labels** name a version (`pkgpod label set <repo> <label>`); a label
 does not look like a version number or a time (`crate::check_label`)
 and moves only with `force`. A
 labelled version is served at `<address>/@<label>/` (npm:
@@ -992,7 +992,7 @@ Server-Sent Events from `/jobs/<id>/stream`: `log` events carry the
 lines written after a byte offset (the event id, so a browser that
 reconnects continues where it was), `state` events the job's state,
 first and whenever it changes (a queued job starts), and an `end`
-event the final state. `pkgpod job <id>` and `GET /api/v1/jobs/<id>`
+event the final state. `pkgpod job show <id>` and `GET /api/v1/jobs/<id>`
 give the log's end, at most 256 KiB in whole lines (a last line longer
 than that: its end, from a character's start; `?from=` reads on from a
 byte, as `sync --wait` follows it, a piece of a longer line ending
@@ -1288,7 +1288,7 @@ reading in readyz, doctor, `/metrics` and the console alike.
 - `egress.rs`: `App::egress`, the one `Egress` every fetch from
   elsewhere goes out by, made from `upstream_allow` and `egress_proxy`
   as the data is opened and again when either is set.
-- `logs.rs`: the newest log events, in memory, for `pkgpod logs` and
+- `logs.rs`: the newest log events, in memory, for `pkgpod job log` and
   the console; `cli_dl.rs`: the `pkgpod` binary and its install script
   from the management listener; `notes.rs`: a files directory's
   `.HEADER.md` and `.FOOTER.md`, rendered for its listing.

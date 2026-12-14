@@ -17,7 +17,7 @@ fn cran_bug_equal_versions_are_one() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rpkgs -f cran");
+    let tok = repo_token(&s, "rpkgs --format cran");
     let work = s.dir.path().join("cranbug");
     let upload = |ver: &str| {
         let d = work.join(ver);
@@ -41,7 +41,7 @@ fn cran_packages_with_r() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rpkgs -f cran");
+    let tok = repo_token(&s, "rpkgs --format cran");
     // Packages built by R CMD build.
     let work = s.dir.path().join("rwork");
     let mut build = String::from("set -e; cd /work\n");
@@ -74,7 +74,7 @@ fn cran_packages_with_r() {
     };
     let (st, out) = upload("hellopk_1.0.tar.gz");
     assert_eq!(st, 201, "{out}");
-    s.cli(&["label", "rpkgs", "first"]).unwrap();
+    s.cli(&["label", "set", "rpkgs", "first"]).unwrap();
     for f in ["hellopk_1.1.tar.gz", "toolpk_0.1.tar.gz"] {
         answered(201, upload(f));
     }

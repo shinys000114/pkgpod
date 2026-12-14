@@ -381,7 +381,7 @@ pub fn check_picked(app: &App, s: &Value) -> Result<()> {
         if let Some(n) = names.iter().find(|n| !have.contains(n)) {
             return Err(Error::field(
                 key,
-                format!("there is no hook {n:?} (pkgpod hooks list)"),
+                format!("there is no hook {n:?} (pkgpod hook list)"),
             ));
         }
     }

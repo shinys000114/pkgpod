@@ -183,18 +183,9 @@ pub(crate) enum Cmd {
         graph: bool,
     },
     /// The versions a files repository keeps of a file (where a
-    /// file_history rule matches its path), newest first; or delete one.
-    History {
-        repo: String,
-        path: String,
-        /// Delete version N (its number), not the file there now: S3's
-        /// DeleteObjectVersion. Its blob goes at the next gc.
-        #[arg(long, value_name = "N")]
-        rm: Option<u64>,
-        // Lane d (P10b): --rm without asking.
-        #[command(flatten)]
-        yes: cmd::Yes,
-    },
+    /// file_history rule matches its path): list them, delete one.
+    #[command(subcommand)]
+    History(cmd::HistoryCmd),
     /// What changed between two versions (to: the current one).
     Diff {
         repo: String,
@@ -205,36 +196,9 @@ pub(crate) enum Cmd {
         #[arg(long)]
         packages: bool,
     },
-    /// Name a version (default: the current one); protect or unprotect
-    /// a label.
-    Label {
-        repo: String,
-        name: String,
-        /// The version to name: a number or label (default: the current one).
-        #[arg(long, short)]
-        version: Option<String>,
-        /// A note kept with the label.
-        #[arg(long, default_value = "")]
-        note: String,
-        /// Move an existing label.
-        #[arg(long)]
-        force: bool,
-        /// Protect the label (repository admins): it is neither moved
-        /// nor removed until it is unprotected.
-        #[arg(long, conflicts_with_all = ["version", "note", "force", "unprotect", "rolling"])]
-        protect: bool,
-        /// Unprotect a protected label (repository admins).
-        #[arg(long, conflicts_with_all = ["version", "note", "force", "rolling"])]
-        unprotect: bool,
-        /// Follow the current version at each commit (moved by hand
-        /// later without --rolling, it stays where it is put).
-        #[arg(long)]
-        rolling: bool,
-    },
-    /// The labels of a repository.
-    Labels { repo: String },
-    /// Remove a label.
-    Unlabel { repo: String, name: String },
+    /// Labels: names of versions (set, list, delete, protect, unprotect).
+    #[command(subcommand)]
+    Label(cmd::LabelCmd),
     /// Make a new version with the state of an old one.
     Rollback {
         repo: String,
@@ -330,12 +294,12 @@ pub(crate) enum Cmd {
     /// Hooks: checks a repository runs on uploads before publishing
     /// (its setting hooks_before; server admins).
     #[command(subcommand)]
-    Hooks(cmd::HooksCmd),
+    Hook(cmd::HookCmd),
     /// Uploads held for review by a repository's checks: list them,
     /// show one, release or reject it (repository admins).
     ///
-    /// `pkgpod held list REPO [ID]`, `pkgpod held release REPO ID`,
-    /// `pkgpod held reject REPO ID [--reason T]`
+    /// `pkgpod held list REPO`, `pkgpod held show REPO ID`,
+    /// `pkgpod held release REPO ID`, `pkgpod held reject REPO ID [--reason T]`
     Held(cmd::HeldArgs),
     /// Serving listeners.
     #[command(subcommand)]
@@ -401,47 +365,10 @@ pub(crate) enum Cmd {
         #[arg(long, short)]
         wait: bool,
     },
-    /// Recent jobs (of one repository, or all).
-    Jobs {
-        repo: Option<String>,
-        /// Only those in this state: queued, running, ok, failed,
-        /// cancelled, stopped, or active (queued or running); server
-        /// admins.
-        #[arg(long)]
-        state: Option<String>,
-        /// Only syncs, imports, republishes, scans, full checks or
-        /// backups (check, backup: the server's own); server admins.
-        #[arg(long)]
-        kind: Option<String>,
-        /// At most this many, the newest first.
-        #[arg(short = 'n', long)]
-        limit: Option<usize>,
-        /// Only jobs older than this one (the next page).
-        #[arg(long)]
-        before: Option<i64>,
-    },
-    /// The server's recent log, since it started (server admins).
-    Logs {
-        /// error, warn, info, debug, trace: that or more severe.
-        #[arg(long, default_value = "info")]
-        level: String,
-        /// Only events with this text.
-        #[arg(long)]
-        grep: Option<String>,
-        /// How many of the newest.
-        #[arg(short = 'n', long, default_value_t = 100)]
-        lines: usize,
-        /// Keep printing new events as they come.
-        #[arg(short, long)]
-        follow: bool,
-    },
-    /// A job and its log.
-    Job {
-        id: i64,
-        /// Stop it.
-        #[arg(long)]
-        cancel: bool,
-    },
+    /// Jobs: list them, show one with its log, cancel one; and the
+    /// server's own log.
+    #[command(subcommand)]
+    Job(cmd::JobCmd),
     /// What a repository's cleanup rules remove now (a plan; -y
     /// applies); without one, the daily cleanup of every repository, now
     /// (server admin).
@@ -452,14 +379,8 @@ pub(crate) enum Cmd {
     },
     /// A proxy's cache: list it (by path prefix), pin, unpin, evict or
     /// prefetch paths, or forget its cached lists (kept files stay).
-    Cache {
-        repo: String,
-        /// list, pin, unpin, evict, prefetch or forget-lists.
-        #[arg(default_value = "list")]
-        action: String,
-        /// Paths (list: a prefix).
-        paths: Vec<String>,
-    },
+    #[command(subcommand)]
+    Cache(cmd::CacheCmd),
     /// Downloads of a repository, by day and by package.
     Downloads {
         repo: String,
@@ -470,19 +391,13 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "")]
         name: String,
     },
-    /// A private repository's badge token (repository admin): shows its
-    /// badges at `/.well-known/pkgpod/badges/<repo>/<kind>.svg?token=`.
-    Badge {
-        repo: String,
-        /// Make a new one (the old one stops working).
-        #[arg(long, conflicts_with = "remove")]
-        new: bool,
-        /// Remove it: the badges are not shown.
-        #[arg(long)]
-        remove: bool,
-    },
-    /// Show the server's settings, or change them (server admin).
-    Settings(settings::SettingsArgs),
+    /// A private repository's badge token (repository admins): it shows
+    /// its badges at `/.well-known/pkgpod/badges/<repo>/<kind>.svg?token=`.
+    #[command(subcommand)]
+    Badge(cmd::BadgeCmd),
+    /// The server's settings: show them, or change some (server admins).
+    #[command(subcommand)]
+    Settings(settings::SettingsCmd),
     /// What is wrong, each finding with the command that fixes it;
     /// nothing is fixed. From any host: the server reached (and its
     /// TLS), the CLI's and the server's versions, the token's expiry, the
@@ -613,51 +528,18 @@ pub(crate) enum Cmd {
         arch: Option<String>,
     },
     // Lane s (P9b): states, redactions, names.
-    /// A package version's state in a hosted repository or a proxy
-    /// (repository admins); without NAME@VERSION, those not available.
-    /// hidden: left out of the indexes, its files served still (as a
-    /// yank); quarantined: left out, and its files refused (403);
-    /// available: neither. A hosted repository is published again.
-    ///
-    /// pkgpod state ppa hello@1.0.0 quarantined --reason "a bad build"
-    State {
-        repo: String,
-        /// The package version, NAME@VERSION (the last @ splits them).
-        package: Option<String>,
-        /// hidden, quarantined or available.
-        #[arg(requires = "package", value_parser = ["hidden", "quarantined", "available"])]
-        state: Option<String>,
-        /// Why: said to a client refused a quarantined version's file.
-        #[arg(long, default_value = "")]
-        reason: String,
-    },
-    /// Redact a file of a hosted repository or a proxy (repository
-    /// admins): every address of the repository answers it 410 Gone,
-    /// with why; its admins can still fetch it (pkgpod redactions).
-    ///
-    /// pkgpod redact ppa pool/main/h/hello/hello_1.0_amd64.deb --reason "holds a key"
-    Redact {
-        repo: String,
-        /// The file's path in the current version (or a proxy's cache),
-        /// or sha256:<hex>.
-        path: String,
-        /// Why: said to a client refused the file.
-        #[arg(long, default_value = "")]
-        reason: String,
-    },
-    /// Serve a redacted file again (repository admins).
-    Unredact {
-        repo: String,
-        /// A path a redacted file was at (as pkgpod redactions lists
-        /// it), or sha256:<hex>.
-        path: String,
-    },
-    /// The redacted files of a hosted repository or a proxy
-    /// (repository admins).
-    Redactions { repo: String },
+    /// Package versions' states in a hosted repository or a proxy
+    /// (repository admins): hidden, quarantined or available.
+    #[command(subcommand)]
+    State(cmd::StateCmd),
+    /// Redacted files of a hosted repository or a proxy (repository
+    /// admins): every address of the repository answers one 410 Gone,
+    /// with why; its admins can still fetch it.
+    #[command(subcommand)]
+    Redaction(cmd::RedactionCmd),
     /// Package names of a hosted repository.
     #[command(subcommand)]
-    Names(NamesCmd),
+    Name(NameCmd),
     // Lane x (P9c): explain.
     /// Why a repository does not serve a package's versions, or serves
     /// them in part: for each version (or the one asked) its state,
@@ -675,7 +557,7 @@ pub(crate) enum Cmd {
     // Lane x (P9c): share links.
     /// Share one file of a repository (its writers): a link whoever has
     /// it downloads the file by, without logging in, until it expires
-    /// and at most --uses times; list and revoke the repository's links.
+    /// and at most --uses times; list and delete the repository's links.
     ///
     /// pkgpod share create docs manual/install.pdf --expires 2d --uses 5
     #[command(subcommand)]
@@ -686,12 +568,12 @@ pub(crate) enum Cmd {
     /// and Forgejo, any OpenID provider), LDAP directories that check
     /// passwords, and the teams their groups put people in.
     ///
-    /// pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+    /// pkgpod signin create corp --kind gitea --client-id pkgpod --issuer https://git.example.org
     #[command(subcommand)]
     Signin(cmd::signin::SigninCmd),
 }
 
-/// `pkgpod share create|list|revoke`.
+/// `pkgpod share create|list|delete`.
 #[derive(Subcommand)]
 pub(crate) enum ShareCmd {
     /// Make a link to a file: its address is printed once. The file is
@@ -705,9 +587,9 @@ pub(crate) enum ShareCmd {
         repo: String,
         /// The file: a path of the current version, or @N/PATH.
         path: String,
-        /// How long it works: an hour to 30 days, as 90m, 12h, 7d (or
-        /// seconds).
-        #[arg(long, default_value = "7d", value_parser = crate::cmd::share_life)]
+        /// How long it works: an hour to 30 days, as 90m, 12h, 7d (a
+        /// number alone: days).
+        #[arg(long, default_value = "7d", value_parser = crate::cmd::duration)]
         expires: i64,
         /// Downloads it answers at most (default: not counted).
         #[arg(long)]
@@ -718,25 +600,26 @@ pub(crate) enum ShareCmd {
     },
     /// A repository's share links (its writers), none's address.
     List { repo: String },
-    /// Revoke a share link, by its id (pkgpod share list).
-    Revoke { repo: String, id: i64 },
+    /// Delete a share link, by its id (pkgpod share list): it stops
+    /// working.
+    Delete { repo: String, id: i64 },
 }
 
-/// `pkgpod names`.
+/// `pkgpod name`.
 #[derive(Subcommand)]
-pub(crate) enum NamesCmd {
+pub(crate) enum NameCmd {
     /// Claim a package name for a hosted repository (repository
     /// admins): its first upload is let through though a proxy of its
     /// format fetched the name upstream first (protect_names), and those
     /// proxies fetch it no more.
     ///
-    /// pkgpod names claim js acme-tool
+    /// pkgpod name claim js acme-tool
     Claim { repo: String, name: String },
     /// Release a package name of a hosted repository (repository
     /// admins) once no version it keeps (by retention or a label) has
     /// it: proxies of its format fetch the name again.
     ///
-    /// pkgpod names release js acme-tool
+    /// pkgpod name release js acme-tool
     Release { repo: String, name: String },
 }
 
@@ -780,7 +663,7 @@ enum AdminCmd {
     /// --admin, of a server admin only, it is of role admin; with
     /// --destroy too, it may do what cannot be undone, for a day.
     ///
-    /// sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1
+    /// sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1d
     Token {
         /// The user it acts for.
         #[arg(long)]
@@ -794,9 +677,9 @@ enum AdminCmd {
         /// its prefixes).
         #[arg(long, value_delimiter = ',')]
         repos: Vec<String>,
-        /// Days until it stops working, 1 to 36500 (default: never; 1
-        /// with --destroy).
-        #[arg(long, value_name = "DAYS")]
+        /// How long it works, in whole days: 30d (a number alone: days),
+        /// 1 to 36500 days (default: never; a day with --destroy).
+        #[arg(long, value_name = "DURATION", value_parser = crate::cmd::whole_days)]
         expires: Option<i64>,
         /// Its name in the token list.
         #[arg(long, default_value = "host")]

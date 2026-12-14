@@ -3,7 +3,7 @@
 //! Why a version is not served (`pkgpod explain`, lane x of P9c): the
 //! reasons a hosted repository, a proxy and a group give, in the words
 //! their clients are refused with; and a proxy's version opened before
-//! its cooldown ends (`pkgpod state … available`).
+//! its cooldown ends (`pkgpod state set … available`).
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -87,7 +87,7 @@ fn utc(t: i64, fmt: &str) -> String {
 fn explain_a_hosted_registry_and_a_group() {
     let s = Server::start();
     add_users(&s, &["dev", "guest"]);
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     cli_ok(&s, "grant set js user:dev read");
     let w = cli_token(&s, "w --repos js --write");
     for v in ["1.0.0", "1.1.0", "2.0.0", "3.0.0"] {
@@ -95,6 +95,7 @@ fn explain_a_hosted_registry_and_a_group() {
     }
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello@1.0.0",
         "quarantined",
@@ -104,6 +105,7 @@ fn explain_a_hosted_registry_and_a_group() {
     .unwrap();
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello@1.1.0",
         "hidden",
@@ -113,7 +115,8 @@ fn explain_a_hosted_registry_and_a_group() {
     .unwrap();
     let sha = sha_of(b"hello 2.0.0");
     s.cli(&[
-        "redact",
+        "redaction",
+        "create",
         "js",
         &format!("sha256:{sha}"),
         "--reason",
@@ -122,7 +125,7 @@ fn explain_a_hosted_registry_and_a_group() {
     .unwrap();
     // An upload held for review.
     let say = "echo '{\"result\":\"quarantine\",\"message\":\"q looked\"}'";
-    s.cli(&["hooks", "add", "q", "--command", "/bin/sh", "-c", say])
+    s.cli(&["hook", "create", "q", "--command", "/bin/sh", "-c", say])
         .unwrap();
     cli_ok(&s, "repo set js hooks_before=q");
     assert_eq!(publish(&s, &w, "js", "hello", "4.0.0"), 202);
@@ -211,7 +214,7 @@ fn explain_a_hosted_registry_and_a_group() {
 
     // Names: claimed (and so not fetched by npm's proxies); a new name
     // publish_rules give to the admins.
-    cli_ok(&s, "names claim js acme");
+    cli_ok(&s, "name claim js acme");
     let v = explained(&s, Who::User("dev"), "js", "name=acme");
     let kinds: Vec<&Value> = v["about"]
         .as_array()
@@ -238,7 +241,7 @@ fn explain_a_hosted_registry_and_a_group() {
     // Through a group: the member that has it, and its reasons; to a
     // reader of the group alone, the member unnamed.
     cli_ok(&s, "repo set js hooks_before=");
-    cli_ok(&s, "repo create all -f npm -k group -s members=js");
+    cli_ok(&s, "repo create all --format npm -k group -s members=js");
     cli_ok(&s, "grant set all user:dev read");
     cli_ok(&s, "grant set all user:guest read");
     let v = explained(&s, Who::User("dev"), "all", "name=hello&version=1.0.0");
@@ -257,8 +260,11 @@ fn explain_a_hosted_registry_and_a_group() {
     assert!(out.contains("hello comes from js."), "{out}");
     assert!(out.contains("    1.0.0  quarantined: "), "{out}");
     // A group of a format that answers paths, not names.
-    cli_ok(&s, "repo create docs -f files");
-    cli_ok(&s, "repo create both -f files -k group -s members=docs");
+    cli_ok(&s, "repo create docs --format files");
+    cli_ok(
+        &s,
+        "repo create both --format files -k group -s members=docs",
+    );
     let v = explained(&s, admin, "both", "name=hello");
     assert!(
         v["about"][0]["says"]
@@ -272,7 +278,7 @@ fn explain_a_hosted_registry_and_a_group() {
 /// A proxy's cooldown, explained in words with the time it opens, which
 /// its 403 says too (its first sight and the upstream's time to its
 /// admin); a version opened early
-/// by its admin (`pkgpod state … available`) is listed and served, and
+/// by its admin (`pkgpod state set … available`) is listed and served, and
 /// the audit says so. A name a hosted registry publishes is refused by
 /// the proxy, as its 404 says.
 #[test]
@@ -310,7 +316,7 @@ fn npm_proxy_cooldown_opened_early() {
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=30"
         ),
     );
@@ -354,6 +360,7 @@ fn npm_proxy_cooldown_opened_early() {
     let out = s
         .cli(&[
             "state",
+            "set",
             "np",
             "hello@2.0.0",
             "available",
@@ -382,14 +389,14 @@ fn npm_proxy_cooldown_opened_early() {
     );
     let v = explained(&s, Who::Anon, "np", "name=hello");
     assert!(reasons(&v, "2.0.0").is_empty(), "{v}");
-    let out = cli_ok(&s, "state np hello@2.0.0 available");
+    let out = cli_ok(&s, "state set np hello@2.0.0 available");
     assert!(out.contains("(already)"), "{out}");
     // Another version, of another name, is held back still.
     assert_eq!(npm_versions(&s, "np", "acme"), ["1.0.0"]);
 
     // A name a hosted registry publishes: the proxy's 404, as it says
     // it.
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     let w = cli_token(&s, "w --repos js --write");
     assert_eq!(publish(&s, &w, "js", "left-pad", "1.0.0"), 201);
     let r = send_as(
@@ -406,7 +413,7 @@ fn npm_proxy_cooldown_opened_early() {
     assert!(said.starts_with(&r.h("x-pkgpod-why").unwrap()), "{said}");
     assert_eq!(
         said,
-        "published here by js (once no version js keeps has it: pkgpod names release js left-pad): np does not fetch left-pad (404)"
+        "published here by js (once no version js keeps has it: pkgpod name release js left-pad): np does not fetch left-pad (404)"
     );
 }
 
@@ -418,7 +425,7 @@ fn explain_a_proxys_name_filters() {
     let s = Server::start();
     cli_ok(
         &s,
-        "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/ \
+        "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:9/ \
          -s include=@acme/*,acme-secret -s exclude=acme-secret",
     );
     add_users(&s, &["dev"]);

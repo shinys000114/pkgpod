@@ -17,7 +17,7 @@ use crate::common::*;
 /// Makes proxy `name` of `format` for `upstream`, public, with `more`
 /// (other settings, each after `-s`).
 fn proxy(s: &Server, name: &str, format: &str, upstream: &str, more: &str) {
-    let line = format!("repo create {name} -f {format} -k proxy -s upstream={upstream}");
+    let line = format!("repo create {name} --format {format} -k proxy -s upstream={upstream}");
     cli_ok(s, &format!("{line} -s visibility=public {more}"));
 }
 
@@ -195,7 +195,7 @@ fn upstream_hidden_from_callers_below_write() {
     let up = format!("http://127.0.0.1:{up_port}/npm/");
     let src = format!("http://127.0.0.1:{src_port}/files/");
     proxy(&s, "np", "npm", &up, "");
-    let mirror = format!("repo create fm -f files -k mirror -s source={src}");
+    let mirror = format!("repo create fm --format files -k mirror -s source={src}");
     cli_ok(&s, &format!("{mirror} -s visibility=public"));
     add_users(&s, &["rd", "wr"]);
     cli_each(
@@ -312,7 +312,7 @@ fn proxy_documents_read_are_marked_used() {
     // A row's (fetched, used), as the cache lists it (the marks of use
     // are written then).
     let row = |repo: &str, path: &str| {
-        let v = s.json(&["cache", repo]);
+        let v = s.json(&["cache", "list", repo]);
         v["rows"]
             .as_array()
             .unwrap()
@@ -386,8 +386,8 @@ fn proxy_and_group_304s_carry_no_content_type() {
     proxy(&s, "fp", "files", &at, "");
     cli_each(
         &s,
-        "repo create cg -f cargo -k group -s members=cp -s visibility=public
-         repo create fg -f files -k group -s members=fp -s visibility=public",
+        "repo create cg --format cargo -k group -s members=cp -s visibility=public
+         repo create fg --format files -k group -s members=fp -s visibility=public",
     );
     let c = reqwest::blocking::Client::new();
     for (path, ct) in [
@@ -633,7 +633,7 @@ fn maven_snapshot_slow_file_is_served_whole_and_asked_again() {
         (r.status().as_u16(), r.bytes().unwrap().to_vec())
     };
     assert_eq!(got(), (200, build(1)));
-    let rows = s.json(&["cache", "snap"])["rows"].clone();
+    let rows = s.json(&["cache", "list", "snap"])["rows"].clone();
     let row = (&rows[0]["kind"], &rows[0]["size"]);
     assert_eq!(row, (&json!("meta"), &json!(64 * 1024)), "{rows}");
     *jar.lock().unwrap() = build(2);
@@ -707,16 +707,16 @@ fn secret_sealed_at_rest_and_never_echoed() {
     s.add_user("boss", &[("px", "admin"), ("h", "admin")]);
     s.add_user("dev", &[("px", "write")]);
     let (pass, token) = ("hello-pass-1", "hello-token-1");
-    let set = ["repo", "secret", "px", "set", "basic", "--user", "acme"];
+    let set = ["repo", "secret", "set", "px", "basic", "--user", "acme"];
     let out = s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), pass);
     assert_eq!(
         out.unwrap().trim(),
         "px: basic secret set for http://127.0.0.1:9"
     );
     // The CLI refuses what it can before it asks for the value.
-    let err = cli_fails(&s, "repo secret px set basic --secret-stdin");
+    let err = cli_fails(&s, "repo secret set px basic --secret-stdin");
     assert!(err.contains("needs --user"), "{err}");
-    let err = cli_fails(&s, "repo secret px set digest --secret-stdin");
+    let err = cli_fails(&s, "repo secret set px digest --secret-stdin");
     assert!(err.contains("basic or bearer"), "{err}");
     let at = "/api/v1/repos/px/secrets";
     let boss = As::User("boss", "boss-password");
@@ -754,8 +754,8 @@ fn secret_sealed_at_rest_and_never_echoed() {
     }
 
     // Listed by origin: whose upstream it is now, who set it.
-    let list = s.pkgpod("repo secret px list");
-    let rows = s.json(&["repo", "secret", "px", "list"]);
+    let list = s.pkgpod("repo secret list px");
+    let rows = s.json(&["repo", "secret", "list", "px"]);
     let seen: Vec<(&str, &str, &str, bool)> = rows
         .as_array()
         .unwrap()
@@ -797,14 +797,17 @@ fn secret_sealed_at_rest_and_never_echoed() {
     assert_eq!(mode_of(&data.join("secrets.key")), 0o600);
 
     // Removed: the upstream's, then the one named.
-    assert_eq!(s.pkgpod("repo secret px rm").trim(), "px: secret removed");
-    let err = cli_fails(&s, "repo secret px rm");
+    assert_eq!(
+        s.pkgpod("repo secret delete px").trim(),
+        "px: secret deleted"
+    );
+    let err = cli_fails(&s, "repo secret delete px");
     assert!(
         err.contains("no upstream secret for http://127.0.0.1:9"),
         "{err}"
     );
-    s.pkgpod("repo secret px rm --origin https://other.example.org/");
-    assert_eq!(s.json(&["repo", "secret", "px", "list"]), json!([]));
+    s.pkgpod("repo secret delete px --origin https://other.example.org/");
+    assert_eq!(s.json(&["repo", "secret", "list", "px"]), json!([]));
 }
 
 /// A proxy's secrets go with it: none is left, and one made again
@@ -813,9 +816,9 @@ fn secret_sealed_at_rest_and_never_echoed() {
 fn secret_gone_with_the_repository() {
     let s = Server::start();
     proxy(&s, "px", "npm", "http://127.0.0.1:9/", "");
-    let set = ["repo", "secret", "px", "set", "bearer", "--secret-stdin"];
+    let set = ["repo", "secret", "set", "px", "bearer", "--secret-stdin"];
     s.cli_in(&set, "hello-token-1").unwrap();
-    let rows = s.json(&["repo", "secret", "px", "list"]);
+    let rows = s.json(&["repo", "secret", "list", "px"]);
     assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
     s.pkgpod("repo delete px -y");
     let db = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
@@ -824,7 +827,7 @@ fn secret_gone_with_the_repository() {
         .unwrap();
     assert_eq!(left, 0);
     proxy(&s, "px", "npm", "http://127.0.0.1:9/", "");
-    assert_eq!(s.json(&["repo", "secret", "px", "list"]), json!([]));
+    assert_eq!(s.json(&["repo", "secret", "list", "px"]), json!([]));
 }
 
 /// What a [`noting`] upstream was sent: each request's path and its
@@ -947,7 +950,7 @@ fn meta_fetch_named_urls_and_redirects_stay_within_reach() {
         assert!(!asked.iter().any(|a| a == p), "{p} asked: {asked:?}");
     }
     assert!(asked.iter().any(|a| a == "/acme"), "{asked:?}");
-    let rows = s.json(&["cache", "np"])["rows"].clone();
+    let rows = s.json(&["cache", "list", "np"])["rows"].clone();
     // Rows come newest use first; the three may fall in two seconds.
     let mut kept: Vec<&str> = rows
         .as_array()
@@ -982,7 +985,7 @@ fn meta_fetch_sends_a_secret_to_its_upstream_s_origin_alone() {
         _ => None,
     });
     proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
-    let set = ["repo", "secret", "np", "set", "basic", "--user", "ci"];
+    let set = ["repo", "secret", "set", "np", "basic", "--user", "ci"];
     s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "hello")
         .unwrap();
     for p in ["/np/hello", "/np/hello/-/hello-1.0.0.tgz", "/np/hop"] {
@@ -1021,7 +1024,7 @@ fn meta_fetch_asks_once_for_requests_at_once() {
     proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
     cli_ok(
         &s,
-        "repo create ng -f npm -k group -s members=np -s visibility=public",
+        "repo create ng --format npm -k group -s members=np -s visibility=public",
     );
     let asks: Vec<_> = [
         "/np/hello",
@@ -1088,7 +1091,7 @@ fn meta_fetch_a_files_proxy_s_own_requests_go_as_its_flights_do() {
         _ => None,
     });
     proxy(&s, "fp", "files", &format!("http://127.0.0.1:{port}/"), "");
-    let set = ["repo", "secret", "fp", "set", "bearer", "--secret-stdin"];
+    let set = ["repo", "secret", "set", "fp", "bearer", "--secret-stdin"];
     s.cli_in(&set, "hello").unwrap();
     let ask = |m: Method, p: &str| send_as(m, &s.url(p), Who::Anon, "");
     assert_eq!(ask(Method::HEAD, "/fp/a.txt").status, 200);
@@ -1119,7 +1122,7 @@ fn packument_of(name: &str, url: &str, tgz: &[u8]) -> Vec<u8> {
 
 /// The paths of a proxy's cache.
 fn cached(s: &Server, repo: &str) -> Vec<String> {
-    let rows = s.json(&["cache", repo])["rows"].clone();
+    let rows = s.json(&["cache", "list", repo])["rows"].clone();
     let mut kept: Vec<String> = rows
         .as_array()
         .unwrap()
@@ -1226,7 +1229,7 @@ fn webhooks_upstream_tell_a_failing_source_and_its_recovery() {
     });
     let (url, got) = receiver(Arc::new(AtomicU16::new(200)));
     let to = format!("{url}/up");
-    s.cli(&["webhook", "add", "up", &to, "--events", "upstream"])
+    s.cli(&["webhook", "create", "up", &to, "--events", "upstream"])
         .unwrap();
     let fallbacks = format!("-s fallbacks=http://127.0.0.1:{fb}/");
     proxy(
@@ -1402,7 +1405,7 @@ fn fallback_settings_are_set_as_the_upstream_is() {
         ("files", "http://127.0.0.1:9/"),
     ] {
         let line = format!(
-            "repo create x{format} -f {format} -k proxy -s upstream={up} -s fallbacks=http://127.0.0.1:8/"
+            "repo create x{format} --format {format} -k proxy -s upstream={up} -s fallbacks=http://127.0.0.1:8/"
         );
         let e = s.try_pkgpod(&line).unwrap_err();
         assert!(e.contains("setting fallbacks: "), "{format}: {e}");
@@ -1433,7 +1436,7 @@ fn fallback_settings_are_set_as_the_upstream_is() {
         v["error"].as_str().unwrap().contains("server admins"),
         "{v}"
     );
-    s.pkgpod("settings --upstream-allow 127.0.0.2");
+    s.pkgpod("settings set --upstream-allow 127.0.0.2");
     let to = json!({"settings": {"upstream": "http://127.0.0.2:9/", "fallbacks": ["http://127.0.0.1:7/"]}});
     let (st, v) = patch(to);
     assert_eq!(st, 403, "{v}");

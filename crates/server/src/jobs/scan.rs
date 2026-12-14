@@ -7,7 +7,7 @@
 //! each file with a secret, a line for each one found (where, the rule,
 //! the first characters of its value), then every path and version the
 //! file is at, and ends with the commands that would redact those files
-//! (`pkgpod redact`), one a file, for a repository admin to run after a
+//! (`pkgpod redaction create`), one a file, for a repository admin to run after a
 //! look. Its report holds them as JSON ([`Report`]).
 //!
 //! A file is read once, whatever paths and versions it is at: under its
@@ -42,7 +42,7 @@ pub const PROGRESS_EVERY: usize = 500;
 /// A secret a scan found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Found {
-    /// The file it is in, as `pkgpod redact` takes it: its path in the
+    /// The file it is in, as `pkgpod redaction create` takes it: its path in the
     /// current version, else `sha256:<hex>`.
     pub file: String,
     /// Where it is: the file (`@<n>/<path>` where the current version
@@ -95,7 +95,7 @@ pub struct Report {
 pub fn redact_command(repo: &str, file: &str, rules: &[&str]) -> String {
     let why = format!("secret found by repo scan: {}", rules.join(", "));
     format!(
-        "pkgpod redact {} {} --reason {}",
+        "pkgpod redaction create {} {} --reason {}",
         shell(repo),
         shell(file),
         shell(&why)
@@ -309,7 +309,7 @@ pub fn run(
             these.push(Found {
                 // Of the current version, by its path (an npm scope's
                 // starts with '@' too); else by its sha256, which
-                // `pkgpod redact` takes of any version.
+                // `pkgpod redaction create` takes of any version.
                 file: match now {
                     true => path.clone(),
                     false => format!("sha256:{}", sha.hex()),
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(
             commands("acme", &rep),
             [format!(
-                "pkgpod redact acme 'conf/it'\\''s here.ini' --reason 'secret found by repo scan: {}'",
+                "pkgpod redaction create acme 'conf/it'\\''s here.ini' --reason 'secret found by repo scan: {}'",
                 found[0].3
             )]
         );
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(
             rep.commands,
             [format!(
-                "pkgpod redact acme sha256:{} --reason '{why}'",
+                "pkgpod redaction create acme sha256:{} --reason '{why}'",
                 sha.hex()
             )]
         );

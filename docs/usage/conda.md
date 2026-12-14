@@ -26,7 +26,7 @@ The [common settings](README.md#common-settings); there are no others.
 In the console (server admins): New repository, Conda. With the CLI:
 
 ```sh
-pkgpod repo create chan -f conda -s urls=https://pkg.example.org/chan/
+pkgpod repo create chan --format conda -s urls=https://pkg.example.org/chan/
 ```
 
 ## Uploading
@@ -75,10 +75,10 @@ conda install -c https://token:<token>@pkg.example.org/chan/@<label>/ <package>
 ## Example
 
 ```sh
-pkgpod repo create chan -f conda
+pkgpod repo create chan --format conda
 pkgpod token create ci --repos chan --write
 pkgpod upload chan hello-1.0-0.conda tool-0.1-0.tar.bz2
-pkgpod label chan release-1
+pkgpod label set chan release-1
 pkgpod token create conda --repos chan
 conda create -p ./env --override-channels -c https://token:<token>@pkg.example.org/chan/ tool
 ```

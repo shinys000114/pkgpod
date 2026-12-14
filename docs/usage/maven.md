@@ -44,7 +44,7 @@ In the console: **New repository**, then **Maven**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create mvn -f maven -s urls=https://pkg.example.org/mvn/
+pkgpod repo create mvn --format maven -s urls=https://pkg.example.org/mvn/
 pkgpod token create ci --repos mvn --write      # for deploys
 pkgpod token create build --repos mvn           # read only, for builds
 ```
@@ -194,7 +194,7 @@ nothing.
 | `exclude` | none | Names (`groupId:artifactId`) never asked for upstream (a `*` at the end matches the rest): your own, such as `org.example:*`. It wins over `include`. |
 
 ```sh
-pkgpod repo create central -f maven -k proxy -s 'exclude=org.example:*' \
+pkgpod repo create central --format maven -k proxy -s 'exclude=org.example:*' \
   -s urls=https://pkg.example.org/central/
 ```
 
@@ -217,8 +217,8 @@ tab in the console, or `pkgpod cache`, lists what it keeps, and pins,
 unpins, evicts or fetches ahead of time:
 
 ```sh
-pkgpod cache central list <group path>/
-pkgpod cache central pin <group path>/<artifact>/<version>/<artifact>-<version>.jar
+pkgpod cache list central <group path>/
+pkgpod cache pin central <group path>/<artifact>/<version>/<artifact>-<version>.jar
 ```
 
 ## Groups
@@ -243,7 +243,7 @@ is not left out of it, but answers nothing).
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
-pkgpod repo create maven-all -f maven -k group -s members=mvn,central \
+pkgpod repo create maven-all --format maven -k group -s members=mvn,central \
   -s urls=https://pkg.example.org/maven-all/
 pkgpod token create build --repos maven-all
 ```
@@ -288,7 +288,7 @@ fetch and keep. Without a deploy member the group refuses deploys
 
 ```sh
 # The repository and a token that may deploy.
-pkgpod repo create mvn -f maven -s urls=https://pkg.example.org/mvn/
+pkgpod repo create mvn --format maven -s urls=https://pkg.example.org/mvn/
 T=$(pkgpod token create ci --repos mvn --write)
 cat > ~/.m2/settings.xml <<EOF
 <settings><servers><server>
@@ -298,7 +298,7 @@ EOF
 
 # Deploy 1.0.0 (distributionManagement as above), label it, then a SNAPSHOT.
 mvn deploy
-pkgpod label mvn release-1
+pkgpod label set mvn release-1
 mvn deploy        # after setting <version>1.1.0-SNAPSHOT</version> in pom.xml
 
 # A project that depends on it (repositories as above).

@@ -247,7 +247,7 @@ pub(crate) fn client(c: &Client, json: bool, strict: bool) -> Result<(), CliErro
             Err(e) => items.push(Item::warn(
                 "doctor",
                 format!("the server's checks did not answer: {}", e.message),
-                "pkgpod logs --level error",
+                "pkgpod job log --level error",
             )),
         }
     }

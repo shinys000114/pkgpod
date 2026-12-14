@@ -41,7 +41,7 @@ In the console: **New repository**, then **Swift**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create sw -f swift -s urls=https://pkg.example.org/sw/
+pkgpod repo create sw --format swift -s urls=https://pkg.example.org/sw/
 pkgpod token create ci --repos sw --write      # for publishing
 pkgpod token create dev --repos sw             # read only, for resolving
 ```
@@ -151,14 +151,14 @@ swift package-registry login https://pkg.example.org/sw/@release-1/ --token <tok
 
 ```sh
 # The repository on an https address, and a token that may publish.
-pkgpod repo create sw -f swift -s urls=https://pkg.example.org/sw/
+pkgpod repo create sw --format swift -s urls=https://pkg.example.org/sw/
 T=$(pkgpod token create ci --repos sw --write)
 swift package-registry set --global https://pkg.example.org/sw/
 swift package-registry login https://pkg.example.org/sw/ --token "$T"
 
 # Publish 1.0.0 from the package's directory, label it, then 1.1.0.
 swift package-registry publish team.Greeting 1.0.0 --url https://pkg.example.org/sw/
-pkgpod label sw release-1
+pkgpod label set sw release-1
 swift package-registry publish team.Greeting 1.1.0 --url https://pkg.example.org/sw/
 
 # An app that depends on team.Greeting (onUnsigned as above).

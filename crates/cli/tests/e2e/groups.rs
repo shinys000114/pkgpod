@@ -31,7 +31,7 @@ fn g_setting(s: &Server, k: &str) -> Value {
 fn g_with_admin_u(s: &Server, members: &str) {
     cli_ok(
         s,
-        &format!("repo create g -f files -k group -s members={members}"),
+        &format!("repo create g --format files -k group -s members={members}"),
     );
     add_users(s, &["u"]);
     cli_ok(s, "grant set g user:u admin");
@@ -42,8 +42,8 @@ fn g_with_admin_u(s: &Server, members: &str) {
 #[test]
 fn group_of_files_repositories() {
     let s = Server::start();
-    cli_ok(&s, "repo create a -f files");
-    cli_ok(&s, "repo create b -f files -s visibility=public");
+    cli_ok(&s, "repo create a --format files");
+    cli_ok(&s, "repo create b --format files -s visibility=public");
     let w = cli_token(&s, "w --repos a,b --write");
     for (p, body) in [
         ("/a/shared.txt", "from a"),
@@ -54,7 +54,7 @@ fn group_of_files_repositories() {
         let r = send_as(Method::PUT, &s.url(p), Who::Basic(&w), body);
         assert_eq!(r.status, 201, "{p}");
     }
-    cli_ok(&s, "repo create g -f files -k group -s members=a,b");
+    cli_ok(&s, "repo create g --format files -k group -s members=a,b");
     // A token for the group alone reads through it, not the members.
     let gt = cli_token(&s, "r --repos g");
     let gr = Who::Basic(&gt);
@@ -117,14 +117,17 @@ fn group_of_files_repositories() {
     assert_eq!(send_as(Method::HEAD, &badge, gr, "").status, 200);
     // Members: existing, of the format, not groups (who may read them is
     // group_members_added_are_refused_as_the_admin_may_see_them's).
-    let e = cli_fails(&s, "repo create g2 -f files -k group -s members=nosuch");
+    let e = cli_fails(
+        &s,
+        "repo create g2 --format files -k group -s members=nosuch",
+    );
     assert!(e.contains("no repository nosuch"), "{e}");
-    cli_ok(&s, "repo create n -f npm");
+    cli_ok(&s, "repo create n --format npm");
     let e = cli_fails(&s, "repo set g members=a,n");
     assert!(e.contains("n is of format npm, not files"), "{e}");
     let e = cli_fails(&s, "repo set g members=g");
     assert!(e.contains("own member"), "{e}");
-    let e = cli_fails(&s, "repo create dg -f deb -k group");
+    let e = cli_fails(&s, "repo create dg --format deb -k group");
     assert!(e.contains("deb repositories have no groups (yet)"), "{e}");
     // The console's pages of a group.
     let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
@@ -161,9 +164,9 @@ fn group_of_files_repositories() {
 #[test]
 fn group_members_are_checked_where_added_not_where_kept() {
     let s = Server::start();
-    cli_ok(&s, "repo create hello -f files -s visibility=public");
+    cli_ok(&s, "repo create hello --format files -s visibility=public");
     for r in ["acme", "b", "c"] {
-        cli_ok(&s, &format!("repo create {r} -f files"));
+        cli_ok(&s, &format!("repo create {r} --format files"));
     }
     g_with_admin_u(&s, "hello,acme,b");
     cli_ok(&s, "grant set acme user:u read");
@@ -197,7 +200,7 @@ fn group_members_are_checked_where_added_not_where_kept() {
     assert_eq!(g_setting(&s, "members"), moved);
     // Kept and moved back by one with no role on acme at all: through
     // the API with another setting, and the console's save.
-    cli_ok(&s, "grant revoke acme user:u");
+    cli_ok(&s, "grant delete acme user:u");
     let (st, v) = patch_g(&s, U, json!({"description": "api", "members": moved}));
     assert_eq!(st, 200, "{v}");
     assert_eq!(g_setting(&s, "description"), json!("api"));
@@ -232,14 +235,14 @@ fn group_members_are_checked_where_added_not_where_kept() {
 #[test]
 fn group_members_given_as_text_are_checked_as_stored() {
     let s = Server::start();
-    cli_ok(&s, "repo create a -f files");
-    cli_ok(&s, "repo create b -f files");
+    cli_ok(&s, "repo create a --format files");
+    cli_ok(&s, "repo create b --format files");
     // One per line, at create.
     s.cli(&[
         "repo",
         "create",
         "g",
-        "-f",
+        "--format",
         "files",
         "-k",
         "group",
@@ -278,16 +281,16 @@ fn group_members_given_as_text_are_checked_as_stored() {
 #[test]
 fn group_members_added_are_refused_as_the_admin_may_see_them() {
     let s = Server::start();
-    cli_ok(&s, "repo create tools -f files -s visibility=public");
+    cli_ok(&s, "repo create tools --format files -s visibility=public");
     for r in ["a", "p", "acme"] {
-        cli_ok(&s, &format!("repo create {r} -f files"));
+        cli_ok(&s, &format!("repo create {r} --format files"));
     }
     cli_each(
         &s,
-        "repo create n -f npm
-         repo create rn -f npm
-         repo create hg -f files -k group -s members=a
-         repo create rg -f files -k group -s members=a",
+        "repo create n --format npm
+         repo create rn --format npm
+         repo create hg --format files -k group -s members=a
+         repo create rg --format files -k group -s members=a",
     );
     g_with_admin_u(&s, "a");
     for r in ["a", "rn", "rg", "acme"] {
@@ -367,9 +370,9 @@ fn group_members_added_are_refused_as_the_admin_may_see_them() {
 fn group_leave_server(users: &[&str]) -> (Server, String) {
     let s = Server::start();
     let pw = admin_password(&s);
-    cli_ok(&s, "repo create hello -f files -s visibility=public");
+    cli_ok(&s, "repo create hello --format files -s visibility=public");
     for r in ["secret", "acme", "tools", "more"] {
-        cli_ok(&s, &format!("repo create {r} -f files"));
+        cli_ok(&s, &format!("repo create {r} --format files"));
     }
     for r in ["hello", "secret", "acme", "tools"] {
         let url = s.url(&format!("/{r}/{r}.txt"));
@@ -383,7 +386,7 @@ fn group_leave_server(users: &[&str]) -> (Server, String) {
     }
     cli_ok(
         &s,
-        "repo create g -f files -k group -s members=hello,secret,acme,tools",
+        "repo create g --format files -k group -s members=hello,secret,acme,tools",
     );
     add_users(&s, users);
     (s, pw)
@@ -618,10 +621,10 @@ fn member_names_server() -> Server {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create hello -f files -s visibility=public
-         repo create acme -f files -s visibility=public
-         repo create pkgs -f files -k group -s members=hello,acme -s visibility=public
-         repo create lone -f files -k group -s members=acme -s visibility=public",
+        "repo create hello --format files -s visibility=public
+         repo create acme --format files -s visibility=public
+         repo create pkgs --format files -k group -s members=hello,acme -s visibility=public
+         repo create lone --format files -k group -s members=acme -s visibility=public",
     );
     add_users(&s, &["gr", "mr", "ga"]);
     for g in ["pkgs", "lone"] {
@@ -762,10 +765,10 @@ fn group_member_names_in_the_activity_tab() {
     let s = member_names_server();
     let up = format!("http://127.0.0.1:{}/files/", dead_port());
     // Public while they are added to the public group, private after.
-    cli_ok(&s, "repo create gone -f files -s visibility=public");
+    cli_ok(&s, "repo create gone --format files -s visibility=public");
     cli_ok(
         &s,
-        &format!("repo create fp -f files -k proxy -s upstream={up} -s visibility=public"),
+        &format!("repo create fp --format files -k proxy -s upstream={up} -s visibility=public"),
     );
     add_users(&s, &["gw", "gm"]);
     cli_each(
@@ -911,7 +914,7 @@ fn group_of_a_format_without_groups_is_refused_alike() {
     let s = Server::start();
     let pw = admin_password(&s);
     let admin = As::User("admin", &pw);
-    cli_ok(&s, "repo create d -f deb");
+    cli_ok(&s, "repo create d --format deb");
     let api = |m: Method, path: &str, body: Value| {
         let (st, v, _) = call(&s, m, path, admin, body);
         (st, v)
@@ -958,12 +961,12 @@ fn group_of_a_format_without_groups_is_refused_alike() {
 fn group_check_a_proxy_before_a_hosted_member_is_refused() {
     let s = Server::start();
     let dead = format!("http://127.0.0.1:{}/", dead_port());
-    cli_ok(&s, "repo create h -f files");
-    cli_ok(&s, "repo create h2 -f files");
+    cli_ok(&s, "repo create h --format files");
+    cli_ok(&s, "repo create h2 --format files");
     for p in ["p1", "p2"] {
         cli_ok(
             &s,
-            &format!("repo create {p} -f files -k proxy -s upstream={dead}"),
+            &format!("repo create {p} --format files -k proxy -s upstream={dead}"),
         );
     }
     let pw = admin_password(&s);
@@ -971,14 +974,17 @@ fn group_check_a_proxy_before_a_hosted_member_is_refused() {
     let why = "list proxies after hosted and mirror members";
     let want = format!("p1 is a proxy, listed before hosted repository h: {why}");
     // At create.
-    let e = cli_fails(&s, "repo create g -f files -k group -s members=p1,h");
+    let e = cli_fails(&s, "repo create g --format files -k group -s members=p1,h");
     assert!(e.contains(&want), "{e}");
     let settings = json!({"members": ["p1", "h"]});
     let body = json!({"name": "g", "format": "files", "kind": "group", "settings": settings});
     let (st, v, _) = call(&s, Method::POST, "/api/v1/repos", admin, body);
     assert_eq!((st, v["error"].as_str()), (400, Some(want.as_str())), "{v}");
     assert!(s.cli(&["repo", "show", "g"]).is_err());
-    cli_ok(&s, "repo create g -f files -k group -s members=h,p2,p1");
+    cli_ok(
+        &s,
+        "repo create g --format files -k group -s members=h,p2,p1",
+    );
     // At a change.
     let (st, v) = patch_g(&s, admin, json!({"members": ["h", "p2", "p1", "h2"]}));
     let want2 = format!("p2 is a proxy, listed before hosted repository h2: {why}");
@@ -1029,15 +1035,15 @@ fn group_with_a_proxy_member_reads_through_it_and_stops_where_it_fails() {
     cli_each(
         &s,
         &format!(
-            "repo create ph -f pypi -s visibility=public
-             repo create pp -f pypi -k proxy -s upstream=http://{up}/simple/ -s visibility=public
-             repo create pg -f pypi -k group -s members=ph,pp -s visibility=public
-             repo create ch -f cargo -s visibility=public
-             repo create cp -f cargo -k proxy -s upstream=http://{up}/ -s visibility=public
-             repo create cg -f cargo -k group -s members=ch,cp -s visibility=public
-             repo create pdown -f pypi -k proxy -s upstream=http://{dead}/simple/ -s visibility=public
-             repo create pgd -f pypi -k group -s members=pdown,pp -s visibility=public
-             repo create pgd1 -f pypi -k group -s members=pdown -s visibility=public"
+            "repo create ph --format pypi -s visibility=public
+             repo create pp --format pypi -k proxy -s upstream=http://{up}/simple/ -s visibility=public
+             repo create pg --format pypi -k group -s members=ph,pp -s visibility=public
+             repo create ch --format cargo -s visibility=public
+             repo create cp --format cargo -k proxy -s upstream=http://{up}/ -s visibility=public
+             repo create cg --format cargo -k group -s members=ch,cp -s visibility=public
+             repo create pdown --format pypi -k proxy -s upstream=http://{dead}/simple/ -s visibility=public
+             repo create pgd --format pypi -k group -s members=pdown,pp -s visibility=public
+             repo create pgd1 --format pypi -k group -s members=pdown -s visibility=public"
         ),
     );
     let get = |p: &str| {
@@ -1065,10 +1071,10 @@ fn group_with_a_proxy_member_reads_through_it_and_stops_where_it_fails() {
 /// proxy whose upstream is not there (public).
 fn listing_server() -> Server {
     let s = Server::start();
-    cli_ok(&s, "repo create h -f files -s visibility=public");
+    cli_ok(&s, "repo create h --format files -s visibility=public");
     upload_text(&s, "h", "a/own.txt", "own");
     let dead = format!("http://127.0.0.1:{}/", dead_port());
-    let proxy = format!("repo create fdown -f files -k proxy -s upstream={dead}");
+    let proxy = format!("repo create fdown --format files -k proxy -s upstream={dead}");
     cli_ok(&s, &format!("{proxy} -s visibility=public"));
     s
 }
@@ -1087,13 +1093,14 @@ fn group_listing_says_a_member_could_not_be_read() {
         b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
     )]);
     let s = listing_server();
-    let proxy = format!("repo create flive -f files -k proxy -s upstream=http://127.0.0.1:{live}/");
+    let proxy =
+        format!("repo create flive --format files -k proxy -s upstream=http://127.0.0.1:{live}/");
     cli_ok(&s, &format!("{proxy} -s visibility=public"));
     cli_each(
         &s,
-        "repo create g -f files -k group -s members=h,fdown -s visibility=public
-         repo create gok -f files -k group -s members=h,flive -s visibility=public
-         repo create g0 -f files -k group -s members=fdown -s visibility=public",
+        "repo create g --format files -k group -s members=h,fdown -s visibility=public
+         repo create gok --format files -k group -s members=h,flive -s visibility=public
+         repo create g0 --format files -k group -s members=fdown -s visibility=public",
     );
     let ask = |m: Method, p: &str| {
         let r = send_as(m, &s.url(p), Who::Anon, "");
@@ -1138,12 +1145,12 @@ fn group_listing_says_a_member_could_not_be_read() {
 fn group_listing_has_an_etag_of_its_page() {
     use sha2::Digest as _;
     let s = listing_server();
-    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_ok(&s, "repo create mh --format maven -s visibility=public");
     cli_each(
         &s,
-        "repo create g -f files -k group -s members=h -s visibility=public
-         repo create gdown -f files -k group -s members=h,fdown -s visibility=public
-         repo create mg -f maven -k group -s members=mh -s visibility=public",
+        "repo create g --format files -k group -s members=h -s visibility=public
+         repo create gdown --format files -k group -s members=h,fdown -s visibility=public
+         repo create mg --format maven -k group -s members=mh -s visibility=public",
     );
     let pw = admin_password(&s);
     let dir = "org/acme/hello/1.0.0";
@@ -1244,11 +1251,11 @@ fn group_answers_its_own_note() {
         cli_each(
             &s,
             &format!(
-                "repo create {sec} -f {f} -s visibility=public
-                 repo create {publ} -f {f} -s visibility=public
-                 repo create {up} -f {f} -k proxy -s upstream=http://{dead} -s visibility=public
-                 repo create {g} -f {f} -k group -s members={sec},{publ},{up} -s visibility=public
-                 repo create {one} -f {f} -k group -s members={publ} -s visibility=private
+                "repo create {sec} --format {f} -s visibility=public
+                 repo create {publ} --format {f} -s visibility=public
+                 repo create {up} --format {f} -k proxy -s upstream=http://{dead} -s visibility=public
+                 repo create {g} --format {f} -k group -s members={sec},{publ},{up} -s visibility=public
+                 repo create {one} --format {f} -k group -s members={publ} -s visibility=private
                  repo set {sec} visibility=private"
             ),
         );
@@ -1324,8 +1331,8 @@ fn group_address_shows_no_proxy_note() {
         cli_each(
             &s,
             &format!(
-                "repo create {publ} -f {f} -s visibility=public
-                 repo create {up} -f {f} -k proxy -s upstream=http://{dead} -s visibility=public"
+                "repo create {publ} --format {f} -s visibility=public
+                 repo create {up} --format {f} -k proxy -s upstream=http://{dead} -s visibility=public"
             ),
         );
         if f == "pypi" {
@@ -1344,8 +1351,8 @@ fn group_address_shows_no_proxy_note() {
         cli_each(
             &s,
             &format!(
-                "repo create {g} -f {f} -k group -s members={up} -s visibility=public
-                 repo create {mix} -f {f} -k group -s members={publ},{up} -s visibility=public"
+                "repo create {g} --format {f} -k group -s members={up} -s visibility=public
+                 repo create {mix} --format {f} -k group -s members={publ},{up} -s visibility=public"
             ),
         );
         let token = cli_token(&s, &format!("{g} --repos {g},{mix}"));
@@ -1406,12 +1413,12 @@ fn group_search_pages_after_the_merge() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create sa -f npm -s visibility=public
-         repo create sb -f npm -s visibility=public
-         repo create sg -f npm -k group -s members=sa,sb -s visibility=public
-         repo create ca -f cargo -s visibility=public
-         repo create cb -f cargo -s visibility=public
-         repo create cg -f cargo -k group -s members=ca,cb -s visibility=public",
+        "repo create sa --format npm -s visibility=public
+         repo create sb --format npm -s visibility=public
+         repo create sg --format npm -k group -s members=sa,sb -s visibility=public
+         repo create ca --format cargo -s visibility=public
+         repo create cb --format cargo -s visibility=public
+         repo create cg --format cargo -k group -s members=ca,cb -s visibility=public",
     );
     let w = cli_token(&s, "w --repos sa,sb,ca,cb --write");
     let c = reqwest::blocking::Client::new();
@@ -1588,8 +1595,8 @@ fn names_a_hosted_repository_keeps_every_name_it_held() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create js -f npm
-         repo create crates -f cargo",
+        "repo create js --format npm
+         repo create crates --format cargo",
     );
     let w = cli_token(&s, "w --repos js,crates --write");
     npm_publish(&s, &w, "js", "hello");
@@ -1631,11 +1638,11 @@ fn names_a_member_leaving_a_group_leaves_its_names_with_it() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create js1 -f npm
-         repo create js2 -f npm
-         repo create js3 -f npm
-         repo create g -f npm -k group -s members=js1,js2,js3
-         repo create g2 -f npm -k group -s members=js2",
+        "repo create js1 --format npm
+         repo create js2 --format npm
+         repo create js3 --format npm
+         repo create g --format npm -k group -s members=js1,js2,js3
+         repo create g2 --format npm -k group -s members=js2",
     );
     let w = cli_token(&s, "w --repos js1,js2,js3 --write");
     npm_publish(&s, &w, "js1", "hello");
@@ -1758,10 +1765,10 @@ fn choose_a_held_name_comes_from_no_proxy_until_released() {
     cli_each(
         &s,
         &format!(
-            "repo create js -f npm -s visibility=public -s protect_names=false
-             repo create js2 -f npm -s visibility=public -s protect_names=false
-             repo create up -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
-             repo create g -f npm -k group -s members=js,js2,up -s visibility=public"
+            "repo create js --format npm -s visibility=public -s protect_names=false
+             repo create js2 --format npm -s visibility=public -s protect_names=false
+             repo create up --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create g --format npm -k group -s members=js,js2,up -s visibility=public"
         ),
     );
     let w = cli_token(&s, "w --repos js,js2 --write");
@@ -1809,11 +1816,11 @@ fn choose_reserved_blocked_and_excluded_names_ask_no_upstream() {
     cli_each(
         &s,
         &format!(
-            "repo create js -f npm -s visibility=public
-             repo create up -f npm -k proxy -s upstream={up} -s visibility=public -s exclude=internal-*
-             repo create vend -f npm -k proxy -s upstream={up} -s visibility=public -s include=@vendor/*
-             repo create g -f npm -k group -s members=js,up -s visibility=public -s reserve=@acme/* -s block=evil*
-             repo create gv -f npm -k group -s members=js,vend -s visibility=public"
+            "repo create js --format npm -s visibility=public
+             repo create up --format npm -k proxy -s upstream={up} -s visibility=public -s exclude=internal-*
+             repo create vend --format npm -k proxy -s upstream={up} -s visibility=public -s include=@vendor/*
+             repo create g --format npm -k group -s members=js,up -s visibility=public -s reserve=@acme/* -s block=evil*
+             repo create gv --format npm -k group -s members=js,vend -s visibility=public"
         ),
     );
     let w = cli_token(&s, "w --repos js --write");
@@ -1889,14 +1896,14 @@ fn choose_a_files_group_blocks_and_reserves_paths() {
         ("/own/x.txt".into(), b"theirs\n".to_vec()),
     ]);
     let s = Server::start();
-    cli_ok(&s, "repo create h -f files -s visibility=public");
+    cli_ok(&s, "repo create h --format files -s visibility=public");
     upload_text(&s, "h", "secret/a.txt", "secret");
     upload_text(&s, "h", "pub/b.txt", "b");
     cli_each(
         &s,
         &format!(
-            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
-             repo create g -f files -k group -s members=h,fp -s visibility=public -s block=secret/* -s reserve=own/*"
+            "repo create fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create g --format files -k group -s members=h,fp -s visibility=public -s block=secret/* -s reserve=own/*"
         ),
     );
     let refused = |p: &str, why: &str| (404, format!("g: {p}: {why}\n"));
@@ -1932,11 +1939,11 @@ fn deploy_member_is_the_first_hosted_one_and_its_setter_may_write_it() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create d -f files
-         repo create h -f files
-         repo create hidden -f files
-         repo create img -f oci
-         repo create og -f oci -k group -s members=img",
+        "repo create d --format files
+         repo create h --format files
+         repo create hidden --format files
+         repo create img --format oci
+         repo create og --format oci -k group -s members=img",
     );
     g_with_admin_u(&s, "d,h");
     let e = cli_fails(&s, "repo set g deploy=h");
@@ -1989,9 +1996,9 @@ fn tokens_deploy_kept_as_none_needs_write_to_be_listed_first() {
     let mut s = Server::start();
     cli_each(
         &s,
-        "repo create d -f files
-         repo create h -f files
-         repo create k -f files -k group -s members=d,h -s deploy=d",
+        "repo create d --format files
+         repo create h --format files
+         repo create k --format files -k group -s members=d,h -s deploy=d",
     );
     g_with_admin_u(&s, "d,h");
     cli_ok(&s, "repo set g deploy=d");
@@ -2050,9 +2057,9 @@ fn deploy_writes_through_the_group_go_to_its_member_as_the_caller() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create d -f files
-         repo create h -f files
-         repo create g -f files -k group -s members=d,h -s deploy=d",
+        "repo create d --format files
+         repo create h --format files
+         repo create g --format files -k group -s members=d,h -s deploy=d",
     );
     s.add_user("w", &[("g", "read"), ("d", "write")]);
     s.add_user("r", &[("g", "read"), ("d", "read")]);
@@ -2110,8 +2117,8 @@ fn deploy_webhooks_fire_on_the_member_and_say_via_the_group() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create d -f files
-         repo create g -f files -k group -s members=d -s deploy=d",
+        "repo create d --format files
+         repo create g --format files -k group -s members=d -s deploy=d",
     );
     // The hook is made a second after d's first version at least.
     let made = pkgpod_base_now();
@@ -2121,7 +2128,7 @@ fn deploy_webhooks_fire_on_the_member_and_say_via_the_group() {
     let (url, got) = receiver(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200)));
     let to = format!("{url}/hook");
     s.cli(&[
-        "webhook", "add", "hook", &to, "--events", "version", "--repos", "d",
+        "webhook", "create", "hook", &to, "--events", "version", "--repos", "d",
     ])
     .unwrap();
     let w = s.add_token("w --repos g,d --write");
@@ -2223,9 +2230,9 @@ fn deploy_guard_refuses_a_name_another_member_holds_in_each_format() {
         cli_each(
             &s,
             &format!(
-                "repo create {f}d -f {f}
-                 repo create {f}h -f {f}
-                 repo create {f}g -f {f} -k group -s members={f}d,{f}h -s deploy={f}d"
+                "repo create {f}d --format {f}
+                 repo create {f}h --format {f}
+                 repo create {f}g --format {f} -k group -s members={f}d,{f}h -s deploy={f}d"
             ),
         );
         all.extend([format!("{f}d"), format!("{f}h"), format!("{f}g")]);
@@ -2255,9 +2262,9 @@ fn deploy_guard_refuses_a_name_another_member_holds_in_each_format() {
     // Straight to the member: not guarded.
     cli_each(
         &s,
-        "repo create xd -f npm
-         repo create xh -f npm
-         repo create xg -f npm -k group -s members=xd,xh -s deploy=xd",
+        "repo create xd --format npm
+         repo create xh --format npm
+         repo create xg --format npm -k group -s members=xd,xh -s deploy=xd",
     );
     let x = s.add_token("x --repos xd,xh,xg --write");
     assert_eq!(deploy_publish(&s, "npm", "xh", "hello", &x).0, 201);
@@ -2273,9 +2280,9 @@ fn deploy_guard_takes_no_maven_file_before_its_pom() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create md -f maven
-         repo create mh -f maven
-         repo create mg -f maven -k group -s members=md,mh -s deploy=md",
+        "repo create md --format maven
+         repo create mh --format maven
+         repo create mg --format maven -k group -s members=md,mh -s deploy=md",
     );
     let w = s.add_token("w --repos md,mh,mg --write");
     assert_eq!(deploy_publish(&s, "maven", "mh", "hello", &w).0, 201);
@@ -2304,10 +2311,10 @@ fn deploy_label_paths_through_a_group_are_not_found() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create cd -f cargo
-         repo create cg -f cargo -k group -s members=cd -s deploy=cd
-         repo create nd -f npm
-         repo create ng -f npm -k group -s members=nd -s deploy=nd",
+        "repo create cd --format cargo
+         repo create cg --format cargo -k group -s members=cd -s deploy=cd
+         repo create nd --format npm
+         repo create ng --format npm -k group -s members=nd -s deploy=nd",
     );
     s.add_user("r", &[("cg", "read"), ("ng", "read")]);
     let w = s.add_token("w --repos cd,cg,nd,ng --write");
@@ -2330,9 +2337,9 @@ fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
     cli_each(
         &s,
         &format!(
-            "repo create nd -f npm -s visibility=public
-             repo create up -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
-             repo create ng -f npm -k group -s members=nd,up -s deploy=nd -s visibility=public"
+            "repo create nd --format npm -s visibility=public
+             repo create up --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create ng --format npm -k group -s members=nd,up -s deploy=nd -s visibility=public"
         ),
     );
     let w = s.add_token("w --repos nd,ng --write");
@@ -2350,10 +2357,10 @@ fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
     // (protect_names).
     let (st, body) = deploy_publish(&s, "npm", "ng", "lodash", &w);
     assert!(
-        st == 403 && body.contains("pkgpod names claim nd lodash"),
+        st == 403 && body.contains("pkgpod name claim nd lodash"),
         "{st} {body}"
     );
-    cli_ok(&s, "names claim nd lodash");
+    cli_ok(&s, "name claim nd lodash");
     assert_eq!(deploy_publish(&s, "npm", "ng", "lodash", &w).0, 201);
 }
 
@@ -2368,10 +2375,10 @@ fn deploy_lines_are_in_the_group_s_note_and_how_to_use() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create nd -f npm -s visibility=public
-         repo create ng -f npm -k group -s members=nd -s deploy=nd -s visibility=public
-         repo create pd -f pypi
-         repo create pg -f pypi -k group -s members=pd -s deploy=pd",
+        "repo create nd --format npm -s visibility=public
+         repo create ng --format npm -k group -s members=nd -s deploy=nd -s visibility=public
+         repo create pd --format pypi
+         repo create pg --format pypi -k group -s members=pd -s deploy=pd",
     );
     let (st, note) = anon_get(&s, "/ng/");
     let base = s.url("/ng/");
@@ -2425,12 +2432,12 @@ fn history_group_serves_a_member_s_file_before_another_s_made_answer() {
     cli_each(
         &s,
         &format!(
-            "repo create h1 -f files -s visibility=public
-             repo create h2 -f files -s visibility=public
-             repo create p -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
-             repo create pdead -f files -k proxy -s upstream=http://127.0.0.1:{dead}/ -s visibility=public
-             repo create g -f files -k group -s members=h1,h2,p -s visibility=public
-             repo create g2 -f files -k group -s members=h1,pdead -s visibility=public"
+            "repo create h1 --format files -s visibility=public
+             repo create h2 --format files -s visibility=public
+             repo create p --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create pdead --format files -k proxy -s upstream=http://127.0.0.1:{dead}/ -s visibility=public
+             repo create g --format files -k group -s members=h1,h2,p -s visibility=public
+             repo create g2 --format files -k group -s members=h1,pdead -s visibility=public"
         ),
     );
     let tok = s.mktoken("ci --repos h1 --write");
@@ -2484,19 +2491,19 @@ fn group_pinned_member_serves_its_label_s_version() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create h -f files -s visibility=public
-         repo create h2 -f files -s visibility=public",
+        "repo create h --format files -s visibility=public
+         repo create h2 --format files -s visibility=public",
     );
     upload_text(&s, "h", "a.txt", "one");
     upload_text(&s, "h", "gone.txt", "lost");
-    cli_ok(&s, "label h stable");
+    cli_ok(&s, "label set h stable");
     s.upload_text_replacing("h", "a.txt", "two");
     upload_text(&s, "h", "new.txt", "new");
     cli_ok(&s, "rm h gone.txt -y");
     upload_text(&s, "h2", "new.txt", "from h2");
     cli_ok(
         &s,
-        "repo create g -f files -k group -s members=h@stable,h2 -s visibility=public",
+        "repo create g --format files -k group -s members=h@stable,h2 -s visibility=public",
     );
     assert_eq!(g_setting(&s, "members"), json!(["h@stable", "h2"]));
     let pinned = [
@@ -2514,7 +2521,7 @@ fn group_pinned_member_serves_its_label_s_version() {
         assert!(list.contains(&format!("href=\"{n}\"")), "{n}: {list}");
     }
     // The label moved: the group follows.
-    cli_ok(&s, "label h stable --force");
+    cli_ok(&s, "label set h stable --force");
     let moved = [("/g/a.txt", 200, "two"), ("/g/new.txt", 200, "new")];
     for (p, st, body) in moved {
         assert_eq!(anon_get(&s, p), (st, body.to_string()), "{p}");
@@ -2529,16 +2536,16 @@ fn group_pinned_member_serves_its_label_s_version() {
     let (st, v, _) = call(&s, Method::DELETE, del, admin, Value::Null);
     let said = "label stable of h is pinned by group g: take h@stable out of its members first";
     assert_eq!((st, &v["error"]), (409, &json!(said)), "{v}");
-    let e = cli_fails(&s, "unlabel h stable");
+    let e = cli_fails(&s, "label delete h stable");
     assert!(e.contains(said), "{e}");
     // A label it has not, a member not hosted: refused.
     let e = cli_fails(&s, "repo set g members=h@nosuch,h2");
     assert!(e.contains("h has no label nosuch"), "{e}");
     cli_ok(
         &s,
-        "repo create px -f files -k proxy -s upstream=http://127.0.0.1:9/",
+        "repo create px --format files -k proxy -s upstream=http://127.0.0.1:9/",
     );
-    cli_ok(&s, "label h2 stable");
+    cli_ok(&s, "label set h2 stable");
     let e = cli_fails(&s, "repo set g members=h@stable,h2,px@stable");
     assert!(
         e.contains(
@@ -2549,7 +2556,7 @@ fn group_pinned_member_serves_its_label_s_version() {
     // Unpinned, it reads the current version, and the label goes.
     cli_ok(&s, "repo set g members=h,h2");
     assert_eq!(anon_get(&s, "/g/a.txt"), (200, "two".into()));
-    cli_ok(&s, "unlabel h stable");
+    cli_ok(&s, "label delete h stable");
     // Pinned again, then deleted: it leaves the group.
     cli_ok(&s, "repo set g members=h2@stable,h");
     assert_eq!(anon_get(&s, "/g/new.txt"), (200, "from h2".into()));
@@ -2584,14 +2591,14 @@ fn npm_publish_version(s: &Server, w: &str, repo: &str, name: &str, version: &st
 #[test]
 fn group_pinned_npm_member_and_oci_groups() {
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    cli_ok(&s, "repo create js --format npm -s visibility=public");
     let w = cli_token(&s, "w --repos js --write");
     npm_publish_version(&s, &w, "js", "hello", "1.0.0");
-    cli_ok(&s, "label js stable");
+    cli_ok(&s, "label set js stable");
     npm_publish_version(&s, &w, "js", "hello", "2.0.0");
     cli_ok(
         &s,
-        "repo create gj -f npm -k group -s members=js@stable -s visibility=public",
+        "repo create gj --format npm -k group -s members=js@stable -s visibility=public",
     );
     let versions = |p: &str| {
         let (st, body) = anon_get(&s, p);
@@ -2614,7 +2621,7 @@ fn group_pinned_npm_member_and_oci_groups() {
         (200, "hello 1.0.0".into())
     );
     assert_eq!(anon_get(&s, "/gj/hello/-/hello-2.0.0.tgz").0, 404);
-    cli_ok(&s, "label js stable --force");
+    cli_ok(&s, "label set js stable --force");
     assert_eq!(
         versions("/gj/hello"),
         (vec!["1.0.0".into(), "2.0.0".into()], json!("2.0.0"))
@@ -2624,8 +2631,11 @@ fn group_pinned_npm_member_and_oci_groups() {
         (200, "hello 2.0.0".into())
     );
     // OCI: refused.
-    cli_ok(&s, "repo create img -f oci");
-    let e = cli_fails(&s, "repo create go -f oci -k group -s members=img@stable");
+    cli_ok(&s, "repo create img --format oci");
+    let e = cli_fails(
+        &s,
+        "repo create go --format oci -k group -s members=img@stable",
+    );
     assert!(
         e.contains("img@stable: oci groups pin no member at a label (yet): list img"),
         "{e}"
@@ -2641,15 +2651,15 @@ fn group_pin_unlabel_names_only_groups_the_writer_reads() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create h -f files
-         repo create h2 -f files",
+        "repo create h --format files
+         repo create h2 --format files",
     );
     upload_text(&s, "h", "a.txt", "one");
-    cli_ok(&s, "label h stable");
+    cli_ok(&s, "label set h stable");
     cli_each(
         &s,
-        "repo create hidden-g -f files -k group -s members=h@stable
-         repo create seen-g -f files -k group -s members=h@stable,h2",
+        "repo create hidden-g --format files -k group -s members=h@stable
+         repo create seen-g --format files -k group -s members=h@stable,h2",
     );
     add_users(&s, &["w"]);
     cli_each(
@@ -2667,13 +2677,13 @@ fn group_pin_unlabel_names_only_groups_the_writer_reads() {
     let said = "label stable of h is pinned by group seen-g and 1 other group: \
                 take h@stable out of their members first";
     assert_eq!(refused(w), said);
-    cli_ok(&s, "grant revoke seen-g user:w");
+    cli_ok(&s, "grant delete seen-g user:w");
     let said = "label stable of h is pinned by 2 groups: take h@stable out of their members first";
     assert_eq!(refused(w), said);
     let pw = admin_password(&s);
     let said = "label stable of h is pinned by groups hidden-g, seen-g: \
                 take h@stable out of their members first";
     assert_eq!(refused(As::User("admin", &pw)), said);
-    let labels = s.json(&["labels", "h"]);
+    let labels = s.json(&["label", "list", "h"]);
     assert!(labels.to_string().contains("stable"), "{labels}");
 }

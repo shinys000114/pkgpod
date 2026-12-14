@@ -518,7 +518,7 @@ fn not_pkgpod(status: reqwest::StatusCode, text: &str, challenged: bool, base: &
             return format!(
                 "{status} from a proxy in front of {base}, not from pkgpod: it stopped \
                  waiting for the answer (Cloudflare waits 100 s), but the server may still \
-                 finish the request: look with pkgpod jobs or pkgpod versions before trying \
+                 finish the request: look with pkgpod job list or pkgpod versions before trying \
                  again, and send long calls to an address without it"
             );
         }

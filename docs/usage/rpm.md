@@ -74,7 +74,7 @@ status](../operations.md#mirror-status-and-lag)).
 In the console (server admins): New repository, RPM. With the CLI:
 
 ```sh
-pkgpod repo create rpms -f rpm -s urls=https://pkg.example.org/rpms/
+pkgpod repo create rpms --format rpm -s urls=https://pkg.example.org/rpms/
 ```
 
 Groups need no setting up: an upload names its group.
@@ -115,7 +115,7 @@ A mirror follows dnf repositories upstream (Rocky, Alma, EPEL,
 Fedora) and serves them as received, upstream's signatures included:
 
 ```sh
-pkgpod repo create rocky -f rpm -k mirror \
+pkgpod repo create rocky --format rpm -k mirror \
   -s source=https://dl.rockylinux.org/pub/rocky/9/ \
   -s repos=BaseOS/x86_64/os,AppStream/x86_64/os \
   -s "keyring=$(curl -fsS https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9)" \
@@ -189,10 +189,10 @@ baseurl=https://pkg.example.org/rpms/@<label>/el9/
 
 ```sh
 pkgpod key generate main "Team packages <packages@example.invalid>"   # once per server (then 409; --replace)
-pkgpod repo create rpms -f rpm
+pkgpod repo create rpms --format rpm
 pkgpod token create ci --repos rpms --write
 curl -u token:<token> -T hello-1.0-1.x86_64.rpm 'https://pkg.example.org/rpms/upload?group=el9'
-pkgpod label rpms release-1
+pkgpod label set rpms release-1
 pkgpod token create dnf --repos rpms
 ```
 

@@ -56,7 +56,7 @@ fn fetch(s: &Server, path: &str, auth: Option<(&str, &str)>, inm: Option<&str>) 
 fn mirror_with(s: &Server, name: &str, format: &str, files: &[(&str, &str)]) {
     let source = "source=rsync://127.0.0.1:9/m/";
     s.mkrepo(&format!(
-        "{name} -f {format} -k mirror -s {source} -s visibility=public"
+        "{name} --format {format} -k mirror -s {source} -s visibility=public"
     ));
     let tree = s.dir.path().join("data/storages/main/trees").join(name);
     for (path, body) in files {
@@ -153,7 +153,9 @@ fn tree_cache_by_each_format_s_rules() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
     let rpm = std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap();
     for (name, vis) in [("rpub", "public"), ("rpriv", "private")] {
-        s.mkrepo(&format!("{name} -f rpm -s sign=false -s visibility={vis}"));
+        s.mkrepo(&format!(
+            "{name} --format rpm -s sign=false -s visibility={vis}"
+        ));
         let at = s.url(&format!("/{name}/upload?group=el"));
         let (st, out) = put_with(&at, admin, rpm.clone());
         assert_eq!(st, 201, "{name}: {out}");
@@ -268,13 +270,13 @@ fn tree_cache_by_each_format_s_rules() {
 /// dmir; rmir, a deb mirror re-signed by its own key; mp, a maven
 /// proxy. The answer to the npm publish, by `admin`.
 fn answers_of_each_kind(s: &Server, admin: (&str, &str)) -> Seen {
-    s.mkrepo("fh -f files -s visibility=public");
-    s.mkrepo("fp -f files");
-    s.mkrepo("fg -f files -k group -s members=fh -s visibility=public");
-    s.mkrepo("js -f npm -s visibility=public");
-    s.mkrepo("jg -f npm -k group -s members=js -s visibility=public");
-    s.mkrepo("cn -f conan -s visibility=public");
-    s.mkrepo("crates -f cargo -s visibility=public");
+    s.mkrepo("fh --format files -s visibility=public");
+    s.mkrepo("fp --format files");
+    s.mkrepo("fg --format files -k group -s members=fh -s visibility=public");
+    s.mkrepo("js --format npm -s visibility=public");
+    s.mkrepo("jg --format npm -k group -s members=js -s visibility=public");
+    s.mkrepo("cn --format conan -s visibility=public");
+    s.mkrepo("crates --format cargo -s visibility=public");
     for (r, f) in [
         ("fh", "docs/hello.txt"),
         ("fh", "docs/lost.txt"),
@@ -321,7 +323,7 @@ fn answers_of_each_kind(s: &Server, admin: (&str, &str)) -> Seen {
     ]);
     let upstream = format!("upstream=http://127.0.0.1:{port}/");
     s.mkrepo(&format!(
-        "mp -f maven -k proxy -s {upstream} -s visibility=public"
+        "mp --format maven -k proxy -s {upstream} -s visibility=public"
     ));
     publish
 }
@@ -529,7 +531,7 @@ fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
         s.cli(&["upload", "busy", d.to_str().unwrap()]).unwrap();
     };
     upload("first");
-    s.cli(&["label", "busy", "first"]).unwrap();
+    s.cli(&["label", "set", "busy", "first"]).unwrap();
     let idx = "main/binary-amd64/Packages.xz";
     let by_hash = |at: &str, sha: &str| {
         format!("/busy/{at}dists/stable/main/binary-amd64/by-hash/SHA256/{sha}")
@@ -583,7 +585,7 @@ fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
     );
     sql(&s, &aged);
     assert_eq!(sha_of(&by_hash("", &old)), (200, Some(old.clone())));
-    s.cli(&["unlabel", "busy", "first"]).unwrap();
+    s.cli(&["label", "delete", "busy", "first"]).unwrap();
     let taken = format!("DELETE FROM versions WHERE repo = {busy} AND seq < {second}");
     sql(&s, &taken);
     assert_eq!(sha_of(&by_hash("", &old)).0, 404, "its versions taken");
@@ -592,7 +594,7 @@ fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
     // A file beside the archive under a by-hash directory, and a files
     // repository's, are not named by their content: revalidated, and not
     // found once removed.
-    s.mkrepo("fbh -f files -s visibility=public");
+    s.mkrepo("fbh --format files -s visibility=public");
     let hex = "ab".repeat(32);
     for (repo, path, state) in [
         ("busy", format!("docs/by-hash/SHA256/{hex}"), "extra/"),
@@ -650,7 +652,7 @@ fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
 #[test]
 fn cache_class_rpm_repodata_kept_with_its_versions_while_versions_change() {
     let s = Server::start();
-    let tok = crate::formats::repo_token(&s, "rp -f rpm -s sign=false -s visibility=public");
+    let tok = crate::formats::repo_token(&s, "rp --format rpm -s sign=false -s visibility=public");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
     let tool = "tool-rpm-0.1-1.x86_64.rpm";
     let upload = |file: &str| {
@@ -683,7 +685,7 @@ fn cache_class_rpm_repodata_kept_with_its_versions_while_versions_change() {
         st
     };
     upload("hello-rpm-1.0-1.noarch.rpm");
-    s.cli(&["label", "rp", "first"]).unwrap();
+    s.cli(&["label", "set", "rp", "first"]).unwrap();
 
     // A client read the repomd.xml of one version; a new version comes;
     // what either lists is there, with its content.
@@ -722,7 +724,7 @@ fn cache_class_rpm_repodata_kept_with_its_versions_while_versions_change() {
     );
     sql(&s, &aged);
     assert_eq!(get("", &old[0]), 200);
-    s.cli(&["unlabel", "rp", "first"]).unwrap();
+    s.cli(&["label", "delete", "rp", "first"]).unwrap();
     let taken = format!("DELETE FROM versions WHERE repo = {rp} AND seq < {second}");
     sql(&s, &taken);
     assert_eq!(get("", &old[0]), 404, "its versions taken");
@@ -791,14 +793,14 @@ fn index_etag_notes_configs_and_group_searches_are_no_cache() {
         ("img", "oci"),
     ];
     for (name, f) in hosted {
-        s.mkrepo(&format!("{name} -f {f} -s visibility=public"));
+        s.mkrepo(&format!("{name} --format {f} -s visibility=public"));
     }
     for more in [
-        format!("np -f npm -k proxy -s {dead}"),
-        "ng -f npm -k group -s members=npmr,np".into(),
-        "ngr -f npm -k group -s members=npmr".into(),
-        format!("cp -f cargo -k proxy -s {dead}"),
-        "cg -f cargo -k group -s members=crates".into(),
+        format!("np --format npm -k proxy -s {dead}"),
+        "ng --format npm -k group -s members=npmr,np".into(),
+        "ngr --format npm -k group -s members=npmr".into(),
+        format!("cp --format cargo -k proxy -s {dead}"),
+        "cg --format cargo -k group -s members=crates".into(),
     ] {
         s.mkrepo(&format!("{more} -s visibility=public"));
     }
@@ -971,7 +973,7 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     let s = Server::start();
     for u in ["gr", "dev"] {
         let pw = format!("{u}-password");
-        s.cli_in(&["user", "add", u, "--password-stdin"], &pw)
+        s.cli_in(&["user", "create", u, "--password-stdin"], &pw)
             .unwrap();
     }
     // Of each format: a public member, a private one, a public group of
@@ -988,11 +990,11 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     for (f, x) in formats {
         // The private one is made private once the public group lists
         // it.
-        s.mkrepo(&format!("{x}pub -f {f} -s visibility=public"));
-        s.mkrepo(&format!("{x}sec -f {f} -s visibility=public"));
-        let group = format!("-f {f} -k group -s members={x}sec,{x}pub");
+        s.mkrepo(&format!("{x}pub --format {f} -s visibility=public"));
+        s.mkrepo(&format!("{x}sec --format {f} -s visibility=public"));
+        let group = format!("--format {f} -k group -s members={x}sec,{x}pub");
         s.mkrepo(&format!("{x}mix {group} -s visibility=public"));
-        let group = format!("-f {f} -k group -s members={x}pub");
+        let group = format!("--format {f} -k group -s members={x}pub");
         s.mkrepo(&format!("{x}shut {group} -s visibility=private"));
         s.cli(&["repo", "set", &format!("{x}sec"), "visibility=private"])
             .unwrap();
@@ -1118,13 +1120,13 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
 #[test]
 fn effective_public_ends_when_a_member_turns_private() {
     let s = Server::start();
-    s.cli_in(&["user", "add", "gr", "--password-stdin"], "gr-password")
+    s.cli_in(&["user", "create", "gr", "--password-stdin"], "gr-password")
         .unwrap();
     let formats = [("maven", "m"), ("cargo", "c"), ("npm", "n")];
     for (f, x) in formats {
-        s.mkrepo(&format!("{x}one -f {f} -s visibility=public"));
-        s.mkrepo(&format!("{x}two -f {f} -s visibility=public"));
-        let group = format!("-f {f} -k group -s members={x}one,{x}two");
+        s.mkrepo(&format!("{x}one --format {f} -s visibility=public"));
+        s.mkrepo(&format!("{x}two --format {f} -s visibility=public"));
+        let group = format!("--format {f} -k group -s members={x}one,{x}two");
         s.mkrepo(&format!("{x}g {group} -s visibility=public"));
         s.cli(&["grant", "set", &format!("{x}g"), "user:gr", "read"])
             .unwrap();
@@ -1193,12 +1195,12 @@ fn group_answers_are_revalidated() {
         ),
         (format!("/{dir}/lib-1.0.jar"), b"UPSTREAM-JAR".to_vec()),
     ]);
-    s.mkrepo("mh -f maven -s visibility=public");
+    s.mkrepo("mh --format maven -s visibility=public");
     let upstream = format!("upstream=http://127.0.0.1:{port}/");
     s.mkrepo(&format!(
-        "mp -f maven -k proxy -s {upstream} -s visibility=public"
+        "mp --format maven -k proxy -s {upstream} -s visibility=public"
     ));
-    s.mkrepo("mg -f maven -k group -s members=mh,mp -s visibility=public");
+    s.mkrepo("mg --format maven -k group -s members=mh,mp -s visibility=public");
     let jar = format!("/mg/{dir}/lib-1.0.jar");
     let first = fetch(&s, &jar, None, None);
     let got = (first.status, first.body.as_str(), first.cache.as_str());
@@ -1212,7 +1214,7 @@ fn group_answers_are_revalidated() {
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.lib</groupId>\
                <artifactId>lib</artifactId><version>1.0</version></project>";
     // The proxy served its jar: a name seen upstream, claimed first.
-    cli_ok(&s, "names claim mh org.lib:lib");
+    cli_ok(&s, "name claim mh org.lib:lib");
     for (file, body) in [("lib-1.0.pom", pom), ("lib-1.0.jar", "INTERNAL-JAR")] {
         let at = s.url(&format!("/mh/{dir}/{file}"));
         assert_eq!(put_with(&at, ("admin", &pw), body).0, 201, "{file}");
@@ -1229,7 +1231,7 @@ fn group_answers_are_revalidated() {
 #[test]
 fn hosted_package_files_are_revalidated() {
     let s = Server::start();
-    s.mkrepo("cpp -f conan -s visibility=public");
+    s.mkrepo("cpp --format conan -s visibility=public");
     let tok = s.mktoken("ci --repos cpp --write");
     let c = reqwest::blocking::Client::new();
     let rev = "/cpp/v2/conans/hello/1.0/_/_/revisions/0123abcd/files";
@@ -1252,7 +1254,7 @@ fn hosted_package_files_are_revalidated() {
 #[test]
 fn weak_validators_redirects_and_lost_files() {
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     s.upload_text("f", "tools/t.txt", "lost soon");
     let t = "/f/tools/t.txt";
     let etag = fetch(&s, t, None, None).etag;
@@ -1288,7 +1290,8 @@ fn weak_validators_redirects_and_lost_files() {
     let r = fetch(&s, t, None, None);
     assert_eq!((r.status, r.cache.as_str()), (500, "no-store"));
     let grep = [
-        "logs",
+        "job",
+        "log",
         "--level",
         "error",
         "--grep",

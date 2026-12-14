@@ -290,7 +290,7 @@ pub fn put_rule(app: &App, mut r: Rule) -> Result<Rule> {
                 return Err(Error::field(
                     "audience",
                     "a rule needs an audience: give one, or set the server's console_url \
-                     (pkgpod settings --console-url), which a rule made without one takes",
+                     (pkgpod settings set --console-url), which a rule made without one takes",
                 ));
             }
         };

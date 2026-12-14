@@ -56,7 +56,7 @@ With the CLI:
 
 ```sh
 pkgpod key generate main "Team packages <packages@example.invalid>"   # once per server (then 409; --replace)
-pkgpod repo create tf -f terraform -s urls=https://pkg.example.org/tf/
+pkgpod repo create tf --format terraform -s urls=https://pkg.example.org/tf/
 pkgpod token create ci --repos tf --write      # for uploads
 pkgpod token create dev --repos tf             # read only, for init
 ```
@@ -182,7 +182,7 @@ host "pkg.example.org" {
 ```sh
 # A key (once per server), the repository on an https address, a token.
 pkgpod key generate main "Team packages <packages@example.invalid>"
-pkgpod repo create tf -f terraform -s urls=https://pkg.example.org/tf/
+pkgpod repo create tf --format terraform -s urls=https://pkg.example.org/tf/
 T=$(pkgpod token create ci --repos tf --write)
 
 # A provider for linux_amd64, and a module in two versions.
@@ -191,7 +191,7 @@ curl -u "token:$T" -T terraform-provider-hello_1.0.0_linux_amd64.zip \
 tar czf module.tar.gz -C greeting .
 curl -u "token:$T" -T module.tar.gz \
   'https://pkg.example.org/tf/upload?namespace=team&name=greeting&system=null&version=1.0.0'
-pkgpod label tf release-1
+pkgpod label set tf release-1
 curl -u "token:$T" -T module.tar.gz \
   'https://pkg.example.org/tf/upload?namespace=team&name=greeting&system=null&version=1.1.0'
 

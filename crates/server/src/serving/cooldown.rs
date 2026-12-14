@@ -35,7 +35,7 @@
 //! [`saw_name`]).
 //!
 //! A repository admin opens a version before its cooldown ends by making
-//! it available (`pkgpod state REPO NAME@VERSION available`,
+//! it available (`pkgpod state set REPO NAME@VERSION available`,
 //! [`open_early`]): its first sight is marked opened
 //! ([`pkgpod_engine::first_seen::OPENED_EARLY`]), which no cooldown
 //! holds back.

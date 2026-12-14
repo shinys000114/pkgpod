@@ -12,8 +12,8 @@ use serde_json::json;
 #[test]
 fn console_signin_tab() {
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
-    s.pkgpod("team add qa");
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
+    s.pkgpod("team create qa");
     let boss = Console::admin(&s, "boss");
     let page = boss.text("/admin/server/signin");
     assert!(

@@ -74,7 +74,7 @@ fn one_server_per_data_directory() {
     let err = String::from_utf8_lossy(&out.stderr);
     let ok = !out.status.success() && err.contains("another pkgpod (pid ");
     assert!(ok, "{err}");
-    let j = &s.json(&["jobs", "slow"])[0];
+    let j = &s.json(&["job", "list", "slow"])[0];
     assert_eq!(j["state"], "running", "{j}");
 }
 
@@ -109,7 +109,7 @@ fn leftovers_of_a_killed_server_are_removed() {
     assert!(left[2].exists(), "a mirror's state is its own");
     // An import stages elsewhere (and clears what it staged).
     let _ = s.cli(&["import", "h", "http://127.0.0.1:9/", "--wait"]);
-    assert_eq!(s.json(&["jobs", "h"])[0]["state"], "failed");
+    assert_eq!(s.json(&["job", "list", "h"])[0]["state"], "failed");
     assert!(left[2].exists(), "an import leaves a mirror's state alone");
     assert!(!state.join(format!(".{h}.import")).exists());
     std::fs::create_dir_all(state.join(format!(".{k}.import"))).unwrap();
@@ -363,7 +363,7 @@ fn killed_and_restarted_the_data_holds() {
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok, "{out}");
     // The import killed midway is not left running.
-    let jobs = s.json(&["jobs", "copy"]);
+    let jobs = s.json(&["job", "list", "copy"]);
     let ended = jobs
         .as_array()
         .unwrap()
@@ -492,7 +492,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
     let r = reqwest::blocking::Client::new().put(s.url("/f/a.txt"));
     let r = r.basic_auth("dev", Some("dev-password")).body("a").send();
     assert_eq!(r.unwrap().status().as_u16(), 201);
-    s.pkgpod("label f first");
+    s.pkgpod("label set f first");
     let mib = &vec![b'x'; 1 << 20][..];
     let next = format!(
         "GET /f/a.txt HTTP/1.1\r\nHost: t\r\n{}Connection: close\r\n\r\n",
@@ -1041,7 +1041,7 @@ fn a_test_server_does_not_take_another_programs_port_for_its_own() {
 fn settings_the_cli_sets_each_and_a_dump_carries_it() {
     use pkgpod_server::ops::settings::{LIST, api};
     let s = Server::start();
-    let out = s.pkgpod("settings");
+    let out = s.pkgpod("settings show");
     // The disk thresholds as a test server has them: off.
     for line in [
         "audit_days = 0",
@@ -1098,8 +1098,8 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
     ];
     let names: Vec<&str> = set.iter().map(|x| x.0).collect();
     assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());
-    let help = s.pkgpod("settings --help");
-    let mut args = vec!["settings".to_string()];
+    let help = s.pkgpod("settings set --help");
+    let mut args = vec!["settings".to_string(), "set".to_string()];
     for (name, given, _) in set {
         let flag = format!("--{}", name.replace('_', "-"));
         assert!(help.contains(&format!("{flag} <")), "{flag}: {help}");
@@ -1115,7 +1115,7 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         .map(|(name, _, shown)| format!("{name} = {shown}\n"))
         .collect();
     assert_eq!(out, want);
-    let v = s.json(&["settings"]);
+    let v = s.json(&["settings", "show"]);
     assert_eq!(v.as_object().unwrap().len(), set.len(), "{v}");
     let shown = (
         &v["audit_days"],
@@ -1318,7 +1318,7 @@ fn storage_f27_set_marks_an_empty_directory_and_refuses_files() {
     s.pkgpod(&format!("storage set hdd {}", other.display()));
     assert_eq!(storage_of(&s, "hdd")["path"], other.display().to_string());
     // Holding a repository: neither made nor marked, unless told.
-    s.pkgpod("repo create f -f files --storage hdd");
+    s.pkgpod("repo create f --format files --storage hdd");
     let empty = s.dir.path().join("empty");
     let set = format!("storage set hdd {}", empty.display());
     let e = s.try_pkgpod(&set).unwrap_err();
@@ -1340,7 +1340,7 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
     let mut s = Server::start();
     let hdd = s.dir.path().join("hdd");
     s.pkgpod(&format!("storage set hdd {}", hdd.display()));
-    s.pkgpod("repo create f -f files --storage hdd -s visibility=public");
+    s.pkgpod("repo create f --format files --storage hdd -s visibility=public");
     s.add_repo("acme files visibility=public");
     s.add_repo("all files group members=f,acme visibility=public");
     s.add_repo("rest files group members=acme visibility=public");
@@ -1403,7 +1403,7 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
         assert!(metrics.lines().any(|l| l == line), "{line}:\n{metrics}");
     }
     let log = s
-        .cli(&["logs", "--level", "error", "--grep", "is offline"])
+        .cli(&["job", "log", "--level", "error", "--grep", "is offline"])
         .unwrap();
     assert!(log.contains("storage hdd"), "{log}");
     // Garbage collection leaves it alone, and the empty mount point is
@@ -1435,7 +1435,7 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
 #[test]
 fn disk_readings_are_listed_with_each_storage() {
     let mut s = Server::start();
-    let v = s.json(&["settings"]);
+    let v = s.json(&["settings", "show"]);
     let off = (&v["disk_warn_percent"], &v["disk_refuse_percent"]);
     assert_eq!(off, (&json!(0), &json!(0)), "{v}");
     let main = storage_of(&s, "main");
@@ -1445,7 +1445,7 @@ fn disk_readings_are_listed_with_each_storage() {
     // (used, state) of main as the thresholds just set read it.
     let set = |warn: u64, refuse: u64| {
         s.pkgpod(&format!(
-            "settings --disk-warn-percent {warn} --disk-refuse-percent {refuse}"
+            "settings set --disk-warn-percent {warn} --disk-refuse-percent {refuse}"
         ));
         let m = storage_of(&s, "main");
         let used = m["used"].as_u64().unwrap();
@@ -1520,7 +1520,7 @@ fn audit_chain_check_names_a_changed_row() {
     assert!(!ok && out.contains(&said), "{out}");
     // Rows written meanwhile go on from it.
     s.add_user("ops", &[]);
-    let out = s.pkgpod("settings --audit-days 1 -y");
+    let out = s.pkgpod("settings set --audit-days 1 -y");
     assert!(out.contains("audit_days = 1"), "{out}");
     let rows = || -> i64 {
         db().query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
@@ -1601,7 +1601,7 @@ fn tokens_unread_server_keys_answer_500_in_fixed_words() {
     }
     for format in ["apk", "ipk"] {
         let e = s
-            .try_pkgpod(&format!("repo create new-{format} -f {format}"))
+            .try_pkgpod(&format!("repo create new-{format} --format {format}"))
             .map(|_| String::new())
             .unwrap_err();
         assert!(e.contains("internal error"), "{format}: {e}");

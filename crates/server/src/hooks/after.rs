@@ -80,7 +80,7 @@ pub fn check_names(app: &App, settings: &Value) -> Result<()> {
     match names.iter().find(|n| !have.contains_key(*n)) {
         Some(n) => Err(Error::field(
             SETTING,
-            format!("no hook {n:?}: pkgpod hooks list names those there are"),
+            format!("no hook {n:?}: pkgpod hook list names those there are"),
         )),
         None => Ok(()),
     }

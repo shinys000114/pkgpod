@@ -39,7 +39,7 @@ fn create(s: &Server, who: Who, repo: &str, body: Value) -> (u16, Value) {
 fn share_a_file_until_its_uses_are_gone() {
     let s = Server::start();
     add_users(&s, &["dev"]);
-    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "repo create docs --format files");
     cli_ok(&s, "grant set docs user:dev read");
     s.cli_upload_text("a.txt", "hello one\n", "docs -s path=conf/a.txt");
     s.cli_upload_text(
@@ -165,7 +165,7 @@ fn share_a_file_until_its_uses_are_gone() {
     assert!(e.contains("from an hour (3600) to 30 days"), "{e}");
     cli_ok(
         &s,
-        "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/",
+        "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:9/",
     );
     let e = cli_fails(&s, "share create np hello/-/hello-1.0.0.tgz");
     assert!(
@@ -186,12 +186,12 @@ fn share_a_file_until_its_uses_are_gone() {
         v["url"].as_str().unwrap().to_string(),
     );
     assert_eq!(fetch(&third).status, 200);
-    cli_ok(&s, "repo create other -f files");
-    let e = cli_fails(&s, &format!("share revoke other {id}"));
+    cli_ok(&s, "repo create other --format files");
+    let e = cli_fails(&s, &format!("share delete other {id}"));
     assert!(e.contains(&format!("no share link {id} in other")), "{e}");
-    let out = cli_ok(&s, &format!("share revoke docs {id}"));
+    let out = cli_ok(&s, &format!("share delete docs {id}"));
     assert!(
-        out.contains(&format!("share link {id} of docs revoked")),
+        out.contains(&format!("share link {id} of docs deleted")),
         "{out}"
     );
     assert_eq!(fetch(&third).status, 404);
@@ -251,7 +251,7 @@ fn share_a_file_until_its_uses_are_gone() {
 fn share_repositories_named_list_and_revoke() {
     let s = Server::start();
     for name in ["list", "revoke"] {
-        cli_ok(&s, &format!("repo create {name} -f files"));
+        cli_ok(&s, &format!("repo create {name} --format files"));
         s.cli_upload_text("a.txt", "hello\n", &format!("{name} -s path=a.txt"));
         let url = s
             .cli(&["share", "create", name, "a.txt"])
@@ -262,10 +262,10 @@ fn share_repositories_named_list_and_revoke() {
         let listed = s.json(&["share", "list", name]);
         assert_eq!(listed[0]["path"], "a.txt", "{listed}");
         let id = listed[0]["id"].to_string();
-        cli_ok(&s, &format!("share revoke {name} {id}"));
+        cli_ok(&s, &format!("share delete {name} {id}"));
         assert_eq!(fetch(&url).status, 404);
     }
-    let e = cli_fails(&s, "share list");
+    let (_, e) = s.unparsed("share list");
     assert!(e.contains("REPO") || e.contains("<REPO>"), "{e}");
 }
 
@@ -275,7 +275,7 @@ fn share_repositories_named_list_and_revoke() {
 fn share_links_last_no_longer_than_their_token() {
     let s = Server::start();
     add_users(&s, &["dev", "ci"]);
-    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "repo create docs --format files");
     cli_ok(&s, "grant set docs user:dev write");
     cli_ok(&s, "grant set docs user:ci write");
     s.cli_upload_text("a.txt", "hello\n", "docs -s path=a.txt");
@@ -295,7 +295,7 @@ fn share_links_last_no_longer_than_their_token() {
     cli_ok(
         &s,
         &format!(
-            "trust add ci --issuer {issuer} --claim repository=org/app --audience pkgpod \
+            "trust create ci --issuer {issuer} --claim repository=org/app --audience pkgpod \
              --user ci --repos docs"
         ),
     );
@@ -320,15 +320,22 @@ fn share_links_last_no_longer_than_their_token() {
 #[test]
 fn share_links_keep_redactions_and_states() {
     let s = Server::start();
-    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "repo create docs --format files");
     s.cli_upload_text("a.txt", "hello key\n", "docs -s path=conf/a.txt");
     let url = s
         .cli(&["share", "create", "docs", "conf/a.txt", "--uses", "1"])
         .unwrap()
         .trim()
         .to_string();
-    s.cli(&["redact", "docs", "conf/a.txt", "--reason", "holds a key"])
-        .unwrap();
+    s.cli(&[
+        "redaction",
+        "create",
+        "docs",
+        "conf/a.txt",
+        "--reason",
+        "holds a key",
+    ])
+    .unwrap();
     let r = fetch(&url);
     assert_eq!(r.status, 410, "{}", r.body);
     assert_eq!(
@@ -336,12 +343,12 @@ fn share_links_keep_redactions_and_states() {
         Some("redacted: holds a key")
     );
     assert_eq!(r.h("cache-control").as_deref(), Some("no-store"));
-    cli_ok(&s, "unredact docs conf/a.txt");
+    cli_ok(&s, "redaction delete docs conf/a.txt");
     assert_eq!(fetch(&url).status, 200, "its one use left");
     assert_eq!(fetch(&url).status, 404);
 
     // A quarantined package version's file.
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     let w = cli_token(&s, "w --repos js --write");
     let tgz = b"hello 1.0.0".to_vec();
     let doc = json!({
@@ -367,6 +374,7 @@ fn share_links_keep_redactions_and_states() {
     let url = v["url"].as_str().unwrap().to_string();
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello@1.0.0",
         "quarantined",
@@ -378,7 +386,7 @@ fn share_links_keep_redactions_and_states() {
     assert_eq!(r.status, 403, "{}", r.body);
     let why = "hello 1.0.0 is quarantined: a bad build";
     assert_eq!(r.h("x-pkgpod-why").as_deref(), Some(why));
-    cli_ok(&s, "state js hello@1.0.0 available");
+    cli_ok(&s, "state set js hello@1.0.0 available");
     let r = fetch(&url);
     assert_eq!((r.status, r.body.as_str()), (200, "hello 1.0.0"));
     // Named as npm names the tarball, not "1.0.0".
@@ -441,7 +449,7 @@ fn share_link_on_the_repositorys_own_address() {
     let s = Server::start();
     cli_ok(
         &s,
-        "repo create docs -f files -s urls=http://files.acme.test/ -s visibility=public",
+        "repo create docs --format files -s urls=http://files.acme.test/ -s visibility=public",
     );
     s.cli_upload_text("a.txt", "hello\n", "docs -s path=conf/a.txt");
     s.cli_upload_text("b.txt", "acme\n", "docs -s path=share/b.txt");
@@ -474,7 +482,7 @@ fn share_link_on_the_repositorys_own_address() {
     assert_eq!(s.json(&["share", "list", "docs"])[0]["uses"], 2);
 
     // A repository without an address: the link is the console's.
-    cli_ok(&s, "repo create plain -f files");
+    cli_ok(&s, "repo create plain --format files");
     s.cli_upload_text("a.txt", "hello\n", "plain -s path=a.txt");
     let url = s.cli(&["share", "create", "plain", "a.txt"]).unwrap();
     assert!(

@@ -28,7 +28,7 @@ fn composer_packages_with_composer() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "php -f composer");
+    let tok = repo_token(&s, "php --format composer");
     let base = s.url("/php/");
     let host = format!("127.0.0.1:{}", s.serve_port);
     let work = s.dir.path().join("phpwork");
@@ -43,7 +43,7 @@ fn composer_packages_with_composer() {
     };
     let upload = |v: &str, zip| put_as(&s, &format!("/php/upload?version={v}"), &tok, zip);
     answered(201, upload("1.0.0", make("1.0.0")));
-    s.cli(&["label", "php", "first"]).unwrap();
+    s.cli(&["label", "set", "php", "first"]).unwrap();
     answered(201, upload("1.1.0", make("1.1.0")));
     let (st, _) = upload("1.0.0", make("1.0.0-other"));
     assert_eq!(st, 409, "a version is uploaded once");
@@ -74,7 +74,7 @@ fn composer_one_version_however_spelt() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "php -f composer");
+    let tok = repo_token(&s, "php --format composer");
     let work = s.dir.path().join("phpspelt");
     let make = |text: &str| hello_zip(&work.join(text), &[HELLO, ("x.php", text)]);
     let upload = |v: &str, zip| put_as(&s, &format!("/php/upload?version={v}"), &tok, zip);

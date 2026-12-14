@@ -89,7 +89,7 @@ itself. Its readers read the members through it (a token for the group
 alone is enough), and downloads count on the member.
 
 ```sh
-pkgpod repo create npm-all -f npm -k group -s members=js,npmjs \
+pkgpod repo create npm-all --format npm -k group -s members=js,npmjs \
   -s urls=https://pkg.example.org/npm-all/
 pkgpod repo set npm-all 'reserve=@acme/*' deploy=js
 ```
@@ -404,9 +404,9 @@ current one, so a team's group serves the release it labelled while the
 member takes new uploads.
 
 ```sh
-pkgpod label js stable                       # the version to serve
+pkgpod label set js stable                       # the version to serve
 pkgpod repo set npm-all members=js@stable,npmjs
-pkgpod label js stable -v 12 --force         # the group follows the label
+pkgpod label set js stable -v 12 --force         # the group follows the label
 ```
 
 What the member has as of that version is what the group has of it:
@@ -437,7 +437,7 @@ group would go to its current version, which the group does not
 answer; set `deploy=` empty with the pin, or list the member without
 it.
 
-A label a group pins is not removed: `pkgpod unlabel` (and `DELETE
+A label a group pins is not removed: `pkgpod label delete` (and `DELETE
 .../labels/<label>`) is refused with 409, `label <label> of <name> is
 pinned by group <group>: take <name>@<label> out of its members
 first`, naming every group that pins it which the caller may read
@@ -581,9 +581,9 @@ at a group. An OCI proxy refuses a write as an OCI group does: 401 to
 an anonymous caller, 405 `<proxy> is read through: push to a hosted
 repository` to any who logged in and may read it. A HEAD has the GET's
 headers, `Content-Length` too.
-`pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
+`pkgpod cache list|pin|unpin|evict|prefetch <repo> [paths]` and the
 console's Packages tab (Files, of a files proxy) manage what is kept;
-Forget cached lists (the proxy's admins,
+Forget cached lists (`pkgpod cache forget-lists <repo>`, the proxy's admins,
 `POST /api/v1/repos/<proxy>/cache/forget-lists`) forgets the documents it keeps that are not pinned (version lists,
 tags, names not upstream), to be asked again, and keeps the files.
 
@@ -616,10 +616,10 @@ there alone, as a proxy does); one of an rsync source or a directory
 has none.
 
 ```sh
-pkgpod repo secret npm-private set basic --user ci       # asks for the password
-pkgpod repo secret ghcr set bearer --secret-stdin < token.txt
-pkgpod repo secret ghcr list
-pkgpod repo secret ghcr rm                                # --origin for another one
+pkgpod repo secret set npm-private basic --user ci       # asks for the password
+pkgpod repo secret set ghcr bearer --secret-stdin < token.txt
+pkgpod repo secret list ghcr
+pkgpod repo secret delete ghcr                                # --origin for another one
 ```
 
 In the console, its Settings tab says under Upstream whether a
@@ -656,11 +656,11 @@ and served to no one. go and files proxies take no
 fallbacks (their files' digests are not known before they are fetched),
 and a proxy of theirs given some is refused. A fallback is reached as
 the upstream is (below), and is sent the proxy's upstream secret for
-its own origin (`pkgpod repo secret <proxy> set ... --origin <fallback>`),
+its own origin (`pkgpod repo secret set <proxy> ... --origin <fallback>`),
 an OCI fallback as its registry asks for it.
 
 ```sh
-pkgpod repo create npmjs -f npm -k proxy \
+pkgpod repo create npmjs --format npm -k proxy \
   -s fallbacks=https://registry.npmmirror.com/
 pkgpod repo set hub fallbacks=mirror.gcr.io            # OCI: Docker Hub's mirror
 ```
@@ -708,7 +708,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `label_path` | Label path | none | hosted | Labels a version goes through, in order (`dev,staging,prod`): each after the first names only the version of the one before it, and only the first may be rolling (see [Versions](#versions-labels-and-snapshots)). |
 | `label_note_required` | Label note required | false | hosted | A label is set only with a note (`--note`). |
-| `protect_names` | Protect names | true | hosted | Names uploaded here or claimed (`pkgpod names claim REPO NAME`) are not fetched by proxies of the format (404, `X-Pkgpod-Why: published here`), unless a proxy's `include` names one exactly; and a first upload of a name such a proxy already fetched upstream is refused until it is claimed. A name with no version left here is released with `pkgpod names release REPO NAME`. |
+| `protect_names` | Protect names | true | hosted | Names uploaded here or claimed (`pkgpod name claim REPO NAME`) are not fetched by proxies of the format (404, `X-Pkgpod-Why: published here`), unless a proxy's `include` names one exactly; and a first upload of a name such a proxy already fetched upstream is refused until it is claimed. A name with no version left here is released with `pkgpod name release REPO NAME`. |
 | `publish_rules` | Publish rules | none | hosted | `[{"pattern": "acme-*", "role": "admin"}]`: a new name matching a pattern is published first by an admin of the repository (a `*` at the end matches the rest). Only npm, PyPI, cargo, Go, Maven and OCI keep package names: other formats refuse it. |
 | `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies; `<name>@<label>` pins a hosted one, or a mirror that keeps its syncs, at its label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
 | `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
@@ -805,7 +805,7 @@ operations.
 A hosted repository may have a quota, which server admins set:
 `quota_mib` (0, the default: none) and `quota_refuse` (false: uploads
 past it pass with a warning). New hosted repositories get the server's
-`quota_default_mib` (`pkgpod settings --quota-default-mib 500`; 0: no
+`quota_default_mib` (`pkgpod settings set --quota-default-mib 500`; 0: no
 quota). Proxies keep `max_mib` instead; mirrors are measured, not
 limited.
 
@@ -912,15 +912,15 @@ repository that is not public are answered as before. In the console:
 Server, Addresses, Console.
 
 ```sh
-pkgpod settings --public-pages console   # a public repository's address to the console's page
-pkgpod settings --public-pages own       # its own page again
+pkgpod settings set --public-pages console   # a public repository's address to the console's page
+pkgpod settings set --public-pages own       # its own page again
 ```
 
 ```sh
 pkgpod host list                                   # hosts, their repositories, their pages
 pkgpod host set pkg.example.org --title "Team packages" --header README.md --footer footer.md
 pkgpod host show pkg.example.org
-pkgpod host clear pkg.example.org
+pkgpod host delete pkg.example.org
 ```
 
 A host whose root a repository has (a files repository at
@@ -953,7 +953,7 @@ what its checks found (the versions API's `checks`).
 ```sh
 pkgpod versions ppa                   # number, time, who, origin, labels, summary
 pkgpod versions ppa --graph           # each on the one it was made from, where it came from
-pkgpod labels ppa                     # labels, their versions, kinds, protected or not
+pkgpod label list ppa                     # labels, their versions, kinds, protected or not
 pkgpod diff ppa 4                     # what changed from version 4 to the current one
 pkgpod diff ppa release-1 release-2   # between two labels (or numbers)
 pkgpod diff ppa 4 --packages          # by package: the versions one has and the other not
@@ -1006,18 +1006,18 @@ you may not read.
 
 A **label** names a version (letters, digits, `.`, `_`, `-`, `+`; not
 a number, `12` or `v12`, nor a time, `20261101` or `20261101T000000Z`,
-which addresses read as those; `pkgpod label ppa release-1`, by default
+which addresses read as those; `pkgpod label set ppa release-1`, by default
 the current one; `-v <version>` another, `--note` a note, `--force`
-moves an existing label; `pkgpod unlabel ppa release-1`; `pkgpod
+moves an existing label; `pkgpod label delete ppa release-1`; `pkgpod
 labels ppa` lists them). A label is **pinned**: it stays where it is
 put. One set with `--rolling` is **rolling**: it names the current
 version and follows each new one (an upload, a rollback, any change),
 until someone moves it by hand without `--rolling`, which pins it there
-(`pkgpod label ppa edge --rolling`; `@edge/` is then always the newest).
+(`pkgpod label set ppa edge --rolling`; `@edge/` is then always the newest).
 Its moves send no `label` event: the version's own `version` event says
 it. A repository admin may protect a label
-(`pkgpod label ppa release-1 --protect`): until it is unprotected
-(`--unprotect`), no one moves it, even with `--force`, or removes it
+(`pkgpod label protect ppa release-1`): until it is unprotected
+(`pkgpod label unprotect`), no one moves it, even with `--force`, or removes it
 (409 `label release-1 is protected`); a rolling one still follows the
 current version. The audit log has who protected
 and unprotected it. A label a group pins its member at
@@ -1036,9 +1036,9 @@ label set (400 without one).
 
 ```sh
 pkgpod repo set ppa label_path=dev,staging,prod label_note_required=true
-pkgpod label ppa dev --rolling --note "every build"
-pkgpod label ppa staging --note "QA from today"     # dev's version
-pkgpod label ppa prod --force --note "release 2"    # staging's version
+pkgpod label set ppa dev --rolling --note "every build"
+pkgpod label set ppa staging --note "QA from today"     # dev's version
+pkgpod label set ppa prod --force --note "release 2"    # staging's version
 ```
 
 A labelled version is kept whatever `keep_versions` says, and is served as it was
@@ -1087,7 +1087,7 @@ files the repository's current version.
 ```sh
 pkgpod hotfix ppa --on prod --as prod-fix1 hello_1.0.1_amd64.deb --note "CVE fix"
 pkgpod hotfix ppa --on prod --as prod-fix2 --from ppa-dev -v 12 dists/noble/main/hello_1.0.2_amd64.deb --with-deps -y
-pkgpod label ppa prod -v prod-fix1 --force --note "the fix"
+pkgpod label set ppa prod -v prod-fix1 --force --note "the fix"
 ```
 
 Through the API, `POST /api/v1/repos/<repo>/hotfix?on=<label>&as=<label>`
@@ -1226,20 +1226,20 @@ repository (or on `*`, every repository), directly or through a team:
 | admin | change its settings (its signing key `key` is the server admins' choice) and its grants, manage its badge token, protect and unprotect its labels, add it to a group while it is not public, take it out of a group; and, unless given with `--no-destroy`, delete for good there (a file's version, a held upload, fewer versions: [Delete for good](sign-in.md#delete-for-good)) |
 
 ```sh
-pkgpod user add dev                           # asks for the password (--password-stdin, --admin)
-pkgpod team add builders --admin lead         # its first admin (optional)
-pkgpod team join builders dev
+pkgpod user create dev                           # asks for the password (--password-stdin, --admin)
+pkgpod team create builders --admin lead      # its first admin (optional)
+pkgpod team add builders dev
 pkgpod grant set ppa team:builders write      # or user:<name>; role read, write or admin
 pkgpod grant set ppa user:lead admin --no-destroy   # manage, not delete for good
 pkgpod grant set '*' user:dev read            # every repository (server admins)
 pkgpod grant list ppa
-pkgpod grant revoke ppa team:builders
+pkgpod grant delete ppa team:builders
 ```
 
 A team has **admins**: server admins make and delete teams and name a
 new team's first admin; a team's admins add users there are to it (`team
-join`), take members out (`team leave`), make members admins of it
-(`team admin`) and members again (`team unadmin`). They make no user,
+add`), take members out (`team remove`), make members admins of it
+(`team add --admin`) and members again (`team remove --admin`). They make no user,
 and the team's rights are still given by the repositories' admins (and
 on `*` by server admins); a team admin reads what the team reaches with
 `pkgpod team show <team>`. The last admin of a team is taken away (out,
@@ -1250,7 +1250,7 @@ plain `pkgpod login -u` changes no team. Every change of a team's members is in 
 server's audit log (`team member`).
 
 ```sh
-pkgpod team admin builders dev                # a team admin or a server admin
+pkgpod team add builders dev --admin          # a team admin or a server admin
 pkgpod team show builders                     # its members, roles and grants
 pkgpod team list                              # all (server admins), or yours
 ```
@@ -1275,7 +1275,7 @@ create <repo>-read --repos <repo>`), and its commands ask for a token
 as a private repository's do.
 
 ```sh
-pkgpod repo create docs -f files -s visibility=internal
+pkgpod repo create docs --format files -s visibility=internal
 pkgpod repo set docs visibility=public
 pkgpod repo show docs        # visibility public
 ```
@@ -1334,13 +1334,13 @@ what its user may, on those repositories only; it is not kept anywhere
 in the CI.
 
 ```sh
-pkgpod settings --console-url https://pkg.example.org   # once: the rules' audience
-pkgpod user add ci                            # a user for CI, with grants
+pkgpod settings set --console-url https://pkg.example.org   # once: the rules' audience
+pkgpod user create ci                            # a user for CI, with grants
 pkgpod grant set ppa user:ci write
-pkgpod trust add release --github org/app --ref 'refs/tags/v*' \
-  --workflow release.yml --user ci --repos ppa          # --minutes 15 (1 to 60)
+pkgpod trust create release --github org/app --ref 'refs/tags/v*' \
+  --workflow release.yml --user ci --repos ppa          # --expires 15m (1 to 60 minutes)
 pkgpod trust list
-pkgpod trust remove release
+pkgpod trust delete release
 ```
 
 `--github owner/name` trusts that repository's GitHub Actions jobs
@@ -1352,7 +1352,7 @@ rule takes the token's `repository_id` and `repository_owner_id`
 `trust pin`, and from then on refuses a token of other ids. A
 repository deleted and made again under the same name (or one moved
 to that name) has new ids: a server admin, or a repository admin for
-their rule, saves the rule again without them (`pkgpod trust add` with
+their rule, saves the rule again without them (`pkgpod trust create` with
 the same name, or the console's form with those lines taken out of its
 claims), and the next run pins it again. A `trust add` of the same
 name replaces all of the rule's claims, so any one that leaves the ids
@@ -1378,7 +1378,7 @@ by server admins. A token a rule gave changes no rule, and removing or
 narrowing a rule takes its publisher tokens' rights at once.
 
 ```sh
-pkgpod trust add release --github org/app --workflow release.yml --repos ppa
+pkgpod trust create release --github org/app --workflow release.yml --repos ppa
 ```
 
 `--read-only` gives a token that only reads. In the console: Server,
@@ -1429,7 +1429,7 @@ audience of the server's address it talks to (`--url`, as
 `https://pkg.example.org`; `--audience` otherwise, and the action's
 `audience` input), sends it to `POST /api/v1/oidc/token` and saves the
 token it gets. A rule made without `--audience` takes the server's
-`console_url` as it is then (`pkgpod settings --console-url
+`console_url` as it is then (`pkgpod settings set --console-url
 https://pkg.example.org`; a rule cannot be made without either), and
 keeps it: a later change of `console_url` leaves the rules made before
 as they are, so set it first, to the address the CI jobs use.
@@ -1464,14 +1464,14 @@ and publishing, every repository or those ticked; a repository's Settings
 tab lists those that send for it and adds one for it alone):
 
 ```sh
-pkgpod webhook add deploy https://api.github.com/repos/org/app/dispatches \
+pkgpod webhook create deploy https://api.github.com/repos/org/app/dispatches \
   --kind github --events version --repos ppa --secret-stdin   # the secret: a token
-pkgpod webhook add alerts https://hooks.slack.com/services/... --kind slack --events job-failed
-pkgpod webhook add audit https://ci.example.org/hook --events version,label,job --secret-stdin
+pkgpod webhook create alerts https://hooks.slack.com/services/... --kind slack --events job-failed
+pkgpod webhook create audit https://ci.example.org/hook --events version,label,job --secret-stdin
 pkgpod webhook list
 pkgpod webhook ping audit
 pkgpod webhook deliveries audit           # pkgpod webhook retry audit <id>
-pkgpod webhook remove audit
+pkgpod webhook delete audit
 ```
 
 `webhook add` with the name of one changes it. A secret is kept
@@ -1587,19 +1587,19 @@ sends one through it to try it.
 cat > discord.json <<'EOF'
 {"content": "**{{repo}}** {{event}}: {{summary}} ({{actor}}) {{url}}"}
 EOF
-pkgpod webhook add discord https://discord.com/api/webhooks/ID/TOKEN \
+pkgpod webhook create discord https://discord.com/api/webhooks/ID/TOKEN \
   --kind template --template discord.json --events version,job-failed
 
 # Mattermost: an incoming webhook.
 cat > mattermost.json <<'EOF'
 {"text": "#### {{repo}}: {{event}}\n{{summary}} ({{actor}}, {{time}})\n{{url}}"}
 EOF
-pkgpod webhook add team https://mattermost.example.org/hooks/KEY \
+pkgpod webhook create team https://mattermost.example.org/hooks/KEY \
   --kind template --template mattermost.json --events version,label,job
 
 # ntfy: a push notification of plain text to a topic.
 echo '{{repo}}: {{summary}}' > ntfy.txt
-pkgpod webhook add phone https://ntfy.sh/TOPIC --kind template \
+pkgpod webhook create phone https://ntfy.sh/TOPIC --kind template \
   --template ntfy.txt --content-type 'text/plain; charset=utf-8' --events job-failed
 ```
 
@@ -1647,7 +1647,7 @@ delivery tried again has a new time and signature, and the same
 ### Hooks after publish
 
 A hosted repository's `hooks_after` names hooks of the server's
-(server admins define them: `pkgpod hooks list`) that are told of each
+(server admins define them: `pkgpod hook list`) that are told of each
 new version of it once it is published: an upload, an operation, a
 promotion, a rollback, a cleanup, a hotfix's. Each is told as a webhook
 is, a delivery of its own tried again after 1, 5 and 30 minutes and 2
@@ -1657,20 +1657,20 @@ command on its standard input, an HTTP hook in a POST signed as a
 `X-Pkgpod-Timestamp`, and `X-Pkgpod-Signature-256` with the hook's
 secret). A hook made after a version is not told of it. What was
 queued for an HTTP hook before its URL changed is not sent where it
-goes now: it fails, as a webhook's does, and `hooks retry` sends one
+goes now: it fails, as a webhook's does, and `hook retry` sends one
 there.
 
 ```sh
 pkgpod repo set ppa hooks_after=cve-scan,sbom
-pkgpod hooks deliveries cve-scan          # pkgpod hooks retry cve-scan <id>
+pkgpod hook deliveries cve-scan          # pkgpod hook retry cve-scan <id>
 ```
 
 Server admins see each hook's last deliveries as a webhook's are
-listed: `pkgpod hooks deliveries NAME`, `GET
+listed: `pkgpod hook deliveries NAME`, `GET
 /api/v1/hooks/<name>/deliveries` (the last 50, newest first: what it
 was sent, its state, tries, the last try's status and error, and
 when), and the last three of each in the console's Server → Hooks.
-`pkgpod hooks retry NAME ID` (`POST
+`pkgpod hook retry NAME ID` (`POST
 /api/v1/hooks/<name>/deliveries/<id>/retry`; in the console, Send
 again beside one that did not go) sends one again now, whatever its
 state, as `webhook retry` does.
@@ -1709,8 +1709,9 @@ repositories it lists: what it serves is its members'.
 A public repository's badges are open. An internal or private one's
 need its badge token (`?token=`), which grants nothing else, and are
 never kept by a cache in between (`private, no-cache`): `pkgpod
-badge <repo>` shows it, `--new` makes a new one (the old one stops
-working), `--remove` removes it (repository admins). The console's Settings &
+badge show <repo>` shows it, `pkgpod badge create <repo>` makes a new
+one (the old one stops working), `pkgpod badge delete <repo>` deletes
+it (repository admins). The console's Settings &
 rights tab shows the badges with their addresses.
 
 `pkgpod status <repo>` (with `--package <name>`: one package's latest
@@ -1724,7 +1725,7 @@ group's says how many repositories it lists (`members`), and has no
 version and no counts.
 `pkgpod downloads <repo>` lists downloads by day and package
 (`--days`, `--name`); counts are kept a year unless
-`pkgpod settings --downloads-days <n>` says otherwise. `/metrics` on
+`pkgpod settings set --downloads-days <n>` says otherwise. `/metrics` on
 the management listener is for Prometheus.
 
 ## Jobs: syncs and imports
@@ -1741,9 +1742,9 @@ an import does not (start it again). See
 ```sh
 pkgpod sync debian            # start a sync; prints the job's number
 pkgpod sync debian --wait     # wait for it, printing its log
-pkgpod jobs debian            # recent jobs of one repository (none: all)
-pkgpod job 42                 # a job and its log's end
-pkgpod job 42 --cancel        # stop it
+pkgpod job list debian            # recent jobs of one repository (none: all)
+pkgpod job show 42                 # a job and its log's end
+pkgpod job cancel 42        # stop it
 ```
 
 A **mirror** syncs when asked, or on its `schedule` (cron: `0 */6 * *
@@ -1812,10 +1813,10 @@ one redacted already is not read. A progress line comes every 500
 files. Its log names each file with a secret, a line for each one
 found (where in the file, its line, the rule, the first 4 characters
 of the value), then every path and version each such file is at, and
-ends with the `pkgpod redact` commands that would take those files out
+ends with the `pkgpod redaction create` commands that would take those files out
 of serving, one a file (by its path in the current version, else by
 its `sha256:`), for a repository admin to run after a look. Its report
-(`pkgpod job <id> --json`, `GET /api/v1/jobs/<id>`) has the same as
+(`pkgpod job show <id> --json`, `GET /api/v1/jobs/<id>`) has the same as
 JSON: `versions` read, `findings` (`file`, `path`, `line`, `rule`,
 `preview`, `sha256`, and `at`: each `path` with its `versions`),
 `commands`, `redacted`, and what could not be read whole
@@ -2183,31 +2184,45 @@ expiry, the two clocks' difference) and, to a server admin, what is
 wrong with the server, each finding with the command that fixes it
 ([Doctor](../operations.md#doctor)).
 
+Commands name a thing, then what to do with it: `list`, `show`,
+`create`, `set` (create or change), `delete`; `add` and `remove` put
+something in a list or take it out (a team's members). Actions on a
+repository's content are verbs of their own (`upload`, `ls`, `rm`,
+`promote`, `rollback`, `sync`), and so are reports (`status`,
+`versions`, `downloads`, `contents`, `search`). A duration (`--expires`)
+is minutes, hours or days, `90m`, `12h`, `30d`; a number alone is days.
+
 | Command | What |
 | --- | --- |
 | `repo list`, `repo show <name>` | Repositories you may read; one with its visibility (a group's as it is read too) and settings. |
-| `repo create <name> -f <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
+| `repo create <name> --format <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
 | `repo set <name> key=value ...` | Change settings (`--release`: a group keeps none of the names of the members taken out). |
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too; `--release`: the groups that list it keep none of the names it held). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
-| `repo scan <name>` | Scan every version it keeps for secrets, changing nothing (repository admins; `--wait`: print the log, which ends with the `pkgpod redact` commands for what it found). |
-| `repo secret <name> set\|rm\|list` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
+| `repo scan <name>` | Scan every version it keeps for secrets, changing nothing (repository admins; `--wait`: print the log, which ends with the `pkgpod redaction create` commands for what it found). |
+| `repo secret list\|set\|delete <name>` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
+| `repo token list\|create\|delete <name>` | Tokens that read one repository alone ([Repository tokens](supply-chain.md#repository-tokens)). |
+| `repo usage <name>` | What a hosted repository holds, and its quota ([Quotas](#quotas)). |
 | `upload <repo> <files>... -s key=value` | Upload; several files go in one version, each sent with its sha256, which the server checks ([Checksums](files.md#checksums)); files: `--if-absent`, `--if-match` ([Conditional uploads](files.md#conditional-uploads)). |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |
-| `history <repo> <path>` | The versions a files repository keeps of a file ([File versions](files.md#file-versions)). |
-| `versions`, `diff`, `label`, `labels`, `unlabel`, `rollback` | History (see above); `label --protect`, `--unprotect` (repository admins). |
+| `history list\|rm <repo> <path>` | The versions a files repository keeps of a file; delete one ([File versions](files.md#file-versions)). |
+| `versions`, `diff`, `rollback` | History (see above). |
+| `label list\|set\|delete\|protect\|unprotect <repo>` | Labels (see above); `protect`, `unprotect`: repository admins. |
 | `export <repo>[@<version>] -o <file>` | A version as a tar to serve elsewhere ([Offline export](#offline-export)). |
 | `verify-state <repo> --key <file>` | Check its signed state ([Signed state](#signed-state)). |
 | `promote <from> <to> <paths>...` | Copy paths of one repository into another of the same format (`-v` a version); from a deb mirror, packages of one dist (`--dist`). |
 | `search <query> [-r repo]` | Packages by name. |
 | `apply <plan>` | Apply a plan shown earlier. |
-| `sync`, `import`, `jobs`, `job` | Jobs (see above). |
-| `cleanup [repo]`, `cache`, `downloads`, `badge`, `status` | Cleanup rules, a proxy's cache, statistics, badges. |
+| `sync`, `import`, `job list\|show\|cancel` | Jobs (see above); `job log`: the server's own log (server admins). |
+| `cleanup [repo]`, `downloads`, `status` | Cleanup rules, statistics. |
+| `cache list\|pin\|unpin\|evict\|prefetch\|forget-lists <repo>` | A proxy's cache. |
+| `badge show\|create\|delete <repo>` | A private repository's badge token. |
+| `state list\|set <repo>`, `redaction list\|create\|delete <repo>`, `name claim\|release <repo>`, `held list\|show\|release\|reject <repo>` | Supply chain ([Supply chain](supply-chain.md)). |
 | `user`, `team`, `grant`, `token`, `access review` | People and rights; who and what reaches a repository ([Signing in and tokens](sign-in.md)). |
-| `signin` | Sign-in integrations and their group rules (server admins; [Sign-in](../operations.md#sign-in)). |
-| `key`, `listener`, `storage`, `settings`, `gc` | Server administration (server admins). |
+| `signin`, `trust`, `webhook`, `hook`, `host` | Sign-in integrations and their group rules, trust rules, webhooks, hooks, host pages (server admins; [Sign-in](../operations.md#sign-in)). |
+| `key`, `listener`, `storage`, `settings show\|set`, `gc` | Server administration (server admins). |
 | `doctor` | What is wrong, with what fixes each; nothing is fixed (`--strict`: warnings exit 1 too). |
 | `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin token`, `admin backup`, `admin restore`, `admin export`, `admin import`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration; [Emergency exits](../operations.md#emergency-exits)). |
 

@@ -174,14 +174,14 @@ fn quota_warns_once_per_crossing_then_refuses() {
     let s = Server::start();
     repo(
         &s,
-        "acme -f files -s quota_mib=1 -s keep_versions=0 -s keep_days=0",
+        "acme --format files -s quota_mib=1 -s keep_versions=0 -s keep_days=0",
     );
     let tok = token(&s, "ci", "acme", true);
     let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
     let (url, got) = receiver(code);
     cli_ok(
         &s,
-        &format!("webhook add q {url} --events quota --repos acme"),
+        &format!("webhook create q {url} --events quota --repos acme"),
     );
     let u = usage(&s, "acme");
     assert_eq!(
@@ -288,8 +288,11 @@ fn quota_warns_once_per_crossing_then_refuses() {
 #[test]
 fn quota_promote_refused_and_set_by_server_admins() {
     let s = Server::start();
-    repo(&s, "dev -f files");
-    repo(&s, "prod -f files -s quota_mib=1 -s quota_refuse=true");
+    repo(&s, "dev --format files");
+    repo(
+        &s,
+        "prod --format files -s quota_mib=1 -s quota_refuse=true",
+    );
     cli_ok(&s, "repo usage prod --measure");
     let tok = token(&s, "ci", "dev,prod", true);
     let r = api_put(&s, &tok, "dev", "big.bin", noise(1100 * KIB, 8));
@@ -335,14 +338,14 @@ fn quota_promote_refused_and_set_by_server_admins() {
     );
 
     // The server's default, for new hosted repositories only.
-    cli_ok(&s, "settings --quota-default-mib 3");
-    repo(&s, "new -f files");
-    repo(&s, "own -f files -s quota_mib=0");
+    cli_ok(&s, "settings set --quota-default-mib 3");
+    repo(&s, "new --format files");
+    repo(&s, "own --format files -s quota_mib=0");
     assert_eq!(usage(&s, "new")["quota"], json!(3 << 20));
     assert_eq!(usage(&s, "own")["quota"], Value::Null);
     assert_eq!(usage(&s, "dev")["quota"], Value::Null);
     // Mirrors and proxies are shown, not limited.
-    repo(&s, "pp -f pypi -k proxy");
+    repo(&s, "pp --format pypi -k proxy");
     let u = usage(&s, "pp");
     assert_eq!(
         (&u["kind"], &u["quota"]),
@@ -369,8 +372,8 @@ fn quota_refusal_stops_real_clients() {
 
     // curl: a file, and a .deb to the API.
     if have("curl") && have("dpkg-deb") {
-        repo(&s, "f -f files");
-        repo(&s, "debs -f deb");
+        repo(&s, "f --format files");
+        repo(&s, "debs --format deb");
         let tok = token(&s, "c", "f,debs", true);
         past_quota(&s, "f");
         past_quota(&s, "debs");
@@ -398,7 +401,7 @@ fn quota_refusal_stops_real_clients() {
 
     // twine's upload, as twine sends it.
     {
-        repo(&s, "py -f pypi");
+        repo(&s, "py --format pypi");
         let tok = token(&s, "p", "py", true);
         past_quota(&s, "py");
         let dist = make_dist(&work, "hello-pk", "1.0.0", "wheel", "", 0);
@@ -410,7 +413,7 @@ fn quota_refusal_stops_real_clients() {
 
     // npm.
     if have("npm") {
-        repo(&s, "js -f npm");
+        repo(&s, "js --format npm");
         let tok = token(&s, "n", "js", true);
         past_quota(&s, "js");
         let home = work.join("npmhome");
@@ -446,7 +449,7 @@ fn quota_refusal_stops_real_clients() {
 
     // cargo.
     if have("cargo") {
-        repo(&s, "crates -f cargo");
+        repo(&s, "crates --format cargo");
         let tok = token(&s, "k", "crates", true);
         past_quota(&s, "crates");
         let home = work.join("cargohome");
@@ -486,7 +489,7 @@ fn quota_refusal_stops_real_clients() {
     // docker and each helm.
     let helm = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);
     if !helm.is_empty() {
-        repo(&s, "img -f oci");
+        repo(&s, "img --format oci");
         let tok = token(&s, "d", "img", true);
         past_quota(&s, "img");
         let cfg = work.join("dockercfg");
@@ -568,7 +571,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     let s = Server::start();
     let pw = admin_password(&s);
     let admin = As::User("admin", &pw);
-    repo(&s, "acme -f files -s keep_versions=10 -s keep_days=0");
+    repo(&s, "acme --format files -s keep_versions=10 -s keep_days=0");
     for (i, f) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
         upload_text(&s, "acme", f, &format!("hello {i}"));
     }
@@ -635,7 +638,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     assert_eq!(st, 200, "{v}");
 
     // A file's version: asked, named.
-    repo(&s, "storage -f files -s file_history=monthly/=3");
+    repo(&s, "storage --format files -s file_history=monthly/=3");
     upload_text(&s, "storage", "monthly/hello.img", "one");
     upload_text(&s, "storage", "monthly/hello.img", "two");
     upload_text(&s, "storage", "monthly/hello.img", "three");
@@ -719,7 +722,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
 
     // The console's dialog: the typed name, then what goes, then its
     // button (the form again with the id).
-    repo(&s, "gone -f files");
+    repo(&s, "gone --format files");
     upload_text(&s, "gone", "x.txt", "x");
     let c = Console::admin(&s, "boss");
     let said = c.send("/c/r/gone/delete", &[("confirm", "gone")]);
@@ -738,7 +741,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
     assert!(s.cli(&["repo", "show", "gone"]).is_err());
     // A user: their grants and tokens named.
     user(&s, "carol");
-    repo(&s, "web -f files");
+    repo(&s, "web --format files");
     cli_ok(&s, "grant set web user:carol write");
     let said = c.send("/c/users/carol/delete", &[]);
     assert!(
@@ -763,7 +766,7 @@ fn destroy_previews_ask_first_then_do_it_once_confirmed() {
 #[test]
 fn quota_counts_an_image_layer_as_its_upload_completes() {
     let s = Server::start();
-    repo(&s, "img -f oci");
+    repo(&s, "img --format oci");
     let tok = token(&s, "ci", "img", true);
     cli_ok(&s, "repo set img quota_mib=1");
     cli_ok(&s, "repo usage img --measure");

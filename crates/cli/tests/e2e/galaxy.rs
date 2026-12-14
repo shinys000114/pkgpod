@@ -20,7 +20,7 @@ fn galaxy_collections_with_ansible_galaxy() {
         return;
     }
     let mut s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     let work = s.dir.path().join("ans");
     std::fs::create_dir_all(&work).unwrap();
     let url = s.url("/ans/");
@@ -43,7 +43,7 @@ fn galaxy_collections_with_ansible_galaxy() {
     };
     build("1.0.0", "");
     succeeded(publish("1.0.0"));
-    s.cli(&["label", "ans", "first"]).unwrap();
+    s.cli(&["label", "set", "ans", "first"]).unwrap();
     build("1.1.0", "");
     succeeded(publish("1.1.0"));
     // Installed by another ansible, the module run.
@@ -85,7 +85,7 @@ fn galaxy_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     let d = s.dir.path().join("galaxyfail");
     let manifest =
         r#"{"collection_info": {"namespace": "acme", "name": "hello", "version": "1.0.0"}}"#;
@@ -116,7 +116,7 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     let work = s.dir.path().join("galaxybug");
     let collection = |ver: &str| {
         let d = work.join(ver);
@@ -171,7 +171,7 @@ fn galaxy_import_of_a_held_upload_says_held() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     crate::held::hold_uploads(&s, "ans");
     let d = s.dir.path().join("galaxyheld");
     let manifest =
@@ -230,7 +230,7 @@ fn galaxy_import_of_a_rejected_upload_fails() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     add_users(&s, &["dev"]);
     cli_ok(&s, "grant set ans user:dev read");
     crate::held::hold_uploads(&s, "ans");
@@ -309,7 +309,7 @@ fn galaxy_task_of_a_held_import_survives_a_dump() {
         return;
     }
     let mut s = Server::start();
-    let tok = repo_token(&s, "ans -f galaxy");
+    let tok = repo_token(&s, "ans --format galaxy");
     crate::held::hold_uploads(&s, "ans");
     let d = s.dir.path().join("galaxydump");
     let manifest =

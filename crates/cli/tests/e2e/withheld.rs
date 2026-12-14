@@ -30,13 +30,13 @@ fn redacted_file_of_a_proxy_stays_refused_once_evicted() {
     cli_ok(
         &s,
         &format!(
-            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+            "repo create fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
         ),
     );
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
-    cli_ok(&s, "redact fp a.txt --reason leaked");
-    cli_ok(&s, "cache fp evict a.txt");
-    assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.txt"));
+    cli_ok(&s, "redaction create fp a.txt --reason leaked");
+    cli_ok(&s, "cache evict fp a.txt");
+    assert!(!s.cli(&["cache", "list", "fp"]).unwrap().contains("a.txt"));
     let before = asked.lock().unwrap().len();
     let r = anon(&s, "/fp/a.txt");
     assert_eq!(r.status, 410, "{}", r.body);
@@ -50,7 +50,7 @@ fn redacted_file_of_a_proxy_stays_refused_once_evicted() {
     );
     let r = anon(&s, "/fp/b.txt");
     assert_eq!((r.status, r.body.as_str()), (200, "acme upstream\n"));
-    cli_ok(&s, "unredact fp a.txt");
+    cli_ok(&s, "redaction delete fp a.txt");
     let r = anon(&s, "/fp/a.txt");
     assert_eq!((r.status, r.body.as_str()), (200, "hello upstream\n"));
 }
@@ -69,12 +69,12 @@ fn maven_snapshot_quarantined_on_a_proxy() {
     cli_ok(
         &s,
         &format!(
-            "repo create mp -f maven -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+            "repo create mp --format maven -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
         ),
     );
     cli_ok(
         &s,
-        "state mp org.acme:hello@1.1.0-SNAPSHOT quarantined --reason bad",
+        "state set mp org.acme:hello@1.1.0-SNAPSHOT quarantined --reason bad",
     );
     for p in [jar.clone(), format!("{jar}.sha1")] {
         let r = anon(&s, &format!("/mp{p}"));
@@ -90,7 +90,7 @@ fn maven_snapshot_quarantined_on_a_proxy() {
         "{:?}",
         asked.lock().unwrap()
     );
-    cli_ok(&s, "state mp org.acme:hello@1.1.0-SNAPSHOT available");
+    cli_ok(&s, "state set mp org.acme:hello@1.1.0-SNAPSHOT available");
     let r = anon(&s, &format!("/mp{jar}"));
     assert_eq!((r.status, r.body.as_str()), (200, "hello snapshot"));
 }
@@ -102,7 +102,7 @@ fn maven_snapshot_quarantined_on_a_proxy() {
 #[test]
 fn console_browse_link_rows_say_withheld_files() {
     let s = Server::start();
-    s.mkrepo("b -f files -s visibility=public");
+    s.mkrepo("b --format files -s visibility=public");
     upload_text(&s, "b", "conf/a.txt", "hello key\n");
     upload_text(&s, "b", "conf/b.txt", "acme\n");
     for (path, to) in [
@@ -112,7 +112,7 @@ fn console_browse_link_rows_say_withheld_files() {
         let (path, to) = (format!("path={path}"), format!("to={to}"));
         s.cli(&["op", "b", "link", &path, &to, "-y"]).unwrap();
     }
-    cli_ok(&s, "redact b conf/a.txt --reason leaked");
+    cli_ok(&s, "redaction create b conf/a.txt --reason leaked");
     s.add_user("w", &[("b", "write")]);
     let lead = Console::admin(&s, "lead");
     let writer = Console::login(&s, "w", "w-password");
@@ -205,7 +205,7 @@ fn quarantined_version_refused_in_every_kept_version() {
         let d = build_deb(&debs, "hello", v, "all", "xz", "");
         s.cli(&["upload", "ppa", d.to_str().unwrap()]).unwrap();
     }
-    cli_ok(&s, "label ppa prod");
+    cli_ok(&s, "label set ppa prod");
     let prod = s.json(&["versions", "ppa"])[0]["seq"].as_i64().unwrap();
     s.cli(&["repo", "set", "ppa", "cleanup_keep_last=1"])
         .unwrap();
@@ -229,7 +229,7 @@ fn quarantined_version_refused_in_every_kept_version() {
         .trim()
         .to_string();
 
-    cli_ok(&s, "state ppa hello@1.0 quarantined --reason bad");
+    cli_ok(&s, "state set ppa hello@1.0 quarantined --reason bad");
     let why = "hello 1.0 is quarantined: bad";
     for p in &addresses {
         let r = anon(&s, p);
@@ -251,7 +251,7 @@ fn quarantined_version_refused_in_every_kept_version() {
         .unwrap_err();
     assert!(e.contains(&format!("which is not served ({why})")), "{e}");
 
-    cli_ok(&s, "state ppa hello@1.0 available");
+    cli_ok(&s, "state set ppa hello@1.0 available");
     for p in &addresses {
         assert_eq!(anon(&s, p).status, 200, "{p}");
     }
@@ -267,7 +267,7 @@ fn quarantined_wheel_takes_its_metadata() {
         return;
     }
     let s = Server::start();
-    repo(&s, "ph -f pypi -s visibility=public");
+    repo(&s, "ph --format pypi -s visibility=public");
     let dir = s.dir.path().join("dists");
     std::fs::create_dir_all(&dir).unwrap();
     let w = make_dist(&dir, "hello", "1.0", "wheel", "", 0);
@@ -276,14 +276,14 @@ fn quarantined_wheel_takes_its_metadata() {
     let whl = format!("/ph/files/hello/{name}");
     let meta = format!("{whl}.metadata");
     assert_eq!(anon(&s, &meta).status, 200);
-    cli_ok(&s, "state ph hello@1.0 quarantined --reason bad");
+    cli_ok(&s, "state set ph hello@1.0 quarantined --reason bad");
     for p in [&whl, &meta] {
         let r = anon(&s, p);
         assert_eq!(r.status, 403, "{p}: {}", r.body);
         let why = r.h("x-pkgpod-why").unwrap_or_default();
         assert_eq!(why, "hello 1.0 is quarantined: bad", "{p}");
     }
-    cli_ok(&s, "state ph hello@1.0 available");
+    cli_ok(&s, "state set ph hello@1.0 available");
     assert_eq!(anon(&s, &meta).status, 200);
 }
 
@@ -295,7 +295,7 @@ fn quarantined_nuget_version_takes_its_nuspec() {
         return;
     }
     let s = Server::start();
-    repo(&s, "ng -f nuget -s visibility=public");
+    repo(&s, "ng --format nuget -s visibility=public");
     let dir = s.dir.path().join("pk");
     let nuspec = "<?xml version=\"1.0\"?><package><metadata><id>Hello.Pk</id>\
                   <version>1.0.0</version><authors>t</authors><description>hello</description>\
@@ -311,7 +311,7 @@ fn quarantined_nuget_version_takes_its_nuspec() {
     for p in [format!("{at}.nupkg"), format!("{at}.nuspec")] {
         assert_eq!(anon(&s, &p).status, 200, "{p}");
     }
-    cli_ok(&s, "state ng Hello.Pk@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "state set ng Hello.Pk@1.0.0 quarantined --reason bad");
     for p in [format!("{at}.nupkg"), format!("{at}.nuspec")] {
         let r = anon(&s, &p);
         assert_eq!(r.status, 403, "{p}: {}", r.body);
@@ -361,7 +361,7 @@ fn quarantined_source_package_takes_its_tarballs() {
     for f in files {
         assert_eq!(pool(f).status, 200, "{f}");
     }
-    cli_ok(&s, "state src hello@1.0-1 quarantined --reason bad");
+    cli_ok(&s, "state set src hello@1.0-1 quarantined --reason bad");
     for (f, want) in [(files[0], 403), (files[1], 403), (files[2], 200)] {
         let r = pool(f);
         assert_eq!(r.status, want, "{f}: {}", r.body);
@@ -370,7 +370,7 @@ fn quarantined_source_package_takes_its_tarballs() {
     let why = r.h("x-pkgpod-why").unwrap_or_default();
     assert_eq!(why, "hello 1.0-1 is quarantined: bad");
     assert_eq!(pool("hello_1.0-2.debian.tar.xz").status, 200);
-    cli_ok(&s, "state src hello@1.0-2 quarantined --reason bad");
+    cli_ok(&s, "state set src hello@1.0-2 quarantined --reason bad");
     assert_eq!(pool(files[2]).status, 403);
 }
 
@@ -379,7 +379,7 @@ fn quarantined_source_package_takes_its_tarballs() {
 #[test]
 fn quarantined_maven_version_takes_its_jar() {
     let s = Server::start();
-    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_ok(&s, "repo create mh --format maven -s visibility=public");
     let pw = admin_password(&s);
     let dir = "org/acme/hello/1.0.0";
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
@@ -391,7 +391,10 @@ fn quarantined_maven_version_takes_its_jar() {
     }
     let jar = format!("/mh/{dir}/hello-1.0.0.jar");
     assert_eq!(anon(&s, &jar).status, 200);
-    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    cli_ok(
+        &s,
+        "state set mh org.acme:hello@1.0.0 quarantined --reason bad",
+    );
     for f in ["hello-1.0.0.pom", "hello-1.0.0.jar"] {
         let r = anon(&s, &format!("/mh/{dir}/{f}"));
         assert_eq!(r.status, 403, "{f}: {}", r.body);
@@ -424,10 +427,10 @@ fn npm_publish(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
 #[test]
 fn quarantined_npm_version_refused_at_its_label() {
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    cli_ok(&s, "repo create js --format npm -s visibility=public");
     let w = cli_token(&s, "w --repos js --write");
     npm_publish(&s, &w, "js", "hello", "1.0.0");
-    cli_ok(&s, "label js prod");
+    cli_ok(&s, "label set js prod");
     npm_publish(&s, &w, "js", "hello", "2.0.0");
     s.cli(&["repo", "set", "js", "cleanup_keep_last=1"])
         .unwrap();
@@ -435,7 +438,7 @@ fn quarantined_npm_version_refused_at_its_label() {
     let tgz = "/js/-/label/prod/hello/-/hello-1.0.0.tgz";
     assert_eq!(anon(&s, "/js/hello/-/hello-1.0.0.tgz").status, 404);
     assert_eq!(anon(&s, tgz).status, 200);
-    cli_ok(&s, "state js hello@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "state set js hello@1.0.0 quarantined --reason bad");
     let r = anon(&s, tgz);
     assert_eq!(r.status, 403, "{}", r.body);
     let said: Value = serde_json::from_str(&r.body).unwrap();
@@ -451,7 +454,7 @@ fn quarantined_npm_version_refused_at_its_label() {
 #[test]
 fn quarantined_maven_version_listed_but_refused_at_an_older_label() {
     let s = Server::start();
-    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_ok(&s, "repo create mh --format maven -s visibility=public");
     let pw = admin_password(&s);
     for v in ["1.0.0", "2.0.0"] {
         let pom = hello_pom(v);
@@ -462,8 +465,11 @@ fn quarantined_maven_version_listed_but_refused_at_an_older_label() {
             assert_eq!(r.status, 201, "{v} {file}: {}", r.body);
         }
     }
-    cli_ok(&s, "label mh rel");
-    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "label set mh rel");
+    cli_ok(
+        &s,
+        "state set mh org.acme:hello@1.0.0 quarantined --reason bad",
+    );
     let meta = "org/acme/hello/maven-metadata.xml";
     let listed = |at: &str| {
         let r = anon(&s, at);
@@ -502,7 +508,7 @@ fn hello_pom(version: &str) -> String {
 #[test]
 fn maven_checksums_and_signature_go_with_their_file() {
     let s = Server::start();
-    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_ok(&s, "repo create mh --format maven -s visibility=public");
     let pw = admin_password(&s);
     let dir = "org/acme/hello/1.0.0";
     let pom = hello_pom("1.0.0");
@@ -526,17 +532,20 @@ fn maven_checksums_and_signature_go_with_their_file() {
     for f in jar.iter().chain(&asc).chain(&pom) {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
-    cli_ok(&s, "state mh org.acme:hello@1.0.0 quarantined --reason bad");
+    cli_ok(
+        &s,
+        "state set mh org.acme:hello@1.0.0 quarantined --reason bad",
+    );
     for f in jar.iter().chain(&asc).chain(&pom) {
         let r = anon(&s, &at(f));
         assert_eq!(r.status, 403, "{f}: {}", r.body);
         let why = r.h("x-pkgpod-why").unwrap_or_default();
         assert_eq!(why, "org.acme:hello 1.0.0 is quarantined: bad", "{f}");
     }
-    cli_ok(&s, "state mh org.acme:hello@1.0.0 available");
+    cli_ok(&s, "state set mh org.acme:hello@1.0.0 available");
     cli_ok(
         &s,
-        &format!("redact mh {dir}/hello-1.0.0.jar --reason leaked"),
+        &format!("redaction create mh {dir}/hello-1.0.0.jar --reason leaked"),
     );
     for f in jar.iter().chain(&asc) {
         let r = anon(&s, &at(f));
@@ -547,7 +556,7 @@ fn maven_checksums_and_signature_go_with_their_file() {
     for f in &pom {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
-    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
     for f in jar.iter().chain(&asc) {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
@@ -562,7 +571,7 @@ fn maven_checksums_and_signature_go_with_their_file() {
 #[test]
 fn unredact_keeps_a_file_redacted_on_its_own() {
     let s = Server::start();
-    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_ok(&s, "repo create mh --format maven -s visibility=public");
     let pw = admin_password(&s);
     let dir = "org/acme/hello/1.0.0";
     let pom = hello_pom("1.0.0");
@@ -597,7 +606,10 @@ fn unredact_keeps_a_file_redacted_on_its_own() {
     let served = vec![(200, None); 5];
     let gone = |why: &str| vec![(410, Some(format!("redacted: {why}"))); 5];
     let redact = |file: &str, why: &str| {
-        cli_ok(&s, &format!("redact mh {dir}/{file} --reason {why}"));
+        cli_ok(
+            &s,
+            &format!("redaction create mh {dir}/{file} --reason {why}"),
+        );
     };
     // The signature on its own, then the jar.
     redact("hello-1.0.0.jar.asc", "forged");
@@ -606,24 +618,30 @@ fn unredact_keeps_a_file_redacted_on_its_own() {
         (answers(&jar), answers(&asc)),
         (gone("leaked"), gone("forged"))
     );
-    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
     assert_eq!(
         (answers(&jar), answers(&asc)),
         (served.clone(), gone("forged"))
     );
-    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar.asc"));
+    cli_ok(
+        &s,
+        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc"),
+    );
     assert_eq!(answers(&asc), served);
     // With the jar, then on its own: its own from then, its checksums
     // kept with it.
     redact("hello-1.0.0.jar", "leaked");
     assert_eq!(answers(&asc), gone("leaked"));
     redact("hello-1.0.0.jar.asc", "forged");
-    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar"));
+    cli_ok(&s, &format!("redaction delete mh {dir}/hello-1.0.0.jar"));
     assert_eq!(answers(&jar), served);
     let mut kept = gone("leaked");
     kept[0] = (410, Some("redacted: forged".into()));
     assert_eq!(answers(&asc), kept);
-    cli_ok(&s, &format!("unredact mh {dir}/hello-1.0.0.jar.asc"));
+    cli_ok(
+        &s,
+        &format!("redaction delete mh {dir}/hello-1.0.0.jar.asc"),
+    );
     assert_eq!(answers(&asc), served);
 }
 
@@ -637,7 +655,7 @@ fn quarantined_terraform_provider_takes_its_sums() {
     }
     let s = Server::start();
     main_key(&s);
-    repo(&s, "tf -f terraform -s visibility=public");
+    repo(&s, "tf --format terraform -s visibility=public");
     let dir = s.dir.path().join("provider");
     write_files(&dir, &[("terraform-provider-hello", "#!/bin/sh\n")]);
     let zip = zip_of(&dir, &["terraform-provider-hello"]);
@@ -651,14 +669,14 @@ fn quarantined_terraform_provider_takes_its_sums() {
     for f in files {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
-    cli_ok(&s, "state tf team/hello@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "state set tf team/hello@1.0.0 quarantined --reason bad");
     for f in files {
         let r = anon(&s, &at(f));
         assert_eq!(r.status, 403, "{f}: {}", r.body);
         let why = r.h("x-pkgpod-why").unwrap_or_default();
         assert_eq!(why, "team/hello 1.0.0 is quarantined: bad", "{f}");
     }
-    cli_ok(&s, "state tf team/hello@1.0.0 available");
+    cli_ok(&s, "state set tf team/hello@1.0.0 available");
     for f in files {
         assert_eq!(anon(&s, &at(f)).status, 200, "{f}");
     }
@@ -678,12 +696,12 @@ fn files_proxy_head_of_a_redacted_file_not_kept() {
     cli_ok(
         &s,
         &format!(
-            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+            "repo create fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
         ),
     );
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
-    cli_ok(&s, "redact fp a.txt --reason leaked");
-    cli_ok(&s, "cache fp evict a.txt");
+    cli_ok(&s, "redaction create fp a.txt --reason leaked");
+    cli_ok(&s, "cache evict fp a.txt");
     let head = |p: &str| send_as(Method::HEAD, &s.url(p), Who::Anon, "");
     let r = head("/fp/a.txt");
     assert_eq!(r.status, 410, "{:?}", r.headers);
@@ -703,7 +721,7 @@ fn nuget_search_leaves_out_hidden_versions() {
         return;
     }
     let s = Server::start();
-    repo(&s, "ng -f nuget -s visibility=public");
+    repo(&s, "ng --format nuget -s visibility=public");
     for v in ["1.0.0", "1.1.0"] {
         let dir = s.dir.path().join(format!("pk-{v}"));
         let nuspec = format!(
@@ -730,9 +748,9 @@ fn nuget_search_leaves_out_hidden_versions() {
         listed(&all),
         ("1.1.0".into(), vec!["1.0.0".into(), "1.1.0".into()])
     );
-    cli_ok(&s, "state ng Hello.Pk@1.1.0 hidden --reason old");
+    cli_ok(&s, "state set ng Hello.Pk@1.1.0 hidden --reason old");
     assert_eq!(listed(&search()), ("1.0.0".into(), vec!["1.0.0".into()]));
-    cli_ok(&s, "state ng Hello.Pk@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "state set ng Hello.Pk@1.0.0 quarantined --reason bad");
     let none = search();
     assert_eq!((&none["totalHits"], &none["data"]), (&json!(0), &json!([])));
 }
@@ -774,7 +792,7 @@ fn withheld_follows_states_and_versions_kept() {
     let pool = |f: &str| anon(&s, &format!("/src/pool/main/h/hello/{f}"));
     let (dsc, tar) = ("hello_1.0-1.dsc", "hello_1.0.orig.tar.gz");
     assert_eq!(pool(dsc).status, 200);
-    cli_ok(&s, "state src hello@1.0-1 quarantined --reason bad");
+    cli_ok(&s, "state set src hello@1.0-1 quarantined --reason bad");
     assert_eq!(pool(dsc).status, 403);
     assert_eq!(pool(tar).status, 200, "1.0-2 has it too");
     cli_ok(&s, "rm src dists/noble/main/hello_1.0-2_source -y");
@@ -785,7 +803,7 @@ fn withheld_follows_states_and_versions_kept() {
     assert_eq!(r.status, 403, "{}", r.body);
     let why = r.h("x-pkgpod-why").unwrap_or_default();
     assert_eq!(why, "hello 1.0-1 is quarantined: bad");
-    cli_ok(&s, "state src hello@1.0-1 available");
+    cli_ok(&s, "state set src hello@1.0-1 available");
     for f in [dsc, tar] {
         assert_eq!(pool(f).status, 200, "{f}");
     }

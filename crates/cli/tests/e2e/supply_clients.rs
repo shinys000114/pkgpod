@@ -97,7 +97,7 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
         return;
     }
     let s = Server::start();
-    repo(&s, "js -f npm -s visibility=public");
+    repo(&s, "js --format npm -s visibility=public");
     let w = token(&s, "w", "js", true);
     let reg = s.url("/js/");
     let dir = s.dir.path();
@@ -109,7 +109,7 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
     }
     let apps = dir_of(&s, "apps");
 
-    cli_ok(&s, "state js hello-pkg@1.1.0 hidden --reason yanked");
+    cli_ok(&s, "state set js hello-pkg@1.1.0 hidden --reason yanked");
     let home = npm_home(dir, "h1", &reg, None);
     let (ok, out, app) = npm_install(&home, &apps, "range", "hello-pkg@^1.0.0");
     assert!(ok, "{out}");
@@ -124,7 +124,7 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
     let (ok, out, app) = npm_install(&home, &apps, "exact", &tgz);
     assert!(ok, "{out}");
     assert!(npm_installed(&app, "hello-pkg").contains("1.1.0"));
-    cli_ok(&s, "state js hello-pkg@1.1.0 available");
+    cli_ok(&s, "state set js hello-pkg@1.1.0 available");
 
     // A lockfile names 1.0.0; quarantined, npm ci (a new cache) fails.
     let home = npm_home(dir, "h2", &reg, None);
@@ -132,6 +132,7 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
     assert!(ok, "{out}");
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello-pkg@1.0.0",
         "quarantined",
@@ -150,7 +151,7 @@ fn npm_passes_over_hidden_and_refuses_quarantined() {
     assert!(!ok && out.contains(&refused), "{out}");
     let r = send_as(reqwest::Method::GET, &tgz, Who::Anon, "");
     assert_eq!((r.status, r.h("x-pkgpod-why")), (403, Some(why.into())));
-    cli_ok(&s, "state js hello-pkg@1.0.0 available");
+    cli_ok(&s, "state set js hello-pkg@1.0.0 available");
     let home = npm_home(dir, "h4", &reg, None);
     succeeded(npm(&home, &app, &["ci", "--no-audit", "--no-fund"]));
     assert!(npm_installed(&app, "hello-pkg").contains("1.0.0"));
@@ -200,7 +201,7 @@ fn pip_passes_over_hidden_and_refuses_quarantined() {
         return;
     }
     let s = Server::start();
-    repo(&s, "py -f pypi -s visibility=public");
+    repo(&s, "py --format pypi -s visibility=public");
     let dists = dir_of(&s, "dists");
     for v in ["1.0", "2.0"] {
         let w = make_dist(&dists, "hello", v, "wheel", "", 0);
@@ -209,7 +210,7 @@ fn pip_passes_over_hidden_and_refuses_quarantined() {
     let index = s.url("/py/simple/");
     let t = s.dir.path().join("t");
 
-    cli_ok(&s, "state py hello@2.0 hidden --reason yanked");
+    cli_ok(&s, "state set py hello@2.0 hidden --reason yanked");
     succeeded(pip(&["--index-url", &index, "hello"], &t));
     assert_eq!(pip_installed(&t, "hello"), "VALUE = '1.0'\n");
     let (ok, out) = pip(&["--index-url", &index, "hello==2.0"], &t);
@@ -218,9 +219,10 @@ fn pip_passes_over_hidden_and_refuses_quarantined() {
     succeeded(pip(&[&two], &t));
     assert_eq!(pip_installed(&t, "hello"), "VALUE = '2.0'\n");
 
-    cli_ok(&s, "state py hello@2.0 available");
+    cli_ok(&s, "state set py hello@2.0 available");
     s.cli(&[
         "state",
+        "set",
         "py",
         "hello@1.0",
         "quarantined",
@@ -236,7 +238,7 @@ fn pip_passes_over_hidden_and_refuses_quarantined() {
     assert_eq!((r.status, r.h("x-pkgpod-why")), (403, Some(why.into())));
     let (ok, out) = pip(&["--index-url", &index, "hello==1.0"], &t);
     assert!(!ok, "{out}");
-    cli_ok(&s, "state py hello@1.0 available");
+    cli_ok(&s, "state set py hello@1.0 available");
     succeeded(pip(&["--index-url", &index, "hello==1.0"], &t));
     assert_eq!(pip_installed(&t, "hello"), "VALUE = '1.0'\n");
 }
@@ -310,7 +312,7 @@ fn npm_proxy_cooldown_with_npm() {
     repo(
         &s,
         &format!(
-            "np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public \
+            "np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public \
              -s cooldown_days=7 -s cooldown_exempt=acme-*"
         ),
     );
@@ -387,7 +389,7 @@ fn pypi_proxy_cooldown_with_pip() {
     repo(
         &s,
         &format!(
-            "pp -f pypi -k proxy -s upstream=http://127.0.0.1:{port}/simple/ -s visibility=public \
+            "pp --format pypi -k proxy -s upstream=http://127.0.0.1:{port}/simple/ -s visibility=public \
              -s cooldown_days=7 -s cooldown_exempt=acme"
         ),
     );
@@ -467,8 +469,15 @@ fn redacted_files_are_gone_for_apt_and_pip() {
             let a = s.dir.path().join(format!("apt{n}"));
             succeeded(apt_at(&a, base, &["update"]));
         }
-        s.cli(&["redact", "ppa", &pool, "--reason", "holds a key"])
-            .unwrap();
+        s.cli(&[
+            "redaction",
+            "create",
+            "ppa",
+            &pool,
+            "--reason",
+            "holds a key",
+        ])
+        .unwrap();
         for (n, base) in bases.iter().enumerate() {
             let a = s.dir.path().join(format!("apt{n}"));
             let (ok, out) = apt_at(&a, base, &["download", "hello"]);
@@ -496,7 +505,7 @@ fn redacted_files_are_gone_for_apt_and_pip() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.bytes().unwrap().as_ref(), data.as_slice());
-        s.cli(&["unredact", "ppa", &pool]).unwrap();
+        s.cli(&["redaction", "delete", "ppa", &pool]).unwrap();
         for (n, base) in bases.iter().enumerate() {
             let a = s.dir.path().join(format!("apt{n}"));
             succeeded(apt_at(&a, base, &["download", "hello"]));
@@ -504,12 +513,15 @@ fn redacted_files_are_gone_for_apt_and_pip() {
         }
     }
     if have_pip() {
-        repo(&s, "py -f pypi -s visibility=public");
-        repo(&s, "pg -f pypi -k group -s members=py -s visibility=public");
+        repo(&s, "py --format pypi -s visibility=public");
+        repo(
+            &s,
+            "pg --format pypi -k group -s members=py -s visibility=public",
+        );
         let whl = make_dist(&dir_of(&s, "dists"), "hello", "1.0", "wheel", "", 0);
         s.cli(&["upload", "py", whl.to_str().unwrap()]).unwrap();
         let sha = format!("sha256:{}", sha_of(&std::fs::read(&whl).unwrap()));
-        s.cli(&["redact", "py", &sha, "--reason", "holds a key"])
+        s.cli(&["redaction", "create", "py", &sha, "--reason", "holds a key"])
             .unwrap();
         let t = s.dir.path().join("t");
         for r in ["py", "pg"] {
@@ -517,7 +529,7 @@ fn redacted_files_are_gone_for_apt_and_pip() {
             let (ok, out) = pip(&["--index-url", &index, "hello"], &t);
             assert!(!ok && out.contains("410"), "{r}: {out}");
         }
-        s.cli(&["unredact", "py", &sha]).unwrap();
+        s.cli(&["redaction", "delete", "py", &sha]).unwrap();
         for r in ["py", "pg"] {
             let index = s.url(&format!("/{r}/simple/"));
             succeeded(pip(&["--index-url", &index, "hello"], &t));
@@ -617,7 +629,7 @@ fn twine_upload_with_a_secret_is_held() {
     let s = Server::start();
     repo(
         &s,
-        "py -f pypi -s visibility=public -s scan_verdict=quarantine",
+        "py --format pypi -s visibility=public -s scan_verdict=quarantine",
     );
     let w = token(&s, "w", "py", true);
     let dists = dir_of(&s, "dists");
@@ -658,7 +670,7 @@ fn npm_publish_with_a_secret_is_held() {
     let s = Server::start();
     repo(
         &s,
-        "js -f npm -s visibility=public -s scan_verdict=quarantine",
+        "js --format npm -s visibility=public -s scan_verdict=quarantine",
     );
     let w = token(&s, "w", "js", true);
     let reg = s.url("/js/");
@@ -741,7 +753,7 @@ fn cargo_publish_with_a_secret_is_held() {
         return;
     }
     let s = Server::start();
-    repo(&s, "crates -f cargo -s scan_verdict=quarantine");
+    repo(&s, "crates --format cargo -s scan_verdict=quarantine");
     let tok = token(&s, "w", "crates", true);
     let home = cargo_home(&s);
     let src = dir_of(&s, "src");
@@ -802,7 +814,7 @@ fn cargo_publish_with_a_secret_is_held() {
 /// `repos`.
 fn slow_hook(s: &Server, repos: &[&str]) {
     let say = "sleep 2; echo '{\"result\":\"pass\"}'";
-    s.cli(&["hooks", "add", "slow", "--command", "/bin/sh", "-c", say])
+    s.cli(&["hook", "create", "slow", "--command", "/bin/sh", "-c", say])
         .unwrap();
     for r in repos {
         s.cli(&["repo", "set", r, "hooks_before=slow"]).unwrap();
@@ -817,8 +829,8 @@ fn slow_hook(s: &Server, repos: &[&str]) {
 #[test]
 fn uploads_at_once_under_a_slow_hook() {
     let s = Server::start();
-    repo(&s, "js -f npm -s visibility=public");
-    repo(&s, "f -f files -s visibility=public");
+    repo(&s, "js --format npm -s visibility=public");
+    repo(&s, "f --format files -s visibility=public");
     slow_hook(&s, &["js", "f"]);
     let w = token(&s, "w", "js,f", true);
     if have("npm") {
@@ -901,10 +913,17 @@ fn npm_put(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
 #[test]
 fn a_dump_keeps_what_is_withheld_and_held() {
     let mut s = Server::start();
-    repo(&s, "f -f files -s visibility=public");
+    repo(&s, "f --format files -s visibility=public");
     upload_text(&s, "f", "conf/a.txt", "hello key\n");
-    s.cli(&["redact", "f", "conf/a.txt", "--reason", "holds a key"])
-        .unwrap();
+    s.cli(&[
+        "redaction",
+        "create",
+        "f",
+        "conf/a.txt",
+        "--reason",
+        "holds a key",
+    ])
+    .unwrap();
     let secret = format!("token: {}\n", planted_token());
     let held = s.dir.path().join("b.txt");
     std::fs::write(&held, &secret).unwrap();
@@ -918,13 +937,14 @@ fn a_dump_keeps_what_is_withheld_and_held() {
         ])
         .unwrap();
     assert!(out.contains("held for review"), "{out}");
-    repo(&s, "js -f npm -s visibility=public");
+    repo(&s, "js --format npm -s visibility=public");
     let w = token(&s, "w", "js", true);
     for v in ["1.0.0", "2.0.0", "3.0.0"] {
         npm_put(&s, &w, "js", "hello", v);
     }
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello@1.0.0",
         "quarantined",
@@ -932,8 +952,8 @@ fn a_dump_keeps_what_is_withheld_and_held() {
         "a bad build",
     ])
     .unwrap();
-    cli_ok(&s, "state js hello@2.0.0 hidden --reason yanked");
-    let states = s.json(&["state", "js"]);
+    cli_ok(&s, "state set js hello@2.0.0 hidden --reason yanked");
+    let states = s.json(&["state", "list", "js"]);
 
     let _ = s.child.kill();
     let _ = s.child.wait();
@@ -976,7 +996,7 @@ fn a_dump_keeps_what_is_withheld_and_held() {
     let doc: Value = serde_json::from_str(&anon("/js/hello").body).unwrap();
     let vs: Vec<&String> = doc["versions"].as_object().unwrap().keys().collect();
     assert_eq!(vs, ["3.0.0"], "{doc}");
-    assert_eq!(s.json(&["state", "js"]), states);
+    assert_eq!(s.json(&["state", "list", "js"]), states);
 
     assert_eq!(anon("/f/conf/b.txt").status, 404);
     let id = held_one(&s, "f", "conf/b.txt");
@@ -992,7 +1012,7 @@ fn a_dump_keeps_what_is_withheld_and_held() {
 #[test]
 fn admins_replace_package_files_by_default() {
     let s = Server::start();
-    repo(&s, "m -f maven -s visibility=public");
+    repo(&s, "m --format maven -s visibility=public");
     let w = token(&s, "w", "m", true);
     let a = s
         .cli(&["token", "create", "a", "--repos", "m", "--admin"])
@@ -1066,7 +1086,7 @@ fn publish_rules_through_the_api_with_cargo() {
         return;
     }
     let s = Server::start();
-    repo(&s, "crates -f cargo");
+    repo(&s, "crates --format cargo");
     let (st, v) = api(
         &s,
         reqwest::Method::PATCH,

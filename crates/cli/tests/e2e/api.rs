@@ -22,7 +22,7 @@ use crate::common::*;
 #[test]
 fn egress_settings_are_server_admins_and_kept() {
     let egress = |s: &Server| {
-        let v = s.json(&["settings"]);
+        let v = s.json(&["settings", "show"]);
         (v["upstream_allow"].clone(), v["egress_proxy"].clone())
     };
     let new = Server::start_without_allow();
@@ -33,6 +33,7 @@ fn egress_settings_are_server_admins_and_kept() {
 
     let set = [
         "settings",
+        "set",
         "--upstream-allow",
         "10.20.0.0/16, Mirror.LAN., *.corp.example",
         "--egress-proxy",
@@ -60,13 +61,13 @@ fn egress_settings_are_server_admins_and_kept() {
         ("--egress-proxy", "http://user:secret@proxy.lan:3128"),
     ] {
         let e = s
-            .cli(&["settings", "--jobs-days", "5", flag, bad])
+            .cli(&["settings", "set", "--jobs-days", "5", flag, bad])
             .unwrap_err();
         let named = e.contains(&flag[2..].replace('-', "_"));
         assert!(named && !e.contains("secret"), "{bad}: {e}");
     }
     assert_eq!(egress(&s), want);
-    assert_ne!(s.json(&["settings"])["jobs_days"], 5);
+    assert_ne!(s.json(&["settings", "show"])["jobs_days"], 5);
 
     add_users(&s, &["ann"]);
     let ann = As::User("ann", "ann-password");
@@ -77,7 +78,14 @@ fn egress_settings_are_server_admins_and_kept() {
     s.restart();
     assert_eq!(egress(&s), want);
     let out = s
-        .cli(&["settings", "--upstream-allow", "", "--egress-proxy", ""])
+        .cli(&[
+            "settings",
+            "set",
+            "--upstream-allow",
+            "",
+            "--egress-proxy",
+            "",
+        ])
         .unwrap();
     let cleared = out.contains("upstream_allow = \n") && out.contains("egress_proxy = \n");
     assert!(cleared, "{out}");
@@ -160,6 +168,7 @@ fn changes_that_would_break_something() {
     // Settings change whole, or not at all.
     let both = [
         "settings",
+        "set",
         "--downloads-days",
         "5",
         "--syncs-per-storage",
@@ -167,7 +176,7 @@ fn changes_that_would_break_something() {
     ];
     let e = s.cli(&both).unwrap_err();
     assert!(e.contains("syncs_per_storage"), "{e}");
-    assert_eq!(s.json(&["settings"])["downloads_days"], 365);
+    assert_eq!(s.json(&["settings", "show"])["downloads_days"], 365);
 
     // An address in use: the management listener's, another listener's;
     // a listener set again where it is, as it is; a host name, as the
@@ -192,7 +201,7 @@ fn changes_that_would_break_something() {
     s.cli(&["listener", "delete", "named"]).unwrap();
 
     // Lists cut at their limit say so.
-    s.mkrepo("many -f files");
+    s.mkrepo("many --format files");
     for n in ["one", "two", "three"] {
         s.upload_text("many", &format!("lib/{n}.txt"), n);
     }
@@ -225,7 +234,7 @@ fn changes_that_would_break_something() {
         let jobs = v.as_array().unwrap().iter();
         jobs.map(|j| j["id"].as_i64().unwrap()).collect()
     };
-    let all = ids(&s.json(&["jobs", "mir"]));
+    let all = ids(&s.json(&["job", "list", "mir"]));
     assert_eq!(all.len(), 2, "{all:?}");
     // Its next sync, as the API gives times: unix seconds.
     s.cli(&["repo", "set", "mir", "schedule=0 3 * * *"])
@@ -240,20 +249,26 @@ fn changes_that_would_break_something() {
     }
     let (_, v, _) = get_as(&format!("/api/v1/repos/mir/jobs?limit=1&before={}", all[0]));
     assert_eq!(ids(&v), vec![all[1]], "{v}");
-    assert_eq!(ids(&s.json(&["jobs", "mir", "-n", "1"])), vec![all[0]]);
+    assert_eq!(
+        ids(&s.json(&["job", "list", "mir", "-n", "1"])),
+        vec![all[0]]
+    );
     let before = all[0].to_string();
-    assert_eq!(ids(&s.json(&["jobs", "--before", &before])), vec![all[1]]);
+    assert_eq!(
+        ids(&s.json(&["job", "list", "--before", &before])),
+        vec![all[1]]
+    );
 
     // A proxy whose upstream changes forgets what the old one gave.
     for (r, text) in [("up1", "one"), ("up2", "two")] {
-        s.mkrepo(&format!("{r} -f files -s visibility=public"));
+        s.mkrepo(&format!("{r} --format files -s visibility=public"));
         for name in ["a.txt", "b.txt"] {
             s.upload_text(r, name, text);
         }
     }
     let up1 = s.url("/up1/");
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream={up1} -s visibility=public"
+        "p --format files -k proxy -s upstream={up1} -s visibility=public"
     ));
     assert_eq!(get(&s.url("/p/a.txt"), None).1, "one");
     assert_eq!(get(&s.url("/p/b.txt"), None).1, "one");
@@ -274,10 +289,10 @@ fn inputs_that_mean_nothing_are_refused() {
     let s = Server::start();
     let pw = admin_password(&s);
     let admin = As::User("admin", &pw);
-    s.mkrepo("pub -f files -s visibility=public");
-    s.mkrepo("priv -f files");
+    s.mkrepo("pub --format files -s visibility=public");
+    s.mkrepo("priv --format files");
     s.cli_in(
-        &["user", "add", "eve", "--password-stdin"],
+        &["user", "create", "eve", "--password-stdin"],
         "eve-password-1",
     )
     .unwrap();
@@ -291,7 +306,7 @@ fn inputs_that_mean_nothing_are_refused() {
     assert_eq!(st, 201, "{v}");
     assert!(v["info"]["expires"].as_i64().is_some(), "{v}");
     let e = s
-        .cli(&["token", "create", "x", "--expires-days", "0"])
+        .cli(&["token", "create", "x", "--expires", "0d"])
         .unwrap_err();
     assert!(e.contains("expires_days"), "{e}");
     // A repository there is not, and one the user may not read, alike.
@@ -317,8 +332,11 @@ fn inputs_that_mean_nothing_are_refused() {
     // No lines of the log.
     let (st, v, _) = call(&s, Method::GET, "/api/v1/logs?limit=0", admin, Value::Null);
     assert_eq!(st, 400, "{v}");
-    assert!(s.cli(&["logs", "-n", "0"]).is_err());
-    assert!(s.cli(&["logs", "-n", "1", "--level", "trace"]).is_ok());
+    assert!(s.cli(&["job", "log", "-n", "0"]).is_err());
+    assert!(
+        s.cli(&["job", "log", "-n", "1", "--level", "trace"])
+            .is_ok()
+    );
     // The console's number fields take no negative number.
     let page = Browser::admin(&s, "ad", "ad-password-1").page("/r/pub/settings");
     let at = page
@@ -686,7 +704,7 @@ fn openapi_describes_what_the_api_sends() {
         .map(|x| x["repo"].as_str().unwrap())
         .collect();
     assert_eq!(what[..2], ["(job logs)", "(audit log)"], "{all}");
-    s.mkrepo("gp -f go -k proxy -s upstream=http://127.0.0.1:9/");
+    s.mkrepo("gp --format go -k proxy -s upstream=http://127.0.0.1:9/");
     assert_eq!(a.get("/api/v1/repos/gp/cache")["rows"], json!([]));
     let x = json!({"paths": ["x"]});
     let p = a.ok("post", "/api/v1/repos/gp/cache/pin", Some(x), 200);
@@ -1396,8 +1414,8 @@ fn openapi_describes_what_the_api_sends() {
 #[test]
 fn download_counts() {
     let mut s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
-    s.mkrepo("other -f files");
+    s.mkrepo("f --format files -s visibility=public");
+    s.mkrepo("other --format files");
     let tok = s.mktoken("ci --repos f,other --write");
     for (repo, path) in [
         ("f", "tool/1.2/tool.tar.gz"),
@@ -1483,18 +1501,24 @@ fn download_counts() {
     assert_eq!(d["total"], 6, "{d}");
 
     // Kept 0 days: nothing counted.
-    let out = s.cli(&["settings", "--downloads-days", "0", "-y"]).unwrap();
+    let out = s
+        .cli(&["settings", "set", "--downloads-days", "0", "-y"])
+        .unwrap();
     assert!(out.contains("downloads_days = 0"), "{out}");
-    assert!(s.cli(&["settings", "--downloads-days", "9999"]).is_err());
+    assert!(
+        s.cli(&["settings", "set", "--downloads-days", "9999"])
+            .is_err()
+    );
     assert_eq!(get("/f/docs/readme.txt", &[]).0, 200);
     assert_eq!(s.json(&["downloads", "f"])["total"], 0);
-    s.cli(&["settings", "--downloads-days", "365"]).unwrap();
+    s.cli(&["settings", "set", "--downloads-days", "365"])
+        .unwrap();
 
     // A deleted repository's counts go with it.
     assert_eq!(get("/f/docs/readme.txt", &[]).0, 200);
     assert_eq!(s.json(&["downloads", "f"])["total"], 1);
     s.cli(&["repo", "delete", "f", "-y"]).unwrap();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     assert_eq!(s.json(&["downloads", "f"])["total"], 0);
 }
 
@@ -1503,7 +1527,7 @@ fn download_counts() {
 #[test]
 fn counts_a_file_removed_right_after_its_download() {
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     let tok = s.mktoken("ci --repos f --write");
     let path = "hello/1.0.0/hello.tar.gz";
     let at = s.url(&format!("/f/{path}"));
@@ -1524,8 +1548,8 @@ fn counts_a_file_removed_right_after_its_download() {
 #[test]
 fn status_badges_and_metrics() {
     let s = Server::start();
-    s.mkrepo("pub -f files -s visibility=public");
-    s.mkrepo("priv -f files");
+    s.mkrepo("pub --format files -s visibility=public");
+    s.mkrepo("priv --format files");
     let tok = s.mktoken("ci --write");
     for (repo, path) in [
         ("pub", "tool/1.2/tool.tar.gz"),
@@ -1615,9 +1639,9 @@ fn status_badges_and_metrics() {
     let (st, _, body) = badge("priv/status.svg");
     assert_eq!((st, body.as_str()), (404, none.as_str()));
     assert_eq!(badge(&format!("priv/status.svg?token={tok}")).0, 404);
-    assert!(s.json(&["badge", "priv"])["token"].is_null());
+    assert!(s.json(&["badge", "show", "priv"])["token"].is_null());
     let new_badge_token = || {
-        let v = s.json(&["badge", "priv", "--new"]);
+        let v = s.json(&["badge", "create", "priv"]);
         v["token"].as_str().unwrap().to_string()
     };
     let bt = new_badge_token();
@@ -1636,7 +1660,7 @@ fn status_badges_and_metrics() {
     assert_ne!(bt, bt2);
     assert_eq!(badge(&format!("priv/status.svg?token={bt}")).0, 404);
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 200);
-    s.cli(&["badge", "priv", "--remove"]).unwrap();
+    s.cli(&["badge", "delete", "priv"]).unwrap();
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 404);
     // Only a repository admin manages it.
     let reader = s.mktoken("r --repos priv");
@@ -1690,7 +1714,7 @@ fn webhooks_and_trust_for_some_repositories() {
     use std::sync::atomic::AtomicU16;
     let s = Server::start();
     for r in ["a", "b", "c"] {
-        s.mkrepo(&format!("{r} -f files"));
+        s.mkrepo(&format!("{r} --format files"));
     }
     // The hooks are made a second later at least: what was made before
     // (each repository's version 1) is sent to none.
@@ -1798,8 +1822,11 @@ fn webhooks_and_trust_for_some_repositories() {
     assert!(ok, "{t}");
     assert!(console.page("/r/c/access").contains("<b>c-only</b>"));
     // Trust rules: ticked repositories; none is refused.
-    s.cli_in(&["user", "add", "ci", "--password-stdin"], "ci-password-1")
-        .unwrap();
+    s.cli_in(
+        &["user", "create", "ci", "--password-stdin"],
+        "ci-password-1",
+    )
+    .unwrap();
     let trust = |name: &str, ticked: &[&str]| {
         let mut form = vec![("name", name), ("github", "o/r"), ("user", "ci")];
         form.push(("audience", "pkgpod"));
@@ -1819,7 +1846,7 @@ fn webhooks_and_trust_for_some_repositories() {
     s.cli(&["repo", "delete", "b", "-y"]).unwrap();
     let add = |repos: &str| {
         let a = [
-            "webhook", "add", "two", &two, "--events", "version", "--repos", repos,
+            "webhook", "create", "two", &two, "--events", "version", "--repos", repos,
         ];
         s.cli(&a)
     };
@@ -1835,14 +1862,14 @@ fn webhooks_and_trust_for_some_repositories() {
 fn webhooks_send_what_happens() {
     use std::sync::atomic::{AtomicU16, Ordering};
     let s = Server::start();
-    s.mkrepo("f -f files");
-    s.mkrepo("m -f files -k mirror -s source=http://127.0.0.1:1/x/");
+    s.mkrepo("f --format files");
+    s.mkrepo("m --format files -k mirror -s source=http://127.0.0.1:1/x/");
     let status = std::sync::Arc::new(AtomicU16::new(200));
     let (url, got) = receiver(status.clone());
     // A webhook added with the CLI's arguments, split at spaces, and a
     // secret if not empty.
     let add = |args: &str, secret: &str| {
-        let mut a = vec!["webhook", "add"];
+        let mut a = vec!["webhook", "create"];
         a.extend(args.split_whitespace());
         if secret.is_empty() {
             s.cli(&a).unwrap()
@@ -1870,7 +1897,7 @@ fn webhooks_send_what_happens() {
         ("ftp://x", "version", "http(s)"),
         ("http://x", "nothing", "event \"nothing\""),
     ] {
-        let e = s.cli(&["webhook", "add", "bad", to, "--events", events]);
+        let e = s.cli(&["webhook", "create", "bad", to, "--events", events]);
         let e = e.unwrap_err();
         assert!(e.contains(said), "{e}");
     }
@@ -1921,7 +1948,7 @@ fn webhooks_send_what_happens() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["client_payload"]["repo"], "f", "{v}");
     // A label.
-    s.cli(&["label", "f", "rel-1"]).unwrap();
+    s.cli(&["label", "set", "f", "rel-1"]).unwrap();
     wait("/all", "\"rel-1\"");
     // A sync that fails: to job, job-failed and chat hooks.
     let _ = s.cli(&["sync", "m", "--wait"]);
@@ -1964,7 +1991,7 @@ fn webhooks_send_what_happens() {
     assert!(listed, "{list}");
     // Server admins only; a removed hook sends nothing more.
     s.cli_in(
-        &["user", "add", "u", "--password-stdin"],
+        &["user", "create", "u", "--password-stdin"],
         "u-password-12345",
     )
     .unwrap();
@@ -1973,7 +2000,7 @@ fn webhooks_send_what_happens() {
         Some(("u", "u-password-12345")),
     );
     assert_eq!(st, 403);
-    s.cli(&["webhook", "remove", "gh"]).unwrap();
+    s.cli(&["webhook", "delete", "gh"]).unwrap();
     assert!(!s.cli(&["webhook", "list"]).unwrap().contains("dispatches"));
 }
 
@@ -2005,7 +2032,7 @@ fn webhooks_moved_elsewhere_need_their_secret_again() {
     let e = s
         .cli(&[
             "webhook",
-            "add",
+            "create",
             "h",
             "http://127.0.0.1:10/other",
             "--events",
@@ -2026,7 +2053,7 @@ fn webhooks_moved_elsewhere_need_their_secret_again() {
 fn webhooks_of_a_template_send_their_own_body() {
     use std::sync::atomic::AtomicU16;
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     let (url, got) = receiver(std::sync::Arc::new(AtomicU16::new(200)));
     let file = |name: &str, body: &str| {
         let p = s.dir.path().join(name);
@@ -2042,7 +2069,7 @@ fn webhooks_of_a_template_send_their_own_body() {
     // A template webhook `name` to `path` of the receiver.
     let add = |name: &str, path: &str, template: &str, more: &[&str]| {
         let to = format!("{url}/{path}");
-        let mut a = vec!["webhook", "add", name, &to, "--kind", "template"];
+        let mut a = vec!["webhook", "create", name, &to, "--kind", "template"];
         a.extend(["--template", template, "--events", "version"]);
         a.extend(more);
         s.cli(&a)
@@ -2056,7 +2083,7 @@ fn webhooks_of_a_template_send_their_own_body() {
     let to = format!("{url}/json");
     let a = [
         "webhook",
-        "add",
+        "create",
         "j",
         &to,
         "--template",
@@ -2124,7 +2151,7 @@ fn webhooks_of_a_template_send_their_own_body() {
 #[test]
 fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     let s = Server::start();
-    s.mkrepo("t -f files");
+    s.mkrepo("t --format files");
     let f = s.dir.path().join("f.txt");
     std::fs::write(&f, "x").unwrap();
     let f = f.to_str().unwrap();
@@ -2199,7 +2226,9 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
         // Refused as the setting's, in words that quote nothing of it
         // (which say why where the parser can tell: not for a password
         // holding a '/', which does not parse at all).
-        let e = create(&format!("{kind} -f files -k {kind} -s {setting}={address}"));
+        let e = create(&format!(
+            "{kind} --format files -k {kind} -s {setting}={address}"
+        ));
         let e = e.unwrap_err();
         let said = e.contains(&format!("setting {setting}: ")) && !e.contains("secret");
         assert!(said, "{address}: {e}");
@@ -2233,7 +2262,7 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
             "source=rsync://u%3Asecret@files.example.org/m/",
         ),
     ] {
-        let e = create(&format!("{name} -f {format} -k {name} -s {setting}"));
+        let e = create(&format!("{name} --format {format} -k {name} -s {setting}"));
         let e = e.unwrap_err();
         let which = setting.split('=').next().unwrap();
         let said = e.contains(&format!("setting {which}: ")) && !e.contains("secret");
@@ -2241,16 +2270,16 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     }
     // A user name alone is no secret to rsync, which takes the password
     // from elsewhere.
-    s.mkrepo("dm -f deb -k mirror -s source=rsync://u@files.example.org/m/");
-    s.mkrepo("fm -f files -k mirror -s source=u@files.example.org::m/a@b/");
+    s.mkrepo("dm --format deb -k mirror -s source=rsync://u@files.example.org/m/");
+    s.mkrepo("fm --format files -k mirror -s source=u@files.example.org::m/a@b/");
     // An upstream is not one of our addresses, where '@label' picks a
     // version: its path may have an @ segment (npm scopes, a directory
     // named @latest), and what is under it is fetched.
-    s.mkrepo("up -f files -s visibility=public");
+    s.mkrepo("up --format files -s visibility=public");
     s.cli(&["upload", "up", f, "-s", "path=d/@x/"]).unwrap();
     let fp = s.url("/up/d/@x/");
-    s.mkrepo(&format!("fp -f files -k proxy -s upstream={fp}"));
-    s.mkrepo("np -f npm -k proxy -s upstream=https://files.example.org/@scope/");
+    s.mkrepo(&format!("fp --format files -k proxy -s upstream={fp}"));
+    s.mkrepo("np --format npm -k proxy -s upstream=https://files.example.org/@scope/");
     assert_eq!(get(&s.url("/fp/f.txt"), Some(admin)), (200, "x".into()));
     let e = s
         .cli(&["repo", "set", "fp", "urls=https://files.example.org/@x/"])
@@ -2281,7 +2310,7 @@ fn addr_setting_kept_in_normal_form() {
         )
         .unwrap()
     };
-    s.mkrepo("fm -f files -k mirror -s source=RSYNC://Files.Example.org:873/tools");
+    s.mkrepo("fm --format files -k mirror -s source=RSYNC://Files.Example.org:873/tools");
     assert_eq!(settings("fm")["source"], "rsync://files.example.org/tools/");
     s.cli(&["repo", "set", "fm", "source=files.example.org::tools/a"])
         .unwrap();
@@ -2293,7 +2322,7 @@ fn addr_setting_kept_in_normal_form() {
         .unwrap();
     assert_eq!(settings("fm")["urls"], json!(["http://pkgs.test/tools/"]));
     // An OCI proxy's default, Docker Hub, by its registry's address.
-    s.mkrepo("hub -f oci -k proxy");
+    s.mkrepo("hub --format oci -k proxy");
     assert_eq!(settings("hub")["upstream"], "https://registry-1.docker.io");
     let was = upstream_gen("hub");
     for same in [
@@ -2312,7 +2341,7 @@ fn addr_setting_kept_in_normal_form() {
     assert_eq!(settings("hub")["upstream"], "https://ghcr.io/team");
     assert_eq!(upstream_gen("hub"), was + 1, "another upstream");
     // An npm proxy reads its upstream as written, its path a base.
-    s.mkrepo("np -f npm -k proxy -s upstream=HTTP://127.0.0.1:9");
+    s.mkrepo("np --format npm -k proxy -s upstream=HTTP://127.0.0.1:9");
     assert_eq!(settings("np")["upstream"], "http://127.0.0.1:9/");
     let e = s
         .cli(&["repo", "set", "np", "upstream=registry.example.org/x"])
@@ -2325,7 +2354,7 @@ fn addr_setting_kept_in_normal_form() {
             "repo",
             "create",
             "fp",
-            "-f",
+            "--format",
             "files",
             "-k",
             "proxy",
@@ -2429,7 +2458,7 @@ fn addr_trust_follows_who_set_the_address() {
     // What upstream_allow lists it may set; then its address is not
     // trusted, a server admin saving the repository or the same
     // address after (A24b).
-    s.pkgpod("settings --upstream-allow 127.0.0.2");
+    s.pkgpod("settings set --upstream-allow 127.0.0.2");
     let (st, v) = patch(
         "px",
         json!({"settings": {"upstream": "http://127.0.0.2:9/"}}),
@@ -2523,7 +2552,7 @@ fn addr_trust_local_source_by_server_admins_only() {
     );
     assert_eq!(s.json(&["repo", "show", "dm"])["settings"]["source"], kept);
     let e = s
-        .try_pkgpod(&format!("repo create rm -f rpm -k mirror -s {src}"))
+        .try_pkgpod(&format!("repo create rm --format rpm -k mirror -s {src}"))
         .unwrap_err();
     assert!(e.contains("setting source"), "{e}");
 }
@@ -2735,7 +2764,7 @@ fn errors_unknown_fields_in_a_body_are_refused() {
 #[test]
 fn errors_an_anonymous_api_write_is_asked_to_log_in() {
     let s = Server::start();
-    cli_ok(&s, "repo create acme -f files -s visibility=public");
+    cli_ok(&s, "repo create acme --format files -s visibility=public");
     add_users(&s, &["ann"]);
     let url = |p: &str| format!("{}{p}", s.api);
     let label = r#"{"name": "stable"}"#;

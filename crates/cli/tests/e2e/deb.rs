@@ -72,7 +72,7 @@ fn deb_repository_with_apt() {
         put_as(&s, "/team/ppa/x/hello-e2e_2.0_all.deb?dists=noble", t, deb).0
     };
     assert_eq!(put(&tok), 403);
-    s.cli(&["label", "ppa", "before-two"]).unwrap();
+    s.cli(&["label", "set", "ppa", "before-two"]).unwrap();
     assert_eq!(put(&token(&s, "ci", "ppa", true)), 201);
 
     // apt sees version 2 now, version 1 in the snapshot.
@@ -811,7 +811,7 @@ fn deb_snapshot_label_is_signed_by_the_current_key() {
     dist(&s, "ppa", "noble");
     let deb = build_deb(s.dir.path(), "hello", "1.0", "all", "xz", "");
     s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
-    s.cli(&["label", "ppa", "rel1"]).unwrap();
+    s.cli(&["label", "set", "ppa", "rel1"]).unwrap();
     let seq = deb_seqs(&s, "ppa")[0];
     let keys = s.json(&["key", "list"]);
     let fpr = |n: &str| {
@@ -986,6 +986,7 @@ fn deb_snapshot_by_hash_of_an_older_version() {
     }
     s.cli(&[
         "label",
+        "set",
         "ppa",
         "first",
         "-v",
@@ -1015,7 +1016,7 @@ fn deb_snapshot_by_hash_of_an_older_version() {
     );
     assert_eq!(get(&s.url(&none), None).0, 404);
     // Retention took the older versions: their names are gone.
-    s.cli(&["unlabel", "ppa", "first"]).unwrap();
+    s.cli(&["label", "delete", "ppa", "first"]).unwrap();
     sql(
         &s,
         "DELETE FROM versions WHERE seq < (SELECT max(seq) FROM versions)",
@@ -1139,7 +1140,7 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
         let err = s.cli(&["repo", "set", "acme", bad]).unwrap_err();
         assert!(err.contains(why), "{bad}: {err}");
     }
-    s.mkrepo("notes -f files");
+    s.mkrepo("notes --format files");
     let err = s
         .cli(&["repo", "set", "acme", "deps_from=notes"])
         .unwrap_err();

@@ -13,7 +13,7 @@ use reqwest::blocking::Body;
 use crate::common::*;
 
 /// Creates a repository: `spec` is what `pkgpod repo create` takes, split
-/// at spaces ("pp -f pypi -k proxy -s visibility=public").
+/// at spaces ("pp --format pypi -k proxy -s visibility=public").
 #[track_caller]
 pub(crate) fn repo(s: &Server, spec: &str) {
     let mut args = vec!["repo", "create"];
@@ -33,7 +33,7 @@ pub(crate) fn repos(s: &Server, specs: &[&str]) {
 #[track_caller]
 pub(crate) fn user(s: &Server, name: &str) {
     let password = format!("{name}-password");
-    s.cli_in(&["user", "add", name, "--password-stdin"], &password)
+    s.cli_in(&["user", "create", name, "--password-stdin"], &password)
         .unwrap();
 }
 
@@ -168,10 +168,10 @@ fn archive(dir: &Path, ext: &str, c: &mut Command, items: &[&str]) -> Vec<u8> {
 fn index_documents_revalidate_by_their_etag() {
     let s = Server::start();
     let all = [
-        "php -f composer",
-        "dart -f pub",
-        "hc -f helm",
-        "gomods -f go",
+        "php --format composer",
+        "dart --format pub",
+        "hc --format helm",
+        "gomods --format go",
     ];
     for spec in all {
         repo(&s, &format!("{spec} -s visibility=public"));
@@ -239,10 +239,10 @@ fn unreadable_tree_error_bodies_name_no_path() {
     repos(
         &s,
         &[
-            "php -f composer",
-            "dart -f pub",
-            "hc -f helm",
-            "tf -f terraform",
+            "php --format composer",
+            "dart --format pub",
+            "hc --format helm",
+            "tf --format terraform",
         ],
     );
     let tok = token(&s, "ci", "php,dart,hc,tf", true);
@@ -349,9 +349,9 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     repos(
         &s,
         &[
-            "rpms -f rpm -s visibility=public",
-            "archrepo -f arch -s visibility=public",
-            "tf -f terraform -s visibility=public",
+            "rpms --format rpm -s visibility=public",
+            "archrepo --format arch -s visibility=public",
+            "tf --format terraform -s visibility=public",
         ],
     );
     let tok = token(&s, "ci", "rpms,archrepo,tf", true);
@@ -381,7 +381,7 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     let zip = zip_of(&prov, &["terraform-provider-hello_v1.0.0"]);
     let up = "/tf/upload/terraform-provider-hello_1.0.0_linux_amd64.zip?namespace=team";
     answered(201, put_as(&s, up, &tok, zip));
-    s.cli(&["label", "tf", "before"]).unwrap();
+    s.cli(&["label", "set", "tf", "before"]).unwrap();
     let keys = s.json(&["key", "list"]);
     let fpr = |n: &str| {
         let k = keys.as_array().unwrap().iter().find(|k| k["name"] == n);

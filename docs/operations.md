@@ -129,21 +129,21 @@ What is in the database, and the commands that change it:
 | Serving listeners | `pkgpod listener list\|set\|delete` | Server |
 | Storages | `pkgpod storage list\|set\|adopt\|delete` (see [A storage offline](#a-storage-offline)) | Server |
 | Signing keys | `pkgpod key list\|generate\|import\|default\|public\|delete\|rotate` (see [deb](usage/deb.md#rotating-a-key)) | Server |
-| Download statistics kept | `pkgpod settings --downloads-days <n>` | Server |
-| Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
-| Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |
-| Audit rows kept | `pkgpod settings --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
-| How full a disk may get | `pkgpod settings --disk-warn-percent <n> --disk-refuse-percent <n>` (see [Disk space](#disk-space)) | - |
-| Requests served at once | `pkgpod settings --max-requests <n>` (see [Requests at once](#requests-at-once)) | - |
-| Days the scrub takes to read every file | `pkgpod settings --scrub-days <n>` (see [Scrub](#scrub)) | - |
-| What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
+| Download statistics kept | `pkgpod settings set --downloads-days <n>` | Server |
+| Syncs at once per storage | `pkgpod settings set --syncs-per-storage <n>` | Server, Storages |
+| Jobs and logs kept | `pkgpod settings set --jobs-days <n>` | Server, Garbage collection |
+| Audit rows kept | `pkgpod settings set --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
+| How full a disk may get | `pkgpod settings set --disk-warn-percent <n> --disk-refuse-percent <n>` (see [Disk space](#disk-space)) | - |
+| Requests served at once | `pkgpod settings set --max-requests <n>` (see [Requests at once](#requests-at-once)) | - |
+| Days the scrub takes to read every file | `pkgpod settings set --scrub-days <n>` (see [Scrub](#scrub)) | - |
+| What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings set --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | People; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | My account, Tokens; People |
-| Who is asked a second step, sign-in integrations and their group rules, device login, unused tokens, trusted proxies | `pkgpod settings --two-factor <who> --device-login <bool> --token-idle-days <n> --trusted-proxies <list>`, `pkgpod signin` (see [Sign-in](#sign-in)) | Server, Sign-in |
-| Quotas | `pkgpod repo set <repo> quota_mib=<n> quota_refuse=<bool>`, `pkgpod settings --quota-default-mib <n>` (see [Quotas](#quotas)) | A repository's Settings, Quota |
+| Who is asked a second step, sign-in integrations and their group rules, device login, unused tokens, trusted proxies | `pkgpod settings set --two-factor <who> --device-login <bool> --token-idle-days <n> --trusted-proxies <list>`, `pkgpod signin` (see [Sign-in](#sign-in)) | Server, Sign-in |
+| Quotas | `pkgpod repo set <repo> quota_mib=<n> quota_refuse=<bool>`, `pkgpod settings set --quota-default-mib <n>` (see [Quotas](#quotas)) | A repository's Settings, Quota |
 | Repositories | `pkgpod repo create\|set\|show\|delete` | Repositories |
 
-`pkgpod settings` shows every server setting, and `pkgpod settings
+`pkgpod settings show` shows every server setting, and `pkgpod settings set
 --help` says what each means, its default and its bounds (the API's
 description of `Settings` says the same). `pkgpod repo formats` lists
 every format's settings with what they mean.
@@ -178,15 +178,15 @@ user's password (after an import, say), and prints it alone on stdout,
 once:
 
 ```sh
-sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1 > admin.token
+sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1d > admin.token
 PKGPOD_TOKEN=$(cat admin.token) pkgpod doctor
 ```
 
 It is made as the user would make it with the API: it writes at most,
 or with `--admin` (a server admin's only) is of role admin, a server
 admin's without `--repos`; `--repos` (entries as `token create` takes
-them, `<repo>:<prefix>/` too), `--expires <days>` (1 to 36500; left
-out, never) and `--name` (default `host`) as there. With `--destroy`
+them, `<repo>:<prefix>/` too), `--expires <duration>` (whole days, `30d`,
+1 to 36500; left out, never) and `--name` (default `host`) as there. With `--destroy`
 it may also delete for good, as the user may (with `--repos`, only
 there), and lasts a day unless `--expires` says otherwise. Its audit
 row, `token create`, names `host` as who made it. It needs the data
@@ -228,7 +228,7 @@ or content type that does not parse, a method the path does not take):
   not hold).
 - `id`: this answer's. The server logs one line with it, `answered
   <status> <code>, id <id>: <what>` (a 4xx at info, a 5xx at error),
-  so the id a user gives finds the line: `pkgpod logs --grep <id>`, or
+  so the id a user gives finds the line: `pkgpod job log --grep <id>`, or
   the console's server log (info lines are there when `log` lets them
   through, as its default does). `<what>` is `error`'s words, but for
   a 5xx what failed in full, as the server met it (a path it names
@@ -328,7 +328,7 @@ The serving listeners take at most `max_requests` requests at once
 between them (default 256; 0: no limit):
 
 ```sh
-pkgpod settings --max-requests 512
+pkgpod settings set --max-requests 512
 ```
 
 A request counts from its arrival until its answer's headers go out:
@@ -383,7 +383,7 @@ warning. A server reached with no proxy in front turns the cap on by
 listing its loopback:
 
 ```sh
-pkgpod settings --trusted-proxies '127.0.0.1, ::1'
+pkgpod settings set --trusted-proxies '127.0.0.1, ::1'
 ```
 
 `pkgpod` itself asks again after a 503 with `Retry-After`, up to three
@@ -467,7 +467,7 @@ pkgpod.example.org {
 ```
 
 ```sh
-pkgpod settings --trusted-proxies 127.0.0.1   # Caddy on the same machine
+pkgpod settings set --trusted-proxies 127.0.0.1   # Caddy on the same machine
 ```
 
 `trusted_proxies` takes addresses and networks (`127.0.0.1`,
@@ -519,9 +519,9 @@ CLI) and it is named whatever a request says; these answers are never
 kept by caches (`no-store`):
 
 ```sh
-pkgpod settings --console-url https://pkg.example.org
-pkgpod settings --ci-action org/pkgpod@master   # the GitHub action's place, for the examples
-pkgpod settings --console-url ''                # back to each request's
+pkgpod settings set --console-url https://pkg.example.org
+pkgpod settings set --ci-action org/pkgpod@master   # the GitHub action's place, for the examples
+pkgpod settings set --console-url ''                # back to each request's
 ```
 
 ### Behind Cloudflare
@@ -579,7 +579,7 @@ own. With Cloudflare:
   ```
 
   ```sh
-  pkgpod settings --trusted-proxies '127.0.0.1, ::1'   # Caddy alone
+  pkgpod settings set --trusted-proxies '127.0.0.1, ::1'   # Caddy alone
   ```
 
   Caddy believes `CF-Connecting-IP` only from the networks its
@@ -606,7 +606,7 @@ Server admins choose how people sign in: who is asked a second step
 after the password, which other services people may sign in with, how
 those services' groups fill teams, whether devices log in by a code, and
 when unused tokens go. All of it is in the console under Server,
-Sign-in, and with `pkgpod settings` and `pkgpod signin`. What people
+Sign-in, and with `pkgpod settings show` and `pkgpod signin`. What people
 then see and do is in [Signing in and tokens](usage/sign-in.md), and
 which way in works where in its
 [table](usage/sign-in.md#what-works-where).
@@ -618,7 +618,7 @@ sent to its `/device`. pkgpod makes these addresses of that setting
 alone, never of what a request says.
 
 ```sh
-pkgpod settings --console-url https://pkg.example.org
+pkgpod settings set --console-url https://pkg.example.org
 ```
 
 ### Asking for a second step
@@ -653,13 +653,13 @@ Roll it out in three steps, off, then a preview, then on:
    working with Basic: apt, docker, npm, pip and scripts that send a
    password break at once, not at their next sign-in. Give those
    tokens beforehand ([Tokens](usage/sign-in.md#tokens)).
-3. **Turn it on.** `pkgpod settings --two-factor admins` prints who
+3. **Turn it on.** `pkgpod settings set --two-factor admins` prints who
    must turn it on, then sets it. People's Signs in with column marks
    those who have not yet.
 
 ```sh
-pkgpod settings --two-factor admins
-pkgpod settings --two-factor off        # back: those who have it keep it
+pkgpod settings set --two-factor admins
+pkgpod settings set --two-factor off        # back: those who have it keep it
 ```
 
 The codes of an authenticator app follow the clock: keep the server's
@@ -695,11 +695,11 @@ Add a service shows it to copy, and `pkgpod signin show <name>` says
 it. The provider gives the client id and the secret.
 
 ```sh
-pkgpod signin add github --kind github --client-id <client id>     # asks for the secret
-pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
-pkgpod signin add corp-sso --kind oidc --client-id pkgpod \
+pkgpod signin create github --kind github --client-id <client id>     # asks for the secret
+pkgpod signin create corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+pkgpod signin create corp-sso --kind oidc --client-id pkgpod \
   --issuer https://sso.example.org/realms/acme --groups-claim groups
-pkgpod signin add gitlab --kind oidc --client-id <client id> \
+pkgpod signin create gitlab --kind oidc --client-id <client id> \
   --issuer https://gitlab.example.org --groups-claim groups_direct
 pkgpod signin list
 pkgpod signin show corp
@@ -732,7 +732,7 @@ refused. An e-mail address never links accounts.
 ```sh
 pkgpod signin set corp --auto-signup true
 pkgpod signin set corp --enabled false   # Turn off: links and team places stay
-pkgpod signin rm corp                    # Remove: asks first, see below
+pkgpod signin delete corp                # Delete: asks first, see below
 ```
 
 **Turning off and removing.** Turned off, an integration is not
@@ -760,10 +760,10 @@ system's root certificates (or `SSL_CERT_FILE`); plain LDAP only to a
 directory on the loopback (`ldap.plain=true`).
 
 ```sh
-pkgpod signin add corp-ldap --kind ldap --auto-signup true \
+pkgpod signin create corp-ldap --kind ldap --auto-signup true \
   --config ldap.url=ldaps://ldap.example.org \
   --config 'ldap.user_dn=uid={user},ou=people,dc=example,dc=org'
-pkgpod signin add corp-dir --kind ldap --auto-signup true \
+pkgpod signin create corp-dir --kind ldap --auto-signup true \
   --config ldap.url=ldaps://ldap.example.org \
   --config ldap.bind_dn=cn=pkgpod,ou=system,dc=example,dc=org \
   --config ldap.base=ou=people,dc=example,dc=org   # asks for the service password
@@ -811,9 +811,9 @@ Server, Sign-in, Teams from groups (with who each rule put in now);
 from a terminal:
 
 ```sh
-pkgpod signin groups corp --set 'acme:devs=devs' --set 'acme:leads=devs:admin'
-pkgpod signin groups corp            # the rules
-pkgpod signin groups corp --clear
+pkgpod signin group set corp 'acme:devs=devs' 'acme:leads=devs:admin'
+pkgpod signin group list corp        # the rules
+pkgpod signin group delete corp      # every rule
 ```
 
 At each sign-in through it, a person in a group a pattern matches (`*`
@@ -841,7 +841,7 @@ log in by a code that someone signed in approves at
 It is off by default; turn it on under Server, Sign-in, Devices, or:
 
 ```sh
-pkgpod settings --device-login true
+pkgpod settings set --device-login true
 ```
 
 An approved device gets a login token of the approver's that uploads
@@ -867,7 +867,7 @@ every server admin out. Each is audited, its actor `host`:
 sudo -u pkgpod pkgpod admin reset-2fa alice        # lost phone and key: two-step sign-in off
 sudo -u pkgpod pkgpod admin reset-password alice   # a new password; locks lifted, tokens deleted
 sudo -u pkgpod pkgpod admin unlock alice           # locked by wrong passwords or codes
-sudo -u pkgpod pkgpod admin token --user alice --admin --expires 1 > alice.token
+sudo -u pkgpod pkgpod admin token --user alice --admin --expires 1d > alice.token
 sudo -u pkgpod pkgpod admin token --user alice --admin --destroy > alice.token
 ```
 
@@ -920,9 +920,9 @@ server settings say where those fetches may go, and how:
   only where fetches must go through a proxy. rsync does not use it.
 
 ```sh
-pkgpod settings --upstream-allow 'mirror.lan, *.corp.example, 10.20.0.0/16'
-pkgpod settings --egress-proxy http://proxy.lan:3128
-pkgpod settings --upstream-allow '' --egress-proxy ''   # neither
+pkgpod settings set --upstream-allow 'mirror.lan, *.corp.example, 10.20.0.0/16'
+pkgpod settings set --egress-proxy http://proxy.lan:3128
+pkgpod settings set --upstream-allow '' --egress-proxy ''   # neither
 ```
 
 Both are kept in their normal form, and the fetches that start after a
@@ -1048,7 +1048,7 @@ default 85) or `refuse` (at or past `disk_refuse_percent`, default
 95); 0 turns either off:
 
 ```sh
-pkgpod settings --disk-warn-percent 80 --disk-refuse-percent 95
+pkgpod settings set --disk-warn-percent 80 --disk-refuse-percent 95
 ```
 
 While a filesystem is in `refuse`, no new bytes go to it, refused
@@ -1081,7 +1081,7 @@ logins, audit rows, a sync already running, and proxies, which still
 cache what they fetch: bound a proxy's cache with `max_mib`, as
 nothing else does. To make room, let versions go sooner
 (`keep_versions`, `keep_days`, [cleanup rules](#cleanup-rules)), evict
-from proxies' caches (`pkgpod cache <repo> evict <path>...`) or delete
+from proxies' caches (`pkgpod cache evict <repo> <path>...`) or delete
 what is not needed, then collect it (`pkgpod gc`, see [Garbage
 collection and checks](#garbage-collection-and-checks)). Once the disk
 is below the threshold, the next reading (30 seconds at most) takes
@@ -1138,7 +1138,7 @@ quota is measured and what clients are told is in
 [Quotas](usage/README.md#quotas).
 
 ```sh
-pkgpod settings --quota-default-mib 2048         # each new hosted repository's (0: none)
+pkgpod settings set --quota-default-mib 2048         # each new hosted repository's (0: none)
 pkgpod repo set acme quota_mib=500               # warns from 90%, never refuses
 pkgpod repo usage acme --measure                 # what it holds now
 pkgpod repo set acme quota_refuse=true           # then refuses what would go past it
@@ -1241,7 +1241,7 @@ gives it the grace period from then.
 Set back to `versions=false`, a mirror has no current version: its
 versions go as retention lets them (`keep_versions`, `keep_days`), the
 last one too, and the collection then frees what only they hold; a
-labelled one stays while it is labelled (`pkgpod unlabel` lets it go).
+labelled one stays while it is labelled (`pkgpod label delete` lets it go).
 Until they go, `pkgpod admin check` and the daily scrub read their
 blobs as a versioned mirror's.
 Set on again before they went, they are served again; the next sync
@@ -1302,8 +1302,8 @@ from there. One item per storage, `<storage>=<directory>:<GiB>`:
 
 ```sh
 install -d -o pkgpod -g pkgpod -m 0700 /var/cache/pkgpod
-pkgpod settings --storage-cache hdd=/var/cache/pkgpod:500
-pkgpod settings --storage-cache ""    # no cache
+pkgpod settings set --storage-cache hdd=/var/cache/pkgpod:500
+pkgpod settings set --storage-cache ""    # no cache
 ```
 
 The directory is to be there, the server's to write and on another
@@ -1601,8 +1601,8 @@ A protected label on a version before the current one, or on a
 mirror's, would be lost too: the export refuses it, before it writes
 anything, and names each (`protected labels on versions before the
 current one or a mirror's ...: <repo>:
-label <name> on version <n>`). Unprotect them (`pkgpod label <repo>
-<name> --unprotect`), or let them go with `--drop-protected-labels`,
+label <name> on version <n>`). Unprotect them (`pkgpod label unprotect
+<repo> <name>`), or let them go with `--drop-protected-labels`,
 which lists each as a warning (`<repo>: protected label <name> is on
 version <n>, not the current one`). A protected label on the current
 version comes along, protected.
@@ -1653,7 +1653,7 @@ serves the data.
 Then it sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
 transaction (each setting read again as this pkgpod reads it, as
-`pkgpod settings` would set it: a value it refuses is left out, and so
+`pkgpod settings set` would set it: a value it refuses is left out, and so
 is a setting it does not know, each with a warning), then each
 repository, whole or not at all, then the grants on them (one on a
 repository not taken in is left out, with a warning), then the API
@@ -1704,7 +1704,7 @@ longer had, and those a group kept of a member that left it, are lost
 (reserve the ones that matter with the group's `reserve`). The import
 prints, per repository, whether its tree is the one exported, then
 runs the check `admin check` runs. What it does not take in is
-printed to make again: trust rules, as the `pkgpod trust add` commands
+printed to make again: trust rules, as the `pkgpod trust create` commands
 that make them, how many API tokens to make anew (of a dump made
 without `--tokens`), and, of a dump made without `--secrets`, the users
 who turn two-step sign-in on again, each sign-in integration whose
@@ -1802,7 +1802,7 @@ sent to the webhooks that take `server` (once a day at most; see
 collection goes well. `pkgpod admin check` names what is broken.
 
 A proxy's cache is kept until it is evicted, by hand or for its size
-limit (`max_mib`): `pkgpod cache <repo>` lists it; `pin`, `unpin`,
+limit (`max_mib`): `pkgpod cache list <repo>` lists it; `pin`, `unpin`,
 `evict` and `prefetch` take paths.
 
 ### Scrub
@@ -1816,7 +1816,7 @@ storages online.
   size, and not marked damaged by a check before.
 - A share of them is read through for its sha256, by the sha256's
   first byte, so that in `scrub_days` days (default 30, at most 365;
-  `pkgpod settings --scrub-days <n>`) every file is read once: 1 reads
+  `pkgpod settings set --scrub-days <n>`) every file is read once: 1 reads
   every file every day, 0 none (presence and size are still checked).
 - It reads at most 50 MiB a second, and rests while the server is busy
   (more than half of `max_requests` taken; see [Requests at
@@ -1986,7 +1986,7 @@ storage; others wait, queued, and their log says so, and start in the
 order they were asked (a scheduled one as the schedule asked it): a
 slot freed goes to the one that has waited longest. Mirrors on the
 same disks slow one another: five syncs at once on one HDD array move
-less than two do. `pkgpod settings --syncs-per-storage 0` lifts the
+less than two do. `pkgpod settings set --syncs-per-storage 0` lifts the
 limit; a change applies to syncs already waiting. A queued sync can be
 cancelled like a running one.
 
@@ -2020,12 +2020,12 @@ keys](#signing-keys)) are jobs: one at a time per repository, each with
 a log.
 
 ```sh
-pkgpod jobs                      # recent jobs of every repository
-pkgpod jobs debian
-pkgpod jobs --state failed       # server admins: by state (active: queued
-pkgpod jobs --kind import        #   or running) or kind, any repository
-pkgpod job 42                    # its state, summary and log's end
-pkgpod job 42 --cancel
+pkgpod job list                      # recent jobs of every repository
+pkgpod job list debian
+pkgpod job list --state failed       # server admins: by state (active: queued
+pkgpod job list --kind import        #   or running) or kind, any repository
+pkgpod job show 42                    # its state, summary and log's end
+pkgpod job cancel 42
 ```
 
 A job ends `ok`, `failed`, `cancelled` or `stopped` (the server stopped
@@ -2049,7 +2049,7 @@ job's neither. A full rsync mirror's log lists every file it
 moved and can be large: fewer days keep the data directory small.
 
 ```sh
-pkgpod settings --jobs-days 30   # 0: keep all
+pkgpod settings set --jobs-days 30   # 0: keep all
 pkgpod cleanup                   # the daily run now: old jobs, the audit log
                                  #   checked and pruned, cleanup rules
 ```
@@ -2057,7 +2057,7 @@ pkgpod cleanup                   # the daily run now: old jobs, the audit log
 When the server stops, it stops the running jobs and waits up to 10
 seconds for them to end (a sync's rsync stops with it): they end
 `stopped`, "the server stopped". A job that did not end by then is
-recorded so too. One cancelled by hand (`pkgpod job <id> --cancel`)
+recorded so too. One cancelled by hand (`pkgpod job cancel <id>`)
 ends `cancelled` though the server stops before it ends, and is not
 run again. On the next start, a job still recorded as running (the
 server was killed) is marked `stopped` ("the server stopped during the
@@ -2086,7 +2086,7 @@ them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 
 A sync measures what it takes, for sizing the machine before a large
 mirror's first sync, or a mirror's versions turned on: its report
-(`pkgpod job <id> --json`, `GET /api/v1/jobs/<id>`) has `measure`, and
+(`pkgpod job show <id> --json`, `GET /api/v1/jobs/<id>`) has `measure`, and
 its log a `measured:` line (and a `the tree:` line after a good sync):
 
 - `seconds` it ran, and `samples`: memory is read every five seconds;
@@ -2130,7 +2130,7 @@ own rows in its Activity tab. Rows are kept for `audit_days` (default
 0: every row is kept):
 
 ```sh
-pkgpod settings --audit-days 400   # 0: keep all
+pkgpod settings set --audit-days 400   # 0: keep all
 ```
 
 The daily run then removes the older rows, oldest first up to the
@@ -2565,7 +2565,7 @@ at the end:
    --admin`; the old server's users log in with theirs):
 
    ```sh
-   export PKGPOD_TOKEN=$(sudo -u pkgpod pkgpod admin token --user <user> --admin --expires 1)
+   export PKGPOD_TOKEN=$(sudo -u pkgpod pkgpod admin token --user <user> --admin --expires 1d)
    ```
 5. Adopt each storage taken over in place: `pkgpod storage adopt
    <name>`. readyz is then `ok`, or `degraded` for a disk past a
@@ -2602,8 +2602,9 @@ Badges, SVG, on every serving listener:
 and `packages` (by name; a files repository's and a mirror's files,
 labelled so). A public repository's are open. An internal or private
 one's need its badge token (`?token=`), which grants nothing else:
-`pkgpod badge <repo>` shows it (repository admins), `--new` makes one
-(an old one stops working), `--remove` removes it. Without it or a
+`pkgpod badge show <repo>` shows it (repository admins), `pkgpod badge
+create <repo>` makes one (an old one stops working), `pkgpod badge
+delete <repo>` deletes it. Without it or a
 right to read the repository a badge is not found (404), answered as
 one of a repository that is not there and kept by no shared cache
 (`private, no-cache`, `Vary: Authorization`). A repository's Badges
@@ -2667,7 +2668,7 @@ it), in colour only on a terminal and without its own time stamps when
 that output is the journal, which stamps each line. It also keeps its
 newest events since it started in memory (5000 at most) for server
 admins: the console's Server page, Logs (by level and text, following
-new ones), `pkgpod logs` (`--level warn`, `--grep debian`, `-f` to
+new ones), `pkgpod job log` (`--level warn`, `--grep debian`, `-f` to
 follow) and `GET /api/v1/logs`. A restart empties it; the journal keeps
 everything. It has the server's own events (listeners, jobs started and
 ended, cleanups, garbage collection, scrubs, disks past a threshold,
@@ -2699,7 +2700,7 @@ otherwise; 0 counts nothing.
 ```sh
 pkgpod downloads ppa             # the last 30 days, by day and by package
 pkgpod downloads ppa --days 90 --name hello
-pkgpod settings --downloads-days 730   # server admins
+pkgpod settings set --downloads-days 730   # server admins
 ```
 
 ## Upgrading
@@ -2711,7 +2712,7 @@ with another schema (a development build before the first release) is
 refused too ("made by a pkgpod with another database schema"): move it
 with `pkgpod admin export`, run by the build that made it, and `pkgpod
 admin import` into a new data directory, as under [Portable
-dumps](#portable-dumps). Upgrade when no job runs (`pkgpod jobs`): a
+dumps](#portable-dumps). Upgrade when no job runs (`pkgpod job list`): a
 restart interrupts them.
 
 With the package, install the new one (`apt install
@@ -2775,7 +2776,7 @@ server admins only, Debian and files repositories:
 
 ```sh
 pkgpod import ppa /srv/apt/ --dists bookworm --keyring old-archive.asc -w
-pkgpod repo create -f files downloads
+pkgpod repo create downloads --format files
 pkgpod import downloads /srv/downloads/ -w
 ```
 
@@ -2848,14 +2849,14 @@ a reading saw it, or a full branch of a pool (mergerfs).
 than `max_requests` takes ([Requests at once](#requests-at-once)), and
 `Retry-After: 1` asks the client to try again. `/metrics` shows how
 many are in flight and how many were refused; raise the limit if the
-machine has room (`pkgpod settings --max-requests 512`), or find the
+machine has room (`pkgpod settings set --max-requests 512`), or find the
 clients that ask that much at once. The console and the API have their
 own limit, and stay open meanwhile.
 
 **readyz answers 503.** Its `reasons` say why, and a server admin is
 told `details` on the management listener ([Health and
 readiness](#health-and-readiness)): `database`, the server's log
-(`pkgpod logs --level error`, or the journal); `listener_starting` or
+(`pkgpod job log --level error`, or the journal); `listener_starting` or
 `listener_failed`, on that serving listener's own readyz (`degraded`
 on the others and the management listener), `pkgpod listener list`
 (as above).
@@ -2978,10 +2979,10 @@ admin token`).
 
 - A team's admins manage its members: they add users there are, take
   members out and make them admins of the team or members again (`pkgpod
-  team join|leave|admin|unadmin`, the console's Teams), with a password,
+  team add|remove [--admin]`, the console's Teams), with a password,
   a session or a token of role admin naming no repository. Server admins
-  make and delete teams, name a new team's first admin (`pkgpod team add
-  <team> --admin <user>`) and alone take a team's last admin away. A team
+  make and delete teams, name a new team's first admin (`pkgpod team
+  create <team> --admin <user>`) and alone take a team's last admin away. A team
   admin makes no user and gives the team no right; it reads what the
   team reaches (`pkgpod team show <team>`). Each change is an audit row
   (`team member`: `+dev`, `-dev`, `+dev admin`, `dev admin`, `dev
@@ -3002,11 +3003,11 @@ admin token`).
   limited to what they need:
 
   ```sh
-  pkgpod token create ci-ppa --repos ppa --write --expires-days 90
+  pkgpod token create ci-ppa --repos ppa --write --expires 90d
   pkgpod token create apt --repos ppa,tools
   ```
 
-  `--expires-days` takes 1 to 36500 (left out, the token never
+  `--expires` takes whole days, 1 to 36500 (left out, the token never
   expires), and `--repos` only repositories the user may read: another
   name is answered 404, as one that is not there. A login token
   (`pkgpod login`) lasts 90 days.

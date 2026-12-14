@@ -24,7 +24,7 @@ In the console (server admins): New repository, CRAN (R). With the
 CLI:
 
 ```sh
-pkgpod repo create rpkgs -f cran -s urls=https://pkg.example.org/rpkgs/
+pkgpod repo create rpkgs --format cran -s urls=https://pkg.example.org/rpkgs/
 ```
 
 ## Uploading
@@ -77,10 +77,10 @@ install.packages("<package>", repos = "https://token:<token>@pkg.example.org/rpk
 ## Example
 
 ```sh
-pkgpod repo create rpkgs -f cran
+pkgpod repo create rpkgs --format cran
 pkgpod token create ci --repos rpkgs --write
 R CMD build hellopk && pkgpod upload rpkgs hellopk_1.0.tar.gz
-pkgpod label rpkgs release-1
+pkgpod label set rpkgs release-1
 pkgpod token create r --repos rpkgs
 Rscript -e 'install.packages("hellopk", repos = "https://token:<token>@pkg.example.org/rpkgs/")'
 ```

@@ -51,7 +51,7 @@ fn put_back(s: &Server, objects: &[Object]) {
 #[test]
 fn runs_gc_kept_failed_or_not() {
     let mut s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     assert_eq!(run_of(&s, "gc"), Value::Null);
     s.cli(&["gc"]).unwrap();
@@ -126,18 +126,18 @@ fn hooks_server_a_failed_gc_is_told_once_a_day() {
     use std::sync::atomic::AtomicU16;
     use std::time::{Duration, Instant};
     let mut s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     let (url, got) = receiver(Arc::new(AtomicU16::new(200)));
     let all = format!("{url}/all");
-    s.cli(&["webhook", "add", "all", &all, "--events", "server"])
+    s.cli(&["webhook", "create", "all", &all, "--events", "server"])
         .unwrap();
     let ver = format!("{url}/ver");
-    s.cli(&["webhook", "add", "ver", &ver, "--events", "version"])
+    s.cli(&["webhook", "create", "ver", &ver, "--events", "version"])
         .unwrap();
     let e = s
         .cli(&[
-            "webhook", "add", "some", &all, "--events", "server", "--repos", "f",
+            "webhook", "create", "some", &all, "--events", "server", "--repos", "f",
         ])
         .unwrap_err();
     assert!(e.contains("every repository"), "{e}");
@@ -210,11 +210,11 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
         let rows = audited_rows(s, "", "disk");
         rows[..rows.len() - before].to_vec()
     };
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.upload_text("f", "a.txt", "hello 1.0.0");
-    s.mkrepo("o -f oci");
-    s.mkrepo("m -f files -k mirror -s source=rsync://127.0.0.1:9/m/");
-    s.mkrepo("c -f cargo");
+    s.mkrepo("o --format oci");
+    s.mkrepo("m --format files -k mirror -s source=rsync://127.0.0.1:9/m/");
+    s.mkrepo("c --format cargo");
     let tok = s.mktoken("ci --repos f,o,c --write");
     let krate = s.dir.path().join("crate");
     let manifest = "[package]\nname = \"hello\"\nversion = \"1.0.0\"\n";
@@ -233,7 +233,7 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200, "{:?}", r.text());
     let hook = format!("http://127.0.0.1:{}/hook", dead_port());
-    s.cli(&["webhook", "add", "alerts", &hook, "--events", "server"])
+    s.cli(&["webhook", "create", "alerts", &hook, "--events", "server"])
         .unwrap();
     let main = |s: &Server| {
         let all = s.json(&["storage", "list"]);
@@ -241,7 +241,8 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     };
     assert_eq!(main(&s)["state"], "ok");
 
-    s.cli(&["settings", "--disk-refuse-percent", "1"]).unwrap();
+    s.cli(&["settings", "set", "--disk-refuse-percent", "1"])
+        .unwrap();
     let st = main(&s);
     assert_eq!(
         st["state"], "refuse",
@@ -323,7 +324,7 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     let src = s.url("/f/");
     let e = s.cli(&["import", "f", &src]).unwrap_err();
     assert!(e.contains(&full), "{e}");
-    assert!(s.json(&["jobs"]).as_array().unwrap().is_empty());
+    assert!(s.json(&["job", "list"]).as_array().unwrap().is_empty());
 
     // What adds no bytes goes on.
     let got = send_as(Method::GET, &s.url("/f/a.txt"), Who::Basic(&tok), "");
@@ -346,7 +347,7 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     let fields = format!("{auth}Content-Length: 0\r\n");
     assert_eq!(bodiless(&s, "PUT", unyank, &fields), 200);
     assert_eq!(yanked(&s), false);
-    s.cli(&["label", "f", "first"]).unwrap();
+    s.cli(&["label", "set", "f", "first"]).unwrap();
     s.cli(&["rm", "f", "a.txt", "-y"]).unwrap();
     s.cli(&["gc"]).unwrap();
     let files = s.json(&["ls", "f"]);
@@ -358,7 +359,8 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
 
     // Below the threshold (0: off): ok again, told; uploads go in, and
     // nothing of the refused ones was kept.
-    s.cli(&["settings", "--disk-refuse-percent", "0"]).unwrap();
+    s.cli(&["settings", "set", "--disk-refuse-percent", "0"])
+        .unwrap();
     let st = main(&s);
     assert_eq!(st["state"], "ok");
     // As read then: the disk may have filled or emptied a little.
@@ -457,7 +459,7 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
 fn limit_readyz_never_checks_a_password() {
     use serde_json::json;
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.add_user("dev", &[("f", "read")]);
     let mgmt = format!("{}/readyz", s.api);
     let serving = s.url("/.well-known/pkgpod/readyz");
@@ -500,7 +502,7 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     let admin = s.add_token("limit --admin");
     let readyz = format!("{}/readyz", s.api);
@@ -527,7 +529,7 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     };
     let file = || reqwest::blocking::get(s.url("/f/a.txt")).unwrap();
 
-    s.pkgpod("settings --max-requests 1");
+    s.pkgpod("settings set --max-requests 1");
     let up = hold();
     // max_requests is read again within a second.
     let t = Instant::now();
@@ -546,7 +548,7 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     assert_eq!(said, "the server is busy: try again in a second\n");
     assert_eq!(get(&s.url("/.well-known/pkgpod/readyz"), None).0, 200);
     assert_eq!(get(&s.url("/.well-known/pkgpod/healthz"), None).0, 200);
-    assert!(s.pkgpod("settings").contains("max_requests"));
+    assert!(s.pkgpod("settings show").contains("max_requests"));
     let v = health(&readyz, Some(&admin)).2;
     assert_eq!(serving(&v, "limit"), 1, "{v}");
     assert!(serving(&v, "refused") >= 1, "{v}");
@@ -555,7 +557,7 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     drop(up);
     wait_for("a place again", &|| file().status() == 200);
 
-    s.pkgpod("settings --max-requests 0");
+    s.pkgpod("settings set --max-requests 0");
     let up = hold();
     // Past the second it takes to be read again, nothing is refused.
     std::thread::sleep(Duration::from_millis(1500));
@@ -578,14 +580,14 @@ fn limit_refused_slow_bodies_hold_no_place() {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     s.upload_text("f", "a.txt", "hello 1.0.0");
-    s.mkrepo("js -f npm -s visibility=public");
+    s.mkrepo("js --format npm -s visibility=public");
     let admin = s.add_token("limit --admin");
     let readyz = format!("{}/readyz", s.api);
     let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
     let pools = || health(&readyz, Some(&admin)).2["requests"].clone();
-    s.pkgpod("settings --max-requests 8");
+    s.pkgpod("settings set --max-requests 8");
     let t = Instant::now();
     while pools()["serving"]["limit"] != 8 {
         assert!(t.elapsed() < Duration::from_secs(10), "{}", pools());
@@ -676,7 +678,7 @@ fn limit_slow_login_and_token_bodies_are_cut() {
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     let admin = s.add_token("limit --admin");
     let readyz = format!("{}/readyz", s.api);
     let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
@@ -791,7 +793,7 @@ fn limit_slow_login_and_token_bodies_are_cut() {
     assert_eq!(console.get("/").send().unwrap().status(), 200);
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
     s.pkgpod(&format!(
-        "trust add ci --issuer {issuer} --claim repository=org/app --audience pkgpod --repos f"
+        "trust create ci --issuer {issuer} --claim repository=org/app --audience pkgpod --repos f"
     ));
     let claims = json!({"aud": "pkgpod", "repository": "org/app", "jti": "limit-1"});
     let r = c
@@ -815,13 +817,13 @@ fn limit_per_address_caps_one_client_on_the_management_listener() {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     let admin = s.add_token("limit --admin");
     let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
     let readyz = format!("{}/readyz", s.api);
     let in_flight =
         || health(&readyz, Some(&admin)).2["requests"]["management"]["in_flight"].clone();
-    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    s.pkgpod("settings set --trusted-proxies 127.0.0.1");
     let c = reqwest::blocking::Client::new();
     let ask = |path: &str, xff: Option<&str>| {
         let mut r = c.get(format!("{}{path}", s.api)).bearer_auth(&admin);
@@ -869,7 +871,8 @@ fn limit_per_address_caps_one_client_on_the_management_listener() {
     }
 
     // Unset, the cap is off.
-    s.cli(&["settings", "--trusted-proxies", ""]).unwrap();
+    s.cli(&["settings", "set", "--trusted-proxies", ""])
+        .unwrap();
     assert_eq!(ask("/api/v1/repos", Some("192.0.2.1")).status(), 200);
     assert_eq!(in_flight(), 8);
     drop(held);
@@ -889,9 +892,9 @@ fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[test]
 fn scrub_admin_check_names_what_a_bad_blob_affects() {
     let s = Server::start();
-    s.mkrepo("hello -f files");
+    s.mkrepo("hello --format files");
     s.upload_text("hello", "hello.txt", "hello 1.0.0");
-    s.pkgpod("label hello prod");
+    s.pkgpod("label set hello prod");
     s.upload_text("hello", "acme.txt", "acme 1.0.0");
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok && out.ends_with("ok\n"), "{out}");
@@ -956,9 +959,9 @@ fn scrub_admin_commands_read_the_storage_marks_first() {
     let s = Server::start();
     let hdd = s.dir.path().join("hdd");
     s.pkgpod(&format!("storage set hdd {}", hdd.display()));
-    s.mkrepo("f -f files --storage hdd");
+    s.mkrepo("f --format files --storage hdd");
     s.upload_text("f", "hello.txt", "hello 1.0.0");
-    s.mkrepo("acme -f files");
+    s.mkrepo("acme --format files");
     s.upload_text("acme", "acme.txt", "acme 1.0.0");
     // Not mounted: the mount point is there, empty.
     let away = s.dir.path().join("hdd.away");
@@ -1038,7 +1041,7 @@ fn item<'a>(v: &'a Value, id: &str, of: &str) -> &'a Value {
 #[test]
 fn doctor_admin_on_the_host_running_or_stopped() {
     let mut s = Server::start();
-    s.mkrepo("f -f files");
+    s.mkrepo("f --format files");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     let (ok, v) = doctor(&s, true, &[], true);
     assert!(ok, "{v:#}");
@@ -1150,7 +1153,7 @@ fn doctor_cli_asks_a_server_admin_s_server_too() {
         "INSERT INTO settings (name, value) VALUES ('hello', '1')",
     );
     s.mkrepo(&format!(
-        "p -f files -k proxy -s upstream=http://127.0.0.1:{}/",
+        "p --format files -k proxy -s upstream=http://127.0.0.1:{}/",
         dead_port()
     ));
     let (ok, v) = doctor(&s, false, &[], true);
@@ -1159,7 +1162,7 @@ fn doctor_cli_asks_a_server_admin_s_server_too() {
     assert_eq!(t["level"], "warn", "{v:#}");
     assert_eq!(
         t["remedy"],
-        "pkgpod settings --trusted-proxies '127.0.0.1' (if that is your reverse proxy)"
+        "pkgpod settings set --trusted-proxies '127.0.0.1' (if that is your reverse proxy)"
     );
     assert_eq!(item(&v, "settings", "hello")["level"], "warn", "{v:#}");
     let up = item(&v, "upstream", "p");
@@ -1237,7 +1240,7 @@ fn metrics_server_admin_sees_the_server_itself() {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("f --format files -s visibility=public");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     let pw = admin_password(&s);
     let metrics = |auth: Option<(&str, &str)>| {
@@ -1287,9 +1290,9 @@ fn metrics_server_admin_sees_the_server_itself() {
 
     // A disk past its warn threshold, told to a hook that fails.
     let hook = format!("http://127.0.0.1:{}/hook", dead_port());
-    s.cli(&["webhook", "add", "alerts", &hook, "--events", "server"])
+    s.cli(&["webhook", "create", "alerts", &hook, "--events", "server"])
         .unwrap();
-    s.pkgpod("settings --disk-warn-percent 1");
+    s.pkgpod("settings set --disk-warn-percent 1");
     wait_for("the hook failing", &|| {
         has(&admin(), "pkgpod_webhooks_failing 1")
     });
@@ -1318,7 +1321,7 @@ fn metrics_server_admin_sees_the_server_itself() {
     // An upload held in flight, its client sending part of its body,
     // with a limit of one: the next request is refused.
     let tok = s.add_token("metrics --admin");
-    s.pkgpod("settings --max-requests 1");
+    s.pkgpod("settings set --max-requests 1");
     let mut up = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
     let head = format!(
         "PUT /f/held.txt HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {tok}\r\n\
@@ -1582,7 +1585,7 @@ fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
     };
     let hdd = s.dir.path().join("hdd");
     s.pkgpod(&format!("storage set hdd {}", hdd.display()));
-    s.mkrepo("h -f files --storage hdd -s visibility=public");
+    s.mkrepo("h --format files --storage hdd -s visibility=public");
     upload_text(&s, "h", "hello.txt", "hello 1.0.0\n");
     let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
     let file = s.dir.path().join("big.bin");
@@ -1591,7 +1594,7 @@ fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
         .unwrap();
     let source = s.url("/h/");
     s.mkrepo(&format!(
-        "m -f files -k mirror --storage hdd -s source={source} -s visibility=public"
+        "m --format files -k mirror --storage hdd -s source={source} -s visibility=public"
     ));
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
     assert!(out.contains("2 file(s) transferred"), "{out}");
@@ -1604,7 +1607,7 @@ fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
     let served = "pkgpod_storage_cache_served_bytes_total{storage=\"hdd\"}";
     assert_eq!(metric(&s, up), None);
     s.pkgpod(&format!(
-        "settings --storage-cache hdd={}:1",
+        "settings set --storage-cache hdd={}:1",
         cdir.path().display()
     ));
     until("the cache used", || metric(&s, up) == Some(1));
@@ -1691,12 +1694,15 @@ fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
 #[test]
 fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
     let s = Server::start();
-    let e = cli_fails(&s, "settings --storage-cache main=cache:5");
+    let e = cli_fails(&s, "settings set --storage-cache main=cache:5");
     assert!(
         e.contains("storage_cache: \"main=cache:5\": the directory is to be an absolute path"),
         "{e}"
     );
-    let e = cli_fails(&s, "settings --storage-cache main=/srv/a:5,acme=/srv/a/b:5");
+    let e = cli_fails(
+        &s,
+        "settings set --storage-cache main=/srv/a:5,acme=/srv/a/b:5",
+    );
     assert!(e.contains("share their files"), "{e}");
     let (_, v) = doctor(&s, false, &[], true);
     assert_eq!(
@@ -1707,7 +1713,7 @@ fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
     let inside = s.dir.path().join("data/cache");
     std::fs::create_dir(&inside).unwrap();
     s.pkgpod(&format!(
-        "settings --storage-cache main={}:5,acme=/srv/none:5",
+        "settings set --storage-cache main={}:5,acme=/srv/none:5",
         inside.display()
     ));
     // The warning doctor gives of storage `of`'s cache, if any.
@@ -1728,7 +1734,7 @@ fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
             inside.display()
         )
     );
-    s.mkrepo("h -f files -s visibility=public");
+    s.mkrepo("h --format files -s visibility=public");
     upload_text(&s, "h", "hello.txt", "hello 1.0.0\n");
     assert_eq!(
         get(&s.url("/h/hello.txt"), None),
@@ -1763,14 +1769,14 @@ fn hooks_after_publish_notes_show_with_the_version() {
             "repo",
             "create",
             "pub",
-            "-f",
+            "--format",
             "files",
             "-s",
             "hooks_after=nope",
         ])
         .unwrap_err();
     assert!(e.contains(r#"no hook "nope""#), "{e}");
-    s.mkrepo("pub -f files -s visibility=public -s hooks_after=notes");
+    s.mkrepo("pub --format files -s visibility=public -s hooks_after=notes");
     s.upload_text("pub", "hello.txt", "hello 1.0.0");
     let versions = |who| {
         let url = format!("{}/api/v1/repos/pub/versions", s.api);
@@ -1821,10 +1827,10 @@ fn hooks_after_publish_answer_by_exiting_with_0() {
         let say = format!(
             r#"cat >/dev/null; echo '{{"result": "pass", "notes": ["{name} looked"]}}'; exit {exit}"#
         );
-        s.cli(&["hooks", "add", name, "--command", "/bin/sh", "-c", &say])
+        s.cli(&["hook", "create", name, "--command", "/bin/sh", "-c", &say])
             .unwrap();
     }
-    s.mkrepo("pub -f files -s hooks_after=good,bad");
+    s.mkrepo("pub --format files -s hooks_after=good,bad");
     s.upload_text("pub", "hello.txt", "hello 1.0.0");
     // The deliveries to hook `name`: their states, tries and errors.
     let db = s.dir.path().join("data/pkgpod.db");
@@ -1868,7 +1874,7 @@ fn hooks_after_publish_answer_by_exiting_with_0() {
 }
 
 /// A server hook's deliveries after publishing are listed to server
-/// admins as a webhook's are (`pkgpod hooks deliveries`, the API,
+/// admins as a webhook's are (`pkgpod hook deliveries`, the API,
 /// Server → Hooks), newest first: an HTTP hook whose receiver answers
 /// 500 is listed trying again, its status and error kept; tried again
 /// once the receiver answers 200, it is listed told, after 2 tries, the
@@ -1879,18 +1885,19 @@ fn hooks_after_publish_deliveries_are_listed() {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     let status = std::sync::Arc::new(AtomicU16::new(500));
     let (url, got) = receiver(status.clone());
     let to = format!("{url}/tell");
-    s.cli(&["hooks", "add", "tell", "--http", &to]).unwrap();
-    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.cli(&["hook", "create", "tell", "--http", &to]).unwrap();
+    s.mkrepo("pub --format files -s hooks_after=tell");
     s.upload_text("pub", "hello.txt", "hello 1.0.0");
     // The deliveries the CLI lists, once `done` says they are there.
     let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
         let t = Instant::now();
         loop {
-            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let v = s.json(&["hook", "deliveries", "tell"]);
             let d = v.as_array().unwrap().clone();
             if done(&d) {
                 return d;
@@ -1976,7 +1983,7 @@ fn hooks_after_publish_deliveries_are_listed() {
     let pw = admin_password(&s);
     let r = send_as(reqwest::Method::GET, &at("nope"), Who::Pw("admin", &pw), "");
     assert_eq!(r.status, 404, "{}", r.body);
-    let e = cli_fails(&s, "hooks deliveries nope");
+    let e = cli_fails(&s, "hook deliveries nope");
     assert!(e.contains("no hook nope"), "{e}");
 }
 
@@ -1990,17 +1997,18 @@ fn hooks_after_publish_queued_before_a_url_change_are_not_sent() {
     use std::sync::atomic::AtomicU16;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     let (old, got_old) = receiver(Arc::new(AtomicU16::new(500)));
     let (new, got_new) = receiver(Arc::new(AtomicU16::new(200)));
-    s.cli(&["hooks", "add", "tell", "--http", &format!("{old}/tell")])
+    s.cli(&["hook", "create", "tell", "--http", &format!("{old}/tell")])
         .unwrap();
-    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.mkrepo("pub --format files -s hooks_after=tell");
     s.upload_text("pub", "hello.txt", "hello 1.0.0");
     let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
         let t = Instant::now();
         loop {
-            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let v = s.json(&["hook", "deliveries", "tell"]);
             let d = v.as_array().unwrap().clone();
             if done(&d) {
                 return d;
@@ -2037,7 +2045,7 @@ fn hooks_after_publish_queued_before_a_url_change_are_not_sent() {
             "{d}"
         );
     };
-    let failed = s.json(&["hooks", "deliveries", "tell"]);
+    let failed = s.json(&["hook", "deliveries", "tell"]);
     let failed = failed.as_array().unwrap();
     assert_eq!(ids(failed), ids(&first));
     for d in failed {
@@ -2068,7 +2076,7 @@ fn hooks_after_publish_queued_before_a_url_change_are_not_sent() {
 }
 
 /// A server admin sends a hook's delivery after publishing again, now,
-/// whatever its state, as a webhook's is (`pkgpod hooks retry`, the
+/// whatever its state, as a webhook's is (`pkgpod hook retry`, the
 /// API, Send again in Server → Hooks): one that failed as its HTTP
 /// hook's URL changed reaches the receiver the hook names now, told
 /// after its second try; the other stays failed. A delivery of another
@@ -2079,19 +2087,20 @@ fn hooks_after_publish_deliveries_are_sent_again() {
     use std::sync::atomic::AtomicU16;
     use std::time::{Duration, Instant};
     let s = Server::start();
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     let (old, _) = receiver(Arc::new(AtomicU16::new(500)));
     let (new, got) = receiver(Arc::new(AtomicU16::new(200)));
-    s.cli(&["hooks", "add", "tell", "--http", &format!("{old}/tell")])
+    s.cli(&["hook", "create", "tell", "--http", &format!("{old}/tell")])
         .unwrap();
-    s.cli(&["hooks", "add", "other", "--command", "/bin/true"])
+    s.cli(&["hook", "create", "other", "--command", "/bin/true"])
         .unwrap();
-    s.mkrepo("pub -f files -s hooks_after=tell");
+    s.mkrepo("pub --format files -s hooks_after=tell");
     s.upload_text("pub", "hello.txt", "hello 1.0.0");
     let listed = |done: &dyn Fn(&[Value]) -> bool| -> Vec<Value> {
         let t = Instant::now();
         loop {
-            let v = s.json(&["hooks", "deliveries", "tell"]);
+            let v = s.json(&["hook", "deliveries", "tell"]);
             let d = v.as_array().unwrap().clone();
             if done(&d) {
                 return d;
@@ -2132,14 +2141,14 @@ fn hooks_after_publish_deliveries_are_sent_again() {
         let r = send_as(reqwest::Method::POST, &at(hook, id), who, "");
         assert_eq!(r.status, want, "{hook} {id}: {}", r.body);
     }
-    let e = cli_fails(&s, &format!("hooks retry other {id}"));
+    let e = cli_fails(&s, &format!("hook retry other {id}"));
     assert!(e.contains(&format!("no delivery {id} of other")), "{e}");
-    let v = s.json(&["hooks", "deliveries", "tell"]);
+    let v = s.json(&["hook", "deliveries", "tell"]);
     assert_eq!(v.as_array().unwrap(), &failed);
     assert!(got.lock().unwrap().is_empty());
 
     // Sent again: there, once, the other left as it was.
-    s.cli(&["hooks", "retry", "tell", &id.to_string()]).unwrap();
+    s.cli(&["hook", "retry", "tell", &id.to_string()]).unwrap();
     let now = listed(&|d| d[0]["state"] == "ok");
     assert_eq!(
         (&now[0]["id"], &now[0]["attempts"], &now[0]["status"]),

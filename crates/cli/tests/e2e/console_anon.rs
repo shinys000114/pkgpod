@@ -397,7 +397,7 @@ fn console_anon_reads_public_repositories_and_nothing_more() {
         );
         assert!(put.status < 300, "{repo}: {put:?}");
     }
-    s.pkgpod("label pub stable");
+    s.pkgpod("label set pub stable");
     s.add_repo("opengrp files group members=pub visibility=public");
     // A group of a private repository is no more open than it.
     s.add_repo("mixgrp files group members=pub,quietbox");
@@ -665,7 +665,7 @@ fn console_anon_public_pages_go_where_the_server_says() {
     s.add_user("ann", &[]);
     upload_text(&s, "pub", "tool/hello.txt", "hello");
     upload_text(&s, "inner", "tool/hello.txt", "hello");
-    s.pkgpod("label pub stable");
+    s.pkgpod("label set pub stable");
     let browser = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
     let c = anon();
     let ask = |m: Method, path: &str, accept: &str| {
@@ -685,9 +685,9 @@ fn console_anon_public_pages_go_where_the_server_says() {
         );
     };
     own("by default");
-    let shown = s.json(&["settings"]);
+    let shown = s.json(&["settings", "show"]);
     assert!(shown["public_pages"].is_null(), "{shown}");
-    s.pkgpod("settings --public-pages console");
+    s.pkgpod("settings set --public-pages console");
     own("without console_url");
     // Set in the console, as the Addresses card sends it.
     let boss = Console::admin(&s, "boss");
@@ -729,7 +729,7 @@ fn console_anon_public_pages_go_where_the_server_says() {
         .send()
         .unwrap();
     assert!(r.status().is_success(), "{}", r.status());
-    let shown = s.json(&["settings"]);
+    let shown = s.json(&["settings", "show"]);
     assert_eq!(shown["public_pages"], "own", "{shown}");
     assert_eq!(shown["console_url"], s.api.as_str(), "the other form's");
     own("set back");

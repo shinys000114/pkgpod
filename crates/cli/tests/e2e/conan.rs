@@ -26,7 +26,7 @@ fn put(s: &Server, tok: &str, path: &str, body: &[u8]) -> (u16, String) {
 #[test]
 fn conan_error_bodies_name_no_path() {
     let s = Server::start();
-    s.mkrepo("cpp -f conan");
+    s.mkrepo("cpp --format conan");
     let tok = s.mktoken("ci --repos cpp --write");
     let at = |rev: &str| format!("/cpp/v2/conans/hello/1.0/_/_/revisions/{rev}");
     let recipe = |rev: &str| {
@@ -52,7 +52,7 @@ fn conan_error_bodies_name_no_path() {
 #[test]
 fn errors_a_revision_uploaded_again_writes_no_audit_row() {
     let s = Server::start();
-    s.mkrepo("cpp -f conan");
+    s.mkrepo("cpp --format conan");
     let tok = s.mktoken("ci --repos cpp --write");
     let files = "/cpp/v2/conans/hello/1.0/_/_/revisions/aaaa/files";
     for _ in 0..2 {
@@ -76,7 +76,7 @@ fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
     let s = Server::start();
     let file =
         |name: &str, f: &str| format!("/cpp/v2/conans/{name}/1.0/_/_/revisions/0123abcd/files/{f}");
-    s.mkrepo("cpp -f conan -s visibility=public");
+    s.mkrepo("cpp --format conan -s visibility=public");
     let tok = s.mktoken("ci --repos cpp --write");
     for name in ["hello", "acme", "world"] {
         let old = b"from conan import ConanFile\n# put before the delete\n";
@@ -89,7 +89,7 @@ fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
     let old_export = file("world", "conan_export.tgz");
     assert_eq!(put(&s, &tok, &old_export, b"old").0, 201);
     s.cli(&["repo", "delete", "cpp", "-y"]).unwrap();
-    s.mkrepo("cpp -f conan -s visibility=public");
+    s.mkrepo("cpp --format conan -s visibility=public");
     let tok2 = s.mktoken("ci2 --repos cpp --write");
     // A manifest alone: refused, as if nothing had been put.
     let manifest = |name: &str| put(&s, &tok2, &file(name, "conanmanifest.txt"), b"1\n").0;
@@ -127,7 +127,7 @@ fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
 #[test]
 fn conan_bug_packages_recipes_and_latest() {
     let s = Server::start();
-    s.mkrepo("cpp -f conan");
+    s.mkrepo("cpp --format conan");
     let tok = s.mktoken("ci --repos cpp --write");
     let put = |at: &str, body: &[u8]| put(&s, &tok, &format!("/cpp/v2/conans/{at}"), body);
     let get = |at: &str| {
@@ -221,7 +221,7 @@ fn tree_gate_conan_remove_at_a_host_root() {
         return;
     }
     let s = Server::start();
-    s.mkrepo("cpp -f conan -s urls=http://localhost/");
+    s.mkrepo("cpp --format conan -s urls=http://localhost/");
     let tok = s.mktoken("ci --repos cpp --write");
     let work = s.dir.path().join("conanroot");
     let url = format!("http://localhost:{}/", s.serve_port);
@@ -278,7 +278,7 @@ fn conan_remote_with_conan_2() {
         return;
     }
     let mut s = Server::start();
-    s.mkrepo("cpp -f conan");
+    s.mkrepo("cpp --format conan");
     let tok = s.mktoken("ci --repos cpp --write");
     let work = s.dir.path().join("conan");
     let url = s.url("/cpp/");
@@ -295,7 +295,7 @@ fn conan_remote_with_conan_2() {
     };
     let (ok, out) = create("one");
     assert!(ok, "{out}");
-    s.cli(&["label", "cpp", "first"]).unwrap();
+    s.cli(&["label", "set", "cpp", "first"]).unwrap();
     // A new recipe revision (other sources).
     let (ok, out) = create("two");
     assert!(ok, "{out}");

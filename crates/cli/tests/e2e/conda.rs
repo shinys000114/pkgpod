@@ -15,7 +15,7 @@ fn conda_channel_with_conda_and_micromamba() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "chan -f conda");
+    let tok = repo_token(&s, "chan --format conda");
     // Package directories, packed by cph (conda-package-handling) as
     // conda-build does: .conda and .tar.bz2.
     let work = s.dir.path().join("condawork");
@@ -67,7 +67,7 @@ fn conda_channel_with_conda_and_micromamba() {
     };
     let (st, out) = upload("hello-pk-1.0-0.conda");
     assert_eq!(st, 201, "{out}");
-    s.cli(&["label", "chan", "first"]).unwrap();
+    s.cli(&["label", "set", "chan", "first"]).unwrap();
     for f in ["hello-pk-1.1-0.tar.bz2", "tool-pk-0.1-0.conda"] {
         answered(201, upload(f));
     }

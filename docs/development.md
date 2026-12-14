@@ -332,7 +332,7 @@ the dependencies, or in `deny.toml` with the reason.
    looks for it) and the setting's examples
    (`crates/server/templates/server.html`,
    `crates/server/src/ops/cli_dl.rs`), and the `--ci-action` example in
-   `docs/operations.md`; deployments set `pkgpod settings --ci-action
+   `docs/operations.md`; deployments set `pkgpod settings set --ci-action
    <owner>/pkgpod@v<version>`.
 8. On the deployment: `pkgpod admin backup` (see
    [operations](operations.md#backups-and-restore)), then install the

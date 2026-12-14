@@ -105,12 +105,12 @@ fn maven_group_keeps_its_proxy_member_s_exclude() {
     let path = "/org/example/public-tool/maven-metadata.xml";
     let (port, log) = stub_upstream_log(vec![(path.into(), meta.to_vec())]);
     let up = format!("upstream=http://127.0.0.1:{port}/ -s exclude=org.example:secret-tool");
-    let spec = format!("mp -f maven -k proxy -s {up} -s visibility=public");
+    let spec = format!("mp --format maven -k proxy -s {up} -s visibility=public");
     repos(
         &s,
         &[
             &spec,
-            "mg -f maven -k group -s members=mp -s visibility=public",
+            "mg --format maven -k group -s members=mp -s visibility=public",
         ],
     );
     for (p, want) in [
@@ -137,9 +137,9 @@ fn group_of_maven_repositories() {
     repos(
         &s,
         &[
-            "m1 -f maven",
-            "m2 -f maven",
-            "mg -f maven -k group -s members=m1,m2",
+            "m1 --format maven",
+            "m2 --format maven",
+            "mg --format maven -k group -s members=m1,m2",
         ],
     );
     let w = token(&s, "w", "m1,m2", true);
@@ -203,10 +203,10 @@ fn maven_proxy_cache() {
         return;
     }
     let up = Server::start();
-    let ut = repo_token(&up, "up -f maven -s visibility=public");
+    let ut = repo_token(&up, "up --format maven -s visibility=public");
     let s = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/up/", up.serve_port);
-    let spec = format!("mp -f maven -k proxy -s {upstream} -s visibility=public");
+    let spec = format!("mp --format maven -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);
     let group = group_id("p");
     let work = s.dir.path().join("mvnwork");
@@ -260,7 +260,7 @@ fn maven_proxy_cache() {
         ("/m/org/x/good/1.0/good-1.0.jar".into(), b"good".to_vec()),
     ]);
     let upstream = format!("upstream=http://127.0.0.1:{port}/m/");
-    let spec = format!("bad -f maven -k proxy -s {upstream} -s visibility=public");
+    let spec = format!("bad --format maven -k proxy -s {upstream} -s visibility=public");
     repo(&s, &spec);
     // The proxy's one 502, naming no upstream (the mismatch is logged).
     let (st, said) = get(&s.url("/bad/org/x/bad/1.0/bad-1.0.jar"), None);
@@ -269,7 +269,7 @@ fn maven_proxy_cache() {
         (502, "bad: its upstream could not be asked\n")
     );
     // Not kept, nor the .sha1 beside it, which the proxy peeked at.
-    let rows = s.json(&["cache", "bad"])["rows"].clone();
+    let rows = s.json(&["cache", "list", "bad"])["rows"].clone();
     assert_eq!(rows, serde_json::json!([]), "{rows}");
     // Without a checksum upstream, as it came; cached: the upstream is
     // not asked again (not even for its .sha1).
@@ -287,7 +287,7 @@ fn maven_deploy_and_depend() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "mvn -f maven");
+    let tok = repo_token(&s, "mvn --format maven");
     let base = s.url("/mvn/");
     let group = group_id("t");
     let work = s.dir.path().join("mvnwork");
@@ -316,7 +316,7 @@ fn maven_deploy_and_depend() {
     };
     let (ok, out) = deploy("1.0.0", "hello");
     assert!(ok, "{out}");
-    s.cli(&["label", "mvn", "first"]).unwrap();
+    s.cli(&["label", "set", "mvn", "first"]).unwrap();
     for _ in 0..2 {
         succeeded(deploy("1.1.0-SNAPSHOT", "hello2"));
     }

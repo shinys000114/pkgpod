@@ -61,28 +61,29 @@ fn last_summary(s: &Server, repo: &str) -> String {
 /// is downloaded still; quarantined, its tarball is refused (403, with
 /// why in a JSON body's error, as npm reads it); available again, it is
 /// back. Search's latest leaves them out too. Each change is audited and listed
-/// by `pkgpod state` (npm makes its packuments per request: no version
+/// by `pkgpod state set` (npm makes its packuments per request: no version
 /// is published for it).
 #[test]
 fn npm_hidden_and_quarantined_versions() {
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    cli_ok(&s, "repo create js --format npm -s visibility=public");
     let w = cli_token(&s, "w --repos js --write");
     npm_publish(&s, &w, "js", "hello", "1.0.0");
     npm_publish(&s, &w, "js", "hello", "2.0.0");
     let tgz = "/js/hello/-/hello-1.0.0.tgz";
     assert_eq!(npm_versions(&s, "js", "hello"), ["1.0.0", "2.0.0"]);
 
-    let out = cli_ok(&s, "state js hello@1.0.0 hidden --reason yanked");
+    let out = cli_ok(&s, "state set js hello@1.0.0 hidden --reason yanked");
     assert!(out.contains("hello 1.0.0: hidden"), "{out}");
     assert_eq!(npm_versions(&s, "js", "hello"), ["2.0.0"]);
     assert_eq!(anon(&s, tgz).status, 200);
     // Set again: nothing changes.
-    let out = cli_ok(&s, "state js hello@1.0.0 hidden --reason yanked");
+    let out = cli_ok(&s, "state set js hello@1.0.0 hidden --reason yanked");
     assert!(out.contains("(already)"), "{out}");
 
     s.cli(&[
         "state",
+        "set",
         "js",
         "hello@1.0.0",
         "quarantined",
@@ -101,7 +102,7 @@ fn npm_hidden_and_quarantined_versions() {
     assert_eq!(r.h("cache-control").as_deref(), Some("no-store"));
     assert_eq!(npm_versions(&s, "js", "hello"), ["2.0.0"]);
     assert_eq!(anon(&s, "/js/hello/-/hello-2.0.0.tgz").status, 200);
-    let listed = s.json(&["state", "js"]);
+    let listed = s.json(&["state", "list", "js"]);
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
     assert_eq!(
         (
@@ -116,10 +117,10 @@ fn npm_hidden_and_quarantined_versions() {
         )
     );
 
-    cli_ok(&s, "state js hello@1.0.0 available");
+    cli_ok(&s, "state set js hello@1.0.0 available");
     assert_eq!(anon(&s, tgz).status, 200);
     assert_eq!(npm_versions(&s, "js", "hello"), ["1.0.0", "2.0.0"]);
-    assert_eq!(s.json(&["state", "js"]), json!([]));
+    assert_eq!(s.json(&["state", "list", "js"]), json!([]));
     assert_eq!(
         audited_rows(&s, "js", "state"),
         [
@@ -139,15 +140,15 @@ fn npm_hidden_and_quarantined_versions() {
             .collect::<Vec<_>>()
     };
     assert_eq!(search(), ["2.0.0"]);
-    cli_ok(&s, "state js hello@2.0.0 hidden");
+    cli_ok(&s, "state set js hello@2.0.0 hidden");
     assert_eq!(search(), ["1.0.0"]);
-    cli_ok(&s, "state js hello@1.0.0 quarantined");
+    cli_ok(&s, "state set js hello@1.0.0 quarantined");
     assert!(search().is_empty());
-    cli_ok(&s, "state js hello@1.0.0 available");
-    cli_ok(&s, "state js hello@2.0.0 available");
+    cli_ok(&s, "state set js hello@1.0.0 available");
+    cli_ok(&s, "state set js hello@2.0.0 available");
 
     // A version the repository never had, and a writer who is no admin.
-    let e = cli_fails(&s, "state js hello@9.9.9 hidden");
+    let e = cli_fails(&s, "state set js hello@9.9.9 hidden");
     assert!(e.contains("no version 9.9.9"), "{e}");
     let r = reqwest::blocking::Client::new()
         .put(format!("{}/api/v1/repos/js/states", s.api))
@@ -159,9 +160,9 @@ fn npm_hidden_and_quarantined_versions() {
     // A mirror withholds nothing of its own.
     cli_ok(
         &s,
-        "repo create mir -f files -k mirror -s source=http://127.0.0.1:9/",
+        "repo create mir --format files -k mirror -s source=http://127.0.0.1:9/",
     );
-    let e = cli_fails(&s, "state mir hello@1.0.0 hidden");
+    let e = cli_fails(&s, "state set mir hello@1.0.0 hidden");
     assert!(e.contains("only hosted repositories and proxies"), "{e}");
 }
 
@@ -172,7 +173,7 @@ fn hidden_versions_leave_pypi_cargo_and_apt_indexes() {
     let s = Server::start();
     // PyPI.
     if have("python3") {
-        repo(&s, "ph -f pypi -s visibility=public");
+        repo(&s, "ph --format pypi -s visibility=public");
         let dir = s.dir.path().join("dists");
         std::fs::create_dir_all(&dir).unwrap();
         for v in ["1.0", "2.0"] {
@@ -198,7 +199,7 @@ fn hidden_versions_leave_pypi_cargo_and_apt_indexes() {
         };
         let (_, before) = files();
         let one = before.iter().find(|f| f.contains("-1.0-")).unwrap().clone();
-        cli_ok(&s, "state ph hello@1.0 hidden");
+        cli_ok(&s, "state set ph hello@1.0 hidden");
         let (html, after) = files();
         assert!(!after.contains(&one), "{after:?}");
         assert_eq!(after.len(), before.len() - 1, "{after:?}");
@@ -207,7 +208,7 @@ fn hidden_versions_leave_pypi_cargo_and_apt_indexes() {
     }
     // Cargo.
     if have("tar") {
-        repo(&s, "crates -f cargo -s visibility=public");
+        repo(&s, "crates --format cargo -s visibility=public");
         let w = cli_token(&s, "cw --repos crates --write");
         let dir = s.dir.path().join("crates");
         for v in ["1.0.0", "1.1.0"] {
@@ -222,7 +223,7 @@ fn hidden_versions_leave_pypi_cargo_and_apt_indexes() {
         }
         let index = || anon(&s, "/crates/index/he/ll/hello_pod").body;
         assert_eq!(index().lines().count(), 2);
-        cli_ok(&s, "state crates hello_pod@1.0.0 hidden");
+        cli_ok(&s, "state set crates hello_pod@1.0.0 hidden");
         let lines = index();
         assert_eq!(lines.lines().count(), 1, "{lines}");
         assert!(lines.contains("\"1.1.0\""), "{lines}");
@@ -257,14 +258,14 @@ fn hidden_versions_leave_pypi_cargo_and_apt_indexes() {
             .and_then(|p| p.lines().find_map(|l| l.strip_prefix("Filename: ")))
             .unwrap()
             .to_string();
-        cli_ok(&s, "state ppa hello@1.0 hidden --reason superseded");
+        cli_ok(&s, "state set ppa hello@1.0 hidden --reason superseded");
         assert_eq!(last_summary(&s, "ppa"), "hide hello 1.0");
         let pk = packages();
         assert!(!pk.contains("Version: 1.0\n"), "{pk}");
         assert!(pk.contains("Version: 2.0\n"), "{pk}");
         assert_eq!(anon(&s, &format!("/ppa/{pool}")).status, 200);
         // Quarantined: its file refused too.
-        cli_ok(&s, "state ppa hello@1.0 quarantined");
+        cli_ok(&s, "state set ppa hello@1.0 quarantined");
         assert_eq!(anon(&s, &format!("/ppa/{pool}")).status, 403);
     }
 }
@@ -280,14 +281,21 @@ fn sha_of(data: &[u8]) -> String {
 #[test]
 fn redacted_file_of_a_hosted_repository() {
     let s = Server::start();
-    cli_ok(&s, "repo create docs -f files -s visibility=public");
+    cli_ok(&s, "repo create docs --format files -s visibility=public");
     s.cli_upload_text("a.txt", "hello key\n", "docs -s path=conf/a.txt");
-    cli_ok(&s, "label docs first");
+    cli_ok(&s, "label set docs first");
     let sha = sha_of(b"hello key\n");
     assert_eq!(anon(&s, "/docs/conf/a.txt").status, 200);
 
     let out = s
-        .cli(&["redact", "docs", "conf/a.txt", "--reason", "holds a key"])
+        .cli(&[
+            "redaction",
+            "create",
+            "docs",
+            "conf/a.txt",
+            "--reason",
+            "holds a key",
+        ])
         .unwrap();
     assert!(out.contains(&format!("redacted sha256:{sha}")), "{out}");
     for p in ["/docs/conf/a.txt", "/docs/@first/conf/a.txt"] {
@@ -299,7 +307,7 @@ fn redacted_file_of_a_hosted_repository() {
         );
         assert_eq!(r.body.trim(), "redacted: holds a key");
     }
-    let listed = s.json(&["redactions", "docs"]);
+    let listed = s.json(&["redaction", "list", "docs"]);
     assert_eq!(listed[0]["sha256"], sha.as_str(), "{listed}");
     assert_eq!(listed[0]["paths"], json!(["conf/a.txt"]), "{listed}");
     assert_eq!(listed[0]["reason"], "holds a key");
@@ -323,12 +331,12 @@ fn redacted_file_of_a_hosted_repository() {
     );
     // A file the repository never held is not redacted in it.
     let other = format!("sha256:{}", sha_of(b"acme"));
-    let e = cli_fails(&s, &format!("redact docs {other}"));
+    let e = cli_fails(&s, &format!("redaction create docs {other}"));
     assert!(e.contains("holds no file"), "{e}");
 
-    cli_ok(&s, "unredact docs conf/a.txt");
+    cli_ok(&s, "redaction delete docs conf/a.txt");
     assert_eq!(anon(&s, "/docs/conf/a.txt").status, 200);
-    assert_eq!(s.json(&["redactions", "docs"]), json!([]));
+    assert_eq!(s.json(&["redaction", "list", "docs"]), json!([]));
     assert_eq!(
         audited_rows(&s, "docs", "unredact"),
         [format!("sha256:{sha}")]
@@ -350,7 +358,7 @@ fn redacted_wheel_takes_its_metadata() {
         return;
     }
     let s = Server::start();
-    repo(&s, "ph -f pypi -s visibility=public");
+    repo(&s, "ph --format pypi -s visibility=public");
     let dir = s.dir.path().join("dists");
     std::fs::create_dir_all(&dir).unwrap();
     let w = make_dist(&dir, "hello", "1.0", "wheel", "", 0);
@@ -361,7 +369,7 @@ fn redacted_wheel_takes_its_metadata() {
     assert_eq!(anon(&s, &meta).status, 200);
 
     let out = s
-        .cli(&["redact", "ph", &at, "--reason", "holds a key"])
+        .cli(&["redaction", "create", "ph", &at, "--reason", "holds a key"])
         .unwrap();
     assert!(out.contains(&format!("with it ({at}.metadata)")), "{out}");
     for p in [&whl, &meta] {
@@ -372,15 +380,15 @@ fn redacted_wheel_takes_its_metadata() {
             Some("redacted: holds a key")
         );
     }
-    let listed = s.json(&["redactions", "ph"]);
+    let listed = s.json(&["redaction", "list", "ph"]);
     assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
     assert_eq!(audited_rows(&s, "ph", "redact").len(), 2);
 
-    cli_ok(&s, &format!("unredact ph {at}"));
+    cli_ok(&s, &format!("redaction delete ph {at}"));
     for p in [&whl, &meta] {
         assert_eq!(anon(&s, p).status, 200, "{p}");
     }
-    assert_eq!(s.json(&["redactions", "ph"]), json!([]));
+    assert_eq!(s.json(&["redaction", "list", "ph"]), json!([]));
     assert_eq!(audited_rows(&s, "ph", "unredact").len(), 2);
 }
 
@@ -406,25 +414,25 @@ fn redacted_and_quarantined_on_a_proxy() {
     cli_ok(
         &s,
         &format!(
-            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+            "repo create fp --format files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
         ),
     );
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
-    cli_ok(&s, "redact fp a.txt --reason leaked");
+    cli_ok(&s, "redaction create fp a.txt --reason leaked");
     let r = anon(&s, "/fp/a.txt");
     assert_eq!(r.status, 410, "{}", r.body);
     assert_eq!(r.h("x-pkgpod-why").as_deref(), Some("redacted: leaked"));
-    cli_ok(&s, "unredact fp a.txt");
+    cli_ok(&s, "redaction delete fp a.txt");
     assert_eq!(anon(&s, "/fp/a.txt").status, 200);
 
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
         ),
     );
-    cli_ok(&s, "state np hello@1.0.0 quarantined --reason bad");
-    assert_eq!(s.json(&["state", "np"])[0]["name"], "hello");
+    cli_ok(&s, "state set np hello@1.0.0 quarantined --reason bad");
+    assert_eq!(s.json(&["state", "list", "np"])[0]["name"], "hello");
     let before = asked.lock().unwrap().len();
     let r = anon(&s, "/np/hello/-/hello-1.0.0.tgz");
     assert_eq!(r.status, 403, "{}", r.body);
@@ -445,7 +453,7 @@ fn redacted_and_quarantined_on_a_proxy() {
 #[test]
 fn oci_redacted_and_quarantined() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
+    s.mkrepo("img --format oci -s visibility=public");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let (_, d1, l1) = reg.push_image("img/app", "1.0.0", b"hello layer");
@@ -472,13 +480,13 @@ fn oci_redacted_and_quarantined() {
     let ask = |r: &Reg, p: &str| seen(r.req(Method::GET, p).send().unwrap());
     let blob = format!("/v2/img/app/blobs/{l1}");
     assert_eq!(ask(&anon_reg, &blob).status, 200);
-    cli_ok(&s, &format!("redact img {l1} --reason leaked"));
+    cli_ok(&s, &format!("redaction create img {l1} --reason leaked"));
     let r = ask(&anon_reg, &blob);
     assert_eq!(r.status, 410, "{}", r.body);
-    cli_ok(&s, &format!("unredact img {l1}"));
+    cli_ok(&s, &format!("redaction delete img {l1}"));
     assert_eq!(ask(&anon_reg, &blob).status, 200);
 
-    cli_ok(&s, "state img app@1.0.0 quarantined --reason bad");
+    cli_ok(&s, "state set img app@1.0.0 quarantined --reason bad");
     for p in [
         "/v2/img/app/manifests/1.0.0".to_string(),
         format!("/v2/img/app/manifests/{d1}"),
@@ -486,17 +494,17 @@ fn oci_redacted_and_quarantined() {
         let r = ask(&anon_reg, &p);
         assert_eq!(r.status, 403, "{p}: {}", r.body);
     }
-    cli_ok(&s, "state img app@1.0.0 available");
+    cli_ok(&s, "state set img app@1.0.0 available");
     assert_eq!(ask(&anon_reg, "/v2/img/app/manifests/1.0.0").status, 200);
-    cli_ok(&s, &format!("redact img {d1}"));
+    cli_ok(&s, &format!("redaction create img {d1}"));
     assert_eq!(ask(&anon_reg, "/v2/img/app/manifests/1.0.0").status, 410);
-    cli_ok(&s, &format!("unredact img {d1}"));
+    cli_ok(&s, &format!("redaction delete img {d1}"));
 
     // A proxy of it.
     let p = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/img", s.serve_port);
     p.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
     let preg = Reg::of(&p, None);
     let pblob = format!("/v2/op/app/blobs/{l1}");
@@ -504,17 +512,20 @@ fn oci_redacted_and_quarantined() {
     assert_eq!(ask(&preg, &pblob).status, 200);
     // Kept once its client had it whole: redacted by its path then.
     crate::oci::cached_all(&p, "op", &[&format!("app/blobs/{l1}")]);
-    cli_ok(&p, &format!("redact op app/blobs/{l1} --reason leaked"));
+    cli_ok(
+        &p,
+        &format!("redaction create op app/blobs/{l1} --reason leaked"),
+    );
     let r = ask(&preg, &pblob);
     assert_eq!(r.status, 410, "{}", r.body);
-    cli_ok(&p, "redact op app/manifests/1.0.0");
+    cli_ok(&p, "redaction create op app/manifests/1.0.0");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 410);
     assert_eq!(
         ask(&preg, &format!("/v2/op/app/manifests/{d1}")).status,
         410
     );
-    cli_ok(&p, &format!("unredact op {d1}"));
-    cli_ok(&p, "state op app@1.0.0 quarantined");
+    cli_ok(&p, &format!("redaction delete op {d1}"));
+    cli_ok(&p, "state set op app@1.0.0 quarantined");
     assert_eq!(ask(&preg, "/v2/op/app/manifests/1.0.0").status, 403);
     // Asked for by its digest: refused as its tag is.
     let r = ask(&preg, &format!("/v2/op/app/manifests/{d1}"));
@@ -525,7 +536,7 @@ fn oci_redacted_and_quarantined() {
     assert_eq!(ask(&preg, "/v2/op/app/manifests/multi").status, 200);
     let one = format!("/v2/op/app/manifests/{}", platforms[0].0);
     assert_eq!(ask(&preg, &one).status, 200);
-    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    cli_ok(&p, "state set op app@multi quarantined --reason broken");
     for (d, _) in &platforms {
         let r = ask(&preg, &format!("/v2/op/app/manifests/{d}"));
         assert_eq!(r.status, 403, "{d}: {}", r.body);
@@ -535,7 +546,7 @@ fn oci_redacted_and_quarantined() {
             r.body
         );
     }
-    cli_ok(&p, "state op app@1.0.0 available");
+    cli_ok(&p, "state set op app@1.0.0 available");
     assert_eq!(
         ask(&preg, &format!("/v2/op/app/manifests/{d1}")).status,
         200
@@ -549,7 +560,7 @@ fn oci_redacted_and_quarantined() {
 #[test]
 fn oci_layer_only_an_older_version_names_is_redacted() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s scan_secrets=false");
+    s.mkrepo("img --format oci -s visibility=public -s scan_secrets=false");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let dir = s.dir.path().join("leaky");
@@ -566,19 +577,21 @@ fn oci_layer_only_an_older_version_names_is_redacted() {
     reg.push_image("img/app", "1.0", b"hello clean layer");
     cli_ok(&s, "op img prune -y");
     let out = s.pkgpod("repo scan img --wait");
-    let redact = format!("pkgpod redact img {l} --reason ");
+    let redact = format!("pkgpod redaction create img {l} --reason ");
     let cmd = out.lines().find(|x| x.contains(&redact));
     assert!(cmd.is_some(), "{out}");
-    let out = s.cli(&["redact", "img", &l, "--reason", "leaked"]).unwrap();
+    let out = s
+        .cli(&["redaction", "create", "img", &l, "--reason", "leaked"])
+        .unwrap();
     assert!(out.contains(&format!("redacted {l}")), "{out}");
-    let listed = s.json(&["redactions", "img"]);
+    let listed = s.json(&["redaction", "list", "img"]);
     assert_eq!(
         listed[0]["sha256"],
         l.trim_start_matches("sha256:"),
         "{listed}"
     );
     let stray = reg.blob("img/app", b"hello stray blob");
-    let e = cli_fails(&s, &format!("redact img {stray}"));
+    let e = cli_fails(&s, &format!("redaction create img {stray}"));
     assert!(e.contains("img holds no file of sha256"), "{e}");
 }
 
@@ -592,8 +605,8 @@ fn oci_layer_only_an_older_version_names_is_redacted() {
 #[test]
 fn oci_quarantined_image_by_digest() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public");
-    s.mkrepo("dst -f oci");
+    s.mkrepo("img --format oci -s visibility=public");
+    s.mkrepo("dst --format oci");
     let w = s.mktoken("w --repos img --write");
     let other = s.mktoken("o --repos dst --write");
     let reg = Reg::of(&s, Some(&w));
@@ -627,7 +640,7 @@ fn oci_quarantined_image_by_digest() {
     let fixed = image_manifest(&cfg, &[(&ls, shared.len())], None);
     assert_eq!(reg.manifest("img/app", "1.1", OCI_M, &fixed).0, 201);
 
-    cli_ok(&s, "state img app@multi quarantined --reason broken");
+    cli_ok(&s, "state set img app@multi quarantined --reason broken");
     let (amd, arm) = (&platforms[0].0, &platforms[1].0);
     let refused = [
         format!("/v2/img/app/manifests/{amd}"),
@@ -667,7 +680,7 @@ fn oci_quarantined_image_by_digest() {
     };
     assert_eq!(mount(&layers[0]), 202);
     assert_eq!(mount(&ls), 201);
-    cli_ok(&s, "state img app@multi available");
+    cli_ok(&s, "state set img app@multi available");
     for p in &refused {
         assert_eq!(ask(&anon_reg, Method::GET, p).status, 200, "{p}");
     }
@@ -676,7 +689,7 @@ fn oci_quarantined_image_by_digest() {
     let p = Server::start();
     let upstream = format!("upstream=http://127.0.0.1:{}/img", s.serve_port);
     p.mkrepo(&format!(
-        "op -f oci -k proxy -s {upstream} -s visibility=public"
+        "op --format oci -k proxy -s {upstream} -s visibility=public"
     ));
     let preg = Reg::of(&p, None);
     for path in [
@@ -686,7 +699,7 @@ fn oci_quarantined_image_by_digest() {
     ] {
         assert_eq!(ask(&preg, Method::GET, &path).status, 200, "{path}");
     }
-    cli_ok(&p, "state op app@multi quarantined --reason broken");
+    cli_ok(&p, "state set op app@multi quarantined --reason broken");
     for path in [
         format!("/v2/op/app/manifests/{amd}"),
         // Listed by the index it kept, itself never fetched.
@@ -711,7 +724,7 @@ fn oci_quarantined_image_by_digest() {
     ] {
         assert_eq!(ask(&preg, Method::GET, &path).status, 200, "{path}");
     }
-    cli_ok(&p, "state op app@multi available");
+    cli_ok(&p, "state set op app@multi available");
     let path = format!("/v2/op/app/blobs/{}", layers[0]);
     assert_eq!(ask(&preg, Method::GET, &path).status, 200);
 }
@@ -728,8 +741,8 @@ fn oci_quarantined_image_by_digest() {
 #[test]
 fn oci_held_image_blobs_and_referrers() {
     let s = Server::start();
-    s.mkrepo("src -f oci -s visibility=public");
-    s.mkrepo("dst -f oci");
+    s.mkrepo("src --format oci -s visibility=public");
+    s.mkrepo("dst --format oci");
     let w = s.mktoken("w --repos src --write");
     let other = s.mktoken("o --repos dst --write");
     let reg = Reg::of(&s, Some(&w));
@@ -788,9 +801,9 @@ fn oci_held_image_blobs_and_referrers() {
     assert_eq!(mount(&cfg), 202);
     assert_eq!(mount(&sl), 201);
     // Nor one redacted there.
-    cli_ok(&s, &format!("redact src {gone}"));
+    cli_ok(&s, &format!("redaction create src {gone}"));
     assert_eq!(mount(&gone), 202);
-    cli_ok(&s, &format!("unredact src {gone}"));
+    cli_ok(&s, &format!("redaction delete src {gone}"));
     assert_eq!(mount(&gone), 201);
 
     // A referrer pushed by digest, then kept by a held index: listed to
@@ -831,7 +844,7 @@ fn oci_held_image_blobs_and_referrers() {
 #[test]
 fn oci_held_referrer_is_listed_to_writers() {
     let s = Server::start();
-    s.mkrepo("src -f oci -s visibility=public");
+    s.mkrepo("src --format oci -s visibility=public");
     let w = s.mktoken("w --repos src --write");
     let r = s.mktoken("r --repos src");
     let reg = Reg::of(&s, Some(&w));
@@ -911,7 +924,7 @@ fn reject_all(s: &Server, repo: &str) {
 #[test]
 fn oci_rejected_image_is_not_here_by_its_digests() {
     let s = Server::start();
-    s.mkrepo("src -f oci -s visibility=public");
+    s.mkrepo("src --format oci -s visibility=public");
     let w = s.mktoken("w --repos src --write");
     let reg = Reg::of(&s, Some(&w));
     let anon_reg = Reg::of(&s, None);
@@ -996,7 +1009,7 @@ fn oci_rejected_image_is_not_here_by_its_digests() {
 #[test]
 fn oci_rejected_push_lists_no_referrers() {
     let s = Server::start();
-    s.mkrepo("src -f oci -s visibility=public");
+    s.mkrepo("src --format oci -s visibility=public");
     let w = s.mktoken("w --repos src --write");
     let reg = Reg::of(&s, Some(&w));
     let anon_reg = Reg::of(&s, None);
@@ -1073,7 +1086,7 @@ fn oci_rejected_push_lists_no_referrers() {
 #[test]
 fn oci_rejected_image_stays_refused_across_a_dump() {
     let mut s = Server::start();
-    s.mkrepo("src -f oci -s visibility=public");
+    s.mkrepo("src --format oci -s visibility=public");
     let w = s.mktoken("w --repos src --write");
     let reg = Reg::of(&s, Some(&w));
     let shared = b"shared layer";
@@ -1175,7 +1188,7 @@ fn npm_proxy_cooldown() {
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=7 -s cooldown_exempt=acm*"
         ),
     );
@@ -1195,7 +1208,7 @@ fn npm_proxy_cooldown() {
     assert_eq!(npm_versions(&s, "np", "acme"), ["1.0.0", "2.0.0"]);
     assert_eq!(anon(&s, "/np/acme/-/acme-2.0.0.tgz").status, 200);
     // Hidden on the proxy.
-    cli_ok(&s, "state np acme@1.0.0 hidden");
+    cli_ok(&s, "state set np acme@1.0.0 hidden");
     assert_eq!(npm_versions(&s, "np", "acme"), ["2.0.0"]);
     assert_eq!(anon(&s, "/np/acme/-/acme-1.0.0.tgz").status, 200);
 
@@ -1233,7 +1246,7 @@ fn go_proxy_cooldown_and_versions_with_capitals() {
     cli_ok(
         &s,
         &format!(
-            "repo create gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create gp --format go -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=7"
         ),
     );
@@ -1256,7 +1269,7 @@ fn go_proxy_cooldown_and_versions_with_capitals() {
     // upstream not asked; available again, it is as old as the list.
     cli_ok(
         &s,
-        &format!("state gp {m}@v1.0.0-RC1 quarantined --reason bad"),
+        &format!("state set gp {m}@v1.0.0-RC1 quarantined --reason bad"),
     );
     let rc = format!("/gp/{m}/@v/v1.0.0-!r!c1.zip");
     let r = anon(&s, &rc);
@@ -1272,7 +1285,7 @@ fn go_proxy_cooldown_and_versions_with_capitals() {
             .iter()
             .any(|p| p.contains("%21r%21c1.zip"))
     );
-    cli_ok(&s, &format!("state gp {m}@v1.0.0-RC1 available"));
+    cli_ok(&s, &format!("state set gp {m}@v1.0.0-RC1 available"));
     let r = anon(&s, &rc);
     assert_eq!((r.status, r.body.as_str()), (200, "zip v1.0.0-RC1"));
 }
@@ -1312,7 +1325,7 @@ fn go_proxy_cooldown_sees_modules_of_pseudo_versions_only() {
     cli_ok(
         &s,
         &format!(
-            "repo create gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create gp --format go -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=7"
         ),
     );
@@ -1351,16 +1364,16 @@ fn go_proxy_cooldown_sees_modules_of_pseudo_versions_only() {
     assert_eq!(r.status, 200, "{}", r.body);
 
     // Seen upstream first: claimed before it is published here.
-    let w = crate::formats::repo_token(&s, "own -f go");
+    let w = crate::formats::repo_token(&s, "own --format go");
     let src = s.dir.path().join("src");
     let zip = crate::go::go_module_zip(&src, tip, "v1.0.0", "ours");
     let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip.clone());
     assert_ne!(st, 201, "{body}");
     assert!(
-        body.contains(&format!("pkgpod names claim own {tip}")),
+        body.contains(&format!("pkgpod name claim own {tip}")),
         "{body}"
     );
-    cli_ok(&s, &format!("names claim own {tip}"));
+    cli_ok(&s, &format!("name claim own {tip}"));
     let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip);
     assert_eq!(st, 201, "{body}");
 
@@ -1369,18 +1382,18 @@ fn go_proxy_cooldown_sees_modules_of_pseudo_versions_only() {
     cli_ok(
         &s,
         &format!(
-            "repo create gn -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create gn --format go -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public"
         ),
     );
-    let w = crate::formats::repo_token(&s, "mine -f go");
+    let w = crate::formats::repo_token(&s, "mine --format go");
     let zip = crate::go::go_module_zip(&src, free, "v1.0.0", "ours");
     let r = anon(&s, &format!("/gn/{free}/@latest"));
     assert_eq!(r.status, 200, "{}", r.body);
     let (st, body) = crate::formats::put_as(&s, "/mine/upload", &w, zip);
     assert_ne!(st, 201, "{body}");
     assert!(
-        body.contains(&format!("pkgpod names claim mine {free}")),
+        body.contains(&format!("pkgpod name claim mine {free}")),
         "{body}"
     );
 }
@@ -1405,7 +1418,7 @@ fn go_proxy_sees_a_module_by_its_pinned_files() {
     cli_ok(
         &s,
         &format!(
-            "repo create gn -f go -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create gn --format go -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public"
         ),
     );
@@ -1422,16 +1435,16 @@ fn go_proxy_sees_a_module_by_its_pinned_files() {
         "{sent:?}"
     );
 
-    let w = crate::formats::repo_token(&s, "own -f go");
+    let w = crate::formats::repo_token(&s, "own --format go");
     let src = s.dir.path().join("src");
     let zip = crate::go::go_module_zip(&src, m, "v1.0.0", "ours");
     let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip.clone());
     assert_ne!(st, 201, "{body}");
     assert!(
-        body.contains(&format!("pkgpod names claim own {m}")),
+        body.contains(&format!("pkgpod name claim own {m}")),
         "{body}"
     );
-    cli_ok(&s, &format!("names claim own {m}"));
+    cli_ok(&s, &format!("name claim own {m}"));
     let (st, body) = crate::formats::put_as(&s, "/own/upload", &w, zip);
     assert_eq!(st, 201, "{body}");
 }
@@ -1449,12 +1462,15 @@ fn maven_proxy_sees_an_artifact_by_its_pinned_jar() {
     cli_ok(
         &s,
         &format!(
-            "repo create mp -f maven -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create mp --format maven -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public"
         ),
     );
-    let w = crate::formats::repo_token(&s, "mh -f maven");
-    cli_ok(&s, "repo create mg -f maven -k group -s members=mh,mp");
+    let w = crate::formats::repo_token(&s, "mh --format maven");
+    cli_ok(
+        &s,
+        "repo create mg --format maven -k group -s members=mh,mp",
+    );
     for _ in 0..2 {
         let r = anon(&s, &format!("/mp/{jar}"));
         assert_eq!((r.status, r.body.as_str()), (200, "pinned jar"));
@@ -1471,10 +1487,10 @@ fn maven_proxy_sees_an_artifact_by_its_pinned_jar() {
     let (st, body) = crate::formats::put_as(&s, &at, &w, pom);
     assert_ne!(st, 201, "{body}");
     assert!(
-        body.contains("pkgpod names claim mh org.acme:pinned"),
+        body.contains("pkgpod name claim mh org.acme:pinned"),
         "{body}"
     );
-    cli_ok(&s, "names claim mh org.acme:pinned");
+    cli_ok(&s, "name claim mh org.acme:pinned");
     let (st, body) = crate::formats::put_as(&s, &at, &w, pom);
     assert_eq!(st, 201, "{body}");
 }
@@ -1485,7 +1501,7 @@ fn maven_proxy_sees_an_artifact_by_its_pinned_jar() {
 #[test]
 fn oci_proxy_sees_an_image_pulled_by_its_digest() {
     let up = Server::start();
-    up.mkrepo("hub -f oci -s visibility=public");
+    up.mkrepo("hub --format oci -s visibility=public");
     let uw = up.mktoken("w --repos hub --write");
     let ureg = Reg::of(&up, Some(&uw));
     let cfg = ureg.blob("hub/library/pinned", b"{}");
@@ -1495,10 +1511,10 @@ fn oci_proxy_sees_an_image_pulled_by_its_digest() {
     assert_eq!(ureg.manifest("hub/library/pinned", "1.0", OCI_M, &m).0, 201);
     let s = Server::start();
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
+        "op --format oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
         up.serve_port
     ));
-    s.mkrepo("mine -f oci");
+    s.mkrepo("mine --format oci");
     let w = s.mktoken("w --repos mine --write");
     let anon_reg = Reg::of(&s, None);
     let pinned = format!("/v2/op/library/pinned/manifests/{digest}");
@@ -1510,10 +1526,10 @@ fn oci_proxy_sees_an_image_pulled_by_its_digest() {
     let (st, body) = reg.manifest("mine/library/pinned", "x", OCI_M, &m);
     assert_eq!(st, 409, "{body}");
     assert!(
-        body.contains("pkgpod names claim mine library/pinned"),
+        body.contains("pkgpod name claim mine library/pinned"),
         "{body}"
     );
-    cli_ok(&s, "names claim mine library/pinned");
+    cli_ok(&s, "name claim mine library/pinned");
     assert_eq!(reg.manifest("mine/library/pinned", "x", OCI_M, &m).0, 201);
 }
 
@@ -1541,7 +1557,7 @@ fn pypi_proxy_cooldown_holds_a_file_added_to_an_old_release() {
     cli_ok(
         &s,
         &format!(
-            "repo create pp -f pypi -k proxy -s upstream=http://127.0.0.1:{port}/simple/ \
+            "repo create pp --format pypi -k proxy -s upstream=http://127.0.0.1:{port}/simple/ \
              -s visibility=public -s cooldown_days=7"
         ),
     );
@@ -1596,7 +1612,7 @@ fn proxy_cooldown_that_cannot_be_read_serves_nothing() {
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=7"
         ),
     );
@@ -1655,13 +1671,13 @@ fn names_published_here_and_claimed() {
         files
     });
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     let w = cli_token(&s, "w --repos js --write");
     npm_publish(&s, &w, "js", "hello", "1.0.0");
     let up = format!("upstream=http://127.0.0.1:{port}/");
     cli_ok(
         &s,
-        &format!("repo create np -f npm -k proxy -s {up} -s visibility=public"),
+        &format!("repo create np --format npm -k proxy -s {up} -s visibility=public"),
     );
     let r = anon(&s, "/np/hello");
     assert_eq!(r.status, 404, "{}", r.body);
@@ -1677,7 +1693,7 @@ fn names_published_here_and_claimed() {
     assert_eq!(
         r.h("x-pkgpod-why").as_deref(),
         Some(
-            "published here by js (once no version js keeps has it: pkgpod names release js hello)"
+            "published here by js (once no version js keeps has it: pkgpod name release js hello)"
         )
     );
     assert!(!asked.lock().unwrap().iter().any(|p| p == "/hello"));
@@ -1707,8 +1723,8 @@ fn names_published_here_and_claimed() {
     // npm answers a publish it refuses 403.
     let (st, body) = put();
     assert_eq!(st, 403, "{body}");
-    assert!(body.contains("pkgpod names claim js acme"), "{body}");
-    let out = cli_ok(&s, "names claim js acme");
+    assert!(body.contains("pkgpod name claim js acme"), "{body}");
+    let out = cli_ok(&s, "name claim js acme");
     assert!(out.contains("acme claimed for js"), "{out}");
     assert_eq!(audited_rows(&s, "js", "name claim"), ["acme"]);
     assert_eq!(put().0, 201);
@@ -1716,20 +1732,20 @@ fn names_published_here_and_claimed() {
     assert_eq!(anon(&s, "/np/acme").status, 404);
     // Released once no version of it is left, kept ones too (until
     // retention lets them go): fetched again.
-    let e = cli_fails(&s, "names release js hello");
+    let e = cli_fails(&s, "name release js hello");
     assert!(e.contains("js still has hello 1.0.0"), "{e}");
     cli_ok(&s, "rm js hello -y");
-    let e = cli_fails(&s, "names release js hello");
+    let e = cli_fails(&s, "name release js hello");
     let kept =
         "js still has hello 1.0.0 in version 3: a name is released once no version kept has it";
     assert!(e.contains(kept), "{e}");
     cli_ok(&s, "repo set js -s keep_versions=0 -s keep_days=0 -y");
     cli_ok(&s, "gc");
-    let out = cli_ok(&s, "names release js hello");
+    let out = cli_ok(&s, "name release js hello");
     assert!(out.contains("hello released by js"), "{out}");
     assert_eq!(audited_rows(&s, "js", "name release"), ["hello"]);
     assert_eq!(anon(&s, "/np/hello").status, 200);
-    let e = cli_fails(&s, "names release js hello");
+    let e = cli_fails(&s, "name release js hello");
     assert!(e.contains("js holds no name hello"), "{e}");
     // A repository that protects no names leaves them to its proxies.
     cli_ok(&s, "repo set js -s protect_names=false");
@@ -1742,15 +1758,15 @@ fn names_published_here_and_claimed() {
 #[test]
 fn oci_names_a_proxy_saw_first() {
     let up = Server::start();
-    up.mkrepo("hub -f oci -s visibility=public");
+    up.mkrepo("hub --format oci -s visibility=public");
     let uw = up.mktoken("w --repos hub --write");
     Reg::of(&up, Some(&uw)).push_image("hub/library/hello", "1.0", b"hello upstream");
     let s = Server::start();
     s.mkrepo(&format!(
-        "op -f oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
+        "op --format oci -k proxy -s upstream=http://127.0.0.1:{}/hub -s visibility=public",
         up.serve_port
     ));
-    s.mkrepo("mine -f oci");
+    s.mkrepo("mine --format oci");
     let w = s.mktoken("w --repos mine --write");
     let anon_reg = Reg::of(&s, None);
     let tag = "/v2/op/library/hello/manifests/1.0";
@@ -1762,10 +1778,10 @@ fn oci_names_a_proxy_saw_first() {
     let (st, body) = reg.manifest("mine/library/hello", "x", OCI_M, &m);
     assert_eq!(st, 409, "{body}");
     assert!(
-        body.contains("pkgpod names claim mine library/hello"),
+        body.contains("pkgpod name claim mine library/hello"),
         "{body}"
     );
-    cli_ok(&s, "names claim mine library/hello");
+    cli_ok(&s, "name claim mine library/hello");
     assert_eq!(reg.manifest("mine/library/hello", "x", OCI_M, &m).0, 201);
     assert_eq!(anon_reg.status(Method::GET, tag), 404);
 }
@@ -1776,7 +1792,7 @@ fn oci_names_a_proxy_saw_first() {
 #[test]
 fn files_replace_by_default_for_writers() {
     let s = Server::start();
-    cli_ok(&s, "repo create docs -f files -s visibility=public");
+    cli_ok(&s, "repo create docs --format files -s visibility=public");
     let w = cli_token(&s, "w --repos docs --write");
     let put = |path: &str, body: &str| {
         let r = reqwest::blocking::Client::new()
@@ -1831,28 +1847,28 @@ fn withheld_through_a_group() {
         ]
     });
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    cli_ok(&s, "repo create js --format npm -s visibility=public");
     let w = cli_token(&s, "w --repos js --write");
     npm_publish(&s, &w, "js", "hello", "1.0.0");
     npm_publish(&s, &w, "js", "hello", "2.0.0");
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=2"
         ),
     );
     cli_ok(
         &s,
-        "repo create g -f npm -k group -s members=js,np -s visibility=public",
+        "repo create g --format npm -k group -s members=js,np -s visibility=public",
     );
-    cli_ok(&s, "state js hello@1.0.0 hidden");
+    cli_ok(&s, "state set js hello@1.0.0 hidden");
     assert_eq!(npm_versions(&s, "g", "hello"), ["2.0.0"]);
-    cli_ok(&s, "state js hello@2.0.0 quarantined");
+    cli_ok(&s, "state set js hello@2.0.0 quarantined");
     assert_eq!(anon(&s, "/g/hello/-/hello-2.0.0.tgz").status, 403);
     assert_eq!(anon(&s, "/g/hello/-/hello-1.0.0.tgz").status, 200);
     let sha = sha_of(b"hello 1.0.0");
-    cli_ok(&s, &format!("redact js sha256:{sha}"));
+    cli_ok(&s, &format!("redaction create js sha256:{sha}"));
     assert_eq!(anon(&s, "/g/hello/-/hello-1.0.0.tgz").status, 410);
 
     assert_eq!(npm_versions(&s, "g", "remote"), ["1.0.0"]);
@@ -1866,7 +1882,7 @@ fn withheld_through_a_group() {
 #[test]
 fn oci_immutable_tags() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s immutable_tags=v*");
+    s.mkrepo("img --format oci -s visibility=public -s immutable_tags=v*");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let (m1, _, _) = reg.push_image("img/app", "v1", b"hello layer");
@@ -1940,7 +1956,7 @@ fn state_set_stays_when_its_republish_fails() {
     }
     let packages = || anon(&s, "/ppa/dists/noble/main/binary-all/Packages").body;
     no_versions(&s);
-    let v = s.json(&["state", "ppa", "hello@1.0", "hidden"]);
+    let v = s.json(&["state", "set", "ppa", "hello@1.0", "hidden"]);
     let said = (&v["changed"], &v["published"]);
     assert_eq!(said, (&json!(true), &Value::Null), "{v}");
     let failed = v["republish_failed"].as_str().unwrap_or("");
@@ -1948,7 +1964,7 @@ fn state_set_stays_when_its_republish_fails() {
     assert!(failed.starts_with(first), "{v}");
     assert!(failed.ends_with("(pkgpod repo republish ppa)"), "{v}");
     assert!(!failed.contains(NO_VERSIONS), "{v}");
-    let listed = s.json(&["state", "ppa"]);
+    let listed = s.json(&["state", "list", "ppa"]);
     assert_eq!(listed[0]["state"], "hidden", "{listed}");
     assert!(packages().contains("Version: 1.0\n"));
     versions_again(&s);
@@ -1996,18 +2012,18 @@ fn state_available_says_when_opening_its_cooldown_fails() {
     cli_ok(
         &s,
         &format!(
-            "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
+            "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:{port}/ \
              -s visibility=public -s cooldown_days=30"
         ),
     );
     assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
-    cli_ok(&s, "state np hello@2.0.0 hidden");
+    cli_ok(&s, "state set np hello@2.0.0 hidden");
     sql(
         &s,
         "CREATE TRIGGER no_open BEFORE UPDATE ON first_seen
          BEGIN SELECT RAISE(ABORT, 'the disk at /srv/data is on fire'); END",
     );
-    let v = s.json(&["state", "np", "hello@2.0.0", "available"]);
+    let v = s.json(&["state", "set", "np", "hello@2.0.0", "available"]);
     let said = (&v["state"], &v["changed"], &v["opened_early"]);
     assert_eq!(
         said,
@@ -2019,7 +2035,7 @@ fn state_available_says_when_opening_its_cooldown_fails() {
     assert!(failed.starts_with(first), "{v}");
     assert!(failed.ends_with("): make it available again"), "{v}");
     assert!(!failed.contains("/srv/data"), "{v}");
-    assert_eq!(s.json(&["state", "np"]), json!([]));
+    assert_eq!(s.json(&["state", "list", "np"]), json!([]));
     let rows = audited_rows(&s, "np", "state");
     assert!(
         rows.iter().any(|r| r == "hello 2.0.0 available"),
@@ -2027,7 +2043,7 @@ fn state_available_says_when_opening_its_cooldown_fails() {
     );
     assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0"]);
     sql(&s, "DROP TRIGGER no_open");
-    let out = cli_ok(&s, "state np hello@2.0.0 available");
+    let out = cli_ok(&s, "state set np hello@2.0.0 available");
     assert!(out.contains("(opened before its cooldown ended)"), "{out}");
     assert_eq!(npm_versions(&s, "np", "hello"), ["1.0.0", "2.0.0"]);
 }
@@ -2044,7 +2060,7 @@ fn promote_refuses_what_its_source_does_not_serve() {
     }
     let s = Server::start();
     for r in ["testing", "stable"] {
-        s.mkrepo(&format!("{r} -f deb -s sign=false"));
+        s.mkrepo(&format!("{r} --format deb -s sign=false"));
         let dist = ["op", r, "dist-set", "name=noble", "components=main"];
         s.cli(&[&dist[..], &["architectures=amd64", "-y"]].concat())
             .unwrap();
@@ -2062,11 +2078,11 @@ fn promote_refuses_what_its_source_does_not_serve() {
     up("testing", "libfoo", "1.0", "");
     up("testing", "libfoo", "2.0", "");
     let sha = pkgpod_deb::hash::hash_bytes(&std::fs::read(&hello).unwrap()).sha256;
-    let redact = ["redact", "testing", &format!("sha256:{sha}")];
+    let redact = ["redaction", "create", "testing", &format!("sha256:{sha}")];
     s.cli(&[&redact[..], &["--reason", "holds a key"]].concat())
         .unwrap();
     for pv in ["tool@1.0", "libfoo@2.0"] {
-        cli_ok(&s, &format!("state testing {pv} quarantined"));
+        cli_ok(&s, &format!("state set testing {pv} quarantined"));
     }
     let at = |p: &str| format!("dists/noble/main/{p}_amd64.deb");
     let (h, t) = (at("hello_1.0"), at("tool_1.0"));
@@ -2083,7 +2099,7 @@ fn promote_refuses_what_its_source_does_not_serve() {
 
     // A hotfix with its dependencies: libfoo 1.0, not 2.0.
     up("stable", "base", "1.0", "");
-    cli_ok(&s, "label stable prod");
+    cli_ok(&s, "label set stable prod");
     let out = cli_ok(
         &s,
         &format!(
@@ -2105,14 +2121,14 @@ fn promote_refuses_what_its_source_does_not_serve() {
 #[test]
 fn names_an_upload_publishes_a_promoted_name() {
     let s = Server::start();
-    cli_ok(&s, "repo create dev -f npm -s protect_names=false");
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create dev --format npm -s protect_names=false");
+    cli_ok(&s, "repo create js --format npm");
     let w = cli_token(&s, "w --repos dev,js --write");
     npm_publish(&s, &w, "dev", "hello", "1.0.0");
     cli_ok(&s, "promote dev js hello -y");
     cli_ok(
         &s,
-        "repo create np -f npm -k proxy -s upstream=http://127.0.0.1:9/ -s visibility=public",
+        "repo create np --format npm -k proxy -s upstream=http://127.0.0.1:9/ -s visibility=public",
     );
     assert_ne!(
         anon(&s, "/np/hello").h("x-pkgpod-why").as_deref(),

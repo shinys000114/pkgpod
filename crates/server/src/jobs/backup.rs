@@ -475,7 +475,7 @@ pub(crate) fn check_dir(v: &str) -> Result<String> {
 pub fn backup_dir(app: &App) -> Result<PathBuf> {
     let Some(dir) = crate::ops::settings::BACKUP_DIR.text(&app.db) else {
         return Err(Error::Invalid(
-            "no backup directory: set backup_dir first (pkgpod settings --backup-dir DIR), or run pkgpod admin backup DIR".into(),
+            "no backup directory: set backup_dir first (pkgpod settings set --backup-dir DIR), or run pkgpod admin backup DIR".into(),
         ));
     };
     let dir = PathBuf::from(dir);

@@ -36,7 +36,7 @@ under **More settings** the addresses and its visibility.
 With the CLI:
 
 ```sh
-pkgpod repo create ans -f galaxy -s urls=https://pkg.example.org/ans/
+pkgpod repo create ans --format galaxy -s urls=https://pkg.example.org/ans/
 pkgpod token create ci --repos ans --write      # for publishing
 pkgpod token create dev --repos ans             # read only, for installs
 ```
@@ -127,14 +127,14 @@ token = <token>
 
 ```sh
 # The repository and its tokens.
-pkgpod repo create ans -f galaxy -s urls=https://pkg.example.org/ans/
+pkgpod repo create ans --format galaxy -s urls=https://pkg.example.org/ans/
 W=$(pkgpod token create ci --repos ans --write)
 R=$(pkgpod token create dev --repos ans)
 
 # Build and publish 1.0.0, label it, then 1.1.0.
 ansible-galaxy collection build
 ansible-galaxy collection publish team-hello-1.0.0.tar.gz -s https://pkg.example.org/ans/ --token "$W"
-pkgpod label ans release-1
+pkgpod label set ans release-1
 ansible-galaxy collection build          # after setting version: 1.1.0 in galaxy.yml
 ansible-galaxy collection publish team-hello-1.1.0.tar.gz -s https://pkg.example.org/ans/ --token "$W"
 

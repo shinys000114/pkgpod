@@ -39,7 +39,7 @@ In the console: **New repository**, then **Composer**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create php -f composer -s urls=https://pkg.example.org/php/
+pkgpod repo create php --format composer -s urls=https://pkg.example.org/php/
 pkgpod token create ci --repos php --write      # for uploads
 pkgpod token create dev --repos php             # read only, for installs
 ```
@@ -125,14 +125,14 @@ A labelled version is a repository of its own:
 
 ```sh
 # The repository and its tokens.
-pkgpod repo create php -f composer -s urls=https://pkg.example.org/php/
+pkgpod repo create php --format composer -s urls=https://pkg.example.org/php/
 W=$(pkgpod token create ci --repos php --write)
 R=$(pkgpod token create dev --repos php)
 
 # Upload 1.0.0 from its tag, label it, then 1.1.0.
 git archive --format=zip -o pkg.zip v1.0.0
 curl -u "token:$W" -T pkg.zip 'https://pkg.example.org/php/upload?version=1.0.0'
-pkgpod label php release-1
+pkgpod label set php release-1
 git archive --format=zip -o pkg.zip v1.1.0
 curl -u "token:$W" -T pkg.zip 'https://pkg.example.org/php/upload?version=1.1.0'
 

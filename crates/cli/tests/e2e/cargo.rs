@@ -70,21 +70,21 @@ fn publish_body(meta: &[u8], krate: &[u8]) -> Vec<u8> {
 fn cargo_group_and_proxy_answer_their_own_config() {
     let s = Server::start();
     // csec is made private once the public group lists it.
-    repo(&s, "cpub -f cargo -s visibility=public");
-    repo(&s, "csec -f cargo -s visibility=public");
+    repo(&s, "cpub --format cargo -s visibility=public");
+    repo(&s, "csec --format cargo -s visibility=public");
     for (g, members, vis) in [
         ("cgopen", "cpub", "public"),
         ("cgmixed", "csec,cpub", "public"),
         ("cgclosed", "cpub", "private"),
     ] {
-        let spec = format!("{g} -f cargo -k group -s members={members} -s visibility={vis}");
+        let spec = format!("{g} --format cargo -k group -s members={members} -s visibility={vis}");
         repo(&s, &spec);
     }
     s.cli(&["repo", "set", "csec", "visibility=private"])
         .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/index/", dead_port());
     for (p, vis) in [("cpopen", "public"), ("cpclosed", "private")] {
-        let spec = format!("{p} -f cargo -k proxy -s {up} -s visibility={vis}");
+        let spec = format!("{p} --format cargo -k proxy -s {up} -s visibility={vis}");
         repo(&s, &spec);
     }
     // One who may read others alone, and one for each repository.
@@ -190,9 +190,9 @@ fn group_of_cargo_registries() {
     }
     let s = Server::start();
     let dir = s.dir.path();
-    repo(&s, "c1 -f cargo");
-    repo(&s, "c2 -f cargo");
-    repo(&s, "cg -f cargo -k group -s members=c1,c2");
+    repo(&s, "c1 --format cargo");
+    repo(&s, "c2 --format cargo");
+    repo(&s, "cg --format cargo -k group -s members=c1,c2");
     let w = token(&s, "w", "c1,c2", true);
     let home_for = |r: &str| {
         cargo_home(
@@ -277,7 +277,7 @@ fn cargo_proxy_cache() {
         return;
     }
     let up = Server::start();
-    let ut = repo_token(&up, "crates -f cargo -s visibility=public");
+    let ut = repo_token(&up, "crates --format cargo -s visibility=public");
     let uindex = up.url("/crates/index/");
     let d = lib(&up.dir.path().join("src"), "hello_pod", "0.1.0");
     let (ok, out) = cargo(
@@ -288,7 +288,7 @@ fn cargo_proxy_cache() {
     );
     assert!(ok, "{out}");
     let s = Server::start();
-    let spec = format!("cp -f cargo -k proxy -s upstream={uindex} -s visibility=public");
+    let spec = format!("cp --format cargo -k proxy -s upstream={uindex} -s visibility=public");
     repo(&s, &spec);
     let pindex = s.url("/cp/index/");
     let cfg: Value = serde_json::from_str(&get(&format!("{pindex}config.json"), None).1).unwrap();
@@ -335,11 +335,15 @@ fn cargo_proxy_cache() {
         ]
     });
     let up = format!("upstream=http://127.0.0.1:{sport}/index/");
-    let spec = format!("bp -f cargo -k proxy -s {up} -s visibility=public");
+    let spec = format!("bp --format cargo -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
     let st = get(&s.url("/bp/api/v1/crates/bad_crate/1.0.0/download"), None).0;
     assert_eq!(st, 502);
-    assert!(!s.json(&["cache", "bp"]).to_string().contains("download"));
+    assert!(
+        !s.json(&["cache", "list", "bp"])
+            .to_string()
+            .contains("download")
+    );
 }
 
 /// A cargo name that is not a crate name (here one not ASCII: "éa",
@@ -351,15 +355,15 @@ fn cargo_proxy_cache() {
 #[test]
 fn cargo_names_that_are_not_crate_names() {
     let s = Server::start();
-    let w = repo_token(&s, "ch -f cargo -s visibility=public");
+    let w = repo_token(&s, "ch --format cargo -s visibility=public");
     let (port, log) = stub_upstream_at(|port| {
         let cfg = json!({"dl": format!("http://127.0.0.1:{port}/dl")}).to_string();
         vec![("/index/config.json".into(), cfg.into_bytes())]
     });
     let up = format!("upstream=http://127.0.0.1:{port}/index/");
-    let spec = format!("cpx -f cargo -k proxy -s {up} -s visibility=public");
+    let spec = format!("cpx --format cargo -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
-    let spec = "cgx -f cargo -k group -s members=ch,cpx -s visibility=public";
+    let spec = "cgx --format cargo -k group -s members=ch,cpx -s visibility=public";
     repo(&s, spec);
     let c = reqwest::blocking::Client::new();
     // What the client gets: a status, or the error of no answer.
@@ -412,7 +416,7 @@ fn cargo_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "ch -f cargo");
+    let tok = repo_token(&s, "ch --format cargo");
     let work = s.dir.path().join("cratefail");
     let c = reqwest::blocking::Client::new();
     let publish = |v: &str| {
@@ -446,13 +450,13 @@ fn cargo_publish_build_yank() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "crates -f cargo");
+    let tok = repo_token(&s, "crates --format cargo");
     let reg = s.url("/crates/");
     let home = cargo_home(s.dir.path(), "cargohome", &format!("{reg}index/"), true);
     let src = s.dir.path().join("cargosrc");
     let publish = |v: &str| cargo(&home, &lib(&src, "hello_pod", v), &PUBLISH, &tok);
     succeeded(publish("0.1.0"));
-    s.cli(&["label", "crates", "first"]).unwrap();
+    s.cli(&["label", "set", "crates", "first"]).unwrap();
     succeeded(publish("0.2.0"));
     // A version is published once, build metadata or not (cargo checks
     // the index itself first).
@@ -514,8 +518,11 @@ fn cargo_publish_build_yank() {
     assert_eq!(cfg["dl"], format!("{reg}@first/api/v1/crates"));
     assert_eq!(cfg["auth-required"], true);
     // Owners are who may write: listed, not changed through cargo.
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
+    s.cli_in(
+        &["user", "create", "dev", "--password-stdin"],
+        "dev-password",
+    )
+    .unwrap();
     s.cli(&["grant", "set", "crates", "user:dev", "write"])
         .unwrap();
     let owner = |args: &[&str]| {
@@ -566,7 +573,7 @@ fn cargo_publish_held_for_review() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "crates -f cargo");
+    let tok = repo_token(&s, "crates --format cargo");
     crate::held::hold_uploads(&s, "crates");
     let reg = s.url("/crates/");
     let home = cargo_home(s.dir.path(), "cargohome", &format!("{reg}index/"), true);

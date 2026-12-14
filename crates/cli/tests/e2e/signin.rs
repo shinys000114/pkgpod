@@ -28,8 +28,13 @@ fn signin_integrations_are_set_by_server_admins() {
     let (st, v, _) = call(&s, Method::POST, at, admin, gitea.clone());
     assert_eq!(st, 400, "{v}");
     assert!(said(&v).contains("set console_url first"), "{v}");
-    s.cli(&["settings", "--console-url", "https://pkg.example.org"])
-        .unwrap();
+    s.cli(&[
+        "settings",
+        "set",
+        "--console-url",
+        "https://pkg.example.org",
+    ])
+    .unwrap();
 
     // Plain http to a host not on the loopback: refused, or allowed and
     // warned of. Nothing is fetched (the name resolves nowhere).
@@ -94,7 +99,7 @@ fn signin_integrations_are_set_by_server_admins() {
     assert_eq!((st, &v["code"]), (422, &json!("unknown_field")), "{v}");
 
     // Group rules name teams.
-    s.cli(&["team", "add", "devs"]).unwrap();
+    s.cli(&["team", "create", "devs"]).unwrap();
     let rules = json!([{"pattern": "acme:devs", "team": "devs"},
                        {"pattern": "acme:*", "team": "devs", "role": "admin"}]);
     let (st, v, _) = call(&s, Method::PUT, &format!("{one}/groups"), admin, rules);
@@ -139,13 +144,18 @@ fn signin_integrations_are_set_by_server_admins() {
 #[test]
 fn signin_integrations_through_the_cli() {
     let s = Server::start();
-    s.cli(&["settings", "--console-url", "https://pkg.example.org"])
-        .unwrap();
+    s.cli(&[
+        "settings",
+        "set",
+        "--console-url",
+        "https://pkg.example.org",
+    ])
+    .unwrap();
     let out = s
         .cli_in(
             &[
                 "signin",
-                "add",
+                "create",
                 "corp",
                 "--kind",
                 "gitea",
@@ -167,7 +177,7 @@ fn signin_integrations_through_the_cli() {
         .cli_in(
             &[
                 "signin",
-                "add",
+                "create",
                 "corp",
                 "--kind",
                 "github",
@@ -180,7 +190,7 @@ fn signin_integrations_through_the_cli() {
     let out = s
         .cli(&[
             "signin",
-            "add",
+            "create",
             "dir",
             "--kind",
             "ldap",
@@ -232,29 +242,28 @@ fn signin_integrations_through_the_cli() {
     let v = s.json(&["signin", "show", "corp"]);
     assert_eq!(v["config"]["issuer"], "https://git.example.org");
 
-    s.cli(&["team", "add", "devs"]).unwrap();
-    s.cli(&["team", "add", "ops"]).unwrap();
+    s.cli(&["team", "create", "devs"]).unwrap();
+    s.cli(&["team", "create", "ops"]).unwrap();
     let out = s
         .cli(&[
             "signin",
-            "groups",
+            "group",
+            "set",
             "corp",
-            "--set",
             "acme:devs=devs",
-            "--set",
             "acme:ops=ops:admin",
         ])
         .unwrap();
     assert!(out.contains("acme:ops") && out.contains("admin"), "{out}");
-    let v = s.json(&["signin", "groups", "corp"]);
+    let v = s.json(&["signin", "group", "list", "corp"]);
     assert_eq!(
         v[1],
         json!({"pattern": "acme:ops", "team": "ops", "role": "admin"})
     );
-    let out = s.cli(&["signin", "groups", "corp", "--clear"]).unwrap();
+    let out = s.cli(&["signin", "group", "delete", "corp"]).unwrap();
     assert!(out.contains("no group rules"), "{out}");
 
-    s.cli(&["signin", "rm", "dir", "-y"]).unwrap();
+    s.cli(&["signin", "delete", "dir", "-y"]).unwrap();
     let e = s.cli(&["signin", "show", "dir"]).unwrap_err();
     assert!(e.contains("no sign-in integration dir"), "{e}");
 }
@@ -267,7 +276,8 @@ use pkgpod_server::auth::oidc::testutil::Idp;
 /// of a fake OpenID provider whose groups are in the claim `groups`.
 fn with_idp(auto_signup: bool) -> (Server, Idp) {
     let s = Server::start();
-    s.cli(&["settings", "--console-url", &s.api]).unwrap();
+    s.cli(&["settings", "set", "--console-url", &s.api])
+        .unwrap();
     let idp = Idp::new("pkgpod", "hello-secret", &[]);
     let pw = admin_password(&s);
     let corp = json!({"name": "corp", "kind": "oidc", "secret": "hello-secret",
@@ -740,9 +750,9 @@ fn signin_auto_signup_makes_users() {
     assert!(r.text().unwrap().contains("only way to sign in"));
 
     // Server admins see and unlink it.
-    let out = s.cli(&["user", "identities", "newbie"]).unwrap();
+    let out = s.cli(&["user", "identity", "list", "newbie"]).unwrap();
     assert!(out.contains("corp") && out.contains("newbie"), "{out}");
-    let v = s.json(&["user", "identities", "newbie"]);
+    let v = s.json(&["user", "identity", "list", "newbie"]);
     assert_eq!(v[0]["subject"], "n-1", "{v}");
     let (st, _, _) = call(
         &s,
@@ -754,13 +764,20 @@ fn signin_auto_signup_makes_users() {
     assert_eq!(st, 403);
     // Lane a (P10e): their only way in: said, not refused.
     let out = s
-        .cli(&["user", "identities", "newbie", "--unlink", &id.to_string()])
+        .cli(&[
+            "user",
+            "identity",
+            "delete",
+            &id.to_string(),
+            "--user",
+            "newbie",
+        ])
         .unwrap();
     assert!(
         out.contains("linked account") && out.contains("warning: newbie has no way to sign in"),
         "{out}"
     );
-    let v = s.json(&["user", "identities", "newbie"]);
+    let v = s.json(&["user", "identity", "list", "newbie"]);
     assert_eq!(v, json!([]));
 }
 
@@ -772,19 +789,16 @@ fn signin_auto_signup_makes_users() {
 fn signin_groups_set_teams() {
     let (s, idp) = with_idp(true);
     for t in ["devs", "ops", "hand"] {
-        s.cli(&["team", "add", t]).unwrap();
+        s.cli(&["team", "create", t]).unwrap();
     }
     s.cli(&[
         "signin",
-        "groups",
+        "group",
+        "set",
         "corp",
-        "--set",
         "acme:devs=devs",
-        "--set",
         "acme:leads=devs:admin",
-        "--set",
         "acme:ops=ops",
-        "--set",
         "acme:*=hand:admin",
     ])
     .unwrap();
@@ -805,7 +819,7 @@ fn signin_groups_set_teams() {
         )
     };
     who(json!([]));
-    s.cli(&["team", "join", "hand", "carol"]).unwrap();
+    s.cli(&["team", "add", "hand", "carol"]).unwrap();
     assert_eq!(teams(), ["hand member hand"]);
 
     who(json!(["acme:devs", "acme:ops", "other"]));
@@ -884,7 +898,7 @@ fn signin_ldap_passwords() {
     let binds = || seen.lock().unwrap().binds.len();
     s.add_repo("web files");
     s.upload_text("web", "a.txt", "a");
-    s.cli(&["team", "add", "devs"]).unwrap();
+    s.cli(&["team", "create", "devs"]).unwrap();
     let pw = admin_password(&s);
     let dir = json!({"name": "dir", "kind": "ldap", "auto_signup": true,
                      "config": {"ldap": {"url": url, "plain": true,
@@ -897,7 +911,7 @@ fn signin_ldap_passwords() {
         dir,
     );
     assert_eq!(st, 201, "{v}");
-    s.cli(&["signin", "groups", "dir", "--set", "devs=devs"])
+    s.cli(&["signin", "group", "set", "dir", "devs=devs"])
         .unwrap();
     let me = format!("{}/api/v1/me", s.api);
 
@@ -934,7 +948,7 @@ fn signin_ldap_passwords() {
         ["sign-in dir alice"]
     );
     assert_eq!(audited_rows(&s, "devs", "team member"), ["+alice"]);
-    let ids = s.json(&["user", "identities", "alice"]);
+    let ids = s.json(&["user", "identity", "list", "alice"]);
     assert_eq!(
         ids[0]["subject"],
         pkgpod_server::sso::ldap::testutil::ALICE,
@@ -992,7 +1006,8 @@ fn signin_ldap_passwords() {
     );
 
     // The policy asks a second step of whom it covers.
-    s.cli(&["settings", "--two-factor", "everyone"]).unwrap();
+    s.cli(&["settings", "set", "--two-factor", "everyone"])
+        .unwrap();
     let (st, v) = login("alice", "hello123");
     assert_eq!(
         (st, &v["code"]),
@@ -1010,7 +1025,7 @@ fn signin_ldap_passwords() {
         )
         .contains(&"ldap enroll".to_string())
     );
-    s.cli(&["settings", "--two-factor", "off"]).unwrap();
+    s.cli(&["settings", "set", "--two-factor", "off"]).unwrap();
 
     // Without auto_signup, a name no user has stays nobody's.
     s.cli(&["signin", "set", "dir", "--auto-signup", "false"])

@@ -6,7 +6,7 @@
 # server has a trust rule for this repository's publish.yml on master
 # (master/latest/ then always serves the newest build):
 #
-#   pkgpod trust add publish --github <owner>/<name> --ref refs/heads/master \
+#   pkgpod trust create publish --github <owner>/<name> --ref refs/heads/master \
 #     --workflow publish.yml --user <ci user> --repos <PKGPOD_REPO>
 #
 # What it uploads is what ci.yml built and tested in this run: nothing is

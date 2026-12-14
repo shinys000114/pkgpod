@@ -36,7 +36,7 @@ fn alpine_packages_with_apk() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "alp -f apk");
+    let tok = repo_token(&s, "alp --format apk");
     let place = "/alp/upload?branch=v3.22&repository=main";
     let upload = |apk: Vec<u8>| put_as(&s, place, &tok, apk);
     let hello = |v: &str| {
@@ -57,7 +57,7 @@ fn alpine_packages_with_apk() {
     for apk in [hello("1.0-r0"), motd] {
         answered(201, upload(apk));
     }
-    s.cli(&["label", "alp", "first"]).unwrap();
+    s.cli(&["label", "set", "alp", "first"]).unwrap();
     answered(201, upload(hello("1.1-r0")));
     // Other content under the same name and version needs replace.
     let other = make_apk("hello-apk", "1.1-r0", "x86_64", ("usr/bin/hello-apk", b"x"));
@@ -114,7 +114,7 @@ fn alpine_packages_with_apk() {
     // index as signed upstream; apk trusting it with upstream's key only.
     s.cli(&["repo", "set", "alp", "visibility=public"]).unwrap();
     let spec = format!(
-        "alpmir -f apk -k mirror -s source={} -s branches=v3.22 -s repos=main -s architectures=x86_64 -s visibility=public",
+        "alpmir --format apk -k mirror -s source={} -s branches=v3.22 -s repos=main -s architectures=x86_64 -s visibility=public",
         s.url("/alp/")
     );
     repo(&s, &spec);
@@ -143,7 +143,7 @@ fn rpm_packages_with_dnf() {
     }
     let s = Server::start();
     main_key(&s);
-    let tok = repo_token(&s, "rpms -f rpm");
+    let tok = repo_token(&s, "rpms --format rpm");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
     let upload = |file: &str| {
         let rpm = std::fs::read(fixtures.join(file)).unwrap();
@@ -151,7 +151,7 @@ fn rpm_packages_with_dnf() {
     };
     let (st, out) = upload("hello-rpm-1.0-1.noarch.rpm");
     assert_eq!(st, 201, "{out}");
-    s.cli(&["label", "rpms", "first"]).unwrap();
+    s.cli(&["label", "set", "rpms", "first"]).unwrap();
     for f in ["hello-rpm-1.1-1.noarch.rpm", "tool-rpm-0.1-1.x86_64.rpm"] {
         answered(201, upload(f));
     }
@@ -221,7 +221,7 @@ fn rpm_packages_with_dnf() {
         "repo",
         "create",
         "rpmmir",
-        "-f",
+        "--format",
         "rpm",
         "-k",
         "mirror",
@@ -276,7 +276,7 @@ fn arch_packages_with_pacman() {
     }
     let s = Server::start();
     main_key(&s);
-    let tok = repo_token(&s, "archrepo -f arch");
+    let tok = repo_token(&s, "archrepo --format arch");
     // Packages packed as makepkg packs them: .PKGINFO and the files, a
     // tar compressed with zstd.
     let work = s.dir.path().join("archwork");
@@ -309,7 +309,7 @@ fn arch_packages_with_pacman() {
     };
     let (st, out) = upload("hello-pk-1.0-1-x86_64.pkg.tar.zst");
     assert_eq!(st, 201, "{out}");
-    s.cli(&["label", "archrepo", "first"]).unwrap();
+    s.cli(&["label", "set", "archrepo", "first"]).unwrap();
     for f in [
         "hello-pk-1.1-1-x86_64.pkg.tar.zst",
         "tool-pk-0.1-1-any.pkg.tar.zst",
@@ -367,7 +367,7 @@ fn arch_packages_with_pacman() {
     s.cli(&["repo", "set", "archrepo", "visibility=public"])
         .unwrap();
     let spec = format!(
-        "archmir -f arch -k mirror -s source={} -s repos=pk -s architectures=x86_64 -s layout=$repo/$arch -s visibility=public",
+        "archmir --format arch -k mirror -s source={} -s repos=pk -s architectures=x86_64 -s layout=$repo/$arch -s visibility=public",
         s.url("/archrepo/")
     );
     repo(&s, &spec);
@@ -397,7 +397,7 @@ fn ipk_feeds_with_opkg() {
         return;
     }
     let mut s = Server::start();
-    let tok = repo_token(&s, "ipks -f ipk");
+    let tok = repo_token(&s, "ipks --format ipk");
     let make = |ver: &str, msg: &str| {
         let control = format!(
             "Package: hello-ipk\nVersion: {ver}\nDepends: libc\nSource: hello-ipk\nSection: utils\nArchitecture: all\nInstalled-Size: 4\nDescription: A sample package for pkgpod's tests.\n"
@@ -406,7 +406,7 @@ fn ipk_feeds_with_opkg() {
     };
     let upload = |ipk: Vec<u8>| put_as(&s, "/ipks/upload?feed=main", &tok, ipk);
     answered(201, upload(make("1.0-1", "first")));
-    s.cli(&["label", "ipks", "first"]).unwrap();
+    s.cli(&["label", "set", "ipks", "first"]).unwrap();
     // With opkg's own fetcher and usign, signature checks on (OpenWrt's
     // default): the key added, the feed private (a token in its URL).
     let base = with_token(&s.url("/ipks/"), &tok);
@@ -480,7 +480,7 @@ fn mirror_lag_alert_hours_is_deb_mirrors_alone() {
         ("km", "apk"),
         ("fm", "files"),
     ] {
-        let made = format!("repo create {name} -f {format} -k mirror -s {source}");
+        let made = format!("repo create {name} --format {format} -k mirror -s {source}");
         refused(s.try_pkgpod(&format!("{made} -s lag_alert_hours=2")));
         s.pkgpod(&made);
         refused(s.try_pkgpod(&format!("repo set {name} lag_alert_hours=2")));
@@ -490,12 +490,12 @@ fn mirror_lag_alert_hours_is_deb_mirrors_alone() {
             "{shown}"
         );
     }
-    s.mkrepo("hd -f deb");
+    s.mkrepo("hd --format deb");
     let e = s.try_pkgpod("repo set hd lag_alert_hours=2").unwrap_err();
     let said = "lag_alert_hours is a setting of deb mirrors, not of a hosted repository";
     assert!(e.contains(said), "{e}");
     s.mkrepo(&format!(
-        "dm -f deb -k mirror -s {source} -s lag_alert_hours=2"
+        "dm --format deb -k mirror -s {source} -s lag_alert_hours=2"
     ));
     let shown = s.json(&["repo", "show", "dm"]);
     assert_eq!(shown["settings"]["lag_alert_hours"], 2, "{shown}");

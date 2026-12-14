@@ -1338,7 +1338,7 @@ impl ReadCache {
         let Some(st) = st else {
             return off(
                 format!("there is no storage {}", w.storage),
-                "pkgpod storage list; name a storage there in storage_cache (pkgpod settings --storage-cache)".into(),
+                "pkgpod storage list; name a storage there in storage_cache (pkgpod settings set --storage-cache)".into(),
             );
         };
         if st.offline.is_some() {
@@ -1433,7 +1433,7 @@ impl ReadCache {
         if let Err(e) = started {
             return off(
                 format!("what {dir} holds is not read: {e}"),
-                "pkgpod logs --level warn".into(),
+                "pkgpod job log --level warn".into(),
             );
         }
         State::On(a)

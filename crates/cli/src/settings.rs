@@ -7,6 +7,15 @@ use clap::{Arg, ArgMatches, Args, Command, FromArgMatches};
 use pkgpod_server::ops::settings::{Kind, Setting, api};
 use serde_json::{Map, Value, json};
 
+/// `pkgpod settings show|set`.
+#[derive(clap::Subcommand)]
+pub(crate) enum SettingsCmd {
+    /// The server's settings, a line each.
+    Show,
+    /// Change settings, each given as its flag: --jobs-days 30.
+    Set(SettingsArgs),
+}
+
 /// The settings named on the command line, each with its value as the
 /// API takes it.
 pub(crate) struct SettingsArgs(

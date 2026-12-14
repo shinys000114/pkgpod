@@ -41,7 +41,7 @@ In the console: **New repository**, then **Conan**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create cpp -f conan -s urls=https://pkg.example.org/cpp/
+pkgpod repo create cpp --format conan -s urls=https://pkg.example.org/cpp/
 pkgpod token create ci --repos cpp --write      # for uploads
 pkgpod token create dev --repos cpp             # read only, for installs
 ```
@@ -112,7 +112,7 @@ conan remote login cpp-release-1 token -p <token>
 
 ```sh
 # The repository and a token that may upload.
-pkgpod repo create cpp -f conan -s urls=https://pkg.example.org/cpp/
+pkgpod repo create cpp --format conan -s urls=https://pkg.example.org/cpp/
 T=$(pkgpod token create ci --repos cpp --write)
 conan remote add cpp https://pkg.example.org/cpp/
 conan remote login cpp token -p "$T"
@@ -120,7 +120,7 @@ conan remote login cpp token -p "$T"
 # Create and upload a revision, label it, then a new revision.
 conan create .
 conan upload "hello/1.0" -r cpp -c
-pkgpod label cpp release-1
+pkgpod label set cpp release-1
 conan create .                        # after changing the sources
 conan upload "hello/1.0" -r cpp -c
 

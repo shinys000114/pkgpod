@@ -14,9 +14,9 @@ use crate::common::*;
 #[test]
 fn a_package_named_claim_is_released() {
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     for name in ["claim", "acme-tool"] {
-        let out = cli_ok(&s, &format!("names claim js {name}"));
+        let out = cli_ok(&s, &format!("name claim js {name}"));
         assert!(out.contains(name), "{out}");
     }
     let pw = admin_password(&s);
@@ -25,7 +25,7 @@ fn a_package_named_claim_is_released() {
     assert_eq!(r.status, 200, "{}", r.body);
     let v: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v, json!({"name": "claim", "released": true}));
-    cli_ok(&s, "names release js acme-tool");
+    cli_ok(&s, "name release js acme-tool");
     let held: i64 = {
         let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
         c.query_row("SELECT count(*) FROM names", [], |r| r.get(0))
@@ -35,7 +35,7 @@ fn a_package_named_claim_is_released() {
     // A reader may not.
     add_users(&s, &["dev"]);
     cli_ok(&s, "grant set js user:dev read");
-    cli_ok(&s, "names claim js claim");
+    cli_ok(&s, "name claim js claim");
     let r = send_as(Method::DELETE, &url, Who::User("dev"), "");
     assert_eq!(r.status, 403, "{}", r.body);
 }
@@ -46,7 +46,7 @@ fn a_package_named_claim_is_released() {
 #[test]
 fn publish_rules_kept_where_a_format_has_no_names() {
     let s = Server::start();
-    cli_ok(&s, "repo create docs -f files");
+    cli_ok(&s, "repo create docs --format files");
     sql(
         &s,
         r#"UPDATE repos SET settings = json_set(settings, '$.publish_rules',

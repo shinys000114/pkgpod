@@ -437,7 +437,7 @@ impl App {
         let origin = crate::ops::cli_dl::console_url(self).ok_or_else(|| {
             Error::Conflict(
                 "security keys need the console's address: a server admin sets console_url \
-                 (pkgpod settings --console-url https://...)"
+                 (pkgpod settings set --console-url https://...)"
                     .into(),
             )
         })?;

@@ -32,7 +32,7 @@ The [common settings](README.md#common-settings); there are no others.
 In the console (server admins): New repository, ipk (opkg). With the CLI:
 
 ```sh
-pkgpod repo create ipks -f ipk -s urls=https://pkg.example.org/ipks/
+pkgpod repo create ipks --format ipk -s urls=https://pkg.example.org/ipks/
 ```
 
 Feeds need no setting up: an upload names its feed.
@@ -90,7 +90,7 @@ start the server again:
 systemctl stop pkgpod
 mv <data_dir>/rsa/server.usign <data_dir>/rsa/server.usign.old
 systemctl start pkgpod
-pkgpod jobs --kind republish   # server admins: one job per repository
+pkgpod job list --kind republish   # server admins: one job per repository
 ```
 
 As it starts, the server makes a new key and publishes every ipk
@@ -103,10 +103,10 @@ Labelled versions published before stay signed with the old key.
 ## Example
 
 ```sh
-pkgpod repo create ipks -f ipk
+pkgpod repo create ipks --format ipk
 pkgpod token create ci --repos ipks --write
 pkgpod upload ipks hello_1.0-1_all.ipk -s feed=main
-pkgpod label ipks release-1
+pkgpod label set ipks release-1
 pkgpod upload ipks hello_1.1-1_all.ipk -s feed=main
 pkgpod token create opkg --repos ipks
 ```

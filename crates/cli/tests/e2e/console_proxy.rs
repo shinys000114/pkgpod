@@ -225,7 +225,7 @@ fn console_proxy_offline_and_forget_lists() {
 
     // Its lists forgotten: by its admins, not its writers; files stay.
     let kinds = || {
-        let v = s.json(&["cache", "pp"]);
+        let v = s.json(&["cache", "list", "pp"]);
         let mut k: Vec<String> = v["rows"]
             .as_array()
             .unwrap()
@@ -435,7 +435,7 @@ fn console_group_says_a_member_fails() {
     // A mirror's source, to its readers where its admins show it.
     let src = format!("http://{host}/files/");
     s.pkgpod(&format!(
-        "repo create fm -f files -k mirror -s source={src} -s visibility=public"
+        "repo create fm --format files -k mirror -s source={src} -s visibility=public"
     ));
     s.pkgpod("grant set fm user:rd read");
     let source = || {

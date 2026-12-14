@@ -59,8 +59,8 @@ status](../operations.md#mirror-status-and-lag)).
 In the console (server admins): New repository, Alpine. With the CLI:
 
 ```sh
-pkgpod repo create alp -f apk -s urls=https://pkg.example.org/alp/
-pkgpod repo create alp -f apk -s architectures=x86_64,aarch64,armv7   # or: three architectures
+pkgpod repo create alp --format apk -s urls=https://pkg.example.org/alp/
+pkgpod repo create alp --format apk -s architectures=x86_64,aarch64,armv7   # or: three architectures
 ```
 
 Branches and repositories need no setting up: an upload names them.
@@ -101,7 +101,7 @@ A mirror follows an Alpine mirror and serves it as received, upstream's
 signed indexes included:
 
 ```sh
-pkgpod repo create alpine -f apk -k mirror \
+pkgpod repo create alpine --format apk -k mirror \
   -s source=https://dl-cdn.alpinelinux.org/alpine/ \
   -s branches=v3.22 -s repos=main,community -s architectures=x86_64,aarch64 \
   -s schedule='0 */6 * * *'
@@ -156,7 +156,7 @@ the server again:
 systemctl stop pkgpod
 mv <data_dir>/rsa/server.rsa <data_dir>/rsa/server.rsa.old
 systemctl start pkgpod
-pkgpod jobs --kind republish   # server admins: one job per repository
+pkgpod job list --kind republish   # server admins: one job per repository
 ```
 
 As it starts, the server makes a new key and publishes every apk
@@ -172,10 +172,10 @@ holds the old key.
 ## Example
 
 ```sh
-pkgpod repo create alp -f apk
+pkgpod repo create alp --format apk
 pkgpod token create ci --repos alp --write
 pkgpod upload alp hello-1.0-r0.apk -s branch=v3.22 -s repository=main
-pkgpod label alp release-1
+pkgpod label set alp release-1
 pkgpod token create apk --repos alp
 ```
 

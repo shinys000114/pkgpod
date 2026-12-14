@@ -51,7 +51,7 @@ generate` and `key import` answer 409 unless `--replace` is given.
 signed with: after `key default` names another key, or `--replace`
 replaces one, it publishes again every repository whose key that
 changed, signed with the new one (a job of kind `republish` each;
-`pkgpod jobs --kind republish`). Clients need the new key before that
+`pkgpod job list --kind republish`). Clients need the new key before that
 (`key.asc` below); one that trusts only the old key refuses the
 repository after it, at its snapshot addresses too, which are signed
 by the key as it is now ([Snapshots](#snapshots)). Rotating the key
@@ -172,7 +172,7 @@ pkgpod repo create ppa -s urls=https://pkg.example.org/ppa/ -s origin=Team
 pkgpod op ppa dist-set name=noble components=main,contrib -y
 ```
 
-`-f deb` and `-k hosted` are the defaults of `repo create`. The pool
+`--format deb` and `-k hosted` are the defaults of `repo create`. The pool
 layout is chosen there and kept: `-s pool_layout=digest` puts each
 package under its sha256 (see [Settings](#settings)); `repo set`
 refuses another layout later, as clients, caches and mirrors keep the
@@ -664,7 +664,7 @@ secrets](README.md#proxies)): sent with what the sync asks the
 source's origin, and to no other.
 
 ```sh
-pkgpod repo secret private-apt set basic --user ci   # asks for the password
+pkgpod repo secret set private-apt basic --user ci   # asks for the password
 ```
 
 Over **rsync** (`rsync://host/module/`, or `host::module`), the whole
@@ -811,7 +811,7 @@ signature does not cover.
 ```sh
 pkgpod repo set debian versions=true
 pkgpod sync debian --wait              # ...; version 1
-pkgpod label debian before-upgrade --note "the archive before the point release"
+pkgpod label set debian before-upgrade --note "the archive before the point release"
 echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debian/@before-upgrade/ bookworm main' | sudo tee /etc/apt/sources.list.d/debian-pinned.list
 ```
 
@@ -988,7 +988,7 @@ pkgpod key generate main "Team packages <packages@example.invalid>"   # once per
 pkgpod repo create ppa -s urls=https://pkg.example.org/ppa/
 pkgpod op ppa dist-set name=noble components=main -y
 pkgpod upload ppa hello_1.0_amd64.deb
-pkgpod label ppa release-1
+pkgpod label set ppa release-1
 pkgpod upload ppa hello_1.1_amd64.deb
 pkgpod diff ppa release-1                 # what changed since
 pkgpod token create apt --repos ppa       # a read token for the clients

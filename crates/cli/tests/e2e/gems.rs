@@ -58,7 +58,7 @@ fn gems_compact_index_etags_are_md5() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rb -f gems -s visibility=public");
+    let tok = repo_token(&s, "rb --format gems -s visibility=public");
     let work = s.dir.path().join("gem");
     let (st, out) = push(&s, &tok, true, gem(&work, "1.0.0", "test"));
     assert_eq!(st, 200, "{out}");
@@ -107,7 +107,7 @@ fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rb -f gems");
+    let tok = repo_token(&s, "rb --format gems");
     let work = s.dir.path().join("gembug");
     let one = gem(&work.join("one"), "1.0.0", "one");
     assert_eq!(push(&s, &tok, false, one.clone()).0, 200);
@@ -155,7 +155,7 @@ fn gems_disk_guard_lets_yank_on() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rb -f gems");
+    let tok = repo_token(&s, "rb --format gems");
     let work = s.dir.path().join("gemfull");
     let one = gem(&work.join("one"), "1.0.0", "one");
     assert_eq!(push(&s, &tok, false, one).0, 200);
@@ -190,7 +190,7 @@ fn gems_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rb -f gems");
+    let tok = repo_token(&s, "rb --format gems");
     let work = s.dir.path().join("gemfail");
     for v in ["1.0.0", "1.1.0"] {
         assert_eq!(push(&s, &tok, false, gem(&work.join(v), v, "a")).0, 200);
@@ -233,7 +233,7 @@ fn gems_with_gem_and_bundler() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "rubygems -f gems");
+    let tok = repo_token(&s, "rubygems --format gems");
     let base = s.url("/rubygems/");
     let source = with_token(&base, &tok);
     // Gems made by gem build: hello-pk 1.0.0 and 1.1.0, tool-pk needing it.
@@ -278,7 +278,7 @@ fn gems_with_gem_and_bundler() {
     let (ok, out) = push("hello-pk-1.0.0.gem");
     let registered = out.contains("Successfully registered gem: hello-pk (1.0.0)");
     assert!(ok && registered, "{out}");
-    s.cli(&["label", "rubygems", "first"]).unwrap();
+    s.cli(&["label", "set", "rubygems", "first"]).unwrap();
     for g in ["hello-pk-1.1.0.gem", "tool-pk-0.1.0.gem"] {
         succeeded(push(g));
     }

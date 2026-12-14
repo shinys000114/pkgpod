@@ -265,7 +265,7 @@ pub(crate) fn shell(s: &str) -> String {
 /// The command that makes a trust rule of the dump again.
 fn trust_command(r: &Value) -> Result<String> {
     let mut c = format!(
-        "pkgpod trust add {} --issuer {} --audience {}",
+        "pkgpod trust create {} --issuer {} --audience {}",
         shell(text(r, "name")?),
         shell(text(r, "issuer")?),
         shell(text(r, "audience")?)
@@ -286,7 +286,7 @@ fn trust_command(r: &Value) -> Result<String> {
         c.push_str(" --read-only");
     }
     if let Some(m) = r.get("minutes").and_then(Value::as_i64) {
-        c.push_str(&format!(" --minutes {m}"));
+        c.push_str(&format!(" --expires {m}m"));
     }
     Ok(c)
 }
@@ -964,7 +964,7 @@ fn upstream_secrets(app: &App, name: &str, r: &Value) -> Result<(usize, Vec<Stri
         }
         let user = if kind == "basic" { " --user USER" } else { "" };
         again.push(format!(
-            "pkgpod repo secret {name} set {kind}{user} --origin {origin} (its upstream secret is not in a dump made without --secrets)"
+            "pkgpod repo secret set {name} {kind}{user} --origin {origin} (its upstream secret is not in a dump made without --secrets)"
         ));
     }
     Ok((set, again))
@@ -2457,7 +2457,7 @@ mod tests {
             rep.remake
         );
         assert!(
-            said("pkgpod repo secret prox set basic"),
+            said("pkgpod repo secret set prox basic"),
             "{:?}",
             rep.remake
         );
@@ -2617,8 +2617,8 @@ mod tests {
         assert_eq!(rep.remake.len(), 2, "{:?}", rep.remake);
         assert_eq!(
             rep.remake[0],
-            "pkgpod trust add ci --issuer https://issuer.example.invalid --audience aud \
-             --claim ref=main --repos tree --minutes 15"
+            "pkgpod trust create ci --issuer https://issuer.example.invalid --audience aud \
+             --claim ref=main --repos tree --expires 15m"
         );
         // The token, taken in.
         assert_eq!(rep.tokens, 1);
@@ -2660,7 +2660,7 @@ mod tests {
         // The proxy's upstream secret is set again: none was taken in.
         assert_eq!(
             rep.remake[1],
-            "pkgpod repo secret prox set basic --user USER --origin http://127.0.0.1:10 \
+            "pkgpod repo secret set prox basic --user USER --origin http://127.0.0.1:10 \
              (its upstream secret is not in a dump made without --secrets)"
         );
         let prox_id = new.engine.repo("prox").unwrap().id;
@@ -3343,7 +3343,7 @@ mod tests {
         // The wheel and its metadata file, which only the entry names.
         assert_eq!((py.entries, py.linked + py.copied), (1, 2));
         assert!(
-            rep.remake[0].starts_with("pkgpod trust add publish "),
+            rep.remake[0].starts_with("pkgpod trust create publish "),
             "{:?}",
             rep.remake
         );

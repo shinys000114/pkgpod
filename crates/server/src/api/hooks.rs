@@ -127,7 +127,7 @@ pub(crate) async fn hook_test(
     })
     .await?
     .ok_or_else(|| Error::NotFound(format!("no hook {name}")))?;
-    let body = b"hello from pkgpod hooks test\n";
+    let body = b"hello from pkgpod hook test\n";
     let dir = tempfile::tempdir().map_err(|e| Error::Invalid(format!("a sample file: {e}")))?;
     let file = dir.path().join("hello-1.0.0.txt");
     std::fs::write(&file, body).map_err(|e| Error::Invalid(format!("a sample file: {e}")))?;

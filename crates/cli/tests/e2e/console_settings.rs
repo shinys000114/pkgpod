@@ -491,12 +491,17 @@ fn console_settings_address_as_the_listener_is() {
         "{new}"
     );
     // Behind the proxy the console is behind: over the console's scheme.
-    s.cli(&["settings", "--console-url", "https://pod.example.org"])
-        .unwrap();
+    s.cli(&[
+        "settings",
+        "set",
+        "--console-url",
+        "https://pod.example.org",
+    ])
+    .unwrap();
     let set = rd.text("/r/web/settings");
     let https = "Without one it is at https://pkg.example.org/web/.";
     assert!(set.contains(https), "{set}");
-    s.cli(&["settings", "--console-url", ""]).unwrap();
+    s.cli(&["settings", "set", "--console-url", ""]).unwrap();
     // Not where a repository has the host's root.
     s.pkgpod("repo set web urls=http://pkg.example.org/");
     let page = boss.text("/r/tools/settings");

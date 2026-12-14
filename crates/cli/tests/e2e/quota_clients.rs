@@ -153,7 +153,7 @@ fn quota_refusal_stops_gem_push() {
     if images_here(&[RUBY]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("rb -f gems");
+    let (s, tok, admin) = full_repo("rb --format gems");
     let work = s.dir.path().join("gemwork");
     let spec = "Gem::Specification.new do |s|\n  s.name = \"hello-pk\"; s.version = \"1.0.0\"\n  \
                 s.summary = \"test\"; s.authors = [\"t\"]; s.license = \"MIT\"\n  \
@@ -181,7 +181,7 @@ fn quota_refusal_stops_dotnet_nuget_push() {
     if images_here(&[DOTNET]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("feed -f nuget");
+    let (s, tok, admin) = full_repo("feed --format nuget");
     let work = s.dir.path().join("nugetwork");
     let config = format!(
         "<configuration>\n  <packageSources>\n    <clear />\n    \
@@ -224,7 +224,7 @@ fn quota_refusal_stops_mvn_deploy() {
     if images_here(&[MAVEN]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("mvn -f maven");
+    let (s, tok, admin) = full_repo("mvn --format maven");
     let work = s.dir.path().join("mvnwork");
     let settings = format!(
         "<settings><servers><server><id>pk</id><username>token</username>\
@@ -267,7 +267,7 @@ fn quota_refusal_stops_conan_upload() {
     if images_here(&[CONAN]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("cpp -f conan");
+    let (s, tok, admin) = full_repo("cpp --format conan");
     let work = s.dir.path().join("conanwork");
     write_files(
         &work,
@@ -300,7 +300,7 @@ fn quota_refusal_stops_dart_pub_publish() {
     if images_here(&[DART]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("dartpkgs -f pub");
+    let (s, tok, admin) = full_repo("dartpkgs --format pub");
     let work = s.dir.path().join("dartwork");
     let url = s.url("/dartpkgs/");
     let pubspec = format!(
@@ -337,7 +337,7 @@ fn quota_refusal_stops_ansible_galaxy_publish() {
     if images_here(&[ANSIBLE]).is_empty() {
         return;
     }
-    let (s, tok, admin) = full_repo("ans -f galaxy");
+    let (s, tok, admin) = full_repo("ans --format galaxy");
     let work = s.dir.path().join("answork");
     std::fs::create_dir_all(&work).unwrap();
     let url = s.url("/ans/");

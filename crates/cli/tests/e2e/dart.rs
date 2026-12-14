@@ -52,7 +52,7 @@ fn pub_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "dart -f pub");
+    let tok = repo_token(&s, "dart --format pub");
     let archive = pub_archive(&s.dir.path().join("pubfail"), "1.0.0", 0);
     no_versions(&s);
     let (ct, body) = form_of("file", &archive);
@@ -80,7 +80,7 @@ fn pub_bug_cut_archive_refused_same_archive_not_audited() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "dart -f pub");
+    let tok = repo_token(&s, "dart --format pub");
     let work = s.dir.path().join("pubcut");
     let one = pub_archive(&work.join("1.0.0"), "1.0.0", 4000);
     assert!(pub_publish(&s, "dart", &tok, &one).starts_with("message=Successfully"));
@@ -104,7 +104,7 @@ fn pub_packages_with_dart() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "dartpkgs -f pub");
+    let tok = repo_token(&s, "dartpkgs --format pub");
     let url = s.url("/dartpkgs/");
     let work = s.dir.path().join("dartwork");
     let package = |ver: &str, greeting: &str| {
@@ -143,7 +143,7 @@ fn pub_packages_with_dart() {
     let (ok, out) = publish("1.0.0");
     let done = out.contains("Successfully uploaded hello_pk version 1.0.0");
     assert!(ok && done, "{out}");
-    s.cli(&["label", "dartpkgs", "first"]).unwrap();
+    s.cli(&["label", "set", "dartpkgs", "first"]).unwrap();
     succeeded(publish("1.1.0"));
     // A version is published once.
     std::fs::write(work.join("hello_pk-1.1.0/README.md"), "# changed\n").unwrap();

@@ -493,7 +493,7 @@ fn names(
             out.push(json!({
                 "kind": "upstream_first",
                 "says": format!(
-                    "{name} came from upstream first ({who} has fetched it): to publish it here, claim it first (pkgpod names claim {} {name})",
+                    "{name} came from upstream first ({who} has fetched it): to publish it here, claim it first (pkgpod name claim {} {name})",
                     r.name
                 ),
             }));

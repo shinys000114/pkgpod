@@ -11,7 +11,7 @@ use super::{Ctx, s, table, when};
 use crate::client::{CliError, enc};
 use crate::term;
 
-/// `pkgpod signin list|show|add|set|rm|groups`.
+/// `pkgpod signin list|show|create|set|delete|group`.
 #[derive(Subcommand)]
 pub enum SigninCmd {
     /// The sign-in integrations, none's secret.
@@ -19,17 +19,17 @@ pub enum SigninCmd {
     /// One integration: its settings, where its provider sends people
     /// back to, whether its secret is set.
     Show { name: String },
-    /// Add an integration. Google and GitHub need the client id and
+    /// Create an integration. Google and GitHub need the client id and
     /// secret the provider gave (asked for, or --secret-stdin), Gitea
     /// and Forgejo (gitea) their issuer too, any OpenID provider (oidc)
     /// its issuer; console_url must be set first. An LDAP directory
     /// (ldap) takes its settings by --config ldap.KEY=VALUE.
     ///
-    /// pkgpod signin add corp --kind gitea --client-id pkgpod --issuer https://git.example.org
+    /// pkgpod signin create corp --kind gitea --client-id pkgpod --issuer https://git.example.org
     ///
-    /// pkgpod signin add dir --kind ldap --config ldap.url=ldaps://ldap.example.org
+    /// pkgpod signin create dir --kind ldap --config ldap.url=ldaps://ldap.example.org
     ///   --config 'ldap.user_dn=uid={user},ou=people,dc=example,dc=org'
-    Add {
+    Create {
         name: String,
         /// google, github, gitea (Gitea and Forgejo), oidc or ldap.
         #[arg(long, value_parser = ["google", "github", "gitea", "oidc", "ldap"])]
@@ -62,28 +62,36 @@ pub enum SigninCmd {
         #[arg(long)]
         enabled: Option<bool>,
     },
-    /// Remove an integration: its users' linked accounts go, and the
+    /// Delete an integration: its users' linked accounts go, and the
     /// team members its group rules added (shown and asked first).
-    Rm {
+    Delete {
         name: String,
         #[command(flatten)]
         yes: super::Yes,
     },
-    /// An integration's group rules; with --set, those in place of all
-    /// it had.
+    /// An integration's group rules: list them, set them all, delete
+    /// them all.
+    #[command(subcommand)]
+    Group(GroupCmd),
+}
+
+/// `pkgpod signin group list|set|delete`.
+#[derive(Subcommand)]
+pub enum GroupCmd {
+    /// An integration's group rules.
+    List { name: String },
+    /// Set an integration's group rules, in place of all it had: members
+    /// of the outside groups PATTERN matches (* any run of characters)
+    /// are put in TEAM, as its admins with :admin.
     ///
-    /// pkgpod signin groups corp --set 'acme:devs=devs' --set 'acme:ops=ops:admin'
-    Groups {
+    /// pkgpod signin group set corp 'acme:devs=devs' 'acme:ops=ops:admin'
+    Set {
         name: String,
-        /// A rule: members of the outside groups PATTERN matches (*
-        /// any run of characters) are put in TEAM, as its admins with
-        /// :admin.
-        #[arg(long = "set", value_name = "PATTERN=TEAM[:admin]")]
+        #[arg(required = true, value_name = "PATTERN=TEAM[:admin]")]
         rules: Vec<String>,
-        /// Remove every rule.
-        #[arg(long, conflicts_with = "rules")]
-        clear: bool,
     },
+    /// Delete every group rule of an integration.
+    Delete { name: String },
 }
 
 /// What `add` and `set` set.
@@ -276,7 +284,7 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             let v = c.get(&at(&name))?;
             x.print(&v, show);
         }
-        SigninCmd::Add {
+        SigninCmd::Create {
             name,
             kind,
             set,
@@ -356,36 +364,39 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
             let v = c.send(Method::PATCH, &at(&name), &body)?;
             x.print(&v, show);
         }
-        SigninCmd::Rm { name, yes } => {
+        SigninCmd::Delete { name, yes } => {
             crate::confirm::send(
                 c,
                 Method::DELETE,
                 &at(&name),
                 &Value::Null,
                 yes.yes,
-                &format!("Remove sign-in integration {name}?"),
-                "not removed",
+                &format!("Delete sign-in integration {name}?"),
+                "not deleted",
             )?;
             if !x.json {
-                println!("sign-in integration {name} removed");
+                println!("sign-in integration {name} deleted");
             }
         }
-        SigninCmd::Groups { name, rules, clear } => {
+        SigninCmd::Group(g) => {
+            let (name, rules) = match g {
+                GroupCmd::List { name } => (name, None),
+                GroupCmd::Set { name, rules } => (name, Some(rules)),
+                GroupCmd::Delete { name } => (name, Some(Vec::new())),
+            };
             let path = format!("{}/groups", at(&name));
-            let v = if rules.is_empty() && !clear {
-                c.get(&path)?
-            } else {
+            let v = if let Some(rules) = rules {
                 let mut list = Vec::new();
                 for r in &rules {
-                    let (pattern, team) = r.rsplit_once('=').ok_or_else(|| {
-                        CliError::usage(format!("--set {r:?}: PATTERN=TEAM[:admin]"))
-                    })?;
+                    let (pattern, team) = r
+                        .rsplit_once('=')
+                        .ok_or_else(|| CliError::usage(format!("{r:?}: PATTERN=TEAM[:admin]")))?;
                     let (team, role) = match team.split_once(':') {
                         Some((t, "admin")) => (t, "admin"),
                         Some((t, "member")) => (t, "member"),
                         Some(_) => {
                             return Err(CliError::usage(format!(
-                                "--set {r:?}: the role after the team is admin or member"
+                                "{r:?}: the role after the team is admin or member"
                             )));
                         }
                         None => (team, "member"),
@@ -393,6 +404,8 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
                     list.push(json!({"pattern": pattern, "team": team, "role": role}));
                 }
                 c.send(Method::PUT, &path, &json!(list))?
+            } else {
+                c.get(&path)?
             };
             x.print(&v, |v| {
                 let list = v.as_array().cloned().unwrap_or_default();
@@ -411,7 +424,8 @@ pub(super) fn run(x: &Ctx, cmd: SigninCmd) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `pkgpod user identities [USER] [--unlink ID]`.
+/// `pkgpod user identity list [USER]`, `pkgpod user identity delete ID
+/// [--user USER]`.
 pub(super) fn identities(
     x: &Ctx,
     name: Option<String>,

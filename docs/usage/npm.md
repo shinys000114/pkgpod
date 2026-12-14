@@ -49,7 +49,7 @@ In the console: **New repository**, then **npm**, a name, and under
 With the CLI:
 
 ```sh
-pkgpod repo create js -f npm -s urls=https://pkg.example.org/js/
+pkgpod repo create js --format npm -s urls=https://pkg.example.org/js/
 pkgpod token create ci --repos js --write      # for publishing
 pkgpod token create dev --repos js             # read only, for installs
 ```
@@ -182,7 +182,7 @@ names no package: it is a 404, and the upstream is not asked for it.
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own packages' names or scopes, such as `@team/*`. It wins over `include`. |
 
 ```sh
-pkgpod repo create npm-public -f npm -k proxy -s 'exclude=@team/*' \
+pkgpod repo create npm-public --format npm -k proxy -s 'exclude=@team/*' \
   -s urls=https://pkg.example.org/npm-public/
 ```
 
@@ -196,9 +196,9 @@ tab in the console, or `pkgpod cache`, lists what it keeps, and pins,
 unpins, evicts or fetches ahead of time:
 
 ```sh
-pkgpod cache npm-public list <package>
-pkgpod cache npm-public pin <package>/-/<package>-<version>.tgz
-pkgpod cache npm-public evict <package>/-/<package>-<version>.tgz
+pkgpod cache list npm-public <package>
+pkgpod cache pin npm-public <package>/-/<package>-<version>.tgz
+pkgpod cache evict npm-public <package>/-/<package>-<version>.tgz
 ```
 
 Paths are as `list` shows them; a scoped package's name is one segment
@@ -228,7 +228,7 @@ member is asked for it.
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
-pkgpod repo create npm-all -f npm -k group -s members=js,npm-public \
+pkgpod repo create npm-all --format npm -k group -s members=js,npm-public \
   -s urls=https://pkg.example.org/npm-all/
 pkgpod token create dev --repos npm-all
 ```
@@ -265,13 +265,13 @@ after the status.
 
 ```sh
 # The repository and a token that may publish.
-pkgpod repo create js -f npm -s urls=https://pkg.example.org/js/
+pkgpod repo create js --format npm -s urls=https://pkg.example.org/js/
 T=$(pkgpod token create ci --repos js --write)
 printf 'registry=https://pkg.example.org/js/\n//pkg.example.org/js/:_authToken=%s\n' "$T" > .npmrc
 
 # Publish 1.0.0, label it, publish 1.1.0 as beta.
 npm publish
-pkgpod label js release-1
+pkgpod label set js release-1
 npm version 1.1.0 && npm publish --tag beta
 
 # Move latest, and install.

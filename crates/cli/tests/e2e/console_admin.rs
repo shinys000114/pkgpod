@@ -57,7 +57,7 @@ fn server_jobs_check_and_backup_through_the_api() {
         "{st} {v}"
     );
     let root = s.dir.path().join("backups");
-    s.pkgpod(&format!("settings --backup-dir {}", root.display()));
+    s.pkgpod(&format!("settings set --backup-dir {}", root.display()));
     let (st, v, _) = call(&s, Method::POST, "/api/v1/backup", admin, Value::Null);
     assert_eq!(st, 202, "{v}");
     let backup = v["job"].as_i64().unwrap();
@@ -68,7 +68,7 @@ fn server_jobs_check_and_backup_through_the_api() {
     assert!(made[0].path().join("pkgpod.db").is_file());
     let into = root.display().to_string();
     assert!(j["summary"].as_str().unwrap().contains(&into), "{j}");
-    let v = s.json(&["jobs", "--kind", "backup"]);
+    let v = s.json(&["job", "list", "--kind", "backup"]);
     assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
     for id in [check, backup] {
         let at = format!("/api/v1/jobs/{id}");
@@ -150,8 +150,8 @@ fn people_rights_a_token_once_and_a_team_admin() {
     s.add_user("dev", &[("hello", "write")]);
     s.add_user("lead", &[]);
     s.add_user("other", &[("acme", "read")]);
-    s.pkgpod("team add web --admin lead");
-    s.pkgpod("team join web dev");
+    s.pkgpod("team create web --admin lead");
+    s.pkgpod("team add web dev");
     s.pkgpod("grant set acme team:web read");
     let boss = Console::admin(&s, "boss");
     let people = boss.text("/people");
@@ -221,7 +221,7 @@ fn people_rights_a_token_once_and_a_team_admin() {
 
     // Server admin taken away by a quiet Remove…, as People's are.
     s.cli_in(
-        &["user", "add", "ops", "--admin", "--password-stdin"],
+        &["user", "create", "ops", "--admin", "--password-stdin"],
         "ops-password",
     )
     .unwrap();
@@ -292,7 +292,7 @@ fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
     s.add_repo("quietbox files");
     s.add_user("ann", &[("hello", "read")]);
     s.add_user("bob", &[("quietbox", "write")]);
-    s.pkgpod("team add blue --admin bob");
+    s.pkgpod("team create blue --admin bob");
     let token_of = |c: &Console, name: &str, repo: &str| -> String {
         let form = [("name", name), ("role", "read"), ("repos", repo)];
         let made = c.send("/c/tokens", &form);
@@ -329,8 +329,8 @@ fn people_rights_answer_alike_for_whom_the_viewer_is_not_shown() {
     // A teammate's row the viewer may not open says nothing of what
     // they can do; the viewer's own does.
     s.add_user("carol", &[("hello", "write")]);
-    s.pkgpod("team add green --admin carol");
-    s.pkgpod("team join green ann");
+    s.pkgpod("team create green --admin carol");
+    s.pkgpod("team add green ann");
     let page = ann.text("/people");
     for want in [
         "<td>Person, in green</td><td></td><td></td>",
@@ -508,7 +508,7 @@ fn webhook_form_keeps_the_events_it_does_not_show() {
     let s = Server::start();
     let to = "http://127.0.0.1:9/hook";
     let events = "version,label,mirror-lag,held,state";
-    s.cli(&["webhook", "add", "h", to, "--events", events])
+    s.cli(&["webhook", "create", "h", to, "--events", events])
         .unwrap();
     let console = Browser::admin(&s, "ops", "ops-password");
     let page = console.page("/admin/server/publishing");

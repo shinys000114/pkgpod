@@ -4,7 +4,7 @@
 //! list ([`LIST`]): each one's name, kind and default, its check,
 //! whether a dump carries it and why it is going away. The settings
 //! API shows and sets those it lists as [`Setting::api`] (its body is
-//! a [`Change`]), `pkgpod settings` has a flag for each of them and a
+//! a [`Change`]), `pkgpod settings set` has a flag for each of them and a
 //! dump's import takes in those it carries, each read again by its
 //! check; a row no setting here names is no setting of this build.
 
@@ -40,7 +40,7 @@ pub enum Kind {
 pub struct Setting {
     pub name: &'static str,
     pub kind: Kind,
-    /// Shown and set by the settings API and `pkgpod settings`; one
+    /// Shown and set by the settings API and `pkgpod settings show|set`; one
     /// that is not is set by calls of its own (the default signing
     /// key's, by the keys').
     pub api: bool,

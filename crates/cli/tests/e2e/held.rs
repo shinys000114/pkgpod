@@ -14,7 +14,7 @@ use crate::formats::{repo, user};
 /// A hook "q" that holds every upload for review, run by `repo`.
 pub(crate) fn hold_uploads(s: &Server, repo: &str) {
     let say = "echo '{\"result\":\"quarantine\",\"message\":\"q looked\"}'";
-    s.cli(&["hooks", "add", "q", "--command", "/bin/sh", "-c", say])
+    s.cli(&["hook", "create", "q", "--command", "/bin/sh", "-c", say])
         .unwrap();
     s.cli(&["repo", "set", repo, "hooks_before=q"]).unwrap();
 }
@@ -88,7 +88,7 @@ fn served(s: &Server, path: &str) -> (u16, String) {
 #[test]
 fn a_secret_holds_an_upload_for_review() {
     let s = Server::start();
-    repo(&s, "acme -f files -s visibility=public");
+    repo(&s, "acme --format files -s visibility=public");
 
     // The API: 202, the id in the header and the body.
     let r = api_upload(&s, "acme", "conf/hello.txt", &secret_text());
@@ -131,13 +131,13 @@ fn a_secret_holds_an_upload_for_review() {
         out.contains("conf/hello.txt") && out.contains("secrets"),
         "{out}"
     );
-    let out = cli_ok(&s, &format!("held list acme {id}"));
+    let out = cli_ok(&s, &format!("held show acme {id}"));
     assert!(
         out.contains("found gitlab-token in conf/hello.txt"),
         "{out}"
     );
     // Another repository's id is not found there.
-    repo(&s, "other -f files");
+    repo(&s, "other --format files");
     let (st, _) = api(&s, M::GET, &format!("/api/v1/repos/other/held/{id}"), None);
     assert_eq!(st, 404);
 
@@ -254,7 +254,7 @@ fn stored_zip(name: &str, data: &[u8], method: u16) -> Vec<u8> {
 #[test]
 fn the_scanner_reads_a_jar_behind_a_launch_script() {
     let s = Server::start();
-    repo(&s, "acme -f files");
+    repo(&s, "acme --format files");
     let upload = |path: &str, member: &[u8], method: u16| {
         let mut f = b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".to_vec();
         f.extend(stored_zip("config.properties", member, method));
@@ -284,13 +284,13 @@ fn the_scanner_reads_a_jar_behind_a_launch_script() {
 #[test]
 fn hooks_decide_what_is_published() {
     let s = Server::start();
-    repo(&s, "acme -f files -s visibility=public");
+    repo(&s, "acme --format files -s visibility=public");
     let say = |name: &str, result: &str| {
         let json = format!("echo '{{\"result\":\"{result}\",\"message\":\"{name} said so\"}}'");
         let out = s
             .cli(&[
-                "hooks",
-                "add",
+                "hook",
+                "create",
                 name,
                 "--timeout",
                 "20",
@@ -306,8 +306,8 @@ fn hooks_decide_what_is_published() {
     say("r", "reject");
     say("w", "warn");
     s.cli(&[
-        "hooks",
-        "add",
+        "hook",
+        "create",
         "boom",
         "--command",
         "/bin/sh",
@@ -322,7 +322,7 @@ fn hooks_decide_what_is_published() {
         Some(json!({"name": "q", "argv": ["/bin/true"]})),
     );
     assert_eq!(st, 409);
-    let out = s.cli(&["hooks", "test", "q"]).unwrap();
+    let out = s.cli(&["hook", "test", "q"]).unwrap();
     assert!(
         out.contains("q: quarantine") && out.contains("q said so"),
         "{out}"
@@ -351,11 +351,11 @@ fn hooks_decide_what_is_published() {
     ] {
         assert!(v["settings"].get(k).is_none(), "{k}: {v}");
     }
-    let e = cli_fails(&s, "hooks remove r");
+    let e = cli_fails(&s, "hook delete r");
     assert!(e.contains("acme"), "{e}");
     // Named after publishing only: kept too, the repository named.
-    repo(&s, "later -f files -s hooks_after=w");
-    let e = cli_fails(&s, "hooks remove w");
+    repo(&s, "later --format files -s hooks_after=w");
+    let e = cli_fails(&s, "hook delete w");
     assert!(e.contains("hooks_after of later"), "{e}");
 
     // A reject: refused, the hook's words.
@@ -430,10 +430,12 @@ fn hooks_decide_what_is_published() {
     // added.
     let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
     let (url, got) = receiver(code);
-    let e = s.cli(&["hooks", "add", "web", "--http", &url]).unwrap_err();
+    let e = s
+        .cli(&["hook", "create", "web", "--http", &url])
+        .unwrap_err();
     assert!(e.contains("console_url, which is not set"), "{e}");
-    cli_ok(&s, &format!("settings --console-url {}", s.api));
-    s.cli(&["hooks", "add", "web", "--http", &url]).unwrap();
+    cli_ok(&s, &format!("settings set --console-url {}", s.api));
+    s.cli(&["hook", "create", "web", "--http", &url]).unwrap();
     cli_ok(&s, "repo set acme hooks_before=q,web");
     let r = api_upload(&s, "acme", "c.txt", "hello held\n");
     assert_eq!(r.status, 202, "{}", r.body);
@@ -488,23 +490,23 @@ fn hooks_decide_what_is_published() {
         "{h}"
     );
     assert_eq!(got.lock().unwrap().len(), 1, "not posted");
-    let e = cli_fails(&s, "hooks test web");
+    let e = cli_fails(&s, "hook test web");
     assert!(e.contains("console_url"), "{e}");
     cli_ok(&s, &format!("held reject acme {id} -y"));
 
-    let out = cli_ok(&s, "hooks list");
+    let out = cli_ok(&s, "hook list");
     assert!(out.contains("web") && out.contains("acme"), "{out}");
     cli_ok(&s, "repo set acme hooks_before=");
-    cli_ok(&s, "hooks remove r");
+    cli_ok(&s, "hook delete r");
     assert_eq!(audited_rows(&s, "acme", "upload rejected").len(), 2);
     // A hook that echoes what it was given and exits with 1 rejects,
     // whatever JSON it echoed; its reason, from all of its JSON, is
     // what the client is told.
     let echo = "echo '{\"result\":\"pass\"}'; exit 1";
-    s.cli(&["hooks", "add", "echo", "--command", "/bin/sh", "-c", echo])
+    s.cli(&["hook", "create", "echo", "--command", "/bin/sh", "-c", echo])
         .unwrap();
     let why = "echo '{\"result\":\"pass\",\"message\":\"a licence not allowed\"}'; exit 1";
-    s.cli(&["hooks", "add", "lic", "--command", "/bin/sh", "-c", why])
+    s.cli(&["hook", "create", "lic", "--command", "/bin/sh", "-c", why])
         .unwrap();
     cli_ok(&s, "repo set acme hooks_before=echo");
     let r = api_upload(&s, "acme", "e.txt", "hello\n");
@@ -530,7 +532,7 @@ fn hooks_decide_what_is_published() {
 #[test]
 fn a_release_keeps_what_changed_since() {
     let s = Server::start();
-    repo(&s, "acme -f files -s visibility=public");
+    repo(&s, "acme --format files -s visibility=public");
     let r = api_upload(&s, "acme", "x/one.txt", &secret_text());
     assert_eq!(r.status, 202);
     let one: i64 = r.h("x-pkgpod-held").unwrap().parse().unwrap();
@@ -569,8 +571,8 @@ fn twine_and_chart_uploads_are_held() {
         return;
     }
     let s = Server::start();
-    let w = crate::formats::repo_token(&s, "py -f pypi");
-    repo(&s, "charts -f helm");
+    let w = crate::formats::repo_token(&s, "py --format pypi");
+    repo(&s, "charts --format helm");
     let c = crate::formats::token(&s, "charts-w", "charts", true);
     hold_uploads(&s, "py");
     cli_ok(&s, "repo set charts hooks_before=q");
@@ -616,9 +618,9 @@ fn held_release_through_a_group_is_guarded_again() {
     let s = Server::start();
     cli_each(
         &s,
-        "repo create xd -f npm
-         repo create xh -f npm
-         repo create xg -f npm -k group -s members=xd,xh -s deploy=xd",
+        "repo create xd --format npm
+         repo create xh --format npm
+         repo create xg --format npm -k group -s members=xd,xh -s deploy=xd",
     );
     hold_uploads(&s, "xd");
     let w = s.add_token("w --repos xd,xh,xg --write");
@@ -720,7 +722,7 @@ fn npm_put(s: &Server, t: &str, repo: &str, name: &str, version: &str) -> (u16, 
 #[test]
 fn held_uploads_are_checked_as_their_uploaders() {
     let s = Server::start();
-    cli_ok(&s, "repo create js -f npm");
+    cli_ok(&s, "repo create js --format npm");
     let w = cli_token(&s, "w --repos js --write");
     let a = cli_token(&s, "a --repos js --admin");
     hold_uploads(&s, "js");
@@ -781,7 +783,7 @@ fn held_uploads_are_checked_as_their_uploaders() {
 #[test]
 fn an_oci_push_over_an_immutable_tag_is_refused_not_held() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s immutable_tags=v*");
+    s.mkrepo("img --format oci -s visibility=public -s immutable_tags=v*");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     reg.push_image("img/app", "v1", b"hello layer");
@@ -813,7 +815,7 @@ fn an_oci_push_over_an_immutable_tag_is_refused_not_held() {
 #[test]
 fn oci_layers_are_scanned() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    s.mkrepo("img --format oci -s visibility=public -s scan_verdict=reject");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let sha = |b: &[u8]| format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b).sha256);
@@ -888,7 +890,7 @@ fn oci_layers_are_scanned() {
 #[test]
 fn oci_a_push_by_digest_alone_is_checked() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    s.mkrepo("img --format oci -s visibility=public -s scan_verdict=reject");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let anon = Reg::of(&s, None);
@@ -983,7 +985,7 @@ fn oci_a_push_by_digest_alone_is_checked() {
 #[test]
 fn oci_index_children_are_checked_once() {
     let s = Server::start();
-    s.mkrepo("img -f oci -s visibility=public -s scan_verdict=reject");
+    s.mkrepo("img --format oci -s visibility=public -s scan_verdict=reject");
     let w = s.mktoken("w --repos img --write");
     let reg = Reg::of(&s, Some(&w));
     let sha = |b: &[u8]| format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b).sha256);

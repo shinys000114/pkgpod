@@ -109,14 +109,14 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
     }
     repo(
         &s,
-        "site -f files -s visibility=public -s urls=http://files.test/",
+        "site --format files -s visibility=public -s urls=http://files.test/",
     );
     let (st, headers, _) = ask("GET", "files.test", None);
     assert_eq!(st, 404);
     assert!(varies(&headers), "{headers:?}");
-    let spec = "tfhost -f terraform -s visibility=private -s urls=http://tf.test/priv/";
+    let spec = "tfhost --format terraform -s visibility=private -s urls=http://tf.test/priv/";
     repo(&s, spec);
-    repo(&s, "tfa -f terraform -s visibility=private");
+    repo(&s, "tfa --format terraform -s visibility=private");
     s.cli(&["grant", "set", "tfhost", "user:rd", "read"])
         .unwrap();
     // Nothing anyone but rd may read: as before, but to rd at tf.test.
@@ -140,9 +140,9 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
     assert_eq!(names("tf.test", Some("rd")), rd_reads);
     // A public registry after the private ones: named to who may read
     // no other, the answer varying by caller.
-    let spec = "tfpub -f terraform -s visibility=public -s urls=http://tf.test/z/pub/";
+    let spec = "tfpub --format terraform -s visibility=public -s urls=http://tf.test/z/pub/";
     repo(&s, spec);
-    repo(&s, "tfb -f terraform -s visibility=public");
+    repo(&s, "tfb --format terraform -s visibility=public");
     for who in [None, Some("dev")] {
         let named = (names("tf.test", who), names("other.test", who));
         let want = (
@@ -168,7 +168,7 @@ fn terraform_bug_cut_module_refused_and_paths() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "tf -f terraform");
+    let tok = repo_token(&s, "tf --format terraform");
     let module = tf_module(&s.dir.path().join("tfbug"), 4000);
     let upload = |data: &[u8], version: &str| {
         let q = format!("namespace=team&name=greeting&system=null&version={version}");
@@ -208,7 +208,10 @@ fn terraform_registry_with_terraform_and_tofu() {
     let port = tls_listener(&mut s, &work, TF_HOST);
     let host = format!("{TF_HOST}:{port}");
     main_key(&s);
-    let tok = repo_token(&s, &format!("tf -f terraform -s urls=https://{host}/tf/"));
+    let tok = repo_token(
+        &s,
+        &format!("tf --format terraform -s urls=https://{host}/tf/"),
+    );
     // A real provider (null), from the public registry, published here.
     std::fs::write(
         work.join("get.tf"),
@@ -257,7 +260,7 @@ fn terraform_registry_with_terraform_and_tofu() {
     };
     let version = |v: &str| format!("upload?namespace=team&name=greeting&system=null&version={v}");
     answered(201, put(&version("1.0.0"), module("1.0.0")));
-    s.cli(&["label", "tf", "first"]).unwrap();
+    s.cli(&["label", "set", "tf", "first"]).unwrap();
     let (st, out) = put(&version("1.1.0"), module("1.1.0"));
     assert_eq!(st, 201, "{out}");
     // The configuration: the provider and the module from here.

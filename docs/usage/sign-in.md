@@ -193,15 +193,15 @@ again or they are given a password, and the console says so before
 and after.
 
 ```sh
-pkgpod user identities                # yours
-pkgpod user identities alice          # a user's (server admins)
-pkgpod user identities --unlink 3     # unlink one of yours
+pkgpod user identity list                 # yours
+pkgpod user identity list alice           # a user's (server admins)
+pkgpod user identity delete 3             # unlink one of yours (--user alice: hers)
 ```
 
 The API: `GET /api/v1/me/identities`, `DELETE
 /api/v1/me/identities/<id>`; a server admin's `GET` and `DELETE` of
 `/api/v1/users/<user>/identities[/<id>]`, whose unlink answers
-`no_way_in` (and `pkgpod user identities <user> --unlink <id>` warns)
+`no_way_in` (and `pkgpod user identity delete <id> --user <user>` warns)
 when it left the user no way to sign in. Unlinking yours takes all
 your rights: a session, your password, or a token of role admin that
 names no repository (`pkgpod login -u <user> --admin`); the token
@@ -311,7 +311,7 @@ listed under their Tokens (delete it there to cut the device off). A
 code works once and for 10 minutes; one address has at most 20 under
 way at once (where pkgpod knows it: see `trusted_proxies` in
 operations). A server admin turns device login
-on (Server, Sign-in, Devices; `pkgpod settings --device-login true`);
+on (Server, Sign-in, Devices; `pkgpod settings set --device-login true`);
 it needs `console_url`. Off, the page says so, and the device's owner
 pastes a token instead.
 
@@ -353,13 +353,14 @@ the commands it shows.
 ```sh
 pkgpod token create apt --repos ppa                    # read ppa only
 pkgpod token create ci --repos ppa,files --write       # upload to those two
-pkgpod token create nightly --write --expires-days 30
-pkgpod token create ops --admin --expires-days 7       # as you: admin where you are one
+pkgpod token create nightly --write --expires 30d
+pkgpod token create ops --admin --expires 7d       # as you: admin where you are one
 pkgpod token list            # --all: everyone's (server admins)
 pkgpod token delete <id>
 ```
 
-`--expires-days` takes 1 to 36500; left out, the token never expires.
+`--expires` takes whole days, 1 to 36500 (`30d`, or `30`); left out,
+the token never expires.
 `--repos` names repositories you may read (another name is answered
 404, as one that is not there), each whole or as `<repo>:<prefix>/`
 ([Security notes](../operations.md#security-notes)). A token makes no
@@ -382,7 +383,7 @@ the master names until the master expires at the latest. The console
 shows the command for the hosts with the token; from the CLI:
 
 ```sh
-pkgpod token create apt-hosts --master --repos ppa --expires-days 90
+pkgpod token create apt-hosts --master --repos ppa --expires 90d
 ```
 
 On each host, with the master token in the environment (it is not
@@ -474,7 +475,7 @@ Most changes in pkgpod can be undone: a removed package is in the
 versions kept, a rollback goes back. These cannot, and pkgpod calls
 them "delete for good" on screen (the CLI and the API say "destroy"):
 
-- deleting a repository, a version of a file (`pkgpod history --rm`),
+- deleting a repository, a version of a file (`pkgpod history rm`),
   or an upload held for review (Reject…);
 - keeping fewer versions (a lower `keep_versions` or `keep_days`, a
   mirror's versions turned off, a `file_history` rule that keeps

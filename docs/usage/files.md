@@ -59,8 +59,8 @@ In the console (server admins): New repository, Files (hosted, mirror
 or group). With the CLI:
 
 ```sh
-pkgpod repo create tools -f files -s urls=https://pkg.example.org/tools/
-pkgpod repo create tools -f files -s visibility=public -s replace=admin    # or: public, admins alone replace files
+pkgpod repo create tools --format files -s urls=https://pkg.example.org/tools/
+pkgpod repo create tools --format files -s visibility=public -s replace=admin    # or: public, admins alone replace files
 ```
 
 ## Uploading
@@ -263,7 +263,7 @@ A file at the path always comes first. Versions answer HEAD, ranges
 and conditional requests as files do (their ETag is their sha256).
 
 ```sh
-pkgpod history storage monthly/acme/hello.img.xz   # newest first; * marks the current one
+pkgpod history list storage monthly/acme/hello.img.xz   # newest first; * marks the current one
 curl -fOJ https://pkg.example.org/storage/monthly/acme/hello.img.xz?version=20261101
 ```
 
@@ -277,7 +277,7 @@ audit row (`file version delete`). What it deletes is said first, and
 done when confirmed:
 
 ```sh
-pkgpod history storage monthly/acme/hello.img.xz --rm 3
+pkgpod history rm storage monthly/acme/hello.img.xz 3
 ```
 
 The API's `DELETE /api/v1/repos/<repo>/history?path=<path>&version=<n>`
@@ -404,7 +404,7 @@ sync fetches nothing that did not change (a local file whose time no
 HTTP date can say, left by an rsync sync, is fetched again).
 
 ```sh
-pkgpod repo create isos -f files -k mirror -s source=https://files.example.org/isos/ \
+pkgpod repo create isos --format files -k mirror -s source=https://files.example.org/isos/ \
   -s excludes='*.tmp,/old/' -s "schedule=0 3 * * *" -s visibility=public
 pkgpod sync isos --wait
 ```
@@ -425,7 +425,7 @@ takes](../operations.md#versioned-mirrors).
 ```sh
 pkgpod repo set isos versions=true keep_days=90
 pkgpod sync isos --wait                 # ...; version 1
-pkgpod label isos release-12
+pkgpod label set isos release-12
 curl -O https://pkg.example.org/isos/@release-12/netinst.iso
 ```
 
@@ -462,7 +462,7 @@ A proxy reads a file server (cloud images, ISOs) when a client asks,
 and keeps what it fetched; nothing is synced ahead.
 
 ```sh
-pkgpod repo create debian-cloud -f files -k proxy \
+pkgpod repo create debian-cloud --format files -k proxy \
   -s upstream=https://cloud.debian.org/ -s visibility=public -s max_mib=102400
 curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
 ```
@@ -494,7 +494,8 @@ curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian
 - Another `upstream` forgets what was kept, and stops the downloads
   from the old one: their clients are answered at once, with an error.
 - `max_mib` bounds what is kept (the least recently used unpinned files
-  go first); `pkgpod cache <name>` lists, pins, evicts and prefetches.
+  go first); `pkgpod cache list|pin|evict|prefetch <name>` lists, pins,
+  evicts and prefetches.
 - As a group's last member it answers what the members before it do
   not have, and its upstream's entries show in the group's listings;
   while its upstream cannot be listed, a listing of the group's other
@@ -525,7 +526,7 @@ mirror member has now comes from a proxy, whoever had it before. Its `reserve`,
 - `release`: exact paths a proxy member answers again though reserved.
 
 ```sh
-pkgpod repo create all-tools -f files -k group -s members=tools,isos
+pkgpod repo create all-tools --format files -k group -s members=tools,isos
 pkgpod repo set all-tools 'reserve=tools/*' 'block=tools/old/*'
 ```
 
@@ -548,10 +549,10 @@ deploy member, nothing is uploaded to a group (405).
 ## Example
 
 ```sh
-pkgpod repo create tools -f files -s visibility=public
+pkgpod repo create tools --format files -s visibility=public
 pkgpod token create ci --repos tools --write
 curl -u token:<token> -T tool-1.0.tar.gz https://pkg.example.org/tools/tool/1.0/tool-1.0.tar.gz
-pkgpod label tools release-1
+pkgpod label set tools release-1
 pkgpod op tools move from=tool/1.0 to=tool/1.0.0 -y
 curl -fO https://pkg.example.org/tools/tool/1.0.0/tool-1.0.tar.gz
 curl -fO https://pkg.example.org/tools/@release-1/tool/1.0/tool-1.0.tar.gz    # as it was

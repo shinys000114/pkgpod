@@ -234,7 +234,7 @@ fn console_changes_need_their_rights() {
         s.add_repo(&format!("{r} deb sign=false"));
         s.pkgpod(&format!("op {r} dist-set name=noble -y"));
     }
-    s.pkgpod("label web keep");
+    s.pkgpod("label set web keep");
     // A plan is applied by whoever made it: the server admin's session.
     let (c, sid, csrf) = console_session(&s, "boss", "boss-password-1");
     let mut boss = Console {
@@ -301,13 +301,13 @@ fn console_changes_need_their_rights() {
     let path = "/api/v1/repos/fl/share";
     let (_, v, _) = call(&s, Method::POST, path, admin, json!({"path": "a/a.txt"}));
     let link = v["id"].as_i64().unwrap();
-    s.cli(&["hooks", "add", "t-rm", "--command", "/bin/true"])
+    s.cli(&["hook", "create", "t-rm", "--command", "/bin/true"])
         .unwrap();
     for (u, role) in [("reader", "read"), ("writer", "write"), ("lead", "admin")] {
         s.add_user(u, &[("*", role)]);
     }
     s.add_user("other", &[("web", "read")]);
-    s.pkgpod("team add devs");
+    s.pkgpod("team create devs");
     s.cli(&["key", "generate", "k1", "K1 <k1@example.invalid>"])
         .unwrap();
     // A rotation to take back, of keys nothing else names.
@@ -325,13 +325,13 @@ fn console_changes_need_their_rights() {
     ));
     s.pkgpod(&format!("listener set extra 127.0.0.1:{}", free_port()));
     s.pkgpod("host set pkg.example.org --title Packages");
-    s.pkgpod("trust add t-srv --github org/app --user other --repos web --audience pkgpod");
+    s.pkgpod("trust create t-srv --github org/app --user other --repos web --audience pkgpod");
     s.pkgpod("token create spare");
     let (_, v, _) = call(&s, Method::GET, "/api/v1/tokens", admin, Value::Null);
     let spare = v.as_array().unwrap().iter().find(|t| t["name"] == "spare");
     let spare = spare.unwrap()["id"].as_i64().unwrap();
     let (hook, _) = receiver(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200)));
-    s.pkgpod(&format!("webhook add w {hook} --events version"));
+    s.pkgpod(&format!("webhook create w {hook} --events version"));
     let (_, v, _) = call(
         &s,
         Method::POST,
@@ -355,7 +355,7 @@ fn console_changes_need_their_rights() {
     }
     // Lane h (P9h): a hook told of a repository's versions after
     // publishing, its deliveries settled too.
-    s.cli(&["hooks", "add", "told", "--command", "/bin/true"])
+    s.cli(&["hook", "create", "told", "--command", "/bin/true"])
         .unwrap();
     s.add_repo("ht files hooks_after=told");
     s.upload_text("ht", "t.txt", "t");
@@ -373,7 +373,7 @@ fn console_changes_need_their_rights() {
     jobs_done(&s, admin);
     // P10b lane c: a device waiting for its login to be approved.
     s.pkgpod(&format!(
-        "settings --device-login true --console-url {}",
+        "settings set --device-login true --console-url {}",
         s.api
     ));
     let ask = json!({"name": "box"});
@@ -782,7 +782,7 @@ fn console_links_lead_to_pages_there() {
         "tool",
         "fl -s path=tool/1.0/ -s link=tool/latest",
     );
-    s.pkgpod("label fl stable");
+    s.pkgpod("label set fl stable");
     let nothing = s.url("/nothing/");
     s.add_repo(&format!("mir deb mirror source={nothing} dists=noble"));
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
@@ -790,7 +790,7 @@ fn console_links_lead_to_pages_there() {
     s.add_repo("py pypi");
     // P9c lane c: a version hidden, an upload held for review (its
     // hook on Server → Hooks), a scan for secrets.
-    s.pkgpod("state fl tool.tar.gz@1.0 hidden --reason old");
+    s.pkgpod("state set fl tool.tar.gz@1.0 hidden --reason old");
     s.add_repo("hd files");
     crate::held::hold_uploads(&s, "hd");
     s.upload_text("hd", "h/1/h.txt", "h one");
@@ -932,9 +932,9 @@ fn server_sections_jobs_and_logs() {
     assert!(listed, "{failed}");
     let ok = ops.text("/admin/server/jobs?state=ok&repo=mir");
     assert!(ok.contains("No job like that"), "{ok}");
-    let v = s.json(&["jobs", "--state", "failed"]);
+    let v = s.json(&["job", "list", "--state", "failed"]);
     assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
-    let v = s.json(&["jobs", "--kind", "import"]);
+    let v = s.json(&["job", "list", "--kind", "import"]);
     assert!(v.as_array().unwrap().is_empty(), "{v}");
     // The log: the failed sync, its outside text shown as text.
     let logs = ops.text("/admin/server/logs?level=warn");
@@ -943,10 +943,10 @@ fn server_sections_jobs_and_logs() {
     assert!(escaped, "{logs}");
     let errors = ops.text("/admin/server/logs?level=error");
     assert!(!errors.contains("sync of mir failed"), "{errors}");
-    let l = s.pkgpod("logs --level warn --grep mir");
+    let l = s.pkgpod("job log --level warn --grep mir");
     let ok = l.contains("WARN") && l.contains("sync of mir failed");
     assert!(ok, "{l}");
-    let v = s.json(&["logs", "-n", "1"]);
+    let v = s.json(&["job", "log", "-n", "1"]);
     assert_eq!(v["entries"].as_array().unwrap().len(), 1, "{v}");
     // Not for others.
     s.add_user("dev", &[]);
@@ -966,7 +966,7 @@ fn console_login_pages_and_csrf() {
     let s = Server::start();
     s.add_repo("web deb sign=false");
     s.cli_in(
-        &["user", "add", "ann", "--admin", "--password-stdin"],
+        &["user", "create", "ann", "--admin", "--password-stdin"],
         "ann-password",
     )
     .unwrap();
@@ -1921,7 +1921,7 @@ fn console_versions_labels_and_activity() {
     let ver = Console::admin(&s, "ver");
     s.add_repo("f files");
     s.cli_upload_text("a.txt", "a", "f");
-    s.pkgpod("label f first");
+    s.pkgpod("label set f first");
     // Versions to tick and compare; the current one in detail, to label
     // and with its labels' addresses.
     let v = ver.text("/r/f/versions");
@@ -1990,8 +1990,8 @@ fn console_copy_access_usage_and_glance() {
     assert!(ok, "{v}");
     // Who has access, as enforced: a team's grant.
     s.add_user("dev", &[]);
-    s.pkgpod("team add boards");
-    s.pkgpod("team join boards dev");
+    s.pkgpod("team create boards");
+    s.pkgpod("team add boards dev");
     s.pkgpod("grant set bsp team:boards write");
     let st = adm.text("/r/bsp/access");
     assert!(
@@ -2278,7 +2278,7 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
             s.pkgpod(&format!("upload {repo} {} -s dists=noble", deb.display()));
         }
     }
-    s.pkgpod("label web stable");
+    s.pkgpod("label set web stable");
     s.add_user("ann", &[("web", "read")]);
     let boss = Console::admin(&s, "boss");
     let ann = Console::login(&s, "ann", "ann-password");
@@ -2444,7 +2444,7 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
     s.add_repo("acme files");
     s.add_repo("quietsrc files");
     s.upload_text("acme", "a.txt", "a");
-    s.pkgpod("label acme prod");
+    s.pkgpod("label set acme prod");
     s.upload_text("acme", "b.txt", "b");
     s.upload_text("quietsrc", "fix.txt", "fix");
     s.pkgpod("hotfix acme --on prod --as prod-fix --from quietsrc fix.txt -y");
@@ -2524,7 +2524,7 @@ fn console_use_pin_a_snapshot_by_time_or_label() {
     let s = Server::start();
     s.add_repo("web deb sign=false origin=Acme urls=http://pkg.example.invalid/web/");
     s.pkgpod("op web dist-set name=noble -y");
-    s.pkgpod("label web prod");
+    s.pkgpod("label set web prod");
     s.add_repo("bsp deb sign=false");
     s.pkgpod("op bsp dist-set name=noble -y");
     let adm = Console::admin(&s, "adm");
@@ -2582,7 +2582,7 @@ fn console_search_by_sha256() {
     s.add_repo("acme files");
     s.add_repo("hush files");
     s.upload_text("acme", "hello.txt", "hello");
-    s.pkgpod("label acme rel");
+    s.pkgpod("label set acme rel");
     s.upload_text_replacing("acme", "hello.txt", "hello 2");
     s.upload_text("hush", "secret.txt", "hello");
     s.upload_text("hush", "only.txt", "only here");
@@ -2632,7 +2632,7 @@ fn console_search_by_sha256() {
     // current version still.
     s.add_repo("fixed files");
     s.upload_text("fixed", "tool.txt", "tool 1");
-    s.pkgpod("label fixed prod");
+    s.pkgpod("label set fixed prod");
     let fix = s.dir.path().join("fix.txt");
     std::fs::write(&fix, "the fix").unwrap();
     s.pkgpod(&format!(
@@ -2678,7 +2678,7 @@ fn console_label_form_makes_a_rolling_label() {
         "{made}"
     );
     let edge = |s: &Server| {
-        let v = s.json(&["labels", "acme"]);
+        let v = s.json(&["label", "list", "acme"]);
         (
             v[0]["name"].clone(),
             v[0]["version"].clone(),
@@ -2692,7 +2692,7 @@ fn console_label_form_makes_a_rolling_label() {
     let form = [("version", "3"), ("name", "keep"), ("note", "")];
     adm.send("/c/r/acme/labels", &form);
     s.upload_text("acme", "c.txt", "c");
-    let v = s.json(&["labels", "acme"]);
+    let v = s.json(&["label", "list", "acme"]);
     let keep = v.as_array().unwrap().iter().find(|l| l["name"] == "keep");
     let keep = keep.unwrap();
     assert_eq!(
@@ -3025,7 +3025,7 @@ fn console_use_pins_a_versioned_mirror_with_apt() {
     assert!(!ok && said.contains(&format!("/up/@{t1}")), "{said}");
 
     // A label: its address; the Versions tab says how apt takes a time.
-    s.pkgpod("label mir first --version 1");
+    s.pkgpod("label set mir first --version 1");
     let used = adm.text("/r/mir/use?at=first");
     assert!(
         used.contains(&format!(
@@ -3381,9 +3381,9 @@ fn console_menu_logs_in_a_device_where_device_login_is_on() {
     let device = |c: &Console| c.get("/device").send().unwrap().status().as_u16();
     assert!(!boss.text("/account").contains(link));
     assert_eq!(device(&boss), 403);
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     assert!(!boss.text("/account").contains(link));
-    s.pkgpod("settings --device-login true");
+    s.pkgpod("settings set --device-login true");
     for c in [&boss, &reader] {
         let page = c.text("/");
         assert!(page.contains(link), "{page}");

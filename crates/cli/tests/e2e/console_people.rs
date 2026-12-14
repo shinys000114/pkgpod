@@ -271,8 +271,8 @@ fn people_sign_in_drawer_and_lock_out() {
     s.add_user("lead", &[("hello", "admin"), ("acme", "admin")]);
     s.add_user("carol", &[("acme", "write")]);
     s.add_user("erin", &[("acme", "read")]);
-    s.pkgpod("team add devs --admin lead");
-    s.pkgpod("team join devs erin");
+    s.pkgpod("team create devs --admin lead");
+    s.pkgpod("team add devs erin");
     // bob signed in before he had a second step.
     let _bob = Console::login(&s, "bob", "bob-password");
     // carol signs in with a directory's password, erin with an
@@ -530,7 +530,7 @@ fn people_sign_in_drawer_and_lock_out() {
 #[test]
 fn people_let_back_in_with_no_way_in() {
     let s = Server::start();
-    s.pkgpod(&format!("settings --console-url {}", s.api));
+    s.pkgpod(&format!("settings set --console-url {}", s.api));
     crate::twostep::gitea_integration(&s, "corp-sso");
     s.add_user("gus", &[]);
     s.add_user("hal", &[]);

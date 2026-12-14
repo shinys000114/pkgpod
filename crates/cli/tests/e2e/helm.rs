@@ -54,7 +54,7 @@ fn helm_error_bodies_name_no_path() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "hc -f helm");
+    let tok = repo_token(&s, "hc --format helm");
     let work = s.dir.path().join("helmfail");
     let push = |v: &str| {
         let data = chart(&work.join(v), v, "one");
@@ -82,7 +82,7 @@ fn helm_bug_force_forms_order_and_audit() {
     }
     let s = Server::start();
     // An admin of it replaces a version with ?force (replace=admin).
-    s.mkrepo("hc -f helm");
+    s.mkrepo("hc --format helm");
     let tok = s.mktoken("ci --repos hc --admin");
     let work = s.dir.path().join("helmbug");
     let chart = |version: &str, values: &str| {
@@ -153,7 +153,7 @@ fn helm_charts_with_helm() {
     }
     let s = Server::start();
     // An admin of it replaces a version with ?force (replace=admin).
-    s.mkrepo("charts -f helm");
+    s.mkrepo("charts --format helm");
     let tok = s.mktoken("ci --repos charts --admin");
     // Charts made and packaged by helm itself.
     let work = s.dir.path().join("helmwork");
@@ -168,7 +168,7 @@ fn helm_charts_with_helm() {
     let upload = |data: Vec<u8>| put_as(&s, "/charts/upload", &tok, data);
     let chart = |f: &str| std::fs::read(work.join(f)).unwrap();
     answered(201, upload(chart("web-0.1.0.tgz")));
-    s.cli(&["label", "charts", "first"]).unwrap();
+    s.cli(&["label", "set", "charts", "first"]).unwrap();
     answered(201, upload(chart("web-0.2.0.tgz")));
     // A version is uploaded once (other content needs replace).
     let mut other = chart("web-0.1.0.tgz");
@@ -257,7 +257,7 @@ fn helm_app_version_that_looks_like_a_number() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "charts -f helm");
+    let tok = repo_token(&s, "charts --format helm");
     // Packed by hand, as a chart tool other than helm may: appVersion
     // unquoted, which YAML reads as the number 1.1.
     let work = s.dir.path().join("helmnum");
@@ -285,7 +285,7 @@ fn helm_push_to_an_oci_repository() {
         return;
     }
     let s = Server::start();
-    let tok = repo_token(&s, "charts-oci -f oci");
+    let tok = repo_token(&s, "charts-oci --format oci");
     let host = format!("127.0.0.1:{}", s.serve_port);
     for (n, image) in images.into_iter().enumerate() {
         let v = format!("0.{}.0", n + 1);
@@ -315,7 +315,7 @@ fn helm_push_to_an_oci_repository() {
 fn helm_push_held_for_review() {
     for image in images_here(&HELM_IMAGES) {
         let s = Server::start();
-        let tok = repo_token(&s, "charts-oci -f oci");
+        let tok = repo_token(&s, "charts-oci --format oci");
         crate::held::hold_uploads(&s, "charts-oci");
         let host = format!("127.0.0.1:{}", s.serve_port);
         let login = format!("helm registry login {host} --insecure --plain-http -u token -p {tok}");
