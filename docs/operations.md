@@ -98,6 +98,7 @@ defaults; a missing file elsewhere is an error, and so is an unknown key.
 | `listen` | `127.0.0.1:8090` | The management listener: console, API and `/metrics`. |
 | `tls_cert`, `tls_key` | none | PEM files: the management listener speaks TLS. Set both or neither; the server refuses to start with one alone. |
 | `log` | `info` | A tracing filter (`info`, `pkgpod=debug`, ...). `PKGPOD_LOG` in the environment takes its place. |
+| `cli_dir` | `/usr/lib/pkgpod/cli` | The client builds `/cli/` hands out, a file per platform (`pkgpod-linux-x86_64`, `pkgpod-linux-aarch64`), read as they are asked for. Without the server's own platform's, its own binary is handed out for it. |
 
 ```toml
 data_dir = "/var/lib/pkgpod"

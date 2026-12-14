@@ -28,6 +28,11 @@ fn cli_from_the_server() {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     assert_eq!(v["platform"], json!(platform));
     assert_eq!(v["url"], json!(at("/cli/pkgpod")), "{v}");
+    // No client build is there (cli_dir is empty): the server's own
+    // binary, for its own platform alone.
+    let own_build = json!([{"platform": platform, "sha256": want, "size": own.len(),
+        "url": at(&format!("/cli/pkgpod-{platform}")), "client": false}]);
+    assert_eq!(v["builds"], own_build, "{v}");
     let r = reqwest::blocking::get(at("/cli/pkgpod")).unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["etag"], format!("\"{want}\"").as_str());
@@ -69,8 +74,8 @@ fn cli_from_the_server() {
         .unwrap();
     assert_eq!(r.headers()["cache-control"], "no-store");
     let sh = r.text().unwrap();
-    let curl = "curl -fsSL \"https://pkg.example.org/cli/pkgpod\"";
-    assert!(sh.contains(curl) && !sh.contains("evil"), "{sh}");
+    let url = format!("url=\"https://pkg.example.org/cli/pkgpod-{platform}\"");
+    assert!(sh.contains(&url) && !sh.contains("evil"), "{sh}");
     let settings = |action: &str| {
         let st = cli_ok(&s, "settings show");
         let url = st.contains("console_url = https://pkg.example.org");
@@ -101,6 +106,107 @@ fn cli_from_the_server() {
     s.cli(&["settings", "set", "--console-url", ""]).unwrap();
     let sh = get(&at("/cli/install.sh"), None).1;
     assert!(sh.contains(&at("/cli/pkgpod")), "{sh}");
+}
+
+/// With the client builds in the server's cli_dir (as its package puts
+/// them), /cli/ hands out each platform's, the install script picks the
+/// one of its machine and checks it; a build replaced is read again;
+/// without its own platform's, the server's own binary again.
+#[test]
+fn cli_client_builds_from_the_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Server::start();
+    let at = |p: &str| format!("{}{p}", s.api);
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let other = if platform == "linux-aarch64" {
+        "linux-x86_64"
+    } else {
+        "linux-aarch64"
+    };
+    let sha = |b: &[u8]| -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let info = || -> Value { serde_json::from_str(&get(&at("/api/v1/cli"), None).1).unwrap() };
+    let fetch = |p: &str| {
+        let r = reqwest::blocking::get(at(p)).unwrap();
+        let (st, etag) = (r.status().as_u16(), r.headers().get("etag").cloned());
+        (st, etag, r.bytes().unwrap().to_vec())
+    };
+    assert_eq!(fetch(&format!("/cli/pkgpod-{other}")).0, 404);
+
+    // A stand-in client for this machine (a script that runs), made-up
+    // bytes for the other platform.
+    let dir = s.dir.path().join("cli");
+    std::fs::create_dir(&dir).unwrap();
+    let mine = b"#!/bin/sh\necho hello from the client\n".to_vec();
+    let theirs = b"acme aarch64 bytes".to_vec();
+    let put = |name: &str, b: &[u8]| {
+        let tmp = dir.join(".new");
+        std::fs::write(&tmp, b).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, dir.join(name)).unwrap();
+    };
+    put(&format!("pkgpod-{platform}"), &mine);
+    put(&format!("pkgpod-{other}"), &theirs);
+
+    let v = info();
+    assert_eq!(
+        (&v["platform"], &v["sha256"]),
+        (&json!(platform), &json!(sha(&mine))),
+        "{v}"
+    );
+    let builds = v["builds"].as_array().unwrap();
+    for (p, b) in [(platform.as_str(), &mine), (other, &theirs)] {
+        let it = builds.iter().find(|x| x["platform"] == p).unwrap();
+        let want = json!({"platform": p, "sha256": sha(b), "size": b.len(),
+            "url": at(&format!("/cli/pkgpod-{p}")), "client": true});
+        assert_eq!(it, &want, "{v}");
+        let (st, etag, got) = fetch(&format!("/cli/pkgpod-{p}"));
+        assert_eq!((st, &got), (200, b), "{p}");
+        assert_eq!(etag.unwrap(), format!("\"{}\"", sha(b)).as_str());
+    }
+    assert_eq!(fetch("/cli/pkgpod").2, mine, "the own platform's");
+
+    // The script installs this machine's, checked, and it runs.
+    let script = get(&at("/cli/install.sh"), None).1;
+    assert!(script.contains(&sha(&theirs)), "{script}");
+    let bin = s.dir.path().join("bin");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("PKGPOD_BIN", &bin)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ran = Command::new(bin.join("pkgpod")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "hello from the client\n"
+    );
+
+    // Replaced under the running server: the new one, its new digest.
+    let newer = b"#!/bin/sh\necho hello again\n".to_vec();
+    put(&format!("pkgpod-{platform}"), &newer);
+    assert_eq!(info()["sha256"], json!(sha(&newer)));
+    assert_eq!(fetch("/cli/pkgpod").2, newer);
+
+    // Gone: the server's own binary for its platform, nothing for the
+    // other.
+    std::fs::remove_file(dir.join(format!("pkgpod-{platform}"))).unwrap();
+    std::fs::remove_file(dir.join(format!("pkgpod-{other}"))).unwrap();
+    let own = std::fs::read(env!("CARGO_BIN_EXE_pkgpod")).unwrap();
+    let v = info();
+    assert_eq!(v["sha256"], json!(sha(&own)), "{v}");
+    assert_eq!(v["builds"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(fetch(&format!("/cli/pkgpod-{other}")).0, 404);
 }
 
 /// `pkgpod settings set` takes the settings the server describes (GET
@@ -164,6 +270,54 @@ fn settings_flags_come_from_the_server() {
     let (code, e) = s.unparsed("settings set --acme 1");
     assert!(code == 2 && e.contains("--acme"), "{code} {e}");
     assert_eq!(s.json(&["settings", "show"])["jobs_days"], 120);
+}
+
+/// A server without the settings' schema route (a pkgpod before it):
+/// `settings set` makes its flags from its settings' values, each of
+/// the kind its value shows, says so in its help, and refuses a name it
+/// does not have before sending anything.
+#[test]
+fn settings_flags_of_an_older_server() {
+    let (old, heads) = fake_server(|m, p| match (m, p) {
+        ("GET", "/api/v1/settings") => {
+            let v = json!({"jobs_days": 90, "device_login": false,
+                           "console_url": null, "trusted_proxies": []});
+            ("200 OK", "application/json", v.to_string())
+        }
+        _ => (
+            "404 Not Found",
+            "application/json",
+            json!({"error": "not found"}).to_string(),
+        ),
+    });
+    let cfg = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+            .env("XDG_CONFIG_HOME", cfg.path())
+            .env("PKGPOD_URL", &old)
+            .env("PKGPOD_TOKEN", "x")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        (
+            out.status.code(),
+            text,
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (code, help, _) = run(&["settings", "set", "--help"]);
+    let listed = help.contains("--jobs-days <N>")
+        && help.contains("--device-login <BOOL>")
+        && help.contains("--console-url <TEXT>")
+        && help.contains("--trusted-proxies <LIST>")
+        && help.contains("does not describe its settings");
+    assert!(code == Some(0) && listed, "{help}");
+    let (code, _, err) = run(&["settings", "set", "acme=1"]);
+    assert!(code == Some(2) && err.contains("no setting acme"), "{err}");
+    let sent = heads.lock().unwrap().clone();
+    assert!(sent.iter().all(|h| h.starts_with("GET ")), "{sent:?}");
 }
 
 /// A stand-in for a server, or for a proxy in front of one: `answer`

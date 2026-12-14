@@ -19,10 +19,19 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::api::teams::router())
         .merge(crate::api::doctor::router())
         .route("/metrics", axum::routing::get(crate::ops::metrics::metrics))
-        // The pkgpod command, from the server (its own build and version).
+        // The pkgpod command, from the server (of its version): its own
+        // platform's, and each platform's client build.
         .route(
             "/cli/pkgpod",
             axum::routing::get(crate::ops::cli_dl::binary),
+        )
+        .route(
+            "/cli/pkgpod-linux-x86_64",
+            axum::routing::get(crate::ops::cli_dl::binary_x86_64),
+        )
+        .route(
+            "/cli/pkgpod-linux-aarch64",
+            axum::routing::get(crate::ops::cli_dl::binary_aarch64),
         )
         .route(
             "/cli/install.sh",

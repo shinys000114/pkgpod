@@ -12,6 +12,11 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   command is a client of the JSON API (`--url`, `--token`, `--json`),
   except `pkgpod admin ...`, which works on the database directly
   (password, unlock, backup, restore, export, import, check, doctor).
+  Built without its feature `server`, it is the client alone (no
+  `serve`, no `admin`, no `pkgpod-server` linked): the builds for Linux
+  x86_64 and aarch64 the server's package carries and `/cli/` hands out
+  (`ops/cli_dl.rs`, from the configured `cli_dir`; the server's own
+  binary for its own platform where none is there).
 - **`pkgpod-server`**: everything that answers a request. The serving
   listeners (`serving/mod.rs`, `routes.rs`, `ops/listeners.rs`), the
   formats compiled in and what it asks of each (`registry.rs`), what

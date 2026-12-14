@@ -32,6 +32,12 @@ pub struct Config {
     /// tracing filter (`info`, `pkgpod=debug`, ...).
     #[serde(default = "default_log")]
     pub log: String,
+    /// Where the client builds handed out at `/cli/` are, a file for
+    /// each platform (`pkgpod-linux-x86_64`, `pkgpod-linux-aarch64`):
+    /// the server's package puts them there. Without its own platform's,
+    /// the server hands out its own binary for it.
+    #[serde(default = "default_cli_dir")]
+    pub cli_dir: PathBuf,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -43,6 +49,9 @@ fn default_listen() -> String {
 fn default_log() -> String {
     "info".into()
 }
+fn default_cli_dir() -> PathBuf {
+    "/usr/lib/pkgpod/cli".into()
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -52,6 +61,7 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             log: default_log(),
+            cli_dir: default_cli_dir(),
         }
     }
 }

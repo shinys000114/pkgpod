@@ -1421,11 +1421,17 @@ Or by hand:
       pkgpod upload ppa dist/*.deb -s dists=noble
 ```
 
-The server hands out its own binary as the command: `GET
-/cli/pkgpod`, with its version, platform and SHA-256 at `GET
-/api/v1/cli`; `/cli/install.sh` downloads it, checks the SHA-256 and
-puts it in `$PKGPOD_BIN` (default `~/.local/bin`). It is the server's
-platform only (a static build runs on any Linux of that architecture).
+The server hands out the command for Linux on x86_64 and aarch64, of
+its own version: `/cli/install.sh` picks the one for its machine (by
+`uname -m`), downloads it, checks the SHA-256 and puts it in
+`$PKGPOD_BIN` (default `~/.local/bin`). Each is a static build of the
+client alone (no `serve`, no `admin`), which the server's package
+carries: `GET /cli/pkgpod-linux-x86_64` and `GET
+/cli/pkgpod-linux-aarch64` (`GET /cli/pkgpod`: the server's own
+platform's), listed with their SHA-256 and size at `GET /api/v1/cli`.
+Where the package's builds are not there (a development build, a binary
+copied by hand), the server's own binary is the command for its own
+platform, and no other is handed out.
 
 `pkgpod login --oidc` asks the runner for a token made for the
 audience of the server's address it talks to (`--url`, as

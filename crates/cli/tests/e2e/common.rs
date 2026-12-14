@@ -199,11 +199,14 @@ impl Server {
         let dir = tempfile::tempdir().unwrap();
         let mport = free_port();
         let cfg = dir.path().join("pkgpod.toml");
+        // The client builds handed out at /cli/: none there unless a
+        // test puts them (not the machine's own, if pkgpod is installed).
         std::fs::write(
             &cfg,
             format!(
-                "data_dir = \"{}\"\nlisten = \"127.0.0.1:{mport}\"\nlog = \"warn\"\n",
-                dir.path().join("data").display()
+                "data_dir = \"{}\"\nlisten = \"127.0.0.1:{mport}\"\nlog = \"warn\"\ncli_dir = \"{}\"\n",
+                dir.path().join("data").display(),
+                dir.path().join("cli").display()
             ),
         )
         .unwrap();

@@ -1675,16 +1675,50 @@ fn schemas() -> Value {
                     ),
                     (
                         "sha256",
-                        nullable("string", "Null when the binary cannot be read."),
+                        nullable(
+                            "string",
+                            "Of the command for the server's own platform; null when it cannot be read.",
+                        ),
                     ),
                     ("size", nullable("integer", "")),
-                    ("url", text("The binary (GET /cli/pkgpod).")),
+                    (
+                        "url",
+                        text("The command for the server's own platform (GET /cli/pkgpod)."),
+                    ),
                     (
                         "install",
-                        text("A command that installs it (GET /cli/install.sh, piped to sh)."),
+                        text(
+                            "A command that installs the one for its machine (GET /cli/install.sh, piped to sh).",
+                        ),
+                    ),
+                    (
+                        "builds",
+                        array(object(
+                            "The command for a platform: Linux on x86_64 and aarch64, as the server's package carries them, and the server's own platform, where its own binary is the command when there is none.",
+                            vec![
+                                ("platform", text("linux-x86_64, linux-aarch64.")),
+                                ("sha256", string()),
+                                ("size", integer()),
+                                (
+                                    "url",
+                                    text(
+                                        "GET /cli/pkgpod-<platform> (GET /cli/pkgpod for a server's own platform of no other).",
+                                    ),
+                                ),
+                                (
+                                    "client",
+                                    text_bool(
+                                        "A client build (built without the server); false: the server's own binary.",
+                                    ),
+                                ),
+                            ],
+                            &["platform", "sha256", "size", "url", "client"],
+                        )),
                     ),
                 ],
-                &["version", "platform", "sha256", "size", "url", "install"],
+                &[
+                    "version", "platform", "sha256", "size", "url", "install", "builds",
+                ],
             ),
         ),
         (
@@ -2971,7 +3005,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/oidc/token", "oidc_token", "A CI job's OIDC token for a short-lived pkgpod token, as a trust rule allows; no other credential. Each token is taken once (remembered until it expires, a restart between or not); one that would live more than an hour more is refused. Its body, read before anyone is known, is at most 64 KiB (413) and comes whole within 10 seconds (408).")
             .body("OidcExchange")
             .reply(200, "The token.", sref("OidcToken")),
-        op("get", "/api/v1/cli", "cli_info", "The pkgpod command this server hands out (its own build): version, platform, SHA-256, where to get it; no credentials needed.")
+        op("get", "/api/v1/cli", "cli_info", "The pkgpod command this server hands out: its version, then for its own platform and for each it has a build of (Linux on x86_64 and aarch64) the SHA-256, size and where to get it; no credentials needed.")
             .reply(200, "The command.", sref("Cli")),
         op("get", "/api/v1/schedules", "schedules", "The mirrors the caller may read with their schedules, next runs and last syncs, and the syncs the schedules start in the next day. A schedule is set as the mirror's schedule setting (PATCH /api/v1/repos/{repo}); all are paused by the settings' schedules_paused.")
             .reply(200, "The schedules.", sref("Schedules")),
