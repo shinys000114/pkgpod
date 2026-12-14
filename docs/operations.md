@@ -2163,7 +2163,7 @@ the last):
 | `kind` | done to this kind of thing (`repo`, `user`, `team`, `key`, `server`, ...) |
 | `repo` | of this repository (the server's reader alone) |
 | `target` | whose target holds this text |
-| `since`, `until` | written from, and before, a time (RFC 3339) or a day (`2026-12-14`, in UTC; `until` takes the day whole) |
+| `since`, `until` | written from, and before, a time (RFC 3339) or a day (`2026-12-14`, in UTC; `until` takes the day whole; the console's From and To are days of the server's time zone) |
 | `before` | older than this row id |
 | `limit` | at most this many (default 100, at most 500) |
 

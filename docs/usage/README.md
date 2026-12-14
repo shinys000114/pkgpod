@@ -2630,11 +2630,16 @@ admins) shows every row with its client address; Activity › Audit log
 (`/activity/audit`) shows a repository's admins the rows of those they
 administer, as their Activity tabs show them, without addresses. Both
 filter by who, what kind (server admins), repository, target and days
-(From, To), by the API's names in the address (`who=`, `kind=`,
-`repo=`, `target=`, `since=`, `until=`), a hundred rows a page: Older
+(From, To: days of the server's time zone, as the times shown, where
+the API's are UTC's; one picked is sent at once, one typed by Enter or
+Show), by the API's names in the address (`who=`, `kind=`, `repo=`,
+`target=`, `since=`, `until=`), a hundred rows a page: Older
 (`before=` a row) and Newer (`after=` one). A time is short, its exact
 UTC time on hover; ▸ opens a row's detail. Export these rows (CSV)
-(`.csv` after the page's path) gives every row filtered, up to 50,000.
+(`.csv` after the page's path) gives every row filtered, the newest
+50,000 at most, times in the server's time zone with its offset; a
+file cut there says so in its last line and in its name
+(`audit-<day>-cut-at-50000-rows.csv`).
 Under the rows, server admins set how long rows are kept (`audit_days`;
 0 keeps all), which the daily check prunes once it finds their chain
 whole; the newest row always stays.

@@ -6,8 +6,11 @@
 //! log (`/activity/audit`): what was done to the repositories the viewer
 //! administers, as their Activity tabs show it, without addresses. Both
 //! filter as `GET /api/v1/audit` does, by the same names in the address
-//! ([`AuditQ::find`]), go back a page at a time (Older, `before=` a
-//! row; Newer, `after=` one), and give the rows filtered as CSV.
+//! ([`AuditQ::find`]), From and To being days of the server's time
+//! zone, as the rows show times (lane a, P12b; the API's days are
+//! UTC's), go back a page at a time (Older, `before=` a row; Newer,
+//! `after=` one), and give the rows filtered as CSV, the newest
+//! [`CSV_MAX`] at most, a file cut there saying so.
 
 use crate::api::audit::{AuditQ, MAX_PAGE, PAGE};
 use crate::auth::{AUDIT_KINDS, AuditFind};
@@ -65,16 +68,17 @@ impl LogQ {
         .collect()
     }
 
-    /// The API's query of the filters, a page of [`PAGE`] rows.
-    fn query(&self) -> AuditQ {
+    /// The API's query of the filters, a page of [`PAGE`] rows, the
+    /// days From and To those of time zone `tz` ([`day_in`]).
+    fn query(&self, tz: &jiff::tz::TimeZone) -> AuditQ {
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         AuditQ {
             who: opt(&self.who),
             kind: opt(&self.kind),
             repo: opt(&self.repo),
             target: opt(&self.target),
-            since: opt(&self.since),
-            until: opt(&self.until),
+            since: opt(&self.since).map(|s| day_in(&s, false, tz)),
+            until: opt(&self.until).map(|s| day_in(&s, true, tz)),
             before: None,
             limit: Some(PAGE),
         }
@@ -93,6 +97,27 @@ impl LogQ {
             q => format!("{base}?{q}"),
         }
     }
+}
+
+/// Lane a (P12b): a day of From or To (`2026-12-14`) as the API's time:
+/// where it begins in time zone `tz` (the server's, as the rows are
+/// shown), or with `end` where the day after begins, To taking its day
+/// whole. The API reads a bare day as UTC's. A time goes as written,
+/// and what is neither for the API to refuse in its words.
+fn day_in(s: &str, end: bool, tz: &jiff::tz::TimeZone) -> String {
+    if s.parse::<jiff::Timestamp>().is_ok() {
+        return s.to_string();
+    }
+    let Ok(day) = s.parse::<jiff::civil::Date>() else {
+        return s.to_string();
+    };
+    let day = match end {
+        true => day.tomorrow(),
+        false => Ok(day),
+    };
+    day.and_then(|d| d.to_zoned_datetime(tz.clone()))
+        .map(|z| z.timestamp().to_string())
+        .unwrap_or_else(|_| s.to_string())
 }
 
 /// A row id of the address (`before`, `after`): a positive number, else
@@ -195,9 +220,11 @@ fn kind_words(k: &str) -> &'static str {
 
 /// The page's rows and where they lead.
 pub struct LogView {
-    /// The page's own address (Server's or Activity's) and its CSV's.
+    /// The page's own address (Server's or Activity's) and its CSV's,
+    /// and the most rows the CSV has, in words.
     pub base: &'static str,
     pub csv: String,
+    pub csv_max: String,
     pub rows: Vec<LogRow>,
     /// The filters' error (a day that is none, say), in their words.
     pub bad: String,
@@ -218,12 +245,20 @@ pub struct LogView {
 }
 
 /// A page of the log as `q` asks, read by `read` (the server's or the
-/// viewer's), each row with its address where `addr`.
-fn view(base: &'static str, q: LogQ, addr: bool, read: &Reader) -> Result<LogView> {
-    let aq = q.query();
+/// viewer's), each row with its address where `addr`, its days and
+/// times in time zone `tz`.
+fn view(
+    base: &'static str,
+    q: LogQ,
+    addr: bool,
+    read: &Reader,
+    tz: &jiff::tz::TimeZone,
+) -> Result<LogView> {
+    let aq = q.query(tz);
     let mut v = LogView {
         base,
         csv: q.href(&format!("{base}.csv"), &[]),
+        csv_max: super::repo_hosted::thousands(CSV_MAX as i64),
         rows: Vec::new(),
         bad: String::new(),
         count: String::new(),
@@ -284,8 +319,7 @@ fn view(base: &'static str, q: LogQ, addr: bool, read: &Reader) -> Result<LogVie
         v.older = q.href(base, &[("before", id.to_string())]);
     }
     let now = pkgpod_base::now();
-    let tz = jiff::tz::TimeZone::system();
-    v.rows = rows.iter().map(|a| log_row(a, now, &tz)).collect();
+    v.rows = rows.iter().map(|a| log_row(a, now, tz)).collect();
     if let (Some(a), Some(b)) = (v.rows.first(), v.rows.last()) {
         let n = match v.rows.len() {
             1 => "1 row".to_string(),
@@ -379,7 +413,7 @@ async fn server_audit_of(State(app): St, v: Viewer, Query(q): Query<LogQ>) -> Re
     app.require_admin(&v.caller)?;
     let page = api::blocking(&app, move |app| {
         let read = |f: &AuditFind| app.auth.audit_find(&AuditFind { addr: true, ..*f });
-        let mut view = view(SERVER, q, true, &read)?;
+        let mut view = view(SERVER, q, true, &read, &jiff::tz::TimeZone::system())?;
         view.people = app.auth.users()?.into_iter().map(|u| u.name).collect();
         view.kinds = AUDIT_KINDS
             .iter()
@@ -424,11 +458,12 @@ async fn activity_audit_of(State(app): St, v: Viewer, Query(q): Query<LogQ>) -> 
     let (view, mine) = api::blocking(&app, move |app| {
         let repos = managed(app, &c)?;
         let refs: Vec<&pkgpod_engine::RepoInfo> = repos.iter().collect();
+        let tz = jiff::tz::TimeZone::system();
         let mut view = match refs.is_empty() {
-            true => view(MINE, q, false, &|_| Ok((Vec::new(), None)))?,
+            true => view(MINE, q, false, &|_| Ok((Vec::new(), None)), &tz)?,
             false => {
                 let read = |f: &AuditFind| api::audit::repos_find(app, &c, &refs, f);
-                view(MINE, q, false, &read)?
+                view(MINE, q, false, &read, &tz)?
             }
         };
         let mine: Vec<String> = repos.into_iter().map(|r| r.name).collect();
@@ -443,11 +478,18 @@ async fn activity_audit_of(State(app): St, v: Viewer, Query(q): Query<LogQ>) -> 
     }))
 }
 
-/// The rows `q`'s filters find (not its page: every one, up to
-/// [`CSV_MAX`]), read by `read`, as CSV, with each row's client address
-/// where `addr`.
-fn csv_of(q: &LogQ, addr: bool, read: &Reader) -> Result<String> {
-    let aq = q.query();
+/// The rows `q`'s filters find (not its page: every one, the newest
+/// `max` at most), read by `read`, as CSV, with each row's client
+/// address where `addr`, times in time zone `tz` with its offset; and
+/// whether rows were left out past `max`, which a last line then says.
+fn csv_of(
+    q: &LogQ,
+    addr: bool,
+    read: &Reader,
+    tz: &jiff::tz::TimeZone,
+    max: usize,
+) -> Result<(String, bool)> {
+    let aq = q.query(tz);
     let f = AuditFind {
         limit: MAX_PAGE,
         ..aq.find()?
@@ -461,8 +503,22 @@ fn csv_of(q: &LogQ, addr: bool, read: &Reader) -> Result<String> {
     loop {
         let (rows, next) = read(&AuditFind { before, ..f })?;
         for a in &rows {
+            if n >= max {
+                // A row is left: say where it stops.
+                let cut = format!(
+                    "Cut here: only the newest {} rows; narrow the filters for the rest.",
+                    super::repo_hosted::thousands(max as i64)
+                );
+                out.push_str(&super::review::csv_cell(&cut));
+                out.push('\n');
+                return Ok((out, true));
+            }
             let time = jiff::Timestamp::from_second(a["time"].as_i64().unwrap_or_default())
-                .map(|t| t.to_string())
+                .map(|t| {
+                    t.to_zoned_datetime(tz.clone())
+                        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                        .to_string()
+                })
                 .unwrap_or_default();
             let mut line = vec![
                 a["id"].as_i64().unwrap_or_default().to_string(),
@@ -481,22 +537,24 @@ fn csv_of(q: &LogQ, addr: bool, read: &Reader) -> Result<String> {
             out.push_str(&cells.join(","));
             out.push('\n');
             n += 1;
-            if n >= CSV_MAX {
-                return Ok(out);
-            }
         }
         match next {
             Some(id) => before = Some(id),
-            None => return Ok(out),
+            None => return Ok((out, false)),
         }
     }
 }
 
-fn csv_answer(r: Result<String>) -> Response {
+/// The CSV as a file to keep: a file cut at [`CSV_MAX`] says so in its
+/// name too.
+fn csv_answer(r: Result<(String, bool)>) -> Response {
     match r {
-        Ok(out) => {
+        Ok((out, cut)) => {
             let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
-            let name = format!("attachment; filename=\"audit-{day}.csv\"");
+            let name = match cut {
+                true => format!("attachment; filename=\"audit-{day}-cut-at-{CSV_MAX}-rows.csv\""),
+                false => format!("attachment; filename=\"audit-{day}.csv\""),
+            };
             (
                 [
                     (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
@@ -517,7 +575,7 @@ pub(crate) async fn server_csv(State(app): St, v: Viewer, Query(q): Query<LogQ>)
     }
     let r = api::blocking(&app, move |app| {
         let read = |f: &AuditFind| app.auth.audit_find(&AuditFind { addr: true, ..*f });
-        csv_of(&q, true, &read)
+        csv_of(&q, true, &read, &jiff::tz::TimeZone::system(), CSV_MAX)
     })
     .await;
     csv_answer(r)
@@ -529,11 +587,12 @@ pub(crate) async fn activity_csv(State(app): St, v: Viewer, Query(q): Query<LogQ
     let r = api::blocking(&app, move |app| {
         let repos = managed(app, &c)?;
         let refs: Vec<&pkgpod_engine::RepoInfo> = repos.iter().collect();
+        let tz = jiff::tz::TimeZone::system();
         match refs.is_empty() {
-            true => csv_of(&q, false, &|_| Ok((Vec::new(), None))),
+            true => csv_of(&q, false, &|_| Ok((Vec::new(), None)), &tz, CSV_MAX),
             false => {
                 let read = |f: &AuditFind| api::audit::repos_find(app, &c, &refs, f);
-                csv_of(&q, false, &read)
+                csv_of(&q, false, &read, &tz, CSV_MAX)
             }
         }
     })
@@ -608,6 +667,85 @@ mod tests {
         assert_eq!(row_id("-1"), None);
         assert_eq!(row_id("x"), None);
     }
+    /// From and To are days of the server's time zone, as the rows
+    /// show times: a KST day is 15:00 UTC the day before to 15:00 UTC
+    /// that day. A time goes as written; what is no day is the API's to
+    /// refuse.
+    #[test]
+    fn audit_days_are_the_servers() {
+        let kst = jiff::tz::offset(9).to_time_zone();
+        let q = LogQ {
+            since: "2026-12-14".into(),
+            until: "2026-12-14".into(),
+            ..LogQ::default()
+        };
+        let f = q.query(&kst);
+        let found = f.find().unwrap();
+        let day = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_second();
+        assert_eq!(found.since, Some(day("2026-12-13T15:00:00Z")));
+        assert_eq!(found.until, Some(day("2026-12-14T15:00:00Z")));
+        let q = LogQ {
+            since: "2026-12-14T09:30:00Z".into(),
+            until: "yesterday".into(),
+            ..LogQ::default()
+        };
+        let f = q.query(&kst);
+        assert_eq!(f.since.as_deref(), Some("2026-12-14T09:30:00Z"));
+        assert!(told(f.find().unwrap_err()).contains("RFC 3339"));
+        // The address keeps the days as picked.
+        let q = LogQ {
+            since: "2026-12-14".into(),
+            ..LogQ::default()
+        };
+        assert_eq!(q.href(SERVER, &[]), "/admin/server/audit?since=2026-12-14");
+    }
+
+    /// The CSV: times in the server's zone with its offset; cut at its
+    /// cap only when rows are left, and then it says so in its last line
+    /// and its name.
+    #[test]
+    fn audit_csv_says_where_it_was_cut() {
+        let rows: Vec<Value> = (1..=5)
+            .rev()
+            .map(|id| json!({"id": id, "time": 1_797_206_400 + id, "actor": "ann", "action": "upload", "kind": "repo", "target": "acme", "repo": "acme", "detail": "hello"}))
+            .collect();
+        let read = |f: &AuditFind| -> Result<(Vec<Value>, Option<i64>)> {
+            let left: Vec<Value> = rows
+                .iter()
+                .filter(|r| f.before.is_none_or(|b| r["id"].as_i64().unwrap() < b))
+                .cloned()
+                .collect();
+            let n = f.limit.min(2);
+            let next = (left.len() > n).then(|| left[n - 1]["id"].as_i64().unwrap());
+            Ok((left.into_iter().take(n).collect(), next))
+        };
+        let kst = jiff::tz::offset(9).to_time_zone();
+        let q = LogQ::default();
+        let (all, cut) = csv_of(&q, false, &read, &kst, 5).unwrap();
+        assert!(!cut);
+        assert_eq!(all.lines().count(), 6, "{all}");
+        assert!(
+            all.contains("\n5,2026-12-14T09:00:05+09:00,ann,upload,"),
+            "{all}"
+        );
+        let (some, cut) = csv_of(&q, false, &read, &kst, 3).unwrap();
+        assert!(cut);
+        let lines: Vec<&str> = some.lines().collect();
+        assert_eq!(lines.len(), 5, "{some}");
+        assert!(lines[3].starts_with("3,"), "{some}");
+        assert!(lines[4].contains("only the newest 3 rows"), "{some}");
+        let named = |cut| {
+            csv_answer(Ok((String::new(), cut)))
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(named(true).contains("-cut-at-50000-rows.csv"));
+        assert!(!named(false).contains("cut"));
+    }
+
     async fn got(app: &Arc<App>, sid: &str, uri: &str) -> (u16, String) {
         use tower::ServiceExt;
         let req = axum::http::Request::builder()
@@ -733,6 +871,7 @@ mod tests {
             Some("id,time,who,action,kind,target,repository,client_address,detail")
         );
         assert_eq!(lines.count(), 120);
+        assert!(page.contains("the newest 50,000 at most"), "{page}");
         // Not a server admin: not the server's log.
         let (st, page) = got(&app, &lead, SERVER).await;
         assert!(st != 200 && !page.contains("192.0.2.7"), "{st} {page}");

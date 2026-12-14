@@ -2725,6 +2725,9 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "storage" | "storage delete" | "storage adopt" => "storage",
         "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" | "check" | "backup"
         | "admin import" => "server",
+        // Lane a (P12b): the first admin's password file, deleted from
+        // the console's checklist.
+        "admin password file delete" => "server",
         // Lane c (P10b): a device's login approved or denied, a token
         // revoked unused, a user offboarded.
         "device approve" | "device deny" | "token revoke" | "user offboard" => "user",

@@ -2599,16 +2599,30 @@
 // == lane l (P12a): lists in pages, the audit log, charts ==
 // A whole page's page size and the audit log's menus and days
 // (form[data-pg-auto]) are sent once picked; text is sent by Enter.
+// Lane a (P12b): so is a day typed by keys, by Enter or Show: the
+// browser says each key that leaves a whole date a change (a year
+// typed passes 0002, 0020, 0202), and one picked is sent at once.
 (function () {
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("form[data-pg-auto]").forEach(function (f) {
       f.classList.add("js");
     });
   });
+  function dayIn(t) {
+    return t.type === "date" && t.closest && t.closest("form[data-pg-auto]");
+  }
+  document.addEventListener("keydown", function (ev) {
+    if (dayIn(ev.target) && ["Enter", "Tab", "Shift", "Escape"].indexOf(ev.key) < 0) {
+      ev.target.dataset.typed = "1";
+    }
+  });
+  document.addEventListener("pointerdown", function (ev) {
+    if (dayIn(ev.target)) delete ev.target.dataset.typed;
+  });
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     var f = t.closest && t.closest("form[data-pg-auto]");
-    if (f && (t.tagName === "SELECT" || t.type === "date")) {
+    if (f && (t.tagName === "SELECT" || (t.type === "date" && !t.dataset.typed))) {
       if (f.requestSubmit) f.requestSubmit(); else f.submit();
     }
   });

@@ -234,6 +234,7 @@ pub(crate) fn verb(action: &str) -> (&str, bool) {
         "jobs pruned" => return ("let old jobs go", false),
         "audit pruned" => return ("let old audit rows go", false),
         "admin import" => return ("imported a dump", false),
+        "admin password file delete" => return ("deleted the first admin's password file", false),
         "key import" => "imported the signing key",
         "key generate" => "made the signing key",
         "key default" => "made the default signing key",
@@ -1126,6 +1127,10 @@ mod tests {
             assert_eq!((verb(action).0, w), (words, SETTINGS), "{action}");
         }
         assert_eq!(job_words(jobs::scan::KIND), "Scan for secrets");
+        // The first admin's password file deleted: the server's row.
+        let a = "admin password file delete";
+        assert_eq!(crate::auth::audit_kind(a), "server");
+        assert_eq!(verb(a), ("deleted the first admin's password file", false));
         // A share link's rows: its repository named, its action in words.
         for (action, words) in [
             ("share", "made a share link to a file of"),

@@ -6,8 +6,8 @@
   {% if !v.kinds.is_empty() %}<label>What kind<select class="in" name="kind"><option value="">Any</option>{% for (k, w, on) in v.kinds %}<option value="{{ k }}"{% if *on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></label>{% endif %}
   <label>Repository<select class="in" name="repo"><option value="">Any</option>{% for (r, on) in v.repos %}<option{% if *on %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
   <label class="grow">Target<input class="in" name="target" value="{{ v.q.target }}" placeholder="a name, a version, a setting" autocomplete="off" spellcheck="false"></label>
-  <label>From<input class="in" type="date" name="since" value="{{ v.q.since }}"></label>
-  <label>To<input class="in" type="date" name="until" value="{{ v.q.until }}"></label>
+  <label title="Days of the server's time zone, as the times below">From<input class="in" type="date" name="since" value="{{ v.q.since }}"></label>
+  <label title="Days of the server's time zone, as the times below">To<input class="in" type="date" name="until" value="{{ v.q.until }}"></label>
   <button class="btn small" type="submit">Show</button>
   {% if v.filtered %}<a class="btn small" href="{{ v.base }}">Clear</a>{% endif %}
 </form>
@@ -29,5 +29,5 @@
   <span class="grow"></span>
   {% if v.newer.is_empty() %}<button class="btn small" type="button" disabled>← Newer</button>{% else %}<a class="btn small" rel="prev" href="{{ v.newer }}">← Newer</a>{% endif %}
   {% if v.older.is_empty() %}<button class="btn small" type="button" disabled>Older →</button>{% else %}<a class="btn small" rel="next" href="{{ v.older }}">Older →</a>{% endif %}
-  <a class="btn small" href="{{ v.csv }}" download>Export these rows (CSV)</a>
+  <a class="btn small" href="{{ v.csv }}" download>Export these rows (CSV)</a> <span class="kind">the newest {{ v.csv_max }} at most</span>
 </div>
