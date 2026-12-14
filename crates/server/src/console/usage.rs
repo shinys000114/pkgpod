@@ -2005,6 +2005,7 @@ pub(crate) fn use_render(
         usage = with_snapshot(usage, lines, p);
     }
     let mut token_note = String::new();
+    let made = token.as_ref().map(|(t, _)| *t);
     if let Some((t, note)) = token {
         for u in &mut usage {
             u.text = with_token(&u.text, t);
@@ -2012,6 +2013,24 @@ pub(crate) fn use_render(
         token_note = note;
     }
     let (mut ways, aside) = methods(&r.format, usage);
+    // Lane k (P12a): One line first where it has a setup.sh (its
+    // command takes a token just made; the script, read before it is
+    // run, is as it is served), the other lines step by step.
+    let mut one_script = String::new();
+    if let Some((mut one, script)) =
+        super::oneline::one_line(app, r, &base_url(app, r, &urls, host))
+    {
+        if let Some(t) = made {
+            for u in &mut one.steps {
+                u.text = with_token(&u.text, t);
+            }
+        }
+        for w in ways.iter_mut().filter(|w| w.id == "use") {
+            w.label = "Step by step";
+        }
+        ways.insert(0, one);
+        one_script = script;
+    }
     let role = crate::serving::role(app, caller, r);
     // Publishing, a way of its own, to who may write here.
     if role < Some(Role::Write) {
@@ -2068,6 +2087,8 @@ pub(crate) fn use_render(
             String::new()
         },
         key_url: format!("{}key.asc", base_url(app, r, &urls, host)),
+        one_lines: one_script.lines().count(),
+        one_script,
     })
 }
 
@@ -3086,6 +3107,18 @@ mod tests {
             let f = f.id();
             let r = repo(&app, &format!("{f}-priv"), f, Kind::Hosted, json!({}));
             let page = shown_with(&app, &r, t).await;
+            // Lane k (P12a): One line's command takes it; the script
+            // folded below it is shown as it is served, whose own words
+            // say PKGPOD_TOKEN=<token>: not a command to fill.
+            let page = match page.split_once("<details class=\"more one-script\">") {
+                Some((before, script)) => {
+                    let one = format!("| sudo PKGPOD_TOKEN=\"{t}\" sh</pre>");
+                    assert!(before.contains(&one), "{f}: One line without it: {before}");
+                    let after = script.split_once("</details>").unwrap().1;
+                    format!("{before}{after}")
+                }
+                None => page,
+            };
             assert!(
                 !page.contains("<token>") && !page.contains("&lt;token&gt;"),
                 "{f}: a placeholder is left in {page}"

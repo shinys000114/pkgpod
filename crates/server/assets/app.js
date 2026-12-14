@@ -344,8 +344,15 @@
   document.addEventListener("htmx:configRequest", function (ev) {
     var form = ev.detail.elt;
     if (!form || !form.hasAttribute || !form.hasAttribute("data-sparse")) return;
-    var fd = ev.detail.formData;
-    var p = ev.detail.parameters;
+    sparseOf(form, ev.detail.formData, ev.detail.parameters);
+  });
+  // Lane k (P12a): what a sparse form would send now, to say it elsewhere.
+  window.pkgpod.sparse = function (form) {
+    var fd = new FormData(form);
+    sparseOf(form, fd, null);
+    return fd;
+  };
+  function sparseOf(form, fd, p) {
     var groups = {};
     Array.prototype.forEach.call(form.elements, function (el) {
       if (!el.name) return;
@@ -369,7 +376,7 @@
         if (p) p[n] = off;
       }
     });
-  });
+  }
   function sparseClean(form) {
     if (!form || !form.hasAttribute || !form.hasAttribute("data-sparse")) return;
     Array.prototype.forEach.call(form.elements, function (el) {
@@ -2459,4 +2466,132 @@
     });
     p.classList.add("acc-" + ev.target.value);
   });
+})();
+
+// == lane k (P12a): settings' (i) tips, the same change elsewhere ==
+(function () {
+  "use strict";
+  // Each tip of a [data-tips] box goes beside its setting's control: in
+  // its label, after a switch's name, or after the control itself. The
+  // (i) is a link, so that a disabled fieldset (who may only read) does
+  // not turn it off.
+  function anchorOf(scope, k) {
+    var f = scope.querySelector('[data-f~="' + k + '"]');
+    if (f && f.getAttribute("data-f") === k) {
+      var lab = f.querySelector(":scope > label:not(.switch), :scope > .lab");
+      if (lab) return [lab, "append"];
+      var b = f.querySelector(":scope > label.switch b");
+      if (b) return [b, "after"];
+    }
+    var all = (f || scope).querySelectorAll('[name="' + k + '"]');
+    var el = Array.prototype.find.call(all, function (x) {
+      return x.type !== "hidden" && !x.closest("[data-tips]");
+    });
+    if (!el) return null;
+    var sen = el.closest(".sentence");
+    if (sen && el.closest("[hidden]")) return [sen, "append"];
+    if (el.type === "radio" || el.type === "checkbox") {
+      var sw = el.closest("label.switch");
+      var sb = sw && sw.querySelector("b");
+      if (sb) return [sb, "after"];
+      var fs = el.closest("fieldset");
+      var lg = fs && fs.querySelector(":scope > legend");
+      if (lg) return [lg, "append"];
+      var box = el.closest(".choices, .set-checks");
+      if (box) return [box, "before"];
+    }
+    var lab2 = el.id && scope.querySelector('label[for="' + el.id + '"]');
+    if (lab2) return [lab2, "append"];
+    return [el, "after"];
+  }
+  function placeTips(root) {
+    (root || document).querySelectorAll("[data-tips]:not([data-placed])").forEach(function (box) {
+      box.setAttribute("data-placed", "");
+      var scope = box.closest(".set-page, .srv-main") || document.body;
+      Array.prototype.slice.call(box.children).forEach(function (tip) {
+        var k = tip.getAttribute("data-k");
+        var at = k && anchorOf(scope, k);
+        if (!at) return;
+        var wrap = document.createElement("span");
+        wrap.className = "tipwrap";
+        var i = document.createElement("a");
+        i.href = "#";
+        i.className = "tip-i";
+        i.setAttribute("role", "button");
+        i.setAttribute("data-pop", tip.id);
+        i.setAttribute("aria-expanded", "false");
+        i.setAttribute("aria-label", "About " + (tip.getAttribute("data-label") || k));
+        i.textContent = "i";
+        wrap.appendChild(i);
+        wrap.appendChild(tip);
+        if (at[1] === "append") at[0].appendChild(wrap);
+        else if (at[1] === "before") at[0].parentNode.insertBefore(wrap, at[0]);
+        else at[0].parentNode.insertBefore(wrap, at[0].nextSibling);
+      });
+    });
+  }
+  // A click in a tip (within a label) neither ticks nor focuses its
+  // control.
+  document.addEventListener("click", function (ev) {
+    if (ev.target.closest && ev.target.closest(".pop.tip")) ev.preventDefault();
+  });
+
+  // The same change as the settings form's, from the command line and
+  // the API: what Save would send now (window.pkgpod.sparse), said by
+  // the server, a moment after each change.
+  var timer = null;
+  var as = "cli-as-sh";
+  function said() {
+    var form = document.getElementById("set-form");
+    var box = document.getElementById("set-cli");
+    var body = document.getElementById("set-cli-body");
+    if (!form || !box || !body || !window.htmx || !window.pkgpod.sparse) return;
+    if (!body.hasAttribute("data-empty")) body.setAttribute("data-empty", body.innerHTML);
+    var dirty = Array.prototype.some.call(form.elements, function (el) { return el.dataset.dirty; });
+    if (!dirty) {
+      body.innerHTML = body.getAttribute("data-empty");
+      return;
+    }
+    var fd = window.pkgpod.sparse(form);
+    var values = { _sparse: "1" };
+    fd.forEach(function (v, k) {
+      if (typeof v !== "string") return;
+      if (!(k in values)) values[k] = [];
+      values[k].push(v);
+    });
+    var url = "/c/r/" + encodeURIComponent(box.getAttribute("data-repo")) + "/settings/cli";
+    window.htmx.ajax("POST", url, { source: box, target: body, swap: "innerHTML", values: values });
+  }
+  function soon() {
+    clearTimeout(timer);
+    timer = setTimeout(said, 300);
+  }
+  ["input", "change"].forEach(function (t) {
+    document.addEventListener(t, function (ev) {
+      var el = ev.target;
+      if (el.name === "cli-as") as = el.id;
+      if (!ev.isTrusted || !el.form || el.form.id !== "set-form") return;
+      soon();
+    });
+  });
+  document.addEventListener("reset", function (ev) {
+    if (ev.target.id === "set-form") setTimeout(said, 0);
+  });
+  // A saved change is no change to say any more.
+  document.addEventListener("pkgpod-saved", function () {
+    setTimeout(said, 0);
+  });
+  document.addEventListener("htmx:afterSettle", function (ev) {
+    var t = ev.detail.target;
+    if (t && t.id === "set-cli-body") {
+      var r = document.getElementById(as);
+      if (r) r.checked = true;
+    }
+    placeTips(t);
+  });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { placeTips(document); });
+  } else {
+    placeTips(document);
+  }
 })();

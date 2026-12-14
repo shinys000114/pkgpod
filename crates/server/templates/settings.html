@@ -25,6 +25,16 @@
         <input class="in" id="set-urls" name="urls" form="set-form" value="{{ f.value }}" data-old="{{ old_urls }}" placeholder="https://packages.example.org/" autocomplete="off" autocapitalize="off" spellcheck="false"{% if !f.off.is_empty() %} disabled{% endif %}>
         <div class="help">Without one it is {% if path_url.is_empty() %}{{ path_note }}{% else %}at {{ path_url }}{% if !path_note.is_empty() %}, {{ path_note }}{% endif %}{% endif %}.{% if !f.off.is_empty() %} {{ f.off }}{% endif %}</div>
         <p class="warning" id="set-urls-warn" hidden></p>
+        {# Lane k (P12a): each saved address checked from here; how to point a name here. #}
+        {% if can_admin %}{% for u in checks %}<div class="urlrow"><div><code>{{ u }}</code><form class="inline" hx-post="/c/r/{{ repo }}/addresses/check" hx-target="next .url-said"><input type="hidden" name="address" value="{{ u }}"><button class="btn small" type="submit">Check</button></form></div><div class="url-said" aria-live="polite"></div></div>{% endfor %}
+        {% if !checks.is_empty() %}<p class="help">Check looks at the saved addresses: save a new one first.</p>{% endif %}
+        {% if server_admin %}<details class="more point-here"><summary>How to point a name here</summary>
+          <p>1. At your DNS provider, a record for the name, to this server's public address:</p>
+          <div class="code"><pre class="log">{{ point.dns }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
+          <p>2. In the Caddyfile, a site for it. Caddy gets and renews its certificate; pkgpod sends the name to {{ repo }} once it is saved here.</p>
+          <div class="code"><pre class="log">{{ point.caddy }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
+          <p class="help">{{ point.to }} is where this server's serving listener is bound (Server › Addresses). Then reload Caddy, save the address and press Check.</p>
+        </details>{% endif %}{% endif %}
       </div>{% endif %}
     {% else if s.id() == "s-upstream" %}
       {% for f in s.fetched() %}{% call sm::field(f) %}{% endcall %}{% endfor %}
@@ -140,6 +150,11 @@
   </section>
   {% endif %}
   {% endfor %}
+  {% if can_admin %}<section class="clibox" id="set-cli" data-repo="{{ repo }}" aria-labelledby="set-cli-h">
+    <h2 id="set-cli-h">Same change from the command line</h2>
+    <div id="set-cli-body"><p class="empty-hint">Change a setting above: the command that does the same shows here.</p></div>
+  </section>{% endif %}
+  {{ tips|safe }}
   {% if can_admin %}<div id="set-result" class="set-result"></div>
   <div class="savebar" id="set-bar"><span id="set-bar-said">You changed settings. Leaving this page asks first.</span><button class="btn" type="reset" form="set-form">Discard</button><button class="btn primary" type="submit" form="set-form">Save changes</button></div>{% endif %}
   </div>

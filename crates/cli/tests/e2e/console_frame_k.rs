@@ -3,6 +3,7 @@
 //! Lane k (P12a): the console's frame: the command palette's rows for
 //! each viewer and the list of shortcuts.
 
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -296,5 +297,247 @@ fn console_branding_and_link_previews() {
     assert_eq!(
         (&v["brand_name"], &v["brand_accent"]),
         (&Value::Null, &Value::Null)
+    );
+}
+
+/// `t` with the HTML escapes askama writes undone.
+fn unhtml(t: &str) -> String {
+    t.replace("&#39;", "'")
+        .replace("&#34;", "\"")
+        .replace("&quot;", "\"")
+        .replace("&#60;", "<")
+        .replace("&lt;", "<")
+        .replace("&#62;", ">")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
+}
+
+/// The text of the `n`th (from 1) `<pre class="log">` of `page`.
+fn pre(page: &str, n: usize) -> String {
+    let at = page.split("<pre class=\"log\">").nth(n);
+    let at = at.unwrap_or_else(|| panic!("no pre {n}: {page}"));
+    unhtml(at.split("</pre>").next().unwrap())
+}
+
+/// Each setting on a repository's settings screen, and each server
+/// setting on a Server page, has its tip, to readers too. What the
+/// screen's changed fields say as a command line, run, and as an API
+/// call, sent, leave the same settings Save leaves: a description with
+/// an apostrophe and spaces, patterns, a choice of several with none
+/// ticked, a list emptied, a switch turned off, a group's members one a
+/// line. Only the repository's admins are told it.
+#[test]
+fn console_settings_tips_and_the_same_change_elsewhere() {
+    use std::process::{Command, Stdio};
+    let s = Server::start();
+    for r in ["a", "b", "c"] {
+        s.add_repo(&format!("{r} npm scan_secrets=true label_path=dev,prod"));
+    }
+    for r in ["f1", "f2"] {
+        s.add_repo(&format!("{r} files"));
+    }
+    for g in ["g", "h"] {
+        s.add_repo(&format!("{g} files group members=f1"));
+    }
+    s.add_user("reader", &[("a", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/r/a/settings");
+    for want in [
+        "<div id=\"set-tips\" data-tips hidden>",
+        "id=\"tip-description\" role=\"note\" data-k=\"description\"",
+        "id=\"tip-keep_versions\"",
+        "<span><b>Costs:</b> Uses disk on ",
+        "<span class=\"free\"><b>Free:</b>",
+        "<h2 id=\"set-cli-h\">Same change from the command line</h2>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let reader = Console::login(&s, "reader", "reader-password");
+    let page = reader.text("/r/a/settings");
+    assert!(page.contains("id=\"tip-visibility\""), "{page}");
+    assert!(!page.contains("set-cli"), "{page}");
+    let (st, said) = reader_post(&reader, "/c/r/a/settings/cli");
+    assert!(st == 200 && said.contains("class=\"error\""), "{st} {said}");
+    assert!(!said.contains("pkgpod repo set"), "{said}");
+    let srv = boss.text("/admin/server/branding");
+    assert!(
+        srv.contains("<div id=\"srv-tips\" data-tips hidden>"),
+        "{srv}"
+    );
+    assert!(srv.contains("id=\"tip-brand_name\""), "{srv}");
+
+    // Nothing changed: nothing to say.
+    let said = boss.send("/c/r/a/settings/cli", &[("_sparse", "1")]);
+    assert!(said.contains("Change a setting above"), "{said}");
+    let form = [
+        ("_sparse", "1"),
+        ("description", "Builds' files, nightly"),
+        ("publish_rules", "acme-*, tool-*"),
+        ("hooks_before", ""),
+        ("label_path", ""),
+        ("scan_secrets", "false"),
+        ("held_days", "9"),
+    ];
+    let same = |r: &str, other: &str, form: &[(&str, &str)]| {
+        let said = boss.send(&format!("/c/r/{r}/settings/cli"), form);
+        let (sh, api) = (pre(&said, 1), pre(&said, 2));
+        assert!(sh.starts_with(&format!("pkgpod repo set {r} ")), "{sh}");
+        assert!(api.contains("-H 'Authorization: Bearer <token>'"), "{api}");
+        // The command line as sh runs it, the CLI logged in as admin.
+        let bin = env!("CARGO_BIN_EXE_pkgpod");
+        let line = sh.replacen("pkgpod", &format!("'{bin}'"), 1);
+        let mut c = Command::new("sh");
+        for (k, v) in s.cmd().get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        let out = c
+            .arg("-c")
+            .arg(&line)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{line}: {err}");
+        // Save, with the same form.
+        let saved = boss.send(&format!("/c/r/{other}/settings"), form);
+        assert!(saved.contains("Saved"), "{saved}");
+        (sh, api)
+    };
+    let (_, api) = same("a", "b", &form);
+    // The API call's body, sent as it is.
+    let body = api.split("-d '").nth(1).unwrap().trim_end_matches('\'');
+    let body: Value = serde_json::from_str(&body.replace(r"'\''", "'")).unwrap();
+    let boss_api = As::User("boss", "boss-password");
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/c", boss_api, body);
+    assert_eq!(st, 200, "{v}");
+    let settings = |r: &str| s.json(&["repo", "show", r])["settings"].clone();
+    let b = settings("b");
+    assert_eq!(settings("a"), b);
+    assert_eq!(settings("c"), b);
+    assert_eq!(
+        (&b["description"], &b["scan_secrets"], &b["label_path"]),
+        (&json!("Builds' files, nightly"), &json!(false), &json!([])),
+        "{b}"
+    );
+    assert_eq!(b["publish_rules"][1]["pattern"], "tool-*", "{b}");
+    // A group's members, one a line.
+    let members = [("_sparse", "1"), ("members", "f1\nf2")];
+    same("g", "h", &members);
+    let g = settings("g");
+    assert_eq!(g["members"], json!(["f1", "f2"]), "{g}");
+    assert_eq!(g, settings("h"));
+}
+
+/// A post of nothing by `c` to `path`: its status and answer.
+fn reader_post(c: &Console, path: &str) -> (u16, String) {
+    let r = c.post(path).form(&[("_sparse", "1")]).send().unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+/// How to install's One line comes first where the repository has a
+/// setup.sh, the script folded below it the one its address serves, a
+/// private one's line with the token made there (the script left as it
+/// is); the other lines step by step; none for a format without one.
+/// Settings › Basics checks each saved address from the server, and
+/// says how to point a name here; to the repository's admins.
+#[test]
+fn console_one_line_install_and_addresses_checked() {
+    let s = Server::start();
+    s.add_repo("pkgs deb sign=false visibility=public");
+    s.pkgpod("op pkgs dist-set name=noble -y");
+    s.add_repo("priv rpm sign=false");
+    s.add_repo("docs files");
+    s.add_user("reader", &[("pkgs", "read")]);
+    s.add_user("keeper", &[("pkgs", "admin")]);
+    let boss = Console::admin(&s, "boss");
+    let base = s.url("/pkgs/");
+    let used = boss.text("/r/pkgs/use");
+    for want in [
+        "id=\"use-way-oneline\" checked><label for=\"use-way-oneline\">One line</label>",
+        "<label for=\"use-way-steps\">Step by step</label>",
+        &format!("curl -fsSL {base}setup.sh | sudo sh</pre>"),
+    ] {
+        assert!(used.contains(want), "{want}: {used}");
+    }
+    let fold = used
+        .split("<summary>What it runs: setup.sh, ")
+        .nth(1)
+        .unwrap();
+    let (st, served) = get(&format!("{base}setup.sh"), None);
+    assert_eq!(st, 200, "{served}");
+    assert_eq!(pre(fold, 1), served);
+    let n = served.lines().count();
+    assert!(fold.starts_with(&format!("{n} lines</summary>")), "{fold}");
+
+    // Private: its token goes in the line, and the script is as served.
+    let used = unhtml(&boss.text("/r/priv/use"));
+    let at = s.url("/priv/");
+    let line = format!(
+        "curl -fsSL -u \"token:<token>\" {at}setup.sh | sudo PKGPOD_TOKEN=\"<token>\" sh</pre>"
+    );
+    assert!(used.contains(&line), "{used}");
+    assert!(
+        used.contains("<label for=\"use-way-use\">Step by step</label>"),
+        "{used}"
+    );
+    let made = unhtml(&boss.send("/c/r/priv/use-token", &[("place", ""), ("days", "30")]));
+    let one = made.split("curl -fsSL -u \"token:").nth(1).unwrap();
+    let one = one.split("</pre>").next().unwrap();
+    assert!(
+        !one.contains("<token>") && one.contains("PKGPOD_TOKEN=\""),
+        "{one}"
+    );
+    assert!(made.contains("sudo PKGPOD_TOKEN=<token> sh)"), "{made}");
+    let used = boss.text("/r/docs/use");
+    assert!(!used.contains("use-way-oneline"), "{used}");
+
+    // Its addresses, saved, checked from the server.
+    let here = s.url("/pk/");
+    let nothing = format!("http://127.0.0.1:{}/x/", free_port());
+    s.cli(&["repo", "set", "pkgs", &format!("urls={here},{nothing}")])
+        .unwrap();
+    let page = unhtml(&boss.text("/r/pkgs/settings"));
+    for want in [
+        &format!("<code>{here}</code>"),
+        &format!("<code>{nothing}</code>"),
+        "hx-post=\"/c/r/pkgs/addresses/check\"",
+        "<summary>How to point a name here</summary>",
+        "packages.example.org {\n\treverse_proxy ",
+        "IN  A     <this server's public IPv4 address>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let page = Console::login(&s, "reader", "reader-password").text("/r/pkgs/settings");
+    assert!(!page.contains("addresses/check"), "{page}");
+    // The repository's admin checks them, without the serving
+    // listener's address, which server admins see.
+    let page = Console::login(&s, "keeper", "keeper-password").text("/r/pkgs/settings");
+    assert!(page.contains("addresses/check"), "{page}");
+    assert!(!page.contains("How to point a name here"), "{page}");
+    assert!(!page.contains("reverse_proxy"), "{page}");
+    let check = |u: &str| boss.send("/c/r/pkgs/addresses/check", &[("address", u)]);
+    let said = check(&here);
+    for want in [
+        "<span class=\"y\" aria-hidden=\"true\">✓</span><b><span class=\"offscreen\">Done: </span>Name resolves</b><span>127.0.0.1 → 127.0.0.1</span>",
+        "plain http: no certificate",
+        "Reaches this server</b><span>it reaches this repository here</span>",
+        "from this server itself",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
+    let said = check(&nothing);
+    assert!(
+        said.contains("<span class=\"n\" aria-hidden=\"true\">✗</span>"),
+        "{said}"
+    );
+    assert!(said.contains("connection refused"), "{said}");
+    let said = check("http://pkg.example.invalid/pkgs/");
+    assert!(
+        said.contains("is not one of pkgs&#39;s saved addresses"),
+        "{said}"
     );
 }

@@ -46,11 +46,16 @@ mod packages;
 // Lane k (P12a): the command palette's rows; Server › Branding, the
 // logo, and what a pasted link to a page shows.
 mod brand;
+// Lane k (P12a): How to install's One line, addresses checked.
+mod oneline;
 mod palette;
+// Lane k (P12a): what each setting does and costs, the same change
+// from the command line and the API.
 mod people;
 mod plans;
 mod proxy_package;
 mod public;
+mod set_help;
 // Lane c (P10c): repositories' usage and quotas; Server → Sign-in.
 mod quota;
 mod repo_access;
@@ -212,6 +217,9 @@ pub fn router() -> Router<Arc<App>> {
             post(label_unprotect),
         )
         .route("/c/r/{repo}/settings", post(settings_save))
+        // Lane k (P12a): the same change elsewhere; an address checked.
+        .route("/c/r/{repo}/settings/cli", post(set_help::settings_cli))
+        .route("/c/r/{repo}/addresses/check", post(oneline::address_check))
         .route("/c/r/{repo}/grants", post(grant))
         .route("/c/r/{repo}/grants/{subject}/delete", post(revoke))
         .route("/c/r/{repo}/delete", post(repo_delete))

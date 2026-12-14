@@ -1,0 +1,17 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane k (P12a): the settings changed on the screen, as the same change
+   from the command line and the API (CliPart); nothing changed yet, a
+   word on what shows here. #}
+{% if !bad.is_empty() %}<p class="empty-hint">Not yet a value the server takes: {{ bad }}</p>
+{% else if sh.is_empty() %}<p class="empty-hint">Change a setting above: the command that does the same shows here.</p>
+{% else %}<div class="ways" role="radiogroup" aria-label="As">
+  <input type="radio" name="cli-as" id="cli-as-sh" checked><label for="cli-as-sh">Command line</label><input type="radio" name="cli-as" id="cli-as-api"><label for="cli-as-api">API</label>
+  <div class="way">
+    <div class="code"><pre class="log">{{ sh }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
+    <p class="muted small">Logged in with <code>pkgpod login</code>. <code>pkgpod repo show {{ repo }}</code> prints every setting.</p>
+  </div>
+  <div class="way">
+    <div class="code"><pre class="log">{{ api }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
+    <p class="muted small">A token that may manage {{ repo }} goes where <code>&lt;token&gt;</code> is. Only what changed is sent.</p>
+  </div>
+</div>{% endif %}

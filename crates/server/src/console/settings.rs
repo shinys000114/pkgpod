@@ -740,6 +740,12 @@ pub(crate) struct SettingsPart {
     pub(crate) rules_text: String,
     /// Lane c (P10c): its quota in words, to who may not set it.
     pub(crate) quota_said: String,
+    /// Lane k (P12a): what each setting does and costs, hidden, put
+    /// beside each by app.js; its saved addresses, to check from here
+    /// (its admins'), and how to point a name at the server.
+    pub(crate) tips: String,
+    pub(crate) checks: Vec<String>,
+    pub(crate) point: super::oneline::PointHere,
 }
 
 /// A repository's settings screen ([`SettingsPart`]).
@@ -970,7 +976,14 @@ fn settings_view(app: &App, c: &Caller, repo: &str, host: &str, console: &str) -
         true => String::new(),
         false => format!("{}/{}/", at.origin, r.name),
     };
+    let tips = super::set_help::repo_tips(&r, &fields);
     render(&SettingsPart {
+        tips,
+        checks: match can_admin {
+            true => r.setting_list("urls"),
+            false => Vec::new(),
+        },
+        point: super::oneline::point_here(app, &r),
         cleanup: crate::jobs::cleanup::supported(app, &r) && role >= Some(Role::Write),
         sections: sections(r.kind, fields, &also),
         can_admin,
@@ -1042,6 +1055,21 @@ fn rules_text(settings: &Value) -> String {
         .filter_map(|x| x["pattern"].as_str())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The settings screen's form as the fields read it: publish_rules is
+/// typed as patterns. Lane k (P12a): Save and the same change elsewhere
+/// read it alike.
+pub(crate) fn form_typed(sent: Vec<(String, String)>) -> Vec<(String, String)> {
+    sent.into_iter()
+        .map(|(k, v)| match k.as_str() {
+            "publish_rules" => {
+                let v = rules_of(&v);
+                (k, v)
+            }
+            _ => (k, v),
+        })
+        .collect()
 }
 
 /// `publish_rules` as the settings screen sends it (patterns, a comma or
@@ -1530,18 +1558,7 @@ pub(crate) async fn settings_save(
     // Lane d (P10b): the form as sent, to send again confirmed.
     let confirm = super::confirm::id_of(&form);
     let sent = super::confirm::without(form);
-    // publish_rules is typed as patterns.
-    let form: Vec<(String, String)> = sent
-        .clone()
-        .into_iter()
-        .map(|(k, v)| match k.as_str() {
-            "publish_rules" => {
-                let v = rules_of(&v);
-                (k, v)
-            }
-            _ => (k, v),
-        })
-        .collect();
+    let form = form_typed(sent.clone());
     let mut settings = match form_values(&fields, &form, sparse) {
         Ok(s) => s,
         Err(e) => return refused(e, &fields),

@@ -2,7 +2,8 @@
 {# How to install a repository (UsePart): its commands, by way; a token
    to put in them, before them where reading needs one, else after them
    (for uploads or private repositories). Its heading is the drawer's
-   own there (How to install), so the drawer hides it. #}
+   own there (How to install), so the drawer hides it. Lane k (P12a):
+   One line, where it has a setup.sh, first, the script folded below. #}
 {% macro token_form(lead) %}
   <form class="card-body token-fill" hx-post="/c/r/{{ repo }}/use-token" hx-target="#use-result">
     <input type="hidden" name="place" value="{{ place }}">
@@ -39,6 +40,7 @@
         <p class="use-label">{{ u.label }}</p>
         <div class="code"><pre class="log">{{ u.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
       </div>{% endfor %}
+      {% if w.id == "oneline" %}<details class="more one-script"><summary>What it runs: setup.sh, {{ one_lines }} lines</summary><pre class="log">{{ one_script }}</pre></details>{% endif %}
     </div>{% endfor %}
   </div>
   {% for u in aside %}<div class="use-step">

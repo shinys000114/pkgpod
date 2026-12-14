@@ -429,6 +429,20 @@ fn console_changes_need_their_rights() {
         ch(Write, "/c/r/:repo=fl/use-token", "may upload").form("write=on"),
         ch(Write, "/c/r/:repo=px/cache/:action=evict", "").form("path=x"),
         ch(RepoAdmin, "/c/r/:repo=web/settings", "Saved.").form("description=Ours"),
+        // Lane k (P12a): the same change said as a command; an address
+        // checked from the server.
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=web/settings/cli",
+            "pkgpod repo set web description=Ours",
+        )
+        .form("_sparse=1 description=Ours"),
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=web/addresses/check",
+            "has no addresses of its own",
+        )
+        .form("address=http://pkg.example.invalid/web/"),
         ch(RepoAdmin, "/c/r/:repo=web/badge-token", ""),
         ch(RepoAdmin, "/c/r/:repo=web/badge-token/delete", ""),
         ch(RepoAdmin, "/c/r/:repo=web/grants", "user:other").form("subject=user:other role=write"),
@@ -2316,7 +2330,11 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
         .to_string();
     let used = boss.text("/r/web/use");
     for want in [
-        "id=\"use-way-steps\" checked><label for=\"use-way-steps\">Step by step</label>",
+        // Lane k (P12a): One line first, its script folded below.
+        "id=\"use-way-oneline\" checked><label for=\"use-way-oneline\">One line</label>",
+        "/web/setup.sh | sudo sh</pre>",
+        "<summary>What it runs: setup.sh, ",
+        "<label for=\"use-way-steps\">Step by step</label>",
         "<label for=\"use-way-deb822\">deb822</label>",
         "<label for=\"use-way-pin\">Pin a snapshot</label>",
         "<label for=\"use-way-publish\">Publish</label>",
@@ -2543,7 +2561,7 @@ fn console_use_pin_a_snapshot_by_time_or_label() {
     let adm = Console::admin(&s, "adm");
     let used = adm.text("/r/web/use");
     for want in [
-        "id=\"use-way-steps\" checked>",
+        "id=\"use-way-oneline\" checked>",
         "<label for=\"use-way-pin\">Pin a snapshot</label>",
         "<input id=\"pin-at\" name=\"at\" value=\"20",
         "<option value=\"prod\">",

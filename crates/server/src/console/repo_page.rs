@@ -78,6 +78,10 @@ pub(crate) struct UsePart {
     pub(crate) public_url: String,
     /// The viewer has not logged in: no token to make.
     pub(crate) guest: bool,
+    /// Lane k (P12a): the setup.sh One line runs, and its lines (empty:
+    /// no One line).
+    pub(crate) one_script: String,
+    pub(crate) one_lines: usize,
 }
 
 #[derive(Template)]

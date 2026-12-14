@@ -20,6 +20,7 @@
   <div class="srv-main">
     <div id="server-result"></div>
     {% block section %}{% endblock %}
+    {{ s.server_tips()|safe }}
   </div>
 </div>
 {% endblock %}

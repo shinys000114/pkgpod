@@ -380,6 +380,10 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/settings/branding", Change),
     ("/c/settings/logo", Change),
     ("/c/settings/logo/delete", Change),
+    // Lane k (P12a): the settings screen's change said as a command
+    // (reads), a saved address checked (as the API's check).
+    ("/c/r/{repo}/settings/cli", Read),
+    ("/c/r/{repo}/addresses/check", Change),
 ];
 
 /// What makes a repository's settings destroy.
