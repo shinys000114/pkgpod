@@ -117,6 +117,9 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/admin/server/signin/rules", Login),
     // Lane c (P10e): the versions of a file, read as its tree is.
     ("/r/{repo}/history", Open),
+    // Lane k (P12a): the command palette's rows (the public
+    // repositories, to who has not logged in).
+    ("/palette", Open),
 ];
 
 /// The console's GET routes as its router names them, and how many

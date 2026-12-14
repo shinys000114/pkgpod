@@ -48,6 +48,8 @@
       <a href="/account#tokens">My tokens</a>
       {% if s.devices %}<a href="/device">Log in a device</a>{% endif %}
       {% if !s.sees_people() %}<a href="/people"{% if s.section == "people" %} aria-current="page"{% endif %}>My teams</a>{% endif %}
+      <button type="button" class="item" data-palette>Commands <kbd data-mod-key>Ctrl K</kbd></button>
+      <button type="button" class="item" data-keys>Keyboard shortcuts <kbd>?</kbd></button>
       <button type="button" class="item theme-switch" title="Light, dark, or as the system has it">Theme: system</button>
       <hr>
       <button type="button" class="item" hx-post="/logout">Log out</button>
@@ -65,6 +67,7 @@
 </main>
 <div class="scrim" id="scrim"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+{% include "palette.html" %}
 {% else %}
 <div class="login-wrap">
 {% block anon %}{% endblock %}

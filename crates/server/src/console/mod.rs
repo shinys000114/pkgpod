@@ -43,6 +43,8 @@ pub(crate) mod login;
 mod mirrors;
 mod package;
 mod packages;
+// Lane k (P12a): the command palette's rows.
+mod palette;
 mod people;
 mod plans;
 mod proxy_package;
@@ -360,6 +362,8 @@ pub fn router() -> Router<Arc<App>> {
         // repository, and one of them deleted.
         .route("/r/{repo}/history", get(tree::history_part))
         .route("/c/r/{repo}/history/delete", post(tree::history_delete_c))
+        // Lane k (P12a): the command palette's rows.
+        .route("/palette", get(palette::palette_json))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -560,6 +564,9 @@ pub(crate) const ANON_OK: &[&str] = &[
     "/search/rows",
     // Lane c (P10e): the versions of a file, read as its tree is.
     "/r/{repo}/history",
+    // Lane k (P12a): the command palette's rows (the public
+    // repositories, to who has not logged in).
+    "/palette",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];

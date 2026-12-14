@@ -70,6 +70,9 @@
     if (opener && opener.focus) opener.focus();
     opener = null;
   }
+  // Lane k (P12a): the layers and menus, for its section's palette.
+  window.pkgpod = window.pkgpod || {};
+  window.pkgpod.layer = { open: openLayer, close: closeLayer, unpop: function () { unpop(); } };
   // Menus: [data-pop=ID] shows #ID (one at a time); a click outside it
   // or Escape hides it.
   var popped = null;
@@ -2116,5 +2119,320 @@
   });
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("[data-si-form]").forEach(show);
+  });
+})();
+
+// == lane k (P12a): the command palette (Ctrl-K, ⌘K), shortcuts ==
+(function () {
+  "use strict";
+  // The kit's layers (open, close) and menus (unpop).
+  function kit() {
+    return window.pkgpod && window.pkgpod.layer;
+  }
+  function typing(el) {
+    return !!(el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)));
+  }
+  // ⌘ where macOS has it for Ctrl.
+  var mac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
+  document.addEventListener("DOMContentLoaded", function () {
+    if (!mac) return;
+    document.querySelectorAll("[data-mod-key]").forEach(function (k) {
+      k.textContent = "⌘ K";
+    });
+  });
+  // What the palette offers: the server's rows for the viewer (the
+  // pages, repositories and actions it may use; read once, when it
+  // first opens), then this page's.
+  var GROUPS = ["Go to", "Repositories", "Actions", "Search"];
+  var data = null;
+  var asked = false;
+  var rows = [];
+  var at = 0;
+  function pal() {
+    return document.getElementById("palette");
+  }
+  function load(p) {
+    if (asked) return;
+    asked = true;
+    fetch(p.getAttribute("data-from"), { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) {
+        return r.ok ? r.json() : null;
+      })
+      .then(function (d) {
+        data = d;
+        if (p.classList.contains("on")) render();
+      })
+      .catch(function () {
+        asked = false;
+      });
+  }
+  function dark() {
+    var t = document.documentElement.getAttribute("data-theme");
+    return t ? t === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+  function theme(t) {
+    try {
+      localStorage.setItem("pkgpod-theme", t);
+    } catch (e) {
+      /* this page only */
+    }
+    document.documentElement.setAttribute("data-theme", t);
+    document.querySelectorAll(".theme-switch").forEach(function (b) {
+      b.textContent = "Theme: " + t;
+    });
+  }
+  function all() {
+    var out = [];
+    if (data) {
+      (data.go || []).forEach(function (x) {
+        out.push({ g: "Go to", t: x.t, k: x.k, href: x.href });
+      });
+      (data.repos || []).forEach(function (x) {
+        out.push({ g: "Repositories", t: x.t, s: x.s, f: x.f, fl: x.fl, href: x.href });
+      });
+      (data.acts || []).forEach(function (x) {
+        out.push({ g: "Actions", t: x.t, k: x.k, href: x.href, post: x.post });
+      });
+    } else {
+      out.push({ g: "Go to", t: "Repositories", k: "g r", href: "/" });
+    }
+    var copy = document.querySelector(".addr .copyx");
+    if (copy) {
+      out.push({ g: "Actions", t: "Copy this repository's address", k: "y", run: function () { copy.click(); } });
+    }
+    var d = dark();
+    out.push({
+      g: "Actions",
+      t: d ? "Switch to the light theme" : "Switch to the dark theme",
+      run: function () { theme(d ? "light" : "dark"); }
+    });
+    out.push({ g: "Actions", t: "Keyboard shortcuts", k: "?", run: help });
+    return out;
+  }
+  function render() {
+    var input = document.getElementById("pal-q");
+    var list = document.getElementById("pal-list");
+    if (!input || !list) return;
+    var typed = input.value.trim();
+    var q = typed.toLowerCase();
+    var hit = all().filter(function (x) {
+      return !q || [x.t, x.s || "", x.fl || "", x.g].join(" ").toLowerCase().indexOf(q) >= 0;
+    });
+    hit.sort(function (a, b) {
+      var d = GROUPS.indexOf(a.g) - GROUPS.indexOf(b.g);
+      if (d || !q) return d;
+      return (b.t.toLowerCase().indexOf(q) === 0) - (a.t.toLowerCase().indexOf(q) === 0);
+    });
+    // A few repositories until something is typed, more after.
+    var cap = q ? 30 : 8;
+    var n = 0;
+    hit = hit.filter(function (x) {
+      return x.g !== "Repositories" || n++ < cap;
+    });
+    if (typed) {
+      hit.push({ g: "Search", t: "Search packages for “" + typed + "”", href: "/search?q=" + encodeURIComponent(typed) });
+    }
+    rows = hit;
+    at = Math.min(at, Math.max(hit.length - 1, 0));
+    list.replaceChildren();
+    var g = "";
+    hit.forEach(function (x, i) {
+      if (x.g !== g) {
+        g = x.g;
+        var h = document.createElement("div");
+        h.className = "pal-h";
+        h.setAttribute("role", "presentation");
+        h.textContent = g;
+        list.appendChild(h);
+      }
+      var r = document.createElement("div");
+      r.className = "pal-row";
+      r.id = "pal-o" + i;
+      r.setAttribute("role", "option");
+      r.setAttribute("data-i", String(i));
+      var t = document.createElement("span");
+      t.className = "t";
+      t.textContent = x.t;
+      if (x.s) {
+        var s = document.createElement("small");
+        s.textContent = x.s;
+        t.appendChild(s);
+      }
+      r.appendChild(t);
+      if (x.f) {
+        var f = document.createElement("span");
+        f.className = "fmt fmt-" + x.f;
+        f.textContent = x.fl;
+        r.appendChild(f);
+      }
+      if (x.k) {
+        var k = document.createElement("kbd");
+        k.textContent = x.k;
+        r.appendChild(k);
+      }
+      list.appendChild(r);
+    });
+    if (!hit.length) {
+      var none = document.createElement("div");
+      none.className = "pal-none";
+      none.textContent = "Nothing matches.";
+      list.appendChild(none);
+    }
+    mark();
+  }
+  function mark() {
+    document.querySelectorAll("#pal-list .pal-row").forEach(function (r) {
+      var on = Number(r.getAttribute("data-i")) === at;
+      r.classList.toggle("on", on);
+      r.setAttribute("aria-selected", on ? "true" : "false");
+      if (on) r.scrollIntoView({ block: "nearest" });
+    });
+    var input = document.getElementById("pal-q");
+    if (!input) return;
+    if (rows.length) input.setAttribute("aria-activedescendant", "pal-o" + at);
+    else input.removeAttribute("aria-activedescendant");
+  }
+  // The session's CSRF token, as htmx sends it (the body's hx-headers).
+  function csrf() {
+    try {
+      return JSON.parse(document.body.getAttribute("hx-headers") || "{}")["X-CSRF-Token"] || "";
+    } catch (e) {
+      return "";
+    }
+  }
+  // An action that changes something (Sync now): posted, its answer
+  // said in a toast.
+  function post(to) {
+    var say = window.pkgpod.toast;
+    fetch(to, { method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf(), "HX-Request": "true" } })
+      .then(function (r) {
+        return r.text();
+      })
+      .then(function (t) {
+        var d = new DOMParser().parseFromString(t, "text/html");
+        say((d.body.textContent || "").trim().replace(/\s+/g, " ") || "Done.");
+      })
+      .catch(function () {
+        say("Not sent: the server did not answer.");
+      });
+  }
+  function run(i) {
+    var x = rows[i];
+    if (!x) return;
+    kit().close();
+    if (x.run) x.run();
+    else if (x.post) post(x.post);
+    else if (x.href) location.href = x.href;
+  }
+  // What the focus goes back to: the menu's button for an item of it.
+  function from() {
+    var a = document.activeElement;
+    var menu = a && a.closest && a.closest(".pop");
+    return (menu && document.querySelector('[data-pop="' + menu.id + '"]')) || a;
+  }
+  function openPalette() {
+    var p = pal();
+    var k = kit();
+    if (!p || !k) return;
+    var back = from();
+    k.unpop();
+    document.getElementById("pal-q").value = "";
+    at = 0;
+    load(p);
+    k.open(p, back);
+    render();
+  }
+  function help() {
+    var m = document.getElementById("keys-help");
+    var k = kit();
+    if (!m || !k) return;
+    var back = from();
+    k.unpop();
+    k.open(m, back);
+  }
+  // Keys: Ctrl-K (⌘K) anywhere; in the palette the arrows and Enter;
+  // elsewhere, not while typing in a field nor over a drawer or a
+  // window, ? (this list), g r, g a and y (a repository's address).
+  var gAt = 0;
+  document.addEventListener("keydown", function (ev) {
+    var p = pal();
+    if (!p) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.key === "k" || ev.key === "K")) {
+      ev.preventDefault();
+      if (p.classList.contains("on")) kit().close();
+      else openPalette();
+      return;
+    }
+    if (p.classList.contains("on")) {
+      if (ev.target.id !== "pal-q") return;
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (rows.length) {
+          at = (at + (ev.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length;
+          mark();
+        }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        run(at);
+      }
+      return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || typing(ev.target)) return;
+    if (document.querySelector(".drawer.on, .modal.on")) return;
+    if (ev.key === "?") {
+      ev.preventDefault();
+      help();
+      return;
+    }
+    if (gAt && Date.now() - gAt < 1500) {
+      gAt = 0;
+      if (ev.key === "r") {
+        ev.preventDefault();
+        location.href = "/";
+      } else if (ev.key === "a" && document.querySelector('.top .nav a[href="/activity"]')) {
+        ev.preventDefault();
+        location.href = "/activity";
+      }
+      return;
+    }
+    if (ev.key === "g") {
+      gAt = Date.now();
+      return;
+    }
+    if (ev.key === "y") {
+      var b = document.querySelector(".addr .copyx");
+      if (b) {
+        ev.preventDefault();
+        b.click();
+      }
+    }
+  });
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t.closest) return;
+    if (t.closest("[data-palette]")) {
+      ev.preventDefault();
+      openPalette();
+      return;
+    }
+    if (t.closest("[data-keys]")) {
+      ev.preventDefault();
+      help();
+      return;
+    }
+    var r = t.closest("#pal-list .pal-row");
+    if (r) run(Number(r.getAttribute("data-i")));
+  });
+  document.addEventListener("mousemove", function (ev) {
+    var r = ev.target.closest && ev.target.closest("#pal-list .pal-row");
+    if (r && Number(r.getAttribute("data-i")) !== at) {
+      at = Number(r.getAttribute("data-i"));
+      mark();
+    }
+  });
+  document.addEventListener("input", function (ev) {
+    if (ev.target.id !== "pal-q") return;
+    at = 0;
+    render();
   });
 })();

@@ -78,3 +78,5 @@ mod twostep_dump;
 // Lane c (P10c).
 mod console_signin_tab;
 mod console_usage;
+// Lane k (P12a).
+mod console_frame_k;

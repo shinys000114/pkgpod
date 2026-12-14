@@ -1852,8 +1852,8 @@ top bar: Repositories, Activity, People (server admins and the admins
 of a team), Server (server admins), a search box (`/` goes to it), a
 bell counting what needs you of your repositories and your own, and
 your name's menu (My account, My tokens, Log in a device where device
-login is on, My teams for those without People, the theme, Log out,
-the version and the source). On a phone
+login is on, My teams for those without People, Commands, Keyboard
+shortcuts, the theme, Log out, the version and the source). On a phone
 the brand, the bell and your name are the first row, the search the
 second and the menu a third that scrolls sideways. What needs you is what
 you may read: a mirror whose last sync failed, uploads held for
@@ -1868,6 +1868,19 @@ an offline storage, a failed garbage collection, scrub or audit check,
 a webhook whose last delivery failed, a signing key that ends within
 30 days (read again every five minutes at most). Light or dark follows
 the system unless the theme button says otherwise (this browser only).
+
+Ctrl-K (⌘K on macOS), or Commands in your name's menu, opens the
+command palette on every page: typing filters it, the arrow keys pick
+a row and Enter opens it. Its rows are the pages you may go to, the
+repositories you may read (name, kind and format) and what you may do
+(New repository for server admins, Sync now of a mirror and Upload to a
+hosted repository where you may write, Make a token, copying the
+address of the repository whose page is open, the theme); the last row
+searches packages for what was typed. A row you could not use is not
+there. `?` lists the shortcuts: `/` the search box, `g` then `r`
+Repositories, `g` then `a` Activity, `y` copies the address of the
+repository whose page is open, Esc closes a drawer, a window or a menu.
+None of them acts while you type in a field.
 
 Who has not logged in reads the public repositories in the console,
 and nothing else, while the server has one (without one, the console
