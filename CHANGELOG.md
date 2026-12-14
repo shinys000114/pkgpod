@@ -1165,6 +1165,33 @@ three first steps, an empty proxy how to fill its cache, and a proxy's
 package not fetched yet offers Fetch from upstream now to writers and
 the client command to readers instead of an error.
 
+After the console's review: an rpm whose header claims more entries
+than its header holds (or more than 2^20) is refused as it is read, at
+upload and in the Scripts and Compare tabs, instead of taking the
+server down; at most 1024 triggers are read, and Compare tells apart
+scripts that differ only after their first 64 KiB. Only a package page
+that is shown carries a link preview. A proxy's Packages keeps its
+page and filter after Pin, Unpin, Remove from cache or Fetch, and
+Search pages over every matching name. A mirror synced by rsync charts
+and lists what each sync fetched. The audit log's From and To are days
+of the server's time zone, as its times are shown (the API's days stay
+UTC); its CSV gives times with the server's offset, and its 50,000-row
+cap is said beside the link and, in a cut file, in its last line and
+name; a typed day is sent by Enter or Show. Activity places a long job
+at its end on every page, shows a line once when one second holds more
+rows than a read, and has Newer (`after=`) besides ← Newest. Server ›
+Outbound's allow list and Storage's read caches change the list as
+stored, in one transaction, so two changes at once both stay, and a
+read cache set through the API is used at once; ending a key rotation
+waits for a repository's settings change under way. A Leave (or `repo
+member remove`) from a list made before the members changed is
+answered 409 with the list as it is now, where the caller may read the
+group. Delete it on the first admin's password file says when it was
+already gone and audits nothing then, and its deletion is filed under
+the server. The sign-in integration pages carry the server's brand; on
+macOS Ctrl-K in a text field stays the field's, ⌘K opens the palette
+there.
+
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
 --export-secret-keys --armor` writes them, with their passphrase; a
