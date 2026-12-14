@@ -40,6 +40,12 @@ const TRIGGERNAME: u32 = 1066;
 const TRIGGERFLAGS: u32 = 1068;
 const TRIGGERINDEX: u32 = 1069;
 const TRIGGERSCRIPTPROG: u32 = 1092;
+/// Most triggers read, and names they are on, and arguments of an
+/// interpreter: a header's counts are the file's word, and a header of
+/// a few megabytes may claim millions of each (an rpm has a few).
+const MOST_TRIGGERS: usize = 1024;
+const MOST_TRIGGER_NAMES: usize = 8192;
+const MOST_PROG_ARGS: usize = 64;
 
 /// What a trigger's flags say it runs on (rpmds.h's RPMSENSE_TRIGGER*).
 fn trigger_kind(flags: u64) -> &'static str {
@@ -74,12 +80,25 @@ fn capped(name: String, prog: String, text: &str, cap: usize) -> Script {
 /// The interpreter of a scriptlet: a string, or (rpm 4.4 on, where it
 /// has arguments) an array of them.
 fn prog_of(h: &Header<'_>, tag: u32) -> String {
-    h.strings(tag).join(" ")
+    h.strings_upto(tag, MOST_PROG_ARGS).join(" ")
+}
+
+/// The names each of `scripts` triggers is on: name `n` is on the
+/// trigger its `index` says. One pass, whatever their numbers.
+fn names_by_trigger(index: &[u64], names: usize, scripts: usize) -> Vec<Vec<usize>> {
+    let mut on = vec![Vec::new(); scripts];
+    for (n, &i) in index.iter().take(names).enumerate() {
+        if let Some(v) = usize::try_from(i).ok().and_then(|i| on.get_mut(i)) {
+            v.push(n);
+        }
+    }
+    on
 }
 
 /// The scriptlets of the rpm whose first bytes are `data` (at least its
 /// headers), each cut at `cap` bytes: the install and erase ones in the
-/// order rpm runs them, then each trigger with the packages it is on.
+/// order rpm runs them, then each trigger with the packages it is on
+/// (the first [`MOST_TRIGGERS`]).
 pub fn scripts(data: &[u8], cap: usize) -> Result<Vec<Script>> {
     let r = header::read(data)?;
     let h = &r.header;
@@ -90,17 +109,15 @@ pub fn scripts(data: &[u8], cap: usize) -> Result<Vec<Script>> {
             out.push(capped(name.to_string(), prog, &text, cap));
         }
     }
-    let texts = h.strings(TRIGGERSCRIPTS);
-    let progs = h.strings(TRIGGERSCRIPTPROG);
+    let texts = h.strings_upto(TRIGGERSCRIPTS, MOST_TRIGGERS);
+    let progs = h.strings_upto(TRIGGERSCRIPTPROG, MOST_TRIGGERS);
     let (names, flags, index) = (
-        h.strings(TRIGGERNAME),
-        h.numbers(TRIGGERFLAGS),
-        h.numbers(TRIGGERINDEX),
+        h.strings_upto(TRIGGERNAME, MOST_TRIGGER_NAMES),
+        h.numbers_upto(TRIGGERFLAGS, MOST_TRIGGER_NAMES),
+        h.numbers_upto(TRIGGERINDEX, MOST_TRIGGER_NAMES),
     );
-    for (i, text) in texts.iter().enumerate() {
-        let on: Vec<usize> = (0..names.len())
-            .filter(|&n| index.get(n).copied() == Some(i as u64))
-            .collect();
+    let by_trigger = names_by_trigger(&index, names.len(), texts.len());
+    for ((i, text), on) in texts.iter().enumerate().zip(by_trigger) {
         let kind = on
             .first()
             .map(|&n| trigger_kind(flags.get(n).copied().unwrap_or(0)))
@@ -217,5 +234,34 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(scripts(&data, 1024).unwrap(), []);
         assert!(scripts(b"not an rpm", 1024).is_err());
+    }
+
+    /// A header may claim 200,000 triggers, each on 200,000 names, in a
+    /// store of NULs: what is read of them is bounded, and the names are
+    /// matched to their triggers in one pass, not each trigger looking
+    /// through every name (a time of their product).
+    #[test]
+    fn many_triggers_read_at_once() {
+        let n = 200_000u32;
+        let nuls = vec![0u8; n as usize];
+        let rpm = rpm_of(&[
+            (1000, 6, s("hello"), 1),
+            (1065, 8, nuls.clone(), n),
+            (1066, 8, nuls.clone(), n),
+            (1069, 4, vec![0u8; 4 * n as usize], n),
+            (1092, 8, nuls, n),
+        ]);
+        let t = std::time::Instant::now();
+        let got = scripts(&rpm, 1024).unwrap();
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        assert_eq!(got.len(), MOST_TRIGGERS);
+        // Every name read is on the first trigger (index 0).
+        let on = got[0].name.matches(", ").count() + 1;
+        assert_eq!(on, MOST_TRIGGER_NAMES);
+        assert_eq!(got[1].name, "trigger");
+        assert_eq!(
+            names_by_trigger(&[1, 0, 1, 7, u64::MAX], 5, 2),
+            [vec![1], vec![0, 2]]
+        );
     }
 }
