@@ -1090,7 +1090,7 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
         "1.0.0",
         "Depends: libacme (>= 2), libc6 | libc6.1\n",
     );
-    let out = s.cli(&["upload", "acme", &hello]).unwrap();
+    let out = s.cli_said(&["upload", "acme", &hello]).unwrap();
     let said = "warning: hello 1.0.0 (amd64) in stable needs libacme (>= 2), which neither stable nor deps_from has";
     assert!(out.contains(said), "{out}");
     assert!(out.contains("needs libc6 | libc6.1"), "{out}");
@@ -1102,7 +1102,7 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     assert_eq!(v[0]["checks"]["deps"]["dists"]["stable"]["unmet"], 2, "{v}");
     // What was unmet before is not told again.
     let tool = deb("tool", "1.0.0", "");
-    let out = s.cli(&["upload", "acme", &tool]).unwrap();
+    let out = s.cli_said(&["upload", "acme", &tool]).unwrap();
     assert!(!out.contains("warning"), "{out}");
     assert_eq!(missing(&s).len(), 2);
 
@@ -1111,7 +1111,9 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     let extra = deb("hello-extra", "1.0.0", "Depends: libnone\n");
     s.cli(&["upload", "base", &extra]).unwrap();
     let path = "dists/stable/main/hello-extra_1.0.0_amd64.deb";
-    let out = s.cli(&["promote", "base", "acme", path, "--plan"]).unwrap();
+    let out = s
+        .cli_said(&["promote", "base", "acme", path, "--plan"])
+        .unwrap();
     assert!(
         out.contains("warning: hello-extra 1.0.0 (amd64) in stable needs libnone"),
         "{out}"
@@ -1169,7 +1171,7 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     );
     s.cli(&["repo", "set", "acme", "deps_from=debian"]).unwrap();
     let again = deb("hello", "1.0.1", "Depends: libacme (>= 2), libc6\n");
-    let out = s.cli(&["upload", "acme", &again]).unwrap();
+    let out = s.cli_said(&["upload", "acme", &again]).unwrap();
     assert!(!out.contains("warning"), "{out}");
     assert!(missing(&s).is_empty(), "{:?}", missing(&s));
     let v = s.json(&["versions", "acme"]);
@@ -1184,14 +1186,16 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     s.cli(&["upload", "base", &libnone]).unwrap();
     s.cli(&["repo", "set", "acme", "deps_from=debian,base"])
         .unwrap();
-    let out = s.cli(&["promote", "base", "acme", path, "-y"]).unwrap();
+    let out = s
+        .cli_said(&["promote", "base", "acme", path, "-y"])
+        .unwrap();
     assert!(!out.contains("warning"), "{out}");
     assert!(missing(&s).is_empty(), "{:?}", missing(&s));
     // A deps_from that cannot be read is told; what the change adds is
     // judged against its base checked so too.
     std::fs::remove_dir_all(s.dir.path().join("data/storages/main/trees/debian/dists")).unwrap();
     let three = deb("hello", "1.0.2", "Depends: libnone\n");
-    let out = s.cli(&["upload", "acme", &three]).unwrap();
+    let out = s.cli_said(&["upload", "acme", &three]).unwrap();
     assert!(
         out.contains("warning: deps_from debian: debian has no dist stable"),
         "{out}"
@@ -1199,7 +1203,7 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     // Off: nothing checked, nothing kept.
     s.cli(&["repo", "set", "acme", "deps_check=off"]).unwrap();
     let four = deb("hello", "1.0.3", "Depends: libgone\n");
-    let out = s.cli(&["upload", "acme", &four]).unwrap();
+    let out = s.cli_said(&["upload", "acme", &four]).unwrap();
     assert!(!out.contains("warning"), "{out}");
     let v = s.json(&["versions", "acme"]);
     assert!(v[0]["checks"].is_null(), "{v}");
@@ -1324,7 +1328,7 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
     // What the admin's change found with corp: to the admin, corp and
     // all; to bob and to anyone, neither corp nor what is unmet there.
     let out = s
-        .cli(&["upload", "ppa", &deb("probe-d", "Depends: libsecret\n")])
+        .cli_said(&["upload", "ppa", &deb("probe-d", "Depends: libsecret\n")])
         .unwrap();
     assert!(!out.contains("warning"), "{out}");
     let v = s.json(&["versions", "ppa"]);
@@ -1426,7 +1430,7 @@ fn deb_snapshot_origin_at_create_and_its_warning() {
     let said = "a has urls but neither origin nor label: apt ignores the Snapshots: field";
     let w = shown("a")["warnings"].to_string();
     assert!(w.contains(said), "{w}");
-    let out = s.cli(&["repo", "show", "a"]).unwrap();
+    let out = s.cli_said(&["repo", "show", "a"]).unwrap();
     assert!(out.contains(&format!("warning: {said}")), "{out}");
     let pw = admin_password(&s);
     let admin = As::User("admin", &pw);

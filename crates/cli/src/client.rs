@@ -279,7 +279,22 @@ impl Client {
     /// (the error envelope too, its `code` with it); only a request that
     /// gets no answer is an error.
     pub fn post_status(&self, path: &str, body: &Value) -> Result<(u16, Value), CliError> {
-        let r = self.sent(|| Ok(self.req(Method::POST, path).json(body)))?;
+        self.send_status(Method::POST, path, body)
+    }
+
+    // Lane c (P11b): what a call is answered, whatever it is (a stale
+    // list's 409 names its field; a token gone is 401).
+    /// [`Client::post_status`] of any method; a null `body` sends none.
+    pub fn send_status(
+        &self,
+        m: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), CliError> {
+        let r = self.sent(|| {
+            let b = self.req(m.clone(), path);
+            Ok(if body.is_null() { b } else { b.json(body) })
+        })?;
         let r = r.map_err(|e| CliError::other(format!("{}: {}", self.base, chain(&e))))?;
         let status = r.status().as_u16();
         let text = r.text().map_err(|e| CliError::other(chain(&e)))?;

@@ -764,7 +764,7 @@ fn signin_auto_signup_makes_users() {
     assert_eq!(st, 403);
     // Lane a (P10e): their only way in: said, not refused.
     let out = s
-        .cli(&[
+        .cli_said(&[
             "user",
             "identity",
             "delete",

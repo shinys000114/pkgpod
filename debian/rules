@@ -68,6 +68,32 @@ override_dh_auto_install:
 		debian/pkgpod/usr/share/doc/pkgpod/THIRD-PARTY-NOTICES
 	install -D -m 0640 debian/pkgpod.toml debian/pkgpod/etc/pkgpod/pkgpod.toml
 
+# Lane c (P11b): the shells' completion scripts, made by the binary
+# built, or in a cross build by the build machine's own one where the
+# native build left it (as CI builds amd64, then arm64 in the same
+# tree); where neither runs, scripts that ask pkgpod for them when a
+# completion is first asked for.
+COMPLETIONS := debian/pkgpod/usr/share
+execute_after_dh_auto_install:
+	mkdir -p $(COMPLETIONS)/bash-completion/completions \
+		$(COMPLETIONS)/zsh/vendor-completions $(COMPLETIONS)/fish/vendor_completions.d
+	set -e; bin=; \
+	for b in $(OUT)/pkgpod target/$(RUST_TARGET_$(DEB_BUILD_ARCH))/release/pkgpod; do \
+		if "$$b" completion bash >/dev/null 2>&1; then bin=$$b; break; fi; \
+	done; \
+	if [ -n "$$bin" ]; then \
+		"$$bin" completion bash >$(COMPLETIONS)/bash-completion/completions/pkgpod; \
+		"$$bin" completion zsh >$(COMPLETIONS)/zsh/vendor-completions/_pkgpod; \
+		"$$bin" completion fish >$(COMPLETIONS)/fish/vendor_completions.d/pkgpod.fish; \
+	else \
+		echo 'eval "$$(pkgpod completion bash)"' \
+			>$(COMPLETIONS)/bash-completion/completions/pkgpod; \
+		printf '#compdef pkgpod\neval "$$(pkgpod completion zsh)"\n' \
+			>$(COMPLETIONS)/zsh/vendor-completions/_pkgpod; \
+		echo 'pkgpod completion fish | source' \
+			>$(COMPLETIONS)/fish/vendor_completions.d/pkgpod.fish; \
+	fi
+
 override_dh_auto_clean:
 	rm -rf target/$(RUST_TARGET) $(CLIENT_DIR)/$(RUST_TARGET)
 

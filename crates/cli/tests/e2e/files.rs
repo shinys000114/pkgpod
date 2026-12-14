@@ -416,7 +416,9 @@ fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
     let said = "link stable points at rel/1.0, which is not there";
     let warning = format!("warning: {said}");
     // Shown with the plan (--plan: not applied), and in its JSON.
-    let plan = s.cli(&["rm", "b", "rel/1.0/app.bin", "--plan"]).unwrap();
+    let plan = s
+        .cli_said(&["rm", "b", "rel/1.0/app.bin", "--plan"])
+        .unwrap();
     assert!(
         plan.contains(&warning) && plan.contains("pkgpod apply "),
         "{plan}"
@@ -428,20 +430,22 @@ fn files_d16_a_plan_warns_of_a_link_left_pointing_at_nothing() {
     assert!(part.contains(&format!("Warning: {said}")), "{part}");
     // What no link points at: nothing to say.
     upload_text(&s, "b", "notes.txt", "notes");
-    let plan = s.cli(&["rm", "b", "notes.txt", "--plan"]).unwrap();
+    let plan = s.cli_said(&["rm", "b", "notes.txt", "--plan"]).unwrap();
     assert!(!plan.contains("warning"), "{plan}");
     // Applied at once: said with what was done.
-    let done = s.cli(&["rm", "b", "rel/1.0/app.bin", "-y"]).unwrap();
+    let done = s.cli_said(&["rm", "b", "rel/1.0/app.bin", "-y"]).unwrap();
     assert!(done.contains(&warning), "{done}");
     assert_eq!(get(&s.url("/b/stable/app.bin"), None).0, 404);
     // A lone link promoted; with its target, nothing to say.
-    let lone = s.cli(&["promote", "b", "c", "latest", "--plan"]).unwrap();
+    let lone = s
+        .cli_said(&["promote", "b", "c", "latest", "--plan"])
+        .unwrap();
     assert!(
         lone.contains("warning: link latest points at rel/2.0, which is not there"),
         "{lone}"
     );
     let both = s
-        .cli(&["promote", "b", "c", "latest", "rel/2.0", "-y"])
+        .cli_said(&["promote", "b", "c", "latest", "rel/2.0", "-y"])
         .unwrap();
     assert!(!both.contains("warning"), "{both}");
     assert_eq!(get(&s.url("/c/latest/app.bin"), None).1, "app 2.0");

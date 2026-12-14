@@ -597,6 +597,33 @@ pub(crate) enum Cmd {
     /// pkgpod signin create corp --kind gitea --client-id pkgpod --issuer https://git.example.org
     #[command(subcommand)]
     Signin(cmd::signin::SigninCmd),
+    // Lane c (P11b): the credential in use, completion, the audit log.
+    /// Who the credential in use stands for: its user (or the
+    /// repository or trust rule), the token's id, kind and role, the
+    /// repositories it is limited to, when it ends, whether it may
+    /// destroy; the server, and where the credential came from
+    /// (--token, PKGPOD_TOKEN, the saved login).
+    Whoami,
+    /// Log out: delete the token in use on the server and forget the
+    /// saved one (a token the server knows no more is forgotten too).
+    /// A token given in PKGPOD_TOKEN or with --token is deleted on the
+    /// server alone.
+    Logout,
+    /// Print the completion script of a shell (bash, zsh or fish).
+    ///
+    /// pkgpod completion bash > ~/.local/share/bash-completion/completions/pkgpod
+    Completion {
+        /// bash, zsh or fish.
+        #[arg(value_parser = cmd::completion::SHELLS)]
+        shell: String,
+    },
+    /// The audit log, newest first: the server's (server admins, with
+    /// each row's client address), or with --repo a repository's (its
+    /// admins), a page at a time.
+    ///
+    /// pkgpod audit --who alice --since 2026-12-01
+    /// pkgpod audit --repo ppa --kind repo --limit 20
+    Audit(cmd::audit::AuditArgs),
 }
 
 /// `pkgpod share create|list|delete`.

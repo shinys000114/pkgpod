@@ -565,7 +565,7 @@ fn people_let_back_in_with_no_way_in() {
     s.cli(&["user", "set", "gus", "--disabled", "true"])
         .unwrap();
     let out = s
-        .cli(&["user", "set", "gus", "--disabled", "false"])
+        .cli_said(&["user", "set", "gus", "--disabled", "false"])
         .unwrap();
     assert!(
         out.contains(

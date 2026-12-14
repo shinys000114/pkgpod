@@ -2273,8 +2273,11 @@ instead, from every command: the API's answer, or what was done
 (`{"deleted": "ppa"}`); a login's says who logged in, never the token.
 `-q` (`--quiet`) prints less: a list a name or id a line (`pkgpod repo
 list -q`), a plan with `--plan` its id alone, any other command nothing
-when it succeeds but a token or link it makes; warnings still go to
-stderr. With both, `--json` wins.
+when it succeeds but a token or link it makes. With both, `--json`
+wins. Warnings (a plan's, an upload's, a user left with no way to sign
+in) go to stderr whatever the mode, so `-q` hides only the normal
+output and `--json` leaves standard output JSON alone; with `-q`, an
+upload held for review says so on stderr too.
 
 What deletes something or cannot be undone asks first on the terminal
 (`-y` goes ahead without asking), as plans do. Where no one can
@@ -2309,6 +2312,18 @@ in to the console approve a code instead, and `--destroy` (with `-u`
 and `--admin`) makes a login token that may delete for good, for a day ([The pkgpod
 command](sign-in.md#the-pkgpod-command)).
 `pkgpod status` shows the server's version and who you are.
+`pkgpod whoami` says what the credential in use stands for, as `GET
+/api/v1/me` tells it ([The credential in use](#the-credential-in-use)):
+its user (or the repository or trust rule), the token's id, kind and
+role, the repositories it is limited to, when it ends, whether it may
+destroy, the server, and where the credential came from (`--token`,
+`PKGPOD_TOKEN`, the saved login, the CI's OIDC token). `pkgpod logout`
+deletes the token in use on the server (`DELETE /api/v1/me/token`) and
+removes the saved one from `client.json`, keeping the server's address;
+a token the server knows no more (expired, deleted) is removed all the
+same, and the command still succeeds. With `PKGPOD_TOKEN` (or
+`--token`), that token is deleted on the server and nothing saved is
+touched: unset the variable then, as the command reminds you.
 `pkgpod doctor` says what is wrong between you and the server (it
 answers, its TLS, the CLI's version and the server's, your token's
 expiry, the two clocks' difference) and, to a server admin, what is
@@ -2355,7 +2370,43 @@ is minutes, hours or days, `90m`, `12h`, `30d`; a number alone is days.
 | `signin`, `trust`, `webhook`, `hook`, `host` | Sign-in integrations and their group rules, trust rules, webhooks, hooks, host pages (server admins; [Sign-in](../operations.md#sign-in)). |
 | `key`, `listener`, `storage`, `settings show\|set`, `gc` | Server administration (server admins). |
 | `doctor` | What is wrong, with what fixes each; nothing is fixed (`--strict`: warnings exit 1 too). |
+| `whoami`, `logout` | The credential in use, and where it came from; delete it on the server and forget the saved one. |
+| `completion bash\|zsh\|fish` | The shell's completion script ([Shell completion](#shell-completion)). |
+| `audit [--repo <repo>]` | The audit log, filtered, a page at a time ([The audit log](#the-audit-log)). |
 | `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin token`, `admin backup`, `admin restore`, `admin export`, `admin import`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration; [Emergency exits](../operations.md#emergency-exits)). |
+
+### Shell completion
+
+`pkgpod completion bash|zsh|fish` prints the shell's completion script
+for every command and option; no server is asked. The Debian package
+installs all three where the shells look for them. Otherwise:
+
+```sh
+pkgpod completion bash > ~/.local/share/bash-completion/completions/pkgpod
+pkgpod completion zsh > ~/.zfunc/_pkgpod    # with fpath+=(~/.zfunc) before compinit in ~/.zshrc
+pkgpod completion fish > ~/.config/fish/completions/pkgpod.fish
+```
+
+### The audit log
+
+`pkgpod audit` reads the audit log, newest first: the server's (server
+admins), with each row's client address (`ADDRESS`, where the server
+knows it: behind `trusted_proxies`), or with `--repo <repo>` one
+repository's, as its admins are shown it (a server admin gets that
+repository's rows with their addresses). Filters: `--who` (an actor as
+written: a user, `trust:<rule>`, `host`), `--kind` (what a row is done
+to: `repo`, `user`, `team`, `host`, `webhook`, `hook`, `trust`,
+`listener`, `key`, `storage`, `share`, `signin`, `server`), `--target`
+(a part of it), `--since` and `--until` (RFC 3339, or a day in UTC,
+`--until` a day taking it whole), `--limit` (rows a page, 100 unless
+told, 500 at most). A page ends with the option that reads the next
+one (`--older <id>`); `--all` reads every page, up to 10000 rows.
+`--json` prints `{rows, next}`, `-q` the rows' ids.
+
+```sh
+pkgpod audit --who alice --since 2026-12-01
+pkgpod audit --repo ppa --kind repo --limit 20 --older 1234
+```
 
 ## Formats
 

@@ -228,9 +228,6 @@ fn show(v: &Value) {
         println!("  {l}");
     }
     println!("  group rules: {}", v["rules"].as_u64().unwrap_or(0));
-    for w in v["warnings"].as_array().into_iter().flatten() {
-        eprintln!("warning: {}", s(w));
-    }
 }
 
 /// `config`'s members that are set, as KEY: VALUE lines.
@@ -457,16 +454,8 @@ pub(super) fn identities(
         };
         // Lane a (P10e): a server admin's unlink says when it left the
         // user no way to sign in, as `user set` does (a warning).
-        x.print(&v, |v| {
-            println!("linked account {id} of {name} unlinked");
-            if v["no_way_in"] == true {
-                println!(
-                    "warning: {name} has no way to sign in: no password, and no linked \
-                     account; give it a password (pkgpod user set {name} --password), then \
-                     it links its accounts again"
-                );
-            }
-        });
+        x.print(&v, |_| println!("linked account {id} of {name} unlinked"));
+        super::no_way_in(&v, name);
         return Ok(());
     }
     let v = x.c.get(&at)?;

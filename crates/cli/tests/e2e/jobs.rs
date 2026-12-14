@@ -4662,7 +4662,7 @@ fn doctor_and_repo_show_warn_of_a_mirror_snapshots_line_left_out() {
     let said = "mir: the upstream's Release of stable has neither Origin nor Label";
     let warnings = || s.json(&["repo", "show", "mir"])["warnings"].clone();
     assert!(warnings().to_string().contains(said), "{}", warnings());
-    let out = s.cli(&["repo", "show", "mir"]).unwrap();
+    let out = s.cli_said(&["repo", "show", "mir"]).unwrap();
     assert!(out.contains(&format!("warning: {said}")), "{out}");
     let pw = admin_password(&s);
     let (st, doctor, _) = call(

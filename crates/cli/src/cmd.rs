@@ -15,6 +15,10 @@ pub(crate) mod signin;
 // Lane c (P10b): host tokens, device login, token hygiene.
 mod tokens;
 pub(crate) use tokens::warn_token_ends;
+// Lane c (P11b): the credential in use, completion, the audit log.
+pub(crate) mod audit;
+pub(crate) mod completion;
+mod me;
 
 #[derive(Args)]
 pub struct Yes {
@@ -1218,6 +1222,8 @@ struct Ctx {
     /// -q: a list prints a name or id a line, the rest nothing but a
     /// one-time value (a token, a link).
     quiet: bool,
+    /// Lane c (P11b): where the token sent came from.
+    from: me::Source,
 }
 
 /// The JSON a command prints with --json.
@@ -1281,12 +1287,37 @@ impl Out {
 }
 
 impl Ctx {
-    /// The reply: its JSON with --json, nothing with -q, else `human`.
+    /// Lane c (P11b): where the token sent came from.
+    fn from(&self) -> me::Source {
+        self.from
+    }
+
+    /// The reply: its JSON with --json, nothing with -q, else `human`;
+    /// what it warns of on stderr whatever the mode ([`Ctx::warn`]).
     fn print(&self, v: &Value, human: impl FnOnce(&Value)) {
         if self.json {
             print_json(v);
         } else if !self.quiet {
             human(v);
+        }
+        self.warn(v);
+    }
+
+    // Lane c (P11b): warnings on stderr in every mode, so that -q hides
+    // only the normal output.
+    /// What reply `v` warns of, on stderr in every mode: its warnings,
+    /// or those of each outcome a list of them holds (an upload's); with
+    /// -q, a change held for review, which the normal output tells.
+    fn warn(&self, v: &Value) {
+        let each: Vec<&Value> = match v {
+            Value::Array(a) => a.iter().filter(|r| r["summary"].is_string()).collect(),
+            v => vec![v],
+        };
+        for r in each {
+            show_warnings(r);
+            if self.quiet && !self.json && r["held"].is_i64() {
+                eprintln!("{}: {}", s(&r["summary"]), s(&r["message"]));
+            }
         }
     }
 
@@ -1304,6 +1335,7 @@ impl Ctx {
         } else {
             human(v);
         }
+        self.warn(v);
     }
 
     /// A command with nothing to list, done: with --json the reply, or
@@ -1316,6 +1348,7 @@ impl Ctx {
         } else if !self.quiet && !text.is_empty() {
             println!("{text}");
         }
+        self.warn(reply);
     }
 
     /// Shows a plan, asks, applies.
@@ -1356,6 +1389,7 @@ impl Ctx {
         if self.json {
             // The plan, for a script to apply (pkgpod apply <plan>).
             print_json(&p);
+            show_warnings(&p);
             return Ok(());
         }
         let id = p["plan"].as_str().unwrap_or_default();
@@ -1365,6 +1399,7 @@ impl Ctx {
             first(&p);
             show_plan(&p);
         }
+        show_warnings(&p);
         if none {
             if !self.quiet {
                 println!("nothing to change");
@@ -1416,7 +1451,6 @@ fn show_changes(v: &Value) {
 fn show_plan(v: &Value) {
     println!("{} (from version {})", s(&v["summary"]), s(&v["base"]));
     show_changes(v);
-    show_warnings(v);
 }
 
 fn show_outcome(v: &Value) {
@@ -1426,14 +1460,24 @@ fn show_outcome(v: &Value) {
         None if v["held"].is_i64() => println!("{}: {}", s(&v["summary"]), s(&v["message"])),
         None => println!("{}: nothing changed", s(&v["summary"])),
     }
-    show_warnings(v);
 }
 
-/// What a plan says before it is applied (links it leaves pointing at
-/// nothing).
+/// Lane c (P11b): the warning that user `name` was left with no way to
+/// sign in (reply `v` of a change of it says so), on stderr.
+pub(crate) fn no_way_in(v: &Value, name: &str) {
+    if v["no_way_in"] == true {
+        eprintln!(
+            "warning: {name} has no way to sign in: no password, and no linked account; give \
+             it a password (pkgpod user set {name} --password), then it links its accounts again"
+        );
+    }
+}
+
+/// What a reply warns of (a plan: links it leaves pointing at nothing),
+/// on stderr.
 fn show_warnings(v: &Value) {
     for w in v["warnings"].as_array().into_iter().flatten() {
-        println!("warning: {}", s(w));
+        eprintln!("warning: {}", s(w));
     }
 }
 
@@ -1472,6 +1516,11 @@ pub fn run(
             None => login_with_token(&url, *password_stdin, out),
         };
     }
+    // Lane c (P11b): what asks no server.
+    if let Cmd::Completion { shell } = &cmd {
+        return completion::print(shell);
+    }
+    let given = token.clone();
     // The saved token goes only to the server it was made by: another
     // --url or PKGPOD_URL may be anyone's.
     let token = match (token, saved) {
@@ -1487,10 +1536,12 @@ pub fn run(
         (None, s) => s.map(|s| s.token),
     }
     .filter(|t| !t.is_empty());
+    let from = me::Source::of(given.as_deref(), token.as_deref());
     let x = Ctx {
         c: Client::new(&url, token.map(|t| (t, None)))?,
         json,
         quiet,
+        from,
     };
     let c = &x.c;
     match cmd {
@@ -3862,6 +3913,11 @@ pub fn run(
         Cmd::Share(a) => share_cmd(c, &x, a)?,
         // Lane b (P10b): sign-in integrations.
         Cmd::Signin(a) => signin::run(&x, a)?,
+        // Lane c (P11b).
+        Cmd::Whoami => me::whoami(&x)?,
+        Cmd::Logout => me::logout(&x)?,
+        Cmd::Audit(a) => audit::run(&x, a)?,
+        Cmd::Completion { .. } => unreachable!("handled before"),
     }
     Ok(())
 }
@@ -4106,14 +4162,15 @@ fn state_cmd(
             (true, Some(n)) => println!("{what} (version {n} published)"),
             (true, None) => println!("{what}"),
         }
-        if let Some(f) = v["republish_failed"].as_str() {
-            eprintln!("warning: {f}");
-        }
-        // Lane g (P9f).
-        if let Some(f) = v["open_failed"].as_str() {
-            eprintln!("warning: {f}");
-        }
     });
+    // Lane c (P11b): with -q and --json too.
+    if let Some(f) = v["republish_failed"].as_str() {
+        eprintln!("warning: {f}");
+    }
+    // Lane g (P9f).
+    if let Some(f) = v["open_failed"].as_str() {
+        eprintln!("warning: {f}");
+    }
     Ok(())
 }
 
@@ -4513,7 +4570,6 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                         println!("  {k} = {val}");
                     }
                 }
-                show_warnings(v);
             });
         }
         RepoCmd::Create {
@@ -4566,13 +4622,10 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                 &format!("Change the settings of {name}?"),
                 "not changed",
             )?;
-            x.print(&v, |v| {
-                match (settings.is_empty(), trust_address) {
-                    (true, _) => println!("the address of {name} is trusted"),
-                    (false, true) => println!("settings of {name} changed; its address is trusted"),
-                    (false, false) => println!("settings of {name} changed"),
-                }
-                show_warnings(v);
+            x.print(&v, |_| match (settings.is_empty(), trust_address) {
+                (true, _) => println!("the address of {name} is trusted"),
+                (false, true) => println!("settings of {name} changed; its address is trusted"),
+                (false, false) => println!("settings of {name} changed"),
             });
         }
         RepoCmd::Delete {
@@ -4938,15 +4991,9 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 if let Some(n) = v["identities_unlinked"].as_u64().filter(|n| *n > 0) {
                     println!("{n} linked account(s) of {name} unlinked: it links them again");
                 }
-                // Lane p (P10e): left with no way to sign in (a warning).
-                if v["no_way_in"] == true {
-                    println!(
-                        "warning: {name} has no way to sign in: no password, and no linked \
-                         account; give it a password (pkgpod user set {name} --password), then \
-                         it links its accounts again"
-                    );
-                }
             });
+            // Lane p (P10e): left with no way to sign in (a warning).
+            no_way_in(&v, &name);
         }
         UserCmd::Delete { name, yes } => {
             let r = crate::confirm::send(

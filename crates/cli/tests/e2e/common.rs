@@ -366,6 +366,21 @@ impl Server {
         self.cli_in(args, "")
     }
 
+    /// Lane c (P11b): [`Server::cli`], what it said on stderr (its
+    /// warnings) after its output; standard input not a terminal.
+    pub(crate) fn cli_said(&self, args: &[&str]) -> Result<String, String> {
+        let out = self.cmd().args(args).stdin(Stdio::null()).output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        match out.status.success() {
+            true => Ok(said),
+            false => Err(format!("{} {said}", out.status)),
+        }
+    }
+
     /// A command line the CLI's parser refuses (`line` split at spaces):
     /// its exit code and what it said.
     pub(crate) fn unparsed(&self, line: &str) -> (i32, String) {
@@ -1628,6 +1643,13 @@ pub(crate) fn cli_ok(s: &Server, line: &str) -> String {
 pub(crate) fn cli_fails(s: &Server, line: &str) -> String {
     let args: Vec<&str> = line.split_whitespace().collect();
     s.cli(&args).expect_err(line)
+}
+
+/// Lane c (P11b): [`cli_ok`], with what it said on stderr (its
+/// warnings) after its output.
+pub(crate) fn said_ok(s: &Server, line: &str) -> String {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    s.cli_said(&args).unwrap_or_else(|e| panic!("{line}: {e}"))
 }
 
 /// Adds users with no role, each with the password `<name>-password`.

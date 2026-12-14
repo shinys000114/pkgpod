@@ -123,6 +123,7 @@ password to `<data_dir>/admin-password`. Then, with the console at
 
 ```sh
 pkgpod login -u admin --admin      # a server admin's token, for 90 days
+pkgpod whoami                      # who it stands for, and until when
 pkgpod key generate main "Team packages <packages@example.org>"   # or: key import; 409 if main exists (--replace)
 pkgpod repo create ppa -s urls=https://ppa.example.org/ -s origin=Team
 pkgpod op ppa dist-set name=noble components=main -y

@@ -11,6 +11,8 @@ mod api_p11;
 mod caching;
 mod cargo;
 mod cli;
+// Lane c (P11b).
+mod cli_p11b;
 mod composer;
 mod conan;
 mod conda;

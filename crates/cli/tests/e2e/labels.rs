@@ -622,7 +622,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
     // On prod's version 3, with what it needs from the current one.
     let fix = deb("hello", "1.0.1", "Depends: libfoo (>= 2)\n");
     let out = s
-        .cli(&[
+        .cli_said(&[
             "hotfix",
             "acme",
             "--on",
@@ -735,7 +735,7 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         "dev",
         path,
     ];
-    let out = s.cli(&[&args[..], &["--plan"]].concat()).unwrap();
+    let out = s.cli_said(&[&args[..], &["--plan"]].concat()).unwrap();
     assert!(
         out.contains(
             "promoted 1 path(s) as hotfix prod-fix2 on prod (version 3) from dev version 3"

@@ -52,7 +52,7 @@ fn publish_rules_kept_where_a_format_has_no_names() {
         r#"UPDATE repos SET settings = json_set(settings, '$.publish_rules',
              json('[{"pattern": "acme-*", "role": "admin"}]')) WHERE name = 'docs'"#,
     );
-    let out = cli_ok(&s, "repo set docs visibility=internal");
+    let out = said_ok(&s, "repo set docs visibility=internal");
     let warned = "warning: publish_rules: files repositories have no package names";
     assert!(out.contains(warned), "{out}");
     let v = s.json(&["repo", "show", "docs"]);
@@ -88,8 +88,8 @@ fn publish_rules_kept_where_a_format_has_no_names() {
         r#"UPDATE repos SET settings = json_set(settings, '$.publish_rules',
              json('[{"pattern": "acme-*", "role": "admin"}]')) WHERE name = 'docs'"#,
     );
-    assert!(cli_ok(&s, "repo set docs visibility=private").contains("publish_rules=[]"));
-    let out = cli_ok(&s, "repo set docs publish_rules=[]");
+    assert!(said_ok(&s, "repo set docs visibility=private").contains("publish_rules=[]"));
+    let out = said_ok(&s, "repo set docs publish_rules=[]");
     assert!(!out.contains("warning"), "{out}");
     let v = s.json(&["repo", "show", "docs"]);
     assert_eq!(v["settings"]["publish_rules"], json!([]), "{v}");
