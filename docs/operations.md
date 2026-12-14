@@ -145,8 +145,14 @@ What is in the database, and the commands that change it:
 
 `pkgpod settings show` shows every server setting, and `pkgpod settings set
 --help` says what each means, its default and its bounds (the API's
-description of `Settings` says the same). `pkgpod repo formats` lists
-every format's settings with what they mean.
+description of `Settings` says the same). Those flags are the server's:
+`pkgpod settings set` asks the server it talks to which settings it
+has (`GET /api/v1/settings/schema`), so a CLI older or newer than the
+server offers that server's settings, and a setting may be given as
+`NAME=VALUE` too (`pkgpod settings set jobs_days=30`). A server before
+that route has the flags made from its settings' names and values,
+without help. `pkgpod repo formats` lists every format's settings with
+what they mean.
 
 `pkgpod admin` (`reset-password`, `unlock`, `reset-2fa`, `token`,
 `backup`, `restore`, `export`, `import`, `check`, `doctor`) works on the

@@ -73,58 +73,7 @@ pub fn ci_action(app: &App) -> Option<String> {
 /// A console address as set: http(s), a host, no path, query or user.
 /// As the install script names it, the host is a plain one.
 pub fn check_console_url(v: &str) -> crate::Result<String> {
-    let v = v.trim().trim_end_matches('/');
-    let u = reqwest::Url::parse(v)
-        .map_err(|e| crate::Error::Invalid(format!("console_url {v:?}: {e}")))?;
-    let host = u.host_str().map(|h| match u.port() {
-        Some(p) => format!("{h}:{p}"),
-        None => h.to_string(),
-    });
-    match host {
-        Some(host)
-            if matches!(u.scheme(), "http" | "https")
-                && u.path() == "/"
-                && u.query().is_none()
-                && u.fragment().is_none()
-                && u.username().is_empty()
-                && u.password().is_none()
-                && plain_host(&host) =>
-        {
-            Ok(format!("{}://{host}", u.scheme()))
-        }
-        _ => Err(crate::Error::Invalid(format!(
-            "console_url {v:?}: an http(s) address without a path (https://pkg.example.org)"
-        ))),
-    }
-}
-
-/// A host as it may go into a shell script: a name of letters, digits,
-/// '.', '-' and '_' (a container's name), or a bracketed IPv6 address;
-/// then perhaps `:port`.
-fn plain_host(h: &str) -> bool {
-    let rest = match h.strip_prefix('[') {
-        Some(r) => match r.split_once(']') {
-            Some((ip, rest)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => rest,
-            _ => return false,
-        },
-        None => {
-            let end = h.find(':').unwrap_or(h.len());
-            let name = &h[..end];
-            if name.is_empty()
-                || name.starts_with(['-', '.'])
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            {
-                return false;
-            }
-            &h[end..]
-        }
-    };
-    rest.is_empty()
-        || rest
-            .strip_prefix(':')
-            .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    pkgpod_base::wire::check_console_url(v).map_err(crate::Error::Invalid)
 }
 
 /// An action's place as set: owner/repository[/path]@ref.
@@ -158,7 +107,7 @@ pub(crate) fn base(h: &HeaderMap) -> String {
     let host = h
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .filter(|h| plain_host(h))
+        .filter(|h| pkgpod_base::wire::plain_host(h))
         .unwrap_or("localhost");
     let scheme = h
         .get("x-forwarded-proto")

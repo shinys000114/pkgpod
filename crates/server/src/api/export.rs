@@ -56,7 +56,7 @@ pub const TOC: &str = "toc.json";
 const KEY: &str = "key.asc";
 
 /// The header naming the number of the version exported.
-pub const VERSION_HEADER: &str = "x-pkgpod-version";
+pub use pkgpod_base::wire::VERSION_HEADER;
 
 /// The size of the pieces the tar is sent in.
 const CHUNK: usize = 256 << 10;

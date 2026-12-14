@@ -1494,7 +1494,9 @@ pub fn run(
     };
     let c = &x.c;
     match cmd {
-        Cmd::Serve(_) | Cmd::Admin { .. } | Cmd::Login { .. } => unreachable!("handled before"),
+        #[cfg(feature = "server")]
+        Cmd::Serve(_) | Cmd::Admin { .. } => unreachable!("handled before"),
+        Cmd::Login { .. } => unreachable!("handled before"),
         Cmd::Status {
             repo: Some(repo),
             package,
@@ -3184,7 +3186,7 @@ pub fn run(
                             s(&st["name"]),
                             s(&st["path"]),
                             read(st["used"].as_u64().map(|u| format!("{u}%"))),
-                            read(st["free"].as_u64().map(pkgpod_server::serving::human)),
+                            read(st["free"].as_u64().map(pkgpod_base::wire::human)),
                             read(st["state"].as_str().map(String::from)),
                             state,
                         ]);
@@ -3580,19 +3582,18 @@ pub fn run(
             });
         }
         Cmd::Settings(cmd) => {
-            let v = if let crate::settings::SettingsCmd::Set(a) = cmd {
-                if a.0.is_empty() {
-                    return Err(CliError::usage(
-                        "nothing to change: give a setting as its flag (pkgpod settings set --help)",
-                    ));
-                }
+            let (mut json, mut quiet) = (x.json, x.quiet);
+            let v = if let crate::settings::SettingsCmd::Set { args } = cmd {
+                // The flags are the server's (its settings' schema).
+                let a = crate::settings::parse(c, &args)?;
+                (json, quiet) = (json || a.json, quiet || a.quiet);
                 // Who a two_factor value would ask to turn two-step
                 // sign-in on, and the tokens token_idle_days would
                 // revoke, said first (not with --json: stdout is the
                 // answer's).
-                let yes = a.1;
-                let body = a.body();
-                if !x.json {
+                let yes = a.yes;
+                let body = a.body;
+                if !json {
                     if let Some(v) = body["two_factor"].as_str() {
                         crate::two_factor::print_two_factor_preview(c, v).ok();
                     }
@@ -3613,7 +3614,11 @@ pub fn run(
             } else {
                 c.get("/api/v1/settings")?
             };
-            x.print(&v, crate::settings::print);
+            if json {
+                print_json(&v);
+            } else if !quiet {
+                crate::settings::print(&v);
+            }
         }
         Cmd::Gc {
             dry_run,
@@ -4139,7 +4144,7 @@ fn verify_state(
         }
     };
     let now = pkgpod_base::now();
-    let v = pkgpod_server::serving::state::verify(&doc, &keyring, repo, now, serial)
+    let v = pkgpod_deb::verify::verify_state(&doc, &keyring, repo, now, serial)
         .map_err(|e| CliError::other(format!("the state of {repo} does not check: {e}")))?;
     x.print(&v, |v| {
         println!(
@@ -4209,7 +4214,7 @@ fn export(x: &Ctx, spec: &str, output: &std::path::Path) -> Result<(), CliError>
     std::fs::rename(&part, output)
         .map_err(|e| CliError::other(format!("{}: {e}", output.display())))?;
     let seq = headers
-        .get(pkgpod_server::api::export::VERSION_HEADER)
+        .get(pkgpod_base::wire::VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<i64>().ok());
     let v =
@@ -5051,7 +5056,7 @@ fn ci_token(audience: &str) -> Result<String, CliError> {
 /// address `url`, as the server's console_url is written (a trust rule
 /// made without an audience takes that).
 fn server_audience(url: &str) -> String {
-    pkgpod_server::ops::cli_dl::check_console_url(url)
+    pkgpod_base::wire::check_console_url(url)
         .unwrap_or_else(|_| url.trim().trim_end_matches('/').to_string())
 }
 
@@ -5230,7 +5235,7 @@ fn repo_usage(x: &Ctx, name: &str, measure: bool) -> Result<(), CliError> {
         x.c.get(&at)?
     };
     x.print(&v, |v| {
-        let human = pkgpod_server::serving::human;
+        let human = pkgpod_base::wire::human;
         if v["kind"] != json!("hosted") {
             println!("{name}: a {} repository is not measured", s(&v["kind"]));
             return;

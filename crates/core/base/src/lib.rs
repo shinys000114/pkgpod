@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The platform under every pkgpod component: the SQLite database with
-//! per-component schema migrations, content stores (blobs by sha256) and
-//! digests.
+//! per-component schema migrations, content stores (blobs by sha256),
+//! digests, and what the server and a client built without it share
+//! ([`wire`], [`doctor`]).
 
 pub mod addr;
 pub mod db;
 pub mod digest;
+pub mod doctor;
 pub mod percent;
 pub mod store;
+pub mod wire;
 pub mod yaml;
 pub mod zip;
 

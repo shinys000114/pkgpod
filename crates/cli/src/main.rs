@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `pkgpod`: the server (`pkgpod serve`) and the command line client of
-//! its API.
+//! its API. Built without the `server` feature (`--no-default-features`),
+//! the client alone: no `serve`, no `admin`.
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -22,7 +23,15 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "pkgpod", version = pkgpod_base::version(), about = "A team package server and its client")]
+#[command(name = "pkgpod", version = pkgpod_base::version())]
+#[cfg_attr(
+    feature = "server",
+    command(about = "A team package server and its client")
+)]
+#[cfg_attr(
+    not(feature = "server"),
+    command(about = "The command line client of a pkgpod server")
+)]
 struct Cli {
     /// Server API URL (default: the saved login, else http://127.0.0.1:8090).
     #[arg(long, global = true, env = "PKGPOD_URL", help_heading = "Server")]
@@ -57,6 +66,7 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[cfg(feature = "server")]
 #[derive(Args)]
 pub(crate) struct ServerArgs {
     /// Configuration file.
@@ -67,9 +77,11 @@ pub(crate) struct ServerArgs {
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the server.
+    #[cfg(feature = "server")]
     Serve(ServerArgs),
     /// Server commands that work on the database directly (no server
     /// needed): set a password, back up, export and import.
+    #[cfg(feature = "server")]
     Admin {
         #[command(flatten)]
         server: ServerArgs,
@@ -649,6 +661,7 @@ pub(crate) struct DoctorArgs {
     strict: bool,
 }
 
+#[cfg(feature = "server")]
 #[derive(Subcommand)]
 enum AdminCmd {
     /// Set a user's password (creating the user as an admin if missing)
@@ -820,9 +833,14 @@ enum AdminCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     term::set_no_input(cli.no_input);
-    if !matches!(cli.cmd, Cmd::Serve(_)) {
+    #[cfg(feature = "server")]
+    let serving = matches!(cli.cmd, Cmd::Serve(_));
+    #[cfg(not(feature = "server"))]
+    let serving = false;
+    if !serving {
         quiet_when_output_is_cut();
     }
+    #[cfg(feature = "server")]
     if matches!(cli.cmd, Cmd::Serve(_) | Cmd::Admin { .. }) {
         // The database, keys and stores are the server's and its group's.
         // SAFETY: plain libc call before any thread starts.
@@ -831,13 +849,16 @@ fn main() -> ExitCode {
         }
     }
     let r = match cli.cmd {
+        #[cfg(feature = "server")]
         Cmd::Serve(a) => serve(&a),
         // Before the configuration is read and the data opened: what
         // does not read is a finding, and nothing is made.
+        #[cfg(feature = "server")]
         Cmd::Admin {
             server,
             cmd: AdminCmd::Doctor(d),
         } => doctor::admin(&server.config, cli.json, cli.quiet, d.strict),
+        #[cfg(feature = "server")]
         Cmd::Admin { server, cmd } => admin(&server, cmd, Out::new(cli.json, cli.quiet)),
         cmd => cmd::run(cli.url, cli.token, cli.json, cli.quiet, cmd),
     };
@@ -870,10 +891,12 @@ fn quiet_when_output_is_cut() {
     }));
 }
 
+#[cfg(feature = "server")]
 fn load(a: &ServerArgs) -> Result<pkgpod_server::config::Config, client::CliError> {
     pkgpod_server::config::Config::load(&a.config).map_err(client::CliError::usage)
 }
 
+#[cfg(feature = "server")]
 fn serve(a: &ServerArgs) -> Result<(), client::CliError> {
     let cfg = load(a)?;
     // To stdout (the journal), and the recent events kept for the
@@ -922,6 +945,7 @@ fn serve(a: &ServerArgs) -> Result<(), client::CliError> {
 /// Whether stdout is the journal: the stream systemd names in
 /// JOURNAL_STREAM (`"<dev>:<ino>"`). The variable alone is not enough:
 /// whatever a service starts inherits it, a shell in a terminal too.
+#[cfg(feature = "server")]
 fn stdout_is_journal() -> bool {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
@@ -937,12 +961,14 @@ fn stdout_is_journal() -> bool {
 
 /// What an offline command prints: lines for a person, the JSON of
 /// the outcome with --json, nothing but warnings (on stderr) with -q.
+#[cfg(feature = "server")]
 #[derive(Clone, Copy)]
 struct Out {
     json: bool,
     quiet: bool,
 }
 
+#[cfg(feature = "server")]
 impl Out {
     fn new(json: bool, quiet: bool) -> Self {
         Self { json, quiet }
@@ -971,6 +997,7 @@ impl Out {
     }
 }
 
+#[cfg(feature = "server")]
 fn admin(a: &ServerArgs, cmd: AdminCmd, out: Out) -> Result<(), client::CliError> {
     use serde_json::json;
     let cfg = load(a)?;
@@ -1273,6 +1300,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd, out: Out) -> Result<(), client::CliError
 }
 
 /// `admin import`: into a new data directory, held locked.
+#[cfg(feature = "server")]
 fn import(
     cfg: pkgpod_server::config::Config,
     from: &std::path::Path,
@@ -1425,7 +1453,21 @@ mod tests {
         assert!(missing.is_empty(), "no help: {missing:#?}");
     }
 
+    /// The server's commands are there when it is built in, and only
+    /// then: the client alone (`--no-default-features`) has neither.
+    #[test]
+    fn server_commands_only_with_the_server() {
+        let c = Cli::command();
+        for name in ["serve", "admin"] {
+            let there = c.find_subcommand(name).is_some();
+            assert_eq!(there, cfg!(feature = "server"), "{name}");
+        }
+        assert!(c.find_subcommand("doctor").is_some());
+        assert!(c.find_subcommand("settings").is_some());
+    }
+
     /// `admin -c` before or after its subcommand.
+    #[cfg(feature = "server")]
     #[test]
     fn admin_config_anywhere() {
         for args in [

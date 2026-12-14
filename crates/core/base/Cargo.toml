@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 rusqlite.workspace = true
 serde.workspace = true
+# A doctor's report (doctor.rs), the server's and the client's.
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true

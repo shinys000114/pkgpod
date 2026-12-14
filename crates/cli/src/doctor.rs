@@ -4,10 +4,11 @@
 //! finding with the command that fixes it; nothing is fixed. A failure
 //! exits 1, warnings alone 0 (`--strict`: 1).
 
+#[cfg(feature = "server")]
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pkgpod_server::ops::doctor::{Item, Level, report};
+use pkgpod_base::doctor::{Item, Level, report};
 use serde_json::Value;
 
 use crate::client::{CliError, Client};
@@ -19,6 +20,7 @@ const SKEW: i64 = 30;
 const TOKEN_SOON: i64 = 7 * 86400;
 
 /// `pkgpod admin doctor` of configuration file `config`.
+#[cfg(feature = "server")]
 pub(crate) fn admin(config: &Path, json: bool, quiet: bool, strict: bool) -> Result<(), CliError> {
     finish(
         pkgpod_server::ops::doctor::offline(config),

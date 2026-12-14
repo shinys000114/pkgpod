@@ -2624,7 +2624,7 @@ pub(crate) struct SearchQ {
 }
 
 /// The header that says a list was cut at its limit: there are more.
-pub const MORE: &str = "x-pkgpod-more";
+pub use pkgpod_base::wire::MORE;
 
 /// A list as JSON, said to be cut when there were more.
 fn cut(list: Value, more: bool) -> Response {

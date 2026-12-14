@@ -134,6 +134,51 @@ pub fn verify_detached(keyring: &Keyring, data: &[u8], signature: &[u8]) -> Resu
     }
 }
 
+/// What a pkgpod repository's signed state says it is: the document
+/// the server signs as an `InRelease` is signed (its `serving::state`),
+/// checked here so that a client built without the server checks it.
+pub const STATE_TYPE: &str = "pkgpod-state";
+
+/// A state document `doc` checked: signed by a key of `keyring` (armored
+/// public keys), of repository `repo`, not expired at `now`, and of a
+/// serial at least `serial` where given. What it says, or why not.
+pub fn verify_state(
+    doc: &[u8],
+    keyring: &[u8],
+    repo: &str,
+    now: i64,
+    serial: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let kr = Keyring::from_bytes(keyring).map_err(|e| format!("the key does not read: {e}"))?;
+    let text = verify_inrelease(&kr, doc)
+        .map_err(|e| format!("its signature does not check against the key: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("not a state document: {e}"))?;
+    if v["type"] != STATE_TYPE {
+        return Err("not a state document".into());
+    }
+    if v["repo"] != repo {
+        return Err(format!("it is the state of {}, not of {repo}", v["repo"]));
+    }
+    let (Some(s), Some(expires)) = (v["serial"].as_i64(), v["expires"].as_i64()) else {
+        return Err("it has no serial or no expiry".into());
+    };
+    if expires <= now {
+        return Err(format!(
+            "it expired {} seconds ago: a state held back (the server signs one anew each hour)",
+            now - expires
+        ));
+    }
+    if let Some(min) = serial
+        && s < min
+    {
+        return Err(format!(
+            "its serial {s} is lower than {min}: an older state served again"
+        ));
+    }
+    Ok(v)
+}
+
 /// Something of a key that apt refuses ([`Keyring::apt_policy`]), or
 /// will refuse from a date: apt (3.0 and later) checks signatures by
 /// Sequoia's policy with its own cut-off dates.

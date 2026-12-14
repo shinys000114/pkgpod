@@ -250,7 +250,7 @@ impl Client {
         let r = self.sent(|| Ok(self.req(Method::GET, path)))?;
         let more = r.as_ref().is_ok_and(|r| {
             r.headers()
-                .get(pkgpod_server::api::MORE)
+                .get(pkgpod_base::wire::MORE)
                 .is_some_and(|v| v.as_bytes() == b"true")
         });
         Ok((self.finish(r)?, more))

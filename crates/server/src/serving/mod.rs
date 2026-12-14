@@ -3199,20 +3199,7 @@ fn fs_notes(tree: &std::path::Path, dir: &std::path::Path) -> crate::ops::notes:
     })
 }
 
-pub fn human(n: u64) -> String {
-    const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", U[i])
-    }
-}
+pub use pkgpod_base::wire::human;
 
 #[cfg(test)]
 thread_local! {

@@ -14,6 +14,9 @@ toolchain. With the crates of `Cargo.lock` already fetched:
 ```sh
 cargo build --offline            # target/debug/pkgpod
 cargo build --release            # target/release/pkgpod (thin LTO, stripped)
+# The client alone: no serve, no admin, no pkgpod-server linked. Its own
+# target directory, as the binary has the same name.
+cargo build --release -p pkgpod --no-default-features --target-dir target/client
 ```
 
 The debug profile optimizes argon2, blake2 and the RSA crates: password
@@ -27,6 +30,11 @@ The workspace, in brief:
 
 - `crates/cli` (the crate `pkgpod`): the binary, both the server (`pkgpod serve`,
   `pkgpod admin`) and the client of its API (every other command).
+  Without its feature `server` (on by default) it is the client alone,
+  as the server hands it out at `/cli/`: what the client takes from the
+  server's code is in `pkgpod-base` (`wire.rs`, `doctor.rs`) and
+  `pkgpod-deb` (the signed state's check), and `pkgpod settings set`
+  builds its flags from the server's `GET /api/v1/settings/schema`.
 - `crates/server`: the listeners, the API, the console, rights,
   keys, jobs, the formats compiled in (its registry) and what it lends
   their clients' protocols.
@@ -37,7 +45,8 @@ The workspace, in brief:
   server, what its proxies ask the fetch coordinator) and what a
   format says of its trees' files.
 - `crates/core/base`: the database, the content store, digests,
-  addresses.
+  addresses, and what the server and the client alone share (the
+  API's headers, a doctor's findings).
 - `crates/core/net`: outbound HTTP clients and rsync targets, held to
   the reach of who set the address.
 - `crates/mirror`: the mirror engines (apt, dnf, Arch and Alpine
@@ -421,7 +430,7 @@ end-to-end tests with its real client. See
 | Clients' protocols | `src/protocol.rs` of the format's crate (`crates/formats/npm/src/protocol.rs`, ...; OCI's `src/protocol/`); what they are held to and given: `crates/core/proto/src/`; the server's side: `crates/server/src/protocols/` (`npm.rs`, `pypi.rs`, `oci/`, ...; the request's writer `write.rs`, formats' state `kv.rs`) |
 | Which member of a group answers a name; what a group's members may be, the names it holds, its deploy member's guard | `crates/core/proto/src/group.rs` (`choose`); `crates/core/engine/src/group.rs` |
 | Storages' marks, offline storages | `crates/core/engine/src/storage.rs` |
-| The server settings in one list (name, default, check, whether a dump carries it, deprecation), which the settings API, its OpenAPI schema, `pkgpod settings` and `admin import` read; listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes, the Egress of `upstream_allow` and `egress_proxy` | `crates/server/src/ops/` (`settings.rs`, `listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`, `egress.rs`); the CLI's side `crates/cli/src/settings.rs` |
+| The server settings in one list (name, default, check, whether a dump carries it, deprecation), which the settings API (and its schema route, which `pkgpod settings set` makes its flags from), its OpenAPI schema and `admin import` read; listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes, the Egress of `upstream_allow` and `egress_proxy` | `crates/server/src/ops/` (`settings.rs`, `listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`, `egress.rs`); the CLI's side `crates/cli/src/settings.rs` |
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |
 | State trees | `crates/core/engine/src/tree.rs` |
 | Retention, GC, the consistency check | `crates/core/engine/src/gc.rs`, `check.rs` |

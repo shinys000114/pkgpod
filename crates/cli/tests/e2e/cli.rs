@@ -103,6 +103,69 @@ fn cli_from_the_server() {
     assert!(sh.contains(&at("/cli/pkgpod")), "{sh}");
 }
 
+/// `pkgpod settings set` takes the settings the server describes (GET
+/// /api/v1/settings/schema), each as its flag or as NAME=VALUE, and its
+/// help lists them with what the server says of each; a global option
+/// after them still counts; a name the server does not have is refused,
+/// and nothing is sent.
+#[test]
+fn settings_flags_come_from_the_server() {
+    let s = Server::start();
+    let help = cli_ok(&s, "settings set --help");
+    let listed = help.contains("--jobs-days <N>")
+        && help.contains("At most 3650.")
+        && help.contains("--two-factor <TEXT>")
+        && help.contains("One of: off, admins, everyone.")
+        && help.contains("--trusted-proxies <LIST>")
+        && help.contains("NAME=VALUE");
+    assert!(listed, "{help}");
+    let schema: Value =
+        serde_json::from_str(&get(&format!("{}/api/v1/settings/schema", s.api), None).1).unwrap();
+    for d in schema.as_array().unwrap() {
+        let flag = format!("--{}", d["name"].as_str().unwrap().replace('_', "-"));
+        assert!(help.contains(&flag), "{flag}: {help}");
+    }
+
+    let out = s
+        .cli(&[
+            "settings",
+            "set",
+            "--jobs-days",
+            "120",
+            "syncs_per_storage=4",
+            "device-login=true",
+            "--json",
+        ])
+        .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let set = (&v["jobs_days"], &v["syncs_per_storage"], &v["device_login"]);
+    assert_eq!(set, (&json!(120), &json!(4), &json!(true)), "{v}");
+    let out = cli_ok(
+        &s,
+        "settings set trusted_proxies=127.0.0.1,::1 ci_action=team/pkgpod@v1",
+    );
+    let shown = out.contains("trusted_proxies = 127.0.0.1, ::1\n")
+        && out.contains("ci_action = team/pkgpod@v1\n")
+        && out.contains("console_url = \n");
+    assert!(shown, "{out}");
+    assert_eq!(
+        s.cli(&["settings", "set", "device_login=false", "-q"])
+            .unwrap(),
+        ""
+    );
+    assert_eq!(s.json(&["settings", "show"])["device_login"], false);
+
+    let e = cli_fails(&s, "settings set acme=1");
+    assert!(e.contains("no setting acme on this server"), "{e}");
+    let e = cli_fails(&s, "settings set jobs_days=many");
+    assert!(e.contains("jobs_days: a whole number"), "{e}");
+    let e = cli_fails(&s, "settings set");
+    assert!(e.contains("nothing to change"), "{e}");
+    let (code, e) = s.unparsed("settings set --acme 1");
+    assert!(code == 2 && e.contains("--acme"), "{code} {e}");
+    assert_eq!(s.json(&["settings", "show"])["jobs_days"], 120);
+}
+
 /// A stand-in for a server, or for a proxy in front of one: `answer`
 /// gives the status, content type and body for a method and path. It
 /// keeps the request heads, reads no body and closes the connection
