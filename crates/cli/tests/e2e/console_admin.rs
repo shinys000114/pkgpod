@@ -435,7 +435,11 @@ fn server_sections_disk_use_and_upkeep() {
         ),
         ("/admin/server/jobs", "Jobs", "Keep ended jobs"),
         ("/admin/server/logs", "Logs", "journalctl"),
-        ("/admin/server/audit", "Audit log", "who changed what"),
+        (
+            "/admin/server/audit",
+            "Audit log",
+            "Export these rows (CSV)",
+        ),
     ] {
         let page = boss.text(p);
         let here = format!("<a href=\"{p}\" aria-current=\"page\">{name}</a>");

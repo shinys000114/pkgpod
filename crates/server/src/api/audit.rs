@@ -33,21 +33,21 @@ pub const MAX_PAGE: usize = 500;
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditQ {
     #[serde(default)]
-    who: Option<String>,
+    pub(crate) who: Option<String>,
     #[serde(default)]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default)]
-    repo: Option<String>,
+    pub(crate) repo: Option<String>,
     #[serde(default)]
-    target: Option<String>,
+    pub(crate) target: Option<String>,
     #[serde(default)]
-    since: Option<String>,
+    pub(crate) since: Option<String>,
     #[serde(default)]
-    until: Option<String>,
+    pub(crate) until: Option<String>,
     #[serde(default)]
-    before: Option<i64>,
+    pub(crate) before: Option<i64>,
     #[serde(default)]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
 }
 
 /// A filter given: one not empty.
@@ -82,8 +82,9 @@ pub(crate) fn time_of(field: &'static str, s: &str, end: bool) -> Result<i64> {
 
 impl AuditQ {
     /// What it asks for, checked: a kind there is, times read, a limit
-    /// within [`MAX_PAGE`].
-    fn find(&self) -> Result<AuditFind<'_>> {
+    /// within [`MAX_PAGE`]. Lane l (P12a): the console's Server › Audit
+    /// log and Activity › Audit log ask through it too.
+    pub(crate) fn find(&self) -> Result<AuditFind<'_>> {
         let kind = given(&self.kind);
         if let Some(k) = kind
             && !AUDIT_KINDS.contains(&k)
@@ -173,17 +174,34 @@ pub(crate) fn repo_find(
     r: &pkgpod_engine::RepoInfo,
     f: &AuditFind,
 ) -> Result<(Vec<Value>, Option<i64>)> {
-    let ids = [r.id];
+    let f = AuditFind { repo: None, ..*f };
+    repos_find(app, c, &[r], &f)
+}
+
+/// Lane l (P12a): [`repo_find`] of each of `repos` at once (those caller
+/// `c` administers: the console's Activity › Audit log), `f`'s `repo`
+/// narrowing them to one; a row of one renamed since they were read is
+/// left out, not shown as it was written.
+pub(crate) fn repos_find(
+    app: &App,
+    c: &Caller,
+    repos: &[&pkgpod_engine::RepoInfo],
+    f: &AuditFind,
+) -> Result<(Vec<Value>, Option<i64>)> {
+    let ids: Vec<i64> = repos.iter().map(|r| r.id).collect();
     let f = AuditFind {
         repos: Some(&ids),
-        repo: None,
         addr: false,
         ..*f
     };
     let (mut rows, next) = app.auth.audit_find(&f)?;
-    for a in &mut rows {
+    rows.retain_mut(|a| {
+        let Some(r) = repos.iter().find(|r| a["repo"] == r.name.as_str()) else {
+            return false;
+        };
         super::shown_row(app, c, r, a);
-    }
+        true
+    });
     Ok((rows, next))
 }
 

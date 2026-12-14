@@ -23,6 +23,8 @@ const AUDIT_ROWS: usize = 400;
 const JOB_ROWS: usize = 500;
 /// Lines the page shows at most.
 const SHOWN: usize = 200;
+/// Reads a page makes at most to fill itself through filters.
+const ROUNDS: usize = 5;
 
 /// The kinds of what happened, the page's What: each line is of one.
 pub(crate) const UPLOADS: &str = "uploads";
@@ -44,21 +46,56 @@ const WHATS: [(&str, &str); 4] = [
 pub(crate) struct Seen {
     pub(crate) audit: Vec<Value>,
     pub(crate) jobs: Vec<(Job, bool)>,
+    /// Lane l (P12a): the viewer administers a repository (has an
+    /// Activity › Audit log).
+    pub(crate) manages: bool,
+    /// Where what was read may have gaps: a source read to its limit
+    /// holds older rows not read, so only lines after this time are
+    /// whole (none: everything before `until` was read).
+    pub(crate) horizon: Option<i64>,
 }
 
-/// [`Seen`] of caller `c`. Blocking.
-pub(crate) fn seen(app: &App, c: &Caller) -> Result<Seen> {
+/// The horizon of a read of `audit` rows (newest first) and jobs
+/// created as `created` (newest first), each read up to its limit.
+fn horizon_of(audit: &[Value], created: &[i64]) -> Option<i64> {
+    let a = (audit.len() >= AUDIT_ROWS)
+        .then(|| audit.last().and_then(|r| r["time"].as_i64()))
+        .flatten();
+    let j = (created.len() >= JOB_ROWS)
+        .then(|| created.iter().copied().min())
+        .flatten();
+    a.max(j)
+}
+
+/// [`Seen`] of caller `c`, before time `until` (lane l, P12a: Unix
+/// seconds; none: up to now), the newest of what came before it:
+/// Activity's Older. Blocking.
+pub(crate) fn seen_until(app: &App, c: &Caller, until: Option<i64>) -> Result<Seen> {
+    let rows = crate::auth::AuditFind {
+        until,
+        limit: AUDIT_ROWS,
+        ..Default::default()
+    };
     if c.is_admin() {
-        let jobs = jobs::find(&app.db, &jobs::Filter::default(), JOB_ROWS)?
+        let f = jobs::Filter {
+            until,
+            ..Default::default()
+        };
+        let found = jobs::find(&app.db, &f, JOB_ROWS)?;
+        let created: Vec<i64> = found.iter().map(|j| j.created).collect();
+        let jobs = found
             .into_iter()
             .map(|j| {
                 let stop = !j.repo.is_empty();
                 (j, stop)
             })
             .collect();
+        let audit = app.auth.audit_find(&rows)?.0;
         return Ok(Seen {
-            audit: app.auth.audit_log(AUDIT_ROWS)?,
+            horizon: horizon_of(&audit, &created),
+            audit,
             jobs,
+            manages: true,
         });
     }
     let mut mine = HashMap::new();
@@ -76,21 +113,30 @@ pub(crate) fn seen(app: &App, c: &Caller) -> Result<Seen> {
         .collect();
     let audit = match changed.is_empty() {
         true => Vec::new(),
-        false => api::repos_audit(app, c, &changed, AUDIT_ROWS)?,
+        false => api::audit::repos_find(app, c, &changed, &rows)?.0,
     };
+    let manages = mine.values().any(|(_, role)| *role >= Role::Admin);
     // The newest of theirs, not theirs of the server's newest.
     let f = jobs::Filter {
         repo_ids: Some(mine.values().map(|(r, _)| r.id).collect()),
+        until,
         ..Default::default()
     };
-    let jobs = jobs::find(&app.db, &f, JOB_ROWS)?
+    let found = jobs::find(&app.db, &f, JOB_ROWS)?;
+    let created: Vec<i64> = found.iter().map(|j| j.created).collect();
+    let jobs = found
         .into_iter()
         .filter_map(|j| {
             let (r, role) = mine.get(&j.repo)?;
             Some((j.shown_to(app, c, r), *role >= Role::Write))
         })
         .collect();
-    Ok(Seen { audit, jobs })
+    Ok(Seen {
+        horizon: horizon_of(&audit, &created),
+        audit,
+        jobs,
+        manages,
+    })
 }
 
 /// A line of what happened: `actor`, then `before`, the repository
@@ -144,7 +190,7 @@ pub(crate) fn what_of(action: &str, kind: &str, detail: &str) -> Option<&'static
 
 /// What an audit row's actor did, in words before its target; whether
 /// the target follows (a repository's name is a link instead).
-fn verb(action: &str) -> (&str, bool) {
+pub(crate) fn verb(action: &str) -> (&str, bool) {
     let v = match action {
         "upload" => "uploaded to",
         "push" => "pushed to",
@@ -460,6 +506,101 @@ pub(crate) struct ActivityPage {
     pub(crate) whats: Vec<WhatBox>,
     pub(crate) repo: String,
     pub(crate) who: String,
+    /// Lane l (P12a): the page is of what came before this time (none:
+    /// the newest); the newest page's address and the older one's.
+    pub(crate) before: Option<i64>,
+    pub(crate) newest: String,
+    pub(crate) older: String,
+    /// The viewer has an Activity › Audit log.
+    pub(crate) manages: bool,
+}
+
+/// Lane l (P12a): the lines of a page of Activity, of those `shown`
+/// (newest first, all before the page's time): at most [`SHOWN`], and
+/// the time the next older page is before, if there are more. A page
+/// ends between two seconds, so that the next one has the rest of the
+/// last second shown (unless the whole page is of one second).
+fn page_cut(mut shown: Vec<Event>) -> (Vec<Event>, Option<i64>) {
+    if shown.len() <= SHOWN {
+        return (shown, None);
+    }
+    let t = shown[SHOWN - 1].time;
+    let rest = shown[SHOWN].time;
+    shown.truncate(SHOWN);
+    if rest < t {
+        return (shown, Some(t));
+    }
+    let whole = shown.iter().filter(|e| e.time > t).count();
+    match whole {
+        0 => (shown, Some(t)),
+        n => {
+            shown.truncate(n);
+            (shown, Some(t + 1))
+        }
+    }
+}
+
+/// Lane l (P12a): a page of Activity's lines, the time the next older
+/// page is before (if any), and the repositories and people of every
+/// line read.
+type Lines = (Vec<Event>, Option<i64>, BTreeSet<String>, BTreeSet<String>);
+
+/// [`Lines`] of caller `c` before `before` that `f` takes, `first`
+/// being the read before `before` already made. Reads again from a
+/// source's horizon ([`Seen::horizon`]) on, lines at or before it held
+/// back as rows may be missing there, until a page is full or all was
+/// read, so filters that leave few lines still find the older ones.
+/// Blocking.
+fn lines_of(
+    app: &App,
+    c: &Caller,
+    first: &Seen,
+    before: Option<i64>,
+    f: &Facets,
+    clock: &dyn Fn(i64) -> (String, String),
+) -> Result<Lines> {
+    let mut repos = BTreeSet::new();
+    let mut whos = BTreeSet::new();
+    let mut shown: Vec<Event> = Vec::new();
+    let mut more: Option<i64> = None;
+    let mut until = before;
+    for round in 0..ROUNDS {
+        let read;
+        let r = match round {
+            0 => first,
+            _ => {
+                read = seen_until(app, c, until)?;
+                &read
+            }
+        };
+        let mut all = events(r, clock);
+        all.retain(|e| until.is_none_or(|b| e.time < b));
+        // A read all of one second past a limit keeps what it has.
+        let stuck = r.horizon.is_some_and(|h| until == Some(h + 1));
+        if let Some(h) = r.horizon.filter(|_| !stuck) {
+            all.retain(|e| e.time > h);
+        }
+        for e in &all {
+            if !e.repo.is_empty() {
+                repos.insert(e.repo.clone());
+            }
+            if !e.by.is_empty() {
+                whos.insert(e.by.clone());
+            }
+        }
+        shown.extend(all.into_iter().filter(|e| f.takes(e)));
+        more = match r.horizon {
+            Some(h) if stuck => Some(h),
+            Some(h) => Some(h + 1),
+            None => None,
+        };
+        until = more;
+        if more.is_none() || shown.len() > SHOWN {
+            break;
+        }
+    }
+    let (shown, older) = page_cut(shown);
+    Ok((shown, older.or(more), repos, whos))
 }
 
 /// The Activity page.
@@ -480,6 +621,10 @@ async fn activity_page_of(
 ) -> Result<Response> {
     let admin = v.caller.is_admin();
     let f = Facets::of(&q, admin);
+    let before = q
+        .iter()
+        .find(|(k, _)| k == "before")
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
     let c = v.caller.clone();
     let f2 = f.clone();
     let page = api::blocking(&app, move |app| {
@@ -496,21 +641,12 @@ async fn activity_page_of(
         let now = pkgpod_base::now();
         let (today, _) = local(now);
         let (yesterday, _) = local(now - 86400);
-        let seen = seen(app, &c)?;
-        let all = events(&seen, &local);
-        let mut repos = BTreeSet::new();
-        let mut whos = BTreeSet::new();
-        for e in &all {
-            if !e.repo.is_empty() {
-                repos.insert(e.repo.clone());
-            }
-            if !e.by.is_empty() {
-                whos.insert(e.by.clone());
-            }
-        }
+        let seen = seen_until(app, &c, before)?;
+        let manages = seen.manages;
+        let (shown, older, mut repos, whos) = lines_of(app, &c, &seen, before, &f2, &local)?;
         let mut running = Vec::new();
         for (j, stop) in &seen.jobs {
-            if !matches!(j.state.as_str(), "queued" | "running") {
+            if before.is_some() || !matches!(j.state.as_str(), "queued" | "running") {
                 continue;
             }
             if !f2.repo.is_empty() && j.repo != f2.repo {
@@ -535,7 +671,8 @@ async fn activity_page_of(
         running.reverse();
         let o = jobs::schedules::overview(app, &c)?;
         let mut coming: Vec<(i64, Vec<String>)> = Vec::new();
-        for p in o.planned.iter().filter(|p| p.at <= now + 86400) {
+        let soon = |at: i64| before.is_none() && at <= now + 86400;
+        for p in o.planned.iter().filter(|p| soon(p.at)) {
             if !f2.repo.is_empty() && p.repo != f2.repo {
                 continue;
             }
@@ -553,7 +690,7 @@ async fn activity_page_of(
             .collect();
         if admin && f2.repo.is_empty() {
             let at = crate::ops::daily::next_run(app.started, now);
-            if at <= now + 86400 {
+            if soon(at) {
                 coming.push((at, "Daily cleanup and check, about then".into()));
             }
         }
@@ -570,10 +707,9 @@ async fn activity_page_of(
                 ComingRow { t, text }
             })
             .collect();
-        let shown: Vec<Event> = all.into_iter().filter(|e| f2.takes(e)).collect();
-        let cut = shown.len() > SHOWN;
+        let cut = older.is_some();
         let mut days: Vec<Day> = Vec::new();
-        for e in shown.into_iter().take(SHOWN) {
+        for e in shown {
             let (day, _) = local(e.time);
             let title = if day == today {
                 "Today".to_string()
@@ -590,10 +726,35 @@ async fn activity_page_of(
                 }),
             }
         }
-        Ok((running, coming, o.paused, days, cut, repos, whos))
+        Ok((
+            running,
+            coming,
+            o.paused,
+            days,
+            (cut, older, manages),
+            repos,
+            whos,
+        ))
     })
     .await?;
-    let (running, coming, paused, days, cut, repos, whos) = page;
+    let (running, coming, paused, days, (cut, older, manages), repos, whos) = page;
+    let mut keep: Vec<(&str, &str)> = vec![("repo", &f.repo), ("who", &f.who)];
+    if q.iter().any(|(k, _)| k == "what") {
+        keep.extend(f.what.iter().map(|w| ("what", *w)));
+    }
+    let newest = match super::server_jobs::query_of(&keep) {
+        q if q.is_empty() => "/activity".to_string(),
+        q => format!("/activity?{q}"),
+    };
+    let older = match older {
+        Some(t) => {
+            let t = t.to_string();
+            let mut keep = keep.clone();
+            keep.push(("before", t.as_str()));
+            format!("/activity?{}", super::server_jobs::query_of(&keep))
+        }
+        None => String::new(),
+    };
     let whats = WHATS
         .iter()
         .filter(|(k, _)| admin || *k != SIGNINS)
@@ -615,6 +776,10 @@ async fn activity_page_of(
         whats,
         repo: f.repo,
         who: f.who,
+        before,
+        newest,
+        older,
+        manages,
     }))
 }
 
@@ -683,7 +848,7 @@ mod tests {
             .unwrap();
         let clock = |t: i64| (String::new(), t.to_string());
         let lines = |c: &Caller| -> Vec<(String, &'static str, String)> {
-            events(&seen(&app, c).unwrap(), &clock)
+            events(&seen_until(&app, c, None).unwrap(), &clock)
                 .iter()
                 .map(|e| (line(e), e.what, e.tag.clone()))
                 .collect()
@@ -715,7 +880,7 @@ mod tests {
             .collect();
         assert_eq!(theirs, want);
         // Who may stop what runs: a writer of its repository.
-        let s = seen(&app, &dev).unwrap();
+        let s = seen_until(&app, &dev, None).unwrap();
         let running: Vec<_> = s
             .jobs
             .iter()
@@ -723,7 +888,7 @@ mod tests {
             .collect();
         assert_eq!(running.len(), 1);
         assert!(!running[0].1, "dev only reads hello");
-        let s = seen(&app, &admin).unwrap();
+        let s = seen_until(&app, &admin, None).unwrap();
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 4 && *stop));
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 3 && !*stop));
         // Of two repositories they change, both, newest first.
@@ -760,13 +925,80 @@ mod tests {
                 Ok::<_, rusqlite::Error>(())
             })
             .unwrap();
-        let ids: Vec<i64> = seen(&app, &dev)
+        let ids: Vec<i64> = seen_until(&app, &dev, None)
             .unwrap()
             .jobs
             .iter()
             .map(|(j, _)| j.id)
             .collect();
         assert_eq!(ids, [1]);
+    }
+
+    /// A page's lines through filters that leave few of a read: found
+    /// past a source's read limit, and pages of a filter, Older after
+    /// Older, hold every line once.
+    #[test]
+    fn activity_filters_find_lines_past_a_read_limit() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        // Three uploads, then more sign-ins than one read takes.
+        let n = AUDIT_ROWS as i64 + 50;
+        app.db
+            .write(|tx| {
+                use crate::auth::{audit::append, audit_kind};
+                for t in 1..=3 {
+                    let f = format!("{t}.txt");
+                    append(
+                        tx,
+                        1000 + t,
+                        "ann",
+                        "upload",
+                        "repo",
+                        "acme",
+                        Some(acme.id),
+                        &f,
+                    )?;
+                }
+                for t in 0..n {
+                    let k = audit_kind("login");
+                    append(tx, 2000 + t, "bob", "login", k, "bob", None, "console")?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let clock = |t: i64| (String::new(), t.to_string());
+        let page = |what: &[(&str, &str)], before: Option<i64>| {
+            let q: Vec<(String, String)> = what
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let f = Facets::of(&q, true);
+            let first = seen_until(&app, &admin, before).unwrap();
+            lines_of(&app, &admin, &first, before, &f, &clock).unwrap()
+        };
+        // Uploads alone: found past the sign-ins, and nothing older.
+        let (shown, older, _, whos) = page(&[("what", UPLOADS)], None);
+        let times: Vec<i64> = shown.iter().map(|e| e.time).collect();
+        assert_eq!(times, [1003, 1002, 1001]);
+        assert_eq!(older, None);
+        assert!(whos.contains("ann"), "{whos:?}");
+        // Sign-ins: a full page, then the rest down to the oldest, none
+        // skipped or twice.
+        let mut seen = Vec::new();
+        let mut before = None;
+        loop {
+            let (shown, older, _, _) = page(&[("what", SIGNINS)], before);
+            assert!(shown.len() <= SHOWN);
+            seen.extend(shown.iter().map(|e| e.time));
+            match older {
+                Some(t) => before = Some(t),
+                None => break,
+            }
+        }
+        let want: Vec<i64> = (0..n).rev().map(|t| 2000 + t).collect();
+        assert_eq!(seen, want);
     }
 
     /// The page's facets: none of What is all but sign-ins, which only
@@ -926,7 +1158,7 @@ mod tests {
             (1, "host imported a dump of 1 repository"),
         ] {
             app.auth.audit("host", "admin import", "", &rep(n).counts());
-            let all = events(&seen(&app, &admin).unwrap(), &clock);
+            let all = events(&seen_until(&app, &admin, None).unwrap(), &clock);
             let e = all.iter().find(|e| e.more == rep(n).counts()).unwrap();
             assert_eq!(
                 (line(e).as_str(), e.what, e.tag.as_str()),
@@ -978,7 +1210,7 @@ mod tests {
         );
         let clock = |t: i64| (String::new(), t.to_string());
         let shown = |c: &Caller| -> Vec<(String, String)> {
-            events(&seen(&app, c).unwrap(), &clock)
+            events(&seen_until(&app, c, None).unwrap(), &clock)
                 .iter()
                 .map(|e| (line(e), e.more.clone()))
                 .collect()

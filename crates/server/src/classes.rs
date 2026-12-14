@@ -384,6 +384,8 @@ pub const CONSOLE: &[(&str, Class)] = &[
     // (reads), a saved address checked (as the API's check).
     ("/c/r/{repo}/settings/cli", Read),
     ("/c/r/{repo}/addresses/check", Change),
+    // Lane l (P12a): how long the audit log keeps rows.
+    ("/c/settings/audit", Change),
 ];
 
 /// What makes a repository's settings destroy.
@@ -405,6 +407,8 @@ pub const DESTROYS_WHEN: &[(&str, &str, &str)] = &[
     ("POST", "/c/r/{repo}/settings", FEWER_VERSIONS),
     ("PATCH", "/api/v1/settings", FEWER_DAYS),
     ("POST", "/c/settings", FEWER_DAYS),
+    // Lane l (P12a).
+    ("POST", "/c/settings/audit", FEWER_DAYS),
     ("PUT", "/api/v1/keys/{name}", KEY_REPLACED),
     ("POST", "/api/v1/keys/{name}/generate", KEY_REPLACED),
     ("POST", "/c/keys", KEY_REPLACED),

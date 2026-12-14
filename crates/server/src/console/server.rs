@@ -537,7 +537,6 @@ pub struct AuditRow {
     pub when: String,
     pub actor: String,
     pub action: String,
-    pub target: String,
     pub detail: String,
 }
 
@@ -546,7 +545,6 @@ pub(crate) fn audit_row(a: &Value) -> AuditRow {
         when: when(a["time"].as_i64()),
         actor: s(&a["actor"]),
         action: s(&a["action"]),
-        target: s(&a["target"]),
         detail: s(&a["detail"]),
     }
 }
@@ -776,7 +774,7 @@ pub(crate) fn picked_repos(form: &[(String, String)], every: bool) -> Result<Vec
 pub(crate) struct ServerPage {
     pub(crate) s: Shell,
     /// The section shown: status, serving, storage, keys, publishing,
-    /// hooks, audit.
+    /// hooks, outbound, branding (the audit log has its own page).
     pub(crate) tab: &'static str,
     /// Health's part ([`StatusPart`]), drawn.
     pub(crate) status: String,
@@ -784,7 +782,6 @@ pub(crate) struct ServerPage {
     pub(crate) listeners: Vec<ListenerRow>,
     pub(crate) keys: Vec<KeyRow>,
     pub(crate) storages: Vec<(String, String)>,
-    pub(crate) audit: Vec<AuditRow>,
     pub(crate) data_dir: String,
     pub(crate) management: String,
     pub(crate) downloads_days: i64,
@@ -1250,16 +1247,6 @@ pub(crate) async fn server_tab_page(
         .into_iter()
         .map(|(n, p)| (n, p.display().to_string()))
         .collect();
-    let audit: Vec<AuditRow> = if tab == "audit" {
-        // As the API's reader finds them (no client address yet).
-        let f = crate::auth::AuditFind {
-            limit: 200,
-            ..Default::default()
-        };
-        app.auth.audit_find(&f)?.0.iter().map(audit_row).collect()
-    } else {
-        Vec::new()
-    };
     let status = if tab == "status" {
         let app2 = app.clone();
         let part = pkgpod_proto::client::spawn_blocking(move || status_part_of(&app2))
@@ -1347,7 +1334,6 @@ pub(crate) async fn server_tab_page(
         listeners,
         keys,
         storages,
-        audit,
         data_dir: app.cfg.data_dir.display().to_string(),
         management: app.cfg.listen.clone(),
         downloads_days: crate::serving::stats::days_kept(&app),

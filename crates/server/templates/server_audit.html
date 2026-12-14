@@ -1,0 +1,14 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): Server › Audit log: every row, with its client address, and how long rows are kept. #}
+{% extends "server_base.html" %}
+{% block title %}Audit log · Server · pkgpod{% endblock %}
+{% block section %}
+{% include "audit_body.html" %}
+<h2 class="sec" id="audit-days">How long the audit log keeps rows</h2>
+<form class="bar" hx-post="/c/settings/audit" hx-target="#audit-days-result">
+  <label for="audit-days-n">Keep audit rows for</label> <input class="in num" id="audit-days-n" type="number" name="audit_days" value="{{ audit_days }}" min="0" max="3650" size="5"> <span>days <span class="kind">(audit_days; 0: all kept)</span></span>
+  <button class="btn small primary" type="submit">Save</button>
+</form>
+<p class="empty-hint">{{ kept }} Pruned daily, once the daily check finds their chain whole; the newest row always stays.</p>
+<div id="audit-days-result"></div>
+{% endblock %}

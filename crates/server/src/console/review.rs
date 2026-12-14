@@ -329,7 +329,7 @@ async fn review_page_of(State(app): St, v: Viewer, s: Shell, q: ReviewQ) -> Resu
 /// A cell of a CSV line: quoted where it must be, and one that a
 /// spreadsheet would take for a formula (names are chosen by users)
 /// made plain text.
-fn csv_cell(v: &str) -> String {
+pub(crate) fn csv_cell(v: &str) -> String {
     let v = match v.chars().next() {
         Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{v}"),
         _ => v.to_string(),

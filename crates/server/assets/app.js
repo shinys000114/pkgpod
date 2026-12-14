@@ -2597,8 +2597,8 @@
 })();
 
 // == lane l (P12a): lists in pages, the audit log, charts ==
-// A whole page's page size (form[data-pg-auto]) is sent once picked,
-// its button then not needed.
+// A whole page's page size and the audit log's menus and days
+// (form[data-pg-auto]) are sent once picked; text is sent by Enter.
 (function () {
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("form[data-pg-auto]").forEach(function (f) {
@@ -2606,9 +2606,21 @@
     });
   });
   document.addEventListener("change", function (ev) {
-    var f = ev.target.closest && ev.target.closest("form[data-pg-auto]");
-    if (f) {
+    var t = ev.target;
+    var f = t.closest && t.closest("form[data-pg-auto]");
+    if (f && (t.tagName === "SELECT" || t.type === "date")) {
       if (f.requestSubmit) f.requestSubmit(); else f.submit();
     }
+  });
+  // The audit log's ▸ opens a row's detail, the row under it.
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest && ev.target.closest("table.audit button.exp");
+    if (!b) return;
+    var d = document.getElementById(b.getAttribute("aria-controls"));
+    if (!d) return;
+    var open = b.getAttribute("aria-expanded") !== "true";
+    b.setAttribute("aria-expanded", open ? "true" : "false");
+    b.textContent = open ? "▾" : "▸";
+    d.hidden = !open;
   });
 })();

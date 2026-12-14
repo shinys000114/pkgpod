@@ -692,6 +692,9 @@ fn console_changes_need_their_rights() {
             ..ch(ServerAdmin, "/c/settings/logo", "Saved: the logo.")
         },
         ch(ServerAdmin, "/c/settings/logo/delete", "Removed: the logo"),
+        // Lane l (P12a): how long the audit log keeps rows, on its own
+        // tab (0: all kept, as it is: nothing is asked first).
+        ch(ServerAdmin, "/c/settings/audit", "kept for good").form("audit_days=0"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a
@@ -2445,7 +2448,8 @@ fn console_server_status_checks_jobs_and_audit() {
     let all = doctor.contains("\">integrity</span>") && doctor.contains("\">schema</span>");
     assert!(all, "{doctor}");
     let audit = ops.text("/admin/server/audit");
-    let ok = audit.contains("<h2>Audit log</h2>") && audit.contains("repo create");
+    // Lane l (P12a): a row's action in words ("repo create": made).
+    let ok = audit.contains("<table class=\"table audit\">") && audit.contains("<td>made</td>");
     assert!(ok, "{audit}");
     let dev = Console::login(&s, "dev", "dev-password");
     for p in [

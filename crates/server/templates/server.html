@@ -8,13 +8,6 @@
 <p class="empty-hint">What <code>pkgpod doctor</code> asks of the running server: also its database read whole, the TLS files, the keys' expiry and whether every upstream answers. It takes a few seconds.</p>
 <p><button class="btn" type="button" hx-get="/admin/server/doctor" hx-target="#doctor" hx-indicator="#doctor">Run every check</button></p>
 <div id="doctor"></div>
-{% else if tab == "audit" %}
-<div class="card">
-  <div class="card-head"><h2>Audit log</h2><span class="hint">who changed what, the newest 200 (<code>GET /api/v1/audit</code> finds rows by person, kind, repository, target and time)</span></div>
-  <div class="table-wrap"><table class="changes"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>
-  {% for a in audit %}<tr><td class="nowrap">{{ a.when }}</td><td class="nowrap">{{ a.actor }}</td><td class="nowrap">{{ a.action }}{% if !a.target.is_empty() %} <b>{{ a.target }}</b>{% endif %}</td><td class="detail muted"><div title="{{ a.detail }}">{{ a.detail }}</div></td></tr>{% endfor %}
-  </tbody></table></div>
-</div>
 {% else if tab == "serving" %}
 <div class="card" id="console-address">
   <div class="card-head"><h2>Console</h2></div>

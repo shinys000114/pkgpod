@@ -2537,7 +2537,9 @@ impl Auth {
 
     /// Lane s (P11a): the audit rows `f` finds, newest first, at most
     /// its limit, and the id to ask before for the next ones (none: no
-    /// more). Every reader of the log reads through this: the API's,
+    /// more). Lane l (P12a): asked `after` a row, the rows just newer
+    /// than it (still newest first), and the id to ask after for the
+    /// newer ones still (none: no more). Every reader of the log reads through this: the API's,
     /// the console's Server > Audit and a repository's Activity.
     pub fn audit_find(&self, f: &AuditFind) -> Result<(Vec<serde_json::Value>, Option<i64>)> {
         use rusqlite::types::Value as V;
@@ -2586,10 +2588,17 @@ impl Auth {
         if let Some(id) = f.before {
             cond("a.id < ?", V::Integer(id));
         }
+        if let Some(id) = f.after {
+            cond("a.id > ?", V::Integer(id));
+        }
         // One more than asked: whether there are more.
         let limit = f.limit.max(1);
         p.push(V::Integer((limit + 1) as i64));
-        let q = format!("{AUDIT_ROWS}{wher} ORDER BY a.id DESC LIMIT ?{}", p.len());
+        let order = if f.after.is_some() { "ASC" } else { "DESC" };
+        let q = format!(
+            "{AUDIT_ROWS}{wher} ORDER BY a.id {order} LIMIT ?{}",
+            p.len()
+        );
         let mut rows = self.audit_rows(&q, rusqlite::params_from_iter(p), f.addr)?;
         let next = if rows.len() > limit {
             rows.truncate(limit);
@@ -2597,6 +2606,9 @@ impl Auth {
         } else {
             None
         };
+        if f.after.is_some() {
+            rows.reverse();
+        }
         Ok((rows, next))
     }
 
@@ -2639,6 +2651,8 @@ impl Auth {
 /// (Unix seconds), older than row `before`; of the repositories of ids
 /// `repos` alone (and their share links), if given; at most `limit`;
 /// with the client address where `addr` (a server admin's read).
+/// Lane l (P12a): or newer than row `after`, the page of rows just
+/// above it (the console's Newer).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AuditFind<'a> {
     pub who: Option<&'a str>,
@@ -2648,6 +2662,7 @@ pub struct AuditFind<'a> {
     pub since: Option<i64>,
     pub until: Option<i64>,
     pub before: Option<i64>,
+    pub after: Option<i64>,
     pub repos: Option<&'a [i64]>,
     pub limit: usize,
     pub addr: bool,
@@ -4249,6 +4264,20 @@ mod tests {
             ..all
         };
         assert_eq!(ids(f), (vec![2, 1], None));
+        // Lane l (P12a): newer pages, each asked after the last one's
+        // start, still newest first.
+        let f = AuditFind {
+            limit: 2,
+            after: Some(1),
+            ..all
+        };
+        assert_eq!(ids(f), (vec![3, 2], Some(3)));
+        let f = AuditFind {
+            limit: 2,
+            after: Some(4),
+            ..all
+        };
+        assert_eq!(ids(f), (vec![6, 5], None));
         // A repository's rows, by id.
         let f = AuditFind {
             repos: Some(&[8]),

@@ -1721,3 +1721,14 @@ progress.usebar.bad { accent-color: var(--bad); }
 .pager .pg-per { font-size: 14px; display: inline-flex; gap: 6px; align-items: center; }
 .pager .pg-per select { height: 30px; width: auto; }
 .pager form.pg-per.js button { display: none; }
+.filters { display: flex; gap: 10px 12px; flex-wrap: wrap; align-items: flex-end; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); padding: 12px 14px; margin-bottom: 12px; }
+.filters label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--muted); font-weight: 600; }
+.filters .in { height: 32px; font-weight: 400; color: var(--ink); font-size: 14px; padding: 0 9px; }
+.filters .grow { flex: 1; }
+.audit td { font-size: 14px; }
+.audit .t { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); }
+.audit .who { white-space: nowrap; }
+.audit .t span { border-bottom: 1px dotted var(--faint); cursor: help; }
+.audit tr.det td { background: var(--head-bg); padding-top: 0; }
+.audit tr.det pre.log { margin: 6px 0; white-space: pre-wrap; }
+.exp { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0 4px; font-size: 14px; }

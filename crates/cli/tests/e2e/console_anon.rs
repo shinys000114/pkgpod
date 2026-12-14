@@ -123,6 +123,12 @@ const ROUTES: &[(&str, Anon)] = &[
     // Lane k (P12a): the server's logo (pkgpod's square where none is
     // set), to anyone.
     ("/ui/logo", Free),
+    // Lane l (P12a): the audit log, the server's and one's own
+    // repositories', and their CSV.
+    ("/admin/server/audit", Login),
+    ("/admin/server/audit.csv", Login),
+    ("/activity/audit", Login),
+    ("/activity/audit.csv", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

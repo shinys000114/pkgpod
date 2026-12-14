@@ -1,0 +1,33 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane l (P12a): the audit log's filters (in the address), a page of its rows (▸ opens a row's detail) and where to go from it: Server › Audit log and Activity › Audit log. #}
+<form class="filters" id="au-form" method="get" action="{{ v.base }}" data-pg-auto aria-label="Filter the audit log">
+  <label>Who<input class="in" name="who" value="{{ v.q.who }}"{% if !v.people.is_empty() %} list="au-people"{% endif %} placeholder="anyone" autocomplete="off" spellcheck="false"></label>
+  {% if !v.people.is_empty() %}<datalist id="au-people">{% for p in v.people %}<option value="{{ p }}">{% endfor %}</datalist>{% endif %}
+  {% if !v.kinds.is_empty() %}<label>What kind<select class="in" name="kind"><option value="">Any</option>{% for (k, w, on) in v.kinds %}<option value="{{ k }}"{% if *on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></label>{% endif %}
+  <label>Repository<select class="in" name="repo"><option value="">Any</option>{% for (r, on) in v.repos %}<option{% if *on %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+  <label class="grow">Target<input class="in" name="target" value="{{ v.q.target }}" placeholder="a name, a version, a setting" autocomplete="off" spellcheck="false"></label>
+  <label>From<input class="in" type="date" name="since" value="{{ v.q.since }}"></label>
+  <label>To<input class="in" type="date" name="until" value="{{ v.q.until }}"></label>
+  <button class="btn small" type="submit">Show</button>
+  {% if v.filtered %}<a class="btn small" href="{{ v.base }}">Clear</a>{% endif %}
+</form>
+{% if !v.bad.is_empty() %}<p class="error" role="alert">{{ v.bad }}</p>{% endif %}
+{% if v.rows.is_empty() %}
+{% if v.bad.is_empty() %}<p class="empty-hint">{% if v.filtered %}No row matches.{% else %}No rows yet.{% endif %}</p>{% endif %}
+{% else %}
+<div class="table-wrap"><table class="table audit">
+  <thead><tr><th>Time</th><th>Who</th><th>Did</th><th>Target</th><th>Repository</th>{% if v.addr %}<th>Client address</th>{% endif %}<th><span class="hide-s">Detail</span></th></tr></thead>
+  <tbody>
+  {% for r in v.rows %}<tr><td class="t"><span title="{{ r.utc }}">{{ r.t }}</span></td><td class="who">{{ r.who }}</td><td>{{ r.did }}</td><td>{% if !r.target.is_empty() %}<b>{{ r.target }}</b> {% endif %}{% if !r.sub.is_empty() %}<span class="sub mono">{{ r.sub }}</span>{% endif %}</td><td>{% if r.repo.is_empty() %}<span class="kind">—</span>{% else %}<a href="/r/{{ r.repo }}">{{ r.repo }}</a>{% endif %}</td>{% if v.addr %}<td class="mono">{% if r.addr.is_empty() %}<span class="kind">—</span>{% else %}{{ r.addr }}{% endif %}</td>{% endif %}<td><button class="exp" type="button" aria-expanded="false" aria-controls="au-d{{ r.id }}" aria-label="Detail of this row">▸</button></td></tr>
+  <tr class="det" id="au-d{{ r.id }}" hidden><td colspan="{% if v.addr %}7{% else %}6{% endif %}">{% if !r.detail.is_empty() %}<pre class="log">{{ r.detail }}</pre>{% endif %}<p class="empty-hint">Row {{ r.id }}, at {{ r.utc }}.</p></td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+<div class="pager">
+  <span class="count">{{ v.count }}</span>
+  <span class="grow"></span>
+  {% if v.newer.is_empty() %}<button class="btn small" type="button" disabled>← Newer</button>{% else %}<a class="btn small" rel="prev" href="{{ v.newer }}">← Newer</a>{% endif %}
+  {% if v.older.is_empty() %}<button class="btn small" type="button" disabled>Older →</button>{% else %}<a class="btn small" rel="next" href="{{ v.older }}">Older →</a>{% endif %}
+  <a class="btn small" href="{{ v.csv }}" download>Export these rows (CSV)</a>
+</div>

@@ -88,6 +88,7 @@ mod tree;
 mod usage;
 mod versions;
 // Lane l (P12a): lists in pages, the audit log, charts.
+mod audit_log;
 mod paging;
 
 pub(crate) use account::*;
@@ -383,6 +384,13 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/settings/logo", post(brand::logo_save))
         .route("/c/settings/logo/delete", post(brand::logo_remove))
         .route("/ui/logo", get(brand::logo_get))
+        // Lane l (P12a): the audit log, the server's and one's own
+        // repositories', as pages and CSV; how long rows are kept.
+        .route("/admin/server/audit", get(audit_log::server_audit))
+        .route("/admin/server/audit.csv", get(audit_log::server_csv))
+        .route("/activity/audit", get(audit_log::activity_audit))
+        .route("/activity/audit.csv", get(audit_log::activity_csv))
+        .route("/c/settings/audit", post(audit_log::audit_days_save))
 }
 
 /// The management listener's headers, on every answer (the router's,

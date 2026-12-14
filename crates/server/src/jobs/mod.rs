@@ -247,6 +247,10 @@ pub struct Filter {
     /// Only jobs older than this one (the next page).
     #[serde(default)]
     pub before: Option<i64>,
+    /// Lane l (P12a): only jobs made before this time (Unix seconds):
+    /// Activity's older lines.
+    #[serde(skip)]
+    pub until: Option<i64>,
 }
 
 /// Jobs as the filter says, newest first.
@@ -298,6 +302,10 @@ fn find_query(f: &Filter, limit: usize) -> (String, Vec<rusqlite::types::Value>)
     if let Some(b) = f.before {
         conds.push("j.id < ?");
         p.push(b.into());
+    }
+    if let Some(t) = f.until {
+        conds.push("j.created < ?");
+        p.push(t.into());
     }
     p.push((limit as i64).into());
     let q = format!(

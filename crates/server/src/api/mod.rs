@@ -587,28 +587,6 @@ pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> R
     Ok(audit::repo_find(app, c, r, &f)?.0)
 }
 
-/// [`repo_audit`] of each of `repos` at once: the newest `limit` rows
-/// of them all, read in one query.
-pub(crate) fn repos_audit(
-    app: &App,
-    c: &Caller,
-    repos: &[&RepoInfo],
-    limit: usize,
-) -> Result<Vec<Value>> {
-    let ids: Vec<i64> = repos.iter().map(|r| r.id).collect();
-    let mut rows = app.auth.audit_for_each(&ids, limit)?;
-    // Each of its repository by its name now; one renamed since the
-    // repositories were read is left out, not shown as it was written.
-    rows.retain_mut(|a| {
-        let Some(r) = repos.iter().find(|r| a["repo"] == r.name.as_str()) else {
-            return false;
-        };
-        shown_row(app, c, r, a);
-        true
-    });
-    Ok(rows)
-}
-
 /// The audit rows of what the checks before publishing said of an
 /// upload: their detail (a hook's words, what a command wrote, why a
 /// hook failed) is for the repository's admins.

@@ -3,7 +3,7 @@
 {% block title %}Activity · {{ s.brand.name }}{% endblock %}
 {% block main %}
 <div class="head"><div><h1>Activity</h1><p class="what">What is running, what comes next, and what happened{% if !s.admin %} in the repositories you can read{% endif %}.</p></div>
-{% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit?limit=500" download="pkgpod-audit.json" title="The newest 500 rows of the audit log as JSON">Export…</a></div>{% endif %}</div>
+{% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit?limit=500" download="pkgpod-audit.json" title="The newest 500 rows of the audit log as JSON">Export…</a></div>{% else if manages %}<div class="acts"><a class="btn" href="/activity/audit">Audit log</a></div>{% endif %}</div>
 <div class="act">
   <form class="facets" method="get" action="/activity" data-auto aria-label="Show only">
     <div><label for="act-repo"><b>Repository</b></label>
@@ -16,6 +16,7 @@
   </form>
   <div class="act-main">
     <div id="act-result"></div>
+    {% if before.is_none() %}
     <div class="feed" id="act-running">
       <h3>Running now</h3>
       {% for j in running %}<div class="rowx"><span class="t">{{ j.t }}</span><span><span class="state run">{% if !j.repo.is_empty() %}<a href="/r/{{ j.repo }}">{{ j.repo }}</a> {% endif %}{{ j.kind }}{% if j.queued %}, waiting for its turn{% endif %}</span> <span class="kind">{{ j.so_far }} so far{% if !j.at.is_empty() %}, {{ j.at }}{% endif %}</span></span><span class="nowrap"><a href="/jobs/{{ j.id }}">Log</a>{% if j.can_stop %} · <button class="link" type="button" hx-post="/c/jobs/{{ j.id }}/cancel" hx-target="#act-result" hx-confirm="Stop this {{ j.kind }}?">Stop</button>{% endif %}</span></div>
@@ -27,13 +28,14 @@
       {% else %}<p class="none">{% if paused %}Schedules are paused.{% else %}Nothing is planned.{% endif %}</p>{% endfor %}
       <p class="none"><a href="/schedules">All schedules →</a></p>
     </div>
+    {% endif %}
     {% for d in days %}<div class="feed">
       <h3>{{ d.title }}</h3>
       {% for e in d.events %}<details><summary><span class="t">{{ e.t }}</span><span{% if e.bad %} class="state bad"{% endif %}>{% if !e.actor.is_empty() %}<b>{{ e.actor }}</b> {% endif %}{{ e.before }}{% if !e.repo.is_empty() %} <a href="/r/{{ e.repo }}">{{ e.repo }}</a>{% endif %}{{ e.after }}</span><span class="kind">{{ e.tag }}</span></summary>
         <div class="more-in">{% if e.more.is_empty() %}Nothing more is kept.{% else %}{{ e.more }}{% endif %}{% if let Some(id) = e.job %} <a href="/jobs/{{ id }}">Log</a>{% endif %}</div></details>{% endfor %}
     </div>
     {% else %}<div class="feed"><h3>What happened</h3><p class="none">Nothing{% if !repo.is_empty() || !who.is_empty() %} of this{% endif %} yet.</p></div>{% endfor %}
-    {% if cut %}<p class="empty-hint">The newest 200 are shown.{% if s.admin %} Older ones are in the <a href="/admin/server/audit">audit log</a> and <a href="/admin/server/jobs">all jobs</a>.{% endif %}</p>{% endif %}
+    {% if cut || before.is_some() %}<div class="pager"><span class="grow"></span>{% if before.is_some() %}<a class="btn small" href="{{ newest }}">← Newest</a>{% endif %}{% if cut %}<a class="btn small" rel="next" href="{{ older }}">Older →</a>{% endif %}</div>{% endif %}
   </div>
 </div>
 {% endblock %}

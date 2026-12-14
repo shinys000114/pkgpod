@@ -1987,9 +1987,12 @@ cleanup and check, about when it runs), and what happened, a day at a
 time, each line opening to its detail: server admins see everything,
 sign-ins when asked, with All jobs, the Audit log and Export (the
 audit log as JSON); others the jobs of the repositories they may read
-and what was done to those they may write, nothing of the server's.
+and what was done to those they may write, nothing of the server's;
+a repository's admins have its Audit log ([The audit
+log](#the-audit-log)).
 It filters by repository, by what (uploads and removals, syncs and
-jobs, settings and rights, sign-ins) and by who, in the address.
+jobs, settings and rights, sign-ins) and by who, in the address; Older
+goes back 200 lines at a time (`before=`, a time), ← Newest to now.
 People (`/people`; `/teams` and `/admin/people` lead there) lists
 people, teams and tokens with what each the viewer may open can do and,
 for server admins, when each last signed in or was used; a name opens
@@ -2032,7 +2035,8 @@ command one argument a line or an HTTP address with a secret never
 shown again; Test runs one on a sample upload and says its answer;
 Remove… is off while a repository runs it, saying which), Branding (the
 server's name, logo and accent colour: [Branding](#branding)), Jobs, Logs (the server's recent events) and Audit log (who changed
-what, the newest 200). Health, drawn again every 15 seconds, says how
+what, filtered and a page at a time, and how long rows are kept: [The
+audit log](#the-audit-log)). Health, drawn again every 15 seconds, says how
 many checks need you and lists every check the server tells without
 asking anything outside (listeners, signing keys, each disk and
 storage, the last garbage collection, scrub and audit check, the
@@ -2559,6 +2563,20 @@ one (`--older <id>`); `--all` reads every page, up to 10000 rows.
 pkgpod audit --who alice --since 2026-12-01
 pkgpod audit --repo ppa --kind repo --limit 20 --older 1234
 ```
+
+The console's Server › Audit log (`/admin/server/audit`, server
+admins) shows every row with its client address; Activity › Audit log
+(`/activity/audit`) shows a repository's admins the rows of those they
+administer, as their Activity tabs show them, without addresses. Both
+filter by who, what kind (server admins), repository, target and days
+(From, To), by the API's names in the address (`who=`, `kind=`,
+`repo=`, `target=`, `since=`, `until=`), a hundred rows a page: Older
+(`before=` a row) and Newer (`after=` one). A time is short, its exact
+UTC time on hover; ▸ opens a row's detail. Export these rows (CSV)
+(`.csv` after the page's path) gives every row filtered, up to 50,000.
+Under the rows, server admins set how long rows are kept (`audit_days`;
+0 keeps all), which the daily check prunes once it finds their chain
+whole; the newest row always stays.
 
 ## Formats
 
