@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::jobs::{self, Job};
+use crate::jobs::{self, Job, Placed};
 
 /// Audit rows a page reads, the newest: of the server for its admins,
 /// of the repositories they change for others.
@@ -50,39 +50,63 @@ pub(crate) struct Seen {
     /// Activity › Audit log).
     pub(crate) manages: bool,
     /// Where what was read may have gaps: a source read to its limit
-    /// holds older rows not read, so only lines after this time are
-    /// whole (none: everything before `until` was read).
+    /// holds rows not read past it, so only lines on this side of this
+    /// time are whole: after it, of a read before a time (Older), before
+    /// it, of one from a time (Newer). None: everything was read.
     pub(crate) horizon: Option<i64>,
 }
 
-/// The horizon of a read of `audit` rows (newest first) and jobs
-/// created as `created` (newest first), each read up to its limit.
-fn horizon_of(audit: &[Value], created: &[i64]) -> Option<i64> {
-    let a = (audit.len() >= AUDIT_ROWS)
-        .then(|| audit.last().and_then(|r| r["time"].as_i64()))
+/// The horizon of a read `span` of `audit` rows (`more`: rows past them
+/// were not read) and of jobs placed at `placed` ([`Job::placed`]),
+/// read up to [`JOB_ROWS`]: the nearest time past which a source may
+/// have rows not read. The audit is read by id, newest first: its edge
+/// is the time of the row at the far end of the read (a failed login's
+/// row may be written after newer ones, with the time of its first).
+fn horizon_of(span: Placed, audit: &[Value], more: bool, placed: &[i64]) -> Option<i64> {
+    let time = |r: Option<&Value>| r.and_then(|r| r["time"].as_i64());
+    let audit = more
+        .then(|| match span {
+            Placed::Before(_) => time(audit.last()),
+            Placed::From(_) => time(audit.first()),
+        })
         .flatten();
-    let j = (created.len() >= JOB_ROWS)
-        .then(|| created.iter().copied().min())
-        .flatten();
-    a.max(j)
+    let jobs = (placed.len() >= JOB_ROWS).then_some(placed);
+    match span {
+        Placed::Before(_) => audit.max(jobs.and_then(|p| p.iter().copied().min())),
+        Placed::From(_) => [audit, jobs.and_then(|p| p.iter().copied().max())]
+            .into_iter()
+            .flatten()
+            .min(),
+    }
 }
 
-/// [`Seen`] of caller `c`, before time `until` (lane l, P12a: Unix
-/// seconds; none: up to now), the newest of what came before it:
-/// Activity's Older. Blocking.
-pub(crate) fn seen_until(app: &App, c: &Caller, until: Option<i64>) -> Result<Seen> {
-    let rows = crate::auth::AuditFind {
-        until,
-        limit: AUDIT_ROWS,
-        ..Default::default()
+/// [`Seen`] of caller `c` in `span` (Unix seconds): before a time (none:
+/// up to now), the newest of what came before it, Activity's Older
+/// (lane l, P12a); or from a time on, the oldest of what came since,
+/// its Newer (lane a, P12b). Jobs are read by where their lines go
+/// ([`Job::placed`]). Blocking.
+pub(crate) fn seen_of(app: &App, c: &Caller, span: Placed) -> Result<Seen> {
+    let rows = match span {
+        Placed::Before(until) => crate::auth::AuditFind {
+            until,
+            limit: AUDIT_ROWS,
+            ..Default::default()
+        },
+        // From a time, the oldest first (`after` reads by id upward).
+        Placed::From(since) => crate::auth::AuditFind {
+            since: Some(since),
+            after: Some(0),
+            limit: AUDIT_ROWS,
+            ..Default::default()
+        },
     };
     if c.is_admin() {
         let f = jobs::Filter {
-            until,
+            placed: Some(span),
             ..Default::default()
         };
         let found = jobs::find(&app.db, &f, JOB_ROWS)?;
-        let created: Vec<i64> = found.iter().map(|j| j.created).collect();
+        let placed: Vec<i64> = found.iter().map(Job::placed).collect();
         let jobs = found
             .into_iter()
             .map(|j| {
@@ -90,9 +114,9 @@ pub(crate) fn seen_until(app: &App, c: &Caller, until: Option<i64>) -> Result<Se
                 (j, stop)
             })
             .collect();
-        let audit = app.auth.audit_find(&rows)?.0;
+        let (audit, more) = app.auth.audit_find(&rows)?;
         return Ok(Seen {
-            horizon: horizon_of(&audit, &created),
+            horizon: horizon_of(span, &audit, more.is_some(), &placed),
             audit,
             jobs,
             manages: true,
@@ -111,19 +135,19 @@ pub(crate) fn seen_until(app: &App, c: &Caller, until: Option<i64>) -> Result<Se
         .filter(|(_, role)| *role >= Role::Write)
         .map(|(r, _)| r)
         .collect();
-    let audit = match changed.is_empty() {
-        true => Vec::new(),
-        false => api::audit::repos_find(app, c, &changed, &rows)?.0,
+    let (audit, more) = match changed.is_empty() {
+        true => (Vec::new(), None),
+        false => api::audit::repos_find(app, c, &changed, &rows)?,
     };
     let manages = mine.values().any(|(_, role)| *role >= Role::Admin);
     // The newest of theirs, not theirs of the server's newest.
     let f = jobs::Filter {
         repo_ids: Some(mine.values().map(|(r, _)| r.id).collect()),
-        until,
+        placed: Some(span),
         ..Default::default()
     };
     let found = jobs::find(&app.db, &f, JOB_ROWS)?;
-    let created: Vec<i64> = found.iter().map(|j| j.created).collect();
+    let placed: Vec<i64> = found.iter().map(Job::placed).collect();
     let jobs = found
         .into_iter()
         .filter_map(|j| {
@@ -132,7 +156,7 @@ pub(crate) fn seen_until(app: &App, c: &Caller, until: Option<i64>) -> Result<Se
         })
         .collect();
     Ok(Seen {
-        horizon: horizon_of(&audit, &created),
+        horizon: horizon_of(span, &audit, more.is_some(), &placed),
         audit,
         jobs,
         manages,
@@ -382,7 +406,7 @@ pub(crate) fn events(seen: &Seen, clock: &dyn Fn(i64) -> (String, String)) -> Ve
         if matches!(j.state.as_str(), "queued" | "running") {
             continue;
         }
-        let time = j.finished.or(j.started).unwrap_or(j.created);
+        let time = j.placed();
         let took = match (j.started, j.finished) {
             (Some(a), Some(b)) if b >= a => {
                 let by = if j.state == "ok" { "in" } else { "after" };
@@ -500,18 +524,18 @@ pub(crate) struct ActivityPage {
     pub(crate) coming: Vec<ComingRow>,
     pub(crate) paused: bool,
     pub(crate) days: Vec<Day>,
-    /// More lines than the page shows.
-    pub(crate) cut: bool,
     pub(crate) repos: Vec<String>,
     pub(crate) whos: Vec<String>,
     pub(crate) whats: Vec<WhatBox>,
     pub(crate) repo: String,
     pub(crate) who: String,
-    /// Lane l (P12a): the page is of what came before this time (none:
-    /// the newest); the newest page's address and the older one's.
-    pub(crate) before: Option<i64>,
+    /// Lane l (P12a): the page is the newest (not one of what came
+    /// before a time, or after one); the newest page's address, the
+    /// older one's and (lane a, P12b) the newer one's, if any.
+    pub(crate) top: bool,
     pub(crate) newest: String,
     pub(crate) older: String,
+    pub(crate) newer: String,
     /// The viewer has an Activity › Audit log.
     pub(crate) manages: bool,
 }
@@ -541,46 +565,94 @@ fn page_cut(mut shown: Vec<Event>) -> (Vec<Event>, Option<i64>) {
     }
 }
 
-/// Lane l (P12a): a page of Activity's lines, the time the next older
-/// page is before (if any), and the repositories and people of every
+/// Lane a (P12b): [`page_cut`] of Newer's lines, `shown` oldest first,
+/// all from the page's time on: the oldest [`SHOWN`] at most, and the
+/// time the next newer page is from, if there are more, a page ending
+/// between two seconds as Older's do.
+fn page_cut_up(mut shown: Vec<Event>) -> (Vec<Event>, Option<i64>) {
+    if shown.len() <= SHOWN {
+        return (shown, None);
+    }
+    let t = shown[SHOWN - 1].time;
+    let rest = shown[SHOWN].time;
+    shown.truncate(SHOWN);
+    if rest > t {
+        return (shown, Some(t + 1));
+    }
+    let whole = shown.iter().filter(|e| e.time < t).count();
+    match whole {
+        0 => (shown, Some(t + 1)),
+        n => {
+            shown.truncate(n);
+            (shown, Some(t))
+        }
+    }
+}
+
+/// Lane l (P12a): a page of Activity's lines (newest first), the time
+/// the next page goes on from in its direction (if any: Older's
+/// `before`, Newer's `after`), and the repositories and people of every
 /// line read.
 type Lines = (Vec<Event>, Option<i64>, BTreeSet<String>, BTreeSet<String>);
 
-/// [`Lines`] of caller `c` before `before` that `f` takes, `first`
-/// being the read before `before` already made. Reads again from a
-/// source's horizon ([`Seen::horizon`]) on, lines at or before it held
-/// back as rows may be missing there, until a page is full or all was
-/// read, so filters that leave few lines still find the older ones.
-/// Blocking.
+/// Whether time `t` is in `span`.
+fn holds(span: Placed, t: i64) -> bool {
+    match span {
+        Placed::Before(until) => until.is_none_or(|u| t < u),
+        Placed::From(since) => t >= since,
+    }
+}
+
+/// [`Lines`] of caller `c` in `span` that `f` takes, `first` being the
+/// read of `span` already made. Reads again from a source's horizon
+/// ([`Seen::horizon`]) on, lines at or past it held back as rows may be
+/// missing there, until a page is full or all was read, so filters that
+/// leave few lines still find the further ones. Blocking.
 fn lines_of(
     app: &App,
     c: &Caller,
     first: &Seen,
-    before: Option<i64>,
+    span: Placed,
     f: &Facets,
     clock: &dyn Fn(i64) -> (String, String),
 ) -> Result<Lines> {
     let mut repos = BTreeSet::new();
     let mut whos = BTreeSet::new();
     let mut shown: Vec<Event> = Vec::new();
-    let mut more: Option<i64> = None;
-    let mut until = before;
+    let mut more: Option<Placed> = None;
+    let mut at = span;
     for round in 0..ROUNDS {
         let read;
         let r = match round {
             0 => first,
             _ => {
-                read = seen_until(app, c, until)?;
+                read = seen_of(app, c, at)?;
                 &read
             }
         };
         let mut all = events(r, clock);
-        all.retain(|e| until.is_none_or(|b| e.time < b));
-        // A read all of one second past a limit keeps what it has.
-        let stuck = r.horizon.is_some_and(|h| until == Some(h + 1));
-        if let Some(h) = r.horizon.filter(|_| !stuck) {
-            all.retain(|e| e.time > h);
-        }
+        all.retain(|e| holds(at, e.time));
+        // Lines past the horizon wait for the read from it. A read all
+        // of the horizon's second (a source has more of it than a read
+        // takes) keeps that second's lines alone and goes on past it.
+        more = r.horizon.map(|h| match at {
+            Placed::Before(u) if u == Some(h + 1) => {
+                all.retain(|e| e.time == h);
+                Placed::Before(Some(h))
+            }
+            Placed::Before(_) => {
+                all.retain(|e| e.time > h);
+                Placed::Before(Some(h + 1))
+            }
+            Placed::From(since) if since == h => {
+                all.retain(|e| e.time == h);
+                Placed::From(h + 1)
+            }
+            Placed::From(_) => {
+                all.retain(|e| e.time < h);
+                Placed::From(h)
+            }
+        });
         for e in &all {
             if !e.repo.is_empty() {
                 repos.insert(e.repo.clone());
@@ -590,18 +662,32 @@ fn lines_of(
             }
         }
         shown.extend(all.into_iter().filter(|e| f.takes(e)));
-        more = match r.horizon {
-            Some(h) if stuck => Some(h),
-            Some(h) => Some(h + 1),
-            None => None,
-        };
-        until = more;
-        if more.is_none() || shown.len() > SHOWN {
-            break;
+        match more {
+            Some(m) if shown.len() <= SHOWN => at = m,
+            _ => break,
         }
     }
-    let (shown, older) = page_cut(shown);
-    Ok((shown, older.or(more), repos, whos))
+    let (shown, next) = match (span, more) {
+        (Placed::Before(_), more) => {
+            let (shown, older) = page_cut(shown);
+            let more = more.and_then(|m| match m {
+                Placed::Before(t) => t,
+                Placed::From(_) => None,
+            });
+            (shown, older.or(more))
+        }
+        (Placed::From(_), more) => {
+            shown.sort_by_key(|e| e.time);
+            let (mut shown, newer) = page_cut_up(shown);
+            shown.reverse();
+            let more = more.and_then(|m| match m {
+                Placed::From(t) => Some(t),
+                Placed::Before(_) => None,
+            });
+            (shown, newer.or(more))
+        }
+    };
+    Ok((shown, next, repos, whos))
 }
 
 /// The Activity page.
@@ -622,10 +708,18 @@ async fn activity_page_of(
 ) -> Result<Response> {
     let admin = v.caller.is_admin();
     let f = Facets::of(&q, admin);
-    let before = q
-        .iter()
-        .find(|(k, _)| k == "before")
-        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
+    let time = |name: &str| {
+        q.iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+    };
+    // Older's `before` a time, Newer's `after` one (lane a, P12b): the
+    // lines from it on.
+    let span = match time("after") {
+        Some(t) => Placed::From(t),
+        None => Placed::Before(time("before")),
+    };
+    let top = span == Placed::Before(None);
     let c = v.caller.clone();
     let f2 = f.clone();
     let page = api::blocking(&app, move |app| {
@@ -642,12 +736,16 @@ async fn activity_page_of(
         let now = pkgpod_base::now();
         let (today, _) = local(now);
         let (yesterday, _) = local(now - 86400);
-        let seen = seen_until(app, &c, before)?;
+        let seen = seen_of(app, &c, span)?;
         let manages = seen.manages;
-        let (shown, older, mut repos, whos) = lines_of(app, &c, &seen, before, &f2, &local)?;
+        let (shown, next, mut repos, whos) = lines_of(app, &c, &seen, span, &f2, &local)?;
+        // Less than a page lies past Newer's time: the newest page.
+        if matches!(span, Placed::From(_)) && next.is_none() {
+            return Ok(None);
+        }
         let mut running = Vec::new();
         for (j, stop) in &seen.jobs {
-            if before.is_some() || !matches!(j.state.as_str(), "queued" | "running") {
+            if !top || !matches!(j.state.as_str(), "queued" | "running") {
                 continue;
             }
             if !f2.repo.is_empty() && j.repo != f2.repo {
@@ -672,7 +770,7 @@ async fn activity_page_of(
         running.reverse();
         let o = jobs::schedules::overview(app, &c)?;
         let mut coming: Vec<(i64, Vec<String>)> = Vec::new();
-        let soon = |at: i64| before.is_none() && at <= now + 86400;
+        let soon = |at: i64| top && at <= now + 86400;
         for p in o.planned.iter().filter(|p| soon(p.at)) {
             if !f2.repo.is_empty() && p.repo != f2.repo {
                 continue;
@@ -708,7 +806,6 @@ async fn activity_page_of(
                 ComingRow { t, text }
             })
             .collect();
-        let cut = older.is_some();
         let mut days: Vec<Day> = Vec::new();
         for e in shown {
             let (day, _) = local(e.time);
@@ -727,18 +824,17 @@ async fn activity_page_of(
                 }),
             }
         }
-        Ok((
+        Ok(Some((
             running,
             coming,
             o.paused,
             days,
-            (cut, older, manages),
+            (next, manages),
             repos,
             whos,
-        ))
+        )))
     })
     .await?;
-    let (running, coming, paused, days, (cut, older, manages), repos, whos) = page;
     let mut keep: Vec<(&str, &str)> = vec![("repo", &f.repo), ("who", &f.who)];
     if q.iter().any(|(k, _)| k == "what") {
         keep.extend(f.what.iter().map(|w| ("what", *w)));
@@ -747,14 +843,25 @@ async fn activity_page_of(
         q if q.is_empty() => "/activity".to_string(),
         q => format!("/activity?{q}"),
     };
-    let older = match older {
+    let Some(page) = page else {
+        return Ok(Redirect::to(&newest).into_response());
+    };
+    let (running, coming, paused, days, (next, manages), repos, whos) = page;
+    let at = |name: &str, t: Option<i64>| match t {
         Some(t) => {
             let t = t.to_string();
             let mut keep = keep.clone();
-            keep.push(("before", t.as_str()));
+            keep.push((name, t.as_str()));
             format!("/activity?{}", super::server_jobs::query_of(&keep))
         }
         None => String::new(),
+    };
+    // Older goes on before the oldest line shown, Newer after the
+    // newest: a page of Older's is newer than its time, one of Newer's
+    // older.
+    let (older, newer) = match span {
+        Placed::Before(t) => (at("before", next), at("after", t)),
+        Placed::From(t) => (at("before", Some(t)), at("after", next)),
     };
     let whats = WHATS
         .iter()
@@ -771,15 +878,15 @@ async fn activity_page_of(
         coming,
         paused,
         days,
-        cut,
         repos: repos.into_iter().collect(),
         whos: whos.into_iter().collect(),
         whats,
         repo: f.repo,
         who: f.who,
-        before,
+        top,
         newest,
         older,
+        newer,
         manages,
     }))
 }
@@ -849,7 +956,7 @@ mod tests {
             .unwrap();
         let clock = |t: i64| (String::new(), t.to_string());
         let lines = |c: &Caller| -> Vec<(String, &'static str, String)> {
-            events(&seen_until(&app, c, None).unwrap(), &clock)
+            events(&seen_of(&app, c, Placed::Before(None)).unwrap(), &clock)
                 .iter()
                 .map(|e| (line(e), e.what, e.tag.clone()))
                 .collect()
@@ -881,7 +988,7 @@ mod tests {
             .collect();
         assert_eq!(theirs, want);
         // Who may stop what runs: a writer of its repository.
-        let s = seen_until(&app, &dev, None).unwrap();
+        let s = seen_of(&app, &dev, Placed::Before(None)).unwrap();
         let running: Vec<_> = s
             .jobs
             .iter()
@@ -889,7 +996,7 @@ mod tests {
             .collect();
         assert_eq!(running.len(), 1);
         assert!(!running[0].1, "dev only reads hello");
-        let s = seen_until(&app, &admin, None).unwrap();
+        let s = seen_of(&app, &admin, Placed::Before(None)).unwrap();
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 4 && *stop));
         assert!(s.jobs.iter().any(|(j, stop)| j.id == 3 && !*stop));
         // Of two repositories they change, both, newest first.
@@ -926,7 +1033,7 @@ mod tests {
                 Ok::<_, rusqlite::Error>(())
             })
             .unwrap();
-        let ids: Vec<i64> = seen_until(&app, &dev, None)
+        let ids: Vec<i64> = seen_of(&app, &dev, Placed::Before(None))
             .unwrap()
             .jobs
             .iter()
@@ -976,8 +1083,8 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             let f = Facets::of(&q, true);
-            let first = seen_until(&app, &admin, before).unwrap();
-            lines_of(&app, &admin, &first, before, &f, &clock).unwrap()
+            let first = seen_of(&app, &admin, Placed::Before(before)).unwrap();
+            lines_of(&app, &admin, &first, Placed::Before(before), &f, &clock).unwrap()
         };
         // Uploads alone: found past the sign-ins, and nothing older.
         let (shown, older, _, whos) = page(&[("what", UPLOADS)], None);
@@ -1000,6 +1107,191 @@ mod tests {
         }
         let want: Vec<i64> = (0..n).rev().map(|t| 2000 + t).collect();
         assert_eq!(seen, want);
+    }
+
+    /// Lane a (P12b): jobs are read by where their lines go, so one made
+    /// before many newer jobs and ended among them is on its page; and
+    /// pages, Older after Older from the newest, then Newer after Newer
+    /// back from the oldest, hold every line once, newest first: a
+    /// server admin's, a reader's, and through a filter that leaves few
+    /// lines of a read.
+    #[test]
+    fn activity_pages_hold_every_line_once_both_ways() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        let dev = caller(app.auth.create_user("dev", "dev-password", false).unwrap());
+        app.auth.grant("acme", "user:dev", Role::Read).unwrap();
+        let n = 2 * JOB_ROWS as i64 + 100;
+        let logins = AUDIT_ROWS as i64 + 50;
+        let long = app
+            .db
+            .write(|tx| {
+                // A sync made first and ended among the newest.
+                tx.execute(
+                    "INSERT INTO jobs (repo, kind, state, actor, created, started, finished)
+                     VALUES (?1, 'sync', 'ok', 'ann', 5000, 5000, ?2)",
+                    params![acme.id, 10_000 + 10 * (n - 300) + 5],
+                )?;
+                let long = tx.last_insert_rowid();
+                let mut st = tx.prepare(
+                    "INSERT INTO jobs (repo, kind, state, actor, created, started, finished)
+                     VALUES (?1, 'sync', 'ok', 'ann', ?2, ?2, ?2)",
+                )?;
+                for i in 0..n {
+                    st.execute(params![acme.id, 10_000 + 10 * i])?;
+                }
+                // More sign-ins, between them, than a read takes.
+                for i in 0..logins {
+                    let k = crate::auth::audit_kind("login");
+                    let t = 10_000 + 10 * i + 3;
+                    crate::auth::audit::append(tx, t, "bob", "login", k, "bob", None, "console")?;
+                }
+                Ok::<_, rusqlite::Error>(long)
+            })
+            .unwrap();
+        let clock = |t: i64| (String::new(), t.to_string());
+        // The pages from `span` on of `c`'s Activity through `what`, each
+        // of its lines' times and names, newest first.
+        let walk = |c: &Caller, what: &[(&str, &str)], mut span: Placed| {
+            let q: Vec<(String, String)> = what
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let f = Facets::of(&q, c.is_admin());
+            let mut pages: Vec<(Placed, Vec<(i64, String)>)> = Vec::new();
+            loop {
+                let first = seen_of(&app, c, span).unwrap();
+                let (shown, next, _, _) = lines_of(&app, c, &first, span, &f, &clock).unwrap();
+                assert!(shown.len() <= SHOWN);
+                let lines = shown
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.time,
+                            e.job.map(|j| format!("job {j}")).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                pages.push((span, lines));
+                span = match (span, next) {
+                    (Placed::Before(_), Some(t)) => Placed::Before(Some(t)),
+                    (Placed::From(_), Some(t)) => Placed::From(t),
+                    (_, None) => return pages,
+                };
+            }
+        };
+        for (c, what, want) in [
+            (&admin, vec![], n as usize + 1),
+            (&admin, vec![("what", SIGNINS)], logins as usize),
+            (&dev, vec![], n as usize + 1),
+        ] {
+            let older = walk(c, &what, Placed::Before(None));
+            let lines: Vec<(i64, String)> = older.iter().flat_map(|(_, l)| l.clone()).collect();
+            assert!(older.len() > 2, "{what:?}");
+            assert_eq!(lines.len(), want, "{what:?}");
+            assert!(
+                lines.windows(2).all(|w| w[0].0 > w[1].0),
+                "{what:?}: each line once, newest first"
+            );
+            if what.is_empty() {
+                assert!(lines.iter().any(|(_, j)| *j == format!("job {long}")));
+            }
+            // Newer, from the oldest page's time back up to the newest.
+            let Some((Placed::Before(Some(t)), oldest)) = older.last().cloned() else {
+                panic!("{what:?}: no older page");
+            };
+            let newer = walk(c, &what, Placed::From(t));
+            assert!(newer.len() > 1, "{what:?}");
+            let back: Vec<(i64, String)> = newer
+                .iter()
+                .rev()
+                .flat_map(|(_, l)| l.clone())
+                .chain(oldest)
+                .collect();
+            assert_eq!(back, lines, "{what:?}");
+        }
+    }
+
+    /// Lane a (P12b): a second with more rows than a read takes is read
+    /// alone, and the lines of the other source just past it once (they
+    /// were read again, and shown twice).
+    #[test]
+    fn activity_reads_a_full_second_alone() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        app.db
+            .write(|tx| {
+                for t in 49_990..50_000 {
+                    tx.execute(
+                        "INSERT INTO jobs (repo, kind, state, actor, created, started, finished)
+                         VALUES (?1, 'sync', 'ok', 'ann', ?2, ?2, ?2)",
+                        params![acme.id, t],
+                    )?;
+                }
+                let k = crate::auth::audit_kind("login");
+                for _ in 0..AUDIT_ROWS + 50 {
+                    crate::auth::audit::append(tx, 50_000, "bob", "login", k, "bob", None, "")?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let clock = |t: i64| (String::new(), t.to_string());
+        let q = vec![("what".to_string(), SYNCS.to_string())];
+        let f = Facets::of(&q, true);
+        for span in [Placed::Before(None), Placed::From(0)] {
+            let first = seen_of(&app, &admin, span).unwrap();
+            let (shown, next, _, _) = lines_of(&app, &admin, &first, span, &f, &clock).unwrap();
+            let times: Vec<i64> = shown.iter().map(|e| e.time).collect();
+            let want: Vec<i64> = (49_990..50_000).rev().collect();
+            assert_eq!((times, next), (want, None), "{span:?}");
+        }
+    }
+
+    /// A row written after newer ones with an older time (a failed
+    /// login's, its first write refused) does not move the audit's
+    /// horizon below rows not read: Older through a filter that leaves
+    /// few lines finds every one.
+    #[test]
+    fn activity_reads_past_a_row_written_late() {
+        let (_d, app) = app();
+        let acme = repo(&app, "acme", Kind::Hosted, json!({}));
+        let admin = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+        let admin = caller(admin.unwrap());
+        app.db
+            .write(|tx| {
+                use crate::auth::audit::append;
+                for i in 0..1000 {
+                    let who = if i % 50 == 0 { "carol" } else { "ann" };
+                    let f = format!("{i}.txt");
+                    append(
+                        tx,
+                        10_000 + i,
+                        who,
+                        "upload",
+                        "repo",
+                        "acme",
+                        Some(acme.id),
+                        &f,
+                    )?;
+                }
+                let k = crate::auth::audit_kind("login failed");
+                append(tx, 10_500, "anonymous", "login failed", k, "bob", None, "")?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let clock = |t: i64| (String::new(), t.to_string());
+        let q = vec![("who".to_string(), "carol".to_string())];
+        let f = Facets::of(&q, true);
+        let span = Placed::Before(None);
+        let first = seen_of(&app, &admin, span).unwrap();
+        let (shown, next, _, _) = lines_of(&app, &admin, &first, span, &f, &clock).unwrap();
+        let times: Vec<i64> = shown.iter().map(|e| e.time).collect();
+        let want: Vec<i64> = (0..20).rev().map(|i| 10_000 + 50 * i).collect();
+        assert_eq!((times, next), (want, None));
     }
 
     /// The page's facets: none of What is all but sign-ins, which only
@@ -1163,7 +1455,10 @@ mod tests {
             (1, "host imported a dump of 1 repository"),
         ] {
             app.auth.audit("host", "admin import", "", &rep(n).counts());
-            let all = events(&seen_until(&app, &admin, None).unwrap(), &clock);
+            let all = events(
+                &seen_of(&app, &admin, Placed::Before(None)).unwrap(),
+                &clock,
+            );
             let e = all.iter().find(|e| e.more == rep(n).counts()).unwrap();
             assert_eq!(
                 (line(e).as_str(), e.what, e.tag.as_str()),
@@ -1215,7 +1510,7 @@ mod tests {
         );
         let clock = |t: i64| (String::new(), t.to_string());
         let shown = |c: &Caller| -> Vec<(String, String)> {
-            events(&seen_until(&app, c, None).unwrap(), &clock)
+            events(&seen_of(&app, c, Placed::Before(None)).unwrap(), &clock)
                 .iter()
                 .map(|e| (line(e), e.more.clone()))
                 .collect()

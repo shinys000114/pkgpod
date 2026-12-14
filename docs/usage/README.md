@@ -2001,7 +2001,9 @@ a repository's admins have its Audit log ([The audit
 log](#the-audit-log)).
 It filters by repository, by what (uploads and removals, syncs and
 jobs, settings and rights, sign-ins) and by who, in the address; Older
-goes back 200 lines at a time (`before=`, a time), ← Newest to now.
+goes back 200 lines at a time (`before=`, a time), Newer forward again
+(`after=`, a time; the newest page once less than a page is left),
+← Newest to now. A job's line is at when it ended.
 People (`/people`; `/teams` and `/admin/people` lead there) lists
 people, teams and tokens with what each the viewer may open can do and,
 for server admins, when each last signed in or was used; a name opens

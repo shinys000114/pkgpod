@@ -16,7 +16,7 @@
   </form>
   <div class="act-main">
     <div id="act-result"></div>
-    {% if before.is_none() %}
+    {% if top %}
     <div class="feed" id="act-running">
       <h3>Running now</h3>
       {% for j in running %}<div class="rowx"><span class="t">{{ j.t }}</span><span><span class="state run">{% if !j.repo.is_empty() %}<a href="/r/{{ j.repo }}">{{ j.repo }}</a> {% endif %}{{ j.kind }}{% if j.queued %}, waiting for its turn{% endif %}</span> <span class="kind">{{ j.so_far }} so far{% if !j.at.is_empty() %}, {{ j.at }}{% endif %}</span></span><span class="nowrap"><a href="/jobs/{{ j.id }}">Log</a>{% if j.can_stop %} · <button class="link" type="button" hx-post="/c/jobs/{{ j.id }}/cancel" hx-target="#act-result" hx-confirm="Stop this {{ j.kind }}?">Stop</button>{% endif %}</span></div>
@@ -35,7 +35,7 @@
         <div class="more-in">{% if e.more.is_empty() %}Nothing more is kept.{% else %}{{ e.more }}{% endif %}{% if let Some(id) = e.job %} <a href="/jobs/{{ id }}">Log</a>{% endif %}</div></details>{% endfor %}
     </div>
     {% else %}<div class="feed"><h3>What happened</h3><p class="none">Nothing{% if !repo.is_empty() || !who.is_empty() %} of this{% endif %} yet.</p></div>{% endfor %}
-    {% if cut || before.is_some() %}<div class="pager"><span class="grow"></span>{% if before.is_some() %}<a class="btn small" href="{{ newest }}">← Newest</a>{% endif %}{% if cut %}<a class="btn small" rel="next" href="{{ older }}">Older →</a>{% endif %}</div>{% endif %}
+    {% if !older.is_empty() || !top %}<div class="pager"><span class="grow"></span>{% if !top %}<a class="btn small" href="{{ newest }}">← Newest</a>{% endif %}{% if !newer.is_empty() %}<a class="btn small" rel="prev" href="{{ newer }}">← Newer</a>{% endif %}{% if !older.is_empty() %}<a class="btn small" rel="next" href="{{ older }}">Older →</a>{% endif %}</div>{% endif %}
   </div>
 </div>
 {% endblock %}

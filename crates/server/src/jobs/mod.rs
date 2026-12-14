@@ -146,6 +146,12 @@ pub(crate) fn whole_of(app: &App, c: &Caller, r: Option<&RepoInfo>, kind: &str) 
 }
 
 impl Job {
+    /// Lane a (P12b): where Activity places this job's line: when it
+    /// ended, else when it began, else when it was made ([`PLACED`]).
+    pub(crate) fn placed(&self) -> i64 {
+        self.finished.or(self.started).unwrap_or(self.created)
+    }
+
     /// [`Job::shown_to`] of a job of repository `r`, or of the server's
     /// own (None): that one as it is, to the server admins who alone
     /// are shown it.
@@ -180,6 +186,8 @@ const COLS: &str = "j.id, ifnull(r.name, ''), j.kind, j.state, j.actor, j.create
 /// Jobs with their repositories, which they go with (a repository's
 /// delete takes its jobs); the server's own have none.
 const FROM: &str = "jobs j LEFT JOIN repos r ON r.id = j.repo";
+/// [`Job::placed`] in SQL.
+const PLACED: &str = "COALESCE(j.finished, j.started, j.created)";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let report: Option<String> = r.get(9)?;
@@ -247,13 +255,25 @@ pub struct Filter {
     /// Only jobs older than this one (the next page).
     #[serde(default)]
     pub before: Option<i64>,
-    /// Lane l (P12a): only jobs made before this time (Unix seconds):
-    /// Activity's older lines.
+    /// Lane a (P12b): Activity's read, by where it places each job
+    /// ([`Job::placed`]), not by id: so a job made long before it ended
+    /// is read with those that ended about then.
     #[serde(skip)]
-    pub until: Option<i64>,
+    pub placed: Option<Placed>,
 }
 
-/// Jobs as the filter says, newest first.
+/// Lane a (P12b): which jobs Activity reads, by where it places them
+/// ([`Job::placed`], Unix seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placed {
+    /// Before this time (none: up to now), the newest first: Older.
+    Before(Option<i64>),
+    /// From this time on, the oldest first: Newer.
+    From(i64),
+}
+
+/// Jobs as the filter says, newest first (by id; of Activity's read, by
+/// where it places them, and from a time on the oldest first).
 pub fn find(db: &Db, f: &Filter, limit: usize) -> Result<Vec<Job>> {
     let (q, p) = find_query(f, limit);
     Ok(db.read(|c| {
@@ -303,16 +323,36 @@ fn find_query(f: &Filter, limit: usize) -> (String, Vec<rusqlite::types::Value>)
         conds.push("j.id < ?");
         p.push(b.into());
     }
-    if let Some(t) = f.until {
-        conds.push("j.created < ?");
-        p.push(t.into());
-    }
+    let order = match f.placed {
+        Some(Placed::Before(t)) => {
+            if let Some(t) = t {
+                conds.push("COALESCE(j.finished, j.started, j.created) < ?");
+                p.push(t.into());
+            }
+            "DESC"
+        }
+        Some(Placed::From(t)) => {
+            conds.push("COALESCE(j.finished, j.started, j.created) >= ?");
+            p.push(t.into());
+            "ASC"
+        }
+        None => "DESC",
+    };
     p.push((limit as i64).into());
-    let q = format!(
-        "SELECT {COLS} FROM {FROM}{}{} ORDER BY j.id DESC LIMIT ?",
-        if conds.is_empty() { "" } else { " WHERE " },
-        conds.join(" AND ")
-    );
+    let wher = match conds.is_empty() {
+        true => String::new(),
+        false => format!(" WHERE {}", conds.join(" AND ")),
+    };
+    let q = match f.placed {
+        None => format!("SELECT {COLS} FROM {FROM}{wher} ORDER BY j.id DESC LIMIT ?"),
+        // No index has that order: the ids first, read from the columns
+        // before the report, then those rows whole.
+        Some(_) => format!(
+            "SELECT {COLS} FROM {FROM} WHERE j.id IN \
+             (SELECT j.id FROM {FROM}{wher} ORDER BY {PLACED} {order}, j.id {order} LIMIT ?) \
+             ORDER BY {PLACED} {order}, j.id {order}"
+        ),
+    };
     (q, p)
 }
 

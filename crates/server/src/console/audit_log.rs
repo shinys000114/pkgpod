@@ -951,5 +951,37 @@ mod tests {
                 && !page.contains("Running now"),
             "{page}"
         );
+        // Lane a (P12b): Newer goes back a page by time; less than a
+        // page past it is the newest page.
+        let link = |page: &str, rel: &str| {
+            page.split(&format!("rel=\"{rel}\" href=\""))
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .map(|l| l.replace("&#38;", "&"))
+        };
+        let back = now - 10_000 + 50;
+        assert_eq!(link(&page, "prev"), Some(format!("/activity?after={back}")));
+        let (st, _) = got(&app, &sid, &format!("/activity?after={back}")).await;
+        assert_eq!(st, 303);
+        let from = now - 10_000 + 10;
+        let (st, page) = got(&app, &sid, &format!("/activity?after={from}")).await;
+        assert_eq!(st, 200);
+        assert!(
+            page.contains("hello 1.0.209")
+                && page.contains("hello 1.0.10<")
+                && !page.contains("hello 1.0.210")
+                && !page.contains("hello 1.0.9<")
+                && page.contains("href=\"/activity\">← Newest</a>")
+                && !page.contains("Running now"),
+            "{page}"
+        );
+        assert_eq!(
+            link(&page, "prev"),
+            Some(format!("/activity?after={}", from + 200))
+        );
+        assert_eq!(
+            link(&page, "next"),
+            Some(format!("/activity?before={from}"))
+        );
     }
 }
