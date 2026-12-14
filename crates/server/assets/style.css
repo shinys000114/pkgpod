@@ -1815,3 +1815,48 @@ progress.usebar.bad { accent-color: var(--bad); }
 .trust { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
 .trust-part .switch { margin-top: 8px; }
 .trust-part .switch .kind { display: block; }
+/* The server settings the Server tabs add (server_more.html). */
+.more-part h3.sub { font-size: 15px; margin: 20px 0 6px; }
+.more-part h3.sub .kind { font-weight: 400; }
+.more-part .help { color: var(--muted); font-size: 13.5px; margin: 6px 0 0; }
+.more-part .notice { margin: 8px 0 0; }
+.more-part .table { margin-top: 8px; }
+ul.items { list-style: none; margin: 6px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--paper); }
+ul.items li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 7px 10px; border-top: 1px solid var(--line); }
+ul.items li:first-child { border-top: 0; }
+ul.items li .kind { flex: 1; }
+.additem { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.additem .in { flex: 1; min-width: 180px; }
+.additem .in.num, .additem .in.st { flex: none; width: 110px; min-width: 0; }
+.additem .kind { align-self: center; }
+/* What setting the server up leaves (checklist.html). */
+.setup { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r2); padding: 16px 20px; margin: 0 0 22px; }
+.setup > header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.setup h2 { margin: 0; font-size: 16px; }
+.setup > header .kind { font-size: 14px; }
+.setup > header .x { margin-left: auto; }
+.checklist { list-style: none; margin: 10px 0 0; padding: 0; }
+.checklist li { display: grid; grid-template-columns: 24px 1fr auto; gap: 4px 10px; align-items: baseline; padding: 8px 0; border-top: 1px solid var(--line); }
+.checklist li:first-child { border-top: 0; }
+.checklist .mk { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; align-self: start; margin-top: 1px; }
+.checklist .done .mk { background: var(--ok-bg); color: var(--ok); }
+.checklist .todo .mk { background: var(--warn-bg); color: var(--warn); }
+.checklist .done b { font-weight: 500; color: var(--muted); }
+.checklist .sub { font-size: 13.5px; color: var(--muted); word-break: break-word; }
+/* An empty hosted repository's steps; an empty proxy; a proxy's
+   package not fetched yet (repo_start.html, proxy_empty.html,
+   proxy_miss.html). */
+.start { background: var(--paper); border: 1px solid var(--accent-line); border-radius: var(--r2); padding: 16px 20px; margin: 14px 0 6px; }
+.start > header { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.start > header h2 { margin: 0; font-size: 16px; }
+.start > header span { color: var(--muted); font-size: 13.5px; }
+.start .steps > li { padding: 0 0 14px 36px; }
+.start .steps b { display: block; margin-bottom: 2px; }
+.start .steps p { margin: 0 0 4px; color: var(--muted); font-size: 14px; }
+.start .dropzone { display: block; padding: 16px 12px; margin: 10px 0 6px; }
+.empty-box { background: var(--paper); border: 1px dashed var(--line-strong); border-radius: var(--r2); padding: 22px 20px; margin: 12px 0; text-align: center; color: var(--muted); }
+.empty-box b { color: var(--ink); display: block; font-size: 16px; margin-bottom: 4px; }
+.empty-box .cmd { text-align: left; max-width: 640px; margin: 12px auto 0; }
+.empty-box p { margin: 14px 0 6px; }
+.empty-box .notice { text-align: left; max-width: 640px; margin: 10px auto 0; }
+.empty-box.miss { margin-top: 18px; }

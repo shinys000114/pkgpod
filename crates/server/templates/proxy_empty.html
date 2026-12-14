@@ -1,0 +1,8 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): an empty proxy's Cache tab (ProxyEmpty): how a client
+   fills it. #}
+<div class="empty-box">
+  <b>Nothing cached yet: ask for a package through it once.</b>
+  Whatever a client fetches through {{ repo }} is kept here, and served from here next time.
+  {% if !line.is_empty() %}<div class="cmd"><span class="copy-src">{{ line }}</span><button class="copy" type="button">Copy</button></div>{% endif %}
+</div>

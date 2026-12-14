@@ -7,6 +7,7 @@
     <input class="filter" type="search" id="cache-q" name="q" value="{{ q }}" placeholder="Filter {% if files %}files{% else %}packages{% endif %}" aria-label="Filter {% if files %}files{% else %}packages{% endif %}" autocomplete="off" spellcheck="false" hx-get="/r/{{ repo }}/cache" hx-include="#cache-per" hx-target="#cache" hx-swap="outerHTML" hx-trigger="input changed delay:300ms, search">
   </form>
   {% if !note.is_empty() %}<div class="notice {% if bad %}bad{% else %}ok{% endif %}" role="status"><p>{% if bad %}<span class="error">{{ note }}</span>{% else %}{{ note }}{% endif %}</p></div>{% endif %}
+  {% if pkgs.is_empty() && q.is_empty() %}<div hx-get="/r/{{ repo }}/empty" hx-trigger="load" hx-swap="outerHTML"></div>{% endif %}{# Lane p (P12a): how a client fills it. #}
   {% if pkgs.is_empty() %}<p class="empty-hint">Nothing kept{% if !q.is_empty() %} by that name{% endif %} yet: clients fetch through it{% if can_write && !example.is_empty() %}, or fetch paths now below{% endif %}.</p>{% else %}
   {% include "pager_top.html" %}
   <form id="cache-pick">

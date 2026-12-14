@@ -1,0 +1,13 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): what setting the server up leaves (ChecklistPart), on
+   the home page (with Hide) or under Server › Health. #}
+<section class="setup" id="setup" aria-labelledby="setup-h">
+  <header>
+    <h2 id="setup-h">Finish setting up this server</h2>
+    <span class="kind">{{ done }} of {{ items.len() }} done</span>
+    {% if home %}<button class="btn small x" type="button" hx-post="/c/checklist/hide" hx-target="#setup" hx-swap="outerHTML">Hide</button>{% endif %}
+  </header>
+  <ul class="checklist">{% for i in items %}
+    <li class="{% if i.done %}done{% else %}todo{% endif %}"><span class="mk" aria-hidden="true">{% if i.done %}✓{% else %}✗{% endif %}</span><div><b>{{ i.title }}</b> <span class="sub">{{ i.sub }}</span></div>{% if !i.delete.is_empty() %}<button class="btn small" type="button" hx-post="/c/checklist/admin-file/delete" hx-vals='{"at": "{% if home %}home{% else %}health{% endif %}"}' hx-target="#setup" hx-swap="outerHTML" hx-confirm="Delete {{ i.delete }}? Keep the password it holds elsewhere first: the server keeps no other copy of it.">Delete it</button>{% else if !i.href.is_empty() %}<a href="{{ i.href }}">{{ i.action }}</a>{% else %}<span></span>{% endif %}</li>{% endfor %}
+  </ul>
+</section>

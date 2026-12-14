@@ -147,6 +147,8 @@ pub const API: &[(&str, &str, Class)] = &[
     ("GET", "/api/v1/blobs/{sha256}", Read),
     ("POST", "/api/v1/keys/{name}/rotate", Change),
     ("DELETE", "/api/v1/keys/{name}/rotate", Change),
+    // Lane p (P12a): a rotation ended now.
+    ("POST", "/api/v1/keys/{name}/rotate/end", Change),
     ("POST", "/api/v1/repos/{repo}/hotfix", Change),
     ("GET", "/api/v1/repos/{repo}/lineage", Read),
     ("GET", "/api/v1/repos/{repo}/export", Read),
@@ -391,6 +393,21 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/r/{repo}/members", Change),
     ("/c/r/{repo}/leave", Change),
     ("/c/r/{repo}/trust", Change),
+    // Lane p (P12a): the server settings the Server tabs add, a key's
+    // rotation started or ended now; the setup list hidden, the first
+    // admin's password file deleted; an empty repository's token; a
+    // proxy's package fetched now.
+    ("/c/server/allow", Change),
+    ("/c/server/proxy", Change),
+    ("/c/server/disk", Change),
+    ("/c/server/cache", Change),
+    ("/c/server/requests", Change),
+    ("/c/keys/rotate", Change),
+    ("/c/keys/{name}/rotate/end", Change),
+    ("/c/checklist/hide", Change),
+    ("/c/checklist/admin-file/delete", Destroy),
+    ("/c/r/{repo}/start-token", Change),
+    ("/c/r/{repo}/fetch", Change),
 ];
 
 /// What makes a repository's settings destroy.

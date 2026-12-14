@@ -2033,9 +2033,18 @@ token, there, makes one of yours and shows it once. Server admins also
 have Server, its sections down the side,
 each at its own address: Health (`/admin/server`), Addresses (the
 console's address, serving listeners, each host's `mirrors.json`,
-host pages), Signing keys (with a running rotation, and Cancel
-rotation), Storage (storages, disk use by repository, upkeep, download
-statistics), Sign-in (who is asked a second step, the services people
+host pages, the requests the serving addresses take at once,
+`max_requests`), Signing keys (with a running rotation, and Cancel
+rotation; Keys being rotated, each with End now… and Stop…, and
+Rotate a key…), Storage (storages, disk use by repository, upkeep,
+download statistics; when a disk is warned of and when it takes no new
+bytes, `disk_warn_percent` and `disk_refuse_percent`, the days a scrub
+reads every file over, `scrub_days`, a new hosted repository's quota,
+`quota_default_mib`, and each storage's read cache, `storage_cache`,
+added or taken off), Outbound (where the server's own fetches may go:
+`upstream_allow`, each item said in words, a host name, every name
+under one, a network with how many addresses, refused in the server's
+own words, and `egress_proxy`), Sign-in (who is asked a second step, the services people
 sign in with and their group rules, device login, unused tokens, the
 reverse proxies: [Sign-in](../operations.md#sign-in)), Webhooks and
 publishing (trusted publishing, webhooks),
@@ -2068,6 +2077,31 @@ reads every stored file, as a job) and the last backup: Make a backup
 writes one, as a job, into a new directory, named by its time, of the
 backup directory set there (`backup_dir`); none set, it is not offered
 and `pkgpod admin backup DIR` makes one from a terminal.
+
+Server admins' home starts with Finish setting up this server while
+something is left of it: the public address (`console_url`), a
+default signing key, a backup directory (`backup_dir`), two-step
+sign-in for every server admin (or `two_factor` asking it of them),
+and the first admin's password file gone (Delete it deletes only the
+file the first start wrote, asked first, audited as `admin password
+file delete`); each says what is done and links where the rest is
+done. Hide keeps it off home until what is left changes; Health lists
+it while anything is. It is loaded after the page, so home is as
+quick as before.
+
+An empty hosted repository shows who may upload to it Get <name> going
+above its tabs, gone once it holds a package: Connect a machine (the
+setup.sh line where the format has one, else How to install's first
+lines), Make a token (one that may upload there alone, for 90 days,
+made as How to install's token form makes one and shown once, in
+place) and Upload (the command, and files dropped or chosen). An empty
+proxy's Cache tab says Nothing cached yet, with the format's command
+that asks for a package through it. A proxy's package nobody has asked
+for yet (`/r/<proxy>/p/<name>`) says so instead of an error: its
+writers have Fetch from upstream now (the API's cache prefetch of the
+name's document, said in a toast: fetched, the page then showing it,
+or the upstream has none either), its readers the command that asks
+for it once; the upstream's host only to who may see it.
 
 A package's page (`/r/<repository>/p/<name>`, from its name in
 Packages or Search; `?v=<version>` for another version, also picked

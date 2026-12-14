@@ -950,6 +950,11 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.ok("post", "/api/v1/keys/main/rotate", Some(to), 200);
     assert_eq!(v["rotation"]["to"], "again", "{v}");
     a.ok("delete", "/api/v1/keys/main/rotate", None, 204);
+    // Lane p (P12a): one ended now, the next key in its place.
+    let to = json!({"to": "main", "days": 7});
+    a.ok("post", "/api/v1/keys/again/rotate", Some(to), 200);
+    let v = a.ok("post", "/api/v1/keys/again/rotate/end", None, 200);
+    assert_eq!(v["name"], "main", "{v}");
     a.ok("delete", "/api/v1/keys/again", None, 204);
     assert_eq!(a.get("/api/v1/storages")[0]["name"], "main");
     let extra = s.dir.path().join("extra-storage");

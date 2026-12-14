@@ -705,6 +705,29 @@ fn console_changes_need_their_rights() {
             .form("op=add name=fl2 at=last expect=lm"),
         ch(RepoAdmin, "/c/r/:repo=lm/leave", "Left lg").form("group=lg expect=lm,fl2"),
         ch(ServerAdmin, "/c/r/:repo=px/trust", "trust-part").form("trust=on"),
+        // The server settings the Server tabs add, a rotation started
+        // and ended now, by server admins; the setup list hidden, the
+        // first admin's password file deleted, by them; a token made
+        // from an empty repository's steps and a proxy's package
+        // fetched now, by writers.
+        ch(ServerAdmin, "/c/server/allow", "<code>mirror.lan</code>")
+            .form("op=add item=mirror.lan"),
+        ch(ServerAdmin, "/c/server/proxy", "Through a proxy").form("egress_proxy="),
+        ch(ServerAdmin, "/c/server/disk", "Checking files")
+            .form("disk_warn_percent=0 disk_refuse_percent=0 scrub_days=30 quota_default_mib=0"),
+        ch(ServerAdmin, "/c/server/cache", "Read cache").form("op=remove item=none"),
+        ch(ServerAdmin, "/c/server/requests", "value=\"300\"").form("max_requests=300"),
+        ch(ServerAdmin, "/c/keys/rotate", "").form("name=k1 to=r1 days=30"),
+        ch(ServerAdmin, "/c/keys/:name=k1/rotate/end", ""),
+        ch(ServerAdmin, "/c/checklist/hide", ""),
+        ch(
+            ServerAdmin,
+            "/c/checklist/admin-file/delete",
+            "Finish setting up",
+        )
+        .form("at=health"),
+        ch(Write, "/c/r/:repo=fl/start-token", "Shown once."),
+        ch(Write, "/c/r/:repo=px/fetch", "Not fetched").form("name=hello"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a

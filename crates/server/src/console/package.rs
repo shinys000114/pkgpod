@@ -333,7 +333,7 @@ fn description(d: &str) -> (String, String) {
 
 /// What an install line says, with this package's name for the
 /// placeholders of a format's usage.
-fn with_name(text: &str, name: &str) -> String {
+pub(crate) fn with_name(text: &str, name: &str) -> String {
     let mut t = text.to_string();
     for ph in [
         "<package>",
@@ -362,6 +362,13 @@ fn this_version(format: &str, name: &str, version: &str) -> Option<String> {
     })
 }
 
+/// What a package's address shows: its page (a proxy's in `Err`), or,
+/// lane p (P12a), a proxy's package nobody has asked for yet.
+enum Shown {
+    Page(Box<std::result::Result<PackagePage, ProxyPackagePage>>),
+    Miss(Box<super::proxy_miss::ProxyMiss>),
+}
+
 pub(crate) async fn package_page(
     State(app): St,
     AnonOk(v): AnonOk,
@@ -372,16 +379,28 @@ pub(crate) async fn package_page(
     let s = super::brand::og_package(v.shell("repos").await, &v, &app, &headers, &repo, &name);
     let host = host_of(&headers);
     let (app2, caller, repo2) = (app.clone(), v.caller.clone(), repo.clone());
+    let s2 = s.clone();
     let res = pkgpod_proto::client::spawn_blocking(move || {
         let r = app2.repo_for(&caller, &repo2, Role::Read)?;
         if r.kind == Kind::Proxy {
-            return proxy_package_of(&app2, &caller, &r, &name).map(Err);
+            // Lane p (P12a): one nobody has asked for yet, said so.
+            return match proxy_package_of(&app2, &caller, &r, &name) {
+                Err(Error::NotFound(_)) => Ok(Shown::Miss(Box::new(super::proxy_miss::miss_of(
+                    &app2, s2, &caller, &r, &name, &host,
+                )))),
+                p => p.map(|p| Shown::Page(Box::new(Err(p)))),
+            };
         }
-        package_of(&app2, &caller, &repo2, &name, &q.v, &host).map(Ok)
+        package_of(&app2, &caller, &repo2, &name, &q.v, &host).map(|p| Shown::Page(Box::new(Ok(p))))
     })
     .await
     .map_err(|_| Error::Invalid(panicked()))
     .and_then(|x| x);
+    let res = match res {
+        Ok(Shown::Miss(m)) => return render(&*m),
+        Ok(Shown::Page(p)) => Ok(*p),
+        Err(e) => Err(e),
+    };
     // Why the version shown (a proxy's: each) is not served: the
     // explain API's answer.
     match res {

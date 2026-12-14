@@ -1,0 +1,26 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): an empty hosted repository's three steps (StartPart),
+   to who may upload to it; gone once it holds a package. #}
+<section class="start" aria-labelledby="start-h">
+  <header><h2 id="start-h">Get {{ repo }} going</h2><span>This goes away once it holds a package.</span></header>
+  <ol class="steps">
+    <li><b>Connect a machine</b>
+      {% if script %}<p>On a machine that installs from {{ repo }}: it adds the signing key and the address for its package manager.</p>{% else %}<p>On a machine that installs from {{ repo }}:</p>{% endif %}
+      {% for c in connect %}{% if !c.label.is_empty() %}<p class="kind">{{ c.label }}</p>{% endif %}<div class="cmd"><span class="copy-src">{{ c.text }}</span><button class="copy" type="button">Copy</button></div>{% endfor %}
+      <p><button class="link" type="button" data-drawer="d-install">{% if script %}Read the script first{% else %}Every way, in How to install{% endif %}</button></p>
+    </li>
+    <li><b>Make a token</b>
+      <p>For uploads from a terminal or CI. It may upload to {{ repo }} and nothing else.</p>
+      <div id="start-token"><button class="btn small" type="button" hx-post="/c/r/{{ repo }}/start-token" hx-target="#start-token">Make a token for {{ repo }}</button></div>
+    </li>
+    <li><b>Upload</b>
+      <p>From the terminal:</p>
+      <div class="cmd"><span class="copy-src">{{ upload }}</span><button class="copy" type="button">Copy</button></div>
+      {% if drop %}<form class="upload-form start-drop" hx-post="/c/r/{{ repo }}/upload" hx-encoding="multipart/form-data" hx-target="#start-up">
+        <label class="dropzone"><b>Drop {{ drop_what }} here</b><span class="kind">or choose them:</span> <input type="file" name="file" multiple required><ul class="drop-list"></ul></label>
+        <p><button class="btn small" type="submit">Upload</button><progress class="upload-progress" max="100" value="0" hidden></progress><span class="kind upload-pct"></span></p>
+        <div id="start-up"></div>
+      </form>{% endif %}
+    </li>
+  </ol>
+</section>

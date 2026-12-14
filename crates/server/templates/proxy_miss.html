@@ -1,0 +1,24 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): a proxy's package nobody has asked for yet (ProxyMiss):
+   its writers fetch it now, its readers ask for it through a client. #}
+{% extends "base.html" %}
+{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
+{% block main %}
+<div class="head">
+  <div>
+    <h1>{{ name }} <span class="fmt fmt-{{ format }}">{{ format_title }}</span></h1>
+    <p class="meta">{{ meta }}</p>
+  </div>
+</div>
+<div class="empty-box miss">
+  <b>Not in the cache yet</b>
+  Nobody has fetched {{ name }} through {{ repo }}, so nothing of it is kept here. {{ repo }} fetches it from its upstream the first time a client asks for it.
+  {% if can_fetch %}<form hx-post="/c/r/{{ repo }}/fetch" hx-target="#miss-said"><input type="hidden" name="name" value="{{ name }}"><p><button class="btn primary" type="submit">Fetch from upstream now</button></p></form>
+  <span class="kind">Lists its versions and keeps what a client would; versions younger than a cooldown stay held back.</span>
+  <div id="miss-said"></div>
+  {% else if !line.is_empty() %}<p>Ask for it through your client once:</p>
+  <div class="cmd"><span class="copy-src">{{ line }}</span><button class="copy" type="button">Copy</button></div>{% endif %}
+</div>
+<p class="empty-hint">Looking for it elsewhere? <a href="/search?q={{ name|urlencode }}">Search every repository</a></p>
+{% endblock %}

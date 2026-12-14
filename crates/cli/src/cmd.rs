@@ -841,14 +841,17 @@ pub enum KeyCmd {
     Rotate {
         name: String,
         /// The key that signs in its place at the end.
-        #[arg(long, required_unless_present = "cancel")]
+        #[arg(long, required_unless_present_any = ["cancel", "end"])]
         to: Option<String>,
         /// The days both sign.
         #[arg(long, default_value_t = 30)]
         days: i64,
         /// Take the rotation back: the key signs alone again.
-        #[arg(long, conflicts_with = "to")]
+        #[arg(long, conflicts_with_all = ["to", "end"])]
         cancel: bool,
+        /// End the rotation now: the next key signs alone in its place.
+        #[arg(long, conflicts_with = "to")]
+        end: bool,
     },
 }
 
@@ -3317,9 +3320,15 @@ pub fn run(
                 to,
                 days,
                 cancel,
+                end,
             } => {
                 let at = format!("/api/v1/keys/{}/rotate", enc(&name));
-                if cancel {
+                if end {
+                    let v = c.post(&format!("{at}/end"), &Value::Null)?;
+                    x.print(&v, |v| {
+                        println!("key {} signs alone in the place of {name}", s(&v["name"]))
+                    });
+                } else if cancel {
                     let r = c.send(Method::DELETE, &at, &Value::Null)?;
                     let text = format!("key {name} signs alone again");
                     x.done(&r, json!({"key": name, "rotation": "cancelled"}), &text);

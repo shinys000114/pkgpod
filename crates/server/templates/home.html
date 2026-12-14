@@ -7,6 +7,7 @@
 {% block title %}Repositories · {{ s.brand.name }}{% endblock %}
 {% block main %}
 {% let mine = s.strip() %}
+{% if s.admin %}<div hx-get="/admin/checklist" hx-trigger="load" hx-swap="outerHTML"></div>{% endif %}{# Lane p (P12a): what setting the server up leaves. #}
 {% if !mine.is_empty() %}
 <section class="attention" id="attention" aria-labelledby="attention-h">
   <h2 id="attention-h">Needs you · {{ mine.len() }}</h2>

@@ -71,11 +71,14 @@ pkgpod key generate next "Team packages <packages@example.invalid>"
 pkgpod key rotate main --to next --days 30   # --days: 1 to 365, 30 when not given
 pkgpod key list                              # main: rotating to next until <date>
 pkgpod key rotate main --cancel              # taken back: main signs alone again
+pkgpod key rotate main --end                 # ended now: next signs alone
 ```
 
 In the console, Server, Signing keys shows a running rotation on the
 old key (the next key, the end, what each signs meanwhile) with Cancel
-rotation, and marks the next key with whose place it takes and when.
+rotation, and marks the next key with whose place it takes and when;
+Keys being rotated lists each with End now… and Stop…, and Rotate a
+key… starts one.
 
 For those days every deb repository main signs (by its `key` setting, or
 as the default) is published again with its Release files signed by both

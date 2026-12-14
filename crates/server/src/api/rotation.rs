@@ -2,7 +2,8 @@
 
 //! Rotating a signing key (server admins): `POST
 //! /api/v1/keys/<name>/rotate` starts it ([`crate::auth::keys::Keys::rotate`]),
-//! `DELETE` takes it back. Either way what the key signs is published
+//! `DELETE` takes it back, `POST .../rotate/end` ends it now, as its end
+//! would (lane p, P12a). Either way what the key signs is published
 //! again soon ([`crate::jobs::republish::soon`]).
 
 use axum::Json;
@@ -61,4 +62,29 @@ pub(crate) async fn key_rotate_cancel(
     .await?;
     crate::jobs::republish::soon(&app);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/keys/<name>/rotate/end`: the rotation of key `name`
+/// ended now, as the hourly check ends it once over: the next key in
+/// its place (the default where it was, the key of the repositories
+/// that named it), signing alone. Answers the next key.
+pub(crate) async fn key_rotate_end(
+    State(app): St,
+    Who(c): Who,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    app.require_admin(&c)?;
+    let k = blocking(&app, move |app| {
+        let r = app
+            .keys
+            .rotations()?
+            .into_iter()
+            .find(|r| r.from == name)
+            .ok_or_else(|| crate::Error::NotFound(format!("key {name} is not being rotated")))?;
+        crate::jobs::republish::end_rotation(app, &r, c.name())?;
+        Ok(Json(json!(app.keys.get(&r.to)?)))
+    })
+    .await?;
+    crate::jobs::republish::soon(&app);
+    Ok(k)
 }

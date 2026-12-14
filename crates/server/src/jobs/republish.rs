@@ -194,13 +194,17 @@ pub(crate) fn end_rotations(app: &App) {
         }
     };
     for r in rotations.into_iter().filter(|r| ended(r.ends, now())) {
-        if let Err(e) = end_rotation(app, &r) {
+        if let Err(e) = end_rotation(app, &r, "server") {
             tracing::warn!("key {}: the end of its rotation to {}: {e}", r.from, r.to);
         }
     }
 }
 
-fn end_rotation(app: &App, r: &Rotation) -> Result<()> {
+/// Ends rotation `r` now, as its end does: the next key in its place
+/// as the default and as the key of the repositories that named it,
+/// audited under `actor` (`server` at its end). Lane p (P12a): a
+/// server admin's End now too ([`crate::api::rotation`]).
+pub(crate) fn end_rotation(app: &App, r: &Rotation, actor: &str) -> Result<()> {
     let mut moved = Vec::new();
     for repo in app.engine.repos()? {
         let names = repo.settings.get("key").and_then(Value::as_str);
@@ -222,8 +226,7 @@ fn end_rotation(app: &App, r: &Rotation) -> Result<()> {
     if !moved.is_empty() {
         detail.push_str(&format!("; the key of {}", moved.join(" ")));
     }
-    app.auth
-        .audit("server", "key rotation end", &r.from, &detail);
+    app.auth.audit(actor, "key rotation end", &r.from, &detail);
     tracing::info!("key {}: rotation ended, {detail}", r.from);
     Ok(())
 }

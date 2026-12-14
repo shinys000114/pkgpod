@@ -139,6 +139,8 @@ const ROUTES: &[(&str, Anon)] = &[
     ("/r/{repo}/compare", Open),
     ("/r/{repo}/members/pick", Login),
     ("/r/{repo}/intro", Open),
+    ("/r/{repo}/empty", Open),
+    ("/admin/checklist", Login),
 ];
 
 /// The console's GET routes as its router names them, and how many

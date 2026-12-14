@@ -1439,6 +1439,7 @@ rotating it to the new one:
 pkgpod key generate next "Team packages <packages@example.org>"
 pkgpod key rotate main --to next --days 30   # 1 to 365 days, 30 when not given
 pkgpod key rotate main --cancel              # taken back
+pkgpod key rotate main --end                 # ended now: next signs alone
 ```
 
 For those days (the console's Server page, Signing keys, shows the
@@ -1449,7 +1450,9 @@ signed by both keys where the format's clients take two signatures
 clients see. At the end the republish check (as the server starts,
 and hourly) makes next the default where main was and the key of each
 repository whose `key` named main, writes the audit row `key rotation
-end` and publishes what they sign again. Neither key is deleted, or
+end` and publishes what they sign again; `--end` (`POST
+/api/v1/keys/<name>/rotate/end`, the console's End now…) does it at
+once, the audit row under the server admin's name. Neither key is deleted, or
 replaced by another key, while the rotation runs; a key is in one
 rotation at a time. Doctor checks every key by apt's signature policy
 ([Doctor](#doctor)): a key apt is to refuse is left by a rotation.

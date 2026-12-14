@@ -276,3 +276,345 @@ fn console_upstream_trust_switch() {
     assert!(said.contains("Saved."), "{said}");
     assert_eq!(trusted(), true);
 }
+
+/// The server settings the Server tabs add are saved in place by server
+/// admins: an item of upstream_allow said in words, one the server's
+/// check refuses refused in its words; the disk settings; a storage's
+/// read cache; the requests at once.
+#[test]
+fn console_server_settings_added() {
+    let s = Server::start_without_allow();
+    let boss = Console::admin(&s, "boss");
+    let set = || s.json(&["settings", "show"]);
+    let page = boss.text("/admin/server/outbound");
+    assert!(
+        page.contains("aria-current=\"page\">Outbound</a>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Nothing listed: only public addresses"),
+        "{page}"
+    );
+    let said = boss.send(
+        "/c/server/allow",
+        &[("op", "add"), ("item", "10.20.0.0/16")],
+    );
+    assert!(
+        said.contains(
+            "<code>10.20.0.0/16</code><span class=\"kind\">a network, 65,536 addresses</span>"
+        ),
+        "{said}"
+    );
+    let said = boss.send(
+        "/c/server/allow",
+        &[("op", "add"), ("item", "*.acme.example")],
+    );
+    assert!(said.contains("every name under acme.example"), "{said}");
+    let said = boss.send(
+        "/c/server/allow",
+        &[("op", "add"), ("item", "10.20.0.1/16")],
+    );
+    assert!(
+        said.contains("in upstream_allow: the address has bits set past the prefix"),
+        "{said}"
+    );
+    assert_eq!(
+        set()["upstream_allow"],
+        serde_json::json!(["*.acme.example", "10.20.0.0/16"])
+    );
+    let said = boss.send(
+        "/c/server/allow",
+        &[("op", "remove"), ("item", "10.20.0.0/16")],
+    );
+    assert!(!said.contains("<code>10.20.0.0/16</code>"), "{said}");
+    let said = boss.send(
+        "/c/server/proxy",
+        &[("egress_proxy", "ftp://proxy.example.invalid/")],
+    );
+    assert!(said.contains("egress_proxy:"), "{said}");
+    assert_eq!(set()["egress_proxy"], serde_json::Value::Null);
+
+    let page = boss.text("/admin/server/storage");
+    assert!(page.contains("name=\"disk_warn_percent\""), "{page}");
+    assert!(
+        page.contains("No storage is read through a cache."),
+        "{page}"
+    );
+    let disk = [
+        ("disk_warn_percent", "80"),
+        ("disk_refuse_percent", "90"),
+        ("scrub_days", "60"),
+        ("quota_default_mib", "512"),
+    ];
+    let said = boss.send("/c/server/disk", &disk);
+    assert!(said.contains("value=\"512\""), "{said}");
+    let v = set();
+    for (k, n) in disk {
+        assert_eq!(v[k].as_i64(), n.parse().ok(), "{k}: {v}");
+    }
+    let said = boss.send(
+        "/c/server/disk",
+        &[
+            ("disk_warn_percent", "101"),
+            ("disk_refuse_percent", "90"),
+            ("scrub_days", "60"),
+            ("quota_default_mib", "0"),
+        ],
+    );
+    assert!(said.contains("disk_warn_percent: 0 (off) to 100"), "{said}");
+    let dir = s.dir.path().join("rcache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display().to_string();
+    let said = boss.send(
+        "/c/server/cache",
+        &[
+            ("op", "add"),
+            ("storage", "main"),
+            ("dir", &d),
+            ("gib", "2"),
+        ],
+    );
+    assert!(said.contains(&format!("<code>main → {d}</code>")), "{said}");
+    assert_eq!(
+        set()["storage_cache"],
+        serde_json::json!([format!("main={d}:2")])
+    );
+    let item = format!("main={d}:2");
+    let said = boss.send("/c/server/cache", &[("op", "remove"), ("item", &item)]);
+    assert!(
+        said.contains("No storage is read through a cache."),
+        "{said}"
+    );
+    let said = boss.send("/c/server/requests", &[("max_requests", "64")]);
+    assert!(said.contains("value=\"64\""), "{said}");
+    assert_eq!(set()["max_requests"], 64);
+    // Not a server admin's: refused, nothing shown.
+    s.add_user("lead", &[("*", "admin")]);
+    let lead = Console::login(&s, "lead", "lead-password");
+    let said = lead.send("/c/server/requests", &[("max_requests", "1")]);
+    assert!(
+        said.contains("class=\"error\"") && !said.contains("value=\"64\""),
+        "{said}"
+    );
+}
+
+/// A key's rotation is started, listed and ended now from Signing
+/// keys, as `pkgpod key rotate` and its --end do: the next key takes
+/// its place.
+#[test]
+fn console_key_rotation_ended_now() {
+    let s = Server::start();
+    for k in ["k1", "k2", "k3"] {
+        s.cli(&["key", "generate", k, &format!("{k} <{k}@example.invalid>")])
+            .unwrap();
+    }
+    s.pkgpod("key default k1");
+    let boss = Console::admin(&s, "boss");
+    let page = boss.text("/admin/server/keys");
+    assert!(page.contains("No key is being rotated."), "{page}");
+    assert!(page.contains("hx-post=\"/c/keys/rotate\""), "{page}");
+    let said = boss.send(
+        "/c/keys/rotate",
+        &[("name", "k1"), ("to", "k2"), ("days", "30")],
+    );
+    assert!(said.is_empty(), "{said}");
+    let page = boss.text("/admin/server/keys");
+    assert!(
+        page.contains("<td><b>k1</b></td><td><b>k2</b></td>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("in 29 days") || page.contains("in 30 days"),
+        "{page}"
+    );
+    let said = boss.send("/c/keys/k1/rotate/end", &[]);
+    assert!(said.is_empty(), "{said}");
+    let keys = s.json(&["key", "list"]);
+    let default = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["default"] == true)
+        .unwrap();
+    assert_eq!(default["name"], "k2", "{keys}");
+    assert!(
+        boss.text("/admin/server/keys")
+            .contains("No key is being rotated.")
+    );
+    // The API and the CLI: none to end, then one ended.
+    let said = boss.send("/c/keys/k2/rotate/end", &[]);
+    assert!(said.contains("key k2 is not being rotated"), "{said}");
+    s.pkgpod("key rotate k2 --to k3");
+    let out = s.cli(&["key", "rotate", "k2", "--end"]).unwrap();
+    assert!(
+        out.contains("key k3 signs alone in the place of k2"),
+        "{out}"
+    );
+}
+
+/// Server admins' home lists what setting the server up leaves, until
+/// it is hidden; Health still does. The first admin's password file is
+/// deleted from it: only the server's own.
+#[test]
+fn console_setup_checklist() {
+    let s = Server::start();
+    let boss = Console::admin(&s, "boss");
+    let home = boss.text("/");
+    assert!(home.contains("hx-get=\"/admin/checklist\""), "{home}");
+    let list = boss.text("/admin/checklist");
+    for want in [
+        "Finish setting up this server",
+        "Public address",
+        "Not yet: no backup directory is set",
+        "Two-step sign-in for server admins",
+        "admin-password",
+        "Delete it",
+    ] {
+        assert!(list.contains(want), "{want}: {list}");
+    }
+    s.add_user("rd", &[("*", "read")]);
+    let rd = Console::login(&s, "rd", "rd-password");
+    assert!(!rd.text("/").contains("/admin/checklist"));
+    assert_eq!(rd.text("/admin/checklist"), "");
+    assert_eq!(boss.send("/c/checklist/hide", &[]), "");
+    assert_eq!(boss.text("/admin/checklist"), "");
+    let health = boss.text("/admin/server");
+    assert!(health.contains("Finish setting up this server"), "{health}");
+    assert!(!health.contains("/c/checklist/hide"), "{health}");
+    // Something done changes what is left: shown again.
+    boss.send(
+        "/c/settings/ci",
+        &[("console_url", "http://pkg.example.org/")],
+    );
+    assert!(
+        boss.text("/admin/checklist")
+            .contains("Done: http://pkg.example.org")
+    );
+    let file = s.dir.path().join("data/admin-password");
+    assert!(file.exists());
+    let said = boss.send("/c/checklist/admin-file/delete", &[("at", "health")]);
+    assert!(said.contains("password file is gone."), "{said}");
+    assert!(!file.exists());
+}
+
+/// An empty hosted repository's page shows who may upload to it three
+/// steps, a token that may only upload there made in place; gone once
+/// it holds a package. An empty proxy's Cache tab says how to fill it.
+#[test]
+fn console_empty_repository_steps() {
+    let s = Server::start();
+    let dead = dead_port();
+    s.add_repo("fresh files");
+    s.add_repo(&format!(
+        "pp pypi proxy upstream=http://127.0.0.1:{dead}/simple/ visibility=public"
+    ));
+    s.add_user("wr", &[("fresh", "write")]);
+    s.add_user("rd", &[("fresh", "read")]);
+    let wr = Console::login(&s, "wr", "wr-password");
+    let intro = wr.text("/r/fresh/intro");
+    for want in [
+        "Get fresh going",
+        "Connect a machine",
+        "hx-post=\"/c/r/fresh/start-token\"",
+        "hx-post=\"/c/r/fresh/upload\"",
+        "class=\"dropzone\"",
+    ] {
+        assert!(intro.contains(want), "{want}: {intro}");
+    }
+    let rd = Console::login(&s, "rd", "rd-password");
+    assert!(!rd.text("/r/fresh/intro").contains("Get fresh going"));
+    let said = rd.send("/c/r/fresh/start-token", &[]);
+    assert!(said.contains("class=\"error\""), "{said}");
+    let said = wr.send("/c/r/fresh/start-token", &[]);
+    assert!(
+        said.contains("Shown once.") && said.contains("pkgpod_"),
+        "{said}"
+    );
+    let tokens = s.json(&["token", "list", "--all"]);
+    let t = tokens
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["user"] == "wr")
+        .unwrap_or_else(|| panic!("{tokens}"));
+    assert_eq!(t["repos"], serde_json::json!(["fresh"]), "{t}");
+    assert_eq!(t["role"], "write", "{t}");
+    let dir = s.dir.path().join("up");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), "hello").unwrap();
+    s.cli(&["upload", "fresh", dir.join("hello.txt").to_str().unwrap()])
+        .unwrap();
+    assert!(!wr.text("/r/fresh/intro").contains("Get fresh going"));
+    let empty = rd.text("/r/pp/empty");
+    assert!(
+        empty.contains("Nothing cached yet: ask for a package through it once."),
+        "{empty}"
+    );
+    assert!(empty.contains("pip install --index-url"), "{empty}");
+    let cache = rd.text("/r/pp/cache");
+    assert!(cache.contains("hx-get=\"/r/pp/empty\""), "{cache}");
+}
+
+/// A proxy's package nobody asked for yet: its writers fetch it from
+/// the upstream now, told when it is not there either; its readers are
+/// given the command that asks for it once.
+#[test]
+fn console_proxy_package_not_fetched_yet() {
+    let s = Server::start();
+    let file = b"hello sdist".to_vec();
+    let sha = pkgpod_deb::hash::hash_bytes(&file).sha256;
+    let page = serde_json::json!({
+        "meta": {"api-version": "1.0"}, "name": "hello",
+        "files": [{"filename": "hello-1.0.0.tar.gz",
+                   "url": "../../files/hello-1.0.0.tar.gz",
+                   "hashes": {"sha256": sha}}],
+    })
+    .to_string()
+    .into_bytes();
+    let port = stub_upstream_on(vec![
+        ("/simple/hello/".into(), page),
+        ("/files/hello-1.0.0.tar.gz".into(), file),
+    ]);
+    s.add_repo_with(
+        &format!("pp pypi proxy upstream=http://127.0.0.1:{port}/simple/"),
+        &["metadata_minutes=0"],
+    );
+    s.add_user("wr", &[("pp", "write")]);
+    s.add_user("rd", &[("pp", "read")]);
+    let rd = Console::login(&s, "rd", "rd-password");
+    let miss = rd.text("/r/pp/p/hello");
+    assert!(miss.contains("Not in the cache yet"), "{miss}");
+    assert!(
+        miss.contains("Ask for it through your client once:"),
+        "{miss}"
+    );
+    assert!(miss.contains("pip install --index-url"), "{miss}");
+    assert!(miss.contains(" hello</span>"), "{miss}");
+    assert!(!miss.contains("Fetch from upstream now"), "{miss}");
+    assert!(miss.contains("In pp, a proxy</p>"), "{miss}");
+    let said = rd.send("/c/r/pp/fetch", &[("name", "hello")]);
+    assert!(said.contains("class=\"error\""), "{said}");
+    let wr = Console::login(&s, "wr", "wr-password");
+    let miss = wr.text("/r/pp/p/hello");
+    assert!(miss.contains("Fetch from upstream now"), "{miss}");
+    assert!(miss.contains("In pp, a proxy of 127.0.0.1</p>"), "{miss}");
+    let r = wr
+        .post("/c/r/pp/fetch")
+        .form(&[("name", "nothere")])
+        .send()
+        .unwrap();
+    let toast = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+    assert!(
+        toast.contains("The upstream has no nothere either"),
+        "{toast}"
+    );
+    let r = wr
+        .post("/c/r/pp/fetch")
+        .form(&[("name", "hello")])
+        .send()
+        .unwrap();
+    assert_eq!(r.headers()["hx-refresh"], "true");
+    let page = wr.text("/r/pp/p/hello");
+    assert!(!page.contains("Not in the cache yet"), "{page}");
+    assert!(page.contains("1.0.0"), "{page}");
+}

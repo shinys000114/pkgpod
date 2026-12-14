@@ -491,8 +491,10 @@ fn console_proxy_package_page() {
     ] {
         assert!(p.contains(want), "{want}: {p}");
     }
+    // Lane p (P12a): a name nobody asked for yet is said so, not 404.
     let r = lead.get("/r/np/p/nothing-here").send().unwrap();
-    assert_eq!(r.status().as_u16(), 404);
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.text().unwrap().contains("Not in the cache yet"));
 
     // Made available before its cooldown ends: opened early, said so.
     assert_eq!(get(&s.url("/np/hello/-/hello-2.0.0.tgz"), None).0, 403);

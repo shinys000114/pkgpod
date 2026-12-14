@@ -98,6 +98,13 @@ mod member_edit;
 mod pkg_scripts;
 mod repo_intro;
 mod repo_trust;
+// Lane p (P12a): the server settings the Server tabs add; what setting
+// the server up leaves; the empty screens; a proxy's package not
+// fetched yet.
+mod checklist;
+mod proxy_miss;
+mod repo_start;
+mod server_more;
 
 pub(crate) use account::*;
 pub(crate) use activity_page::*;
@@ -404,7 +411,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/r/{repo}/chart/package", get(charts::package_part))
         // Lane p (P12a): a package's scripts and two versions compared;
         // a group's members, a member leaving; the part above a
-        // repository's tabs; an upstream trusted.
+        // repository's tabs; an upstream trusted; the server settings
+        // the Server tabs add, key rotations; the setup list; the empty
+        // screens; a proxy's package fetched now.
         .route("/r/{repo}/scripts", get(pkg_scripts::scripts_part))
         .route("/r/{repo}/compare", get(pkg_scripts::compare_part))
         .route("/c/r/{repo}/members", post(member_edit::members_change))
@@ -412,6 +421,22 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/r/{repo}/leave", post(member_edit::leave))
         .route("/r/{repo}/intro", get(repo_intro::intro_part))
         .route("/c/r/{repo}/trust", post(repo_trust::trust_save))
+        .route("/c/server/allow", post(server_more::allow_save))
+        .route("/c/server/proxy", post(server_more::proxy_save))
+        .route("/c/server/disk", post(server_more::disk_save))
+        .route("/c/server/cache", post(server_more::cache_save))
+        .route("/c/server/requests", post(server_more::requests_save))
+        .route("/c/keys/rotate", post(server_more::rotate_start))
+        .route("/c/keys/{name}/rotate/end", post(server_more::rotate_end))
+        .route("/admin/checklist", get(checklist::home_part))
+        .route("/c/checklist/hide", post(checklist::hide))
+        .route(
+            "/c/checklist/admin-file/delete",
+            post(checklist::admin_file_delete),
+        )
+        .route("/c/r/{repo}/start-token", post(repo_start::start_token))
+        .route("/r/{repo}/empty", get(repo_start::proxy_empty))
+        .route("/c/r/{repo}/fetch", post(proxy_miss::fetch))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -626,10 +651,11 @@ pub(crate) const ANON_OK: &[&str] = &[
     "/r/{repo}/chart/downloads",
     "/r/{repo}/chart/package",
     // Lane p (P12a): a package's scripts and two versions compared;
-    // the part above a repository's tabs.
+    // the part above a repository's tabs; an empty proxy's Cache tab.
     "/r/{repo}/scripts",
     "/r/{repo}/compare",
     "/r/{repo}/intro",
+    "/r/{repo}/empty",
 ];
 
 /// The viewer of a route of [`ANON_OK`]: a session's, as [`Viewer`];

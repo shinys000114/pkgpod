@@ -3115,6 +3115,9 @@ fn ops() -> Vec<Op> {
             .reply(200, "The key, its rotation set.", sref("Key")),
         op("delete", "/api/v1/keys/{name}/rotate", "key_rotate_cancel", "Take back the rotation of the key (server admin): it signs alone again.")
             .empty(204, "Taken back."),
+        // Lane p (P12a): a rotation ended now.
+        op("post", "/api/v1/keys/{name}/rotate/end", "key_rotate_end", "End the rotation of the key now, as its end would (server admin): the next key takes its place, as the default where this one was and as the key of the repositories that named this one, and signs alone; what it signs is published again soon. 404 where the key is not being rotated.")
+            .reply(200, "The next key, signing in its place.", sref("Key")),
         op("get", "/api/v1/repos/{repo}/export", "export", "A version as one tar, to serve elsewhere with any web server (read): its served tree as its snapshot address serves it (a hosted deb repository's dists' Release files without Valid-Until, signed by its key as it is now, and key.asc), toc.json first (the version, and each file's path, size and sha256 as the tar holds it). The header x-pkgpod-version says the version's number. 409 for a repository that keeps no versions now (a group, a proxy, a mirror without them). A file of the store not read whole ends the answer in an error. Two exports run at once, one for each client (every caller not logged in is one): another is answered 503 with Retry-After.")
             .query("version", string(), "A label, a version number or a time (YYYYMMDDTHHMMSSZ, YYYYMMDD: the version current then); default: the current version.")
             .reply_as(200, "The tar.", "application/x-tar", json!({"type": "string", "description": "A tar (POSIX, with GNU long names)."})),
@@ -4964,6 +4967,8 @@ mod tests {
                                 | "repo_usage_measure"
                                 // Lane s (P11a).
                                 | "addresses_check"
+                                // Lane p (P12a).
+                                | "key_rotate_end"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

@@ -972,6 +972,11 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/keys/{name}/rotate",
             post(rotation::key_rotate).delete(rotation::key_rotate_cancel),
         )
+        // Lane p (P12a): a rotation ended now.
+        .route(
+            "/api/v1/keys/{name}/rotate/end",
+            post(rotation::key_rotate_end),
+        )
         .route("/api/v1/repos/{repo}/hotfix", post(hotfix::hotfix))
         .route("/api/v1/repos/{repo}/lineage", get(lineage::lineage))
         .route("/api/v1/repos/{repo}/export", get(export::export))

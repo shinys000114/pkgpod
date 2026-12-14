@@ -815,17 +815,21 @@ pub(crate) struct ServerPage {
     pub(crate) backup_dir: String,
     /// Hooks' part ([`super::server_hooks::HooksPart`]), drawn.
     pub(crate) server_hooks: String,
+    /// Lane p (P12a): the settings the tab adds ([`super::server_more`]), drawn.
+    pub(crate) more: String,
 }
 
 /// The Server pages' sections other than Health (jobs and logs have
 /// their own pages).
-pub(crate) const SERVER_TABS: [&str; 7] = [
+pub(crate) const SERVER_TABS: [&str; 8] = [
     "serving",
     "storage",
     "keys",
     "publishing",
     "hooks",
     "audit",
+    // Lane p (P12a).
+    "outbound",
     // Lane k (P12a).
     "branding",
 ];
@@ -1385,6 +1389,7 @@ pub(crate) async fn server_tab_page(
             .text(&app.db)
             .unwrap_or_default(),
         server_hooks,
+        more: super::server_more::more(&app, &v.caller, tab).await,
     }))
 }
 

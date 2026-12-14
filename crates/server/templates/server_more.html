@@ -1,0 +1,71 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane p (P12a): the server settings a Server tab adds (MorePart),
+   each form saved in place: Outbound, Storage's disk, cache, checking
+   and quota, Addresses' requests at once, Signing keys' rotations;
+   Health's checklist. #}
+{% macro said_at(form) %}{% if at == form && !said.is_empty() %}<div class="notice {% if bad %}bad{% else %}ok{% endif %}" role="status"><p>{{ said }}</p></div>{% endif %}{% endmacro %}
+<div class="more-part" id="more">
+{% if tab == "outbound" %}
+<h2 class="sec first" id="outbound">Outbound</h2>
+<p class="empty-hint">Where this server's own fetches may go: proxies, mirrors, imports, webhooks, sign-in services. Public addresses always; private and local ones only when listed here, or trusted on a repository by a server admin.</p>
+<h3 class="sub">Also allowed <span class="kind">(upstream_allow)</span></h3>
+{% if allow.is_empty() %}<p class="empty-hint">Nothing listed: only public addresses, and those trusted on a repository.</p>{% else %}
+<ul class="items" id="allow-list">{% for a in allow %}<li><code>{{ a.text }}</code><span class="kind">{{ a.kind }}</span><button class="btn small" type="button" hx-post="/c/server/allow" hx-vals='{"op": "remove", "item": "{{ a.text }}"}' hx-target="#more" hx-swap="outerHTML">Remove</button></li>{% endfor %}</ul>{% endif %}
+<form class="additem" hx-post="/c/server/allow" hx-target="#more" hx-swap="outerHTML"><input type="hidden" name="op" value="add"><input class="in" name="item" placeholder="mirror.lan, *.corp.example, 10.20.0.0/16" aria-label="Host, *.name, network or address" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" type="submit">Add</button></form>
+{% call said_at("allow") %}{% endcall %}
+<p class="help">A host name, <code>*.</code> and the name hosts are under, a network (address/prefix) or one address. A cloud metadata address only when it is listed itself.</p>
+<h3 class="sub">Through a proxy <span class="kind">(egress_proxy)</span></h3>
+<form class="bar" hx-post="/c/server/proxy" hx-target="#more" hx-swap="outerHTML"><input class="in" name="egress_proxy" value="{{ proxy }}" placeholder="http://proxy.lan:3128/" aria-label="Proxy" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn small" type="submit">Save</button></form>
+{% call said_at("proxy") %}{% endcall %}
+<p class="help">Every HTTP fetch from elsewhere goes through it; rsync does not. The server's HTTP_PROXY is never used. With a proxy, where a fetch goes is checked by its host name only, which is weaker. Empty: fetches go out directly.</p>
+{% else if tab == "storage" %}
+<h2 class="sec" id="disk">Disk</h2>
+{% if !disks_now.is_empty() %}<p class="empty-hint">{{ disks_now }}</p>{% endif %}
+<form hx-post="/c/server/disk" hx-target="#more" hx-swap="outerHTML">
+  <p class="sentence">Warn when a disk is <input class="in num" type="number" name="disk_warn_percent" min="0" max="100" value="{{ warn }}" aria-label="Warn at, percent"> % full <span class="kind">(disk_warn_percent)</span>,</p>
+  <p class="sentence">and take no new bytes onto it past <input class="in num" type="number" name="disk_refuse_percent" min="0" max="100" value="{{ refuse }}" aria-label="Refuse at, percent"> % <span class="kind">(disk_refuse_percent)</span>.</p>
+  <p class="help">Past the second, uploads to that storage are refused (507) and syncs onto it do not start; reads, deletes and cleanups go on. 0 turns either off.</p>
+  <h3 class="sub">Checking files</h3>
+  <p class="sentence">Read every file through, checking its sha256, over <input class="in num" type="number" name="scrub_days" min="0" max="365" value="{{ scrub }}" aria-label="Days"> days <span class="kind">(scrub_days; 0: off)</span>.</p>
+  <p class="help">A slice each day. Every file's presence and size are checked daily whatever this says.</p>
+  <h3 class="sub">New repositories</h3>
+  <p class="sentence">A new hosted repository may hold at most <input class="in num" type="number" name="quota_default_mib" min="0" value="{{ quota }}" aria-label="MiB"> MiB <span class="kind">(quota_default_mib; 0: no quota)</span>.</p>
+  <p><button class="btn primary" type="submit">Save</button></p>
+</form>
+{% call said_at("disk") %}{% endcall %}
+<h3 class="sub">Read cache <span class="kind">(storage_cache)</span></h3>
+{% if caches.is_empty() %}<p class="empty-hint">No storage is read through a cache.</p>{% else %}
+<ul class="items">{% for c in caches %}<li><code>{{ c.storage }} → {{ c.dir }}</code><span class="kind">{{ c.said }}</span><form hx-post="/c/server/cache" hx-target="#more" hx-swap="outerHTML"><input type="hidden" name="op" value="remove"><input type="hidden" name="item" value="{{ c.item }}"><button class="btn small" type="submit">Remove</button></form></li>{% endfor %}</ul>{% endif %}
+{% if !uncached.is_empty() %}<form class="additem" hx-post="/c/server/cache" hx-target="#more" hx-swap="outerHTML"><input type="hidden" name="op" value="add"><select class="in st" name="storage" aria-label="Storage">{% for n in uncached %}<option>{{ n }}</option>{% endfor %}</select><input class="in" name="dir" placeholder="/var/cache/pkgpod" aria-label="Directory" autocomplete="off" spellcheck="false"><input class="in num" name="gib" value="100" aria-label="GiB" inputmode="numeric"><span class="kind">GiB</span><button class="btn" type="submit">Add</button></form>{% endif %}
+{% call said_at("cache") %}{% endcall %}
+<p class="help">A storage's files, kept again on a faster disk. On another filesystem than the storage's; the cache leaves 5% of it free.</p>
+{% else if tab == "serving" %}
+<h2 class="sec" id="requests">Requests at once</h2>
+<form hx-post="/c/server/requests" hx-target="#more" hx-swap="outerHTML">
+  <p class="sentence">The serving addresses take at most <input class="in num" type="number" name="max_requests" min="0" max="65536" value="{{ max_requests }}" aria-label="Requests"> requests at once <span class="kind">(max_requests; 0: no limit)</span>. <button class="btn small" type="submit">Save</button></p>
+</form>
+{% call said_at("requests") %}{% endcall %}
+<p class="help">One past it is answered 503, with “try again in a second”. The console and the API have a limit of their own.</p>
+{% else if tab == "keys" %}
+<h2 class="sec" id="rotations">Keys being rotated</h2>
+<p class="empty-hint">While a rotation runs, indexes are signed with both keys, so machines that have only the old one go on working. At its end the next key signs alone.</p>
+{% if rotations.is_empty() %}<p class="empty-hint">No key is being rotated.</p>{% else %}
+<table class="table tight">
+  <thead><tr><th>Key</th><th>Next key</th><th>Ends</th><th></th></tr></thead>
+  <tbody>{% for r in rotations %}<tr><td><b>{{ r.from }}</b></td><td><b>{{ r.to }}</b></td><td>{{ r.ends }} <span class="kind">{{ r.left }}</span></td><td class="num nowrap"><button class="btn small" type="button" hx-post="/c/keys/{{ r.from|urlencode }}/rotate/end" hx-target="#server-result" hx-confirm="End the rotation of {{ r.from }} now? {{ r.to }} signs alone in its place from now on: machines that have only {{ r.from }} stop trusting what it signs.">End now…</button> <button class="btn small" type="button" hx-post="/c/keys/{{ r.from|urlencode }}/rotate/cancel" hx-target="#server-result" hx-confirm="Stop the rotation of {{ r.from }} to {{ r.to }}? {{ r.from }} signs alone again.">Stop…</button></td></tr>{% endfor %}</tbody>
+</table>{% endif %}
+{% if free_keys.is_empty() || all_keys.len() < 2 %}<p class="empty-hint">A rotation needs two keys, neither in a rotation: add the next key above first.</p>{% else %}
+<details class="more"{% if at == "rotate" %} open{% endif %}><summary>Rotate a key…</summary>
+<form class="bar" hx-post="/c/keys/rotate" hx-target="#more" hx-swap="outerHTML">
+  <label>Rotate <select class="in" name="name">{% for k in free_keys %}<option>{{ k }}</option>{% endfor %}</select></label>
+  <label>to <select class="in" name="to">{% for k in all_keys %}<option{% if loop.last %} selected{% endif %}>{{ k }}</option>{% endfor %}</select></label>
+  <label>both signing for <input class="in num" type="number" name="days" min="1" value="30" aria-label="Days"> days</label>
+  <button class="btn small" type="submit">Start</button>
+</form>
+{% call said_at("rotate") %}{% endcall %}
+<p class="help">As <code>pkgpod key rotate &lt;key&gt; --to &lt;next&gt; --days 30</code>; <code>--end</code> ends one now, <code>--cancel</code> stops it.</p>
+</details>{% endif %}
+{% else if tab == "status" %}
+{{ checklist|safe }}
+{% endif %}
+</div>
