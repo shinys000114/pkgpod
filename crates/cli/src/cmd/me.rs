@@ -22,6 +22,8 @@ pub(crate) enum Source {
     Env,
     /// The saved login (client.json).
     Saved,
+    /// The CI's OIDC token, exchanged at the first call (and saved).
+    Oidc,
 }
 
 impl Source {
@@ -45,6 +47,10 @@ impl Source {
             Source::Flag => "--token".into(),
             Source::Env => "PKGPOD_TOKEN".into(),
             Source::Saved => saved_path().display().to_string(),
+            Source::Oidc => format!(
+                "the CI's OIDC token, exchanged for this run (saved in {})",
+                saved_path().display()
+            ),
         }
     }
 
@@ -55,6 +61,7 @@ impl Source {
             Source::Flag => "flag",
             Source::Env => "env",
             Source::Saved => "client.json",
+            Source::Oidc => "oidc",
         }
     }
 }
@@ -172,6 +179,7 @@ pub(super) fn logout(x: &Ctx) -> Result<(), CliError> {
         Some(save(&Saved {
             url: s.url,
             token: String::new(),
+            expires: None,
         })?)
     } else {
         None

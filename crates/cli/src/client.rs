@@ -51,6 +51,10 @@ fn code_for(status: u16) -> u8 {
 pub struct Saved {
     pub url: String,
     pub token: String,
+    /// Lane c (P11b): when a token the CI's OIDC token was exchanged
+    /// for ends (Unix seconds); none for another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
 }
 
 pub fn saved_path() -> PathBuf {
@@ -85,10 +89,16 @@ pub fn save(s: &Saved) -> Result<PathBuf, CliError> {
     Ok(p)
 }
 
+/// Lane c (P11b): what gets a token at the first call that would send
+/// one, where none was given (the CI's OIDC token, exchanged).
+type Lazy = Box<dyn Fn() -> Option<String>>;
+
 pub struct Client {
     pub base: String,
     auth: Option<(String, Option<String>)>,
     http: reqwest::blocking::Client,
+    lazy: Option<Lazy>,
+    got: std::cell::OnceCell<Option<(String, Option<String>)>>,
 }
 
 fn chain(e: &dyn std::error::Error) -> String {
@@ -152,12 +162,42 @@ impl Client {
             .user_agent(concat!("pkgpod/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| CliError::other(chain(&e)))?;
-        Ok(Client { base, auth, http })
+        Ok(Client {
+            base,
+            auth,
+            http,
+            lazy: None,
+            got: Default::default(),
+        })
+    }
+
+    /// Lane c (P11b): the client, `lazy` getting its token at the first
+    /// call that would send one.
+    pub fn with_lazy_token(mut self, lazy: impl Fn() -> Option<String> + 'static) -> Client {
+        self.lazy = Some(Box::new(lazy));
+        self
+    }
+
+    /// The credential sent: the one given, or the one got lazily.
+    fn auth(&self) -> Option<&(String, Option<String>)> {
+        if self.auth.is_some() {
+            return self.auth.as_ref();
+        }
+        let lazy = self.lazy.as_ref()?;
+        self.got.get_or_init(|| lazy().map(|t| (t, None))).as_ref()
+    }
+
+    /// Lane c (P11b): the token sent (none where a password is).
+    pub fn token(&self) -> Option<&str> {
+        match self.auth() {
+            Some((t, None)) => Some(t),
+            _ => None,
+        }
     }
 
     fn req(&self, m: Method, path: &str) -> RequestBuilder {
         let b = self.http.request(m, format!("{}{path}", self.base));
-        match &self.auth {
+        match self.auth() {
             Some((t, None)) => b.bearer_auth(t),
             Some((u, Some(p))) => b.basic_auth(u, Some(p)),
             None => b,
@@ -236,7 +276,7 @@ impl Client {
     pub fn fetch(&self, url: &str, auth: bool) -> Result<(u16, String), CliError> {
         let r = self.sent(|| {
             let b = self.http.get(url);
-            Ok(match (&self.auth, auth) {
+            Ok(match (self.auth(), auth) {
                 (Some((t, None)), true) => b.bearer_auth(t),
                 (Some((u, Some(p))), true) => b.basic_auth(u, Some(p)),
                 _ => b,
@@ -250,7 +290,7 @@ impl Client {
 
     /// Whether a token or a password is sent.
     pub fn has_auth(&self) -> bool {
-        self.auth.is_some()
+        self.auth().is_some()
     }
 
     /// The same client, sending no token or password.
@@ -259,6 +299,8 @@ impl Client {
             base: self.base.clone(),
             auth: None,
             http: self.http.clone(),
+            lazy: None,
+            got: Default::default(),
         }
     }
 
@@ -369,7 +411,7 @@ impl Client {
         }
         Err(CliError {
             code: code_for(403),
-            message: match self.auth {
+            message: match self.auth() {
                 None => format!("{repo}: uploading needs a login (pkgpod login) or a token"),
                 Some(_) => format!("you may only read {repo}: uploading needs write"),
             },

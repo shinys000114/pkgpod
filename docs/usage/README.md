@@ -1442,7 +1442,15 @@ token it gets. A rule made without `--audience` takes the server's
 https://pkg.example.org`; a rule cannot be made without either), and
 keeps it: a later change of `console_url` leaves the rules made before
 as they are, so set it first, to the address the CI jobs use.
-Elsewhere, put the CI's token in `PKGPOD_OIDC_TOKEN`. The server checks
+Elsewhere, put the CI's token in `PKGPOD_OIDC_TOKEN`. Without `login
+--oidc` it goes the same way: where no token is given (no `--token`,
+no `PKGPOD_TOKEN`, no saved login for the server, or a saved one such
+an exchange made that has ended) and the job has an identity (the
+runner's `id-token: write`, or `PKGPOD_OIDC_TOKEN`), the first command
+that sends a credential exchanges the job's token (the server picks
+the rule), uses the token it gets, saves it as `login --oidc` does and
+says so in a line on stderr; one the server refuses is said there too,
+and the command goes on without a token. The server checks
 the token's signature with its issuer's published keys, its issuer,
 audience and expiry (one that would live more than an hour more is
 refused), and takes each token once: what it took is kept
@@ -2265,8 +2273,9 @@ check 30; a second check of a repository while one runs is 409.
 management listener's API: `--url` (or `PKGPOD_URL`), else the saved
 login, else port 8090 of the loopback address over http; `--token` (or `PKGPOD_TOKEN`),
 else the saved login's token when the URL is the saved login's server
-(another server gets none). `pkgpod <command> --help` describes every
-command.
+(another server gets none), else in a CI job with an identity its OIDC
+token, exchanged ([Trusted publishing](#trusted-publishing-ci)).
+`pkgpod <command> --help` describes every command.
 
 Output is for a person by default, a pipe or not. `--json` prints JSON
 instead, from every command: the API's answer, or what was done
@@ -2377,6 +2386,7 @@ is minutes, hours or days, `90m`, `12h`, `30d`; a number alone is days.
 | `whoami`, `logout` | The credential in use, and where it came from; delete it on the server and forget the saved one. |
 | `completion bash\|zsh\|fish` | The shell's completion script ([Shell completion](#shell-completion)). |
 | `audit [--repo <repo>]` | The audit log, filtered, a page at a time ([The audit log](#the-audit-log)). |
+| `credential install\|uninstall docker\|cargo` | Make docker or cargo ask pkgpod for this server's credentials ([Credential helpers](#credential-helpers)); `credential docker` and `credential cargo` are what they run. |
 | `admin reset-password`, `admin unlock`, `admin reset-2fa`, `admin token`, `admin backup`, `admin restore`, `admin export`, `admin import`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration; [Emergency exits](../operations.md#emergency-exits)). |
 
 ### Shell completion
@@ -2438,6 +2448,36 @@ where the address is on the server's host or one of the repository's
 ```sh
 pkgpod repo setup ppa
 curl -fsSL https://pkg.example.org/ppa/setup.sh | sudo sh
+```
+
+### Credential helpers
+
+`pkgpod credential install docker` makes docker ask pkgpod for this
+server's credentials: it adds `credHelpers` entries naming `pkgpod` to
+`~/.docker/config.json` (`$DOCKER_CONFIG/config.json`) for the
+server's address and every OCI repository's (`--repo <repo>`: that
+one's), keeping what the file holds, and makes `docker-credential-pkgpod`,
+a link to pkgpod, in `~/.local/bin` where that is on `PATH`, else next
+to pkgpod. Docker then gets the token pkgpod has (`PKGPOD_TOKEN`, the
+saved login) for those addresses alone, as user `token`; `docker
+login` to one keeps the token it is given (or logs in with the user's
+password for a login token) as the saved login, `docker logout`
+forgets it here (it still works on the server: `pkgpod logout`
+deletes it there). `pkgpod credential install cargo` sets
+`credential-provider` in `~/.cargo/config.toml` (`$CARGO_HOME`) for
+each cargo repository (`--repo <repo>`: one), its `[registries.<repo>]`
+table made with its index where the repository has `urls`; cargo then
+asks pkgpod for the token of those registries (`cargo login --registry
+<repo>` and `cargo logout` keep and forget the saved one). A file set
+up in a shape pkgpod does not edit (dotted keys, an inline table) is
+left as it is, and the lines to put there are printed. `pkgpod
+credential uninstall docker|cargo` takes out what names pkgpod and
+leaves the rest. No OS keyring is used: the token is where pkgpod
+keeps it.
+
+```sh
+pkgpod credential install docker
+pkgpod credential install cargo --repo crates
 ```
 
 ### The audit log

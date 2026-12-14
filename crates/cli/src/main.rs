@@ -630,6 +630,13 @@ pub(crate) enum Cmd {
     /// pkgpod audit --who alice --since 2026-12-01
     /// pkgpod audit --repo ppa --kind repo --limit 20
     Audit(cmd::audit::AuditArgs),
+    /// Docker's credential helper and cargo's credential provider, and
+    /// setting either up to ask pkgpod for this server's credentials
+    /// (no OS keyring: the token pkgpod has).
+    ///
+    /// pkgpod credential install docker
+    #[command(subcommand)]
+    Credential(cmd::credential::CredentialCmd),
 }
 
 /// `pkgpod share create|list|delete`.
@@ -864,7 +871,8 @@ enum AdminCmd {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Lane c (P11b): run as docker-credential-pkgpod, docker's helper.
+    let cli = Cli::parse_from(cmd::credential::argv());
     term::set_no_input(cli.no_input);
     #[cfg(feature = "server")]
     let serving = matches!(cli.cmd, Cmd::Serve(_));

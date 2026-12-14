@@ -25,6 +25,9 @@ mod dry_run;
 mod members;
 mod presets;
 mod setup;
+// Lane c (P11b): the CI's OIDC token without a flag; credential helpers.
+pub(crate) mod credential;
+mod oidc;
 
 #[derive(Args)]
 pub struct Yes {
@@ -1552,6 +1555,10 @@ pub fn run(
         return completion::print(shell);
     }
     let given = token.clone();
+    // Lane c (P11b): a token the CI's OIDC token was exchanged for that
+    // has ended is exchanged again, where the CI can.
+    let ci = oidc::present();
+    let saved = saved.filter(|s| !(ci && oidc::ended(s)));
     // The saved token goes only to the server it was made by: another
     // --url or PKGPOD_URL may be anyone's.
     let token = match (token, saved) {
@@ -1567,9 +1574,20 @@ pub fn run(
         (None, s) => s.map(|s| s.token),
     }
     .filter(|t| !t.is_empty());
-    let from = me::Source::of(given.as_deref(), token.as_deref());
+    // Lane c (P11b): none given, a CI identity here: the CI's OIDC
+    // token exchanged at the first call that sends a credential.
+    let lazy = token.is_none() && ci && !matches!(cmd, Cmd::Logout);
+    let from = match lazy {
+        true => me::Source::Oidc,
+        false => me::Source::of(given.as_deref(), token.as_deref()),
+    };
+    let mut c = Client::new(&url, token.map(|t| (t, None)))?;
+    if lazy {
+        let at = c.base.clone();
+        c = c.with_lazy_token(move || oidc::exchange(&at));
+    }
     let x = Ctx {
-        c: Client::new(&url, token.map(|t| (t, None)))?,
+        c,
         json,
         quiet,
         from,
@@ -4024,6 +4042,7 @@ pub fn run(
         Cmd::Logout => me::logout(&x)?,
         Cmd::Audit(a) => audit::run(&x, a)?,
         Cmd::Completion { .. } => unreachable!("handled before"),
+        Cmd::Credential(cmd) => credential::run(&x, cmd)?,
     }
     Ok(())
 }
@@ -5242,6 +5261,7 @@ fn login_oidc(
     let p = save(&Saved {
         url: c.base.clone(),
         token: token.to_string(),
+        expires: v["expires"].as_i64(),
     })?;
     if out.logged_in(&json!({
         "user": v["user"], "rule": v["rule"], "repos": v["repos"],
@@ -5327,6 +5347,7 @@ fn login(
     let p = save(&Saved {
         url: c.base.clone(),
         token: token.to_string(),
+        expires: None,
     })?;
     if out.logged_in(&json!({
         "user": user, "role": if admin { "admin" } else { "user" }, "destroy": destroy,
@@ -5376,6 +5397,7 @@ fn login_with_token(url: &str, stdin: bool, out: Out) -> Result<(), CliError> {
     let p = save(&Saved {
         url: c.base.clone(),
         token,
+        expires: None,
     })?;
     if out.logged_in(&json!({"user": me["user"]["name"], "saved_in": p})) {
         return Ok(());

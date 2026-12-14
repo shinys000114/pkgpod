@@ -7,7 +7,8 @@
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::process::Stdio;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -701,4 +702,388 @@ fn cli_changes_say_what_they_did() {
     cli_ok(&s, "team create dev");
     let v = s.json(&["team", "delete", "dev", "-y"]);
     assert_eq!(v, json!({"deleted": "dev"}));
+}
+
+/// `pkgpod <args>` in a CI job of `issuer`'s (GitHub Actions' way,
+/// `secret` its request token), its config in `cfg`: its exit code,
+/// output and errors.
+fn in_ci(
+    s: &Server,
+    cfg: &Path,
+    issuer: &str,
+    secret: &str,
+    args: &[&str],
+) -> (i32, String, String) {
+    let gha = format!("{issuer}/gha?api-version=2.0");
+    let cfg = cfg.to_str().unwrap();
+    let env = [
+        ("XDG_CONFIG_HOME", cfg),
+        ("ACTIONS_ID_TOKEN_REQUEST_URL", gha.as_str()),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", secret),
+    ];
+    run(s, &env, args)
+}
+
+/// In a CI job with an identity and no token given, the job's OIDC
+/// token is exchanged at the first call (the server picks the trust
+/// rule), used, saved and said on stderr; the next run takes the saved
+/// one, an ended one is exchanged again; one the CI does not give goes
+/// on without a token, said why.
+#[test]
+fn cli_ci_oidc_token_without_a_flag() {
+    let s = Server::start();
+    cli_ok(&s, "repo create out --format files");
+    add_users(&s, &["ci"]);
+    cli_ok(&s, "grant set out user:ci write");
+    let (issuer, _iss) = fake_issuer(json!({"repository": "org/app"}));
+    cli_ok(&s, &format!("settings set --console-url {}/", s.api));
+    cli_ok(
+        &s,
+        &format!(
+            "trust create rel --issuer {issuer} --claim repository=org/app --repos out --user ci"
+        ),
+    );
+    let cfg = s.dir.path().join("ci-cfg");
+    let saved = cfg.join("pkgpod/client.json");
+    let f = s.dir.path().join("app.tar.gz");
+    std::fs::write(&f, "app 1.0.0").unwrap();
+    let up = ["upload", "out", f.to_str().unwrap(), "-s", "path=ci/run-1/"];
+    let (code, out, err) = in_ci(&s, &cfg, &issuer, "ci-secret", &up);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("logged in with the CI's OIDC token as ci by trust rule rel")
+            && err.contains(&format!("token saved in {}", saved.display())),
+        "{err}"
+    );
+    let kept: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert!(
+        kept["token"].as_str().is_some_and(|t| !t.is_empty()),
+        "{kept}"
+    );
+    assert!(kept["expires"].as_i64().is_some(), "{kept}");
+    assert!(cli_ok(&s, "ls out ci/run-1").contains("app.tar.gz"));
+
+    // The next run: the saved token, nothing exchanged.
+    let (code, out, err) = in_ci(&s, &cfg, &issuer, "ci-secret", &["whoami"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("ci at ") && out.contains(&format!("from {}", saved.display())),
+        "{out}"
+    );
+    assert!(!err.contains("OIDC"), "{err}");
+    // Ended: exchanged again.
+    let mut ended = kept.clone();
+    ended["expires"] = json!(1);
+    std::fs::write(&saved, ended.to_string()).unwrap();
+    let (code, out, err) = in_ci(&s, &cfg, &issuer, "ci-secret", &["whoami"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("from the CI's OIDC token, exchanged for this run"),
+        "{out}"
+    );
+    assert!(err.contains("logged in with the CI's OIDC token"), "{err}");
+    let again: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_ne!(again["token"], kept["token"]);
+
+    // A token given wins; a job whose token is not given goes on
+    // without one, said why.
+    let tok = cli_ok(&s, "-q token create mine").trim().to_string();
+    let (code, out, err) = in_ci(&s, &cfg, &issuer, "ci-secret", &["--token", &tok, "whoami"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("admin (server admin) at") && !err.contains("OIDC"),
+        "{out}{err}"
+    );
+    let fresh = s.dir.path().join("ci-cfg2");
+    let (code, _, err) = in_ci(&s, &fresh, &issuer, "wrong", &["ls", "out"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("no token given, and no OIDC token from the CI"),
+        "{err}"
+    );
+    assert!(!fresh.join("pkgpod/client.json").exists());
+}
+
+/// `pkgpod` with home `home` (docker's and cargo's files there, its
+/// ~/.local/bin first on PATH), the server's saved login, `stdin`
+/// written to it: its exit code, output and errors.
+fn in_home(s: &Server, home: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
+    in_home_as(s, &mut s.cmd(), home, args, stdin)
+}
+
+/// [`in_home`] of command `c` (a link to pkgpod, set up as
+/// [`Server::cmd`]).
+fn in_home_as(
+    _: &Server,
+    c: &mut Command,
+    home: &Path,
+    args: &[&str],
+    stdin: &str,
+) -> (i32, String, String) {
+    let path = format!(
+        "{}:{}",
+        home.join(".local/bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    c.env("HOME", home)
+        .env("CARGO_HOME", home.join("cargo"))
+        .env_remove("DOCKER_CONFIG")
+        .env("PATH", path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch = c.spawn().unwrap();
+    ch.stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let o = ch.wait_with_output().unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).to_string(),
+        String::from_utf8_lossy(&o.stderr).to_string(),
+    )
+}
+
+/// Docker's helper: installed into a home's config.json (what is there
+/// kept) with docker-credential-pkgpod on PATH; as docker runs it, the
+/// server's token for its addresses alone, docker login's token or
+/// password kept, erase forgetting it, list; uninstalled, what is not
+/// pkgpod's stays.
+#[test]
+fn cli_docker_credential_helper() {
+    let s = Server::start();
+    add_users(&s, &["alice"]);
+    let reg = format!("http://127.0.0.1:{}/", s.serve_port);
+    s.mkrepo(&format!("img --format oci -s urls={reg}"));
+    let home = s.dir.path().join("home");
+    std::fs::create_dir_all(home.join(".docker")).unwrap();
+    let before = json!({"auths": {"example.org": {"auth": "aGVsbG8="}}, "credHelpers": {"gcr.io": "gcloud"}});
+    std::fs::write(home.join(".docker/config.json"), before.to_string()).unwrap();
+    let (code, out, err) = in_home(&s, &home, &["credential", "install", "docker"], "");
+    assert_eq!(code, 0, "{err}");
+    let api_key = s.api.trim_start_matches("http://").to_string();
+    let reg_key = format!("127.0.0.1:{}", s.serve_port);
+    assert!(
+        out.contains(&format!("docker asks pkgpod for {api_key}, {reg_key}")),
+        "{out}"
+    );
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".docker/config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["auths"], before["auths"], "{cfg}");
+    assert_eq!(
+        cfg["credHelpers"],
+        json!({"gcr.io": "gcloud", api_key.clone(): "pkgpod", reg_key.clone(): "pkgpod"}),
+        "{cfg}"
+    );
+    let link = home.join(".local/bin/docker-credential-pkgpod");
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_pkgpod"))
+    );
+
+    // As docker runs it.
+    let helper = |args: &[&str], stdin: &str| {
+        let c = s.cmd();
+        let mut l = Command::new(&link);
+        for (k, v) in c.get_envs() {
+            match v {
+                Some(v) => l.env(k, v),
+                None => l.env_remove(k),
+            };
+        }
+        in_home_as(&s, &mut l, &home, args, stdin)
+    };
+    let saved = |s: &Server| {
+        let p = s.dir.path().join("cfg/pkgpod/client.json");
+        serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap()["token"].clone()
+    };
+    let (code, out, err) = helper(&["get"], &reg_key);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v,
+        json!({"ServerURL": reg_key, "Username": "token", "Secret": saved(&s)})
+    );
+    let (code, out, _) = helper(&["get"], "registry.example.org");
+    assert_eq!(
+        (code, out.trim()),
+        (1, "credentials not found in native keychain")
+    );
+    let (code, out, _) = helper(&["list"], "");
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({api_key.clone(): "token"})
+    );
+
+    // docker login: a token kept as it is, a password for a login token.
+    let tok = cli_ok(&s, "-q token create pushes --write")
+        .trim()
+        .to_string();
+    let creds = json!({"ServerURL": reg_key, "Username": "token", "Secret": tok});
+    let (code, _, err) = helper(&["store"], &creds.to_string());
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(saved(&s), json!(tok));
+    let creds = json!({"ServerURL": reg_key, "Username": "alice", "Secret": "alice-password"});
+    let (code, _, err) = helper(&["store"], &creds.to_string());
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(s.json(&["whoami"])["user"]["name"], "alice");
+    let elsewhere =
+        json!({"ServerURL": "registry.example.org", "Username": "token", "Secret": tok});
+    assert_eq!(helper(&["store"], &elsewhere.to_string()).0, 1);
+    let (code, _, err) = helper(&["erase"], &reg_key);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(saved(&s), json!(""));
+    assert_eq!(helper(&["get"], &reg_key).0, 1);
+
+    // Uninstalled: gcr.io's helper and the auths stay; the link goes.
+    let (code, out, err) = in_home(&s, &home, &["credential", "uninstall", "docker"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("docker asks pkgpod no more for"), "{out}");
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".docker/config.json")).unwrap()).unwrap();
+    assert_eq!(cfg, before);
+    assert!(std::fs::symlink_metadata(&link).is_err());
+}
+
+/// Cargo's provider: installed into a home's config.toml (what is there
+/// kept); protocol 1 as cargo speaks it: the server's token for its
+/// registries alone, login and logout keeping and forgetting it; with
+/// cargo itself, a publish that takes its token from it; uninstalled,
+/// the rest stays.
+#[test]
+fn cli_cargo_credential_provider() {
+    let s = Server::start();
+    let at = s.url("/crates/");
+    s.mkrepo(&format!("crates --format cargo -s urls={at}"));
+    let home = s.dir.path().join("home");
+    std::fs::create_dir_all(home.join("cargo")).unwrap();
+    let before =
+        "[net]\nretry = 2\n\n[registries.other]\nindex = \"sparse+https://example.org/index/\"\n";
+    let toml = home.join("cargo/config.toml");
+    std::fs::write(&toml, before).unwrap();
+    let (code, out, err) = in_home(&s, &home, &["credential", "install", "cargo"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("cargo asks pkgpod for crates"), "{out}");
+    let exe = env!("CARGO_BIN_EXE_pkgpod");
+    let provider = format!("credential-provider = [\"{exe}\", \"credential\", \"cargo\"]");
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        format!("{before}\n[registries.crates]\nindex = \"sparse+{at}index/\"\n{provider}\n")
+    );
+    // Again: the same.
+    in_home(
+        &s,
+        &home,
+        &["credential", "install", "cargo", "--repo", "crates"],
+        "",
+    );
+    assert!(
+        std::fs::read_to_string(&toml)
+            .unwrap()
+            .matches("credential-provider")
+            .count()
+            == 1
+    );
+
+    // Protocol 1, as cargo speaks it (run with its flag alone).
+    let req = |index: &str, kind: &str, more: Value| {
+        let mut r = json!({
+            "v": 1, "registry": {"index-url": index, "name": "crates"}, "kind": kind,
+            "args": ["credential", "cargo"],
+        });
+        for (k, v) in more.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r.to_string()
+    };
+    let ours = format!("sparse+{at}index/");
+    let token = cli_ok(&s, "-q token create pub --write").trim().to_string();
+    let lines = [
+        req(&ours, "get", json!({"operation": "read"})),
+        req(
+            "sparse+https://example.org/index/",
+            "get",
+            json!({"operation": "read"}),
+        ),
+        req(&ours, "login", json!({"token": token})),
+        req(
+            &ours,
+            "get",
+            json!({"operation": "publish", "name": "hello", "vers": "1.0.0", "cksum": "00"}),
+        ),
+        req(&ours, "logout", json!({})),
+        req(&ours, "get", json!({"operation": "read"})),
+        json!({"v": 2}).to_string(),
+    ];
+    // The admin's login, in a config of its own: login and logout
+    // change it.
+    let xdg = home.join(".config");
+    std::fs::create_dir_all(xdg.join("pkgpod")).unwrap();
+    let login = s.dir.path().join("cfg/pkgpod/client.json");
+    std::fs::copy(login, xdg.join("pkgpod/client.json")).unwrap();
+    let mut c = s.cmd();
+    c.env("XDG_CONFIG_HOME", &xdg);
+    let (code, out, err) = in_home_as(
+        &s,
+        &mut c,
+        &home,
+        &["--cargo-plugin"],
+        &(lines.join("\n") + "\n"),
+    );
+    assert_eq!(code, 0, "{err}");
+    let got: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(got[0], json!({"v": [1]}));
+    assert_eq!(got[1]["Ok"]["kind"], "get", "{}", got[1]);
+    assert!(
+        got[1]["Ok"]["token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty() && t != token)
+    );
+    assert_eq!(got[2], json!({"Err": {"kind": "url-not-supported"}}));
+    assert_eq!(got[3], json!({"Ok": {"kind": "login"}}));
+    assert_eq!(
+        got[4]["Ok"]["token"],
+        json!(token),
+        "the login's, kept: {}",
+        got[4]
+    );
+    assert_eq!(got[5], json!({"Ok": {"kind": "logout"}}));
+    assert_eq!(got[6]["Err"]["kind"], "not-found", "{}", got[6]);
+    assert_eq!(got[7]["Err"]["kind"], "other", "{}", got[7]);
+
+    // Cargo itself: a publish with the token pkgpod has.
+    if pkgpod_deb::testutil::have("cargo") {
+        let home2 = s.dir.path().join("home2");
+        let kept = json!({"url": s.api, "token": token});
+        let cfg = home2.join(".config/pkgpod");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("client.json"), kept.to_string()).unwrap();
+        let mut c = s.cmd();
+        c.env("XDG_CONFIG_HOME", home2.join(".config"));
+        let (code, _, err) =
+            in_home_as(&s, &mut c, &home2, &["credential", "install", "cargo"], "");
+        assert_eq!(code, 0, "{err}");
+        let src = "pub fn hello() -> &'static str { \"hello\" }\n";
+        let d = cargo_crate(&home2, "hello_pod", "1.0.0", "", ("lib.rs", src));
+        let publish = ["publish", "--registry", "crates", "--no-verify"];
+        let (ok, out) = cargo_with(&home2, &d, &publish, None, None);
+        assert!(ok, "{out}");
+        let v = s.json(&["versions", "crates"]);
+        assert_eq!(v[0]["summary"], "publish hello_pod 1.0.0", "{v}");
+    }
+
+    // Uninstalled: the rest stays.
+    let (code, _, err) = in_home(&s, &home, &["credential", "uninstall", "cargo"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        format!("{before}\n[registries.crates]\nindex = \"sparse+{at}index/\"\n")
+    );
 }

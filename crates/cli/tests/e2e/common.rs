@@ -321,6 +321,15 @@ impl Server {
         c.env("XDG_CONFIG_HOME", self.dir.path().join("cfg"))
             .env("PKGPOD_URL", &self.api)
             .env_remove("PKGPOD_TOKEN");
+        // Lane c (P11b): a CI identity the tests run with is exchanged
+        // for a token where none is given: the tests give their own.
+        for k in [
+            "PKGPOD_OIDC_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        ] {
+            c.env_remove(k);
+        }
         c
     }
 

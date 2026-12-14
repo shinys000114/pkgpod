@@ -183,6 +183,7 @@ pub(super) fn login_device(url: &str, out: Out) -> Result<(), CliError> {
             let p = save(&Saved {
                 url: c.base.clone(),
                 token: token.to_string(),
+                expires: None,
             })?;
             let who = json!({
                 "user": v["info"]["user"], "expires": v["info"]["expires"], "saved_in": p,
