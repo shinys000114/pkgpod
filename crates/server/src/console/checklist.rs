@@ -219,7 +219,9 @@ pub(crate) async fn hide(State(app): St, v: Viewer) -> Response {
 
 /// POST `/c/checklist/admin-file/delete` (`at` home or health): the
 /// first admin's password file deleted: only the one the server wrote
-/// ([`crate::auth::Auth::admin_file`]), nothing a form names.
+/// ([`crate::auth::Auth::admin_file`]), nothing a form names. Lane s
+/// (P12b): one already gone (deleted by hand, or by another admin
+/// first) is said so, and no deletion is audited.
 pub(crate) async fn admin_file_delete(
     State(app): St,
     v: Viewer,
@@ -235,23 +237,22 @@ pub(crate) async fn admin_file_delete(
             return Err(Error::NotFound("no first admin's password file".into()));
         };
         let path = f.display().to_string();
-        match std::fs::remove_file(&f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let said = match std::fs::remove_file(&f) {
+            Ok(()) => {
+                app.auth
+                    .audit(c.name(), "admin password file delete", "", &path);
+                format!("Deleted {path}.")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "It was already gone.".into(),
             Err(e) => return Err(Error::Invalid(format!("{path}: {e}"))),
-        }
-        app.auth
-            .audit(c.name(), "admin password file delete", "", &path);
-        Ok((path, drawn(app, home)))
+        };
+        Ok((said, drawn(app, home)))
     })
     .await;
     match res {
-        Ok((path, html)) => {
+        Ok((said, html)) => {
             let mut r = Html(html).into_response();
-            super::plans::triggered(
-                &mut r,
-                json!({ "pkgpod-toast": format!("Deleted {path}.") }),
-            );
+            super::plans::triggered(&mut r, json!({ "pkgpod-toast": said }));
             r
         }
         Err(e) => err_part(e),

@@ -66,6 +66,9 @@ const SESSION_SECS: i64 = 12 * 3600;
 #[template(path = "sso.html")]
 struct SsoPage {
     css: &'static str,
+    /// Lane s (P12b): the server's name, logo and accent, as on the
+    /// login page.
+    brand: crate::ops::brand::Brand,
     title: String,
     text: String,
     error: bool,
@@ -76,11 +79,12 @@ struct SsoPage {
 }
 
 /// A page saying why a sign-in stopped, with a link back to log in.
-fn stopped(status: StatusCode, text: impl Into<String>) -> Response {
-    stopped_to(status, text, "/login", "Back to the login page")
+async fn stopped(app: &Arc<App>, status: StatusCode, text: impl Into<String>) -> Response {
+    stopped_to(app, status, text, "/login", "Back to the login page").await
 }
 
-fn stopped_to(
+async fn stopped_to(
+    app: &Arc<App>,
     status: StatusCode,
     text: impl Into<String>,
     link: &str,
@@ -88,6 +92,7 @@ fn stopped_to(
 ) -> Response {
     let mut r = render(&SsoPage {
         css: css_path(),
+        brand: super::brand::brand_of(app).await,
         title: "Not signed in".into(),
         text: text.into(),
         error: true,
@@ -100,9 +105,16 @@ fn stopped_to(
 }
 
 /// A page that moves on to `to` (a page of the console's) at once.
-fn moved_on(title: &str, text: String, to: &str, link_text: &str) -> Response {
+async fn moved_on(
+    app: &Arc<App>,
+    title: &str,
+    text: String,
+    to: &str,
+    link_text: &str,
+) -> Response {
     render(&SsoPage {
         css: css_path(),
+        brand: super::brand::brand_of(app).await,
         title: title.into(),
         text,
         error: false,
@@ -218,20 +230,24 @@ pub(crate) async fn sso_start(
         Ok(i) if i.enabled && i.oauth() => i,
         Ok(_) | Err(Error::NotFound(_)) => {
             return stopped(
+                &app,
                 StatusCode::NOT_FOUND,
                 format!("There is no sign-in integration {name} to sign in with."),
-            );
+            )
+            .await;
         }
-        Err(e) => return stopped(e.status(), told(e)),
+        Err(e) => return stopped(&app, e.status(), told(e)).await,
     };
     let Some(console) = crate::ops::cli_dl::console_url(&app) else {
         return stopped(
+            &app,
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
                 "Signing in with {name} is not set up yet: a server admin must set the console \
                  address (console_url) first."
             ),
-        );
+        )
+        .await;
     };
     let link = q.link.as_deref().is_some_and(|l| !l.is_empty() && l != "0");
     let user = match (link, signed_in(&app, &h)) {
@@ -239,11 +255,13 @@ pub(crate) async fn sso_start(
         (true, Some(u)) => Some(u),
         (true, None) => {
             return stopped_to(
+                &app,
                 StatusCode::UNAUTHORIZED,
                 format!("Log in first, then link your {name} account under My account."),
                 "/login?next=/account",
                 "Log in",
-            );
+            )
+            .await;
         }
     };
     let back = i.redirect_uri(&console);
@@ -255,12 +273,14 @@ pub(crate) async fn sso_start(
             Err(e) => {
                 tracing::warn!("sign-in {name}: {e}");
                 return stopped(
+                    &app,
                     StatusCode::BAD_GATEWAY,
                     format!(
                         "{name} could not be reached: {e}. Try again later, or ask a server \
                          admin to check the sign-in integration."
                     ),
-                );
+                )
+                .await;
             }
         };
     // One secret for the flows a browser has under way (two tabs).
@@ -327,7 +347,7 @@ pub(crate) async fn sso_start(
     })
     .await;
     if let Err(e) = kept {
-        return stopped(e.status(), told(e));
+        return stopped(&app, e.status(), told(e)).await;
     }
     let mut r = Redirect::to(&start.url).into_response();
     r.headers_mut()
@@ -385,13 +405,14 @@ async fn callback(
 ) -> Response {
     let gone = || {
         stopped(
+            app,
             StatusCode::BAD_REQUEST,
             "This sign-in was not begun in this browser, was used already, or took longer than \
              10 minutes. Start again from the login page.",
         )
     };
     let Some((secret, next)) = api::cookie(h, flow_cookie(sec)).and_then(|c| flow_of(&c)) else {
-        return gone();
+        return gone().await;
     };
     let key = flow_key(&q.state, &secret);
     let n = name.to_string();
@@ -418,8 +439,8 @@ async fn callback(
     .await;
     let (flow, i) = match taken {
         Ok((Some(f), i)) => (f, i),
-        Ok((None, _)) | Err(Error::NotFound(_)) => return gone(),
-        Err(e) => return stopped(e.status(), told(e)),
+        Ok((None, _)) | Err(Error::NotFound(_)) => return gone().await,
+        Err(e) => return stopped(app, e.status(), told(e)).await,
     };
     let start_again = "Start again from the login page, or sign in another way.";
     if let Some(e) = q.error.as_deref() {
@@ -429,25 +450,31 @@ async fn callback(
             .filter(|d| !d.is_empty())
             .unwrap_or(e);
         return stopped(
+            app,
             StatusCode::FORBIDDEN,
             format!("{name} did not sign you in: {why}. {start_again}"),
-        );
+        )
+        .await;
     }
     if !i.enabled || !i.oauth() {
         return stopped(
+            app,
             StatusCode::FORBIDDEN,
             format!("Signing in with {name} was turned off. Sign in another way."),
-        );
+        )
+        .await;
     }
     let Some(console) = crate::ops::cli_dl::console_url(app) else {
         return stopped(
+            app,
             StatusCode::SERVICE_UNAVAILABLE,
             format!("Signing in with {name} is not set up: the console address is not set."),
-        );
+        )
+        .await;
     };
     let client_secret = match i.secret(app) {
         Ok(s) => s.unwrap_or_default(),
-        Err(e) => return stopped(e.status(), told(e)),
+        Err(e) => return stopped(app, e.status(), told(e)).await,
     };
     let ext = match crate::sso::finish_with(
         &app.egress(),
@@ -467,9 +494,11 @@ async fn callback(
         Err(e) => {
             tracing::warn!("sign-in {name}: {e}");
             return stopped(
+                app,
                 StatusCode::BAD_GATEWAY,
                 format!("{name} did not sign you in: {e}. {start_again}"),
-            );
+            )
+            .await;
         }
     };
     match flow.user {
@@ -498,13 +527,17 @@ async fn link(app: &Arc<App>, i: Integration, ext: crate::sso::ExternalUser, uid
     })
     .await;
     match done {
-        Ok(there) => moved_on(
-            "Linked",
-            format!("Your {name} account {there} is linked: you can sign in with it now."),
-            "/account",
-            "Back to My account",
-        ),
-        Err(e) => stopped_to(e.status(), told(e), "/account", "Back to My account"),
+        Ok(there) => {
+            moved_on(
+                app,
+                "Linked",
+                format!("Your {name} account {there} is linked: you can sign in with it now."),
+                "/account",
+                "Back to My account",
+            )
+            .await
+        }
+        Err(e) => stopped_to(app, e.status(), told(e), "/account", "Back to My account").await,
     }
 }
 
@@ -551,7 +584,7 @@ async fn sign_in(
     .await;
     let user = match found {
         Ok(u) => u,
-        Err(e) => return stopped(e.status(), told(e)),
+        Err(e) => return stopped(app, e.status(), told(e)).await,
     };
     let ua = h
         .get(header::USER_AGENT)
@@ -565,18 +598,20 @@ async fn sign_in(
     };
     let (sid, _) = match app.auth.start_session(&user, &new) {
         Ok(s) => s,
-        Err(e) => return stopped(e.status(), told(e)),
+        Err(e) => return stopped(app, e.status(), told(e)).await,
     };
     app.auth
         .audit(&user.name, "login", &user.name, &format!("console, {name}"));
     super::login::mark_logged_in(app);
     let to = if next.is_empty() { "/" } else { next };
     let mut r = moved_on(
+        app,
         "Signed in",
         format!("Signed in as {} with {name}.", user.name),
         to,
         "Go on",
-    );
+    )
+    .await;
     r.headers_mut().append(
         header::SET_COOKIE,
         cookie_header(api::session_cookie(app, h), &sid, SESSION_SECS, sec),

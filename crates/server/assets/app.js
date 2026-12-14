@@ -2360,11 +2360,14 @@
   // Keys: Ctrl-K (⌘K) anywhere; in the palette the arrows and Enter;
   // elsewhere, not while typing in a field nor over a drawer or a
   // window, ? (this list), g r, g a and y (a repository's address).
+  // Lane s (P12b): on macOS, Ctrl-K in a text field stays the field's
+  // (delete to the end of the line); ⌘K opens the palette there.
   var gAt = 0;
   document.addEventListener("keydown", function (ev) {
     var p = pal();
     if (!p) return;
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (ev.key === "k" || ev.key === "K")) {
+    var mod = ev.metaKey || (ev.ctrlKey && !(mac && typing(ev.target)));
+    if (mod && !ev.altKey && !ev.shiftKey && (ev.key === "k" || ev.key === "K")) {
       ev.preventDefault();
       if (p.classList.contains("on")) kit().close();
       else openPalette();

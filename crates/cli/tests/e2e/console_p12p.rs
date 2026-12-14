@@ -537,9 +537,34 @@ fn console_setup_checklist() {
     );
     let file = s.dir.path().join("data/admin-password");
     assert!(file.exists());
-    let said = boss.send("/c/checklist/admin-file/delete", &[("at", "health")]);
+    let delete = || {
+        let r = boss
+            .post("/c/checklist/admin-file/delete")
+            .form(&[("at", "health")])
+            .send()
+            .unwrap();
+        let toast = r.headers()["hx-trigger"].to_str().unwrap().to_string();
+        (toast, r.text().unwrap())
+    };
+    let (toast, said) = delete();
     assert!(said.contains("password file is gone."), "{said}");
+    assert!(
+        toast.contains("Deleted ") && toast.contains("admin-password"),
+        "{toast}"
+    );
     assert!(!file.exists());
+    // Lane s (P12b): from a page shown before (another admin's first):
+    // already gone, said so, and no second deletion audited.
+    let (toast, said) = delete();
+    assert!(said.contains("password file is gone."), "{said}");
+    assert!(toast.contains("It was already gone."), "{toast}");
+    let v = s.json(&["audit", "--all"]);
+    let rows = v["rows"].as_array().unwrap();
+    let deleted = rows
+        .iter()
+        .filter(|r| r["action"] == "admin password file delete")
+        .count();
+    assert_eq!(deleted, 1, "{v}");
 }
 
 /// An empty hosted repository's page shows who may upload to it three

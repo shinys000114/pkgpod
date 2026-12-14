@@ -1886,7 +1886,9 @@ a webhook whose last delivery failed, a signing key that ends within
 the system unless the theme button says otherwise (this browser only).
 
 Ctrl-K (⌘K on macOS), or Commands in your name's menu, opens the
-command palette on every page: typing filters it, the arrow keys pick
+command palette on every page (on macOS, Ctrl-K in a text field stays
+the field's, deleting to the end of the line, and ⌘K opens the palette
+there): typing filters it, the arrow keys pick
 a row and Enter opens it. Its rows are the pages you may go to, the
 repositories you may read (name, kind and format) and what you may do
 (New repository for server admins, Sync now of a mirror and Upload to a
@@ -2091,7 +2093,8 @@ default signing key, a backup directory (`backup_dir`), two-step
 sign-in for every server admin (or `two_factor` asking it of them),
 and the first admin's password file gone (Delete it deletes only the
 file the first start wrote, asked first, audited as `admin password
-file delete`); each says what is done and links where the rest is
+file delete`; when the file is gone already it says so and audits
+nothing); each says what is done and links where the rest is
 done. Hide keeps it off home until what is left changes; Health lists
 it while anything is. It is loaded after the page, so home is as
 quick as before.

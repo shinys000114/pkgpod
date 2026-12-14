@@ -241,6 +241,12 @@ mod tests {
                     bad.push(e.file_name().to_string_lossy().into_owned());
                 }
             }
+            // Lane s (P12b): a page of its own (no frame) as well.
+            if t.lines()
+                .any(|l| l.starts_with("<title>") && l.contains("pkgpod"))
+            {
+                bad.push(e.file_name().to_string_lossy().into_owned());
+            }
         }
         assert!(bad.is_empty(), "titles with pkgpod written in: {bad:?}");
     }

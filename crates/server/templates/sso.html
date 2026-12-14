@@ -3,18 +3,18 @@
    moved on (a session cookie set by this answer is SameSite=Strict, so
    the next page is asked from this one, same-site), or why not. #}
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if brand.accent.is_some() %} class="{{ brand.class() }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if let Some(to) = refresh %}<meta http-equiv="refresh" content="0; url={{ to }}">{% endif %}
-<title>{{ title }} · pkgpod</title>
+<title>{{ title }} · {{ brand.name }}</title>
 <link rel="stylesheet" href="{{ css }}">
 </head>
 <body>
 <div class="login-wrap">
 <div class="login">
-  <span class="brand"><span class="logo">p</span>pkgpod</span>
+  <span class="brand">{% if let Some(v) = brand.logo %}<img src="/ui/logo?v={{ v }}" alt="">{% else %}<span class="logo">p</span>{% endif %}{{ brand.name }}</span>
   <h1>{{ title }}</h1>
   <p{% if error %} class="error"{% endif %}>{{ text }}</p>
   <a class="btn primary" href="{{ link }}">{{ link_text }}</a>

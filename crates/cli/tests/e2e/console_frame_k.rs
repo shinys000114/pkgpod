@@ -322,6 +322,33 @@ fn console_branding_and_link_previews() {
     );
 }
 
+/// Lane s (P12b): a sign-in's own pages (one that stopped, one that
+/// moves on) name the server, with its accent, as the login page does.
+#[test]
+fn console_sign_in_pages_name_the_brand() {
+    let s = Server::start();
+    let boss = Console::admin(&s, "boss");
+    let said = boss.send(
+        "/c/settings/branding",
+        &[("brand_name", "Build farm"), ("brand_accent", "green")],
+    );
+    assert!(said.contains("Saved"), "{said}");
+    let r = plain_browser()
+        .get(format!("{}/login/sso/nothing", s.api))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    let page = r.text().unwrap();
+    for want in [
+        "<html lang=\"en\" class=\"acc-green\">",
+        "<title>Not signed in · Build farm</title>",
+        "<span class=\"logo\">p</span>Build farm</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("pkgpod"), "{page}");
+}
+
 /// `t` with the HTML escapes askama writes undone.
 fn unhtml(t: &str) -> String {
     t.replace("&#39;", "'")
