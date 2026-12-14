@@ -1071,7 +1071,8 @@ Activity (`/activity`) has what runs now, what comes in the next 24
 hours and what happened, by repository, kind and who; others than server
 admins see only the repositories they read, and no sign-ins, people or
 server settings; it reads what was done to the repositories they change
-at once, the newest 400 rows. People (`/people`) lists people, teams and
+at once, 400 rows of each a read, and Older goes back. People
+(`/people`) lists people, teams and
 tokens, each with what it can do in each repository and why, in one
 clause (a token for paths of a files repository uploads there: Upload to
 monthly/; one that may upload reads a proxy or a mirror, and is told
@@ -1111,6 +1112,58 @@ the console's own script and style. Over https (TLS, or
 `X-Forwarded-Proto: https`) the session cookie is
 `__Host-pkgpod_session`, `Secure`, which no other host or plain http
 page can set in its place.
+
+The console's tools: Ctrl-K (⌘K) opens a command palette that goes to
+a page, a repository or an action the viewer may take, and keys do the
+rest (`?` lists them: `/`, `g r`, `g a`, `y`, Esc). Server › Branding
+gives the console, the public repository pages and the host pages a
+server name, one of eight accent colours and an SVG or PNG logo
+(settings `brand_name` and `brand_accent`; the logo by `PUT` and
+`DELETE /api/v1/settings/logo`, served at `/.well-known/pkgpod/logo`
+on every host; all three in the dump); the pages anyone may see carry
+link previews (og:title, og:description, og:url). Each repository and
+server setting has an (i) that says what it does and what it costs; a
+repository's Settings show the change made as `pkgpod repo set` and as
+the API's PATCH; Basics checks each saved address from the server and
+tells server admins how to point a name here (DNS records, a Caddy
+site). How to install opens on one line (`curl -fsSL <address>setup.sh
+| sudo sh`, the script folded below it) for hosted deb, rpm and apk
+repositories and re-signed deb mirrors.
+
+Lists are in pages: Packages (hosted and mirror), a proxy's Packages
+and Search say "1–100 of 1,240", 50 to 500 a page, with the filter,
+release, page and size in the address. Server › Audit log filters by
+who, kind, repository, target and days, pages by row (Older, Newer),
+shows each row's client address and detail, exports the rows found as
+CSV and sets `audit_days`; Activity › Audit log shows a repository's
+admins the rows of the repositories they administer, and Activity goes
+back with Older under any filter. Charts are drawn from stored data,
+each with its table: a hosted repository's downloads (30 days, or a
+year by week), a package's 30 days and a mirror's last 20 syncs (time
+taken, bytes fetched, failures).
+
+A package's Scripts tab shows its deb maintainer scripts or rpm
+scriptlets (read from the stored package when viewed, capped), and
+Compare sets another version of it in the same repository beside it
+(files added and removed, the size change, the scripts as a diff). A
+group's Members tab adds a member found by name, takes one out and
+moves one in place, each change sent with the list as shown, so that a
+change made meanwhile is not written over. A repository's page names
+the groups that read it, and its admins may leave one they do not
+administer. A mirror's or proxy's Upstream says whether a server admin
+trusted its address, with Trust this address (`trust_address: false`
+in `PATCH /api/v1/repos/<name>` takes it back). Server › Outbound sets
+`upstream_allow` and `egress_proxy`; Storage gains the disk
+thresholds, `scrub_days`, `quota_default_mib` and the read caches;
+Addresses gains `max_requests`; Signing keys lists rotations, starts
+one and ends one now (End now, `POST /api/v1/keys/<name>/rotate/end`,
+`pkgpod key rotate <key> --end`) or stops it. A server admin's home
+lists what setting the server up leaves (a public address, a signing
+key, backups, two-step sign-in for admins, the first admin's password
+file, with Delete it) until Hide; an empty hosted repository shows
+three first steps, an empty proxy how to fill its cache, and a proxy's
+package not fetched yet offers Fetch from upstream now to writers and
+the client command to readers instead of an error.
 
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
