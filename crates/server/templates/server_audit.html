@@ -1,7 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Lane l (P12a): Server › Audit log: every row, with its client address, and how long rows are kept. #}
 {% extends "server_base.html" %}
-{% block title %}Audit log · Server · pkgpod{% endblock %}
+{% block title %}Audit log · Server · {{ s.brand.name }}{% endblock %}
 {% block section %}
 {% include "audit_body.html" %}
 <h2 class="sec" id="audit-days">How long the audit log keeps rows</h2>

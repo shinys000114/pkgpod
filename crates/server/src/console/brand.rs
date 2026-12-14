@@ -225,3 +225,23 @@ pub(crate) fn og_html(og: &Og, site: &str) -> String {
         esc(&og.url),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    /// Every console page's title ends in the server's name, the brand
+    /// a server admin gave it, not "pkgpod" written in.
+    #[test]
+    fn page_titles_end_in_the_brand_name() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut bad = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let t = std::fs::read_to_string(e.path()).unwrap();
+            for line in t.lines().filter(|l| l.contains("{% block title %}")) {
+                if line.contains("pkgpod{% endblock %}") {
+                    bad.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(bad.is_empty(), "titles with pkgpod written in: {bad:?}");
+    }
+}

@@ -2,7 +2,7 @@
 {# Lane p (P12a): a proxy's package nobody has asked for yet (ProxyMiss):
    its writers fetch it now, its readers ask for it through a client. #}
 {% extends "base.html" %}
-{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block title %}{{ name }} · {{ repo }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
 {% block main %}
 <div class="head">

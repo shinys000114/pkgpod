@@ -1,7 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {# Lane l (P12a): Activity › Audit log: what was done to the repositories the viewer administers, as their Activity tabs show it, without client addresses. #}
 {% extends "base.html" %}
-{% block title %}Audit log · Activity · pkgpod{% endblock %}
+{% block title %}Audit log · Activity · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/activity">Activity</a><span class="sep" aria-hidden="true">/</span><b>Audit log</b>{% endblock %}
 {% block main %}
 <div class="head"><div><h1>Audit log</h1><p class="what">{% if mine.is_empty() %}You manage no repository: a repository's audit rows are shown to its admins.{% else %}Who changed what in the repositories you manage: {{ mine }}.{% endif %}</p></div></div>
