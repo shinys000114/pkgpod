@@ -1095,6 +1095,9 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         ("token_idle_days", "400", "400"),
         // Lane d (P10b).
         ("quota_default_mib", "5", "5"),
+        // Lane k (P12a).
+        ("brand_name", " Packages here ", "Packages here"),
+        ("brand_accent", "Teal", "teal"),
     ];
     let names: Vec<&str> = set.iter().map(|x| x.0).collect();
     assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());

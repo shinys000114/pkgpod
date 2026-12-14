@@ -2009,7 +2009,8 @@ Hooks (the server's hooks, each with what it runs, its time limit and
 the repositories that run it: Add hook and Change… in a drawer, a
 command one argument a line or an HTTP address with a secret never
 shown again; Test runs one on a sample upload and says its answer;
-Remove… is off while a repository runs it, saying which), Jobs, Logs (the server's recent events) and Audit log (who changed
+Remove… is off while a repository runs it, saying which), Branding (the
+server's name, logo and accent colour: [Branding](#branding)), Jobs, Logs (the server's recent events) and Audit log (who changed
 what, the newest 200). Health, drawn again every 15 seconds, says how
 many checks need you and lists every check the server tells without
 asking anything outside (listeners, signing keys, each disk and
@@ -2231,6 +2232,30 @@ the caller is shown it), to be changed again from there.
 ```json
 {"settings": {"members": ["team-npm", "npmjs"]}, "expect_members": ["team-npm", "old", "npmjs"]}
 ```
+
+### Branding
+
+Server › Branding sets how the server presents itself: its name
+(`brand_name`, at most 40 characters: in the console's top bar and its
+pages' titles, and on a public repository's page and a host page that
+has no title of its own), its accent colour (`brand_accent`: blue, the
+default, teal, green, purple, magenta, orange, brown or graphite, each
+a light and a dark shade that read clearly as buttons and links) and a
+logo shown in place of the square beside the name: an SVG (without a
+document type) or a PNG of at most 64 KiB, set by server admins with
+`PUT /api/v1/settings/logo` (the file as the body) and removed with
+`DELETE` there, audited by its version, kind and size. Anyone reads the
+logo at `/ui/logo` of the console and at `/.well-known/pkgpod/logo` of
+every serving host (pkgpod's own square where none is set), as an image
+whose scripts never run. Back to pkgpod's own clears all three. The
+name and the accent are settings as the others are (`pkgpod settings
+set --brand-name ... --brand-accent ...`); a dump carries all three.
+Directory listings below a repository's root keep pkgpod's colours.
+
+A link to a page anyone may see (a public repository's page here or in
+the console, a public package's, a host page) says, where it is pasted,
+what it links to: its title, a line about it and its address (Open
+Graph; no image). A host page's names no repository.
 
 ### The settings described
 

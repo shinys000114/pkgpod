@@ -7,6 +7,8 @@
 //! go out by, the CLI it hands out, Markdown notes, and what is wrong
 //! with it (doctor), and the held changes past their time.
 
+// Lane k (P12a): the server's name, accent and logo.
+pub mod brand;
 pub mod cache;
 pub mod cli_dl;
 pub mod daily;

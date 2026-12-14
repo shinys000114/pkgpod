@@ -20,6 +20,8 @@ pub(crate) mod addresses;
 // Lane s (P11a): the audit log, asked.
 pub(crate) mod audit;
 pub(crate) mod blobs;
+// Lane k (P12a): the server's logo.
+pub(crate) mod brand;
 pub(crate) mod contents;
 pub(crate) mod device;
 pub mod doctor;
@@ -1184,6 +1186,13 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/repos/{repo}/addresses/check",
             post(addresses::addresses_check),
+        )
+        // Lane k (P12a): the server's logo, set and removed.
+        .route(
+            "/api/v1/settings/logo",
+            put(brand::logo_put).delete(brand::logo_delete).layer(
+                axum::extract::DefaultBodyLimit::max(crate::ops::brand::LOGO_MAX + 1),
+            ),
         )
 }
 

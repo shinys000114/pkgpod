@@ -21,15 +21,46 @@ pub(crate) const PUBLIC_CSS: &str = include_str!("../../assets/public.css");
 
 /// A page: `title`, the dark bar's contents and the body, both HTML.
 pub(crate) fn frame(title: &str, bar: &str, body: &str) -> String {
+    frame_as(&Default::default(), None, title, bar, body)
+}
+
+/// Lane k (P12a): [`frame`] in the server's accent `b` (a class on the
+/// root element), with what a pasted link to it shows (`og`).
+pub(crate) fn frame_as(
+    b: &crate::ops::brand::Brand,
+    og: Option<&super::brand::Og>,
+    title: &str,
+    bar: &str,
+    body: &str,
+) -> String {
+    let class = match b.accent {
+        Some(_) => format!(" class=\"{}\"", b.class()),
+        None => String::new(),
+    };
+    let og = og
+        .map(|o| super::brand::og_html(o, &b.name))
+        .unwrap_or_default();
     format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!doctype html>\n<html lang=\"en\"{class}><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{}</title>\n<style>\n{PUBLIC_CSS}</style></head>\n\
+         <title>{}</title>\n{og}<style>\n{PUBLIC_CSS}</style></head>\n\
          <body><header class=\"bar\">{bar}</header>\n<main class=\"wrap\">{body}\
          <p class=\"foot-line\">Served by <a href=\"{}\">pkgpod</a></p></main></body></html>\n",
         crate::serving::html(title),
         env!("CARGO_PKG_REPOSITORY"),
     )
+}
+
+/// Lane k (P12a): the server's logo in a public page's bar, at this
+/// host's own path for it; none where none is set.
+pub(crate) fn bar_logo(b: &crate::ops::brand::Brand) -> String {
+    match &b.logo {
+        Some(v) => format!(
+            "<img class=\"logo\" src=\"/{}?v={v}\" alt=\"\">",
+            crate::ops::brand::SERVED.join("/")
+        ),
+        None => String::new(),
+    }
 }
 
 /// A row of the root page's package table.
@@ -42,8 +73,13 @@ pub struct RootPkg {
 
 /// A repository's root page, but its files.
 pub(crate) struct RootPage {
-    /// The host page's title, else the host's name; the host's name.
+    /// The host page's title, else the server's name where one is set,
+    /// else the host's name; the host's name.
     pub site: String,
+    /// Lane k (P12a): the server's name, accent and logo; what a pasted
+    /// link to a public repository's page shows.
+    pub brand: crate::ops::brand::Brand,
+    pub og: Option<super::brand::Og>,
     pub host: String,
     /// `/` is another page (the host's, another repository's).
     pub others: bool,
@@ -408,11 +444,25 @@ pub(crate) fn root_page(
         Vec::new()
     };
     let page = crate::serving::hosts::for_request(app, host);
+    let brand = crate::ops::brand::Brand::read(&app.db);
+    let og = crate::serving::visibility(app, r)
+        .is_public()
+        .then(|| super::brand::Og {
+            title: r.name.clone(),
+            description: match r.setting_str("description").trim() {
+                "" => format!("A {} repository.", format_title(app, r)),
+                d => d.to_string(),
+            },
+            url: super::usage::base_url(app, r, &urls, host),
+        });
     Some(RootPage {
         site: page
             .map(|p| p.title)
             .filter(|t| !t.is_empty())
+            .or_else(|| brand.named.then(|| brand.name.clone()))
             .unwrap_or_else(|| crate::routes::host_name(host).to_string()),
+        brand,
+        og,
         host: crate::routes::host_name(host).to_string(),
         others: raw_path != "/",
         name: r.name.clone(),
@@ -504,7 +554,8 @@ pub(crate) fn root_html(
     });
     let esc = crate::serving::html;
     let bar = format!(
-        "<span class=\"site\">{}</span><span class=\"where\">{} / <b>{}</b></span>{}",
+        "{}<span class=\"site\">{}</span><span class=\"where\">{} / <b>{}</b></span>{}",
+        bar_logo(&p.brand),
         esc(&p.site),
         esc(&p.host),
         esc(&p.name),
@@ -514,7 +565,15 @@ pub(crate) fn root_html(
             ""
         }
     );
-    frame(&p.name, &bar, &body)
+    frame_as(&p.brand, p.og.as_ref(), &p.name, &bar, &body)
+}
+
+/// A repository's format, as its title says it.
+fn format_title(app: &App, r: &pkgpod_engine::RepoInfo) -> String {
+    app.engine
+        .format(&r.format)
+        .map(|f| f.title().to_string())
+        .unwrap_or_else(|_| r.format.clone())
 }
 
 #[cfg(test)]

@@ -442,13 +442,23 @@ pub async fn index(
             shown = rows(&app2, &caller2, &host2, from);
         }
         let mirrors = mirror_lines(&app2, &caller2, &host2, from);
-        (shown, mirrors, page)
+        // Lane k (P12a): the server's brand; where a pasted link to the
+        // host's root goes.
+        let brand = crate::ops::brand::Brand::read(&app2.db);
+        let listeners = crate::ops::listeners::list(&app2.db).unwrap_or_default();
+        let console = crate::ops::cli_dl::console_url(&app2);
+        let at = format!(
+            "{}://{host2}/",
+            page_scheme(&listeners, console.as_deref(), &host2)
+        );
+        (shown, mirrors, page, (brand, at))
     })
     .await;
-    let Ok((rows, mirrors, page)) = built else {
+    let Ok((rows, mirrors, page, (brand, at))) = built else {
         return crate::serving::status(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let body = html(host, raw_path, &rows, &mirrors, page.as_ref());
+    let og = root.then(|| (brand.clone(), at));
+    let body = html(host, raw_path, &rows, &mirrors, page.as_ref(), &brand, og);
     let len = body.len();
     let mut r = (
         [
@@ -681,6 +691,10 @@ fn html(
     rows: &[Row],
     mirrors: &[MirrorRow],
     page: Option<&Page>,
+    // Lane k (P12a): the server's brand; at the host's root, where a
+    // pasted link to it goes.
+    brand: &crate::ops::brand::Brand,
+    og: Option<(crate::ops::brand::Brand, String)>,
 ) -> String {
     let shown = String::from_utf8_lossy(&crate::serving::percent_decode(raw_path)).into_owned();
     let name = crate::routes::host_name(host);
@@ -688,6 +702,7 @@ fn html(
         .map(|p| p.title.as_str())
         .filter(|t| !t.is_empty())
         .map(String::from)
+        .or_else(|| (brand.named && shown == "/").then(|| brand.name.clone()))
         .unwrap_or_else(|| {
             if shown == "/" {
                 name.to_string()
@@ -733,7 +748,8 @@ fn html(
         )
     };
     let bar = format!(
-        "<span class=\"site\">{}</span><span class=\"where\">{}</span>",
+        "{}<span class=\"site\">{}</span><span class=\"where\">{}</span>",
+        crate::console::bar_logo(brand),
         esc(&title),
         esc(&format!("{name}{shown}")),
     );
@@ -745,7 +761,13 @@ fn html(
         head = note(page.map(|p| p.header.as_str()), "head"),
         foot = note(page.map(|p| p.footer.as_str()), "foot"),
     );
-    crate::console::frame(&title, &bar, &body)
+    // Lane k (P12a): no repository's name in what a pasted link shows.
+    let og = og.map(|(b, url)| crate::console::Og {
+        title: title.clone(),
+        description: format!("Package repositories on {name}, served by {}.", b.name),
+        url,
+    });
+    crate::console::frame_as(brand, og.as_ref(), &title, &bar, &body)
 }
 
 #[cfg(test)]
@@ -975,7 +997,15 @@ mod tests {
             scope: None,
         };
         let all = rows(&app, &dev, "pkg.example.org", &list);
-        let page = html("pkg.example.org", "/", &all, &[], None);
+        let page = html(
+            "pkg.example.org",
+            "/",
+            &all,
+            &[],
+            None,
+            &Default::default(),
+            None,
+        );
         for (name, tag) in [
             ("hello", None),
             ("acme", Some("internal")),

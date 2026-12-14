@@ -665,6 +665,19 @@ fn console_changes_need_their_rights() {
             "Deleted version 1 of m/a.txt.",
         )
         .form("path=m/a.txt version=1"),
+        // Lane k (P12a): Server › Branding: the name and accent saved,
+        // a logo set and removed, by server admins.
+        ch(
+            ServerAdmin,
+            "/c/settings/branding",
+            "Saved: the server name and accent colour.",
+        )
+        .form("brand_name=Packages brand_accent=teal"),
+        Change {
+            file: Some(("logo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")),
+            ..ch(ServerAdmin, "/c/settings/logo", "Saved: the logo.")
+        },
+        ch(ServerAdmin, "/c/settings/logo/delete", "Removed: the logo"),
         ch(Anyone, "/logout", ""),
     ];
     // The table has every change the router takes (the login form has a

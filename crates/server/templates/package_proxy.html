@@ -3,7 +3,7 @@
    state and when it was first seen upstream (when its cooldown lets it
    through), and the files kept; its admins' menus change them. #}
 {% extends "base.html" %}
-{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block title %}{{ name }} · {{ repo }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
 {% block main %}
 <div class="head">

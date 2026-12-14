@@ -248,6 +248,9 @@ pub const API: &[(&str, &str, Class)] = &[
     ("GET", "/api/v1/settings/schema", Read),
     // Lane s (P11a): a repository's addresses checked.
     ("POST", "/api/v1/repos/{repo}/addresses/check", Change),
+    // Lane k (P12a): the server's logo, set and removed (a setting).
+    ("PUT", "/api/v1/settings/logo", Change),
+    ("DELETE", "/api/v1/settings/logo", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's
@@ -373,6 +376,10 @@ pub const CONSOLE: &[(&str, Class)] = &[
     ("/c/signin/{name}/rules", Change),
     // Lane c (P10e): a version of a file deleted.
     ("/c/r/{repo}/history/delete", Destroy),
+    // Lane k (P12a): Server › Branding (settings, set back as they are).
+    ("/c/settings/branding", Change),
+    ("/c/settings/logo", Change),
+    ("/c/settings/logo/delete", Change),
 ];
 
 /// What makes a repository's settings destroy.

@@ -3,7 +3,7 @@
    address and tabs; How to install, Upload and More changes in drawers;
    the modals the selection bar and the Versions tab open. #}
 {% extends "base.html" %}
-{% block title %}{{ h.name }} · pkgpod{% endblock %}
+{% block title %}{{ h.name }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
 <div class="head">

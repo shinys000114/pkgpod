@@ -4,7 +4,7 @@
    tabs; How to install and a sync's log in drawers. #}
 {% extends "base.html" %}
 {% import "mirror_macros.html" as mm %}
-{% block title %}{{ h.name }} · pkgpod{% endblock %}
+{% block title %}{{ h.name }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
 <div class="head">

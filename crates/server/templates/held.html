@@ -3,7 +3,7 @@
    why it is held, what was found, each check, its files; Release… and
    Reject…, each asked first. #}
 {% extends "base.html" %}
-{% block title %}Held upload: {{ what }} · {{ repo }} · pkgpod{% endblock %}
+{% block title %}Held upload: {{ what }} · {{ repo }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}?tab=held">Held for review</a><span class="sep" aria-hidden="true">/</span><b>{{ what }}</b>{% endblock %}
 {% block main %}
 <div class="head">

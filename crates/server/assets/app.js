@@ -2436,3 +2436,27 @@
     render();
   });
 })();
+
+// == lane k (P12a): Server › Branding's preview ==
+(function () {
+  "use strict";
+  // The name typed, in the preview's top bar and tab title.
+  document.addEventListener("input", function (ev) {
+    if (ev.target.id !== "br-name") return;
+    var n = ev.target.value.trim() || ev.target.getAttribute("placeholder") || "";
+    var name = document.getElementById("br-prev-name");
+    var tab = document.getElementById("br-prev-tab");
+    if (name) name.textContent = n;
+    if (tab) tab.textContent = "Repositories · " + n;
+  });
+  // The accent picked, on the preview (its class, as the root's).
+  document.addEventListener("change", function (ev) {
+    if (ev.target.name !== "brand_accent") return;
+    var p = document.getElementById("br-prev");
+    if (!p) return;
+    Array.prototype.slice.call(p.classList).forEach(function (c) {
+      if (c.indexOf("acc-") === 0) p.classList.remove(c);
+    });
+    p.classList.add("acc-" + ev.target.value);
+  });
+})();

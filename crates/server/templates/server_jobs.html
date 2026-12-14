@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "server_base.html" %}
-{% block title %}Jobs · Server · pkgpod{% endblock %}
+{% block title %}Jobs · Server · {{ s.brand.name }}{% endblock %}
 {% block section %}
 <div class="card">
   <div class="card-head"><h2>Jobs</h2><span class="hint">every repository's syncs, imports, republishes and scans, and the server's full checks and backups, newest first; a job's page has its log</span><a class="button small" href="/activity">Activity</a> <a class="button small" href="/schedules">Schedules</a></div>

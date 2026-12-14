@@ -3,7 +3,7 @@
    does and what it leaves as it is, applied once; refused for the last
    server admin who can sign in. #}
 {% extends "base.html" %}
-{% block title %}Lock {{ plan.user }} out · pkgpod{% endblock %}
+{% block title %}Lock {{ plan.user }} out · {{ s.brand.name }}{% endblock %}
 {% block main %}
 <div class="crumb"><a href="/people">People</a> / {{ plan.user }} / Lock out</div>
 <div id="offboard">

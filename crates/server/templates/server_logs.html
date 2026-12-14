@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "server_base.html" %}
-{% block title %}Logs · Server · pkgpod{% endblock %}
+{% block title %}Logs · Server · {{ s.brand.name }}{% endblock %}
 {% block section %}
 <div class="card">
   <div class="card-head"><h2>Logs</h2><span class="hint">what the server logged since it started ({{ started }}), newest first{% if dropped %}; older events no longer fit here{% endif %}: the system journal (<code>journalctl -u pkgpod</code>) keeps them all. Syncs and imports write their own logs, on their jobs' pages.</span></div>

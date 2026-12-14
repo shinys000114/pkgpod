@@ -1390,6 +1390,13 @@ fn openapi_describes_what_the_api_sends() {
     // Lane s (P11a): a repository's addresses checked (none here).
     let v = a.ok("post", "/api/v1/repos/sh/addresses/check", None, 200);
     assert_eq!((&v["repo"], &v["ok"]), (&json!("sh"), &json!(false)), "{v}");
+    // Lane k (P12a): the server's logo, set and taken away.
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    let r = a.req("put", "/api/v1/settings/logo");
+    let (st, v) = a.check(r.header("content-type", "image/svg+xml").body(svg));
+    assert_eq!((st, &v["logo"]["kind"]), (200, &json!("svg")), "{v}");
+    let v = a.ok("delete", "/api/v1/settings/logo", None, 200);
+    assert_eq!(v["logo"], Value::Null, "{v}");
 
     // Every route was called.
     if tools {

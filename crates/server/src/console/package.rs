@@ -369,7 +369,7 @@ pub(crate) async fn package_page(
     Query(q): Query<PkgQ>,
     headers: HeaderMap,
 ) -> Response {
-    let s = v.shell("repos").await;
+    let s = super::brand::og_package(v.shell("repos").await, &v, &app, &headers, &repo, &name);
     let host = host_of(&headers);
     let (app2, caller, repo2) = (app.clone(), v.caller.clone(), repo.clone());
     let res = pkgpod_proto::client::spawn_blocking(move || {

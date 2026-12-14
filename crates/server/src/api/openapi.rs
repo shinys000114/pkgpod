@@ -3393,7 +3393,38 @@ fn ops() -> Vec<Op> {
         // Lane s (P11a): whether a repository's addresses reach it here.
         op("post", "/api/v1/repos/{repo}/addresses/check", "addresses_check", "Check each of the repository's addresses (its urls; its admins): what its name resolves to, whether TLS is right (https), and whether a request to it reaches this repository here (a one-time token asked for at <address>.pkgpod-check/<token> through the server's egress, which answers it for that token alone). A refusal by the egress rules (upstream_allow) is a result. Each address is waited for 5 s, the whole check 30 s; one check of a repository at a time (409 while one runs).")
             .reply(200, "Each address, checked.", lane_s_address_check()),
+        // Lane k (P12a): the server's logo.
+        op("put", "/api/v1/settings/logo", "logo_put", "Set the logo beside the server's name in the console, on public repository pages and on host pages (server admins): an SVG (without a document type) or a PNG of at most 64 KiB, as the body; audited by its version, kind and size. Anyone reads it at /ui/logo of the console and at /.well-known/pkgpod/logo of every serving host, as an image whose scripts never run.")
+            .map(|mut o| {
+                let image = json!({"schema": {"type": "string", "format": "binary"}});
+                o.v["requestBody"] = json!({"required": true, "description": "The logo.",
+                    "content": {"image/svg+xml": image, "image/png": image}});
+                o
+            })
+            .reply(200, "The logo set.", lane_k_logo()),
+        op("delete", "/api/v1/settings/logo", "logo_delete", "Remove the logo (server admins): pkgpod's own square is shown again; audited.")
+            .reply(200, "No logo.", lane_k_logo()),
     ]
+}
+
+/// Lane k (P12a): the logo set, or none.
+fn lane_k_logo() -> Value {
+    object(
+        "The server's logo.",
+        vec![(
+            "logo",
+            json!({"oneOf": [{"type": "null"}, object(
+                "Its version (the first 12 hex digits of its sha256, as ?v= names it), kind and size.",
+                vec![
+                    ("version", string()),
+                    ("kind", json!({"type": "string", "enum": ["svg", "png"]})),
+                    ("bytes", json!({"type": "integer"})),
+                ],
+                &["version", "kind", "bytes"],
+            )]}),
+        )],
+        &["logo"],
+    )
 }
 
 /// Lane s (P11a): what a check of a repository's addresses found.

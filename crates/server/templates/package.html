@@ -3,7 +3,7 @@
    and its tabs: Files (with what it says of itself, what it depends on,
    what depends on it), Versions, Also in. #}
 {% extends "base.html" %}
-{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block title %}{{ name }} · {{ repo }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span>{% if choices.len() > 1 %}<button class="sw" type="button" data-pop="pop-ver" aria-haspopup="true" aria-expanded="false">{{ name }} {{ version }} ▾</button>
 <div class="pop" id="pop-ver" hidden><div class="hint">Other versions here</div>{% for (v, words, on) in choices %}<a href="{{ href }}?v={{ v|urlencode }}"{% if on %} aria-current="page"{% endif %}>{{ words }}</a>{% endfor %}</div>{% else %}<b>{{ name }} {{ version }}</b>{% endif %}{% endblock %}
 {% block main %}

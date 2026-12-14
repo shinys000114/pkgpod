@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
-{% block title %}Job {{ job.id }} · pkgpod{% endblock %}
+{% block title %}Job {{ job.id }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}{% if repo.is_empty() %}<a href="/admin/server">Server</a>{% else %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a>{% endif %}<span class="sep" aria-hidden="true">/</span><b>Job {{ job.id }}</b>{% endblock %}
 {% block main %}
 <div class="page-head"><div class="title"><h1>Job {{ job.id }}</h1>

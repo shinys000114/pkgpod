@@ -3088,6 +3088,9 @@ mod tests {
             "token_idle_days": 400,
             // Lane d (P10b).
             "quota_default_mib": 5,
+            // Lane k (P12a).
+            "brand_name": "Packages here",
+            "brand_accent": "teal",
         });
         let mut named: Vec<&str> = set
             .as_object()
@@ -3122,6 +3125,9 @@ mod tests {
                 .unwrap();
         }
         old.keys.rotate("main", "next", 30).unwrap();
+        // Lane k (P12a): a logo, set by its call.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+        crate::ops::brand::set_logo(&old, &admin(&old).0, svg).unwrap();
         // The import blocks on a runtime of its own.
         let rt = tokio::runtime::Runtime::new().unwrap();
         // Fewer days kept are asked first (lane d, P10b).

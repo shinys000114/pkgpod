@@ -643,6 +643,17 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         let secret = path[3].clone();
         return crate::api::share::share_served(app.clone(), host, secret, req).await;
     }
+    // Lane k (P12a): the server's logo, at every host's root beside the
+    // badges, to anyone: the public pages here show it.
+    if path
+        .iter()
+        .map(String::as_str)
+        .eq(crate::ops::brand::SERVED)
+        && matches!(method, Method::GET | Method::HEAD)
+    {
+        let asked = crate::ops::brand::asked_version(req.uri().query()).map(String::from);
+        return crate::ops::brand::answer(&app, asked.as_deref()).await;
+    }
     // Where the path goes when nothing before answers it: a repository
     // is looked up with the caller, below.
     let hit = table.route(&host, &path);

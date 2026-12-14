@@ -4,7 +4,7 @@
    any, where to start. app.js filters the rows and follows the mirrors'
    syncs (/c/repos/syncs). #}
 {% extends "base.html" %}
-{% block title %}Repositories · pkgpod{% endblock %}
+{% block title %}Repositories · {{ s.brand.name }}{% endblock %}
 {% block main %}
 {% let mine = s.strip() %}
 {% if !mine.is_empty() %}

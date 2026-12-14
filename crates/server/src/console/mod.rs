@@ -43,7 +43,9 @@ pub(crate) mod login;
 mod mirrors;
 mod package;
 mod packages;
-// Lane k (P12a): the command palette's rows.
+// Lane k (P12a): the command palette's rows; Server › Branding, the
+// logo, and what a pasted link to a page shows.
+mod brand;
 mod palette;
 mod people;
 mod plans;
@@ -84,6 +86,8 @@ mod versions;
 pub(crate) use account::*;
 pub(crate) use activity_page::*;
 pub(crate) use attention::*;
+// Lane k (P12a): what a pasted link to a public page shows.
+pub(crate) use brand::Og;
 pub(crate) use forms::*;
 pub(crate) use held::*;
 pub(crate) use home::*;
@@ -364,6 +368,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/r/{repo}/history/delete", post(tree::history_delete_c))
         // Lane k (P12a): the command palette's rows.
         .route("/palette", get(palette::palette_json))
+        // Lane k (P12a): Server › Branding's changes; the logo, to anyone.
+        .route("/c/settings/branding", post(brand::branding_save))
+        .route("/c/settings/logo", post(brand::logo_save))
+        .route("/c/settings/logo/delete", post(brand::logo_remove))
+        .route("/ui/logo", get(brand::logo_get))
 }
 
 /// The management listener's headers, on every answer (the router's,
@@ -449,6 +458,11 @@ pub struct Shell {
     /// Lane c (P10e): device logins are on and the console's address
     /// set: the menu has Log in a device (`/device` answers).
     pub devices: bool,
+    /// Lane k (P12a): the server's name, accent and logo.
+    pub brand: crate::ops::brand::Brand,
+    /// Lane k (P12a): what a pasted link to this page shows, on pages
+    /// anyone may see, to who has not logged in.
+    pub og: Option<brand::Og>,
 }
 
 impl Shell {
@@ -466,6 +480,8 @@ impl Shell {
             guest: false,
             login: "/login".into(),
             devices: false,
+            brand: Default::default(),
+            og: None,
         }
     }
 
@@ -719,9 +735,11 @@ impl Viewer {
     /// Whether the viewer is an admin of a team is read with it. A
     /// viewer who has not logged in is shown neither.
     async fn shell(&self, section: &'static str) -> Shell {
+        let brand = brand::brand_of(&self.app).await;
         if self.guest() {
             return Shell {
                 section,
+                brand,
                 ..self.s.clone()
             };
         }
@@ -746,6 +764,7 @@ impl Viewer {
             attention,
             team_admin,
             devices,
+            brand,
             ..self.s.clone()
         }
     }

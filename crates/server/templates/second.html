@@ -1,9 +1,9 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
-{% block title %}Two-step sign-in · pkgpod{% endblock %}
+{% block title %}Two-step sign-in · {{ s.brand.name }}{% endblock %}
 {% block anon %}
 <div class="login two-step">
-  <span class="brand"><span class="logo">p</span>pkgpod</span>
+  <span class="brand">{% if let Some(v) = s.brand.logo %}<img src="/ui/logo?v={{ v }}" alt="">{% else %}<span class="logo">p</span>{% endif %}{{ s.brand.name }}</span>
 {% if mode == "codes" %}
   {% include "codes.html" %}
 {% else if mode == "enrol" %}

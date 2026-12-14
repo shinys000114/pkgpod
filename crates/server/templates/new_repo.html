@@ -8,7 +8,7 @@
    the hosted case still works, posted as a plain form (the CSRF token
    in its body). #}
 {% extends "base.html" %}
-{% block title %}New repository · pkgpod{% endblock %}
+{% block title %}New repository · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>New</b>{% endblock %}
 {% block main %}
 <div class="head"><div><h1>New repository</h1></div></div>

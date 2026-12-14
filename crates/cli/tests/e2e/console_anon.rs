@@ -120,6 +120,9 @@ const ROUTES: &[(&str, Anon)] = &[
     // Lane k (P12a): the command palette's rows (the public
     // repositories, to who has not logged in).
     ("/palette", Open),
+    // Lane k (P12a): the server's logo (pkgpod's square where none is
+    // set), to anyone.
+    ("/ui/logo", Free),
 ];
 
 /// The console's GET routes as its router names them, and how many

@@ -1,12 +1,17 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if s.brand.accent.is_some() %} class="{{ s.brand.class() }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true}'>
-<title>{% block title %}pkgpod{% endblock %}</title>
-<link rel="stylesheet" href="{{ s.css }}">
+<title>{% block title %}{{ s.brand.name }}{% endblock %}</title>
+{% if let Some(og) = s.og %}<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{ s.brand.name }}">
+<meta property="og:title" content="{{ og.title }}">
+<meta property="og:description" content="{{ og.description }}">
+<meta property="og:url" content="{{ og.url }}">
+{% endif %}<link rel="stylesheet" href="{{ s.css }}">
 <script src="/ui/htmx-2.0.11.min.js"></script>
 <script src="{{ s.js }}"></script>
 </head>
@@ -14,7 +19,7 @@
 {% if s.guest || !s.user.is_empty() %}
 {% if s.guest %}
 <header class="top">
-  <a class="brand" href="/"><i aria-hidden="true"></i>pkgpod</a>
+  <a class="brand" href="/">{% if let Some(v) = s.brand.logo %}<img src="/ui/logo?v={{ v }}" alt="">{% else %}<i aria-hidden="true"></i>{% endif %}{{ s.brand.name }}</a>
   <nav class="nav" aria-label="Main menu">
     <a href="/"{% if s.nav() == "repos" %} aria-current="page"{% endif %}>Repositories</a>
   </nav>
@@ -27,7 +32,7 @@
 </header>
 {% else %}
 <header class="top">
-  <a class="brand" href="/"><i aria-hidden="true"></i>pkgpod</a>
+  <a class="brand" href="/">{% if let Some(v) = s.brand.logo %}<img src="/ui/logo?v={{ v }}" alt="">{% else %}<i aria-hidden="true"></i>{% endif %}{{ s.brand.name }}</a>
   <nav class="nav" aria-label="Main menu">
     <a href="/"{% if s.nav() == "repos" %} aria-current="page"{% endif %}>Repositories</a>
     <a href="/activity"{% if s.nav() == "activity" %} aria-current="page"{% endif %}>Activity</a>

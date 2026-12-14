@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
-{% block title %}Schedules · pkgpod{% endblock %}
+{% block title %}Schedules · {{ s.brand.name }}{% endblock %}
 {% block main %}
 <div class="page-head">
   <div class="title"><h1>Schedules</h1><p class="sub">When each mirror syncs, as cron in the server's time zone ({{ time_zone }}, now {{ now }}). A schedule is the mirror's own setting: changed here or on its Settings tab, it is the same.</p></div>

@@ -363,6 +363,10 @@ pub static LIST: &[&Setting] = &[
     &TOKEN_IDLE_DAYS,
     // Lane d (P10b).
     &QUOTA_DEFAULT_MIB,
+    // Lane k (P12a): Server › Branding.
+    &crate::ops::brand::BRAND_NAME,
+    &crate::ops::brand::BRAND_ACCENT,
+    &crate::ops::brand::BRAND_LOGO,
 ];
 
 fn as_is(v: &str) -> Result<String> {
@@ -536,6 +540,8 @@ impl Setting {
         match self.name {
             "public_pages" => &["own", "console"],
             "two_factor" => &["off", "admins", "everyone"],
+            // Lane k (P12a).
+            "brand_accent" => &crate::ops::brand::ACCENTS,
             _ => &[],
         }
     }

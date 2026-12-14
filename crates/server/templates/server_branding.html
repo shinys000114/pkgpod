@@ -1,0 +1,44 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# Lane k (P12a): Server › Branding (BrandingPage): the server's name, its logo and its accent
+   colour, as the console shows them to everyone who signs in, and public repository pages and
+   host pages to anyone. The preview follows what is typed and picked (app.js, lane k). #}
+{% extends "server_base.html" %}
+{% block title %}Branding · Server · {{ s.brand.name }}{% endblock %}
+{% block section %}
+<div class="set-page br-page">
+<section class="group" id="br">
+  <h2>Branding</h2>
+  <p class="why">How the console looks to everyone who signs in here, and the public repository pages and host pages to anyone.</p>
+  <form id="br-form" hx-post="/c/settings/branding" hx-target="#server-result">
+    <div class="set-f">
+      <label for="br-name">Server name</label>
+      <input class="in" id="br-name" name="brand_name" value="{{ name }}" placeholder="pkgpod" maxlength="40" autocomplete="off">
+      <div class="help">In the top bar and the browser tab's title.</div>
+      <div class="brand-prev{% if !accent_class.is_empty() %} {{ accent_class }}{% endif %}" id="br-prev" aria-hidden="true">
+        <span class="brand">{% if !logo.is_empty() %}<img src="/ui/logo?v={{ logo }}" alt="">{% else %}<i></i>{% endif %}<span id="br-prev-name">{{ s.brand.name }}</span></span>
+        <span class="btn primary small">Save</span><span class="br-link">A link</span>
+        <span class="tabt" id="br-prev-tab">Repositories · {{ s.brand.name }}</span>
+      </div>
+    </div>
+    <div class="set-f">
+      <span class="lab">Logo</span>
+      <div class="logo-row">
+        <div class="logo-prev">{% if logo.is_empty() %}<span>None</span>{% else %}<img src="/ui/logo?v={{ logo }}" alt="The logo">{% endif %}</div>
+        <label class="btn small" for="br-logo">Choose a file…</label>
+        <input class="offscreen" type="file" id="br-logo" name="file" accept="image/svg+xml,image/png" hx-post="/c/settings/logo" hx-encoding="multipart/form-data" hx-trigger="change" hx-target="#server-result">
+        {% if !logo.is_empty() %}<button class="btn small" type="button" hx-post="/c/settings/logo/delete" hx-target="#server-result">Remove</button>{% endif %}
+      </div>
+      <div class="help">SVG or PNG, square, at most 64 KB. Shown 22 pixels high, in place of the square. An SVG is served as an image: scripts in it never run.</div>
+    </div>
+    <fieldset class="set-f br-acc">
+      <legend class="lab">Accent colour</legend>
+      <div class="swatches" role="radiogroup" aria-label="Accent colour">
+        {% for a in accents %}<label><input type="radio" name="brand_accent" value="{{ a.0 }}"{% if a.2 %} checked{% endif %}><span class="sw sw-{{ a.0 }}"></span><span>{{ a.1 }}</span></label>{% endfor %}
+      </div>
+      <div class="help">Each has a light and a dark shade (the two halves); both read clearly on buttons and as links. Red is left out: here it means failed.</div>
+    </fieldset>
+    <p><button class="btn primary" type="submit">Save</button> <button class="btn" type="submit" name="reset" value="1">Back to pkgpod's own</button></p>
+  </form>
+</section>
+</div>
+{% endblock %}

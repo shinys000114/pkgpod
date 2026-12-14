@@ -822,8 +822,16 @@ pub(crate) struct ServerPage {
 
 /// The Server pages' sections other than Health (jobs and logs have
 /// their own pages).
-pub(crate) const SERVER_TABS: [&str; 6] =
-    ["serving", "storage", "keys", "publishing", "hooks", "audit"];
+pub(crate) const SERVER_TABS: [&str; 7] = [
+    "serving",
+    "storage",
+    "keys",
+    "publishing",
+    "hooks",
+    "audit",
+    // Lane k (P12a).
+    "branding",
+];
 
 /// A line of Storage's upkeep: how its last run went, in words, and
 /// the job that runs it now or ran it last.
@@ -1207,6 +1215,10 @@ pub(crate) async fn server_tab(
     let Some(tab) = SERVER_TABS.iter().find(|t| **t == tab) else {
         return page_err(s, Error::NotFound(format!("no server page {tab}")));
     };
+    // Lane k (P12a): Server › Branding, a page of its own.
+    if *tab == "branding" {
+        return super::brand::branding(app, v, s).await;
+    }
     page(s, server_tab_page(app, v, headers, tab).await)
 }
 

@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "server_base.html" %}
-{% block title %}Server · pkgpod{% endblock %}
+{% block title %}Server · {{ s.brand.name }}{% endblock %}
 {% block section %}
 {% if tab == "status" %}
 {{ status|safe }}

@@ -1621,3 +1621,57 @@ progress.usebar.bad { accent-color: var(--bad); }
   .keys dt { text-align: left; margin-top: 6px; }
   .pal-foot .grow { margin-left: 0; }
 }
+/* == lane k (P12a): Server › Branding: the logo, the accent colours == */
+.brand img { height: 22px; width: auto; max-width: 66px; display: block; }
+.login .brand img { height: 26px; }
+.br-page .br-acc { border: 0; padding: 0; min-width: 0; }
+.swatches { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.swatches label { position: relative; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 12.5px; color: var(--muted); width: 64px; font-weight: 400; }
+.swatches input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.swatches .sw { width: 34px; height: 34px; border-radius: 50%; border: 2px solid var(--paper); box-shadow: 0 0 0 1px var(--line-strong); background: linear-gradient(135deg, var(--l) 50%, var(--d) 50%); }
+.swatches input:checked + .sw { box-shadow: 0 0 0 2px var(--paper), 0 0 0 4px var(--ink); }
+.swatches input:focus-visible + .sw { outline: 2px solid var(--accent); outline-offset: 4px; }
+.swatches input:checked ~ span { color: var(--ink); font-weight: 600; }
+.sw-blue { --l: #2457c5; --d: #5b8ff9; }
+.sw-teal { --l: #0b6e7f; --d: #3bc9db; }
+.sw-green { --l: #23753a; --d: #51cf66; }
+.sw-purple { --l: #6741d9; --d: #9775fa; }
+.sw-magenta { --l: #a61e4d; --d: #f06595; }
+.sw-orange { --l: #b5400a; --d: #ff922b; }
+.sw-brown { --l: #7c5420; --d: #d9a066; }
+.sw-graphite { --l: #3d4a5c; --d: #a5b4c8; }
+.logo-row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.logo-prev { width: 56px; height: 56px; border: 1px dashed var(--line-strong); border-radius: var(--r); display: grid; place-items: center; background: var(--paper-2); color: var(--faint); font-size: 12px; }
+.logo-prev img { max-width: 40px; max-height: 40px; }
+.brand-prev { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--r); padding: 8px 12px; background: var(--bg); margin-top: 8px; max-width: 560px; }
+.brand-prev .brand { font-size: 15px; }
+.brand-prev .br-link { color: var(--accent); font-size: 13.5px; }
+.brand-prev .tabt { font-size: 12.5px; color: var(--muted); background: var(--paper); border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: 3px 10px; margin-left: auto; }
+/* An accent: a class on the root element (or on a preview), its light
+   shade, then its dark one; the text on it is --accent-fg's. */
+.acc-blue { --accent: #2457c5; --accent-hover: #1c47a6; --accent-soft: #eaf0fc; --accent-line: #cfdcf6; }
+.acc-teal { --accent: #0b6e7f; --accent-hover: color-mix(in srgb, #0b6e7f 82%, #000); --accent-soft: color-mix(in srgb, #0b6e7f 10%, #fff); --accent-line: color-mix(in srgb, #0b6e7f 28%, #fff); }
+.acc-green { --accent: #23753a; --accent-hover: color-mix(in srgb, #23753a 82%, #000); --accent-soft: color-mix(in srgb, #23753a 10%, #fff); --accent-line: color-mix(in srgb, #23753a 28%, #fff); }
+.acc-purple { --accent: #6741d9; --accent-hover: color-mix(in srgb, #6741d9 82%, #000); --accent-soft: color-mix(in srgb, #6741d9 10%, #fff); --accent-line: color-mix(in srgb, #6741d9 28%, #fff); }
+.acc-magenta { --accent: #a61e4d; --accent-hover: color-mix(in srgb, #a61e4d 82%, #000); --accent-soft: color-mix(in srgb, #a61e4d 10%, #fff); --accent-line: color-mix(in srgb, #a61e4d 28%, #fff); }
+.acc-orange { --accent: #b5400a; --accent-hover: color-mix(in srgb, #b5400a 82%, #000); --accent-soft: color-mix(in srgb, #b5400a 10%, #fff); --accent-line: color-mix(in srgb, #b5400a 28%, #fff); }
+.acc-brown { --accent: #7c5420; --accent-hover: color-mix(in srgb, #7c5420 82%, #000); --accent-soft: color-mix(in srgb, #7c5420 10%, #fff); --accent-line: color-mix(in srgb, #7c5420 28%, #fff); }
+.acc-graphite { --accent: #3d4a5c; --accent-hover: color-mix(in srgb, #3d4a5c 82%, #000); --accent-soft: color-mix(in srgb, #3d4a5c 10%, #fff); --accent-line: color-mix(in srgb, #3d4a5c 28%, #fff); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]).acc-blue, :root:not([data-theme="light"]) .acc-blue { --accent: #5b8ff9; --accent-hover: #7aa5ff; --accent-soft: #1c2b47; --accent-line: #2b3e63; }
+  :root:not([data-theme="light"]).acc-teal, :root:not([data-theme="light"]) .acc-teal { --accent: #3bc9db; --accent-hover: color-mix(in srgb, #3bc9db 80%, #fff); --accent-soft: color-mix(in srgb, #3bc9db 18%, #151b23); --accent-line: color-mix(in srgb, #3bc9db 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-green, :root:not([data-theme="light"]) .acc-green { --accent: #51cf66; --accent-hover: color-mix(in srgb, #51cf66 80%, #fff); --accent-soft: color-mix(in srgb, #51cf66 18%, #151b23); --accent-line: color-mix(in srgb, #51cf66 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-purple, :root:not([data-theme="light"]) .acc-purple { --accent: #9775fa; --accent-hover: color-mix(in srgb, #9775fa 80%, #fff); --accent-soft: color-mix(in srgb, #9775fa 18%, #151b23); --accent-line: color-mix(in srgb, #9775fa 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-magenta, :root:not([data-theme="light"]) .acc-magenta { --accent: #f06595; --accent-hover: color-mix(in srgb, #f06595 80%, #fff); --accent-soft: color-mix(in srgb, #f06595 18%, #151b23); --accent-line: color-mix(in srgb, #f06595 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-orange, :root:not([data-theme="light"]) .acc-orange { --accent: #ff922b; --accent-hover: color-mix(in srgb, #ff922b 80%, #fff); --accent-soft: color-mix(in srgb, #ff922b 18%, #151b23); --accent-line: color-mix(in srgb, #ff922b 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-brown, :root:not([data-theme="light"]) .acc-brown { --accent: #d9a066; --accent-hover: color-mix(in srgb, #d9a066 80%, #fff); --accent-soft: color-mix(in srgb, #d9a066 18%, #151b23); --accent-line: color-mix(in srgb, #d9a066 34%, #151b23); }
+  :root:not([data-theme="light"]).acc-graphite, :root:not([data-theme="light"]) .acc-graphite { --accent: #a5b4c8; --accent-hover: color-mix(in srgb, #a5b4c8 80%, #fff); --accent-soft: color-mix(in srgb, #a5b4c8 18%, #151b23); --accent-line: color-mix(in srgb, #a5b4c8 34%, #151b23); }
+}
+:root[data-theme="dark"].acc-blue, :root[data-theme="dark"] .acc-blue { --accent: #5b8ff9; --accent-hover: #7aa5ff; --accent-soft: #1c2b47; --accent-line: #2b3e63; }
+:root[data-theme="dark"].acc-teal, :root[data-theme="dark"] .acc-teal { --accent: #3bc9db; --accent-hover: color-mix(in srgb, #3bc9db 80%, #fff); --accent-soft: color-mix(in srgb, #3bc9db 18%, #151b23); --accent-line: color-mix(in srgb, #3bc9db 34%, #151b23); }
+:root[data-theme="dark"].acc-green, :root[data-theme="dark"] .acc-green { --accent: #51cf66; --accent-hover: color-mix(in srgb, #51cf66 80%, #fff); --accent-soft: color-mix(in srgb, #51cf66 18%, #151b23); --accent-line: color-mix(in srgb, #51cf66 34%, #151b23); }
+:root[data-theme="dark"].acc-purple, :root[data-theme="dark"] .acc-purple { --accent: #9775fa; --accent-hover: color-mix(in srgb, #9775fa 80%, #fff); --accent-soft: color-mix(in srgb, #9775fa 18%, #151b23); --accent-line: color-mix(in srgb, #9775fa 34%, #151b23); }
+:root[data-theme="dark"].acc-magenta, :root[data-theme="dark"] .acc-magenta { --accent: #f06595; --accent-hover: color-mix(in srgb, #f06595 80%, #fff); --accent-soft: color-mix(in srgb, #f06595 18%, #151b23); --accent-line: color-mix(in srgb, #f06595 34%, #151b23); }
+:root[data-theme="dark"].acc-orange, :root[data-theme="dark"] .acc-orange { --accent: #ff922b; --accent-hover: color-mix(in srgb, #ff922b 80%, #fff); --accent-soft: color-mix(in srgb, #ff922b 18%, #151b23); --accent-line: color-mix(in srgb, #ff922b 34%, #151b23); }
+:root[data-theme="dark"].acc-brown, :root[data-theme="dark"] .acc-brown { --accent: #d9a066; --accent-hover: color-mix(in srgb, #d9a066 80%, #fff); --accent-soft: color-mix(in srgb, #d9a066 18%, #151b23); --accent-line: color-mix(in srgb, #d9a066 34%, #151b23); }
+:root[data-theme="dark"].acc-graphite, :root[data-theme="dark"] .acc-graphite { --accent: #a5b4c8; --accent-hover: color-mix(in srgb, #a5b4c8 80%, #fff); --accent-soft: color-mix(in srgb, #a5b4c8 18%, #151b23); --accent-line: color-mix(in srgb, #a5b4c8 34%, #151b23); }

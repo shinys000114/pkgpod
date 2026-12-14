@@ -294,7 +294,7 @@ async fn repo_page_of(
         active: active_id,
         active_part,
     };
-    let s = v.shell("repos").await;
+    let s = super::brand::og_repo(v.shell("repos").await, &v, &app, &headers, &h);
     Ok(match r.kind {
         Kind::Hosted => hosted_page(&app, &v.caller, s, h, &r, &q.tab).await?,
         Kind::Mirror => mirror_page(&app, &v.caller, s, h, &r, &q.tab).await?,

@@ -2,7 +2,7 @@
 {# A proxy's page (RepoProxyPage): its head, whether its upstream
    answers, its address and tabs. #}
 {% extends "base.html" %}
-{% block title %}{{ h.name }} · pkgpod{% endblock %}
+{% block title %}{{ h.name }} · {{ s.brand.name }}{% endblock %}
 {% block crumb %}<a href="/">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ h.name }}</b>{% endblock %}
 {% block main %}
 <div class="head">

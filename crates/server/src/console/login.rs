@@ -35,7 +35,11 @@ impl LoginPage {
     fn of(app: &App, csrf: &str, error: Option<String>, next: &str) -> LoginPage {
         let (sso, ldap) = super::sso::login_ways(app);
         LoginPage {
-            s: Shell::anon(),
+            // Lane k (P12a): the server's name and logo.
+            s: Shell {
+                brand: crate::ops::brand::Brand::read(&app.db),
+                ..Shell::anon()
+            },
             error,
             csrf: csrf.to_string(),
             first: first_login(app),

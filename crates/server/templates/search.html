@@ -5,7 +5,7 @@
    rows load from /search/contents/rows. app.js puts what was asked in
    the top bar's box. #}
 {% extends "base.html" %}
-{% block title %}{% if q.is_empty() %}Search{% else %}{{ q }} · Search{% endif %} · pkgpod{% endblock %}
+{% block title %}{% if q.is_empty() %}Search{% else %}{{ q }} · Search{% endif %} · {{ s.brand.name }}{% endblock %}
 {% block main %}
 <div class="head" id="search-head" data-q="{{ q }}"{% if files %} data-in="files"{% endif %}><div>
   {% if q.is_empty() %}<h1>Search</h1>

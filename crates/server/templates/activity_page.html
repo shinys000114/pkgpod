@@ -1,6 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
-{% block title %}Activity · pkgpod{% endblock %}
+{% block title %}Activity · {{ s.brand.name }}{% endblock %}
 {% block main %}
 <div class="head"><div><h1>Activity</h1><p class="what">What is running, what comes next, and what happened{% if !s.admin %} in the repositories you can read{% endif %}.</p></div>
 {% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit?limit=500" download="pkgpod-audit.json" title="The newest 500 rows of the audit log as JSON">Export…</a></div>{% endif %}</div>

@@ -127,3 +127,22 @@ dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; overflow-wrap: anywhere;
   th, td { padding: .45rem .7rem; }
   dl.kv { grid-template-columns: 1fr; }
 }
+/* Lane k (P12a): the server's logo in the bar; its accent colour (a
+   class on the root element), light, then dark. */
+.bar .logo { height: 22px; width: auto; max-width: 66px; display: block; }
+html.acc-teal { --accent: #0b6e7f; --accent-soft: color-mix(in srgb, #0b6e7f 10%, #fff); }
+html.acc-green { --accent: #23753a; --accent-soft: color-mix(in srgb, #23753a 10%, #fff); }
+html.acc-purple { --accent: #6741d9; --accent-soft: color-mix(in srgb, #6741d9 10%, #fff); }
+html.acc-magenta { --accent: #a61e4d; --accent-soft: color-mix(in srgb, #a61e4d 10%, #fff); }
+html.acc-orange { --accent: #b5400a; --accent-soft: color-mix(in srgb, #b5400a 10%, #fff); }
+html.acc-brown { --accent: #7c5420; --accent-soft: color-mix(in srgb, #7c5420 10%, #fff); }
+html.acc-graphite { --accent: #3d4a5c; --accent-soft: color-mix(in srgb, #3d4a5c 10%, #fff); }
+@media (prefers-color-scheme: dark) {
+  html.acc-teal { --accent: #3bc9db; --accent-soft: color-mix(in srgb, #3bc9db 18%, #151b23); }
+  html.acc-green { --accent: #51cf66; --accent-soft: color-mix(in srgb, #51cf66 18%, #151b23); }
+  html.acc-purple { --accent: #9775fa; --accent-soft: color-mix(in srgb, #9775fa 18%, #151b23); }
+  html.acc-magenta { --accent: #f06595; --accent-soft: color-mix(in srgb, #f06595 18%, #151b23); }
+  html.acc-orange { --accent: #ff922b; --accent-soft: color-mix(in srgb, #ff922b 18%, #151b23); }
+  html.acc-brown { --accent: #d9a066; --accent-soft: color-mix(in srgb, #d9a066 18%, #151b23); }
+  html.acc-graphite { --accent: #a5b4c8; --accent-soft: color-mix(in srgb, #a5b4c8 18%, #151b23); }
+}
