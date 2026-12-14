@@ -143,6 +143,10 @@ scripts see (each is described below):
   terminal unless given `-y`, and exits 2 (a plan exited 0).
 - `GET /api/v1/audit` answers `{"rows", "next"}`, newest first, 100
   rows unless `limit` says otherwise.
+- The CLI's warnings (a plan's links left pointing at nothing, an
+  upload's, a user left with no way to sign in) go to stderr in every
+  mode: `-q` hides only the normal output, `--json` prints JSON alone,
+  and a script that looked for `warning:` on stdout reads stderr.
 
 Formats:
 
@@ -768,6 +772,42 @@ The audit log keeps each request's client address, shown to server
 admins only and held in the hash chain, and is read by who, kind,
 repository, target, time and a cursor; a repository's admins read
 their repository's at `GET /api/v1/repos/<repo>/audit`.
+
+The CLI's own commands: `pkgpod whoami` tells what the credential in
+use stands for and where it came from, and `pkgpod logout` deletes it
+on the server and forgets the saved one. `pkgpod completion
+bash|zsh|fish` prints a completion script (the Debian package installs
+all three). `pkgpod audit` reads the audit log by who, kind, target and
+time, a page at a time (`--older`, `--all`; `--repo` for a
+repository's admins). `pkgpod repo member list|add|remove|move` changes
+a group's members one at a time and refuses (exit 3) a change someone
+made meanwhile; `repo set G release=...` asks before names leave the
+release list. `pkgpod repo preset list` and `repo create NAME --preset
+P` start a mirror or proxy from a known upstream. `pkgpod upload
+--dry-run` says what each file is read as and whether it would go in,
+and exits as the real upload would. `pkgpod repo address check R`
+checks a repository's addresses, and `pkgpod repo setup R` prints the
+line that sets a machine up from it (`--script`, the script). In a CI
+job with an identity and no token given, the CLI exchanges the job's
+OIDC token at its first call and saves it, as `login --oidc` does,
+saying so on stderr. `pkgpod credential install docker|cargo` makes
+docker (`docker-credential-pkgpod`) and cargo (a credential provider)
+take the saved token for this server's registries, keeping the secret
+in the CLI's own file; `uninstall` undoes it. Every change command
+says what it did in a line (`token 5 deleted`), which `-q` hides.
+
+The client alone: `cargo build -p pkgpod --no-default-features` builds
+the CLI without the server (no `serve`, `admin` or offline doctor),
+about a quarter of the server's size. The release carries it for
+Linux x86_64 and aarch64 (`pkgpod-cli_<version>_linux_<arch>`), the
+Debian package in `/usr/lib/pkgpod/cli/`, and the server hands it out
+at `/cli/` (`/cli/pkgpod-linux-x86_64`, `-aarch64`, from the
+configuration key `cli_dir`), install.sh picking it by `uname -m`; `GET
+/api/v1/cli` lists each build with its sha256 and size. A server with
+no client files hands out its own binary for its own platform.
+`pkgpod settings set` takes the server's settings as the server
+describes them (`GET /api/v1/settings/schema`), so a CLI newer or older
+than its server offers that server's settings.
 
 Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
 syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
