@@ -147,7 +147,7 @@ pub(crate) async fn export(
     let (store, name, seq) = (r.store(), r.name.clone(), version.seq);
     let created = version.created;
     let app2 = app.clone();
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let _place = place;
         let mut pipe = Pipe {
             tx,

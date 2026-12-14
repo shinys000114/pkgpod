@@ -83,7 +83,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         // Into the repository the request found, not one made again
         // under its name since.
         let (app2, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
-        let res = tokio::task::spawn_blocking(move || {
+        let res = pkgpod_proto::client::spawn_blocking(move || {
             let by = pkgpod_engine::Actor {
                 name: &actor,
                 reads: None,
@@ -140,7 +140,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     };
     let (app2, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
     let (g, f) = (gem.clone(), full.clone());
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         // As its push's: whether it administers the repository.
         let by = pkgpod_engine::Actor {
             name: &actor,

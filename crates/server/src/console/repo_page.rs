@@ -237,7 +237,7 @@ async fn repo_page_of(
         return Err(Error::Unauthorized);
     }
     let (app2, name2) = (app.clone(), r.name.clone());
-    let downloads = tokio::task::spawn_blocking(move || {
+    let downloads = pkgpod_proto::client::spawn_blocking(move || {
         crate::serving::stats::total(&app2, &name2, 30, None).unwrap_or(0)
     })
     .await
@@ -323,7 +323,7 @@ pub(crate) async fn actions_part(
     let mirror = r.kind == Kind::Mirror;
     let can_write = role >= Some(Role::Write) && !mirror;
     let (app2, caller, r2) = (app.clone(), v.caller.clone(), r.clone());
-    let others: Vec<String> = tokio::task::spawn_blocking(move || {
+    let others: Vec<String> = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine
             .repos()
             .unwrap_or_default()

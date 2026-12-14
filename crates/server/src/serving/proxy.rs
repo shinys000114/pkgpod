@@ -212,9 +212,10 @@ impl Upstream {
     /// other settings as `r` has them.
     async fn of(app: &Arc<App>, r: &RepoInfo) -> std::result::Result<Upstream, Failed> {
         let (app2, id) = (app.clone(), r.id);
-        let now = tokio::task::spawn_blocking(move || crate::fetch::upstream_now(&app2, id))
-            .await
-            .map_err(|e| Failed::new(Failure::Here, e.to_string()))??;
+        let now =
+            pkgpod_proto::client::spawn_blocking(move || crate::fetch::upstream_now(&app2, id))
+                .await
+                .map_err(|e| Failed::new(Failure::Here, e.to_string()))??;
         let Some(now) = now else {
             return Err(Failed::new(
                 Failure::Nowhere,
@@ -614,7 +615,7 @@ async fn kept_row(
     path: &str,
 ) -> std::result::Result<Option<CacheRow>, Failed> {
     let (app2, id, path) = (app.clone(), r.id, path.to_string());
-    let row = tokio::task::spawn_blocking(move || app2.engine.cache_row(id, &path))
+    let row = pkgpod_proto::client::spawn_blocking(move || app2.engine.cache_row(id, &path))
         .await
         .map_err(|e| Failed::new(Failure::Here, e.to_string()))??;
     Ok(row)
@@ -1058,7 +1059,7 @@ pub(crate) async fn published_here(
     name: &str,
 ) -> Option<String> {
     let (app, r, name, caller) = (app.clone(), r.clone(), name.to_string(), caller.cloned());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let key = crate::serving::cooldown::key_of(&app, &r, &name);
         let f = app.engine.format(&r.format).ok();
         let canon = |n: &str| f.as_ref().and_then(|f| f.name_key(n));
@@ -1109,9 +1110,11 @@ async fn left_out(
     a: &pkgpod_proto::rules::Asked,
 ) -> Result<std::collections::BTreeSet<String>, crate::serving::cooldown::Closed> {
     let (app, r2, name, path) = (app.clone(), r.clone(), a.name.clone(), a.path.clone());
-    tokio::task::spawn_blocking(move || crate::serving::cooldown::left_out(&app, &r2, &name, &path))
-        .await
-        .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "what it leaves out", e)))
+    pkgpod_proto::client::spawn_blocking(move || {
+        crate::serving::cooldown::left_out(&app, &r2, &name, &path)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "what it leaves out", e)))
 }
 
 /// Reads the document of the package of file `a` of proxy `r` first
@@ -1125,10 +1128,11 @@ async fn see_name(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &pkgpod_proto:
         return;
     }
     let (app2, r2, name) = (app.clone(), r.clone(), a.name.clone());
-    let unseen =
-        tokio::task::spawn_blocking(move || crate::serving::cooldown::unseen(&app2, &r2, &name))
-            .await
-            .unwrap_or(false);
+    let unseen = pkgpod_proto::client::spawn_blocking(move || {
+        crate::serving::cooldown::unseen(&app2, &r2, &name)
+    })
+    .await
+    .unwrap_or(false);
     if !unseen {
         return;
     }
@@ -1161,9 +1165,11 @@ async fn file_opens(
         return Ok(None);
     }
     let (app, r2, a) = (app.clone(), r.clone(), a.clone());
-    tokio::task::spawn_blocking(move || crate::serving::cooldown::file_opens(&app, &r2, &a))
-        .await
-        .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "its cooldown", e)))
+    pkgpod_proto::client::spawn_blocking(move || {
+        crate::serving::cooldown::file_opens(&app, &r2, &a)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::serving::cooldown::closed(r, "its cooldown", e)))
 }
 
 /// The document whose signature `a` is (a `.asc` beside a document
@@ -1230,7 +1236,7 @@ async fn summed(
 async fn withheld_item(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &Asked) -> Option<Response> {
     let key = up.key(&a.name);
     let (app, r, version) = (app.clone(), r.clone(), a.version.clone());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         crate::serving::withheld::refusal(&app, &r, "", None, None, Some((&key, &version)))
     })
     .await
@@ -1257,7 +1263,8 @@ fn kept_type(resp: &mut Response, row: &CacheRow) {
 fn used(app: &Arc<App>, repo: &str, path: &str) {
     let (app2, name, path) = (app.clone(), repo.to_string(), path.to_string());
     tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || app2.engine.cache_used(&name, &path)).await;
+        let _ = pkgpod_proto::client::spawn_blocking(move || app2.engine.cache_used(&name, &path))
+            .await;
     });
 }
 
@@ -1658,7 +1665,7 @@ async fn files_entries(
         return Err(Listed::Missing);
     };
     let (store, app2, name, prefix) = (r.store(), app.clone(), r.name.clone(), dir.clone());
-    let read = tokio::task::spawn_blocking(move || {
+    let read = pkgpod_proto::client::spawn_blocking(move || {
         let html = store.read(&sha).ok()?;
         let kept = app2
             .engine

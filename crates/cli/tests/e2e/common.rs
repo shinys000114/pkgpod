@@ -1559,13 +1559,14 @@ pub(crate) fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String
         .trim()
         .to_string();
     let rows: Value = reqwest::blocking::Client::new()
-        .get(format!("{}/api/v1/audit", s.api))
+        .get(format!("{}/api/v1/audit?limit=500", s.api))
         .bearer_auth(&admin)
         .send()
         .unwrap()
         .json()
         .unwrap();
-    rows.as_array()
+    rows["rows"]
+        .as_array()
         .unwrap()
         .iter()
         .filter(|r| r["target"] == target && r["action"] == action)

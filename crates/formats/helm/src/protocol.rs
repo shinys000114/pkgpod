@@ -122,7 +122,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             // A name that cannot be a path holds no chart; a tree that
             // cannot be read is an error, not a repository without charts.
             // Its failure is told in words that name no path.
-            let leaves = tokio::task::spawn_blocking(move || {
+            let leaves = pkgpod_proto::client::spawn_blocking(move || {
                 match app2.engine().objects().walk(&v.root, &prefix) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
                     r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
@@ -178,7 +178,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let path = format!("{name}/{name}-{version}.tgz");
             let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
             let who = caller.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = pkgpod_proto::client::spawn_blocking(move || {
                 // As its upload's: whether it administers the repository.
                 let by = pkgpod_engine::Actor {
                     name: &actor,
@@ -277,7 +277,7 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     // its name since.
     let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
     let who = caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,

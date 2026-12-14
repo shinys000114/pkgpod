@@ -545,7 +545,7 @@ pub(crate) async fn file_download(
         Err(e) => return v.part_err(e),
     };
     let (app2, r2, q2) = (app.clone(), r.clone(), (q.path.clone(), q.version.clone()));
-    let found = tokio::task::spawn_blocking(move || -> Result<Option<(String, Entry)>> {
+    let found = pkgpod_proto::client::spawn_blocking(move || -> Result<Option<(String, Entry)>> {
         let ver = if q2.1.is_empty() {
             app2.engine.current(&r2)?
         } else {

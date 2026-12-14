@@ -88,8 +88,14 @@ fn ci_cli(s: &Server, cfg: &Path, issuer: Option<&str>, args: &[&str]) -> (Optio
 fn failed_logins(s: &Server) -> Vec<(Value, Value)> {
     let pw = admin_password(s);
     let admin = As::User("admin", &pw);
-    let (_, v, _) = call(s, Method::GET, "/api/v1/audit", admin, Value::Null);
-    let mut rows: Vec<(Value, Value)> = v
+    let (_, v, _) = call(
+        s,
+        Method::GET,
+        "/api/v1/audit?limit=500",
+        admin,
+        Value::Null,
+    );
+    let mut rows: Vec<(Value, Value)> = v["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -3842,8 +3848,8 @@ fn admin_token_makes_a_user_s_token_on_the_host() {
     let get = |path: &str, tok: &str| call(&s, Method::GET, path, As::Token(tok), Value::Null);
     assert_eq!(get("/api/v1/users", root).0, 200);
     assert_eq!(get("/api/v1/status", root).1["admin"], true);
-    let (_, rows, _) = get("/api/v1/audit", root);
-    let made = rows
+    let (_, rows, _) = get("/api/v1/audit?limit=500", root);
+    let made = rows["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -3982,11 +3988,11 @@ fn admin_token_may_destroy_when_asked() {
     let (_, rows, _) = call(
         &s,
         Method::GET,
-        "/api/v1/audit",
+        "/api/v1/audit?limit=500",
         As::Token(&all),
         Value::Null,
     );
-    let made: Vec<(&Value, &Value)> = rows
+    let made: Vec<(&Value, &Value)> = rows["rows"]
         .as_array()
         .unwrap()
         .iter()

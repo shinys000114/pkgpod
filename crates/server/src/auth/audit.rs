@@ -15,6 +15,16 @@
 //! ([`Auth::audit`](super::Auth::audit)'s rows never change): its hash
 //! leaves the detail out, and covers the rest.
 //!
+//! A row written for a request keeps its client address (`addr`), as
+//! failed logins are counted by it ([`lockout::client_addr`]: none
+//! without `trusted_proxies`), carried from the request's task into its
+//! blocking calls ([`pkgpod_proto::client`]); the chain covers it. A
+//! job's or a scheduled run's row has none, and so has a failed-login
+//! row, which counts the failures of every client of its user. Only
+//! server admins are shown it ([`crate::api::audit`]).
+//!
+//! [`lockout::client_addr`]: super::lockout::client_addr
+//!
 //! The chain is no signature: who may write the database may write a
 //! whole new chain. It finds rows changed by hand.
 
@@ -25,6 +35,20 @@ use sha2::{Digest, Sha256};
 
 use crate::ops::runs::{self, Outcome, Run, Task};
 use crate::{App, Result};
+
+/// Answers each request with its client address, as failed logins are
+/// counted by it ([`super::lockout::client_addr`]): the address the
+/// audit rows it writes keep ([`append`]).
+pub async fn addressed(
+    axum::extract::State(app): axum::extract::State<std::sync::Arc<App>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = super::lockout::peer_of(req.extensions());
+    let a = super::lockout::client_addr(&app.auth.trusted_proxies(), peer, req.headers());
+    let addr = (!a.is_empty()).then(|| std::sync::Arc::<str>::from(a));
+    pkgpod_proto::client::scope(addr, next.run(req)).await
+}
 
 /// The server's marker of where the chain starts once rows were pruned:
 /// "<id> <hash in hex>" of the last row pruned.
@@ -48,11 +72,14 @@ pub(crate) struct Row<'a> {
     pub(crate) target: &'a str,
     pub(crate) repo: Option<i64>,
     pub(crate) detail: &'a str,
+    /// The client address of the request that wrote it, if one did.
+    pub(crate) addr: Option<&'a str>,
 }
 
 /// The hash of `row` after a row of hash `prev`: each field
-/// length-prefixed (a repository id marked there or not), so that no
-/// two rows read alike; a failed-login row's detail left out.
+/// length-prefixed (a repository id and a client address marked there
+/// or not), so that no two rows read alike; a failed-login row's detail
+/// left out.
 fn hash(prev: &[u8], row: &Row) -> [u8; 32] {
     fn field(h: &mut Sha256, b: &[u8]) {
         h.update((b.len() as u64).to_be_bytes());
@@ -78,6 +105,13 @@ fn hash(prev: &[u8], row: &Row) -> [u8; 32] {
         row.detail
     };
     field(&mut h, detail.as_bytes());
+    match row.addr {
+        Some(a) => {
+            h.update([1]);
+            field(&mut h, a.as_bytes());
+        }
+        None => h.update([0]),
+    }
     h.finalize().into()
 }
 
@@ -116,7 +150,8 @@ fn hex(b: &[u8]) -> String {
 
 /// Appends an audit row in `tx`, chained to the newest row (or the
 /// chain's start): its id, the one after the newest row's, so that ids
-/// go on past rows pruned.
+/// go on past rows pruned. It keeps the client address of the request
+/// it is written for, if any ([`pkgpod_proto::client::current`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append(
     tx: &Transaction,
@@ -127,6 +162,19 @@ pub(crate) fn append(
     target: &str,
     repo: Option<i64>,
     detail: &str,
+) -> rusqlite::Result<i64> {
+    let addr = pkgpod_proto::client::current();
+    let row = (actor, action, kind, target, repo, detail);
+    append_at(tx, time, row, addr.as_deref())
+}
+
+/// [`append`] of a row (actor, action, kind, target, repository,
+/// detail) with client address `addr`, whoever writes it.
+pub(crate) fn append_at(
+    tx: &Transaction,
+    time: i64,
+    (actor, action, kind, target, repo, detail): (&str, &str, &str, &str, Option<i64>, &str),
+    addr: Option<&str>,
 ) -> rusqlite::Result<i64> {
     let newest: Option<(i64, Option<Vec<u8>>)> = tx
         .query_row(
@@ -148,11 +196,12 @@ pub(crate) fn append(
         target,
         repo,
         detail,
+        addr,
     };
     let h = hash(&prev, &row);
     tx.execute(
-        "INSERT INTO audit (id, time, actor, action, kind, target, repo, detail, hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO audit (id, time, actor, action, kind, target, repo, detail, hash, addr)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             row.id,
             time,
@@ -162,7 +211,8 @@ pub(crate) fn append(
             target,
             repo,
             detail,
-            &h[..]
+            &h[..],
+            addr
         ],
     )?;
     Ok(row.id)
@@ -208,7 +258,7 @@ pub fn verify(db: &Db) -> Result<Check> {
             .filter(|(id, _)| *id == first)
             .map(|_| prev.clone());
         let mut st = tx.prepare(
-            "SELECT id, time, actor, action, kind, target, repo, detail, hash
+            "SELECT id, time, actor, action, kind, target, repo, detail, hash, addr
              FROM audit ORDER BY id",
         )?;
         let mut q = st.query([])?;
@@ -217,6 +267,7 @@ pub fn verify(db: &Db) -> Result<Check> {
             out.rows += 1;
             let (actor, action, kind, target, detail): (String, String, String, String, String) =
                 (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(7)?);
+            let addr: Option<String> = r.get(9)?;
             let row = Row {
                 id: r.get(0)?,
                 time: r.get(1)?,
@@ -226,6 +277,7 @@ pub fn verify(db: &Db) -> Result<Check> {
                 target: &target,
                 repo: r.get(6)?,
                 detail: &detail,
+                addr: addr.as_deref(),
             };
             let stored: Option<Vec<u8>> = r.get(8)?;
             let want = hash(&prev, &row);
@@ -458,6 +510,39 @@ mod tests {
             said.starts_with("audit row 3: its hash does not follow"),
             "{said}"
         );
+    }
+
+    /// Lane s (P11a): a row written for a request keeps its client
+    /// address, which the chain covers: changed, taken out or put on a
+    /// row that had none, the row no longer follows. A row of no
+    /// request's has none.
+    #[tokio::test]
+    async fn audit_chain_covers_the_client_address() {
+        let (_d, db) = db();
+        let a: Arc<str> = Arc::from("192.0.2.7");
+        let db2 = db.clone();
+        pkgpod_proto::client::scope(Some(a), async move {
+            pkgpod_proto::client::spawn_blocking(move || add(&db2, 101, "settings", "n=1"))
+                .await
+                .unwrap()
+        })
+        .await;
+        add(&db, 102, "settings", "n=2");
+        let addr = |id: i64| -> Option<String> {
+            db.read(|c| c.query_row("SELECT addr FROM audit WHERE id = ?1", [id], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(addr(1).as_deref(), Some("192.0.2.7"));
+        assert_eq!(addr(2), None);
+        assert_eq!(broken(&db), None);
+        sql(&db, "UPDATE audit SET addr = '198.51.100.1' WHERE id = 1");
+        assert_eq!(broken(&db), Some(1));
+        sql(&db, "UPDATE audit SET addr = NULL WHERE id = 1");
+        assert_eq!(broken(&db), Some(1));
+        sql(&db, "UPDATE audit SET addr = '192.0.2.7' WHERE id = 1");
+        assert_eq!(broken(&db), None);
+        sql(&db, "UPDATE audit SET addr = '192.0.2.7' WHERE id = 2");
+        assert_eq!(broken(&db), Some(2));
     }
 
     /// Rows removed from the end leave the chain whole, but not the

@@ -41,7 +41,7 @@ pub(crate) async fn discovered(
         return None;
     }
     let (app, caller) = (app.clone(), caller.clone());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         registries
             .into_iter()
             .enumerate()

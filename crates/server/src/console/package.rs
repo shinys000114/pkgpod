@@ -372,7 +372,7 @@ pub(crate) async fn package_page(
     let s = v.shell("repos").await;
     let host = host_of(&headers);
     let (app2, caller, repo2) = (app.clone(), v.caller.clone(), repo.clone());
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let r = app2.repo_for(&caller, &repo2, Role::Read)?;
         if r.kind == Kind::Proxy {
             return proxy_package_of(&app2, &caller, &r, &name).map(Err);

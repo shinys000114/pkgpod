@@ -163,7 +163,7 @@ pub async fn read(
     let leaves = move |prefix: String| {
         let app2 = app2.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
+            pkgpod_proto::client::spawn_blocking(move || {
                 match app2.engine().objects().walk(&root, &prefix) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
                     r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
@@ -230,7 +230,7 @@ pub async fn read(
             // checked with its own.
             let (app2, view) = (app.clone(), v.served());
             let at = format!("{dir}/{}", crate::KEYS);
-            let kept = tokio::task::spawn_blocking(move || {
+            let kept = pkgpod_proto::client::spawn_blocking(move || {
                 match app2.engine().objects().resolve(&view, &at) {
                     Ok(Some(Entry::Value { value })) if value.is_array() => Ok(value),
                     Ok(_) => {
@@ -297,7 +297,7 @@ pub async fn read(
             // The packages, sums and signatures: from the served tree.
             let path = rel.join("/");
             let (app2, view) = (app.clone(), v.served());
-            let found = tokio::task::spawn_blocking(move || {
+            let found = pkgpod_proto::client::spawn_blocking(move || {
                 match app2.engine().objects().resolve(&view, &path) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(None),
                     r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
@@ -316,7 +316,7 @@ pub async fn read(
                     // version (the packages are, by their blobs).
                     if let Some((n, ver)) = crate::sums_of(&rel.join("/")) {
                         let (app2, r2) = (app.clone(), repo.clone());
-                        let no = tokio::task::spawn_blocking(move || {
+                        let no = pkgpod_proto::client::spawn_blocking(move || {
                             app2.withheld(&r2, Some(&sha256), Some((&n, &ver)))
                         })
                         .await

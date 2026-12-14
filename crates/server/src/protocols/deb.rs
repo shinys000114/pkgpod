@@ -153,7 +153,7 @@ async fn mirror_snapshot(
     let rel2 = rel.to_vec();
     // None: not one it makes (from the version); Some(None): not there.
     type Made = Option<Option<Vec<u8>>>;
-    let body = tokio::task::spawn_blocking(move || -> crate::Result<Made> {
+    let body = pkgpod_proto::client::spawn_blocking(move || -> crate::Result<Made> {
         if is_key {
             let k = app2.resigner.public_key(&app2.keys, key.as_deref())?;
             return Ok(Some(Some(k)));
@@ -235,7 +235,7 @@ async fn snapshot(
     let key = Some(repo.setting_str("key").to_string()).filter(|k| !k.is_empty());
     let dir = rel[..rel.len() - 1].join("/");
     let (app2, repo2, root) = (app.clone(), repo.clone(), version.served());
-    let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
+    let body = pkgpod_proto::client::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
         let objects = app2.engine.objects();
         let blob = |path: &str| -> crate::Result<Option<Digest>> {
             Ok(match objects.resolve(&root, path)? {
@@ -309,7 +309,7 @@ async fn resigned(
     let (app2, repo2, rel2) = (app.clone(), repo.clone(), rel.to_vec());
     // None: not one it makes (from the tree); Some(None): not there.
     type Made = Option<Option<Vec<u8>>>;
-    let body = tokio::task::spawn_blocking(move || -> crate::Result<Made> {
+    let body = pkgpod_proto::client::spawn_blocking(move || -> crate::Result<Made> {
         if is_key {
             let k = app2.resigner.public_key(&app2.keys, key.as_deref())?;
             return Ok(Some(Some(k)));

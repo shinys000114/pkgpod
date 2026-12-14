@@ -1292,10 +1292,10 @@ fn npm_dist_tag_audit_rows_name_the_change() {
     let tag = json!({"package": "hello", "tag": "rc", "version": "1.0.0"});
     let (st, out, _) = call(&s, M::POST, at, admin(), tag);
     assert_eq!(st, 200, "{out}");
-    let (st, log, _) = call(&s, M::GET, "/api/v1/audit", admin(), Value::Null);
+    let (st, log, _) = call(&s, M::GET, "/api/v1/audit?limit=500", admin(), Value::Null);
     assert_eq!(st, 200, "{log}");
     // Newest first.
-    let rows: Vec<[&str; 3]> = log
+    let rows: Vec<[&str; 3]> = log["rows"]
         .as_array()
         .unwrap()
         .iter()

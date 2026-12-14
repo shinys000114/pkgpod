@@ -103,7 +103,7 @@ fn activity_as_an_admin_and_as_a_reader() {
         "uploaded to <a href=\"/r/acme\">acme</a>",
         "<a href=\"/r/mir\">mir</a> sync failed",
         "Daily cleanup and check",
-        "href=\"/api/v1/audit\"",
+        "href=\"/api/v1/audit?limit=500\"",
         "value=\"signins\"",
         "<h3>Today</h3>",
     ] {

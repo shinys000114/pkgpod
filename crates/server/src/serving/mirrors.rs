@@ -428,7 +428,7 @@ pub async fn answer(
         return None;
     }
     let (app2, c, h) = (app.clone(), caller.clone(), host.to_string());
-    let listed = tokio::task::spawn_blocking(move || on_host(&app2, &c, &h)).await;
+    let listed = pkgpod_proto::client::spawn_blocking(move || on_host(&app2, &c, &h)).await;
     let shared = caller.user.is_none();
     let (st, body, ct) = match listed {
         Ok(Ok(list)) => {
@@ -893,7 +893,8 @@ pub fn watch(app: Arc<App>) -> tokio::task::JoinHandle<()> {
         loop {
             let a = app.clone();
             let round =
-                tokio::task::spawn_blocking(move || check_all(&a, pkgpod_base::now())).await;
+                pkgpod_proto::client::spawn_blocking(move || check_all(&a, pkgpod_base::now()))
+                    .await;
             match round {
                 Ok(Err(e)) => tracing::warn!("mirror lag: {e}"),
                 Err(e) => tracing::warn!("mirror lag: {e}"),

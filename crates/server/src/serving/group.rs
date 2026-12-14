@@ -362,7 +362,7 @@ async fn hosted_has_dir(app: &Arc<App>, ms: &[Served], dirs: Vec<String>) -> boo
         return false;
     }
     let app2 = app.clone();
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         hosted
             .iter()
             .any(|m| dirs.iter().any(|d| has_dir(&app2, m, d)))
@@ -449,7 +449,7 @@ async fn from(app: &Arc<App>, at: &At, m: Served, again: &Again) -> Response {
 pub(crate) async fn from_write(app: Arc<App>, at: At, req: Request, refused: Response) -> Response {
     let g = at.served.repo.clone();
     let (app2, g2, c2) = (app.clone(), g.clone(), at.caller.clone());
-    let found = tokio::task::spawn_blocking(move || {
+    let found = pkgpod_proto::client::spawn_blocking(move || {
         let d = app2.engine.deploy_of(&g2)?;
         let d = app2.served(&d.name).ok().filter(|s| s.repo.id == d.id)?;
         let role = crate::serving::role(&app2, &c2, &d.repo);
@@ -786,7 +786,7 @@ async fn held(
             .map(|m| m.repo.id),
     );
     let app2 = app.clone();
-    let got = tokio::task::spawn_blocking(move || app2.engine.held(&ids, &keys))
+    let got = pkgpod_proto::client::spawn_blocking(move || app2.engine.held(&ids, &keys))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
@@ -857,7 +857,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let (app2, at2) = (app.clone(), at.clone());
     // Its deploy member is named in its note, only there.
     let noted = a == Ask::Note;
-    let (ms, deploy) = tokio::task::spawn_blocking(move || {
+    let (ms, deploy) = pkgpod_proto::client::spawn_blocking(move || {
         let ms = members(&app2, &at2);
         let deploy = noted
             .then(|| app2.engine.deploy_of(&at2.served.repo).map(|d| d.name))
@@ -953,10 +953,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                         } else {
                             let (app2, m2, key2) = (app.clone(), m.clone(), exact.clone());
                             let pin = mirror_pin(&g, m).is_some();
-                            let has =
-                                tokio::task::spawn_blocking(move || has(&app2, &m2, &key2, pin))
-                                    .await
-                                    .unwrap_or(false);
+                            let has = pkgpod_proto::client::spawn_blocking(move || {
+                                has(&app2, &m2, &key2, pin)
+                            })
+                            .await
+                            .unwrap_or(false);
                             if has { Probe::Has } else { Probe::Not }
                         };
                         probed[i] = Some(said);
@@ -1085,7 +1086,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 } else {
                     let (app2, m2, rel) = (app.clone(), m.clone(), at.rel.clone());
                     let g2 = g.clone();
-                    tokio::task::spawn_blocking(move || entries_of(&app2, &g2, &m2, &rel))
+                    pkgpod_proto::client::spawn_blocking(move || entries_of(&app2, &g2, &m2, &rel))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
                 };
@@ -1128,7 +1129,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             let dir = format!("{}/", at.rel.join("/"));
             let (ms, mut unread) = unioned(&Ask::Packages, ms);
             let who: Vec<String> = ms.iter().map(|m| m.repo.name.clone()).collect();
-            let read = tokio::task::spawn_blocking(move || {
+            let read = pkgpod_proto::client::spawn_blocking(move || {
                 ms.iter()
                     .map(|m| {
                         let es = entries_of(&app2, &g2, m, &rel);
@@ -1357,7 +1358,7 @@ pub(crate) async fn which(
     let own = rules(&g.format)?;
     let key = own.key(&name_rel(&g.format, name)?, false)?;
     let (app2, g2) = (app.clone(), g.clone());
-    let ms: Vec<Served> = tokio::task::spawn_blocking(move || {
+    let ms: Vec<Served> = pkgpod_proto::client::spawn_blocking(move || {
         pkgpod_engine::read_members(&g2, |m, l| pinned(&app2, m, l), |s| &s.repo)
     })
     .await
@@ -1401,9 +1402,10 @@ pub(crate) async fn which(
                 } else {
                     let (app2, m2, key2) = (app.clone(), m.clone(), key.exact.clone());
                     let pin = mirror_pin(g, m).is_some();
-                    let has = tokio::task::spawn_blocking(move || has(&app2, &m2, &key2, pin))
-                        .await
-                        .unwrap_or(false);
+                    let has =
+                        pkgpod_proto::client::spawn_blocking(move || has(&app2, &m2, &key2, pin))
+                            .await
+                            .unwrap_or(false);
                     if has { Probe::Has } else { Probe::Not }
                 };
                 if said == Probe::Not {

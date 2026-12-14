@@ -93,6 +93,11 @@ pub fn router(app: Arc<App>) -> Router {
             app.clone(),
             crate::ops::health::serving,
         ))
+        // Lane s (P11a): the client address its audit rows keep.
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::auth::audit::addressed,
+        ))
         .with_state(app)
 }
 
@@ -653,7 +658,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let (caller, found) = if authorized {
         let (app2, h) = (app.clone(), req.headers().clone());
         let peer = crate::auth::lockout::peer_of(req.extensions());
-        let both = tokio::task::spawn_blocking(move || {
+        let both = pkgpod_proto::client::spawn_blocking(move || {
             let c = basic_caller(&app2, &h, "serving", peer)?;
             let found = reaches.map(|r| repo_and_role(&app2, &c, &r));
             Ok::<_, Error>((c, found))
@@ -692,7 +697,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        return tokio::task::spawn_blocking(move || {
+        return pkgpod_proto::client::spawn_blocking(move || {
             crate::serving::badge::serve(&app2, &caller, &rest, &q, inm.as_deref())
         })
         .await
@@ -714,7 +719,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         let shared = match crate::protocols::oci::claimed(&table, &host, &rest) {
             Some(repo) => {
                 let app2 = app.clone();
-                tokio::task::spawn_blocking(move || {
+                pkgpod_proto::client::spawn_blocking(move || {
                     app2.served(&repo)
                         .ok()
                         .is_none_or(|s| visibility(&app2, &s.repo).is_public())
@@ -730,7 +735,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             && let Some(repo) = crate::protocols::oci::claimed(&table, &host, &rest)
         {
             let (app2, c) = (app.clone(), caller.clone());
-            let off = tokio::task::spawn_blocking(move || {
+            let off = pkgpod_proto::client::spawn_blocking(move || {
                 app2.served(&repo).ok().is_some_and(|s| {
                     role(&app2, &c, &s.repo).is_some()
                         && crate::api::storages::offline(&app2, &s.repo)
@@ -751,7 +756,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             && let Some(repo) = crate::protocols::oci::claimed(&table, &host, &rest)
         {
             let (app2, c) = (app.clone(), caller.clone());
-            let refused = tokio::task::spawn_blocking(move || {
+            let refused = pkgpod_proto::client::spawn_blocking(move || {
                 let s = app2.served(&repo).ok()?;
                 let writes = s.repo.kind == Kind::Hosted
                     && role(&app2, &c, &s.repo).is_some_and(|r| r >= Role::Write);
@@ -775,7 +780,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         {
             let (app2, c) = (app.clone(), caller.clone());
             let adding = content_length(req.headers());
-            let checked = tokio::task::spawn_blocking(move || {
+            let checked = pkgpod_proto::client::spawn_blocking(move || {
                 let s = app2.served(&repo).ok()?;
                 let writes = s.repo.kind == Kind::Hosted
                     && pkgpod_engine::quota::refuses(&s.repo)
@@ -873,7 +878,8 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 Some(f) => Ok(f),
                 None => {
                     let (app2, c) = (app.clone(), caller.clone());
-                    tokio::task::spawn_blocking(move || repo_and_role(&app2, &c, &repo)).await
+                    pkgpod_proto::client::spawn_blocking(move || repo_and_role(&app2, &c, &repo))
+                        .await
                 }
             };
             let (served, role, shared) = match found {
@@ -1048,7 +1054,7 @@ async fn console_page(
         return None;
     }
     let (app, r) = (app.clone(), s.repo.clone());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         if !visibility(&app, &r).is_public() {
             return None;
         }
@@ -1113,7 +1119,7 @@ pub(crate) async fn take_label(
     let (v, named) = if pkgpod_engine::time_shaped(label) {
         let at = pkgpod_engine::time_address(label)?.min(pkgpod_base::now());
         let (app, name) = (app.clone(), served.repo.name.clone());
-        let v = tokio::task::spawn_blocking(move || app.engine.resolve_at(&name, at));
+        let v = pkgpod_proto::client::spawn_blocking(move || app.engine.resolve_at(&name, at));
         (v.await.ok()?.ok()?, Named::Time)
     } else {
         (app.labelled(&served.repo.name, label).ok()?, Named::Label)
@@ -1408,7 +1414,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         let peer = crate::auth::lockout::peer_of(req.extensions());
         let seen =
             crate::auth::lockout::client_addr(&app.auth.trusted_proxies(), peer, req.headers());
-        let keyed = tokio::task::spawn_blocking(move || {
+        let keyed = pkgpod_proto::client::spawn_blocking(move || {
             let c = app2.auth.token_seen(&key, "serving", &seen)?;
             let role = role(&app2, &c, &r);
             Some((c, role))
@@ -1454,7 +1460,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         && at.caller.fence(&at.served.repo.name).is_some()
     {
         let (app2, c, r) = (app.clone(), at.caller.clone(), at.served.repo.clone());
-        let fence = tokio::task::spawn_blocking(move || app2.fenced_write(&c, &r))
+        let fence = pkgpod_proto::client::spawn_blocking(move || app2.fenced_write(&c, &r))
             .await
             .ok()
             .flatten();
@@ -1500,9 +1506,10 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     // A repository on a storage found offline, or a group listing one.
     if app.engine.any_offline() {
         let (app2, r) = (app.clone(), at.served.repo.clone());
-        let off = tokio::task::spawn_blocking(move || crate::api::storages::offline(&app2, &r))
-            .await
-            .unwrap_or(true);
+        let off =
+            pkgpod_proto::client::spawn_blocking(move || crate::api::storages::offline(&app2, &r))
+                .await
+                .unwrap_or(true);
         if off {
             return drained(req, crate::api::storages::unavailable()).await;
         }
@@ -1539,11 +1546,12 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     {
         let (app2, r2) = (app.clone(), r.clone());
         let adding = content_length(req.headers());
-        let refused =
-            tokio::task::spawn_blocking(move || crate::ops::quota::room(&app2, &r2, adding).err())
-                .await
-                .ok()
-                .flatten();
+        let refused = pkgpod_proto::client::spawn_blocking(move || {
+            crate::ops::quota::room(&app2, &r2, adding).err()
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(e) = refused {
             let no = crate::ops::quota::answer_at(&app, r, words, &e.told(), address);
             return drained(req, no).await;
@@ -1872,7 +1880,7 @@ async fn from_earlier(
     rel: &str,
 ) -> Option<Entry> {
     let (app, repo, rel) = (app.clone(), repo.clone(), rel.to_string());
-    tokio::task::spawn_blocking(move || app.engine.held_before(&repo, &rel, seq))
+    pkgpod_proto::client::spawn_blocking(move || app.engine.held_before(&repo, &rel, seq))
         .await
         .ok()?
         .ok()
@@ -2329,7 +2337,7 @@ async fn serve_mirror(
     let (tree2, full2) = (tree.clone(), full.clone());
     // Where it is, its links resolved, and what it is: a file its
     // storage's read cache may hold.
-    let found = tokio::task::spawn_blocking(move || {
+    let found = pkgpod_proto::client::spawn_blocking(move || {
         let real = inside(&tree2, &full2)?;
         let meta = std::fs::metadata(&real).ok();
         Some((real, meta))
@@ -2345,7 +2353,7 @@ async fn serve_mirror(
             return Redirect::permanent(&format!("{raw_path}/")).into_response();
         }
         let (tree2, full2) = (tree.clone(), full.clone());
-        let read = tokio::task::spawn_blocking(move || {
+        let read = pkgpod_proto::client::spawn_blocking(move || {
             let entries = fs_entries(&tree2, &full2, hidden)?;
             // A HEAD's too: its length is the GET's.
             let notes = if files {
@@ -2751,7 +2759,7 @@ where
     S: futures_util::Stream<Item = Result<axum::body::Bytes, E>>,
     E: std::fmt::Display,
 {
-    let mut inc = tokio::task::spawn_blocking({
+    let mut inc = pkgpod_proto::client::spawn_blocking({
         let s = store.clone();
         move || s.incoming()
     })
@@ -2781,7 +2789,7 @@ where
         if !held.is_empty() {
             let chunks = std::mem::take(&mut held);
             held_len = 0;
-            inc = tokio::task::spawn_blocking(move || write_chunks(inc, &chunks))
+            inc = pkgpod_proto::client::spawn_blocking(move || write_chunks(inc, &chunks))
                 .await
                 .map_err(|e| store_failed(e, StoreError::store(None)))?
                 .map_err(|e| store_failed(&e, StoreError::of(&e)))?;
@@ -2790,7 +2798,7 @@ where
             break;
         }
     }
-    tokio::task::spawn_blocking(move || store.commit(inc, None))
+    pkgpod_proto::client::spawn_blocking(move || store.commit(inc, None))
         .await
         .map_err(|e| store_failed(e, StoreError::store(None)))?
         .map_err(|e| store_failed(&e, StoreError::of(&e)))
@@ -2910,7 +2918,7 @@ async fn put(
     // never in the Activity of one made again.
     let w = crate::protocols::writer(&app, &repo, &caller, via.as_ref());
     let app2 = app.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine.check_upload(w.repo(), &params)?;
         w.upload("upload", &up, &params)
     })
@@ -3073,7 +3081,7 @@ pub(crate) async fn tree_notes(
         return Notes::default();
     }
     let store = repo.store();
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         Notes::load(|name| {
             let (_, d) = blobs.iter().find(|(n, _)| n == name)?;
             store.read(d).ok()

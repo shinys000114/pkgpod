@@ -248,7 +248,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 let here = match a.current.clone() {
                     Some(v) => {
                         let (app2, name2) = (app.clone(), name.clone());
-                        match tokio::task::spawn_blocking(move || {
+                        match pkgpod_proto::client::spawn_blocking(move || {
                             crate::rev(&name2, &packages(&*app2, &v, &name2))
                         })
                         .await
@@ -292,7 +292,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     // threads: the document for update, none for a publish
                     // (which parses the body again itself).
                     let b2 = body.clone();
-                    let doc = tokio::task::spawn_blocking(move || {
+                    let doc = pkgpod_proto::client::spawn_blocking(move || {
                         let doc: Value = serde_json::from_slice(&b2).unwrap_or(Value::Null);
                         let attached = !unpublish
                             && doc
@@ -355,7 +355,7 @@ async fn read(
     match rest {
         [] => {
             let (app2, name2, base2, r2) = (app.clone(), name.clone(), base.to_string(), r.clone());
-            let doc = tokio::task::spawn_blocking(move || {
+            let doc = pkgpod_proto::client::spawn_blocking(move || {
                 let hidden = app2.hidden(&r2);
                 let p = packages(&*app2, &v, &name2);
                 crate::packument(&name2, &p, &base2, hidden.versions(&name2))
@@ -418,7 +418,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
         return reply(StatusCode::OK, json!({"objects": [], "total": 0}));
     };
     let (app2, r2) = (app.clone(), a.repo.clone());
-    let found = tokio::task::spawn_blocking(move || {
+    let found = pkgpod_proto::client::spawn_blocking(move || {
         let leaves = app2.engine().objects().walk(&v.root, "").unwrap_or_default();
         let p = Packages::of(&leaves);
         let hidden = app2.hidden(&r2);
@@ -504,7 +504,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
         return not_found();
     };
     let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let have = packages(&*app2, &cur, &name2);
         let Some(versions) = have.versions.get(&name2) else {
             return Err(pkgpod_engine::Error::NotFound(format!("no {name2}")));
@@ -564,7 +564,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
 /// packument back without it).
 async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String>) -> Response {
     let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let f = app2.engine().format("npm")?.clone();
         let p = json!({"package": name2, "version": version.clone().unwrap_or_default()});
         match w.change("unpublish", Box::new(|cx, e| f.op(cx, "unpublish", &p, e))) {
@@ -587,7 +587,7 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
 async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -> Response {
     let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
     let repo = a.writer.repo().name.clone();
-    let res = tokio::task::spawn_blocking(
+    let res = pkgpod_proto::client::spawn_blocking(
         move || -> Result<pkgpod_engine::Outcome, (StatusCode, String)> {
             let p = crate::parse_publish(&name2, &body)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -708,7 +708,7 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             // The packument's: the tags of versions hidden or quarantined
             // left out, latest moved to the highest one left.
             let (app2, n2, r2) = (app.clone(), name.clone(), a.repo.clone());
-            let tags = tokio::task::spawn_blocking(move || {
+            let tags = pkgpod_proto::client::spawn_blocking(move || {
                 let p = packages(&*app2, &v, &n2);
                 if !p.tags.contains_key(&n2) {
                     return None;
@@ -749,7 +749,7 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
                 None => ("dist-tag-rm", json!({"package": name, "tag": tag})),
             };
             let (app2, w) = (app.clone(), a.writer.clone());
-            let res = tokio::task::spawn_blocking(move || {
+            let res = pkgpod_proto::client::spawn_blocking(move || {
                 let f = app2.engine().format(&w.repo().format)?.clone();
                 // Audited as a change of the repository the request
                 // found, as a publish is; a tag already on its version

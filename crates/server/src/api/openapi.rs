@@ -1806,6 +1806,10 @@ fn schemas() -> Value {
             object(
                 "",
                 vec![
+                    (
+                        "id",
+                        text_int("The row's id: before= this asks for the older rows."),
+                    ),
                     ("time", integer()),
                     ("actor", string()),
                     ("action", string()),
@@ -1823,9 +1827,16 @@ fn schemas() -> Value {
                         ),
                     ),
                     ("detail", string()),
+                    (
+                        "addr",
+                        nullable(
+                            "string",
+                            "Lane s (P11a): the client address of the request that wrote it, as failed logins are counted by it (none without trusted_proxies; an IPv6 one by its /64); null for a job's or a scheduled run's row, and a failed login's. To server admins alone (GET /api/v1/audit).",
+                        ),
+                    ),
                 ],
                 &[
-                    "time", "actor", "action", "kind", "target", "repo", "detail",
+                    "id", "time", "actor", "action", "kind", "target", "repo", "detail",
                 ],
             ),
         ),
@@ -2966,8 +2977,9 @@ fn ops() -> Vec<Op> {
             .reply(202, "Started.", sref("JobStarted")),
         op("post", "/api/v1/cleanup", "cleanup_all", "Runs the daily cleanup now (server admin): ended jobs past jobs_days and their logs removed; the audit log's hash chain checked, and its rows past audit_days pruned once the chain is found whole; every repository with cleanup rules, applied unless more would go than its cleanup_max (then held).")
             .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
-        op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
-            .reply(200, "At most 500, newest first.", array(sref("AuditEntry"))),
+        lane_s_audit_filters(op("get", "/api/v1/audit", "audit", "The audit log, newest first, as the filters ask (server admin): each row with its client address (addr).")
+            .query("repo", string(), "Rows of this repository (by its name now; a deleted one's by the name they name)."))
+            .reply(200, "A page of rows, and the next one's before.", lane_s_audit_page()),
         op("get", "/api/v1/blobs/{sha256}", "blob", "Where and when the file of this sha256 appeared: each path of a repository's served trees that held it, from the version that first did, and the versions kept that hold it, in the repositories the caller may read (404 where none has); 50 paths of a repository at most, `more` counting the others ({repo, paths}).")
             .reply(200, "The paths, the earliest first.", sref("BlobSeen")),
         op("get", "/api/v1/doctor", "doctor", "What is wrong with the running server, each finding with what fixes it; nothing is fixed (server admin). The host and its data as pkgpod admin doctor reads them (the data directory, the database's schema and quick_check, the storages' marks, the disks, the signing keys and their expiry, the TLS files, the limit of open files, the admin-password file, the kernel's clock, the last runs, the settings, the deb repositories whose Snapshots line apt ignores or would: a hosted one with urls where a dist's Release has neither an Origin nor a Label (the dist's own, else the repository's), a re-signed versioned mirror whose upstream Release names neither Origin nor Label), and what only the running server knows: its listeners' errors, jobs running long, whether proxies' and mirrors' upstreams answer a HEAD within 5 seconds (warnings only), password logins through a proxy trusted_proxies does not list, failing webhooks.")
@@ -3240,7 +3252,39 @@ fn ops() -> Vec<Op> {
         // before a change of one's second steps.
         op("post", "/api/v1/me/keys/challenge", "key_challenge", "Options for navigator.credentials.get() with one's own security keys (binary values in base64url, as PublicKeyCredential.parseRequestOptionsFromJSON takes them), the challenge kept on the session: the answer goes in key of the body of DELETE /api/v1/me/totp, POST /api/v1/me/recovery-codes or DELETE /api/v1/me/keys/{id}. From a full console session; refused (409) without console_url or a key.")
             .reply(200, "The options.", any("PublicKeyCredentialRequestOptions in JSON.")),
+        // Lane s (P11a): a repository's audit rows, asked.
+        lane_s_audit_filters(op("get", "/api/v1/repos/{repo}/audit", "repo_audit", "What was done to the repository (its uploads, changes, settings, labels, rights, share links), newest first, as the filters ask (its admins): as its Activity tab shows it (what the checks before publishing said, to its admins alone; members and addresses of settings rows as the caller sees them), never with a client address."))
+            .reply(200, "A page of rows, and the next one's before.", lane_s_audit_page()),
     ]
+}
+
+/// Lane s (P11a): the filters of the audit log's readers.
+fn lane_s_audit_filters(o: Op) -> Op {
+    o.query("who", string(), "Rows of this actor, as written (a user, trust:<rule>, <name> (repo token)).")
+        .query("kind", json!({"type": "string", "enum": crate::auth::AUDIT_KINDS}), "Rows done to this kind of thing.")
+        .query("target", string(), "Rows whose target holds this text.")
+        .query("since", string(), "Rows written from then: RFC 3339 (2026-12-14T09:30:00Z), or a day (2026-12-14, from its start in UTC).")
+        .query("until", string(), "Rows written before then: RFC 3339, or a day (2026-12-14: that day whole, in UTC).")
+        .query("before", integer(), "Rows older than this row id: the next of the answer before.")
+        .query("limit", integer(), "At most this many rows (default 100, 1 to 500).")
+}
+
+/// Lane s (P11a): a page of the audit log.
+fn lane_s_audit_page() -> Value {
+    object(
+        "",
+        vec![
+            ("rows", array(sref("AuditEntry"))),
+            (
+                "next",
+                nullable(
+                    "integer",
+                    "The before of the next page; null after the last.",
+                ),
+            ),
+        ],
+        &["rows", "next"],
+    )
 }
 
 /// One current second step (lane a, P10c): a code, or a security key's

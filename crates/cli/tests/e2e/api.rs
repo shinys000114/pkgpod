@@ -1009,7 +1009,10 @@ fn openapi_describes_what_the_api_sends() {
     assert!(v["job"].is_i64(), "{v}");
     let v = a.ok("post", "/api/v1/backup", None, 400);
     assert!(v["error"].as_str().unwrap().contains("backup_dir"), "{v}");
-    assert!(len(&a.get("/api/v1/audit")) > 10);
+    assert!(len(&a.get("/api/v1/audit")["rows"]) > 10);
+    // Lane s (P11a): a repository's own rows, by the same filters.
+    let v = a.get("/api/v1/repos/web/audit?kind=repo&limit=2");
+    assert!(len(&v["rows"]) > 0 && v["rows"][0]["repo"] == "web", "{v}");
     let v = a.get("/api/v1/doctor");
     assert!(len(&v["items"]) > 10, "{v}");
 

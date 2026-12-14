@@ -462,10 +462,12 @@ pub(crate) async fn root_of(
     }
     let (app, s, version) = (app.clone(), s.clone(), version.clone());
     let (raw_path, query, host) = (raw_path.to_string(), query.to_string(), host_of(headers));
-    tokio::task::spawn_blocking(move || root_page(&app, &s, &version, &raw_path, &query, &host))
-        .await
-        .ok()
-        .flatten()
+    pkgpod_proto::client::spawn_blocking(move || {
+        root_page(&app, &s, &version, &raw_path, &query, &host)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Template)]

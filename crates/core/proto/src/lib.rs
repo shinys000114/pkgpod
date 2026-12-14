@@ -14,10 +14,13 @@
 //! files of its repositories' trees, which the server serves
 //! ([`tree`]), and of its proxies and groups ([`rules`]), which member
 //! of a group answers a name ([`group`]), and what its proxies ask
-//! their upstreams through the server's fetch coordinator ([`fetch`]).
+//! their upstreams through the server's fetch coordinator ([`fetch`]);
+//! the client address of the request a blocking call is made for
+//! ([`client`]).
 
 pub mod body;
 pub mod cache;
+pub mod client;
 pub mod fetch;
 pub mod form;
 pub mod gate;

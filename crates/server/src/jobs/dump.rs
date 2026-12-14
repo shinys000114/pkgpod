@@ -98,7 +98,8 @@
 //!                           dump an older build made)
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported): each row
-//!                           with its kind, repository id and hash
+//!                           with its kind, repository id, hash and
+//!                           client address (addr)
 //! blobs/<aa>/<sha256>       with --blobs link|copy: the blobs named
 //! ```
 
@@ -859,7 +860,7 @@ pub fn export(
         each(
             &c,
             "SELECT id, time, actor, action, kind, target, repo, detail,
-                    CASE WHEN hash IS NOT NULL THEN lower(hex(hash)) END AS hash
+                    CASE WHEN hash IS NOT NULL THEN lower(hex(hash)) END AS hash, addr
              FROM audit ORDER BY id",
             [],
             &mut |m| l.push(&m),
@@ -1733,7 +1734,7 @@ pub(super) mod tests {
         assert_eq!(lines(&to.join("downloads.jsonl")).len(), 1);
         let audit = lines(&to.join("audit.jsonl"));
         assert!(!audit.is_empty());
-        for k in ["id", "kind", "repo", "hash"] {
+        for k in ["id", "kind", "repo", "hash", "addr"] {
             assert!(audit.iter().all(|l| l.contains_key(k)), "{k}: {audit:?}");
         }
         let chained = |l: &Map<String, Value>| l["hash"].as_str().is_some_and(|h| h.len() == 64);

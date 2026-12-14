@@ -122,7 +122,7 @@ async fn versions(
         return Vec::new();
     }
     let (app2, prefix) = (app.clone(), format!("{ns}/{name}"));
-    let mut out = tokio::task::spawn_blocking(move || {
+    let mut out = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine()
             .objects()
             .walk(&v.root, &prefix)
@@ -330,7 +330,7 @@ async fn held_import(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Option<(String, 
         a.caller.clone(),
         id.to_ascii_lowercase(),
     );
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let held = app.engine().held_changes(r.id).ok()?;
         let h = held.into_iter().find(|h| {
             h.changes.iter().any(|c| {
@@ -362,7 +362,7 @@ async fn published(app: &Arc<dyn Host>, a: &Ask, id: &str) -> bool {
         return false;
     };
     let (app, id) = (app.clone(), id.to_ascii_lowercase());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let all = app.engine().objects().walk(&v.root, "").unwrap_or_default();
         all.iter()
             .any(|(_, e)| matches!(e, Entry::Blob { sha256, .. } if sha256.hex().starts_with(&id)))
@@ -387,7 +387,7 @@ async fn held_end(app: &Arc<dyn Host>, a: &Ask, sha: &str, held: Option<i64>) ->
     let held = held?;
     let (app, r, who) = (app.clone(), a.repo.clone(), a.caller.clone());
     let sha = sha.to_ascii_lowercase();
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let kept = app.kv(&r).get(&held_key(held))?;
         if kept != sha.as_bytes() {
             return None;
@@ -543,7 +543,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let who = a.caller.clone();
     let digits = sha256.hex()[..16].to_string();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,

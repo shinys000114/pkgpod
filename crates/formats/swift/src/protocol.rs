@@ -100,7 +100,7 @@ async fn releases(
         return Vec::new();
     }
     let (app2, prefix) = (app.clone(), format!("{scope}/{name}"));
-    let mut out = tokio::task::spawn_blocking(move || {
+    let mut out = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine()
             .objects()
             .walk(&v.root, &prefix)
@@ -166,7 +166,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 return problem(StatusCode::NOT_FOUND, "no identifiers");
             };
             let app2 = app.clone();
-            let ids: Vec<String> = tokio::task::spawn_blocking(move || {
+            let ids: Vec<String> = pkgpod_proto::client::spawn_blocking(move || {
                 let mut ids = Vec::new();
                 for (_, e) in app2
                     .engine()
@@ -399,7 +399,7 @@ async fn publish(
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let who = a.caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,

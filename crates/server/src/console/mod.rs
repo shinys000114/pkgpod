@@ -589,7 +589,7 @@ impl FromRequestParts<Arc<App>> for AnonOk {
             Err(_) => None,
         };
         let app2 = app.clone();
-        let open = tokio::task::spawn_blocking(move || match repo {
+        let open = pkgpod_proto::client::spawn_blocking(move || match repo {
             None if named => false,
             Some(n) => app2
                 .engine
@@ -722,7 +722,7 @@ impl Viewer {
             Some(a) => a.clone(),
             None => {
                 let (app, c) = (self.app.clone(), self.caller.clone());
-                let read = tokio::task::spawn_blocking(move || {
+                let read = pkgpod_proto::client::spawn_blocking(move || {
                     let team_admin = !c.is_admin()
                         && c.user
                             .as_ref()

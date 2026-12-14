@@ -140,7 +140,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 return not_found();
             };
             let (app2, name2, r2) = (app.clone(), name.to_string(), a.repo.clone());
-            let lines = tokio::task::spawn_blocking(move || {
+            let lines = pkgpod_proto::client::spawn_blocking(move || {
                 let leaves = app2.engine().objects().walk(&v.root, &name2).ok()?;
                 let vs = crate::versions(&leaves);
                 let lines = crate::index_lines(&vs, &app2.hidden(&r2));
@@ -220,7 +220,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let w = a.writer.clone();
             let (name, vers, yank) = (name.to_string(), vers.to_string(), *op == "yank");
             // A version yanked (or unyanked) before changes nothing: no row.
-            let res = tokio::task::spawn_blocking(move || {
+            let res = pkgpod_proto::client::spawn_blocking(move || {
                 w.change(
                     "yank",
                     Box::new(|_, e| crate::Cargo::yank(e, &name, &vers, yank)),
@@ -259,7 +259,7 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     };
     let (app2, w) = (app.clone(), a.writer.clone());
     let repo = a.writer.repo().name.clone();
-    let res = tokio::task::spawn_blocking(
+    let res = pkgpod_proto::client::spawn_blocking(
         move || -> Result<pkgpod_engine::Outcome, (StatusCode, String)> {
             let p = crate::parse_publish(&body, pkgpod_base::now())
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -375,7 +375,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: String) -> Response {
     };
     let q = ask.q.clone();
     let app2 = app.clone();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = pkgpod_proto::client::spawn_blocking(move || {
         let leaves = app2
             .engine()
             .objects()

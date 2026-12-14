@@ -6,6 +6,8 @@
 mod common;
 
 mod api;
+// Lane s (P11a).
+mod api_p11;
 mod caching;
 mod cargo;
 mod cli;

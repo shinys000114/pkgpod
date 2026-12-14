@@ -844,7 +844,7 @@ async fn add_dists(
     dists: Vec<(String, Vec<String>)>,
 ) -> Result<(), String> {
     let (app2, name2, c) = (app.clone(), name.to_string(), caller.clone());
-    let made = tokio::task::spawn_blocking(move || {
+    let made = pkgpod_proto::client::spawn_blocking(move || {
         let r = app2.engine.repo(&name2)?;
         let f = app2.engine.format(&r.format)?.clone();
         let reads = api::deps_reads(&app2, &c, &r.name);
@@ -1020,7 +1020,7 @@ pub(crate) async fn repo_copy(
     }
     if !dists.is_empty() {
         let (app2, name2, c) = (app.clone(), name.clone(), v.caller.clone());
-        let made = tokio::task::spawn_blocking(move || {
+        let made = pkgpod_proto::client::spawn_blocking(move || {
             let f = app2.engine.format("deb")?.clone();
             let r = app2.engine.repo(&name2)?;
             // As a request's change: what its checks read, and whether

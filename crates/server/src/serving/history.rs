@@ -51,7 +51,7 @@ async fn off<T: Send + 'static>(
     f: impl FnOnce(&App) -> pkgpod_engine::Result<T> + Send + 'static,
 ) -> Result<T, Error> {
     let app = app.clone();
-    Ok(tokio::task::spawn_blocking(move || f(&app)).await??)
+    Ok(pkgpod_proto::client::spawn_blocking(move || f(&app)).await??)
 }
 
 /// What a query asks of a file's versions.

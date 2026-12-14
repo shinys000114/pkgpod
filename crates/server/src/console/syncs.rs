@@ -639,7 +639,7 @@ pub(crate) async fn job_stream(
         }
         loop {
             let app2 = app.clone();
-            let (part, state) = tokio::task::spawn_blocking(move || {
+            let (part, state) = pkgpod_proto::client::spawn_blocking(move || {
                 // Whole lines; a line longer than the read in pieces that
                 // end at a character's end, else it would stop the stream.
                 let part = if whole {

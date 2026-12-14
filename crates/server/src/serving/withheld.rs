@@ -359,7 +359,7 @@ pub(crate) async fn redacts_any(app: &Arc<App>, repo: &RepoInfo) -> bool {
         return false;
     }
     let (app, r) = (app.clone(), repo.clone());
-    tokio::task::spawn_blocking(move || !of(&app, &r).is_ok_and(|w| w.redacted.is_empty()))
+    pkgpod_proto::client::spawn_blocking(move || !of(&app, &r).is_ok_and(|w| w.redacted.is_empty()))
         .await
         .unwrap_or(true)
 }
@@ -376,7 +376,7 @@ pub(crate) async fn refusal_of(
         return None;
     }
     let (app, r, path) = (app.clone(), repo.clone(), path.to_string());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         refusal(&app, &r, &path, sha.as_ref(), entry.as_ref(), None)
     })
     .await

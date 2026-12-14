@@ -264,7 +264,8 @@ pub(crate) async fn serve(
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
-    let r = tokio::task::spawn_blocking(move || answer(&app, &c, &name, head, inm.as_deref()));
+    let r =
+        pkgpod_proto::client::spawn_blocking(move || answer(&app, &c, &name, head, inm.as_deref()));
     Some(
         r.await
             .unwrap_or_else(|_| crate::serving::status(StatusCode::INTERNAL_SERVER_ERROR)),

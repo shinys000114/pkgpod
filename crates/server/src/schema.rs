@@ -317,7 +317,9 @@ CREATE TABLE state (
 -- reference: rows outlive it), NULL when no repository had the name
 -- (`*`, every repository's grant). A repository's Activity is its
 -- rows by id. `hash` chains each row to the one before, so that a
--- changed row is found.
+-- changed row is found. `addr` is the client address of the request
+-- that wrote it (none without trusted_proxies, and none for a job's
+-- row or a failed login's), for server admins alone.
 CREATE TABLE audit (
     id INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,
@@ -329,7 +331,8 @@ CREATE TABLE audit (
     target TEXT NOT NULL,
     repo INTEGER,
     detail TEXT NOT NULL,
-    hash BLOB
+    hash BLOB,
+    addr TEXT
 );
 CREATE INDEX audit_target ON audit(target, id);
 CREATE INDEX audit_repo ON audit(repo, id);

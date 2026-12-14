@@ -312,7 +312,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 .unwrap_or("*")
                 .to_string();
             let app2 = app.clone();
-            let refs = tokio::task::spawn_blocking(move || references(&*app2, &root))
+            let refs = pkgpod_proto::client::spawn_blocking(move || references(&*app2, &root))
                 .await
                 .unwrap_or_default();
             let hits: Vec<String> = refs
@@ -358,7 +358,7 @@ async fn recipe(
     let blocking = |f: Blocking| {
         let app2 = app2.clone();
         async move {
-            tokio::task::spawn_blocking(move || f(&*app2))
+            pkgpod_proto::client::spawn_blocking(move || f(&*app2))
                 .await
                 .unwrap_or_else(|_| internal())
         }
@@ -534,7 +534,7 @@ async fn file_op(
             path.clone(),
             format!("{dir}/{}", crate::MANIFEST),
         );
-        let found = tokio::task::spawn_blocking(move || {
+        let found = pkgpod_proto::client::spawn_blocking(move || {
             let o = app2.engine().objects();
             match (o.resolve(&root, &m), o.resolve(&root, &p)) {
                 (Ok(Some(_)), Ok(Some(Entry::Blob { sha256, .. }))) => Some(sha256),
@@ -561,9 +561,10 @@ async fn file_op(
         |rref: &str| text(StatusCode::NOT_FOUND, format!("Recipe not found: '{rref}'"));
     if let Some((rdir, rref)) = recipe {
         let (app2, rdir2) = (app.clone(), rdir.to_string());
-        let there = tokio::task::spawn_blocking(move || recipe_there(&*app2, &root, &rdir2))
-            .await
-            .unwrap_or(false);
+        let there =
+            pkgpod_proto::client::spawn_blocking(move || recipe_there(&*app2, &root, &rdir2))
+                .await
+                .unwrap_or(false);
         if !there {
             return recipe_missing(rref);
         }
@@ -590,7 +591,7 @@ async fn file_op(
     };
     let (app3, d3, m3) = (app.clone(), dir.to_string(), main.to_string());
     let have_main = staged.contains_key(main)
-        || tokio::task::spawn_blocking(move || {
+        || pkgpod_proto::client::spawn_blocking(move || {
             matches!(
                 app3.engine()
                     .objects()
@@ -619,7 +620,7 @@ async fn file_op(
     );
     let recipe = recipe.map(|(d, r)| (d.to_string(), r.to_string()));
     let who = a.caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,
@@ -708,7 +709,7 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, dir: &str, what: &str) -> Response
         what.to_string(),
     );
     let who = a.caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         // As its upload's: whether it administers the repository.
         let by = pkgpod_engine::Actor {
             name: &actor,

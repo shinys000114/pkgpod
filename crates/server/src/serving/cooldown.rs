@@ -207,7 +207,7 @@ pub(crate) async fn saw_pinned(app: &std::sync::Arc<App>, r: &RepoInfo, name: &s
         return;
     }
     let (app, r, name) = (app.clone(), r.clone(), name.to_string());
-    let _ = tokio::task::spawn_blocking(move || saw_name(&app, &r, &name)).await;
+    let _ = pkgpod_proto::client::spawn_blocking(move || saw_name(&app, &r, &name)).await;
 }
 
 /// The versions document `row` of proxy `r` lists, as its format's

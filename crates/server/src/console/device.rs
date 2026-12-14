@@ -49,7 +49,7 @@ pub(crate) async fn device_page(
 ) -> Response {
     let on = {
         let app = app.clone();
-        tokio::task::spawn_blocking(move || api::device::device_page(&app)).await
+        pkgpod_proto::client::spawn_blocking(move || api::device::device_page(&app)).await
     };
     let v = match Viewer::of_session(&p, &app) {
         Ok(v) => v,
@@ -96,7 +96,7 @@ pub(crate) async fn device_page(
         None
     } else {
         let (app, c) = (app.clone(), code.clone());
-        tokio::task::spawn_blocking(move || app.auth.device_asked(&c))
+        pkgpod_proto::client::spawn_blocking(move || app.auth.device_asked(&c))
             .await
             .ok()
             .and_then(Result::ok)
@@ -133,7 +133,7 @@ pub(crate) async fn device_decide(
     let Some(user) = v.caller.user.clone() else {
         return err_part(Error::Unauthorized);
     };
-    let done = tokio::task::spawn_blocking(move || {
+    let done = pkgpod_proto::client::spawn_blocking(move || {
         api::device::device_page(&app)?;
         let asked = app.auth.device_decide(&code, &user, approve)?;
         let (action, detail) = if approve {

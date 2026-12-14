@@ -15,6 +15,8 @@
 //! changed meanwhile.
 
 pub(crate) mod access;
+// Lane s (P11a): the audit log, asked.
+pub(crate) mod audit;
 pub(crate) mod blobs;
 pub(crate) mod contents;
 pub(crate) mod device;
@@ -136,7 +138,7 @@ impl FromRequestParts<Arc<App>> for Who {
             let app = app.clone();
             let h = p.headers.clone();
             let peer = crate::auth::lockout::peer_of(&p.extensions);
-            let c = tokio::task::spawn_blocking(move || {
+            let c = pkgpod_proto::client::spawn_blocking(move || {
                 crate::serving::basic_caller(&app, &h, "api", peer)
             })
             .await?;
@@ -173,13 +175,14 @@ impl FromRequestParts<Arc<App>> for Who {
     }
 }
 
-/// Runs blocking engine work off the async threads.
+/// Runs blocking engine work off the async threads, carrying the
+/// request's client address ([`pkgpod_proto::client`]).
 pub async fn blocking<T: Send + 'static>(
     app: &Arc<App>,
     f: impl FnOnce(&App) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let app = app.clone();
-    tokio::task::spawn_blocking(move || f(&app)).await?
+    pkgpod_proto::client::spawn_blocking(move || f(&app)).await?
 }
 
 impl App {
@@ -569,11 +572,11 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
 /// nothing. A change's row names a promote's source as its version's
 /// summary does ([`shown_summary`]).
 pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
-    let mut rows = app.auth.audit_for(r.id, limit)?;
-    for a in &mut rows {
-        shown_row(app, c, r, a);
-    }
-    Ok(rows)
+    let f = crate::auth::AuditFind {
+        limit,
+        ..Default::default()
+    };
+    Ok(audit::repo_find(app, c, r, &f)?.0)
 }
 
 /// [`repo_audit`] of each of `repos` at once: the newest `limit` rows
@@ -977,7 +980,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/check", post(check_all))
         .route("/api/v1/backup", post(backup_start))
         .route("/api/v1/cleanup", post(cleanup_all))
-        .route("/api/v1/audit", get(audit))
+        .route("/api/v1/audit", get(audit::audit))
         .route("/api/v1/blobs/{sha256}", get(blobs::blob))
         .route(
             "/api/v1/keys/{name}/rotate",
@@ -1163,6 +1166,8 @@ pub fn router() -> Router<Arc<App>> {
         // Lane a (P10c): a challenge for one's security key to answer
         // before a change of one's second steps.
         .route("/api/v1/me/keys/challenge", post(two_step::key_challenge))
+        // Lane s (P11a): a repository's audit rows, asked.
+        .route("/api/v1/repos/{repo}/audit", get(audit::repo_audit))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -4890,11 +4895,6 @@ pub(crate) async fn backup_start(State(app): St, Who(c): Who) -> Result<(StatusC
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
-}
-
-pub(crate) async fn audit(State(app): St, Who(c): Who) -> Result<Json<Value>> {
-    app.require_admin(&c)?;
-    blocking(&app, |app| Ok(Json(json!(app.auth.audit_log(500)?)))).await
 }
 
 // ---- jobs ----

@@ -392,7 +392,7 @@ pub fn writer(app: std::sync::Arc<App>) -> tokio::task::JoinHandle<()> {
         loop {
             t.tick().await;
             let app = app.clone();
-            let r = tokio::task::spawn_blocking(move || app.stats.flush(&app)).await;
+            let r = pkgpod_proto::client::spawn_blocking(move || app.stats.flush(&app)).await;
             if let Ok(Err(e)) = r {
                 tracing::warn!("download counts: {e}");
             }

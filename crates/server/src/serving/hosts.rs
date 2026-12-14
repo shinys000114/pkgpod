@@ -345,7 +345,7 @@ fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
 pub async fn lists_any(app: &Arc<App>, caller: &Caller, list: &[(String, String)]) -> bool {
     let (app, caller) = (app.clone(), caller.clone());
     let repos: Vec<String> = list.iter().map(|(_, r)| r.clone()).collect();
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         repos.iter().any(|r| {
             app.served(r)
                 .is_ok_and(|s| crate::serving::role(&app, &caller, &s.repo).is_some())
@@ -429,7 +429,7 @@ pub async fn index(
         host.to_string(),
         raw_path == "/",
     );
-    let built = tokio::task::spawn_blocking(move || {
+    let built = pkgpod_proto::client::spawn_blocking(move || {
         let page = if root {
             for_request(&app2, &host2)
         } else {

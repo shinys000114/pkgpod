@@ -307,7 +307,7 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer, Query(q): Query<UsageQ
     };
     if start {
         let (app2, key2) = (app.clone(), key.clone());
-        let task = tokio::task::spawn_blocking(move || {
+        let task = pkgpod_proto::client::spawn_blocking(move || {
             // It runs no more however it ends, a panic too.
             struct Ended(std::path::PathBuf);
             impl Drop for Ended {
@@ -1107,7 +1107,7 @@ pub(crate) async fn server_status(State(app): St, v: Viewer) -> Response {
     if let Err(e) = app.require_admin(&v.caller) {
         return err_part(e);
     }
-    match tokio::task::spawn_blocking(move || status_part_of(&app)).await {
+    match pkgpod_proto::client::spawn_blocking(move || status_part_of(&app)).await {
         Ok(p) => render(&p),
         Err(_) => msg(false, panicked()),
     }
@@ -1239,13 +1239,18 @@ pub(crate) async fn server_tab_page(
         .map(|(n, p)| (n, p.display().to_string()))
         .collect();
     let audit: Vec<AuditRow> = if tab == "audit" {
-        app.auth.audit_log(200)?.iter().map(audit_row).collect()
+        // As the API's reader finds them (no client address yet).
+        let f = crate::auth::AuditFind {
+            limit: 200,
+            ..Default::default()
+        };
+        app.auth.audit_find(&f)?.0.iter().map(audit_row).collect()
     } else {
         Vec::new()
     };
     let status = if tab == "status" {
         let app2 = app.clone();
-        let part = tokio::task::spawn_blocking(move || status_part_of(&app2))
+        let part = pkgpod_proto::client::spawn_blocking(move || status_part_of(&app2))
             .await
             .map_err(|_| Error::Invalid(panicked()))?;
         part.render()
@@ -1293,15 +1298,17 @@ pub(crate) async fn server_tab_page(
             .map(|r| r.name.clone())
             .collect();
         let (app2, c, host) = (app.clone(), v.caller.clone(), host_of(&headers));
-        tokio::task::spawn_blocking(move || super::mirrors::status_json(&app2, &c, &host, &names))
-            .await
-            .map_err(|_| Error::Invalid(panicked()))?
+        pkgpod_proto::client::spawn_blocking(move || {
+            super::mirrors::status_json(&app2, &c, &host, &names)
+        })
+        .await
+        .map_err(|_| Error::Invalid(panicked()))?
     } else {
         Vec::new()
     };
     let (gc, scrub, backup) = if tab == "storage" {
         let app2 = app.clone();
-        tokio::task::spawn_blocking(move || {
+        pkgpod_proto::client::spawn_blocking(move || {
             use crate::ops::runs::Task;
             (
                 upkeep_of(&app2, Task::Gc, None),

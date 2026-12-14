@@ -203,7 +203,7 @@ async fn versions(
         return Ok(Vec::new());
     }
     let (app2, name) = (app.clone(), name.to_string());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let mut out: BTreeMap<String, (pkgpod_base::Digest, Value)> = BTreeMap::new();
         for (_, e) in app2
             .engine()
@@ -250,7 +250,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let who = a.caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,

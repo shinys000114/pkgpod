@@ -70,9 +70,10 @@ impl FromRequestParts<Arc<App>> for Own {
         }
         let sid = cookie(&p.headers, session_cookie(app, &p.headers)).ok_or(Error::Unauthorized)?;
         let (app2, s) = (app.clone(), sid.clone());
-        let (user, csrf, state) = tokio::task::spawn_blocking(move || app2.auth.session_state(&s))
-            .await?
-            .ok_or(Error::Unauthorized)?;
+        let (user, csrf, state) =
+            pkgpod_proto::client::spawn_blocking(move || app2.auth.session_state(&s))
+                .await?
+                .ok_or(Error::Unauthorized)?;
         let safe = p.method == Method::GET || p.method == Method::HEAD;
         let sent = p.headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
         if !safe && sent != Some(csrf.as_str()) {

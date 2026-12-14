@@ -380,12 +380,14 @@ mod tests {
     /// What proxy `r` keeps at `path` now.
     async fn kept(app: &Arc<crate::App>, r: &RepoInfo, path: &str) -> Option<String> {
         let (app2, id, path) = (app.clone(), r.id, path.to_string());
-        tokio::task::spawn_blocking(move || crate::fetch::live_row(&app2.engine, id, &path))
-            .await
-            .unwrap()
-            .unwrap()
-            .and_then(|row| row.sha256)
-            .map(|sha| format!("sha256:{}", sha.hex()))
+        pkgpod_proto::client::spawn_blocking(move || {
+            crate::fetch::live_row(&app2.engine, id, &path)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .and_then(|row| row.sha256)
+        .map(|sha| format!("sha256:{}", sha.hex()))
     }
 
     /// What proxy `r` keeps at `path` once its fetch kept it: a blob's

@@ -503,7 +503,7 @@ fn named(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(f).await.ok()
+    pkgpod_proto::client::spawn_blocking(f).await.ok()
 }
 
 /// The caller's role on `repo`, of effective visibility `vis`, looked up

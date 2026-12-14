@@ -61,5 +61,10 @@ pub fn router(app: Arc<App>) -> Router {
         // listeners (a CLI upload with bad credentials gets its 401),
         // once its place in the limit is given back.
         .layer(axum::middleware::from_fn(crate::serving::drain_refused))
+        // Lane s (P11a): the client address its audit rows keep.
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::auth::audit::addressed,
+        ))
         .with_state(app)
 }

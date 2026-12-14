@@ -220,13 +220,13 @@ fn share_a_file_until_its_uses_are_gone() {
     // The server's log names their repository.
     let tok = cli_token(&s, "audit --admin");
     let rows: Value = reqwest::blocking::Client::new()
-        .get(format!("{}/api/v1/audit", s.api))
+        .get(format!("{}/api/v1/audit?limit=500", s.api))
         .bearer_auth(&tok)
         .send()
         .unwrap()
         .json()
         .unwrap();
-    let shared: Vec<&Value> = rows
+    let shared: Vec<&Value> = rows["rows"]
         .as_array()
         .unwrap()
         .iter()

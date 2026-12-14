@@ -187,9 +187,10 @@ pub(crate) async fn login(
         f.password.clone(),
         addr.clone(),
     );
-    let who = tokio::task::spawn_blocking(move || app2.auth.sign_in(&user, &pw, "console", &at))
-        .await
-        .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
+    let who =
+        pkgpod_proto::client::spawn_blocking(move || app2.auth.sign_in(&user, &pw, "console", &at))
+            .await
+            .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
     let (u, step) = match who {
         // Tokens are for programs, not for the console.
         Ok((

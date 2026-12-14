@@ -239,6 +239,8 @@ pub const API: &[(&str, &str, Class)] = &[
     // Lane a (P10c): a challenge for one's key before a change of
     // one's second steps.
     ("POST", "/api/v1/me/keys/challenge", Change),
+    // Lane s (P11a): a repository's audit rows.
+    ("GET", "/api/v1/repos/{repo}/audit", Read),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

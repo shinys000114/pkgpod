@@ -70,7 +70,7 @@ pub async fn read(
     }
     let (app2, root, dir, r2) = (app.clone(), v.root, format!("{module}/@v"), repo.clone());
     let path = crate::unescape(&module).unwrap_or_default();
-    let (versions, hidden) = tokio::task::spawn_blocking(move || {
+    let (versions, hidden) = pkgpod_proto::client::spawn_blocking(move || {
         let leaves = app2
             .engine()
             .objects()

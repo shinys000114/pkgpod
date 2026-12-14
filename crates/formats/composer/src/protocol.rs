@@ -72,7 +72,7 @@ pub async fn read(
     let leaves = move |prefix: String| {
         let app2 = app2.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
+            pkgpod_proto::client::spawn_blocking(move || {
                 app2.engine()
                     .objects()
                     .walk(&root, &prefix)

@@ -2125,13 +2125,39 @@ disk; `/metrics` shows the process and cgroup memory as it goes.
 
 Every change is a row of the audit log: when, who, what and to what.
 Server admins have the newest on the console's Server page and from
-`GET /api/v1/audit` (the last 500); a repository's writers have its
-own rows in its Activity tab. Rows are kept for `audit_days` (default
-0: every row is kept):
+`GET /api/v1/audit`; a repository's writers have its own rows in its
+Activity tab, and its admins from `GET /api/v1/repos/<repo>/audit`.
+Rows are kept for `audit_days` (default 0: every row is kept):
 
 ```sh
 pkgpod settings set --audit-days 400   # 0: keep all
 ```
+
+Both API readers take the same filters and answer a page of rows,
+newest first, with `next`, the `before` of the next page (null after
+the last):
+
+| Parameter | Rows |
+|---|---|
+| `who` | of this actor, as written (`ann`, `trust:ci`, `web (repo token)`) |
+| `kind` | done to this kind of thing (`repo`, `user`, `team`, `key`, `server`, ...) |
+| `repo` | of this repository (the server's reader alone) |
+| `target` | whose target holds this text |
+| `since`, `until` | written from, and before, a time (RFC 3339) or a day (`2026-12-14`, in UTC; `until` takes the day whole) |
+| `before` | older than this row id |
+| `limit` | at most this many (default 100, at most 500) |
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  "https://pkgpod.example.com/api/v1/audit?who=ann&since=2026-12-01&limit=500"
+```
+
+A row written for a request keeps its client address (`addr`), taken
+as failed logins are counted: from `X-Forwarded-For` behind the
+proxies `trusted_proxies` lists, and none while it lists none. A job's
+row, a scheduled run's and a failed login's (which counts every
+client's failures) have none. Only server admins see it, in
+`GET /api/v1/audit`; the hash chain covers it.
 
 The daily run then removes the older rows, oldest first up to the
 first row young enough (a failed login's row has the time of its
@@ -2688,8 +2714,8 @@ is synchronized; then each read cache), each in red when broken, in
 amber when it is to be looked at, with what fixes it and where; the
 jobs queued, running and ended are in Activity. Its Audit log lists
 the newest 200
-changes (who did what); `GET /api/v1/audit` gives the last 500
-(server admins).
+changes (who did what); `GET /api/v1/audit` finds rows by who, kind,
+repository, target and time (server admins; see The audit log).
 
 ## Download statistics
 

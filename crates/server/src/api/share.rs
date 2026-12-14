@@ -465,7 +465,8 @@ async fn answer(app: Arc<App>, secret: String, host: Option<String>, req: Reques
     let get = req.method() == Method::GET;
     let app2 = app.clone();
     let found =
-        tokio::task::spawn_blocking(move || find(&app2, &secret, get, host.as_deref())).await;
+        pkgpod_proto::client::spawn_blocking(move || find(&app2, &secret, get, host.as_deref()))
+            .await;
     let (link, repo, rel, name, sha, mtime, taken) = match found {
         Ok(Ok(Found::File {
             link,
@@ -490,7 +491,7 @@ async fn answer(app: Arc<App>, secret: String, host: Option<String>, req: Reques
         crate::serving::serve_counted(&app, &repo, &rel, &file, &sha, &rel, mtime, req).await;
     if taken && r.status() != StatusCode::OK {
         let app2 = app.clone();
-        let _ = tokio::task::spawn_blocking(move || give_back(&app2, link)).await;
+        let _ = pkgpod_proto::client::spawn_blocking(move || give_back(&app2, link)).await;
     }
     attachment(&mut r, &name);
     r

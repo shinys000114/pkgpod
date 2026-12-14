@@ -123,9 +123,10 @@ fn shell(csrf: &str) -> Shell {
 async fn session_of(app: &Arc<App>, h: &HeaderMap) -> Option<(String, User, String, SessionState)> {
     let sid = api::cookie(h, api::session_cookie(app, h))?;
     let (app2, s) = (app.clone(), sid.clone());
-    let (u, csrf, state) = tokio::task::spawn_blocking(move || app2.auth.session_state(&s))
-        .await
-        .ok()??;
+    let (u, csrf, state) =
+        pkgpod_proto::client::spawn_blocking(move || app2.auth.session_state(&s))
+            .await
+            .ok()??;
     Some((sid, u, csrf, state))
 }
 
@@ -144,7 +145,7 @@ async fn page_for(
         // My account.
         return Redirect::to(&onward(next)).into_response();
     }
-    let read = tokio::task::spawn_blocking(move || -> Result<_> {
+    let read = pkgpod_proto::client::spawn_blocking(move || -> Result<_> {
         let on = app2.auth.two_step_on(u2.id)?;
         let enrol = match state {
             SessionState::Enroll if !on => Some(app2.totp_enrolment(&u2, &sid2, false)?),
@@ -273,10 +274,11 @@ pub(crate) async fn second(
     match state {
         SessionState::Pending => {
             let (app2, u2, code, at) = (app.clone(), u.clone(), f.code.clone(), addr.clone());
-            let r =
-                tokio::task::spawn_blocking(move || app2.second_step(&u2, &code, "console", &at))
-                    .await
-                    .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
+            let r = pkgpod_proto::client::spawn_blocking(move || {
+                app2.second_step(&u2, &code, "console", &at)
+            })
+            .await
+            .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
             match r {
                 Ok(method) => match app.auth.finish_session(&sid, method) {
                     Ok(true) => signed_in(
@@ -313,7 +315,9 @@ pub(crate) async fn second(
         SessionState::Full => Redirect::to(&onward(&next)).into_response(),
         SessionState::Enroll => {
             let (app2, u2, s2, code) = (app.clone(), u.clone(), sid.clone(), f.code.clone());
-            let r = tokio::task::spawn_blocking(move || app2.totp_confirm(&u2, &s2, &code)).await;
+            let r =
+                pkgpod_proto::client::spawn_blocking(move || app2.totp_confirm(&u2, &s2, &code))
+                    .await;
             let codes = match r {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => return again(told(e)).await,
@@ -360,7 +364,7 @@ pub(crate) async fn second_key(
     }
     let next = next_of(&a.next);
     let (app2, u2, s2) = (app.clone(), u.clone(), sid.clone());
-    let r = tokio::task::spawn_blocking(move || -> Result<bool> {
+    let r = pkgpod_proto::client::spawn_blocking(move || -> Result<bool> {
         app2.key_assert(&u2, &s2, &a)?;
         app2.auth.finish_session(&s2, "webauthn")
     })

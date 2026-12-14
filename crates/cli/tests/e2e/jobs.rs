@@ -262,7 +262,7 @@ fn cleanup_rules_with_apt() {
     let (_, audit, _) = call(
         &s,
         Method::GET,
-        "/api/v1/audit",
+        "/api/v1/audit?limit=500",
         As::Token(&au),
         Value::Null,
     );

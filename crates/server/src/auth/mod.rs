@@ -1526,15 +1526,12 @@ impl Auth {
                     params![detail, id],
                 )
                 .map(|_| id),
-            None => audit::append(
+            // Of every client of its user: no one address.
+            None => audit::append_at(
                 tx,
                 f.first,
-                "anonymous",
-                "login failed",
-                "user",
-                target,
+                ("anonymous", "login failed", "user", target, None, &detail),
                 None,
-                &detail,
             ),
         })?;
         (f.id, f.shown) = (Some(id), f.n);
@@ -2486,12 +2483,13 @@ impl Auth {
         }
     }
 
-    /// The server's audit log, newest first.
+    /// The server's audit log, newest first ([`Auth::audit_find`]).
     pub fn audit_log(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
-        self.audit_rows(
-            &format!("{AUDIT_ROWS} ORDER BY a.id DESC LIMIT ?1"),
-            rusqlite::params![limit as i64],
-        )
+        let f = AuditFind {
+            limit,
+            ..AuditFind::default()
+        };
+        Ok(self.audit_find(&f)?.0)
     }
 
     /// What was done to the repository of id `repo`, newest first: its
@@ -2505,30 +2503,104 @@ impl Auth {
     /// [`Auth::audit_for`] of the repositories of ids `repos` at once:
     /// the newest `limit` rows of them all, in one query.
     pub fn audit_for_each(&self, repos: &[i64], limit: usize) -> Result<Vec<serde_json::Value>> {
-        let ids = serde_json::to_string(repos).unwrap_or_else(|_| "[]".into());
-        self.audit_rows(
-            &format!(
-                "{AUDIT_ROWS} WHERE a.repo IN (SELECT value FROM json_each(?2))
-                 AND a.kind IN ('repo', 'share') ORDER BY a.id DESC LIMIT ?1"
-            ),
-            rusqlite::params![limit as i64, ids],
-        )
+        let f = AuditFind {
+            repos: Some(repos),
+            limit,
+            ..AuditFind::default()
+        };
+        Ok(self.audit_find(&f)?.0)
     }
 
-    fn audit_rows(&self, q: &str, p: impl rusqlite::Params) -> Result<Vec<serde_json::Value>> {
+    /// Lane s (P11a): the audit rows `f` finds, newest first, at most
+    /// its limit, and the id to ask before for the next ones (none: no
+    /// more). Every reader of the log reads through this: the API's,
+    /// the console's Server > Audit and a repository's Activity.
+    pub fn audit_find(&self, f: &AuditFind) -> Result<(Vec<serde_json::Value>, Option<i64>)> {
+        use rusqlite::types::Value as V;
+        // Only the conditions given, so that an index serves those that
+        // have one (a repository's rows, by audit_repo); each `?` of one
+        // stands for its value.
+        let mut wher = String::new();
+        let mut p: Vec<V> = Vec::new();
+        let mut cond = |c: &str, v: V| {
+            p.push(v);
+            wher.push_str(if wher.is_empty() { " WHERE " } else { " AND " });
+            wher.push_str(&c.replace('?', &format!("?{}", p.len())));
+        };
+        if let Some(r) = f.repos {
+            let ids = serde_json::to_string(r).unwrap_or_else(|_| "[]".into());
+            cond(
+                "a.repo IN (SELECT value FROM json_each(?)) AND a.kind IN ('repo', 'share')",
+                V::Text(ids),
+            );
+        }
+        if let Some(w) = f.who {
+            cond("a.actor = ?", V::Text(w.into()));
+        }
+        if let Some(k) = f.kind {
+            cond("a.kind = ?", V::Text(k.into()));
+        }
+        if let Some(r) = f.repo {
+            // By its name now; a deleted one's rows by the name they name.
+            cond(
+                "(r.name = ? OR (r.name IS NULL AND a.kind = 'repo' AND a.target = ?))",
+                V::Text(r.into()),
+            );
+        }
+        if let Some(t) = f.target {
+            cond(
+                "a.target LIKE ? ESCAPE '\\'",
+                V::Text(format!("%{}%", like_escaped(t))),
+            );
+        }
+        if let Some(t) = f.since {
+            cond("a.time >= ?", V::Integer(t));
+        }
+        if let Some(t) = f.until {
+            cond("a.time < ?", V::Integer(t));
+        }
+        if let Some(id) = f.before {
+            cond("a.id < ?", V::Integer(id));
+        }
+        // One more than asked: whether there are more.
+        let limit = f.limit.max(1);
+        p.push(V::Integer((limit + 1) as i64));
+        let q = format!("{AUDIT_ROWS}{wher} ORDER BY a.id DESC LIMIT ?{}", p.len());
+        let mut rows = self.audit_rows(&q, rusqlite::params_from_iter(p), f.addr)?;
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().and_then(|r| r["id"].as_i64())
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
+    fn audit_rows(
+        &self,
+        q: &str,
+        p: impl rusqlite::Params,
+        addr: bool,
+    ) -> Result<Vec<serde_json::Value>> {
         Ok(self.db.read(|c| {
             let mut st = c.prepare(q)?;
             let v = st
                 .query_map(p, |r| {
-                    Ok(serde_json::json!({
-                        "time": r.get::<_, i64>(0)?,
-                        "actor": r.get::<_, String>(1)?,
-                        "action": r.get::<_, String>(2)?,
-                        "kind": r.get::<_, String>(3)?,
-                        "target": r.get::<_, String>(4)?,
-                        "repo": r.get::<_, Option<String>>(5)?,
-                        "detail": r.get::<_, String>(6)?,
-                    }))
+                    let mut v = serde_json::json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "time": r.get::<_, i64>(1)?,
+                        "actor": r.get::<_, String>(2)?,
+                        "action": r.get::<_, String>(3)?,
+                        "kind": r.get::<_, String>(4)?,
+                        "target": r.get::<_, String>(5)?,
+                        "repo": r.get::<_, Option<String>>(6)?,
+                        "detail": r.get::<_, String>(7)?,
+                    });
+                    // Server admins' alone (D4): asked for by them.
+                    if addr {
+                        v["addr"] = serde_json::json!(r.get::<_, Option<String>>(8)?);
+                    }
+                    Ok(v)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, rusqlite::Error>(v)
@@ -2536,11 +2608,47 @@ impl Auth {
     }
 }
 
+/// Lane s (P11a): what [`Auth::audit_find`] finds: rows of actor `who`
+/// (as written), of `kind` ([`AUDIT_KINDS`]), of repository `repo` (by
+/// its name now, or a deleted one's rows by the name they name), whose
+/// target holds `target`, written from `since` and before `until`
+/// (Unix seconds), older than row `before`; of the repositories of ids
+/// `repos` alone (and their share links), if given; at most `limit`;
+/// with the client address where `addr` (a server admin's read).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AuditFind<'a> {
+    pub who: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub repo: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub before: Option<i64>,
+    pub repos: Option<&'a [i64]>,
+    pub limit: usize,
+    pub addr: bool,
+}
+
+/// `s` with what LIKE reads as a wildcard (and the escape) escaped by a
+/// backslash.
+fn like_escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Audit rows as the API gives them ([`Auth::audit_log`]): what kind of
 /// thing each is done to, and the repository it is done to (or whose
 /// share link) by its name now (none for a row of something else, or of
 /// one deleted since).
-const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.name, a.detail
+const AUDIT_ROWS: &str =
+    "SELECT a.id, a.time, a.actor, a.action, a.kind, a.target, r.name, a.detail,
+            a.addr
      FROM audit a LEFT JOIN repos r ON r.id = a.repo AND a.kind IN ('repo', 'share')";
 
 /// The kinds of thing an audit row is done to (`audit_kind`), as the
@@ -4029,5 +4137,101 @@ mod tests {
         assert_eq!(left, (0, 0));
         // Now dev signs in again, as before.
         assert!(a.create_session(&a.user("dev").unwrap()).is_ok());
+    }
+
+    /// Lane s (P11a): the log asked by actor, kind, repository, a part
+    /// of the target (wildcards taken as text), time and a page's end;
+    /// the next page's cursor; the client address only when asked.
+    #[test]
+    fn audit_find_filters_pages_and_keeps_addresses_apart() {
+        let (_d, a) = auth();
+        let rows = [
+            (100, "ann", "upload", "repo", "acme", Some(7)),
+            (200, "bob", "upload", "repo", "acme", Some(7)),
+            (300, "ann", "user add", "user", "dev_1", None),
+            (400, "ann", "settings", "server", "", None),
+            (500, "bob", "upload", "repo", "hello", Some(8)),
+            (600, "ann", "user add", "user", "dev%2", None),
+        ];
+        a.db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO storages (name, path) VALUES ('main', '/nowhere');
+                 INSERT INTO repos (id, name, format, kind, storage, settings, created)
+                 VALUES (7, 'acme', 'files', 'hosted', 'main', '{}', 1),
+                        (8, 'hello', 'files', 'hosted', 'main', '{}', 1)",
+            )?;
+            for (t, actor, action, kind, target, repo) in rows {
+                let row = (actor, action, kind, target, repo, "d");
+                audit::append_at(tx, t, row, Some("192.0.2.7"))?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        let ids = |f: AuditFind| -> (Vec<i64>, Option<i64>) {
+            let (rows, next) = a.audit_find(&f).unwrap();
+            (
+                rows.iter().map(|r| r["id"].as_i64().unwrap()).collect(),
+                next,
+            )
+        };
+        let all = AuditFind {
+            limit: 100,
+            ..AuditFind::default()
+        };
+        assert_eq!(ids(all), (vec![6, 5, 4, 3, 2, 1], None));
+        let f = AuditFind {
+            who: Some("ann"),
+            kind: Some("user"),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![6, 3]);
+        let f = AuditFind {
+            repo: Some("acme"),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![2, 1]);
+        // % and _ are text, not wildcards.
+        let f = AuditFind {
+            target: Some("v%"),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![6]);
+        let f = AuditFind {
+            target: Some("v_"),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![3]);
+        let f = AuditFind {
+            since: Some(200),
+            until: Some(500),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![4, 3, 2]);
+        // Pages of two, each asked before the last one's end.
+        let f = AuditFind { limit: 2, ..all };
+        assert_eq!(ids(f), (vec![6, 5], Some(5)));
+        let f = AuditFind {
+            limit: 2,
+            before: Some(5),
+            ..all
+        };
+        assert_eq!(ids(f), (vec![4, 3], Some(3)));
+        let f = AuditFind {
+            limit: 2,
+            before: Some(3),
+            ..all
+        };
+        assert_eq!(ids(f), (vec![2, 1], None));
+        // A repository's rows, by id.
+        let f = AuditFind {
+            repos: Some(&[8]),
+            ..all
+        };
+        assert_eq!(ids(f).0, vec![5]);
+        // The address only where asked for.
+        let (rows, _) = a.audit_find(&all).unwrap();
+        assert!(rows.iter().all(|r| r.get("addr").is_none()), "{rows:?}");
+        let (rows, _) = a.audit_find(&AuditFind { addr: true, ..all }).unwrap();
+        assert!(rows.iter().all(|r| r["addr"] == "192.0.2.7"), "{rows:?}");
     }
 }

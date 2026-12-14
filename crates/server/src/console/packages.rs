@@ -166,10 +166,11 @@ async fn catalog_read(
     q: &str,
 ) -> Result<(Vec<pkgpod_engine::Found>, usize)> {
     let (app2, name, q) = (app.clone(), name.to_string(), q.to_string());
-    let mut found =
-        tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), READ_ROWS + 1))
-            .await
-            .map_err(Error::from)??;
+    let mut found = pkgpod_proto::client::spawn_blocking(move || {
+        app2.engine.search(&q, Some(&name), READ_ROWS + 1)
+    })
+    .await
+    .map_err(Error::from)??;
     let capped = if found.len() > READ_ROWS {
         READ_ROWS
     } else {
@@ -245,7 +246,7 @@ async fn listing_of(
     r: &pkgpod_engine::RepoInfo,
 ) -> Option<Arc<crate::jobs::mirror_index::Listing>> {
     let (app2, r2) = (app.clone(), r.clone());
-    tokio::task::spawn_blocking(move || crate::jobs::mirror_index::listing(&app2, &r2))
+    pkgpod_proto::client::spawn_blocking(move || crate::jobs::mirror_index::listing(&app2, &r2))
         .await
         .unwrap_or_default()
 }
@@ -377,7 +378,7 @@ pub(crate) async fn mirror_packages(
     let listing = listing_of(&app, &r).await;
     let targets = {
         let (app2, caller) = (app.clone(), v.caller.clone());
-        tokio::task::spawn_blocking(move || -> Vec<String> {
+        pkgpod_proto::client::spawn_blocking(move || -> Vec<String> {
             app2.engine
                 .repos()
                 .unwrap_or_default()
@@ -554,7 +555,7 @@ pub(crate) async fn packages_part(
         .collect();
     let mut rows = pkg_rows(&json!(hits));
     let (app2, name2) = (app.clone(), repo.clone());
-    let counts = tokio::task::spawn_blocking(move || {
+    let counts = pkgpod_proto::client::spawn_blocking(move || {
         // As last written: the counts are written every few seconds.
         crate::serving::stats::by_package(&app2, &name2, 30)
     })
@@ -747,11 +748,13 @@ async fn hosted_packages(
     };
     let counts = {
         let (app2, name2) = (app.clone(), r.name.clone());
-        tokio::task::spawn_blocking(move || crate::serving::stats::by_package(&app2, &name2, 30))
-            .await
-            .ok()
-            .and_then(|x| x.ok())
-            .unwrap_or_default()
+        pkgpod_proto::client::spawn_blocking(move || {
+            crate::serving::stats::by_package(&app2, &name2, 30)
+        })
+        .await
+        .ok()
+        .and_then(|x| x.ok())
+        .unwrap_or_default()
     };
     let mut rows: Vec<ListRow> = found
         .iter()

@@ -262,7 +262,7 @@ async fn done_with_undo(app: &Arc<App>, repo: &str, outcome: &Value, done: &str)
         return msg(true, "Nothing changed: those were not there.");
     };
     let (app2, name) = (app.clone(), repo.to_string());
-    let parent = tokio::task::spawn_blocking(move || {
+    let parent = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine.version(&name, made).ok().and_then(|v| v.parent)
     })
     .await

@@ -154,7 +154,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (["api", "v2", "package", id, ver], &Method::DELETE) => {
             let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let (id, ver, who) = (id.to_string(), ver.to_string(), a.caller.clone());
-            let res = tokio::task::spawn_blocking(move || {
+            let res = pkgpod_proto::client::spawn_blocking(move || {
                 // As its push's: whether it administers the repository.
                 let by = pkgpod_engine::Actor {
                     name: &actor,
@@ -235,7 +235,7 @@ async fn kept(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Vec<Kept> {
         return Vec::new();
     }
     let (app2, lower) = (app.clone(), id.to_ascii_lowercase());
-    tokio::task::spawn_blocking(move || {
+    pkgpod_proto::client::spawn_blocking(move || {
         let leaves = app2
             .engine()
             .objects()
@@ -251,7 +251,7 @@ async fn kept(app: &Arc<dyn Host>, a: &Ask, id: &str) -> Vec<Kept> {
 /// ([`Host::hidden`]).
 async fn hidden(app: &Arc<dyn Host>, a: &Ask) -> Arc<Hidden> {
     let (app2, r) = (app.clone(), a.repo.clone());
-    tokio::task::spawn_blocking(move || app2.hidden(&r))
+    pkgpod_proto::client::spawn_blocking(move || app2.hidden(&r))
         .await
         .unwrap_or_default()
 }
@@ -346,7 +346,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
     let hidden = hidden(app, a).await;
     let app2 = app.clone();
     let mut by: BTreeMap<String, Vec<(String, Entry)>> = BTreeMap::new();
-    let leaves = tokio::task::spawn_blocking(move || {
+    let leaves = pkgpod_proto::client::spawn_blocking(move || {
         app2.engine()
             .objects()
             .walk(&v.root, "")
@@ -439,7 +439,7 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
     // its name since.
     let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let who = a.caller.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = pkgpod_proto::client::spawn_blocking(move || {
         let by = pkgpod_engine::Actor {
             name: &actor,
             reads: None,

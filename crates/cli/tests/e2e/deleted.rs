@@ -250,9 +250,15 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     }
     // The audit log keeps all that was done by the name.
     let admin = As::User("admin", &pw);
-    let (st, log, _) = call(&s, Method::GET, "/api/v1/audit", admin, Value::Null);
+    let (st, log, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/audit?limit=500",
+        admin,
+        Value::Null,
+    );
     assert_eq!(st, 200, "{log}");
-    let kept: Vec<&str> = log
+    let kept: Vec<&str> = log["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -277,7 +283,7 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     // Each row says what it was done to, and of a repository's which
     // one by its name now: the deleted hello's rows none, the new one's
     // hello. As the API's description says it.
-    let said: Vec<(&str, &str, &Value)> = log
+    let said: Vec<(&str, &str, &Value)> = log["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -306,9 +312,9 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     let doc = get(&format!("{}/api/v1/openapi.json", s.api), None).1;
     let doc: Value = serde_json::from_str(&doc).unwrap();
     let schema = json!({"type": "array", "items": {"$ref": "#/components/schemas/AuditEntry"}});
-    assert_eq!(validate(&doc, &schema, &log, ""), Ok(()));
+    assert_eq!(validate(&doc, &schema, &log["rows"], ""), Ok(()));
     let entry = &doc["components"]["schemas"]["AuditEntry"]["properties"];
-    let mut keys: Vec<&String> = log[0].as_object().unwrap().keys().collect();
+    let mut keys: Vec<&String> = log["rows"][0].as_object().unwrap().keys().collect();
     keys.sort();
     let mut described: Vec<&String> = entry.as_object().unwrap().keys().collect();
     described.sort();

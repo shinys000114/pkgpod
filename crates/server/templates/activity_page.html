@@ -3,7 +3,7 @@
 {% block title %}Activity · pkgpod{% endblock %}
 {% block main %}
 <div class="head"><div><h1>Activity</h1><p class="what">What is running, what comes next, and what happened{% if !s.admin %} in the repositories you can read{% endif %}.</p></div>
-{% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit" download="pkgpod-audit.json" title="The whole audit log as JSON, unfiltered">Export…</a></div>{% endif %}</div>
+{% if s.admin %}<div class="acts"><a class="btn" href="/admin/server/jobs">All jobs</a><a class="btn" href="/admin/server/audit">Audit log</a><a class="btn" href="/api/v1/audit?limit=500" download="pkgpod-audit.json" title="The newest 500 rows of the audit log as JSON">Export…</a></div>{% endif %}</div>
 <div class="act">
   <form class="facets" method="get" action="/activity" data-auto aria-label="Show only">
     <div><label for="act-repo"><b>Repository</b></label>
