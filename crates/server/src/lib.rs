@@ -16,6 +16,8 @@ pub mod hooks;
 pub mod jobs;
 pub mod mfa;
 pub mod ops;
+// Lane s (P11a): the upstreams a new repository may start from.
+pub mod presets;
 pub mod protocols;
 pub mod registry;
 pub mod routes;
@@ -101,6 +103,15 @@ pub enum Error {
     /// right to it: a 403, code `destroy_required` ([`destroy`]).
     #[error("{0}")]
     DestroyRequired(String),
+    /// Lane s (P11a): a change made from a list that is not the one
+    /// stored now: a 409 that names the field and gives the list as it
+    /// is now (`current`), nothing changed.
+    #[error("{message}")]
+    Stale {
+        field: String,
+        message: String,
+        current: Vec<String>,
+    },
     #[error(transparent)]
     Engine(#[from] pkgpod_engine::Error),
     #[error(transparent)]
@@ -136,7 +147,9 @@ impl Error {
             Error::NotFound(_) | Error::Engine(E::NotFound(_) | E::Deleted(_)) => {
                 StatusCode::NOT_FOUND
             }
-            Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Engine(E::Conflict(_)) | Error::Stale { .. } => {
+                StatusCode::CONFLICT
+            }
             Error::Engine(E::Precondition(_)) => StatusCode::PRECONDITION_FAILED,
             Error::Forbidden(_) | Error::SecondFactorSetup | Error::DestroyRequired(_) => {
                 StatusCode::FORBIDDEN
@@ -224,6 +237,10 @@ impl IntoResponse for Error {
         let mut r = match &self {
             Error::ConfirmRequired { loss, confirm, .. } => {
                 let extra = serde_json::json!({"loss": loss, "confirm": confirm});
+                envelope::answer_with(st, self.code(), &told, &logged, extra)
+            }
+            Error::Stale { field, current, .. } => {
+                let extra = serde_json::json!({"field": field, "current": current});
                 envelope::answer_with(st, self.code(), &told, &logged, extra)
             }
             _ => envelope::answer(st, self.code(), &told, field, &logged),
@@ -1946,6 +1963,7 @@ mod tests {
             settings: json!({"visibility": "public"}),
             trust_address: false,
             release: false,
+            ..Default::default()
         };
         let write = api::repo_patch(
             State(app.clone()),
@@ -2014,6 +2032,7 @@ mod tests {
                 settings: json!({ "members": list }),
                 trust_address: false,
                 release: false,
+                ..Default::default()
             }),
         )
     }

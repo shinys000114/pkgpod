@@ -530,6 +530,40 @@ impl Setting {
         }
     }
 
+    /// Lane s (P11a): the values a text setting takes, where they are a
+    /// few words (none: any its check takes).
+    pub fn choices(&self) -> &'static [&'static str] {
+        match self.name {
+            "public_pages" => &["own", "console"],
+            "two_factor" => &["off", "admins", "everyone"],
+            _ => &[],
+        }
+    }
+
+    /// Lane s (P11a): what a client builds its option of it from
+    /// (`GET /api/v1/settings/schema`): its name, kind (`count`, `flag`,
+    /// `text` or `items`), what it is, its default, a count's most and
+    /// what its 0 means, a text's choices, and why it is going away.
+    pub fn schema(&self) -> Value {
+        let mut v = json!({
+            "name": self.name,
+            "help": self.about,
+            "deprecated": self.deprecated,
+        });
+        let more = match self.kind {
+            Kind::Count { default, max, zero } => {
+                json!({"kind": "count", "default": default, "max": max, "zero": zero})
+            }
+            Kind::Flag => json!({"kind": "flag", "default": false}),
+            Kind::Text(_) => json!({"kind": "text", "default": null, "choices": self.choices()}),
+            Kind::Items(_) => json!({"kind": "items", "default": []}),
+        };
+        if let (Some(o), Value::Object(m)) = (v.as_object_mut(), more) {
+            o.extend(m);
+        }
+        v
+    }
+
     /// The audit row's detail of it set to `stored` (None: cleared).
     pub fn detail(&self, stored: Option<&str>) -> String {
         match self.kind {
@@ -788,5 +822,33 @@ mod tests {
         let e = of(json!({"jobs_days": "5"})).unwrap_err();
         assert!(e.starts_with("invalid type: string \"5\""), "{e}");
         assert!(of(json!([])).is_err());
+    }
+
+    /// Lane s (P11a): each setting the API sets is described, of its
+    /// kind; a text's choices are each taken by its check, and only
+    /// they.
+    #[test]
+    fn settings_schema_says_each_kind_and_choice() {
+        let all: Vec<Value> = api().map(Setting::schema).collect();
+        assert_eq!(all.len(), api().count());
+        for (s, v) in api().zip(&all) {
+            assert_eq!(v["name"], s.name);
+            assert_eq!(v["help"], s.about);
+            let kind = v["kind"].as_str().unwrap();
+            assert!(["count", "flag", "text", "items"].contains(&kind), "{v}");
+            for c in s.choices() {
+                assert_eq!(s.read(c).unwrap().as_deref(), Some(*c), "{}", s.name);
+            }
+            if !s.choices().is_empty() {
+                assert!(s.read("something-else").is_err(), "{}", s.name);
+            }
+        }
+        let audit = &all[api().position(|s| s.name == "audit_days").unwrap()];
+        assert_eq!(
+            (&audit["kind"], &audit["max"]),
+            (&json!("count"), &json!(3650))
+        );
+        let two = &all[api().position(|s| s.name == "two_factor").unwrap()];
+        assert_eq!(two["choices"], json!(["off", "admins", "everyone"]));
     }
 }

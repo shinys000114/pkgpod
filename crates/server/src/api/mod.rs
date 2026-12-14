@@ -28,8 +28,10 @@ pub(crate) mod history;
 pub(crate) mod hooks;
 pub(crate) mod hotfix;
 pub(crate) mod labels;
+// Lane s (P11a): the credential a request is made with.
 pub(crate) mod lineage;
 pub mod logins;
+pub(crate) mod me;
 pub mod openapi;
 pub(crate) mod places;
 pub(crate) mod quota;
@@ -917,7 +919,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/plans/{id}", get(plan_get))
         .route("/api/v1/plans/{id}/apply", post(plan_apply))
         .route("/api/v1/search", get(search))
-        .route("/api/v1/me", get(me))
+        .route("/api/v1/me", get(me::me))
         .route("/api/v1/me/password", post(my_password))
         .route("/api/v1/login", post(login))
         .route("/api/v1/users", get(users).post(user_create))
@@ -1168,6 +1170,34 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/me/keys/challenge", post(two_step::key_challenge))
         // Lane s (P11a): a repository's audit rows, asked.
         .route("/api/v1/repos/{repo}/audit", get(audit::repo_audit))
+        // Lane s (P11a): the token a request is made with, deleted.
+        .route("/api/v1/me/token", delete(me::me_token_delete))
+        // Lane s (P11a): the upstreams a new repository may start from.
+        .route("/api/v1/presets", get(presets))
+        // Lane s (P11a): what each server setting is, for a client.
+        .route("/api/v1/settings/schema", get(settings_schema))
+}
+
+/// Lane s (P11a): what each setting the API sets is, for a client that
+/// builds its options from the server; open as the formats' settings
+/// are: they describe this build, not the server's values.
+pub(crate) async fn settings_schema() -> Json<Value> {
+    Json(json!(
+        settings::api()
+            .map(settings::Setting::schema)
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// Lane s (P11a): the presets a repository may be made from, of the
+/// formats this build has.
+pub(crate) async fn presets(State(app): St) -> Json<Value> {
+    let v: Vec<Value> = crate::presets::PRESETS
+        .iter()
+        .filter(|p| app.engine.format(p.format).is_ok())
+        .map(crate::presets::Preset::json)
+        .collect();
+    Json(json!(v))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -1223,18 +1253,67 @@ pub(crate) async fn repos(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateReq {
+    /// Left out with a preset: the preset's name.
+    #[serde(default)]
     pub(crate) name: String,
+    /// Left out with a preset: the preset's.
+    #[serde(default)]
     pub(crate) format: String,
-    #[serde(default = "hosted")]
+    /// Left out: the preset's, else hosted.
+    #[serde(default)]
     pub(crate) kind: String,
     #[serde(default)]
     pub(crate) storage: Option<String>,
     #[serde(default)]
     pub(crate) settings: Value,
+    /// Lane s (P11a): the preset ([`crate::presets`]) it starts from:
+    /// its settings, under those given.
+    #[serde(default)]
+    pub(crate) preset: Option<String>,
 }
 
-fn hosted() -> String {
-    "hosted".into()
+impl CreateReq {
+    /// Lane s (P11a): what is not given taken from preset `name`; a
+    /// format or a kind given that is not the preset's is refused.
+    fn with_preset(&mut self, name: &str) -> Result<()> {
+        let p = crate::presets::find(name).ok_or_else(|| {
+            Error::field(
+                "preset",
+                format!("no preset {name}: one of {}", crate::presets::names()),
+            )
+        })?;
+        for (field, given, its) in [
+            ("format", &mut self.format, p.format),
+            ("kind", &mut self.kind, p.kind),
+        ] {
+            if given.is_empty() {
+                *given = its.to_string();
+            } else if given != its {
+                return Err(Error::field(
+                    field,
+                    format!(
+                        "preset {name} is a {} {}, not {field} {given}",
+                        p.format, p.kind
+                    ),
+                ));
+            }
+        }
+        if self.name.is_empty() {
+            self.name = p.name.to_string();
+        }
+        let mut settings = p.settings();
+        match &self.settings {
+            Value::Null => {}
+            Value::Object(given) => {
+                for (k, v) in given {
+                    settings[k] = v.clone();
+                }
+            }
+            _ => return Err(Error::field("settings", "settings: an object")),
+        }
+        self.settings = settings;
+        Ok(())
+    }
 }
 
 pub(crate) async fn repo_create(
@@ -1243,6 +1322,20 @@ pub(crate) async fn repo_create(
     Json(mut req): Json<CreateReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
     app.require_admin(&c)?;
+    if let Some(p) = req.preset.take() {
+        req.with_preset(&p)?;
+    }
+    if req.kind.is_empty() {
+        req.kind = "hosted".into();
+    }
+    for (field, given) in [("name", &req.name), ("format", &req.format)] {
+        if given.is_empty() {
+            return Err(Error::field(
+                field,
+                format!("a repository needs a {field}, given or from a preset"),
+            ));
+        }
+    }
     blocking(&app, move |app| {
         // Checked as no repository is made or deleted: the members
         // checked are the group's. Its addresses are a server admin's:
@@ -1696,7 +1789,7 @@ pub(crate) async fn settings_patch(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PatchReq {
     #[serde(default = "no_settings")]
@@ -1709,6 +1802,67 @@ pub(crate) struct PatchReq {
     /// names they held ([`Leave::Release`]).
     #[serde(default)]
     pub(crate) release: bool,
+    /// Lane s (P11a): of a group, its members as the client read them
+    /// (as it is shown them) before it changed the list: when the
+    /// stored list is another, the change is refused (409, with the
+    /// list as it is now), nothing changed.
+    #[serde(default)]
+    pub(crate) expect_members: Option<Vec<String>>,
+    /// Lane s (P11a): as [`PatchReq::expect_members`], of the names a
+    /// group reserves, blocks and releases (its admins'), each a list
+    /// sent whole.
+    #[serde(default)]
+    pub(crate) expect_reserve: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) expect_block: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) expect_release: Option<Vec<String>>,
+}
+
+impl PatchReq {
+    /// Lane s (P11a): refuses the change (409, with the list as it is
+    /// now) where a list it was made from is not group `g`'s stored
+    /// one, as `c` is shown it; refused 400 of a repository that is no
+    /// group.
+    fn check_expected(&self, app: &App, c: &Caller, g: &RepoInfo) -> Result<()> {
+        let lists = [
+            ("members", &self.expect_members),
+            ("reserve", &self.expect_reserve),
+            ("block", &self.expect_block),
+            ("release", &self.expect_release),
+        ];
+        for (k, expected) in lists {
+            let Some(want) = expected else {
+                continue;
+            };
+            let field = format!("expect_{k}");
+            if g.kind != Kind::Group {
+                return Err(Error::field(
+                    &field,
+                    format!(
+                        "{field}: {} is a {} repository, not a group",
+                        g.name,
+                        g.kind.as_str()
+                    ),
+                ));
+            }
+            let mut now = g.setting_list(k);
+            if k == "members" {
+                now = crate::serving::group::shown_of(app, c, g, now).0;
+            }
+            if *want != now {
+                return Err(Error::Stale {
+                    message: format!(
+                        "{}'s {k} changed since they were read: read them again and change the list as it is now",
+                        g.name
+                    ),
+                    field,
+                    current: now,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn no_settings() -> Value {
@@ -1891,11 +2045,17 @@ pub(crate) fn patch_held(
                     settings,
                     trust_address,
                     release: false,
+                    // Lane s (P11a): the list it left from; the names
+                    // the group keeps are its admins' alone.
+                    expect_members: req.expect_members,
+                    ..Default::default()
                 },
                 true,
             )
         }
     };
+    // Lane s (P11a): a list changed whole, from what it was read as.
+    req.check_expected(app, c, &r0)?;
     if req.release && r0.kind != Kind::Group {
         return Err(Error::field(
             "release",
@@ -3358,16 +3518,6 @@ pub(crate) async fn repo_key(
 }
 
 // ---- people ----
-
-pub(crate) async fn me(State(app): St, Who(c): Who) -> Result<Json<Value>> {
-    let u = app.require_user(&c)?;
-    // Lane c (P10b): when the calling token ends (null: never, or not a
-    // token).
-    let expires = c.scope.as_ref().and_then(|s| s.expires);
-    Ok(Json(
-        json!({"user": u, "token": c.scope.is_some(), "expires": expires}),
-    ))
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

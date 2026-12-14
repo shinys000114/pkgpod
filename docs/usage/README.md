@@ -1373,11 +1373,11 @@ settings, rights or rules. It is a caller who logged in, as
 Elsewhere it is refused as a user without a grant is: a private
 repository is not there for it (404), a write to a public one is
 refused (403; 405 at a proxy, a group or a label), and what needs a
-user (`/api/v1/me`, tokens) is refused 403. A repository's admins may
-make such rules themselves, for repositories they admin, trusting
-GitHub Actions (in the console, with their password, or with a token
-of role admin); rules that act as a user, or trust another CI, are made
-by server admins. A token a rule gave changes no rule, and removing or
+user (tokens) is refused 403; `/api/v1/me` tells it its rule. A
+repository's admins may make such rules themselves, for repositories
+they admin, trusting GitHub Actions (in the console, with their
+password, or with a token of role admin); rules that act as a user, or
+trust another CI, are made by server admins. A token a rule gave changes no rule, and removing or
 narrowing a rule takes its publisher tokens' rights at once.
 
 ```sh
@@ -2148,6 +2148,72 @@ curl -u token:<token> --data-binary @hello_1.0_amd64.deb \
 curl -u token:<token> -F file=@hello_1.0-1.dsc -F file=@hello_1.0.orig.tar.gz \
   -F file=@hello_1.0-1.debian.tar.xz 'https://pkg.example.org:8090/api/v1/repos/ppa/upload?dists=noble'
 ```
+
+### The credential in use
+
+`GET /api/v1/me` says what a request is made with, whatever it is: a
+console session (`kind` `session`), a password (`password`), or a token
+of a user (`user`), of a login (`login`), one a trust rule gave a CI job
+for its user (`trust`), a host's (`host`), a repository's (`repo`) or a
+trust rule's of no user (`publisher`). With it come its user (null for
+a repository's token and a publisher token), the token's `id` and
+`name`, the trust `rule` or the `repo` it stands for, the most it may
+do (`role`), the repositories it is limited to (`repos`), when it ends
+(`expires`) and whether it may destroy (`destroy`); never its secret.
+
+`DELETE /api/v1/me/token` deletes the token the request is made with,
+of any kind, audited as that kind's deletes are (`token delete`,
+`repo token revoke`, and `trust token delete` for a publisher token);
+the token works no more. A session or a password is no token: 400.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" https://pkg.example.org:8090/api/v1/me
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://pkg.example.org:8090/api/v1/me/token
+```
+
+### Presets
+
+`GET /api/v1/presets` lists the upstreams a mirror or a proxy may be
+made of, each with its `name`, `title`, `format`, `kind` and the
+`settings` it fills: Debian, Debian security, Ubuntu and Ubuntu ports
+(deb mirrors), Alpine (an apk mirror of latest-stable), and the proxies
+of pypi.org, registry.npmjs.org, crates.io, Docker Hub, Maven Central
+and proxy.golang.org. RubyGems and NuGet repositories are hosted ones
+alone: they have no preset. `POST /api/v1/repos` with `preset` takes
+from it what it is not sent: its name, format and kind, and each
+setting not given (those given win); a format or a kind that is not the
+preset's is refused. The console's questions for a new repository offer
+the same ones.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"preset": "debian", "name": "debian-amd64", "settings": {"dists": ["trixie"]}}' \
+  https://pkg.example.org:8090/api/v1/repos
+```
+
+### Lists changed whole
+
+A group's `members`, `reserve`, `block` and `release` are each sent
+whole. `PATCH /api/v1/repos/<group>` takes, with the list changed, the
+one it was changed from (`expect_members`, `expect_reserve`,
+`expect_block`, `expect_release`): when another change came first and
+the stored list is not that one, nothing is changed and the answer is
+409, naming the field and giving the list as it is now (`current`, as
+the caller is shown it), to be changed again from there.
+
+```json
+{"settings": {"members": ["team-npm", "npmjs"]}, "expect_members": ["team-npm", "old", "npmjs"]}
+```
+
+### The settings described
+
+`GET /api/v1/settings/schema` describes each server setting
+`/api/v1/settings` shows and sets, for a client that builds its options
+from the server: its `name`, `kind` (`count`, `flag`, `text` or
+`items`), what it is (`help`), its `default`, a count's `max` and what
+its 0 means (`zero`), a text's `choices` where they are a few words,
+and why it is going away (`deprecated`). No credentials are needed: it
+describes the build, not the server's values.
 
 ## The CLI
 

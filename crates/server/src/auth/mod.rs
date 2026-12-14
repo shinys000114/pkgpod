@@ -1851,6 +1851,30 @@ impl Auth {
         owner.ok_or_else(|| Error::NotFound(format!("no token {id}")))
     }
 
+    /// Lane s (P11a): of token `id` (a row of `tokens`), its kind, its
+    /// name and the trust rule that gave it, if one did.
+    pub fn token_brief(&self, id: i64) -> Result<Option<(String, String, Option<String>)>> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT t.kind, t.name, r.name FROM tokens t
+                 LEFT JOIN trust_rules r ON r.id = t.rule WHERE t.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })?)
+    }
+
+    /// Lane s (P11a): deletes publisher token `token` (a trust rule's
+    /// of no user): whether it was there.
+    pub fn delete_publisher_token(&self, token: &str) -> Result<bool> {
+        let h = sha(token);
+        let n = self
+            .db
+            .write(|tx| tx.execute("DELETE FROM publish_tokens WHERE hash = ?1", [&h]))?;
+        Ok(n > 0)
+    }
+
     // ---- sessions ----
 
     /// A console session: (cookie value, CSRF token).
@@ -2677,6 +2701,9 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         // A server hook, of the checks before or after publishing.
         "hook" | "hook remove" => "hook",
         "trust rule" | "trust rule remove" | "trust token" | "trust pin" => "trust",
+        // Lane s (P11a): a trust rule's token of no user, deleted by
+        // itself.
+        "trust token delete" => "trust",
         "listener" | "listener delete" => "listener",
         "key import" | "key generate" | "key default" | "key delete" | "key rotate"
         | "key rotate cancel" | "key rotation end" => "key",

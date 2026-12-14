@@ -516,6 +516,9 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!((st, &v["user"]), (200, &Value::Null));
     assert_eq!(a.get("/api/v1/status")["user"], "admin");
     assert!(len(&a.get("/api/v1/formats")) > 0);
+    // Lane s (P11a): presets, and the settings described.
+    assert!(len(&a.get("/api/v1/presets")) > 10);
+    assert!(len(&a.get("/api/v1/settings/schema")) > 10);
 
     // Repositories.
     let repos = "/api/v1/repos";
@@ -836,6 +839,16 @@ fn openapi_describes_what_the_api_sends() {
     let ci = v.as_array().unwrap().iter().find(|t| t["id"] == tid);
     assert!(ci.expect("the new token")["used"].is_i64(), "{v}");
     a.ok("delete", &format!("/api/v1/tokens/{tid}"), None, 204);
+    // Lane s (P11a): a token deletes itself.
+    let v = a.ok("post", tokens, Some(json!({"name": "gone"})), 201);
+    let gone = v["token"].as_str().unwrap();
+    let (st, v) = a.check(a.anon("get", "/api/v1/me").bearer_auth(gone));
+    assert_eq!(
+        (st, &v["kind"], &v["name"]),
+        (200, &json!("user"), &json!("gone"))
+    );
+    let (st, _) = a.check(a.anon("delete", "/api/v1/me/token").bearer_auth(gone));
+    assert_eq!(st, 204);
     // Trusted publishing: a rule, a CI's token exchanged by it, the rule
     // removed.
     let (issuer, iss) = fake_issuer(json!({}));
@@ -1027,9 +1040,11 @@ fn openapi_describes_what_the_api_sends() {
     for (m, path, body, want, code) in [
         ("delete", "/api/v1/tokens/abc", None, 400, "invalid_path"),
         ("get", "/api/v1/repos/web/diff", None, 400, "missing_field"),
+        // (A repository's format may come from a preset, lane s
+        // (P11a): a user's password is missing here.)
         (
             "post",
-            repos,
+            "/api/v1/users",
             Some(json!({"name": "c"})),
             422,
             "missing_field",

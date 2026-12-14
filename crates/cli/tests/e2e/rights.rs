@@ -3232,7 +3232,8 @@ fn trust_token_has_its_rule_s_rights_only() {
         (Method::GET, api("/repos/secret"), 401, 404),
         (Method::GET, api("/repos/out"), 401, 200),
         (Method::GET, api("/tokens"), 401, 403),
-        (Method::GET, api("/me"), 401, 403),
+        // Lane s (P11a): it is told what it is (its rule, no user).
+        (Method::GET, api("/me"), 401, 200),
     ] {
         let st = ask(m.clone(), url.clone(), Who::Anon);
         assert_eq!(st, anonymous, "{m} {url} anonymous");

@@ -317,35 +317,6 @@ const MAIN_FORMATS: [(&str, &str, &str); 5] = [
     ("files", "Files", "images, tarballs, anything"),
 ];
 
-/// The archives a Debian mirror is made of with a pick: name, address,
-/// dists, components, architectures.
-const DEB_MIRRORS: [(&str, &str, &str, &str, &str, &str); 3] = [
-    (
-        "Debian",
-        "debian",
-        "http://deb.debian.org/debian/",
-        "trixie, trixie-updates",
-        "main",
-        "amd64",
-    ),
-    (
-        "Ubuntu",
-        "ubuntu",
-        "http://archive.ubuntu.com/ubuntu/",
-        "noble, noble-updates, noble-security",
-        "main, restricted, universe, multiverse",
-        "amd64",
-    ),
-    (
-        "Ubuntu ports",
-        "ubuntu-ports",
-        "http://ports.ubuntu.com/ubuntu-ports/",
-        "noble, noble-updates, noble-security",
-        "main, restricted, universe, multiverse",
-        "arm64",
-    ),
-];
-
 /// A format's public registry as people call it, and the name of a
 /// cache of it (empty: the format's proxies have none).
 pub(crate) fn registry_of(f: &dyn pkgpod_engine::Format) -> (String, String) {
@@ -353,20 +324,13 @@ pub(crate) fn registry_of(f: &dyn pkgpod_engine::Format) -> (String, String) {
     if !f.proxy() || up.is_empty() {
         return (String::new(), String::new());
     }
-    let (title, name) = match f.id() {
-        "pypi" => ("pypi.org", "pypi"),
-        "npm" => ("registry.npmjs.org", "npmjs"),
-        "oci" => ("Docker Hub", "docker-hub"),
-        "cargo" => ("crates.io", "crates-io"),
-        "go" => ("proxy.golang.org", "golang"),
-        "maven" => ("Maven Central", "maven-central"),
-        _ => {
-            let host = up.split("://").last().unwrap_or(up);
-            let host = host.split('/').next().unwrap_or(host);
-            return (host.to_string(), format!("{}-proxy", f.id()));
-        }
-    };
-    (title.into(), name.into())
+    // Lane s (P11a): as the server's presets name it.
+    if let Some(p) = crate::presets::of(f.id(), "proxy").next() {
+        return (p.title.into(), p.name.into());
+    }
+    let host = up.split("://").last().unwrap_or(up);
+    let host = host.split('/').next().unwrap_or(host);
+    (host.to_string(), format!("{}-proxy", f.id()))
 }
 
 /// What a hosted repository of a format holds, for its tile.
@@ -445,16 +409,19 @@ async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap, q: NewQ) -> 
         let (registry, cache) = registry_of(f.as_ref());
         for k in &kinds {
             match k {
+                // Lane s (P11a): the server's presets of a Debian mirror
+                // (the questions fill in its dists, components and
+                // architectures).
                 Kind::Mirror if f.id() == "deb" => {
-                    upstreams.extend(DEB_MIRRORS.iter().map(|(t, n, u, d, c, a)| NewUpstream {
+                    upstreams.extend(crate::presets::of("deb", "mirror").map(|p| NewUpstream {
                         format: "deb".into(),
                         kind: "mirror",
-                        title: t.to_string(),
-                        url: u.to_string(),
-                        dists: d.to_string(),
-                        components: c.to_string(),
-                        architectures: a.to_string(),
-                        name: n.to_string(),
+                        title: p.title.to_string(),
+                        url: p.address(),
+                        dists: p.list("dists"),
+                        components: p.list("components"),
+                        architectures: p.list("architectures"),
+                        name: p.name.to_string(),
                     }));
                 }
                 Kind::Proxy if !registry.is_empty() => upstreams.push(NewUpstream {
@@ -734,6 +701,7 @@ async fn create_of(app: &Arc<App>, v: &Viewer, form: &[(String, String)]) -> Res
         kind: kind.as_str().to_string(),
         storage,
         settings,
+        preset: None,
     };
     let (_, Json(r)) = api::repo_create(State(app.clone()), v.who(), Json(req)).await?;
     let name = s(&r["name"]);
@@ -945,6 +913,7 @@ async fn team_create(
             kind: kind.as_str().to_string(),
             storage: storage.clone(),
             settings,
+            preset: None,
         };
         if let Err(e) = api::repo_create(State(app.clone()), v.who(), Json(req)).await {
             let why = told(e);
@@ -1001,6 +970,7 @@ pub(crate) async fn repo_copy(
         kind: r.kind.as_str().to_string(),
         storage: Some(r.storage.clone()),
         settings,
+        preset: None,
     };
     let dists = if r.format == "deb" && r.kind == Kind::Hosted {
         let root = app

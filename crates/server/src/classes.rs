@@ -241,6 +241,11 @@ pub const API: &[(&str, &str, Class)] = &[
     ("POST", "/api/v1/me/keys/challenge", Change),
     // Lane s (P11a): a repository's audit rows.
     ("GET", "/api/v1/repos/{repo}/audit", Read),
+    // Lane s (P11a): the token in use, deleted; presets; settings
+    // described.
+    ("DELETE", "/api/v1/me/token", Change),
+    ("GET", "/api/v1/presets", Read),
+    ("GET", "/api/v1/settings/schema", Read),
 ];
 
 /// Every change the console takes (its POST routes, the login form's

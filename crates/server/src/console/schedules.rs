@@ -230,6 +230,7 @@ pub(crate) async fn schedule_set(
             settings: json!({ "schedule": expr }),
             trust_address: false,
             release: false,
+            ..Default::default()
         }),
     )
     .await

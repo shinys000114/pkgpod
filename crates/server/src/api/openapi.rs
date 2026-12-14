@@ -1153,7 +1153,9 @@ fn schemas() -> Value {
             object(
                 "",
                 vec![
-                    ("user", sref("User")),
+                    // Lane s (P11a): none for a repository's token, or a
+                    // trust rule's of no user.
+                    ("user", or_null(sref("User"))),
                     ("token", text_bool("Authenticated with a token.")),
                     // Lane c (P10b).
                     (
@@ -1163,8 +1165,58 @@ fn schemas() -> Value {
                             "When the token sent stops working (Unix time); null: never, or no token. Within 7 days of it (of a token made to last longer), every answer to that token has a pkgpod-token-ends header saying when, which the CLI warns of.",
                         ),
                     ),
+                    // Lane s (P11a): what the request was made with.
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["session", "password", "user", "login", "trust", "host", "repo", "publisher"], "description": "What the request was made with: a console session, a password, or a token: a user's (token create), a login's (pkgpod login), one a trust rule gave a CI job for its user (trust), a host's (of a master token), a repository's (repo), a trust rule's of no user (publisher, trust:<rule>)."}),
+                    ),
+                    (
+                        "id",
+                        nullable(
+                            "integer",
+                            "The token's id (DELETE /api/v1/tokens/{id}); null for a session, a password or a publisher token.",
+                        ),
+                    ),
+                    (
+                        "name",
+                        nullable(
+                            "string",
+                            "The token's name; null for a session, a password or a publisher token.",
+                        ),
+                    ),
+                    (
+                        "rule",
+                        nullable(
+                            "string",
+                            "The trust rule that gave the token (trust, publisher).",
+                        ),
+                    ),
+                    (
+                        "repo",
+                        nullable("string", "The repository a repository's token reads."),
+                    ),
+                    (
+                        "role",
+                        json!({"anyOf": [sref("Role"), {"type": "null"}], "description": "The most the token may do, whatever its user may; null: no token, the user's rights alone."}),
+                    ),
+                    (
+                        "repos",
+                        text_strings(
+                            "The repositories the token is limited to, each repo or repo:prefix/ (it writes only under that path); none: no limit (a publisher token: its rule's).",
+                        ),
+                    ),
+                    (
+                        "destroy",
+                        nullable(
+                            "boolean",
+                            "Whether the token may do what cannot be undone, as its user may; null: no token.",
+                        ),
+                    ),
                 ],
-                &["user", "token", "expires"],
+                &[
+                    "user", "token", "expires", "kind", "id", "name", "rule", "repo", "role",
+                    "repos", "destroy",
+                ],
             ),
         ),
         (
@@ -1918,13 +1970,26 @@ fn schemas() -> Value {
             object(
                 "",
                 vec![
-                    ("name", string()),
-                    ("format", text("A format's id (GET /api/v1/formats).")),
+                    ("name", text("Left out with a preset: the preset's name.")),
+                    (
+                        "format",
+                        text(
+                            "A format's id (GET /api/v1/formats); left out with a preset: the preset's.",
+                        ),
+                    ),
                     ("kind", {
                         let mut k = sref("Kind");
                         k["default"] = json!("hosted");
+                        k["description"] = json!("Left out: the preset's, else hosted.");
                         k
                     }),
+                    // Lane s (P11a).
+                    (
+                        "preset",
+                        text(
+                            "A preset's name (GET /api/v1/presets): its settings, under the settings given (those win); a format or kind given that is not the preset's is refused.",
+                        ),
+                    ),
                     ("storage", nullable("string", "Storage name; null: main.")),
                     ("settings", {
                         let mut s = nullable(
@@ -1935,7 +2000,7 @@ fn schemas() -> Value {
                         s
                     }),
                 ],
-                &["name", "format"],
+                &[],
             ),
         ),
         (
@@ -1954,6 +2019,32 @@ fn schemas() -> Value {
                     (
                         "release",
                         json!({"type": "boolean", "default": false, "description": "A group's admins: the group keeps none of the names the members this change takes out held (else it holds them, as they did)."}),
+                    ),
+                    // Lane s (P11a): lists changed whole, from what they
+                    // were read as.
+                    (
+                        "expect_members",
+                        text_strings(
+                            "Of a group: its members as the client read them (as it is shown them) before it changed the list; when the stored list is another, nothing is changed and the answer is 409 with field expect_members and the list as it is now (current).",
+                        ),
+                    ),
+                    (
+                        "expect_reserve",
+                        text_strings(
+                            "As expect_members, of the names the group reserves (its admins').",
+                        ),
+                    ),
+                    (
+                        "expect_block",
+                        text_strings(
+                            "As expect_members, of the names the group blocks (its admins').",
+                        ),
+                    ),
+                    (
+                        "expect_release",
+                        text_strings(
+                            "As expect_members, of the names the group releases (its admins').",
+                        ),
                     ),
                 ],
                 &[],
@@ -2623,12 +2714,12 @@ fn ops() -> Vec<Op> {
             .reply(200, "The formats compiled in.", array(sref("Format"))),
         op("get", "/api/v1/repos", "repos", "Repositories the caller may read.")
             .reply(200, "The repositories.", array(sref("Repo"))),
-        op("post", "/api/v1/repos", "repo_create", "Create a repository {name, format, kind, storage?, settings?} (server admin; the address it fetches from, a server admin's, is trusted).")
+        op("post", "/api/v1/repos", "repo_create", "Create a repository {name, format, kind, storage?, settings?, preset?} (server admin; the address it fetches from, a server admin's, is trusted). A preset (GET /api/v1/presets) fills what is left out: name, format, kind and the settings not given.")
             .body("RepoCreate")
             .reply(201, "The new repository.", sref("Repo")),
         op("get", "/api/v1/repos/{repo}", "repo_get", "A repository.")
             .reply(200, "The repository.", sref("Repo")),
-        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings?, trust_address?, release?} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted). A mirror's source or a proxy's upstream is trusted as who changes it is (address_trusted): a server admin's may be on an internal network; anyone else's is refused (403) if its host is, or resolves only to, an address other than a public one or one upstream_allow lists. One sent back as it is keeps its trust. trust_address: true (server admins) trusts it as it is. A member a group's change takes out leaves the names it held with the group, unless release: true (the group's admins), and is its deploy member no more; setting a group's deploy member (deploy, its first member, hosted), or listing first one a dump kept that was not, needs write on it.")
+        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings?, trust_address?, release?, expect_members?, expect_reserve?, expect_block?, expect_release?} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted). A mirror's source or a proxy's upstream is trusted as who changes it is (address_trusted): a server admin's may be on an internal network; anyone else's is refused (403) if its host is, or resolves only to, an address other than a public one or one upstream_allow lists. One sent back as it is keeps its trust. trust_address: true (server admins) trusts it as it is. A member a group's change takes out leaves the names it held with the group, unless release: true (the group's admins), and is its deploy member no more; setting a group's deploy member (deploy, its first member, hosted), or listing first one a dump kept that was not, needs write on it.")
             .body("RepoPatch")
             .reply(200, "The repository as changed; to a member's admin who took it out of a group it may not read, the group's name, format and kind alone.", json!({"anyOf": [
                 sref("Repo"),
@@ -3255,7 +3346,66 @@ fn ops() -> Vec<Op> {
         // Lane s (P11a): a repository's audit rows, asked.
         lane_s_audit_filters(op("get", "/api/v1/repos/{repo}/audit", "repo_audit", "What was done to the repository (its uploads, changes, settings, labels, rights, share links), newest first, as the filters ask (its admins): as its Activity tab shows it (what the checks before publishing said, to its admins alone; members and addresses of settings rows as the caller sees them), never with a client address."))
             .reply(200, "A page of rows, and the next one's before.", lane_s_audit_page()),
+        // Lane s (P11a): the token a request is made with, deleted.
+        op("delete", "/api/v1/me/token", "me_token_delete", "Delete the token this request is made with, whatever its kind (a user's, a login's, a host's, one a trust rule gave, a repository's), audited as its kind's deletes are; it works no more. A console session or a password is no token (400).")
+            .empty(204, "Deleted."),
+        // Lane s (P11a): the upstreams a new repository may start from.
+        op("get", "/api/v1/presets", "presets", "The upstreams a mirror or proxy may be made of (POST /api/v1/repos with preset), each with the settings it fills; no credentials needed.")
+            .reply(200, "The presets.", array(lane_s_preset())),
+        // Lane s (P11a): what each server setting is.
+        op("get", "/api/v1/settings/schema", "settings_schema", "What each setting GET and PATCH /api/v1/settings show and set is, for a client that builds its options from the server; no credentials needed.")
+            .reply(200, "The settings, in the order they are shown.", array(lane_s_setting())),
     ]
+}
+
+/// Lane s (P11a): a preset.
+fn lane_s_preset() -> Value {
+    object(
+        "",
+        vec![
+            (
+                "name",
+                text("Its name, which a repository made from it takes when it is given none."),
+            ),
+            ("title", text("What people call it.")),
+            ("format", string()),
+            ("kind", sref("Kind")),
+            (
+                "settings",
+                json!({"type": "object", "description": "The settings it fills (GET /api/v1/formats): a mirror's source and what it mirrors, a proxy's upstream."}),
+            ),
+        ],
+        &["name", "title", "format", "kind", "settings"],
+    )
+}
+
+/// Lane s (P11a): what a server setting is.
+fn lane_s_setting() -> Value {
+    object(
+        "",
+        vec![
+            ("name", string()),
+            (
+                "kind",
+                json!({"type": "string", "enum": ["count", "flag", "text", "items"], "description": "A whole number from 0 to max, on or off, a text (an empty one clears it), or a list (none clears it)."}),
+            ),
+            ("help", text("What it is.")),
+            ("default", any("Its value when not set (a text's: null).")),
+            ("max", text_int("A count's most.")),
+            ("zero", text("What a count's 0 means.")),
+            (
+                "choices",
+                text_strings(
+                    "The values a text takes, where they are a few words; none: any its check takes.",
+                ),
+            ),
+            (
+                "deprecated",
+                nullable("string", "Why it is going away; null for one that stays."),
+            ),
+        ],
+        &["name", "kind", "help", "default", "deprecated"],
+    )
 }
 
 /// Lane s (P11a): the filters of the audit log's readers.

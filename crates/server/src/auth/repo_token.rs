@@ -215,6 +215,20 @@ impl Auth {
         })?)
     }
 
+    /// Lane s (P11a): the id of repository `repo`'s token named `name`
+    /// (its one of that name).
+    pub fn repo_token_id(&self, repo: &str, name: &str) -> Result<Option<i64>> {
+        let repos = repos_of(repo);
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT id FROM tokens WHERE kind = 'repo' AND repos = ?1 AND name = ?2",
+                params![repos, name],
+                |r| r.get(0),
+            )
+            .optional()
+        })?)
+    }
+
     /// Drops repository `repo`'s tokens, a repository of that name
     /// deleted or made: one made again under the name is not read by
     /// the old one's tokens.

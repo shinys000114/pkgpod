@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Lane s (P11a): the server's APIs for phase 11, called over HTTP: the
-//! audit log asked and the client address its rows keep.
+//! audit log asked and the client address its rows keep; the credential
+//! in use told and deleted; presets; lists changed from what they were
+//! read as; the settings described.
 
 use std::time::{Duration, Instant};
 
@@ -425,4 +427,373 @@ fn audit_rows_found_by_filters_and_pages() {
     let path = "/api/v1/repos/acme/audit?repo=hello";
     let (st, v, _) = send(&s, Method::GET, path, lead, Value::Null, None);
     assert_eq!(st, 400, "{v}");
+}
+
+/// GET /api/v1/me tells each kind of credential, its user (or what it
+/// stands for), id, limits, end and destroy, and nothing secret; DELETE
+/// /api/v1/me/token deletes the token in use, of each kind, audited as
+/// its kind's deletes are, and refuses a session and a password.
+#[test]
+fn me_tells_each_credential_and_deletes_the_token_in_use() {
+    let s = Server::start();
+    repo_with(&s, "acme", "files", "hosted", json!({}));
+    user_with(&s, "dev", &[("acme", "write")]);
+    let dev = By::Pw("dev", "dev-password");
+    let me = |by: By| send(&s, Method::GET, "/api/v1/me", by, Value::Null, None);
+    let drop = |by: By| {
+        send(
+            &s,
+            Method::DELETE,
+            "/api/v1/me/token",
+            by,
+            Value::Null,
+            None,
+        )
+    };
+    let said = |v: &Value, k: &[&str]| -> Vec<Value> { k.iter().map(|k| v[*k].clone()).collect() };
+
+    // A password, a session: no token, and none to delete.
+    let (st, v, _) = me(dev);
+    assert_eq!(st, 200, "{v}");
+    let want = json!(["password", false, null, null, null, [], null]);
+    let keys = ["kind", "token", "id", "name", "role", "repos", "destroy"];
+    assert_eq!(json!(said(&v, &keys)), want, "{v}");
+    assert_eq!(v["user"]["name"], "dev", "{v}");
+    let (st, v, _) = drop(dev);
+    assert_eq!(st, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().starts_with("not a token"),
+        "{v}"
+    );
+    let (c, sid, csrf) = console_login(&s, "dev", "dev-password");
+    let cookie = format!("pkgpod_session={sid}");
+    let r = c
+        .get(format!("{}/api/v1/me", s.api))
+        .header("cookie", &cookie);
+    let v: Value = r.send().unwrap().json().unwrap();
+    assert_eq!(
+        (&v["kind"], &v["user"]["name"]),
+        (&json!("session"), &json!("dev")),
+        "{v}"
+    );
+    let r = c
+        .delete(format!("{}/api/v1/me/token", s.api))
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf);
+    assert_eq!(r.send().unwrap().status().as_u16(), 400);
+
+    // A token of each kind: (its secret, what me says of it, the audit
+    // row of its delete: action, target).
+    let mut each: Vec<(String, Value, (&str, &str))> = Vec::new();
+    let body = json!({"name": "ci", "repos": ["acme"], "role": "write", "expires_days": 30});
+    let (st, t, _) = send(&s, Method::POST, "/api/v1/tokens", dev, body, None);
+    assert_eq!(st, 201, "{t}");
+    let id = t["info"]["id"].clone();
+    let want = json!({"kind": "user", "id": id, "name": "ci", "role": "write", "repos": ["acme"], "destroy": false, "rule": null, "repo": null});
+    each.push((
+        t["token"].as_str().unwrap().into(),
+        want,
+        ("token delete", "dev"),
+    ));
+    let body = json!({"user": "dev", "password": "dev-password"});
+    let (st, t, _) = send(&s, Method::POST, "/api/v1/login", By::Anon, body, None);
+    assert_eq!(st, 201, "{t}");
+    let want = json!({"kind": "login", "id": t["info"]["id"], "repos": [], "rule": null});
+    each.push((
+        t["token"].as_str().unwrap().into(),
+        want,
+        ("token delete", "dev"),
+    ));
+    let m = admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        json!({"name": "fleet", "kind": "master"}),
+        201,
+    );
+    let master = By::Token(m["token"].as_str().unwrap());
+    let (st, t, _) = send(
+        &s,
+        Method::POST,
+        "/api/v1/tokens/host",
+        master,
+        json!({"host": "web1"}),
+        None,
+    );
+    assert_eq!(st, 201, "{t}");
+    let want = json!({"kind": "host", "id": t["info"]["id"], "role": "read"});
+    each.push((
+        t["token"].as_str().unwrap().into(),
+        want,
+        ("token delete", "admin"),
+    ));
+    let t = admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/repos/acme/tokens",
+        json!({"name": "reader"}),
+        201,
+    );
+    let want = json!({"kind": "repo", "id": t["info"]["id"], "name": "reader", "repo": "acme", "user": null, "role": "read", "repos": ["acme"]});
+    each.push((
+        t["token"].as_str().unwrap().into(),
+        want,
+        ("repo token revoke", "acme"),
+    ));
+    // A trust rule's, for dev and for no user.
+    let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
+    for (rule, user) in [("ci-dev", "dev"), ("ci-pub", "")] {
+        let body = json!({"name": rule, "issuer": issuer, "audience": "pkgpod", "claims": {"repository": "org/app"}, "user": user, "repos": ["acme"]});
+        admin_ok(&s, Method::POST, "/api/v1/trust", body, 201);
+        let jwt = iss.token(json!({"aud": "pkgpod", "repository": "org/app", "jti": rule}));
+        let body = json!({"token": jwt, "rule": rule});
+        let (st, t, _) = send(&s, Method::POST, "/api/v1/oidc/token", By::Anon, body, None);
+        assert_eq!(st, 200, "{t}");
+        let (want, row) = match user {
+            "" => (
+                json!({"kind": "publisher", "id": null, "name": null, "rule": rule, "user": null, "repos": ["acme"]}),
+                ("trust token delete", rule),
+            ),
+            _ => (
+                json!({"kind": "trust", "rule": rule, "repos": ["acme"]}),
+                ("token delete", "dev"),
+            ),
+        };
+        each.push((t["token"].as_str().unwrap().into(), want, row));
+    }
+    for (token, want, (action, target)) in &each {
+        let (st, v, _) = me(By::Token(token));
+        assert_eq!(st, 200, "{want}: {v}");
+        for (k, w) in want.as_object().unwrap() {
+            assert_eq!(&v[k], w, "{k}: {v}");
+        }
+        assert_eq!(v["token"], true, "{v}");
+        assert!(!v.to_string().contains(token.as_str()), "{v}");
+        let before = rows_of(&s, "/api/v1/audit?limit=500", action, target).len();
+        let (st, v, _) = drop(By::Token(token));
+        assert_eq!(st, 204, "{want}: {v}");
+        assert_eq!(me(By::Token(token)).0, 401, "{want}");
+        assert_eq!(drop(By::Token(token)).0, 401, "{want}");
+        let after = rows_of(&s, "/api/v1/audit?limit=500", action, target);
+        assert_eq!(after.len(), before + 1, "{action} {target}: {after:?}");
+    }
+    // The user's tokens are deleted, the user is not.
+    assert_eq!(me(dev).0, 200);
+}
+
+/// GET /api/v1/presets lists the upstreams a repository may start from;
+/// POST /api/v1/repos with preset takes what is left out from it, the
+/// settings given winning; a preset not there, or a format or kind not
+/// its own, is refused. The console's questions offer the same ones.
+#[test]
+fn repositories_made_from_presets() {
+    let s = Server::start();
+    let r = reqwest::blocking::get(format!("{}/api/v1/presets", s.api)).unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let all: Value = r.json().unwrap();
+    let names: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    for want in [
+        "debian",
+        "debian-security",
+        "ubuntu",
+        "ubuntu-ports",
+        "alpine",
+        "pypi",
+        "npmjs",
+        "crates-io",
+        "docker-hub",
+        "maven-central",
+        "golang",
+    ] {
+        assert!(names.contains(&want), "{want}: {all}");
+    }
+    let debian = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "debian")
+        .unwrap();
+    assert_eq!(
+        (&debian["format"], &debian["kind"]),
+        (&json!("deb"), &json!("mirror"))
+    );
+    assert_eq!(
+        debian["settings"]["components"],
+        json!(["main"]),
+        "{debian}"
+    );
+
+    // Its settings under those given; its name where none is given.
+    // (Every address given here is the loopback's: nothing is fetched.)
+    let body = json!({"preset": "debian", "name": "deb", "settings": {"source": "http://127.0.0.1:9/debian/", "dists": ["trixie"]}});
+    let v = admin_ok(&s, Method::POST, "/api/v1/repos", body, 201);
+    assert_eq!(
+        (&v["format"], &v["kind"]),
+        (&json!("deb"), &json!("mirror")),
+        "{v}"
+    );
+    let got = &v["settings"];
+    assert_eq!(
+        (&got["dists"], &got["components"], &got["architectures"]),
+        (&json!(["trixie"]), &json!(["main"]), &json!(["amd64"])),
+        "{v}"
+    );
+    assert_eq!(got["source"], "http://127.0.0.1:9/debian/", "{v}");
+    let body = json!({"preset": "golang", "settings": {"upstream": "http://127.0.0.1:9/"}});
+    let v = admin_ok(&s, Method::POST, "/api/v1/repos", body, 201);
+    assert_eq!(
+        (&v["name"], &v["format"], &v["kind"]),
+        (&json!("golang"), &json!("go"), &json!("proxy")),
+        "{v}"
+    );
+    // Refused, naming what is wrong.
+    for (body, field) in [
+        (json!({"preset": "rubygems", "name": "x"}), "preset"),
+        (
+            json!({"preset": "npmjs", "name": "x", "format": "pypi"}),
+            "format",
+        ),
+        (
+            json!({"preset": "npmjs", "name": "x", "kind": "hosted"}),
+            "kind",
+        ),
+        (json!({"name": "x"}), "format"),
+        (json!({"format": "files"}), "name"),
+    ] {
+        let (st, v, _) = send(&s, Method::POST, "/api/v1/repos", By::Admin, body, None);
+        assert_eq!((st, v["field"].as_str()), (400, Some(field)), "{v}");
+    }
+    // The console's questions: the same presets by the same names.
+    let pw = admin_password(&s);
+    let (c, sid, _) = console_login(&s, "admin", pw.trim());
+    let page = c
+        .get(format!("{}/new", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for want in [
+        "value=\"Debian security\"",
+        "data-name=\"debian-security\"",
+        "value=\"Docker Hub\"",
+        "data-name=\"docker-hub\"",
+    ] {
+        assert!(page.contains(want), "{want}");
+    }
+}
+
+/// A group's members, and the names it reserves, blocks and releases,
+/// are changed from the list the client read: a stale one is refused
+/// (409, with the list as it is now, as the caller is shown it), and
+/// nothing changes. A repository that is no group has no such list.
+#[test]
+fn group_lists_changed_from_what_was_read() {
+    let s = Server::start();
+    for n in ["a", "b"] {
+        repo_with(&s, n, "files", "hosted", json!({}));
+    }
+    repo_with(&s, "g", "files", "group", json!({"members": ["a", "b"]}));
+    let patch = |by: By, body: Value| send(&s, Method::PATCH, "/api/v1/repos/g", by, body, None);
+    let members = || {
+        admin_ok(&s, Method::GET, "/api/v1/repos/g", Value::Null, 200)["settings"]["members"]
+            .clone()
+    };
+    let body = json!({"settings": {"members": ["a"]}, "expect_members": ["a", "b"]});
+    let (st, v, _) = patch(By::Admin, body);
+    assert_eq!(st, 200, "{v}");
+    // Another read the list before that change.
+    let body = json!({"settings": {"members": ["a", "b", "c"]}, "expect_members": ["a", "b"]});
+    let (st, v, _) = patch(By::Admin, body);
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(
+        (&v["field"], &v["current"], &v["code"]),
+        (&json!("expect_members"), &json!(["a"]), &json!("conflict")),
+        "{v}"
+    );
+    assert_eq!(members(), json!(["a"]));
+    // The names it reserves.
+    let body = json!({"settings": {"reserve": ["hello"]}, "expect_reserve": []});
+    assert_eq!(patch(By::Admin, body).0, 200);
+    let body = json!({"settings": {"reserve": ["acme"]}, "expect_reserve": []});
+    let (st, v, _) = patch(By::Admin, body);
+    assert_eq!((st, &v["current"]), (409, &json!(["hello"])), "{v}");
+    // A member's admin leaving is told the members it may read alone.
+    admin_ok(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/g",
+        json!({"settings": {"members": ["a", "b"]}}),
+        200,
+    );
+    user_with(&s, "lead", &[("b", "admin")]);
+    let lead = By::Pw("lead", "lead-password");
+    let body = json!({"settings": {"members": []}, "expect_members": ["a", "b"]});
+    let (st, v, _) = patch(lead, body);
+    assert_eq!((st, &v["current"]), (409, &json!(["b"])), "{v}");
+    let body = json!({"settings": {"members": []}, "expect_members": ["b"]});
+    let (st, v, _) = patch(lead, body);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(members(), json!(["a"]));
+    // No group, no list.
+    let path = "/api/v1/repos/a";
+    let (st, v, _) = send(
+        &s,
+        Method::PATCH,
+        path,
+        By::Admin,
+        json!({"expect_members": []}),
+        None,
+    );
+    assert_eq!(
+        (st, v["field"].as_str()),
+        (400, Some("expect_members")),
+        "{v}"
+    );
+}
+
+/// GET /api/v1/settings/schema describes each setting the settings API
+/// sets, with no credentials: its kind, words, default, and a text's
+/// choices.
+#[test]
+fn settings_described_for_clients() {
+    let s = Server::start();
+    let r = reqwest::blocking::get(format!("{}/api/v1/settings/schema", s.api)).unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let all: Value = r.json().unwrap();
+    let one = |n: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    let audit = one("audit_days");
+    assert_eq!(
+        (&audit["kind"], &audit["default"], &audit["max"]),
+        (&json!("count"), &json!(0), &json!(3650)),
+        "{audit}"
+    );
+    assert!(
+        audit["help"].as_str().unwrap().contains("audit rows"),
+        "{audit}"
+    );
+    assert_eq!(
+        one("two_factor")["choices"],
+        json!(["off", "admins", "everyone"])
+    );
+    assert_eq!(one("trusted_proxies")["kind"], "items");
+    assert_eq!(one("device_login")["kind"], "flag");
+    // As many as the settings API shows.
+    let shown = admin_ok(&s, Method::GET, "/api/v1/settings", Value::Null, 200);
+    assert_eq!(
+        all.as_array().unwrap().len(),
+        shown.as_object().unwrap().len()
+    );
 }

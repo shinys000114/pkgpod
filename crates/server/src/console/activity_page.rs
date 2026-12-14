@@ -205,6 +205,8 @@ fn verb(action: &str) -> (&str, bool) {
         "trust rule" => "set the trust rule",
         "trust rule remove" => "removed the trust rule",
         "trust token" => "was given a token by",
+        // Lane s (P11a).
+        "trust token delete" => "deleted its token of",
         "trust pin" => "pinned the trust rule",
         "host page" => "set the page of",
         "host page remove" => "removed the page of",

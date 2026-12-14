@@ -1564,6 +1564,7 @@ pub(crate) async fn settings_save(
             settings,
             trust_address: false,
             release: false,
+            ..Default::default()
         }),
     )
     .await
@@ -1795,6 +1796,7 @@ mod tests {
                     settings: json!({"layout": {}}),
                     trust_address: false,
                     release: false,
+                    ..Default::default()
                 }),
             )
         };
