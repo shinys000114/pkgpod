@@ -132,6 +132,21 @@ pub trait Gate: Send + Sync {
     fn held(&self, repo: &RepoInfo, id: i64, actor: &str, judged: &Judged) {
         let _ = (repo, id, actor, judged);
     }
+
+    /// Lane s (P11a): [`Gate::check`] of a change that is not to be
+    /// made ([`crate::Engine::dry_run`]): the checks that change
+    /// nothing and call nothing outside alone, and nothing recorded.
+    /// None by default.
+    fn dry_check(
+        &self,
+        repo: &RepoInfo,
+        items: &[(String, String)],
+        changes: &[Change],
+        actor: Actor<'_>,
+    ) -> Result<Judged> {
+        let _ = (repo, items, changes, actor);
+        Ok(Judged::pass())
+    }
 }
 
 /// Whether hosted repository `r` checks what is uploaded to it before

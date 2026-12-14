@@ -1185,4 +1185,45 @@ mod tests {
         let read: Origin = serde_json::from_str(r#"{"kind":"import","version":3}"#).unwrap();
         assert_eq!(read, job);
     }
+
+    /// Lane s (P11a): a dry run is refused as its commit would be
+    /// (replace, publish_rules, immutable tags), and commits nothing.
+    #[test]
+    fn a_dry_run_is_refused_as_its_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let rules = json!({
+            "replace": "never",
+            "immutable_tags": ["v*"],
+            "publish_rules": [{"pattern": "acme-*", "role": "admin"}],
+        });
+        let r = hosted(&e, "acme", rules).unwrap();
+        let (one, two) = (blob(&r, "one"), blob(&r, "two"));
+        upload(&e, &r, "p/hello_1", Some(one.clone()), true).unwrap();
+        upload(&e, &r, "tags/app_v1", Some(one.clone()), true).unwrap();
+        let seq = || e.current(&e.repo("acme").unwrap()).unwrap().unwrap().seq;
+        let before = seq();
+        let dry = |path: &str, entry: &Entry, admin: bool| {
+            let by = Actor {
+                name: "dev",
+                reads: None,
+                admin,
+            };
+            let entry = entry.clone();
+            e.dry_run(&r, by, None, |_, ed| {
+                ed.set_origin(Origin::Upload);
+                ed.put(path, entry)?;
+                Ok(format!("put {path}"))
+            })
+        };
+        let ran = dry("p/hello_2", &two, false).unwrap();
+        assert_eq!(ran.changes.len(), 1);
+        assert_eq!(ran.summary, "put p/hello_2");
+        assert!(ran.judged.is_none());
+        conflict(dry("p/hello_1", &two, true).map(drop), "replace=never");
+        conflict(dry("p/acme-tool_1", &one, false).map(drop), "publish_rules");
+        dry("p/acme-tool_1", &one, true).unwrap();
+        conflict(dry("tags/app_v1", &two, true).map(drop), "immutable_tags");
+        assert_eq!(seq(), before);
+    }
 }

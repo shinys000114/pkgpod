@@ -518,6 +518,27 @@ echo 'deb-src [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/
 Not signed (`sign=false`): `[trusted=yes]` in place of `[signed-by=...]`
 (`Trusted: yes` in deb822).
 
+### setup.sh
+
+A hosted repository, and a mirror whose Release files are signed with
+our key (`resign`), serve `setup.sh` at their address: a POSIX sh
+script made from the repository as it is now that does the above. It
+reads `/etc/os-release` and picks the dist this release's codename
+names (`VERSION_CODENAME`, `UBUNTU_CODENAME`, or a dist's Codename),
+refusing with the dists offered where there is none (`PKGPOD_DIST`
+picks one); installs the key as `/etc/apt/keyrings/<repo>.asc`; writes
+`/etc/apt/sources.list.d/<repo>.sources` with `Signed-By`; and runs
+`apt-get update`. A private repository's takes a read token from
+`PKGPOD_TOKEN` (and refuses without one), and writes it to
+`/etc/apt/auth.conf.d/<repo>.conf`, mode 0600. `PKGPOD_ROOT=<dir>` sets
+up another root (an image being made) without the update. A `setup.sh`
+the repository's tree holds is served in its place.
+
+```sh
+curl -fsSL https://pkg.example.org/ppa/setup.sh | sudo sh
+curl -fsSL -u "token:$TOKEN" https://pkg.example.org/ppa/setup.sh | sudo PKGPOD_TOKEN="$TOKEN" sh
+```
+
 ### Snapshots
 
 A version is served as it was at its snapshot addresses: a label's

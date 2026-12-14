@@ -371,6 +371,19 @@ pub struct Outcome {
     pub held: Option<i64>,
 }
 
+/// Lane s (P11a): what a change would do, run up to its commit and
+/// committed nowhere ([`Engine::dry_run`]).
+#[derive(Debug, Clone)]
+pub struct DryRun {
+    pub summary: String,
+    pub changes: Vec<Change>,
+    /// Its plan's warnings, the checks' and the quota's among them.
+    pub warnings: Vec<String>,
+    /// What the checks before publishing said, where the repository
+    /// runs them: the built-in ones alone ([`crate::gate::Gate::dry_check`]).
+    pub judged: Option<crate::gate::Judged>,
+}
+
 impl Outcome {
     /// Why it was held for review, where it was (see
     /// [`Outcome::warnings`]).
@@ -2231,6 +2244,88 @@ impl Engine {
             changes: p.changes,
             warnings: p.warnings,
             held: None,
+        })
+    }
+
+    /// Lane s (P11a): change `f` of repository `r` by `actor`, through
+    /// group `via`, run as [`Engine::change_via`] runs it, up to its
+    /// commit, and committed nowhere: the format's parse and its checks
+    /// (its plan), the checks before publishing that change nothing
+    /// ([`crate::gate::Gate::dry_check`]: no hook is called), the quota,
+    /// what the commit refuses (immutable tags, publish_rules, what is
+    /// replaced, a group's names). Refused as the change would be; no
+    /// version, no row, no held change. The tree objects its plan made
+    /// are kept by nothing, as an upload's bytes are: a collection
+    /// removes them.
+    pub fn dry_run<'a>(
+        &self,
+        r: &RepoInfo,
+        actor: impl Into<Actor<'a>>,
+        via: Option<&group::Via>,
+        f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
+    ) -> Result<DryRun> {
+        let actor = actor.into();
+        if !r.kind.versioned() {
+            return Err(Error::Invalid(format!(
+                "{} is a {}: it cannot be changed",
+                r.name,
+                r.kind.as_str()
+            )));
+        }
+        self.writable(r)?;
+        self.format(&r.format)?.ready_check(self, r);
+        let fmt = self.format(&r.format)?.clone();
+        let (mut p, gate) = {
+            let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+            let l = self.lock(r.id);
+            let _g = l.lock().unwrap_or_else(|e| e.into_inner());
+            let r = &self.still(r)?;
+            let p = self.preview_of(r, actor, f)?;
+            let gate = self.gate_of(r, &p.made.origin, &p.changes, &p.root)?;
+            (p, gate)
+        };
+        // The checks first, with no lock held, as a change's are.
+        let judged = match gate {
+            Some((gate, input)) => {
+                let items = crate::gate::items_of(fmt.as_ref(), &p.changes);
+                let files = GateInput::files(input.as_ref(), &p.changes);
+                Some(gate.dry_check(r, &items, files, actor)?)
+            }
+            None => None,
+        };
+        if let Some(j) = &judged {
+            match j.verdict {
+                Verdict::Reject => return Err(crate::gate::refusal(&j.message)),
+                Verdict::Warn => p.warnings.extend(j.warnings.iter().cloned()),
+                Verdict::Pass | Verdict::Quarantine => {}
+            }
+        }
+        let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        let l = self.lock(r.id);
+        let _g = l.lock().unwrap_or_else(|e| e.into_inner());
+        let r = &self.still(r)?;
+        // As a change goes on: one held is checked as it is held (no
+        // quota: nothing is added yet), else as its commit checks it.
+        if judged
+            .as_ref()
+            .is_some_and(|j| j.verdict == Verdict::Quarantine)
+        {
+            self.protected(r, &p.made, &p.changes)?;
+            if let Some(v) = via {
+                self.guarded(r, v, &p.changes, fmt.as_ref())?;
+            }
+        } else {
+            self.quota_gate(r, &p.made.origin, &p.changes, &mut p.warnings)?;
+            if let Some(v) = via {
+                self.guarded(r, v, &p.changes, fmt.as_ref())?;
+            }
+            self.protected(r, &p.made, &p.changes)?;
+        }
+        Ok(DryRun {
+            summary: p.summary,
+            changes: p.changes,
+            warnings: p.warnings,
+            judged,
         })
     }
 

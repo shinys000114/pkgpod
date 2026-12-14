@@ -797,3 +797,495 @@ fn settings_described_for_clients() {
         shown.as_object().unwrap().len()
     );
 }
+
+/// `m` of `body` to `url` (a full address) by `by`: its status and
+/// JSON answer (its text where it is not JSON).
+fn raw(s: &Server, m: Method, url: &str, by: By, body: Vec<u8>) -> (u16, Value) {
+    let mut r = reqwest::blocking::Client::new().request(m, url).body(body);
+    let pw;
+    r = match by {
+        By::Admin => {
+            pw = admin_password(s);
+            r.basic_auth("admin", Some(pw.trim()))
+        }
+        By::Pw(u, p) => r.basic_auth(u, Some(p)),
+        By::Token(t) => r.bearer_auth(t),
+        By::Anon => r,
+    };
+    let r = r.send().unwrap();
+    let st = r.status().as_u16();
+    let text = r.text().unwrap();
+    (
+        st,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// A dry run of an upload is answered 200 with what a real one would
+/// get, inside: the status and words of its refusal, for each kind of
+/// refusal; nothing is committed, and no hook is called.
+#[test]
+fn uploads_run_dry() {
+    let s = Server::start();
+    let dev = By::Pw("dev", "dev-password");
+    repo_with(&s, "acme", "files", "hosted", json!({"replace": "never"}));
+    user_with(&s, "dev", &[("acme", "write")]);
+    user_with(&s, "eve", &[("acme", "read")]);
+    let put = |path: &str, by: By, body: &str| {
+        raw(&s, Method::PUT, &s.url(path), by, body.as_bytes().to_vec())
+    };
+    // What it would publish: its file, read as the format reads it.
+    let (st, v) = put("/acme/hello/1.0.0/hello.txt?dry_run=1", dev, "hello");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        (&v["dry_run"], &v["repo"], &v["would"], &v["committed"]),
+        (
+            &json!(true),
+            &json!("acme"),
+            &json!("publish"),
+            &json!(false)
+        ),
+        "{v}"
+    );
+    assert!(v["hooks"].as_str().unwrap().contains("calls none"), "{v}");
+    let f = &v["files"][0];
+    assert_eq!(
+        (&f["path"], &f["name"], &f["version"], &f["size"]),
+        (
+            &json!("hello/1.0.0/hello.txt"),
+            &json!("hello.txt"),
+            &json!("1.0.0"),
+            &json!(5)
+        ),
+        "{v}"
+    );
+    // As the API's description says.
+    let doc: Value = reqwest::blocking::get(format!("{}/api/v1/openapi.json", s.api))
+        .unwrap()
+        .json()
+        .unwrap();
+    let schema = &doc["paths"]["/api/v1/repos/{repo}/upload"]["post"]["responses"]["200"]["content"]
+        ["application/json"]["schema"];
+    assert_eq!(validate(&doc, schema, &v, ""), Ok(()));
+    // Nothing of it committed, nothing recorded.
+    let (st, _) = raw(
+        &s,
+        Method::GET,
+        &s.url("/acme/hello/1.0.0/hello.txt"),
+        dev,
+        vec![],
+    );
+    assert_eq!(st, 404);
+    assert!(rows_of(&s, "/api/v1/audit?limit=500", "upload", "acme").is_empty());
+
+    // Each refusal as the upload's own: its status and words.
+    let same = |dry: (u16, Value), real: (u16, Value)| {
+        let ((st, d), (rst, r)) = (dry, real);
+        assert_eq!(st, 200, "{d}");
+        assert_eq!(d["would"], "refuse", "{d}");
+        assert_eq!(d["status"], json!(rst), "{d} / {r}");
+        assert_eq!(d["error"], r["error"], "{d} / {r}");
+        assert_eq!(d["code"], r["code"], "{d} / {r}");
+    };
+    // A version's file there already, with other content (replace).
+    assert_eq!(put("/acme/hello/1.0.0/hello.txt", dev, "hello").0, 201);
+    let path = "/acme/hello/1.0.0/hello.txt";
+    same(
+        put(&format!("{path}?dry_run=1"), dev, "other"),
+        put(path, dev, "other"),
+    );
+    // A path the format does not take (its name rules), at the API.
+    let api = |q: &str, by: By, body: &str| {
+        let url = format!("{}/api/v1/repos/acme/upload?{q}", s.api);
+        raw(&s, Method::POST, &url, by, body.as_bytes().to_vec())
+    };
+    let dry = api("path=a/../../b.txt&dry_run=1", dev, "hello");
+    assert_eq!(dry.1["status"], 400, "{}", dry.1);
+    same(dry, api("path=a/../../b.txt", dev, "hello"));
+    // A sum it is not.
+    let q = "path=x/1.0/x.txt&sha256=00";
+    same(
+        api(&format!("{q}&dry_run=1"), dev, "hello"),
+        api(q, dev, "hello"),
+    );
+    // At the API, and as a form, what it would publish.
+    let (st, v) = api("path=hello/2.0.0/hello.txt&dry_run=yes", dev, "hello");
+    assert_eq!((st, &v["would"]), (200, &json!("publish")), "{v}");
+    assert_eq!(v["files"][0]["version"], "2.0.0", "{v}");
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("path", "hello/3.0.0/hello.txt")
+        .text("dry_run", "1")
+        .part(
+            "file",
+            reqwest::blocking::multipart::Part::text("hello").file_name("hello.txt"),
+        );
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/repos/acme/upload", s.api))
+        .basic_auth("dev", Some("dev-password"))
+        .multipart(form)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().unwrap();
+    assert_eq!(
+        (&v["would"], &v["files"][0]["path"]),
+        (&json!("publish"), &json!("hello/3.0.0/hello.txt")),
+        "{v}"
+    );
+    // Wanting rights is answered as it is, not inside a 200.
+    assert_eq!(
+        put("/acme/hello/4.0.0/hello.txt?dry_run=1", By::Anon, "hello").0,
+        401
+    );
+    let eve = By::Pw("eve", "eve-password");
+    assert_eq!(
+        api("path=hello/4.0.0/hello.txt&dry_run=1", eve, "hello").0,
+        403
+    );
+
+    // The secret scanner: a held upload would be held, and one its
+    // repository rejects would be refused.
+    let token = format!("{}{}", ["gl", "pat", "-"].concat(), "x1-_".repeat(5));
+    let leaky = format!("settings\ntoken: {token}\n");
+    let (st, v) = put("/acme/leak/1.0.0/leak.yml?dry_run=1", dev, &leaky);
+    assert_eq!((st, &v["would"]), (200, &json!("hold")), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("held for review"),
+        "{v}"
+    );
+    let held = admin_ok(&s, Method::GET, "/api/v1/repos/acme/held", Value::Null, 200);
+    assert_eq!(held.as_array().map(Vec::len), Some(0), "{held}");
+    assert_eq!(put("/acme/leak/1.0.0/leak.yml", dev, &leaky).0, 202);
+    repo_with(
+        &s,
+        "strict",
+        "files",
+        "hosted",
+        json!({"scan_verdict": "reject"}),
+    );
+    user_with(&s, "ann", &[("strict", "write")]);
+    let ann = By::Pw("ann", "ann-password");
+    let path = "/strict/leak/1.0.0/leak.yml";
+    same(
+        put(&format!("{path}?dry_run=1"), ann, &leaky),
+        put(path, ann, &leaky),
+    );
+
+    // A quota that refuses, past it.
+    repo_with(
+        &s,
+        "small",
+        "files",
+        "hosted",
+        json!({"quota_mib": 1, "quota_refuse": true}),
+    );
+    admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/repos/small/usage/measure",
+        Value::Null,
+        200,
+    );
+    let big = "x".repeat(1_200_000);
+    let path = "/small/big/1.0.0/big.bin";
+    let dry = put(&format!("{path}?dry_run=1"), By::Admin, &big);
+    assert_eq!(dry.1["code"], "quota_exceeded", "{}", dry.1);
+    // The format's client is told it in its own words: the same.
+    let real = put(path, By::Admin, &big);
+    assert_eq!(dry.1["status"], json!(real.0), "{} / {}", dry.1, real.1);
+    let said = real.1.to_string();
+    assert!(
+        said.contains("small holds 0 B of its 1 MiB quota"),
+        "{said}"
+    );
+
+    // A format's own write is never run dry: refused, not made.
+    repo_with(&s, "js", "npm", "hosted", json!({}));
+    let doc = json!({"name": "hello", "versions": {}});
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/js/hello?dry_run=1"))
+        .basic_auth("admin", Some(admin_password(&s).trim()))
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().unwrap().contains("this write would be made"));
+
+    // Nor a registry's: a blob upload asked dry starts no session.
+    repo_with(&s, "img", "oci", "hosted", json!({}));
+    let (st, v) = raw(
+        &s,
+        Method::POST,
+        &s.url("/v2/img/hello/blobs/uploads/?dry_run=1"),
+        By::Admin,
+        Vec::new(),
+    );
+    assert_eq!(st, 400, "{v}");
+    assert!(v.to_string().contains("this write would be made"), "{v}");
+}
+
+/// A repository's addresses checked: one that reaches it here, one that
+/// reaches another server, one nothing answers, an https one without
+/// TLS; to its admins alone. Where the egress rules refuse the
+/// loopback, that is the address's result.
+#[test]
+fn repository_addresses_checked() {
+    let s = Server::start();
+    repo_with(
+        &s,
+        "acme",
+        "files",
+        "hosted",
+        json!({"visibility": "public"}),
+    );
+    user_with(&s, "ann", &[("acme", "admin")]);
+    user_with(&s, "dev", &[("acme", "write")]);
+    let here = s.url("/pub/");
+    let nothing = format!("http://127.0.0.1:{}/x/", free_port());
+    let other = format!("{}/elsewhere/", s.api);
+    let tls = format!("https://127.0.0.1:{}/tls/", s.serve_port);
+    let urls = json!([here, other, nothing, tls]);
+    let body = json!({"settings": {"urls": urls}});
+    admin_ok(&s, Method::PATCH, "/api/v1/repos/acme", body, 200);
+    let path = "/api/v1/repos/acme/addresses/check";
+    let (st, _, _) = send(
+        &s,
+        Method::POST,
+        path,
+        By::Pw("dev", "dev-password"),
+        Value::Null,
+        None,
+    );
+    assert_eq!(st, 403);
+    let (st, v, _) = send(
+        &s,
+        Method::POST,
+        path,
+        By::Pw("ann", "ann-password"),
+        Value::Null,
+        None,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        (&v["repo"], &v["ok"]),
+        (&json!("acme"), &json!(false)),
+        "{v}"
+    );
+    let of = |u: &str| {
+        let all = v["addresses"].as_array().unwrap();
+        all.iter()
+            .find(|a| a["address"] == u)
+            .cloned()
+            .unwrap_or_else(|| panic!("{u}: {v}"))
+    };
+    let a = of(&here);
+    assert_eq!(
+        (&a["reaches"], &a["status"]),
+        (&json!(true), &json!(200)),
+        "{a}"
+    );
+    assert_eq!(a["dns"], json!(["127.0.0.1"]), "{a}");
+    assert_eq!(a["reason"], "it reaches this repository here", "{a}");
+    let a = of(&other);
+    assert_eq!(a["reaches"], false, "{a}");
+    assert!(
+        a["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("the name points elsewhere"),
+        "{a}"
+    );
+    let a = of(&nothing);
+    assert_eq!(a["reaches"], false, "{a}");
+    assert!(
+        a["reason"].as_str().unwrap().contains("connection refused"),
+        "{a}"
+    );
+    let doc: Value = reqwest::blocking::get(format!("{}/api/v1/openapi.json", s.api))
+        .unwrap()
+        .json()
+        .unwrap();
+    let op = &doc["paths"]["/api/v1/repos/{repo}/addresses/check"]["post"];
+    let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(validate(&doc, schema, &v, ""), Ok(()));
+    let a = of(&tls);
+    assert_eq!(a["reaches"], false, "{a}");
+    assert!(a["tls"].as_str().unwrap().starts_with("TLS: "), "{a}");
+    assert_eq!(a["tls"], a["reason"], "{a}");
+    // A token of the check works no more once it has ended; a path of
+    // the kind is answered as any other.
+    let r = reqwest::blocking::get(s.url("/pub/.pkgpod-check/0123456789abcdef")).unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    // One address alone, all well.
+    let body = json!({"settings": {"urls": [here]}});
+    admin_ok(&s, Method::PATCH, "/api/v1/repos/acme", body, 200);
+    let v = admin_ok(&s, Method::POST, path, Value::Null, 200);
+    assert_eq!(v["ok"], true, "{v}");
+    // None: said so.
+    repo_with(&s, "bare", "files", "hosted", json!({}));
+    let v = admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/repos/bare/addresses/check",
+        Value::Null,
+        200,
+    );
+    assert_eq!(
+        (&v["ok"], &v["addresses"]),
+        (&json!(false), &json!([])),
+        "{v}"
+    );
+    assert!(
+        v["note"]
+            .as_str()
+            .unwrap()
+            .contains("no addresses of its own"),
+        "{v}"
+    );
+
+    // Egress rules that refuse the loopback: a result.
+    let s = Server::start_without_allow();
+    repo_with(
+        &s,
+        "acme",
+        "files",
+        "hosted",
+        json!({"urls": [s.url("/pub/")]}),
+    );
+    let v = admin_ok(&s, Method::POST, path, Value::Null, 200);
+    let a = &v["addresses"][0];
+    assert_eq!(a["reaches"], false, "{v}");
+    assert!(
+        a["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("pkgpod's egress rules refuse it"),
+        "{v}"
+    );
+}
+
+/// A deb repository's setup.sh, made of it: its dists and address; a
+/// private one's to its readers, refused without a token when run. Run
+/// into another root, it writes the source. Not of a files repository.
+#[test]
+fn setup_sh_served_for_a_deb_repository() {
+    let s = Server::start();
+    repo_with(
+        &s,
+        "acme",
+        "deb",
+        "hosted",
+        json!({"sign": false, "visibility": "public"}),
+    );
+    let body = json!({"name": "stable", "components": "main", "architectures": "amd64"});
+    admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/repos/acme/ops/dist-set?apply=1",
+        body,
+        200,
+    );
+    let r = reqwest::blocking::get(s.url("/acme/setup.sh")).unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/x-shellscript"),
+        "{:?}",
+        r.headers()
+    );
+    let script = r.text().unwrap();
+    assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+    assert!(script.contains("offered='stable'\n"), "{script}");
+    assert!(
+        script.contains(&format!("base='{}'\n", s.url("/acme/"))),
+        "{script}"
+    );
+    // (A deb's upload is run dry as well: what is no package refused.)
+    let url = s.url("/acme/upload/?dists=stable&dry_run=1");
+    let (st, v) = raw(&s, Method::PUT, &url, By::Admin, b"hello".to_vec());
+    assert_eq!(
+        (st, &v["would"], &v["status"]),
+        (200, &json!("refuse"), &json!(400)),
+        "{v}"
+    );
+    let head = reqwest::blocking::Client::new()
+        .head(s.url("/acme/setup.sh"))
+        .send()
+        .unwrap();
+    assert_eq!(head.status().as_u16(), 200);
+    // Run into a root of its own, as for an image.
+    let root = s.dir.path().join("image");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/os-release"), "VERSION_CODENAME=stable\n").unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("PKGPOD_ROOT", &root)
+        .env_remove("PKGPOD_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sources =
+        std::fs::read_to_string(root.join("etc/apt/sources.list.d/acme.sources")).unwrap();
+    assert_eq!(
+        sources,
+        format!(
+            "Types: deb\nURIs: {}\nSuites: stable\nComponents: main\nTrusted: yes\n",
+            s.url("/acme/")
+        )
+    );
+
+    // A private one's: to its readers; its script asks for a token.
+    repo_with(&s, "priv", "deb", "hosted", json!({"sign": false}));
+    let body = json!({"name": "stable", "components": "main", "architectures": "amd64"});
+    admin_ok(
+        &s,
+        Method::POST,
+        "/api/v1/repos/priv/ops/dist-set?apply=1",
+        body,
+        200,
+    );
+    user_with(&s, "dev", &[("priv", "read")]);
+    let (st, _) = raw(&s, Method::GET, &s.url("/priv/setup.sh"), By::Anon, vec![]);
+    assert_eq!(st, 401);
+    let (st, v) = raw(
+        &s,
+        Method::GET,
+        &s.url("/priv/setup.sh"),
+        By::Pw("dev", "dev-password"),
+        vec![],
+    );
+    assert_eq!(st, 200);
+    let script = v.as_str().unwrap().to_string();
+    assert!(script.contains("private=1\n"), "{script}");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("PKGPOD_ROOT", &root)
+        .env_remove("PKGPOD_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("priv is private: set PKGPOD_TOKEN"), "{said}");
+
+    // Not a files repository's.
+    repo_with(
+        &s,
+        "docs",
+        "files",
+        "hosted",
+        json!({"visibility": "public"}),
+    );
+    let r = reqwest::blocking::get(s.url("/docs/setup.sh")).unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+}

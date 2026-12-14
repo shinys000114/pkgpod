@@ -31,6 +31,8 @@ pub(crate) mod history;
 pub mod hosts;
 pub mod mirrors;
 pub mod proxy;
+// Lane s (P11a): a repository's setup.sh.
+pub(crate) mod setup;
 pub mod state;
 pub mod stats;
 pub mod status;
@@ -747,6 +749,18 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 return drained(req, crate::api::storages::unavailable()).await;
             }
         }
+        // A registry write is never run dry (the blob or manifest would
+        // be stored): refused as the tree's other format writes are.
+        if !matches!(method, Method::GET | Method::HEAD)
+            && crate::api::dry_run::asked(req.uri().query())
+        {
+            let e = Error::Invalid(
+                "dry_run: only a PUT of a file to the repository's address, or an upload to \
+                 the API, is run dry; this write would be made"
+                    .into(),
+            );
+            return drained(req, e.into_response()).await;
+        }
         // New bytes to an image whose disk, or the data directory's, is
         // too full, from a caller who may write it: refused before the
         // body is read, in the registry's words (a delete goes on). Any
@@ -1400,6 +1414,16 @@ fn read_through(
 /// A read the gate lets on at a time's address is sent to the number
 /// of the version current then ([`to_number`]), whatever the format.
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
+    // Lane s (P11a): an address check's request, of a token of this
+    // repository's check alone ([`crate::api::addresses`]); any other
+    // is answered as its path is.
+    if let [dir, token] = &at.rel[..]
+        && dir == crate::api::addresses::CHECK_DIR
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && let Some(r) = app.address_checks.answer(at.served.repo.id, token)
+    {
+        return r;
+    }
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
     // A key of the format's own (NuGet's) is who asks from here on, read
@@ -1514,6 +1538,38 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
             return drained(req, crate::api::storages::unavailable()).await;
         }
     }
+    // Lane s (P11a): its setup.sh, made of it where its tree holds none
+    // ([`setup`]).
+    if matches!(method, Method::GET | Method::HEAD)
+        && at.label.is_none()
+        && at.rel.len() == 1
+        && at.rel[0] == "setup.sh"
+        && matches!(at.served.repo.format.as_str(), "deb" | "rpm" | "apk")
+    {
+        let (app2, r, v) = (app.clone(), at.served.repo.clone(), at.version.clone());
+        let base = labelled_base(&at, &req);
+        let made = pkgpod_proto::client::spawn_blocking(move || {
+            setup::script(&app2, &r, v.as_ref(), &base)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(text) = made {
+            return drained(req, setup::answer(text, method == Method::HEAD)).await;
+        }
+    }
+    // Lane s (P11a): a dry run is told what it would get, 200; only a
+    // PUT of a file to the tree takes one, never a format's own write,
+    // which would be made.
+    let dry = route.need.writes() && crate::api::dry_run::asked(req.uri().query());
+    if dry && !(matches!(handler, Handler::Tree) && req.method() == Method::PUT) {
+        let e = Error::Invalid(
+            "dry_run: only a PUT of a file to the repository's address, or an upload to the API, \
+             is run dry; this write would be made"
+                .into(),
+        );
+        return drained(req, e.into_response()).await;
+    }
     // New bytes to a repository whose disk, or the data directory's, is
     // too full: a write that sends a body (an upload, a publish) is
     // refused before it is read; one without (a delete, a yank), or
@@ -1523,6 +1579,11 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         && !axum::body::HttpBody::is_end_stream(req.body())
         && let Err(e) = app.disk.takes(&at.served.repo.storage)
     {
+        if dry {
+            let r = &at.served.repo;
+            let v = crate::api::dry_run::refused(&r.name, &r.format, &e);
+            return drained(req, axum::Json(v).into_response()).await;
+        }
         return drained(req, full(&e, false)).await;
     }
     // Lane d (P10b): new bytes past the repository's quota, where it
@@ -1542,7 +1603,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     let words = route.words;
     if let Some((r, address, _)) = quota_of
         .as_ref()
-        .filter(|_| !axum::body::HttpBody::is_end_stream(req.body()))
+        .filter(|_| !axum::body::HttpBody::is_end_stream(req.body()) && !dry)
     {
         let (app2, r2) = (app.clone(), r.clone());
         let adding = content_length(req.headers());
@@ -2868,6 +2929,9 @@ async fn put(
         return drained(req, r).await;
     }
     let mut params = query_params(req.uri().query().unwrap_or(""));
+    // Lane s (P11a): a dry run, its refusals once its body is in told
+    // 200 as what an upload would get.
+    let dry = crate::api::dry_run::take(&mut params);
     let filename = rel.last().cloned();
     if app
         .registry
@@ -2901,18 +2965,48 @@ async fn put(
     // At most what the format takes in: refused as the body passes it,
     // with nothing of it kept, not after it is stored whole.
     let limit = app.registry.put_max(&repo.format);
+    let dry_no = |e: Error| {
+        let v = crate::api::dry_run::refused(&repo.name, &repo.format, &e);
+        axum::Json(v).into_response()
+    };
     let (sha256, size) = match body_to_store(repo.store(), req.into_body(), limit).await {
         Ok(x) => x,
+        Err(e) if dry => return dry_no(Error::from(e)),
         Err(e) => return Error::from(e).into_response(),
     };
     if let Err(e) = upload::check_sums(want.as_deref(), &[sha256]) {
-        return e.into_response();
+        return match dry {
+            true => dry_no(e),
+            false => e.into_response(),
+        };
     }
     let up = Upload {
         sha256,
         size,
         filename,
     };
+    if dry {
+        let app2 = app.clone();
+        let v = pkgpod_proto::client::spawn_blocking(move || {
+            let ran = app2
+                .engine
+                .check_upload(&repo, &params)
+                .map_err(Error::from)
+                .and_then(|()| {
+                    let f = app2.engine.format(&repo.format)?.clone();
+                    let edits: pkgpod_proto::host::Edits<'_> =
+                        Box::new(|cx, e| f.ingest(cx, &up, &params, e));
+                    crate::protocols::write::dry_run(&app2, &repo, &caller, via.as_ref(), edits)
+                        .map_err(Error::from)
+                });
+            crate::api::dry_run::answer(&app2, &repo, ran)
+        })
+        .await;
+        return match v {
+            Ok(v) => axum::Json(v).into_response(),
+            Err(e) => Error::from(e).into_response(),
+        };
+    }
     // Into the repository the request found, not one made again under
     // its name since, and so its row: written while that one is there,
     // never in the Activity of one made again.

@@ -183,6 +183,25 @@ A labelled version, as it was:
 baseurl=https://pkg.example.org/rpms/@<label>/el9/
 ```
 
+### setup.sh
+
+A hosted repository serves `setup.sh` at its address: a POSIX sh
+script made from the repository as it is now. It reads
+`/etc/os-release` and picks the group of this release (`el<n>` on RHEL
+and its rebuilds, `fc<n>` on Fedora, else `main`), refusing with the
+groups offered where there is none (`PKGPOD_GROUP` picks one); fetches
+the key to `/etc/pki/rpm-gpg/RPM-GPG-KEY-pkgpod-<repo>` and runs
+`rpm --import` on it; writes `/etc/yum.repos.d/<repo>.repo` (its
+`gpgkey` that file, so a private repository's key address needs no
+token); and runs `dnf makecache`. A private repository's takes a read
+token from `PKGPOD_TOKEN` (and refuses without one), writing it as the
+file's `username`/`password`, mode 0600. `PKGPOD_ROOT=<dir>` sets up
+another root without the import and the update.
+
+```sh
+curl -fsSL -u "token:$TOKEN" https://pkg.example.org/rpms/setup.sh | sudo PKGPOD_TOKEN="$TOKEN" sh
+```
+
 (`<address>@<label>/el9.repo` gives its file.)
 
 ## Example

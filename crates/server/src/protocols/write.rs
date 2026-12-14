@@ -99,6 +99,39 @@ impl Writes for RequestWrites {
     }
 }
 
+/// Lane s (P11a): upload `f` by `caller` into `repo`, through group
+/// `via`, run as its write would run up to its commit, and committed
+/// nowhere ([`pkgpod_engine::Engine::dry_run`]): as its caller, with
+/// its checks reading what it may read, as [`Writes::change`] runs it.
+pub fn dry_run(
+    app: &App,
+    repo: &RepoInfo,
+    caller: &crate::auth::Caller,
+    via: Option<&RepoInfo>,
+    f: Edits<'_>,
+) -> pkgpod_engine::Result<pkgpod_engine::DryRun> {
+    let reads = crate::api::deps_reads(app, caller, &repo.name);
+    let by = pkgpod_engine::Actor {
+        admin: crate::serving::role(app, caller, repo) == Some(crate::auth::Role::Admin),
+        ..pkgpod_engine::Actor::reading(caller.name(), &reads)
+    };
+    let f: Edits<'_> = Box::new(move |cx, e| {
+        e.set_origin(pkgpod_engine::Origin::Upload);
+        f(cx, e)
+    });
+    match via {
+        None => app.engine.dry_run(repo, by, None, f),
+        Some(g) => {
+            let lets = |g: &RepoInfo, key: &str| lets(app, g, key);
+            let via = Via {
+                group: g,
+                lets: &lets,
+            };
+            app.engine.dry_run(repo, by, Some(&via), f)
+        }
+    }
+}
+
 /// What `caller`'s request writes into `repo`, the repository it found:
 /// through group `via` where the request was sent to it, `repo` its
 /// deploy member (`crate::serving::group::from_write`).

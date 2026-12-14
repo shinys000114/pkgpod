@@ -15,12 +15,16 @@
 //! changed meanwhile.
 
 pub(crate) mod access;
+// Lane s (P11a): a repository's addresses checked.
+pub(crate) mod addresses;
 // Lane s (P11a): the audit log, asked.
 pub(crate) mod audit;
 pub(crate) mod blobs;
 pub(crate) mod contents;
 pub(crate) mod device;
 pub mod doctor;
+// Lane s (P11a): an upload's dry run.
+pub(crate) mod dry_run;
 pub(crate) mod explain;
 pub mod export;
 pub(crate) mod held;
@@ -1176,6 +1180,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/presets", get(presets))
         // Lane s (P11a): what each server setting is, for a client.
         .route("/api/v1/settings/schema", get(settings_schema))
+        // Lane s (P11a): whether a repository's addresses reach it here.
+        .route(
+            "/api/v1/repos/{repo}/addresses/check",
+            post(addresses::addresses_check),
+        )
 }
 
 /// Lane s (P11a): what each setting the API sets is, for a client that
@@ -3096,10 +3105,21 @@ pub(crate) async fn upload(
     Path(repo): Path<String>,
     req: Request,
 ) -> Result<Response> {
-    let r = upload_to(&app, &c, &repo).await?;
+    // Lane s (P11a): a dry run is told what an upload would get, 200,
+    // but a refusal for want of rights.
+    let dry = dry_run::asked(req.uri().query());
+    let r = match upload_to(&app, &c, &repo).await {
+        Ok(r) => r,
+        Err(e) if dry && !dry_run::of_rights(&e) => {
+            let format = app.engine.repo(&repo).map(|r| r.format).unwrap_or_default();
+            let v = dry_run::refused(&repo, &format, &e);
+            return Ok(crate::serving::drained(req, Json(v).into_response()).await);
+        }
+        Err(e) => return Err(e),
+    };
     // Lane d (P10b): past a quota that refuses with the bytes it says
-    // it sends: refused before its body.
-    if crate::ops::quota::refuses_any(&r) {
+    // it sends: refused before its body (a dry run's at its end).
+    if crate::ops::quota::refuses_any(&r) && !dry {
         let adding = crate::serving::content_length(req.headers());
         let r2 = r.clone();
         if let Err(e) = blocking(&app, move |app| crate::ops::quota::room(app, &r2, adding)).await {
@@ -3182,7 +3202,33 @@ pub(crate) async fn upload_into(
     r: RepoInfo,
     req: Request,
 ) -> Result<Json<Value>> {
-    let (files, params) = upload_files(&app, &c, &r, req).await?;
+    let dry = dry_run::asked(req.uri().query());
+    let (files, mut params) = match upload_files(&app, &c, &r, req).await {
+        Ok(x) => x,
+        Err(e) if dry && !dry_run::of_rights(&e) => {
+            return Ok(Json(dry_run::refused(&r.name, &r.format, &e)));
+        }
+        Err(e) => return Err(e),
+    };
+    // Lane s (P11a): a dry run, asked in the query or the form.
+    if dry_run::take(&mut params) || dry {
+        let app2 = app.clone();
+        return blocking(&app, move |app| {
+            let ran = app
+                .engine
+                .check_upload(&r, &params)
+                .map_err(Error::from)
+                .and_then(|()| {
+                    let f = app.engine.format(&r.format)?.clone();
+                    let edits: pkgpod_proto::host::Edits<'_> =
+                        Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e));
+                    crate::protocols::write::dry_run(&app2, &r, &c, None, edits)
+                        .map_err(Error::from)
+                });
+            Ok(Json(dry_run::answer(app, &r, ran)))
+        })
+        .await;
+    }
     // The files of one request are one upload: a source package comes
     // with its parts, and several packages make one version, of the
     // repository found above, not one made again under its name since,

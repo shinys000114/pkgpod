@@ -2215,6 +2215,44 @@ its 0 means (`zero`), a text's `choices` where they are a few words,
 and why it is going away (`deprecated`). No credentials are needed: it
 describes the build, not the server's values.
 
+### Uploads run dry
+
+An upload with `dry_run=1` (in the query, or a field of a form) runs
+as the upload up to its commit and commits nothing: its format reads
+its files (their names and rules), then what a commit refuses
+(`publish_rules`, immutable tags, a version's file replaced, the
+quota) and the built-in secret scanner. No hook of the repository's
+(`hooks_before`) is called, and nothing is recorded. It is taken at
+`POST /api/v1/repos/<repo>/upload` and at a PUT of a file to the
+repository's address; a format's own write (npm publish, twine) does
+not take it (400). The answer is 200 whatever it would do: the
+repository, `would` (`publish`, `hold` for review with its `message`,
+`nothing`, or `refuse`), what each file was read as (`path`, `name`,
+`version`, `extra`: a deb's dist, component and architecture), and,
+where it would be refused, the `status`, `code` and `error` the upload
+would get. Wanting the rights to upload is answered as it is (401,
+403).
+
+```sh
+curl -u token:$TOKEN -T hello_1.0.0_amd64.deb \
+  'https://pkg.example.org/ppa/upload/?dists=noble&dry_run=1'
+```
+
+### Whether an address reaches a repository
+
+`POST /api/v1/repos/<repo>/addresses/check` (its admins) checks each
+of the repository's addresses (`urls`): what its name resolves to
+(`dns`), whether TLS is right for an https one (`tls`), and whether a
+request to it reaches this repository on this server (`reaches`): the
+server keeps a one-time token and asks for
+`<address>.pkgpod-check/<token>` through its own egress, which it
+answers for that token alone. Each has a `reason` in a line: "it
+reaches this repository here", "the name points elsewhere", "TLS: the
+certificate is for another name", "no answer in 5 s", or "pkgpod's
+egress rules refuse it" (the address is internal and `upstream_allow`
+does not name it). Each address is waited for 5 seconds, the whole
+check 30; a second check of a repository while one runs is 409.
+
 ## The CLI
 
 `pkgpod` is the server and its client. As a client it talks to the

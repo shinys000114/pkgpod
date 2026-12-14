@@ -158,6 +158,23 @@ impl Gate for HookGate {
         Ok(j)
     }
 
+    /// Lane s (P11a): the built-in scanner alone, as a dry run's
+    /// checks: no hook is called, nothing is recorded.
+    fn dry_check(
+        &self,
+        repo: &RepoInfo,
+        _items: &[(String, String)],
+        changes: &[Change],
+        actor: Actor<'_>,
+    ) -> pkgpod_engine::Result<Judged> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(pkgpod_engine::Error::Invalid(
+                "the server is stopping".into(),
+            ));
+        };
+        judge_with(&app, repo, changes, actor.name, Vec::new(), false)
+    }
+
     fn held(&self, repo: &RepoInfo, id: i64, actor: &str, judged: &Judged) {
         if let Some(app) = self.app.upgrade() {
             let (message, _) = details(judged, on_failure(repo));
@@ -195,10 +212,19 @@ fn on_failure(r: &RepoInfo) -> Verdict {
 }
 
 /// The hooks repository `r` runs on an upload, and the results of
-/// those it names that are not there (failures).
-fn hooks_of(app: &App, r: &RepoInfo) -> crate::Result<(Vec<Hook>, Vec<HookResult>)> {
+/// those it names that are not there (failures); without `hooks`, the
+/// built-in scanner alone (lane s, P11a: a dry run's).
+fn hooks_of(
+    app: &App,
+    r: &RepoInfo,
+    hooks_too: bool,
+) -> crate::Result<(Vec<Hook>, Vec<HookResult>)> {
     let (mut hooks, mut missing) = (Vec::new(), Vec::new());
-    for name in r.setting_list("hooks_before") {
+    let named = match hooks_too {
+        true => r.setting_list("hooks_before"),
+        false => Vec::new(),
+    };
+    for name in named {
         match defs::load(app, &name)? {
             Some(h) => hooks.push(h),
             None => missing.push(HookResult::failure(&name, "there is no such hook")),
@@ -328,6 +354,19 @@ pub fn judge(
     actor: &str,
     held: Vec<HookResult>,
 ) -> pkgpod_engine::Result<Judged> {
+    judge_with(app, r, changes, actor, held, true)
+}
+
+/// [`judge`], with its hooks where `hooks_too`, else with the built-in
+/// scanner alone.
+fn judge_with(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    changes: &[Change],
+    actor: &str,
+    held: Vec<HookResult>,
+    hooks_too: bool,
+) -> pkgpod_engine::Result<Judged> {
     let f = app.engine.format(&r.format)?.clone();
     let store = r.store();
     let mut files = Vec::new();
@@ -373,7 +412,7 @@ pub fn judge(
         });
     }
     let (hooks, mut results) =
-        hooks_of(app, r).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        hooks_of(app, r, hooks_too).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
     let input = HookInput {
         event: "upload".into(),
         repo: r.name.clone(),

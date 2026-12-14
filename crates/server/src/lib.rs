@@ -350,6 +350,9 @@ pub struct App {
     pub quota: ops::quota::Quotas,
     /// Lane d (P10b): the confirm ids given ([`destroy`]).
     pub confirms: destroy::Confirms,
+    /// Lane s (P11a): the address checks running
+    /// ([`api::addresses`]).
+    pub(crate) address_checks: api::addresses::Checks,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
@@ -518,6 +521,7 @@ impl App {
             pinned: Default::default(),
             quota: Default::default(),
             confirms: Default::default(),
+            address_checks: Default::default(),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]

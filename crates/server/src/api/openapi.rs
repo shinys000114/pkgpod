@@ -2822,6 +2822,7 @@ fn ops() -> Vec<Op> {
             .query("sha256", string(), "The sha256 of the file, a comma-separated list of one for each file of a form, in their order: what arrived must be that, else 400 and the repository is unchanged (also as the X-Checksum-Sha256 header).")
             .query("if_absent", string(), "files: store only where nothing is at the path, else 412 (also as If-None-Match: *).")
             .query("if_match", string(), "files: store only where the file at the path is one of these (its sha256, its ETag, or * for any file), replacing it; else 412 (also as If-Match).")
+            .query("dry_run", string(), "1, true or yes (also a form field): run the upload up to its commit (its format's parse and name rules, publish_rules, immutable tags, what it replaces, the quota, the built-in secret scanner) and commit nothing, calling no hook: 200 with what it would do (DryRun), a refusal's status and words inside. Also at a PUT to the repository's address; a format's own write refuses it (400).")
             .map(|mut o| {
                 for (name, desc) in [
                     ("X-Checksum-Sha256", "The sha256 of the file (or one for each file of a form), as the sha256 parameter."),
@@ -2849,7 +2850,7 @@ fn ops() -> Vec<Op> {
                 });
                 o
             })
-            .reply(200, "What the upload did: one item.", array(sref("Uploaded"))),
+            .reply(200, "What the upload did: one item; of a dry run, what it would do.", json!({"oneOf": [array(sref("Uploaded")), lane_s_dry_run()]})),
         op("post", "/api/v1/repos/{repo}/remove", "remove", "Plan removing {paths}.")
             .apply()
             .body("Remove")
@@ -3355,7 +3356,135 @@ fn ops() -> Vec<Op> {
         // Lane s (P11a): what each server setting is.
         op("get", "/api/v1/settings/schema", "settings_schema", "What each setting GET and PATCH /api/v1/settings show and set is, for a client that builds its options from the server; no credentials needed.")
             .reply(200, "The settings, in the order they are shown.", array(lane_s_setting())),
+        // Lane s (P11a): whether a repository's addresses reach it here.
+        op("post", "/api/v1/repos/{repo}/addresses/check", "addresses_check", "Check each of the repository's addresses (its urls; its admins): what its name resolves to, whether TLS is right (https), and whether a request to it reaches this repository here (a one-time token asked for at <address>.pkgpod-check/<token> through the server's egress, which answers it for that token alone). A refusal by the egress rules (upstream_allow) is a result. Each address is waited for 5 s, the whole check 30 s; one check of a repository at a time (409 while one runs).")
+            .reply(200, "Each address, checked.", lane_s_address_check()),
     ]
+}
+
+/// Lane s (P11a): what a check of a repository's addresses found.
+fn lane_s_address_check() -> Value {
+    let one = object(
+        "",
+        vec![
+            (
+                "address",
+                nullable(
+                    "string",
+                    "The address (urls); null: the line saying the check was stopped.",
+                ),
+            ),
+            (
+                "dns",
+                json!({"type": ["array", "null"], "items": {"type": "string"}, "description": "What its name resolves to (an address, itself); null: not looked up."}),
+            ),
+            (
+                "tls",
+                nullable(
+                    "string",
+                    "Of an https address: ok, or what is wrong (TLS: ...); null: not https, or not reached.",
+                ),
+            ),
+            (
+                "reaches",
+                json!({"type": "boolean", "description": "Whether a request to it reaches this repository here."}),
+            ),
+            (
+                "status",
+                json!({"type": ["integer", "null"], "description": "The HTTP status its request got."}),
+            ),
+            (
+                "reason",
+                text(
+                    "Why, in a line: it reaches this repository here; the name points elsewhere; TLS: the certificate is for another name; no answer in 5 s; pkgpod's egress rules refuse it.",
+                ),
+            ),
+        ],
+        &["address", "reaches", "reason"],
+    );
+    object(
+        "",
+        vec![
+            ("repo", string()),
+            (
+                "ok",
+                json!({"type": "boolean", "description": "Every address reaches it (none: false)."}),
+            ),
+            (
+                "note",
+                nullable("string", "Said where it has no addresses of its own."),
+            ),
+            ("addresses", array(one)),
+        ],
+        &["repo", "ok", "note", "addresses"],
+    )
+}
+
+/// Lane s (P11a): what an upload's dry run would do.
+fn lane_s_dry_run() -> Value {
+    let file = object(
+        "",
+        vec![
+            ("path", text("Where it would be in the repository's tree.")),
+            ("size", integer()),
+            (
+                "name",
+                nullable("string", "The package it is of, as the format reads it."),
+            ),
+            (
+                "version",
+                nullable("string", "Its version, as the format reads it."),
+            ),
+            (
+                "extra",
+                nullable(
+                    "string",
+                    "What else the format says of it (a deb's dist, component and architecture; an rpm's architecture).",
+                ),
+            ),
+            (
+                "replaces",
+                json!({"type": "boolean", "description": "Whether a file is at its path already."}),
+            ),
+        ],
+        &["path", "size", "name", "version", "extra", "replaces"],
+    );
+    object(
+        "DryRun",
+        vec![
+            ("dry_run", boolean()),
+            ("repo", text("The repository it would go to.")),
+            ("format", string()),
+            (
+                "committed",
+                json!({"type": "boolean", "description": "false: nothing was committed."}),
+            ),
+            (
+                "hooks",
+                text("That no hook was called, and the built-in secret scanner ran."),
+            ),
+            (
+                "would",
+                json!({"type": "string", "enum": ["publish", "hold", "nothing", "refuse"], "description": "publish: a new version; hold: held for review by the repository's checks (message says why); nothing: no change; refuse: refused with status, code and error as the upload would be."}),
+            ),
+            ("status", integer()),
+            ("code", string()),
+            ("error", string()),
+            ("message", string()),
+            ("summary", string()),
+            ("warnings", strings()),
+            ("files", array(file)),
+        ],
+        &[
+            "dry_run",
+            "repo",
+            "format",
+            "committed",
+            "hooks",
+            "would",
+            "files",
+        ],
+    )
 }
 
 /// Lane s (P11a): a preset.
@@ -4768,6 +4897,8 @@ mod tests {
                                 | "offboard_post"
                                 // Lane d (P10b).
                                 | "repo_usage_measure"
+                                // Lane s (P11a).
+                                | "addresses_check"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

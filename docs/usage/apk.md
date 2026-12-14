@@ -146,6 +146,24 @@ https://token:<token>@pkg.example.org/alp/@<label>/v3.22/main
 apk does not fetch an index again while its copy is younger than a
 minute; `apk --cache-max-age 0 update` fetches it at once.
 
+### setup.sh
+
+A hosted repository serves `setup.sh` at its address: a POSIX sh
+script made from the repository as it is now. It reads
+`/etc/os-release` and picks the branch of this release (`v3.22` for
+3.22.x, `edge` for an alpha), refusing with the branch/repository pairs
+offered where it has none (`PKGPOD_BRANCH` picks one); fetches the key
+to `/etc/apk/keys`; adds a line to `/etc/apk/repositories` for each of
+the branch's repositories not listed yet; and runs `apk update`. A
+private repository's takes a read token from `PKGPOD_TOKEN` (and
+refuses without one): it goes in the lines' address, as apk takes it,
+and `/etc/apk/repositories` is made mode 0600. `PKGPOD_ROOT=<dir>` sets
+up another root without the update.
+
+```sh
+wget -qO- https://pkg.example.org/alp/setup.sh | sh
+```
+
 ## A new key
 
 The server signs with one RSA key, `<data_dir>/rsa/server.rsa`. To sign

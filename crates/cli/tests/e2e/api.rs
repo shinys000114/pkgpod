@@ -1387,6 +1387,9 @@ fn openapi_describes_what_the_api_sends() {
     );
     let v = a.ok("post", "/api/v1/repos/sh/usage/measure", None, 200);
     assert_eq!((&v["bytes"], &v["level"]), (&json!(6), &Value::Null), "{v}");
+    // Lane s (P11a): a repository's addresses checked (none here).
+    let v = a.ok("post", "/api/v1/repos/sh/addresses/check", None, 200);
+    assert_eq!((&v["repo"], &v["ok"]), (&json!("sh"), &json!(false)), "{v}");
 
     // Every route was called.
     if tools {

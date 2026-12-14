@@ -32,8 +32,8 @@ mod seen;
 mod storage;
 
 pub use engine::{
-    Actor, CatalogRow, Engine, Ensure, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust,
-    Version,
+    Actor, CatalogRow, DryRun, Engine, Ensure, Found, NewRepo, Origin, Outcome, PackageChange,
+    Plan, Trust, Version,
 };
 pub use engine::{Label, LabelKind, LabelSet};
 pub use first_seen::FirstSeen;

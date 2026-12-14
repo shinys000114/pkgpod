@@ -246,6 +246,8 @@ pub const API: &[(&str, &str, Class)] = &[
     ("DELETE", "/api/v1/me/token", Change),
     ("GET", "/api/v1/presets", Read),
     ("GET", "/api/v1/settings/schema", Read),
+    // Lane s (P11a): a repository's addresses checked.
+    ("POST", "/api/v1/repos/{repo}/addresses/check", Change),
 ];
 
 /// Every change the console takes (its POST routes, the login form's
