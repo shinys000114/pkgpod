@@ -168,6 +168,9 @@ def build(args):
     source = args.candidate.resolve(strict=True)
     commit, target, epoch, version, source_sha = verify_candidate(source)
     arch = target.split("-")[0]
+    # Keep development packages below the corresponding RC in both package managers.
+    if version.endswith(".dev"):
+        version = version.removesuffix(".dev") + "~dev"
     release = f"1.{epoch}.git{commit[:12]}"
     output = args.output.absolute()
     require(not os.path.lexists(output), f"output already exists: {output}")

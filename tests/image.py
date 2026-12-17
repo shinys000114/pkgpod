@@ -165,7 +165,7 @@ class Image(unittest.TestCase):
             return
         server = self.load(images["server"])
         cli = self.load(images["cli"])
-        self.assertEqual(docker("run", "--rm", "--network", "none", *ISOLATE, cli, "--version"),
+        self.assertEqual(docker("run", "--rm", "--network", "none", *ISOLATE, cli, "--version").splitlines()[0],
                          "pkgpod " + images["cli"]["version"])
         docker("run", "--rm", "--network", "none", *ISOLATE, cli, "serve", "--help", status=2)
 

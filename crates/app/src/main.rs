@@ -9,9 +9,14 @@ mod storage;
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
+fn build_version() -> &'static str {
+    option_env!("PKGPOD_LONG_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Parser)]
 #[command(
     version,
+    long_version = build_version(),
     about = "Versioned files and package repositories",
     before_help = "Start here: pkgpod guide  |  pkgpod --lang ko guide  |  pkgpod guide apt",
     after_help = "Publish     repo create → package upload → distribution preview → distribution publish
