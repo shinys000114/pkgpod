@@ -383,7 +383,7 @@
         "operationId": "listRepositoryProfiles",
         "summary": "List repository preferences and active public versions",
         "parameters": [
-          {"name":"readable","in":"query","description":"Restrict to full repository read grants. The default requires a server administrator.","schema":{"type":"boolean","default":false}}
+          {"name":"readable","in":"query","required":false,"description":"Restrict to full repository read grants. The default requires a server administrator.","schema":{"type":"boolean","default":false}}
         ],
         "responses": {
           "200": {
