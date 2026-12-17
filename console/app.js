@@ -338,7 +338,7 @@ function validPath(path) {
     !/[\p{Cc}\\]/u.test(path) &&
     path.split('/').every(seg => seg && seg !== '.' && seg !== '..' && encoder.encode(seg).length <= 255);
 }
-function publish(repo,snapshot,rules,deletions = [],branch = null) {
+function publish(repo,snapshot,rules,deletions = [],branch = null,format = null) {
   const staged = [];
   const pending = div('');
   const existing = new Set(snapshot.files.map(f => f.path));
@@ -396,7 +396,7 @@ function publish(repo,snapshot,rules,deletions = [],branch = null) {
     if (dialog.hasAttribute('aria-busy')) return;
     invalidate();
     for (const file of files) {
-      const target = el('input',{'aria-label':file.name+tr(" Destination path"),value:file.webkitRelativePath?.split('/').slice(1).join('/') || file.name,required:true});
+      const target = el('input',{'aria-label':file.name+tr(" Destination path"),value:uploadDestination(file,format),required:true});
       const label = small('');
       const update = () => {
         const replace = existing.has(target.value);
@@ -650,7 +650,7 @@ function snapshotPager(load,initial,render,pending) {
   return {view,display,search:value => fetchPage(value,[],180)};
 }
 
-function filesView(repo,head,rawVersion,container,access,settings) {
+function filesView(repo,head,rawVersion,container,access,settings,profile) {
   const rules = settings?.rules;
   const canDelete = rawVersion == null && access.maintain && !settings?.archived && !rules?.immutable;
   const pinned = rawVersion != null;
@@ -686,7 +686,7 @@ function filesView(repo,head,rawVersion,container,access,settings) {
     const compare = compareFolderButton(repo,withInventory);
     const inspected = inspectedPackages(repo,version);
     const archive = btn(tr("Download selection"),() => downloadSelection(repo,version,[...selected]),'','download');
-    const add = access.publish && btn(tr("Publish files"),withInventory(full => publish(repo,full,rules)),'primary','upload');
+    const add = access.publish && btn(tr("Publish files"),withInventory(full => publish(repo,full,rules,[],null,profile?.format)),'primary','upload');
     const remove = btn(tr("Delete"),event => {
       const paths = [...selected];
       return withInventory(full => publish(repo,full,rules,paths))(event);
@@ -694,12 +694,29 @@ function filesView(repo,head,rawVersion,container,access,settings) {
     const all = el('input',{type:'checkbox','aria-label':paged ? localized('Select this page','현재 페이지 전체 선택') : tr("Select all matching files")});
     const result = div('');
     const totals = div('row spread totals');
-    const pager = paged && snapshotPager(load,files,render,() => {
+    let prefix = '';
+    const crumb = div('row wrap directory-path');
+    function folder(path) {
+      prefix = path;
+      const parts = prefix.split('/').filter(Boolean);
+      crumb.replaceChildren(btn(localized('All paths','전체 경로'),() => folder(''),'text'));
+      parts.forEach((part,i) => crumb.append('/',btn(part,() => folder(parts.slice(0,i+1).join('/')+'/'),'text')));
+      crumb.hidden = !prefix;
+      filter.querySelector('input').value = '';
+      if (pager) pager.search('');
+      else render(files.filter(file => file.path.startsWith(prefix)));
+    }
+    crumb.hidden = true;
+    const pager = paged && snapshotPager(params => load(prefix && !params.q ? {...params,q:prefix,mode:'prefix'} : params),files,render,() => {
       current = [];
       result.replaceChildren();
       totals.replaceChildren();
     });
     const filter = search(tr("Search paths or hashes"),value => {
+      if (value) {
+        prefix = '';
+        crumb.hidden = true;
+      }
       if (pager) pager.search(value);
       else render(files.filter(file => file.path.toLowerCase().includes(value) || file.sha256.includes(value)));
     });
@@ -723,7 +740,7 @@ function filesView(repo,head,rawVersion,container,access,settings) {
         else notice(localized('No dated files in this version.','이 버전에 날짜가 붙은 파일이 없습니다.'));
       })) : foldDatesButton(repo,snapshot));
     const toolbar = div('row wrap spread toolbar',filter,div('row wrap',inspected.lookup,compare,!canDelete && pick,selection,fold,!pinned && add));
-    container.replaceChildren(...[instructions,toolbar,pager && pager.view,result,totals].filter(Boolean));
+    container.replaceChildren(...[instructions,toolbar,crumb,pager && pager.view,result,totals].filter(Boolean));
     function render(filtered) {
       current = filtered;
       const body = el('tbody',{});
@@ -753,12 +770,13 @@ function filesView(repo,head,rawVersion,container,access,settings) {
         };
         const dir = path.slice(0,path.lastIndexOf('/')+1);
         const details = btn(path.slice(dir.length),() => fileInfo(repo,file,version,access,inspected),'text path mono');
-        if (dir) details.prepend(small(dir));
+        const parent = dir && btn(dir,() => folder(dir),'text path-parent mono');
+        if (parent) parent.setAttribute('aria-label',localized('Filter by folder ','폴더로 필터 ')+dir);
         details.setAttribute('aria-label',path);
         details.dataset.entry = '';
         const controls = div('row end',copy(path+tr(" Copy pinned URL"),
           new URL(downloadUrl(repo,path,version),location).href),download(repo,path,version));
-        body.append(el('tr',{},selecting && td(checkbox),td(details),td(mono(bytes(size)),'size'),
+        body.append(el('tr',{},selecting && td(checkbox),td(div('',parent || null,details)),td(mono(bytes(size)),'size'),
           td(mono(sha256.slice(0,12)),'wide'),td(controls,'actions')));
       }
       update();
@@ -1086,6 +1104,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (!source && ociComponent(name)) pages.oci = 'OCI';
   if (profile && !rights.paths) {
     pages.overview = localized('Overview','개요');
+    if (!['files','oci'].includes(profile.format)) pages.packages = localized('Packages','패키지');
     if (profile.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
   }
   pages.versions = tr("Version history");
@@ -1105,7 +1124,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
     if (!['files','diff'].includes(key)) delete pages[key];
   }
   const extra = el('details',{class:'more-tabs'},el('summary',{},localized('More actions','추가 작업')),div('row wrap'));
-  const primary = ['overview','files','published','versions','distribution','sync','jobs','settings'];
+  const primary = ['overview','packages','files','published','versions','distribution','sync','jobs','settings'];
   if (profile?.format === 'oci' || page === 'oci') primary.splice(2,0,'oci');
   for (const key of [...primary,...Object.keys(pages).filter(k => !primary.includes(k))]) {
     if (!Object.hasOwn(pages,key)) continue;
@@ -1119,12 +1138,16 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
       if (key === page) extra.open = true;
     }
   }
+  if (extra.lastChild.children.length) {
+    extra.querySelector('summary').append(small([...extra.lastChild.children].slice(0,4).map(a => a.textContent).join(' · ')));
+  }
   const fork = session.admin && !access.approval_required && version > 0 &&
     btn(tr("Fork"),() => forkRepo(repo,version,source?.mode === 'proxy' && (source.files_mode || source.config.format)));
   const format = profile ? formats[profile.format] : page === 'oci' ? 'OCI' : tr("Repository");
   const kind = source ? formats[source.config.format]+' · '+sourceModes[source.mode]+tr(" · Read only") :
     session.admin ? format+(profile?.mode === 'fork' ? ' · Fork' : ' · Hosted') : format;
   main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),profile ? kind+'   /   '+publicStatus(profile) : kind),tabs,extra.lastChild.children.length > 0 ? extra : document.createDocumentFragment(),section);
+  if (page === 'packages' && pages.packages) return packageView(repo,section,access);
   if (page === 'overview' && pages.overview) return overview(repo,section,source);
   if (page === 'published' && pages.published) return publishedView(repo,section,a);
   if (rights.paths) tabs.before(el('details',{class:'box',open:rights.paths.length <= 3},
@@ -1136,7 +1159,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (page === 'sync' && source) return syncView(name,section);
   if (page === 'files') {
     if (!head && profile && !source) section.before(startHint(repo));
-    return filesView(name,head,a,section,access,settings);
+    return filesView(name,head,a,section,access,settings,profile);
   }
   if (page === 'versions') return versionsView(name,head,section,access);
   if (page === 'diff') return diffView(name,head,Number(a ?? Math.max(head-1,0)),Number(b ?? head),section,access);
@@ -1145,7 +1168,11 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (page === 'shares' && pages.shares) return sharesView(name,section,access);
   if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived,profile);
   if (page === 'github' && pages.github) return githubView(repo,section);
-  if (page === 'settings' && settings) return settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
+  if (page === 'settings' && settings) {
+    settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
+    if (profile) section.firstChild.prepend(preferences(profile,source));
+    return;
+  }
   if (page === 'access') return accessView(name,rights,session,section,source);
   if (page === 'jobs') return jobsView(name,a || '',section,session.admin);
   throw new Error(tr("Check the URL."));

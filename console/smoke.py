@@ -2599,6 +2599,63 @@ def check_catalog():
     assert used == keys, sorted(used ^ keys)
 
 
+def discovery_workflow(page, url):
+    """Walk from a format choice to the working files and the public mapping."""
+    page.set_default_timeout(10000)
+    page.goto(url)
+    main, dialog = page.locator("main"), page.locator("dialog")
+    page.locator("#add").click()
+    expect(dialog.locator("select").first.locator("option")).to_have_count(23)
+    dialog.get_by_role("button", name="APT", exact=True).click()
+    dialog.get_by_label("저장소 이름").fill("demo-apt")
+    dialog.get_by_role("button", name="만들기", exact=True).click()
+    expect(main).to_contain_text("공개 배포 없음")
+    expect(main.locator(".tabs").get_by_text("OCI", exact=True)).to_have_count(0)
+    main.get_by_role("button", name="파일 게시", exact=True).click()
+    filename = "hello_1.2.3_amd64.deb"
+    dialog.get_by_label("파일 선택", exact=True).set_input_files(file(filename, b"fixture"))
+    expect(dialog.get_by_label(filename + " 대상 경로")).to_have_value("pool/main/" + filename)
+    dialog.get_by_role("button", name="새 버전 게시", exact=True).click()
+    expect(main).to_contain_text("현재 v1")
+    main.get_by_role("button", name="폴더로 필터 pool/main/").click()
+    main.get_by_role("button", name="전체 경로").click()
+    main.get_by_role("link", name="패키지", exact=True).click()
+    expect(main.locator("tbody")).to_contain_text("1.2.3")
+    main.locator(".tabs").get_by_text("공개 배포", exact=True).click()
+    expect(main.get_by_label("배포 형식", exact=True)).to_have_value("deb")
+    # Publish as Files to check the difference between default and active format.
+    config = dict(version=1, format="files", suite="", components=[], architectures=[],
+                  host=urlsplit(url).netloc, prefix="sample", key="", host_key=False,
+                  repo_key=False, central_key=False)
+    assert page.request.post(url + "/api/v1/repos/demo-apt/distribution", data=config).ok
+    page.goto(url + "/#/demo-apt/settings")
+    expect(main).to_contain_text("Files v1")
+    main.get_by_label("브라우저에 공개 디렉터리 목록 제공").check()
+    with page.expect_response(lambda res: res.url.endswith("/repository-profiles") and res.request.method == "POST"):
+        main.get_by_role("button", name="기본 설정 저장").click()
+    main.get_by_role("link", name="배포 파일", exact=True).click()
+    main.get_by_role("link", name="pool/", exact=True).click()
+    main.get_by_role("link", name="main/", exact=True).click()
+    expect(main.get_by_role("link", name=filename)).to_be_visible()
+    page.locator("#management").get_by_text("서버 설정", exact=True).click()
+    main.get_by_role("searchbox").fill("캐시")
+    expect(main).to_contain_text("cache_bytes")
+    page.locator("#add").click()
+    dialog.get_by_role("button", name="APT", exact=True).click()
+    dialog.locator("select").nth(1).select_option("mirror")
+    dialog.get_by_label("저장소 이름").fill("ubuntu")
+    dialog.get_by_role("button", name="계속", exact=True).click()
+    expect(main.get_by_label("새 저장소 이름")).to_have_value("ubuntu")
+    expect(main.get_by_label("동기화 방식")).to_have_value("mirror")
+    expect(main.get_by_label("배포 형식", exact=True)).to_have_value("deb")
+    page.goto(url + "/sample")
+    page.get_by_role("link", name="pool/").click()
+    page.get_by_role("link", name="main/").click()
+    expect(page.get_by_role("link", name=filename)).to_be_visible()
+    page.close()
+    print("Console discovery OK: APT, upload, package hints, settings, mirror and public directories")
+
+
 def language_workflow(browser, url):
     """Default to the browser, persist a choice and keep API content unchanged."""
     page = browser.new_page(locale="en-GB")
@@ -2659,6 +2716,8 @@ def main():
                 downloads_workflow(context.new_page(), url)
                 oci_workflow(context.new_page(), url)
                 trash_workflow(context.new_page(), url)
+            with instance(options.bin.resolve()) as url:
+                discovery_workflow(context.new_page(), url)
             context.close()
             queue_workflow(browser, options.bin.resolve())
             password = secrets.token_hex(16)

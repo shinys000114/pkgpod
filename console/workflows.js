@@ -30,9 +30,16 @@ function creationFields(name,submit) {
     ['proxy',localized('Cache on request · Proxy','요청할 때 가져와 캐시 · Proxy')],
     ['group',localized('Combine repositories · Group','여러 저장소를 하나로 제공 · Group')],
   ]);
+  const favorites = div('format-tiles');
+  for (const id of ['files','deb','rpm','oci','pypi','npm']) {
+    const button = btn(formats[id],() => { format.value = id; update(); },'',id === 'files' ? 'file' : 'box');
+    button.dataset.format = id;
+    favorites.append(button);
+  }
   const info = div('box');
   function update() {
     const id = format.value;
+    for (const button of favorites.children) button.setAttribute('aria-pressed',button.dataset.format === id);
     const lazy = registryProxies.includes(id);
     purpose.querySelector('[value=mirror]').disabled = lazy;
     if (lazy && purpose.value === 'mirror') purpose.value = 'proxy';
@@ -47,7 +54,7 @@ function creationFields(name,submit) {
   }
   purpose.onchange = format.onchange = update;
   update();
-  const panel = div('stack',field(localized('1 · Format','1 · 형식'),format),field(localized('2 · Purpose','2 · 사용 목적'),purpose),info,
+  const panel = div('stack',div('format-step',el('strong',{},localized('1 · Format','1 · 형식')),favorites,field(localized('All 23 formats','전체 23개 형식'),format)),field(localized('2 · Purpose','2 · 사용 목적'),purpose),info,
     small(localized('For an editable copy, open an existing version and choose Fork.','기존 버전을 복사해 수정하려면 해당 저장소에서 포크를 선택하세요.')));
   return {panel,read:() => {
     if (purpose.value === 'hosted' && format.value === 'oci' && !ociComponent(name.value)) throw new Error(formatAdvice('oci'));
@@ -61,20 +68,6 @@ function startHint({name,profile}) {
 }
 
 function overview({name,head,profile:p},section,source) {
-  const format = select(tr("Distribution format"),Object.entries(formats));
-  format.value = p.format;
-  format.disabled = Boolean(source);
-  const listing = el('input',{type:'checkbox',checked:p.browse});
-  const error = alertBox();
-  const save = btn(localized('Save preferences','기본 설정 저장'),async () => {
-    save.disabled = true;
-    try {
-      await api('/repository-profiles',{name,format:format.value,browse:listing.checked,expected_revision:p.revision});
-      await navigate();
-    } catch (err) {
-      error.textContent = err.status === 409 ? localized('Preferences changed. Refresh before saving.','설정이 변경됐습니다. 새로 고침 후 다시 저장하세요.') : explain(err);
-    } finally { save.disabled = false; }
-  },'primary');
   const oci = p.format === 'oci';
   const commands = ['pkgpod repo show '+name,'pkgpod guide '+p.format];
   if (p.published) commands.push('pkgpod distribution install '+name);
@@ -85,16 +78,11 @@ function overview({name,head,profile:p},section,source) {
         source ? syncRoute(name) : oci ? ociRoute(name) : route(name)),
       !source && needsKey(p.format) && step('2',localized('Prepare the signing key.','배포 서명에 사용할 키를 준비하세요.'),tr("Signing keys"),accountUrl('keys')),
       !oci && step(!source && needsKey(p.format) ? '3' : '2',publicStatus(p)+' · HEAD v'+head,p.published ? tr("Installation") : tr("Public distribution"),distributionRoute(name))),
-    div('card stack',el('h3',{},localized('Repository preferences','저장소 기본 설정')),
-      field(localized('Default for first publication','최초 공개 배포 기본 형식'),format),
-      small(localized('Changing this preference leaves your files and current distribution intact.','기본 형식을 바꿔도 원본 파일과 현재 공개 배포가 유지됩니다.')),
-      p.published !== 'oci' && check(localized('List public directories in a browser','브라우저에 공개 디렉터리 목록 제공'),listing),
-      small(localized('Anyone can enumerate published paths and hashes at the distribution URL. Applies to future releases too. OCI uses registry tools.','누구나 배포 주소에서 공개된 경로와 해시를 볼 수 있습니다. 이후 배포에도 적용됩니다. OCI는 레지스트리 도구를 사용합니다.')),
-      error,div('row',save)),
+    preferences(p,source),
     div('card stack',el('h3',{},'CLI'),commands.map(cmd => div('row spread',mono(cmd),copy(tr("Copy"),cmd))))));
 }
 
-async function publishedView({name},section,encoded) {
+async function publishedView({name,profile},section,encoded) {
   const directory = decodeURIComponent(encoded || '');
   const guide = await api(endpoint(name)+'/install');
   const {config,generation} = guide.distribution;
@@ -124,7 +112,7 @@ async function publishedView({name},section,encoded) {
     } catch (err) { status.textContent = explain(err); }
     finally { more.disabled = false; }
   }
-  section.replaceChildren(div('stack',div('row wrap spread',crumbs,link(tr("Public URL"),publicObject(config,base),'btn')),
+  section.replaceChildren(div('stack',div('row wrap spread',crumbs,profile?.browse ? link(tr("Public URL"),publicObject(config,base),'btn') : link(localized('Enable browser listing','브라우저 목록 설정'),route(name,profile?.mode === 'group' ? '/settings' : '/overview'),'btn')),
     small(localized('Active distribution, including generated indexes. Mirrors and proxies can fetch file bodies on download.','생성된 색인을 포함한 실제 배포 경로입니다. 미러와 프록시는 다운로드할 때 파일을 가져올 수 있습니다.')),
     table(tr("File path"),[[tr("File path")],[tr("Size"),'20%'],['SHA-256','23%','medium'],['',52]],list),status,more));
   await load();
@@ -139,4 +127,81 @@ function gettingStarted(session) {
       ...Object.entries(formats).map(([id,label]) => el('details',{},el('summary',{},label),small(formatAdvice(id)),mono('pkgpod guide '+id)))),
     div('card stack',el('h2',{},localized('Find a command or page','명령과 페이지 찾기')),
       small(localized('Ctrl+K or ⌘K opens search. Teams contain users. Groups combine repositories.','Ctrl+K 또는 ⌘K로 화면을 찾습니다. 팀은 사용자 묶음이고 그룹은 저장소 묶음입니다.')),mono('pkgpod guide')))];
+}
+
+function preferences(p,source) {
+  const format = select(tr("Distribution format"),Object.entries(formats));
+  format.value = p.format;
+  format.disabled = Boolean(source) || p.mode === 'group';
+  const listing = el('input',{type:'checkbox',checked:p.browse});
+  const error = alertBox();
+  const save = btn(localized('Save preferences','기본 설정 저장'),async () => {
+    save.disabled = true;
+    try {
+      await api('/repository-profiles',{name:p.name,format:format.value,browse:listing.checked,expected_revision:p.revision});
+      await navigate();
+    } catch (err) {
+      error.textContent = err.status === 409 ? localized('Preferences changed. Refresh before saving.','설정이 변경됐습니다. 새로 고침 후 다시 저장하세요.') : explain(err);
+    } finally { save.disabled = false; }
+  },'primary');
+  return div('card stack',el('h3',{},localized('Repository preferences','저장소 기본 설정')),
+      field(localized('Default for first publication','최초 공개 배포 기본 형식'),format),
+      small(localized('Changing this preference leaves your files and current distribution intact.','기본 형식을 바꿔도 원본 파일과 현재 공개 배포가 유지됩니다.')),
+      p.published !== 'oci' && check(localized('List public directories in a browser','브라우저에 공개 디렉터리 목록 제공'),listing),
+      small(localized('Anyone can enumerate published paths and hashes at the distribution URL. Applies to future releases too. OCI uses registry tools.','누구나 배포 주소에서 공개된 경로와 해시를 볼 수 있습니다. 이후 배포에도 적용됩니다. OCI는 레지스트리 도구를 사용합니다.')),
+      error,div('row',save));
+}
+
+function uploadDestination(file,format) {
+  const path = file.webkitRelativePath?.split('/').slice(1).join('/');
+  if (path) return path;
+  return format === 'deb' && /\.(deb|dsc)$/.test(file.name) ? 'pool/main/'+file.name : file.name;
+}
+
+// Filename hints never replace the archive metadata used for indexing.
+// Keep every source path reachable, including nonstandard names and signatures.
+function packageHint(format,file) {
+  const name = file.path.split('/').at(-1);
+  const patterns = {
+    deb:/^([^_]+)_([^_]+)_([^_]+)\.deb$/,
+    rpm:/^(.+)-([^-]+-[^-]+)\.([^.]+)\.rpm$/,
+    ipk:/^([^_]+)_([^_]+)_([^_]+)\.ipk$/,
+    pypi:/^([^-]+)-([^-]+)-.*-([^-]+)\.whl$/,
+    conda:/^(.+)-([^-]+)-([^-]+)\.(?:conda|tar\.bz2)$/,
+    cran:/^([^_]+)_([^_]+)\.tar\.gz$/,
+    cargo:/^(.+?)-(\d+\.\d+\.\d+.*)\.crate$/,
+    helm:/^(.+?)-(\d+\.\d+\.\d+.*)\.tgz$/,
+    npm:/^(.+?)-(\d+\.\d+\.\d+.*)\.tgz$/,
+    gems:/^(.+?)-(\d+\..*)\.gem$/
+  };
+  const match = patterns[format]?.exec(name);
+  return match ? match.slice(1) : [name];
+}
+
+async function packageView({name,head,profile},section,access) {
+  const inspected = inspectedPackages(name,head);
+  const load = params => api(endpoint(name)+'/files'+query({version:head,...params}));
+  const {files} = await load({limit:101});
+  const result = div('');
+  function render(items) {
+    const body = el('tbody',{});
+    for (const file of items) {
+      const [label,version,target] = packageHint(profile.format,file);
+      const open = btn(label,() => fileInfo(name,file,head,access,inspected),'text');
+      open.dataset.entry = '';
+      body.append(el('tr',{},td(div('',div('row wrap',open,target && badge(target)),small(file.path))),
+        td(mono(version || '—')),td(bytes(file.size),'medium'),td(download(name,file.path,head))));
+    }
+    result.replaceChildren(items.length ? table(localized('Packages','패키지'),[
+      [localized('Name and path','이름과 경로')],[tr("Version"),'26%'],[tr("Size"),'18%','medium'],['',52]],body) : noMatches());
+  }
+  const pager = snapshotPager(load,files,render,() => result.replaceChildren());
+  const filter = search(tr("Search paths or hashes"),pager.search);
+  section.replaceChildren(div('stack',div('row wrap spread',filter,inspected.lookup,badge(formats[profile.format]+' · v'+head)),
+    small(localized('Version and target hints come from filenames. Open a row to inspect the original. Public indexes use package metadata.','버전과 대상은 파일명에서 추정합니다. 행을 열면 원본을 확인할 수 있습니다. 배포 색인은 패키지 메타데이터를 사용합니다.')),pager.view,result));
+  if (files.length) pager.display();
+  else {
+    pager.view.hidden = true;
+    result.append(empty('box',tr("No files"),formatAdvice(profile.format),link(localized('Original files','원본 파일'),route(name),'btn')));
+  }
 }

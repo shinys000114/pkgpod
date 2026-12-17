@@ -207,13 +207,17 @@ async function groupView({name,head,profile},[page='files',number],repos) {
   const body = div('stack');
   const tabs = div('tabs');
   const pages = {files:tr("Configuration history"),distribution:tr("Installation"),edit:tr("Publish new version")};
-  if (profile?.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
+  if (profile?.published && profile.published !== 'oci') {
+    pages.published = localized('Published files','배포 파일');
+    pages.settings = tr("Settings");
+  }
   for (const [key,label] of Object.entries(pages)) {
     tabs.append(el('a',{href:route(name,'/'+key),'aria-current':page === key ? 'page' : null},label));
   }
   const fork = btn(tr("Fork"),() => forkRepo({name,head},version,false));
   main.replaceChildren(title(name,div('row',badge(tr("Public v")+head),fork),tr("Group · Public distribution")),tabs,body);
-  if (page === 'published' && pages.published) return publishedView({name},body,number);
+  if (page === 'settings' && pages.settings) return body.append(preferences(profile));
+  if (page === 'published' && pages.published) return publishedView({name,profile},body,number);
   if (!Number.isSafeInteger(version) || version < 1 || version > head) throw new Error(tr("Check the group version."));
   const current = await api(groupApi(name)+query({version}));
   if (page === 'edit' && version === head) {

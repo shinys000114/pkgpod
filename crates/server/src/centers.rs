@@ -250,8 +250,9 @@ pub(super) async fn directory(
     } else {
         format!("/{}/", url(dir))
     };
+    let style = include_str!("directory.css");
     let mut html = format!(
-        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0}</title><body><main><small>pkgpod · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
+        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0}</title><meta name=referrer content=no-referrer><style>{style}</style><body><main><small>pkgpod · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
         escape(dir)
     );
     if !listing.directory.is_empty() {
@@ -267,7 +268,9 @@ pub(super) async fn directory(
             url(&entry.path),
             escape(&entry.path)
         );
-        if !entry.sha256.is_empty() {
+        if entry.sha256.is_empty() {
+            html.push_str("<td></td><td></td>");
+        } else {
             let _ = write!(
                 html,
                 "<td align=right>{}</td><td align=center><code title='{}'>{}</code></td>",

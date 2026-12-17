@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root { color-scheme:light dark; font:15px/1.6 system-ui,sans-serif; --ink:#142939; --muted:#526777; --accent:#006d60; --edge:#dce5ea; --hover:#f0faf8 }
+@media(prefers-color-scheme:dark) {
+  :root { --ink:#e0ebf2; --muted:#a6b8c8; --accent:#67e3ca; --edge:#314456; --hover:#1d303c; background:#101922 }
+}
+body { margin:0; color:var(--ink); font-variant-numeric:tabular-nums }
+main { margin:4vh auto; max-width:1060px; padding:0 clamp(12px,4vw,48px) }
+small { color:var(--accent); font-weight:650 }
+h1 { font-size:clamp(21px,4vw,32px); margin:8px 0 24px; overflow-wrap:anywhere }
+table { border-collapse:collapse }
+th,td { padding:10px 8px; border-bottom:1px solid var(--edge) }
+th { color:var(--muted); font-size:13px }
+td:first-child { overflow-wrap:anywhere }
+tr:hover { background:var(--hover) }
+a { color:var(--accent); text-decoration:none }
+a:hover,a:focus { text-decoration:underline }
+@media(max-width:560px) { th:last-child,td:nth-child(3) { display:none } }

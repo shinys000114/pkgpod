@@ -175,27 +175,36 @@ impl Repository for Database {
     }
     fn save_profile(&self, input: &ProfileInput) -> Result<RepositoryProfile> {
         self.write(|db| {
-            access::require_admin(db,&self.actor)?;
-            let name=&input.name;
+            access::require_admin(db, &self.actor)?;
+            let name = &input.name;
             if !pkgpod_model::valid_repo(name) || !pkgpod_model::REPOSITORY_FORMATS.contains(&input.format.as_str()) {
                 return Err(Error::Invalid("Invalid repository name or format".into()));
             }
-            if let Some(revision)=input.expected_revision {
-                let current=profiles(db,Some(name))?.pop().ok_or(Error::NotFound)?;
-                if current.revision!=revision {
-                    return Err(Error::Conflict(current.revision));
+            let current = || profiles(db, Some(name))?.pop().ok_or(Error::NotFound);
+            if let Some(revision) = input.expected_revision {
+                let profile = current()?;
+                if profile.revision != revision {
+                    return Err(Error::Conflict(profile.revision));
                 }
-                if matches!(current.mode.as_str(),"mirror"|"proxy") && input.format!=current.format {
-                    return Err(Error::Invalid("Source format is fixed".into()));
+                if matches!(profile.mode.as_str(), "mirror" | "proxy" | "group") && input.format != profile.format {
+                    return Err(Error::Invalid("Change this format through its source or group".into()));
                 }
-            } else if db.execute("INSERT INTO repositories(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",[name]).map_err(storage)?==0 {
-                return Err(Error::Exists);
+            } else {
+                let created = db.execute(
+                    "INSERT INTO repositories(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                    [name],
+                ).map_err(storage)?;
+                if created == 0 {
+                    return Err(Error::Exists);
+                }
             }
-            db.execute("INSERT INTO repository_profiles(repo,format,browse,revision)
-                SELECT id,?2,?3,1 FROM repositories WHERE name=?1
-                ON CONFLICT(repo) DO UPDATE SET format=excluded.format,browse=excluded.browse,revision=revision+1",
-                params![name,input.format,input.browse]).map_err(storage)?;
-            profiles(db,Some(name))?.pop().ok_or(Error::NotFound)
+            db.execute(
+                "INSERT INTO repository_profiles(repo,format,browse,revision)
+                 SELECT id,?2,?3,1 FROM repositories WHERE name=?1
+                 ON CONFLICT(repo) DO UPDATE SET format=excluded.format,browse=excluded.browse,revision=revision+1",
+                params![name, input.format, input.browse],
+            ).map_err(storage)?;
+            current()
         })
     }
 

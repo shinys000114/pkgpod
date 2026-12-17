@@ -318,3 +318,20 @@ details.box[open] small { margin-block:8px }
   body:not(.compact) { font-size:15px }
   body:not(.compact) td { padding-block:13px }
 }
+
+.format-tiles { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:6px; margin:8px 0 12px }
+.format-tiles button { flex-direction:column; gap:4px; padding:9px 4px }
+.format-tiles [aria-pressed=true] { color:var(--accent); background:var(--tint); border-color:var(--accent) }
+dialog:has(.new-repo) { width:min(640px,calc(100% - 28px)) }
+.new-repo .format-step .field { grid-template-columns:auto minmax(0,1fr); align-items:center; gap:14px }
+.new-repo .dialog-actions { position:sticky; bottom:0; background:var(--paper); padding-block:12px }
+.more-tabs summary small { display:inline; margin-left:12px; font-weight:400 }
+.more-tabs[open] summary small { display:none }
+button.path-parent { font-size:12px; font-weight:400; color:var(--muted); min-height:0; padding:0; max-width:100%; white-space:normal }
+.directory-path { margin:12px 0 }
+@media(max-width:600px) {
+  .more-tabs summary small { display:none }
+  .format-tiles { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .format-tiles button { flex-direction:row; padding:6px 2px }
+  .new-repo .format-step .field { grid-template-columns:1fr; gap:4px }
+}
