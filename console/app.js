@@ -186,17 +186,24 @@ function createRepo() {
     'aria-describedby':'repo-hint repo-error',autofocus:true});
   const error = el('div',{id:'repo-error',role:'alert',class:'error'});
   const submit = el('button',{class:'primary'},tr("Create"));
-  const form = el('form',{class:'stack'},field(tr("Repository name"),name),
+  const choice = creationFields(name,submit);
+  const form = el('form',{class:'stack new-repo'},choice.panel,field(tr("Repository name"),name),
     el('small',{id:'repo-hint'},tr("Start with a letter or digit. Use up to 64 ASCII letters, digits, dots, underscores and hyphens.")),
     el('a',{class:'text',href:templatesUrl,click:() => dialog.close()},tr("Create from template")),error,actions(submit));
-  modal(tr("Create a Files repository"),form);
+  modal(tr("Create repository"),form);
   name.oninput = () => { error.textContent = ''; name.removeAttribute('aria-invalid'); };
   form.onsubmit = async event => {
     event.preventDefault();
     busy(true);
     try {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name.value)) throw new Error(tr("Check the name. Try release-files."));
-      const repo = await api('/repos',{name:name.value});
+      const {mode,format} = choice.read();
+      if (mode !== 'hosted') {
+        dialog.close();
+        location.hash = accountUrl(mode === 'group' ? 'groups' : 'sources')+'/new/'+[mode,format,name.value].join('/');
+        return;
+      }
+      const repo = await api('/repository-profiles',{name:name.value,format,browse:false,expected_revision:null});
       dialog.close();
       location.hash = route(repo.name);
       notice(repo.name+tr(" Repository created."));
@@ -232,7 +239,7 @@ function home(repos,session,sources) {
   }
   if (!repos.length) {
     main.replaceChildren(title(tr("All repositories")),empty('box',tr("Create your first repository"),
-      tr("Publish files together in a Files repository, compare versions and restore earlier content."),add));
+      localized('Upload your own packages, mirror an upstream or combine repositories into a group.','직접 패키지를 올리거나 외부 저장소를 동기화하고 여러 저장소를 그룹으로 묶으세요.'),div('row wrap',add,link(accountPages.guide,accountUrl('guide'),'btn'))));
     return;
   }
   const result = div('');
@@ -260,11 +267,11 @@ function home(repos,session,sources) {
     if (!filtered.length) return result.replaceChildren(noMatches());
     const grid = localStorage.getItem('layout') === 'cards';
     const body = grid ? div('cards') : el('tbody',{});
-    for (const {name,head,group} of filtered) {
+    for (const {name,head,group,profile} of filtered) {
       const source = sources.get(name);
-      const kind = group ? 'Group' : source ? sourceModes[source.mode] : session.admin ? 'Hosted' : tr("Repository");
+      const kind = group ? 'Group' : source ? sourceModes[source.mode] : profile?.mode === 'fork' ? tr("Fork") : session.admin ? 'Hosted' : tr("Repository");
       const url = route(name);
-      const label = el('a',{class:'row',href:url,'data-entry':''},div('type',group ? 'Group' : source ? formats[source.config.format] : 'Files'),div('name',name));
+      const label = el('a',{class:'row',href:url,'data-entry':''},profile && div('type',formats[profile.published || profile.format]),div('flex',div('name',name),profile && small(publicStatus(profile))));
       const version = mono('v'+head);
       const controls = div('row end',podNavigation.star(name,redraw),copy(name+tr(" Copy console URL"),new URL(url,location).href),
         link(tr("Open"),url,'btn'));
@@ -1075,7 +1082,12 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   const pinned = (page === 'files' || page === 'oci') && a != null;
   const version = pinned ? Number(a) : head;
   const pages = {files:localized("Files","파일")};
+  const profile = repo.profile;
   if (!source && ociComponent(name)) pages.oci = 'OCI';
+  if (profile && !rights.paths) {
+    pages.overview = localized('Overview','개요');
+    if (profile.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
+  }
   pages.versions = tr("Version history");
   pages.diff = tr("Compare");
   if (settings && !source && !repo.group && head > 0) pages.refs = tr("Branches and labels");
@@ -1092,17 +1104,29 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (rights.paths) for (const key of Object.keys(pages)) {
     if (!['files','diff'].includes(key)) delete pages[key];
   }
-  for (const [key,label] of Object.entries(pages)) {
+  const extra = el('details',{class:'more-tabs'},el('summary',{},localized('More actions','추가 작업')),div('row wrap'));
+  const primary = ['overview','files','published','versions','distribution','sync','jobs','settings'];
+  if (profile?.format === 'oci' || page === 'oci') primary.splice(2,0,'oci');
+  for (const key of [...primary,...Object.keys(pages).filter(k => !primary.includes(k))]) {
+    if (!Object.hasOwn(pages,key)) continue;
+    const label = pages[key];
     const href = key === 'files' ? (pinned ? snapshotUrl(name,version) : route(name)) :
       key === 'oci' ? ociRoute(name,pinned ? version : null) : route(name,'/'+key);
-    tabs.append(el('a',{href,'aria-current':key === page ? 'page' : null},label));
+    const dest = el('a',{href,'aria-current':key === page ? 'page' : null},label);
+    if (primary.includes(key)) tabs.append(dest);
+    else {
+      extra.lastChild.append(dest);
+      if (key === page) extra.open = true;
+    }
   }
   const fork = session.admin && !access.approval_required && version > 0 &&
     btn(tr("Fork"),() => forkRepo(repo,version,source?.mode === 'proxy' && (source.files_mode || source.config.format)));
-  const format = page === 'oci' ? 'OCI' : 'Files';
+  const format = profile ? formats[profile.format] : page === 'oci' ? 'OCI' : tr("Repository");
   const kind = source ? formats[source.config.format]+' · '+sourceModes[source.mode]+tr(" · Read only") :
-    session.admin ? format+' · Hosted' : format;
-  main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),kind),tabs,section);
+    session.admin ? format+(profile?.mode === 'fork' ? ' · Fork' : ' · Hosted') : format;
+  main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),profile ? kind+'   /   '+publicStatus(profile) : kind),tabs,extra.lastChild.children.length > 0 ? extra : document.createDocumentFragment(),section);
+  if (page === 'overview' && pages.overview) return overview(repo,section,source);
+  if (page === 'published' && pages.published) return publishedView(repo,section,a);
   if (rights.paths) tabs.before(el('details',{class:'box',open:rights.paths.length <= 3},
     el('summary',{},tr("Files path permissions · ")+rights.paths.length+localized("","건")),small(grantNotice),
     rights.paths.map(g => grantSummary(name,g))));
@@ -1110,13 +1134,16 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (page === 'refs' && pages.refs) return referencesView(name,access,settings,section);
   if (page === 'merge' && pages.merge) return mergeView(repo,candidates,section);
   if (page === 'sync' && source) return syncView(name,section);
-  if (page === 'files') return filesView(name,head,a,section,access,settings);
+  if (page === 'files') {
+    if (!head && profile && !source) section.before(startHint(repo));
+    return filesView(name,head,a,section,access,settings);
+  }
   if (page === 'versions') return versionsView(name,head,section,access);
   if (page === 'diff') return diffView(name,head,Number(a ?? Math.max(head-1,0)),Number(b ?? head),section,access);
   if (page === 'plans' && pages.plans) return plansView(name,head,decodeURIComponent(a || ''),section,access,session);
   if (page === 'requests' && pages.requests) return requestsView(name,section,a);
   if (page === 'shares' && pages.shares) return sharesView(name,section,access);
-  if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived);
+  if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived,profile);
   if (page === 'github' && pages.github) return githubView(repo,section);
   if (page === 'settings' && settings) return settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
   if (page === 'access') return accessView(name,rights,session,section,source);
@@ -1145,15 +1172,15 @@ async function navigate() {
     showSession(session);
     // The upstream settings endpoint is admin-only. Non-admin views rely on
     // the effective access flags for all operations.
-    const [repos,sources] = await Promise.all([api('/repos'),
+    const [repos,profiles,sources] = await Promise.all([api('/repos'),
+      session.admin && name !== '@' ? api('/repository-profiles') : [],
       session.admin && name !== '@' ? api('/sources') : []]);
     if (current !== generation) return;
     if (podNavigation.refresh(session,repos,name)) return;
     $('#count').textContent = repos.length;
     $('#home').setAttribute('aria-current',name ? 'false' : 'page');
-    $('#shortcuts').replaceChildren(...repos.map(r => el('a',{
-      href:route(r.name),'aria-current':r.name === name ? 'page' : null,title:r.name
-    },icon(r.group ? 'box' : 'file'),div('flex',r.name))));
+    const byName = new Map(profiles.map(p => [p.name,p]));
+    for (const r of repos) r.profile = byName.get(r.name);
     const repo = repos.find(r => r.name === name);
     if (repo?.group && session.admin) {
       await groupView(repo,parts,repos);

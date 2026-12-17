@@ -34,6 +34,7 @@ const registries = {
   }
 };
 const registryInfo = Object.assign({},...Object.values(registries));
+const registryProxies = ['pypi','npm','cargo','go','maven','pub','nuget','gems','terraform','conan','swift','composer','galaxy'];
 const formats = {oci:"OCI",...sharedFormats,...Object.fromEntries(Object.entries(registryInfo).map(([id,[label]]) => [id,label]))};
 const publicBase = c => c.format === 'oci' ? c.host+'/'+c.prefix+'/' : location.protocol+'//'+c.host+'/'+(c.prefix ? c.prefix+'/' : '');
 const needsKey = format => format === 'deb' || format === 'rpm';
@@ -471,12 +472,11 @@ async function distributionGuide(guide,head,groupFiles,source=false,liveProxy=nu
 
 // All publication flows share host, path, format and public key addresses.
 // Groups and upstreams supply their own controls and confirmation steps.
-function distributionForm(repo,head,config,keys,custom) {
+function distributionForm(repo,head,config,keys,custom,initial) {
   const upstream = custom?.upstream;
   const group = custom && !upstream;
   const version = el('input',{type:'number',min:1,max:head,value:head,required:true});
   const format = formatPicker(!upstream);
-  const registryProxies = ['pypi','npm','cargo','go','maven','pub','nuget','gems','terraform','conan','swift','composer','galaxy'];
   if (upstream) {
     format.append(option('apk',formats.apk),option('arch',formats.arch));
     format.append(option('helm',formats.helm),option('cran',formats.cran));
@@ -484,7 +484,7 @@ function distributionForm(repo,head,config,keys,custom) {
     for (const kind of registryProxies) format.append(option(kind,formats[kind]+tr(" · Proxy only")));
   }
   if (custom) format.append(option('oci','OCI'));
-  format.value = config?.format || 'files';
+  format.value = config?.format || custom?.initial || initial || 'files';
   const host = el('input',{required:true,value:config?.host || distributionLocation.host,placeholder:'repo.example.test'});
   const prefix = el('input',{value:config?.prefix ?? repo,placeholder:tr("Leave blank for host root")});
   const suite = el('input',{value:config?.suite || 'stable'});
@@ -758,7 +758,7 @@ function moveAddress(repo,current) {
   }
 }
 
-async function distributionView(repo,head,access,container,source,archived) {
+async function distributionView(repo,head,access,container,source,archived,profile) {
   const guide = await api(endpoint(repo)+'/install').catch(err => {
     if (err.status !== 404) throw err;
     return null;
@@ -785,7 +785,8 @@ async function distributionView(repo,head,access,container,source,archived) {
         small(tr("Check additional URLs, change the preferred URL or retire an old one.")),
         addressRow(tr("Publishing origin"),publicBase(original))));
     }
-    stack.append(distributionForm(repo,head,original || undefined,await api('/keys')));
+    if (profile?.format === 'oci' && !original) stack.append(link(localized("Open OCI instructions","OCI 사용 안내"),ociRoute(repo),'btn'));
+    else stack.append(distributionForm(repo,head,original || undefined,await api('/keys'),null,profile?.format));
   }
   stack.append(div('row wrap',link(tr("Manage signing keys"),accountUrl('keys'),'btn'),link(tr("All public distributions"),accountUrl('distributions'),'btn')));
   container.replaceChildren(stack);

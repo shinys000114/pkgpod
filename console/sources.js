@@ -43,10 +43,11 @@ async function sourcesView() {
       tr("Mirrors store all selected files. Proxies store requested files."))];
 }
 
-function sourceEditor(repos,{presets}) {
+function sourceEditor(repos,{presets},start) {
   const name = el('input',{required:true,maxlength:64,placeholder:'upstream-stable'});
   const url = el('input',{type:'url',required:true,placeholder:'https://example.org/archive/'});
   const mode = select(tr("Sync mode"),Object.entries(sourceModes));
+  if (start) { name.value = start.name; mode.value = start.mode; }
   const files = select(tr("Import files"),[]);
   const filesField = field(tr("Import files"),files);
   function updateFiles(format) {
@@ -207,7 +208,7 @@ function sourceEditor(repos,{presets}) {
     });
   }
   return [title(tr("Upstream connection"),link(tr("Connections"),sourcesUrl,'btn'),tr("Each sync also updates the public version.")),
-    distributionForm('',0,null,[],{controls,bind,review,upstream:{label,armor,fields,mode,filesField,updateFiles,packages,packageFields,condaArch,condaFields,apkArch,apkFields,pacmanDB,pacmanFields,images,ociFields}})];
+    distributionForm(start?.name || '',0,null,[],{initial:start?.format,controls,bind,review,upstream:{label,armor,fields,mode,filesField,updateFiles,packages,packageFields,condaArch,condaFields,apkArch,apkFields,pacmanDB,pacmanFields,images,ociFields}})];
 }
 
 async function syncView(name,container) {

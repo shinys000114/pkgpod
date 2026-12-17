@@ -8,7 +8,7 @@ function oidcConfig() {
     .then(res => res.ok ? res.json() : null).catch(() => null);
 }
 
-const accountPages = {search:tr("Search all"),releases:tr("Releases"),operations:tr("Operations"),projects:tr("Projects"),github:'GitHub App',users:tr("Users"),teams:tr("Teams"),services:tr("Service accounts"),groups:tr("Repository groups"),templates:tr("Repository templates"),trash:tr("Trash"),sources:tr("Mirrors and proxies"),keys:tr("Signing keys"),distributions:tr("Public distribution"),tokens:tr("My tokens"),passkeys:tr("My passkeys")};
+const accountPages = {server:localized("Server settings","서버 설정"),guide:localized("Getting started","시작 안내"),search:tr("Search all"),releases:tr("Releases"),operations:tr("Operations"),projects:tr("Projects"),github:'GitHub App',users:tr("Users"),teams:tr("Teams"),services:tr("Service accounts"),groups:tr("Repository groups"),templates:tr("Repository templates"),trash:tr("Trash"),sources:tr("Mirrors and proxies"),keys:tr("Signing keys"),distributions:tr("Public distribution"),tokens:tr("My tokens"),passkeys:tr("My passkeys")};
 const roleNames = {
   reader:tr("Read"), publisher:tr("Publish"), maintainer:tr("Publish and delete"),
   release_manager:tr("Rollback"), approver:tr("Approve"), repository_admin:tr("Repository admin"),
@@ -26,8 +26,8 @@ function select(label,choices) {
 
 function visiblePages(session) {
   if (!session) return [];
-  if (session.dev) return ['search','releases','operations','projects','github','groups','templates','trash','sources','keys','distributions'];
-  const pages = session.admin ? Object.keys(accountPages) : ['search','tokens','passkeys'];
+  if (session.dev) return ['server','guide','search','releases','operations','projects','github','groups','templates','trash','sources','keys','distributions'];
+  const pages = session.admin ? Object.keys(accountPages) : ['search','guide','tokens','passkeys'];
   return pages.filter(page => page !== 'passkeys' || session.passkeys);
 }
 function showSession(session) {
@@ -35,7 +35,7 @@ function showSession(session) {
   const account = $('#account');
   const admin = $('#management');
   const pages = visiblePages(session);
-  const links = () => pages.map(key => link(accountPages[key],accountUrl(key),''));
+  const destination = key => link(accountPages[key],accountUrl(key),'');
   document.body.classList.toggle('signed-out',!session);
   $('#add').hidden = !session?.admin;
   account.hidden = !session;
@@ -45,10 +45,21 @@ function showSession(session) {
     account.replaceChildren();
     account.removeAttribute('title');
   }
-  admin.replaceChildren(...links());
+  admin.replaceChildren();
+  const sections = [
+    ['', ['search','guide','server']],
+    [localized('Repositories','저장소 관리'),['sources','groups','templates','trash']],
+    [localized('Delivery','배포'),['distributions','keys','releases','projects','github']],
+    [localized('Administration','운영 및 권한'),['operations','users','teams','services']]
+  ];
+  for (const [label,keys] of sections) {
+    const items = keys.filter(k => pages.includes(k)).map(destination);
+    if (!items.length) continue;
+    if (label) admin.append(div('section',label));
+    admin.append(...items);
+  }
   $('footer').textContent = session?.dev ? tr("pkgpod · Local development · Authentication disabled") : 'pkgpod';
   if (!session) {
-    $('#shortcuts').replaceChildren();
     $('#count').textContent = '';
     $('#toast').replaceChildren();
     return;
@@ -68,14 +79,14 @@ function showSession(session) {
       } catch (err) { error.textContent = explain(err); }
       finally { busy(false); }
     });
-    const shortcuts = links();
+    const shortcuts = pages.filter(key => session.dev ? ['server','guide'].includes(key) : ['tokens','passkeys'].includes(key)).map(destination);
     shortcuts.forEach(a => { a.className = 'btn'; a.onclick = () => dialog.close(); });
     if (session.dev) modal(tr("Management"),div('stack',...shortcuts));
     else {
       const roles = div('row wrap',who(session.name));
       const external = div('stack');
       external.hidden = true;
-      modal(tr("My account"),div('stack',roles,external,...shortcuts,error,logout));
+      modal(tr("My account"),div('stack personal',roles,external,...shortcuts,error,logout));
       oidcConfig().then(async config => {
         if (!config?.issuer || !external.isConnected) return;
         const [account] = await api('/auth/oidc/account');
@@ -278,7 +289,7 @@ function usersView(people,session) {
         btn(u.enabled ? tr("Deactivate") : tr("Activate"),() => changeUser(u,people),u.enabled ? 'danger' : ''));
   });
   return [title(tr("Users"),btn(tr("Create user"),addUser,'primary','plus')),
-    div('box stack',el('h3',{},tr("Offboarding and return")),
+    el('details',{class:'box'},el('summary',{},tr("Offboarding and return")),
       small(tr("Transfer duties and deactivate the account. Team memberships and direct roles remain.")),
       small(tr("External links and synced teams remain. To disconnect, review and apply unlinking in Teams before reactivation. Other links and manual memberships stay intact.")),
       small(tr("Remaining rights and memberships return on reactivation. Revoke direct roles in repository permissions.")),
@@ -367,8 +378,10 @@ async function accountView(key,session,repos,current,action) {
   }
   document.title = accountPages[key]+' · pkgpod';
   $('#location').textContent = accountPages[key];
-  $('#management a[href="'+accountUrl(key)+'"]').setAttribute('aria-current','page');
+  $('#management a[href="'+accountUrl(key)+'"]')?.setAttribute('aria-current','page');
   let page;
+  if (key === 'server') page = [title(accountPages.server),await startupView()];
+  if (key === 'guide') page = gettingStarted(session);
   if (key === 'search') page = globalSearch(repos);
   if (key === 'github') page = await githubAppsView(repos);
   if (key === 'projects') page = await projectsView();
@@ -380,8 +393,8 @@ async function accountView(key,session,repos,current,action) {
     people.links = links;
     page = key === 'users' ? usersView(people,session) : teamsView({...people,manual:await api('/teams')});
   }
-  if (key === 'groups') page = action === 'new' ? await groupEditor(repos) : await groupsView();
-  if (key === 'sources') page = action === 'new' ? sourceEditor(repos,await api('/project-catalog')) : await sourcesView();
+  if (key === 'groups') page = action === 'new' ? await groupEditor(repos,null,creationChoice()) : await groupsView();
+  if (key === 'sources') page = action === 'new' ? sourceEditor(repos,await api('/project-catalog'),creationChoice()) : await sourcesView();
   if (key === 'templates') page = await templatesView();
   if (key === 'trash') page = await trashView();
   if (key === 'keys') page = await keysView();

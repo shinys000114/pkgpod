@@ -21,6 +21,10 @@ async fn index(State(app): State<App>) -> Html<String> {
 
 // Literal include paths keep the build inventory auditable.
 const SCRIPTS: &[(&str, &str)] = &[
+    (
+        "/workflows.js",
+        include_str!("../../../console/workflows.js"),
+    ),
     ("/language.js", include_str!("../../../console/language.js")),
     ("/korean.js", include_str!("../../../console/korean.js")),
     ("/app.js", include_str!("../../../console/app.js")),

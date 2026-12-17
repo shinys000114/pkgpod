@@ -71,7 +71,7 @@ nav a { padding:10px; border-radius:7px; font-size:13px; margin-bottom:2px }
 nav a:hover,aside button:hover { color:white; background:#1e3347 }
 nav [aria-current=page] { background:#20484c; color:#98efdc; font-weight:600 }
 #count { margin-left:auto }
-#shortcuts { display:grid; grid-template-columns:minmax(0,1fr) }
+
 aside button { color:#f1f6f9; border-top:1px solid #2b4053; min-height:44px }
 .workspace { margin-left:220px }
 header { min-height:68px; background:var(--paper); border-bottom:1px solid var(--border); padding:0 clamp(16px,3vw,44px); gap:8px }
@@ -277,4 +277,44 @@ progress { height:14px; max-width:100%; accent-color:var(--btn) }
   header { padding-inline:10px }
   :lang(en) .tabs:has(a:nth-child(8)) { display:flex; gap:0 12px }
   :lang(en) .tabs a { overflow-wrap:anywhere }
+}
+/* Shared workspace navigation and repository tasks. */
+.host { margin:0 0 12px; padding:10px 12px }
+aside .section { margin:18px 10px 6px; color:#96b3c6 }
+aside nav a { padding:8px 10px; font-size:14px; line-height:1.4 }
+#management a[href="#/@/server"] { font-weight:600; color:#92e4d6 }
+#management a[href="#/@/server"]::before { content:"⚙"; font-size:17px }
+#add { background:var(--btn); border-radius:8px }
+#add:hover { background:#00594d }
+main,footer { width:min(100%,1840px) }
+.type { width:auto; padding:0 9px; max-width:128px; height:auto; min-height:30px }
+.heading .muted { margin-top:4px }
+.tabs { margin-bottom:16px; column-gap:clamp(10px,1.6vw,28px) }
+.tabs a { padding-inline:3px }
+.more-tabs { margin:-4px 0 18px; color:var(--muted); font-size:13px }
+.more-tabs summary { width:fit-content; cursor:pointer; font-weight:600 }
+.more-tabs .row { padding-top:10px; gap:6px }
+.more-tabs a { padding:6px 12px; background:var(--paper); border-radius:7px; border:1px solid var(--border) }
+.more-tabs a:hover,.more-tabs [aria-current] { color:var(--accent); background:var(--tint) }
+.starter { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:18px }
+.starter .flex { min-width:min(250px,100%) }
+.new-repo .box { border-left:3px solid var(--accent); line-height:1.65 }
+.new-repo .box small { margin:4px 0 }
+.new-repo select { font-size:14px }
+dialog:has(.personal) { width:min(360px,calc(100% - 28px)); margin:58px 14px auto auto; border-radius:12px; padding:18px }
+.personal { gap:8px }
+.personal .btn { justify-content:start; border-color:transparent }
+.personal button { color:var(--red) }
+details.box summary { font-weight:600; cursor:pointer }
+details.box[open] small { margin-block:8px }
+@media(max-width:600px) {
+  .tabs { column-gap:14px }
+  .new-repo,.new-repo>.stack { gap:10px }
+  .new-repo select { max-width:100% }
+  .table .name+small { font-size:11px }
+  .more-tabs a { padding:8px }
+}
+@media(min-width:1600px) {
+  body:not(.compact) { font-size:15px }
+  body:not(.compact) td { padding-block:13px }
 }

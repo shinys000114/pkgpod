@@ -458,19 +458,41 @@ async function startupView() {
   const report = await api('/startup');
   const labels = {cli:tr("Command line"),file:tr("File"),environment:localized("Environment","환경 변수"),default:tr("Default"),unset:tr("Unspecified"),invalid:tr("Error")};
   const text = value => value === null ? tr("Unspecified") : value === '[file]' ? tr("File reference") : value;
-  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),
-    small(tr("Estimates use saved settings with the current command line and environment. Check paths and ports on the host.")),
-    div('card',opsStat(tr("Config file"),report.config),opsStat(tr("Path source"),labels[report.config_source]),
-      opsStat(tr("Admin listener"),report.management),opsStat(tr("Distribution listener"),report.distribution || tr("Same as admin"))),
-    report.error && div('card',badge(tr("Check configuration"),'delete'),report.error),
-    div('cards',report.settings.map(row=>div('card',
+  const rows = div('cards');
+  const count = el('small',{role:'status'});
+  const pending = el('input',{type:'checkbox'});
+  const filter = search(localized('Find a setting or environment variable','설정 이름 또는 환경 변수 검색'),render);
+  pending.onchange = () => render(filter.querySelector('input').value.toLowerCase());
+  function render(term) {
+    const aliases = [['storage|data|cache|volume','저장장치 디스크 경로 캐시 데이터'],
+      ['tls|cert|key','보안 인증서 키'],['port|listen|host|bind|origin','도메인 주소 포트'],
+      ['oidc|auth|passkey','로그인 인증'],['proxy|mirror|upstream','미러 프록시 원본'],
+      ['upload|limit|bytes','용량 업로드 한도'],['backup','백업 복원']];
+    const found = report.settings.filter(row => {
+      const tags = aliases.filter(([pattern]) => new RegExp(pattern).test(row.name)).map(([,words]) => words);
+      return (!pending.checked || row.changed) && [row.name,row.environment,labels[row.source],...tags].join(' ').toLowerCase().includes(term.trim());
+    });
+    count.textContent = found.length+' / '+report.settings.length;
+    rows.replaceChildren(...found.map(row => div('card',
       opsHeading(row.name,badge(labels[row.source])),
       row.changed && badge(tr("Pending change"),'edit'),
       opsStat(tr("Saved value"),report.error ? tr("Unknown") : text(row.saved)),
       opsStat(tr("Running · ")+labels[row.active_source],text(row.active)),
       opsStat(tr("After restart"),report.error ? tr("Unknown") : text(row.next)),
       small(tr("Environment variable ")+row.environment),
-      row.overridden.length > 0 && small(tr("Overridden values ")+row.overridden.join(', '))))));
+      row.overridden.length > 0 && small(tr("Overridden values ")+row.overridden.join(', ')))));
+    if (!found.length) rows.append(small(localized('No settings match. Clear the filter or include unchanged values.','일치하는 설정이 없습니다. 검색어 또는 변경 필터를 지우세요.')));
+  }
+  render('');
+  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),
+    small(tr("Estimates use saved settings with the current command line and environment. Check paths and ports on the host.")),
+    div('card',opsStat(tr("Config file"),report.config),opsStat(tr("Path source"),labels[report.config_source]),
+      opsStat(tr("Admin listener"),report.management),opsStat(tr("Distribution listener"),report.distribution || tr("Same as admin"))),
+    report.error && div('card',badge(tr("Check configuration"),'delete'),report.error),
+    div('box stack',localized('Read only. Edit the configuration file or service on the host. CLI flags override environment variables, then file settings. Check the result before restarting.','읽기 전용입니다. 호스트에서 설정 파일이나 서비스 실행 옵션을 수정하세요. 명령행, 환경 변수, 설정 파일 순으로 우선합니다. 재시작 전에 검사하세요.'),
+      mono('pkgpod config check --host'),mono('pkgpod settings list --changed'),
+      div('row wrap',link(tr("Operations"),opsUrl('overview')),link(tr("Signing keys"),accountUrl('keys')),link(tr("Public distribution"),accountUrl('distributions')))),
+    div('row wrap spread',filter,check(tr("Pending change"),pending),count),rows);
 }
 
 async function operationsView(session,tab) {

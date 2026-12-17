@@ -278,7 +278,7 @@ def exercise(page, url):
     link("파일").click()
 
     # Copyable GitHub setup is local to the selected repository and version.
-    link("CI/CD 연결").click()
+    secondary(page, "CI/CD 연결")
     main.get_by_label("Action 커밋 SHA").fill("a" * 40)
     button("YAML 미리보기").click()
     preview = main.get_by_label("생성한 YAML")
@@ -483,7 +483,7 @@ def oci_workflow(page, url):
     main = page.locator("main")
     dialog = page.get_by_role("dialog")
     page.goto(url + "/#/images")
-    main.get_by_role("link", name="OCI", exact=True).click()
+    secondary(page, "OCI")
     expect(main).to_contain_text("demo/app")
     expect(main).to_contain_text("매니페스트 2개 · 태그 1개")
     expect(main).to_contain_text("태그 없음")
@@ -510,7 +510,7 @@ def oci_workflow(page, url):
     focus_return(stable.get_by_role("button", name="받기", exact=True))
     main.get_by_role("link", name="파일", exact=True).click()
     expect(main).to_contain_text("고정 v" + str(old))
-    main.get_by_role("link", name="OCI", exact=True).click()
+    secondary(page, "OCI")
     expect(stable).to_contain_text(previous)
     main.get_by_role("link", name="현재 버전", exact=True).click()
     expect(main).to_contain_text("OCI · v" + str(head))
@@ -655,6 +655,20 @@ def path_grant_workflow(page, url):
     assert save()["grants"] == []
 
 
+def destination(page, label):
+    page.locator("#palette").click()
+    dialog = page.get_by_role("dialog")
+    dialog.get_by_label("빠른 이동 검색").fill(label)
+    dialog.get_by_role("link").first.click()
+
+
+def secondary(page, label):
+    panel = page.locator("main .more-tabs")
+    if not panel.get_attribute("open") == "":
+        panel.locator("summary").click()
+    panel.get_by_role("link", name=label, exact=True).click()
+
+
 def identity(page, url, password, signing=False, upstream=None):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -676,8 +690,11 @@ def identity(page, url, password, signing=False, upstream=None):
         expect(page.locator("#account")).to_have_text(name)
 
     def account(label):
-        button("내 계정", page).click()
-        link(label, dialog).click()
+        if label == "내 토큰":
+            button("내 계정", page).click()
+            link(label, dialog).click()
+        else:
+            destination(page, label)
 
     def logout():
         button("내 계정", page).click()
@@ -732,7 +749,7 @@ def identity(page, url, password, signing=False, upstream=None):
         expect(main).to_contain_text("현재 v" + str(i))
 
     share_workflow(page, url)
-    link("파일 요청").click()
+    secondary(page, "파일 요청")
     create = button("파일 요청 만들기")
     open_checked(create)
     dialog.get_by_label("요청 이름").fill("weekly files")
@@ -814,7 +831,7 @@ def identity(page, url, password, signing=False, upstream=None):
     link("설치 안내").click()
     expect(main).to_contain_text("원본 v1")
 
-    link("권한").click()
+    secondary(page, "권한")
     path_grant_workflow(page, url)
     open_checked(button("역할 부여"))
     dialog.get_by_label("대상").select_option(label="팀 · reviewers")
@@ -837,8 +854,8 @@ def identity(page, url, password, signing=False, upstream=None):
     expect(dialog).to_contain_text("승인 · approver")
     button("활성화", dialog).click()
     expect(button("비활성화")).to_be_visible()
-    page.locator("#shortcuts").get_by_role("link", name="artifacts").click()
-    link("권한").click()
+    destination(page, "artifacts")
+    secondary(page, "권한")
     open_checked(button("롤백 정책"))
     dialog.get_by_role("checkbox").check()
     button("정책 저장", dialog).click()
@@ -879,7 +896,8 @@ def identity(page, url, password, signing=False, upstream=None):
     expect(dialog).to_contain_text("현재 요청 · 일반 사용자")
     expect(link("릴리스", dialog)).to_have_count(0)
     expect(link("저장소 템플릿", dialog)).to_have_count(0)
-    link("통합 검색", dialog).click()
+    page.keyboard.press("Escape")
+    destination(page, "통합 검색")
     main.get_by_label("검색어").fill("sample.bin")
     button("검색").click()
     expect(main).to_contain_text("검색 결과 1건")
@@ -901,7 +919,7 @@ def identity(page, url, password, signing=False, upstream=None):
     login("admin", password)
     button("계획 적용").click()
     expect(main).to_contain_text("게시된 v3")
-    link("권한").click()
+    secondary(page, "권한")
     open_checked(button("해제"))
     button("해제", dialog).click()
     expect(main).to_contain_text("부여한 역할이 없습니다")
@@ -1286,8 +1304,7 @@ def standards_workflow(page, url):
         return scope.get_by_role("button", name=name, exact=True)
 
     def templates():
-        button("내 계정", page).click()
-        dialog.get_by_role("link", name="저장소 템플릿", exact=True).click()
+        destination(page, "저장소 템플릿")
 
     def tab(name):
         main.get_by_role("link", name=name, exact=True).click()
@@ -1403,8 +1420,7 @@ def release_workflow(page, url):
     dialog = page.get_by_role("dialog")
 
     def account(label):
-        page.get_by_role("button", name="내 계정", exact=True).click()
-        dialog.get_by_role("link", name=label, exact=True).click()
+        destination(page, label)
 
     def button(label, scope=main):
         return scope.get_by_role("button", name=label, exact=True)
@@ -1508,7 +1524,7 @@ def merge_workflow(page, url):
 
     page.locator("header .home").click()
     main.locator('[data-entry][href="#/stable"]').click()
-    main.get_by_role("link", name="포크 병합").click()
+    secondary(page, "포크 병합")
     main.get_by_label("포크 저장소").select_option("feature")
     version = main.get_by_label("포크 버전")
     expect(version).to_have_value("3")
@@ -1544,7 +1560,7 @@ def merge_workflow(page, url):
         downloaded = page.request.get(api + f"/repos/{repo}/download?path={path}&version=3")
         assert downloaded.ok and downloaded.body() == data
     # Comparing the next fork version uses the previous merge point.
-    main.get_by_role("link", name="포크 병합").click()
+    secondary(page, "포크 병합")
     main.get_by_label("포크 저장소").select_option("feature")
     button("병합 미리보기").click()
     expect(main).to_contain_text("원본 변경 1건")
@@ -1604,7 +1620,7 @@ def references_workflow(page, url):
         expect(row("브랜치 " + branch)).to_contain_text("v" + str(version))
 
     page.goto(url + "#/" + repo)
-    main.get_by_role("link", name="브랜치·라벨").click()
+    secondary(page, "브랜치·라벨")
     expect(row("브랜치 main")).to_contain_text("기본")
     create("candidate", "branch", "브랜치 candidate")
     dismiss_checked(button("삭제", row("브랜치 candidate")))
@@ -1621,7 +1637,7 @@ def references_workflow(page, url):
     expect(main.get_by_label("가져올 버전")).to_have_value("2")
     button("버전 비교").click()
     expect(main).to_contain_text("v1 → v2 · 변경 1개")
-    main.get_by_role("link", name="브랜치·라벨").click()
+    secondary(page, "브랜치·라벨")
     publish("main", b"current", 3)
     main.get_by_label("가져올 브랜치·라벨").select_option("candidate")
     button("병합 미리보기").click()
@@ -1675,8 +1691,7 @@ def group_workflow(page, url):
         assert page.request.post(api + "/repos", data={"name": repo}).ok
         publish_entries(page, api, repo, 0, {"client.bin": repo.encode(), "shared.txt": b"shared"})
 
-    button("내 계정", page).click()
-    link("저장소 그룹", dialog).click()
+    destination(page, "저장소 그룹")
     link("그룹 만들기").click()
     main.get_by_label("그룹 이름").fill("combined")
     expect(main.get_by_label("배포 형식").locator("option")).to_have_count(23)
@@ -1722,8 +1737,7 @@ def group_workflow(page, url):
     link("현재 버전").click()
     expect(main).to_contain_text("그룹 v2")
     expect(main).to_contain_text("우선 출처 · canary")
-    button("내 계정", page).click()
-    link("팀", dialog).click()
+    destination(page, "팀")
     main.get_by_text("저장소별 게시 방식", exact=False).click()
     expect(main).to_contain_text("쓰기 대상 canary · 서버 관리자가 그룹 업로드로 전달 가능")
     print("Console group OK: conflict, origin selection, shared digest, public files, history")
@@ -1798,8 +1812,7 @@ def source_workflow(page, url, upstream, publish, root):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
     def create(name, mode, fmt="files", files_mode="manifest"):
-        button("내 계정", page).click()
-        link("미러와 프록시", dialog).click()
+        destination(page, "미러와 프록시")
         link("업스트림 연결").click()
         main.get_by_label("새 저장소 이름").fill(name)
         main.get_by_label("업스트림 주소", exact=True).fill(upstream)
@@ -1888,7 +1901,7 @@ def source_workflow(page, url, upstream, publish, root):
     link("파일").click()
     expect(button("sdk.bin")).to_be_visible()
     expect(button("파일 게시")).to_have_count(0)
-    link("권한").click()
+    secondary(page, "권한")
     expect(button("롤백 정책")).to_have_count(0)
     button("역할 부여").click()
     expect(dialog.get_by_label("역할").locator("option")).to_have_count(1)
@@ -2041,8 +2054,7 @@ def source_workflow(page, url, upstream, publish, root):
     (root / pom).parent.mkdir(parents=True)
     (root / pom).write_bytes(b"<project/>")
     create("maven-proxy", "proxy", "maven")
-    button("내 계정", page).click()
-    link("저장소 그룹", dialog).click()
+    destination(page, "저장소 그룹")
     link("그룹 만들기").click()
     main.get_by_label("그룹 이름").fill("maven-live")
     main.get_by_label("배포 형식").select_option("maven")
@@ -2147,8 +2159,7 @@ def registry_group_workflow(page, url, initial):
         "upload.tgz": npm_archive("example-library", "1.4.0"), "addon.tgz": addon,
     })
 
-    button("내 계정", page).click()
-    dialog.get_by_role("link", name="저장소 그룹").click()
+    destination(page, "저장소 그룹")
     main.get_by_role("link", name="그룹 만들기").click()
     main.get_by_label("그룹 이름").fill("npm-suite")
     main.get_by_label("registry-web", exact=True).check()

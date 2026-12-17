@@ -102,7 +102,7 @@ function pinControls(available,pins = [],onChange = () => {}) {
 const selectedPins = members => members.filter(m => m.use.checked)
   .map(m => ({repo:m.repo,version:m.version.valueAsNumber}));
 
-async function groupEditor(repos,current) {
+async function groupEditor(repos,current,start) {
   const prior = current?.preview.input;
   const base = current?.distribution.config.version || 0;
   const heading = title(prior ? prior.name+tr(" · New version") : tr("Create group"),
@@ -121,7 +121,7 @@ async function groupEditor(repos,current) {
     small(tr("Use one proxy alone or with up to 31 pinned members. Pinned files take precedence.")));
   if (available.length < 2 && !proxies.length) return [heading,empty('box',tr("Too few repositories"),
     tr("Two pinned members or one live Maven proxy required."),link(tr("All repositories"),'#/','btn'))];
-  const name = el('input',{value:prior?.name || '',readonly:Boolean(prior),required:true,placeholder:'release-all',maxlength:64});
+  const name = el('input',{value:prior?.name || start?.name || '',readonly:Boolean(prior),required:true,placeholder:'release-all',maxlength:64});
   const members = pinControls(available,prior?.members,updatePreferred);
   const preferred = new Map((prior?.preferred || []).map(p => [p.package,p.repo]));
   const policies = div('stack');
@@ -198,20 +198,22 @@ async function groupEditor(repos,current) {
   }
   updatePreferred();
   const keys = await api('/keys');
-  const config = distributionForm(prior?.name || '',base,prior?.config,keys,{controls,bind,invalidate,review,live:proxies.length ? live : null});
+  const config = distributionForm(prior?.name || start?.name || '',base,prior?.config,keys,{initial:start?.format,controls,bind,invalidate,review,live:proxies.length ? live : null});
   return [heading,div('stack',config,output)];
 }
 
-async function groupView({name,head},[page='files',number],repos) {
+async function groupView({name,head,profile},[page='files',number],repos) {
   const version = number == null ? head : Number(number);
   const body = div('stack');
   const tabs = div('tabs');
   const pages = {files:tr("Configuration history"),distribution:tr("Installation"),edit:tr("Publish new version")};
+  if (profile?.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
   for (const [key,label] of Object.entries(pages)) {
     tabs.append(el('a',{href:route(name,'/'+key),'aria-current':page === key ? 'page' : null},label));
   }
   const fork = btn(tr("Fork"),() => forkRepo({name,head},version,false));
   main.replaceChildren(title(name,div('row',badge(tr("Public v")+head),fork),tr("Group · Public distribution")),tabs,body);
+  if (page === 'published' && pages.published) return publishedView({name},body,number);
   if (!Number.isSafeInteger(version) || version < 1 || version > head) throw new Error(tr("Check the group version."));
   const current = await api(groupApi(name)+query({version}));
   if (page === 'edit' && version === head) {

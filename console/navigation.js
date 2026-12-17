@@ -129,7 +129,8 @@ const podNavigation = (() => {
   }
   function filterBy(repos,text) {
     queryText = text;
-    const found = repos.filter(r => r.name.toLowerCase().includes(text));
+    const found = repos.filter(r => [r.name,r.profile?.mode,r.profile?.format,formats[r.profile?.format],formats[r.profile?.published]]
+      .filter(Boolean).some(word => word.toLowerCase().includes(text)));
     if (options.order === 'star') return found.filter(r => options.stars.includes(r.name));
     if (options.order === 'recent') {
       const rank = name => recent.includes(name) ? recent.indexOf(name) : recent.length;
