@@ -16,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import apt_publish
+import apt_setup
 import build_inputs
 import ci_build
 import linux_matrix
@@ -30,6 +31,18 @@ class Inputs(unittest.TestCase):
         for ref in ("refs/heads/master", "refs/heads/build/test", "refs/tags/v1.0.1", "refs/pull/1/merge"):
             with self.assertRaises(ValueError):
                 apt_publish.channel(ref, "1.0.0")
+
+    def test_apt_environment_guards(self):
+        name = "pkgpod-apt-main"
+        restricted = dict(deployment_branch_policy={"custom_branch_policies": True},
+                          protection_rules=[{"type": "required_reviewers"}])
+        tags = dict(total_count=1, branch_policies=[{"type": "tag", "name": "v*.*.*"}])
+        with patch.object(apt_setup, "api", side_effect=[restricted, tags]):
+            self.assertEqual(apt_setup.environment("org/project", "main", 1, {name}), name)
+        for replies in ([{}], [dict(restricted, protection_rules=[]), tags],
+                        [restricted, dict(tags, total_count=2)]):
+            with patch.object(apt_setup, "api", side_effect=replies), self.assertRaises(ValueError):
+                apt_setup.environment("org/project", "main", 1, {name})
 
     def test_apt_retry(self):
         # Lose the refresh response after committing the Files version.

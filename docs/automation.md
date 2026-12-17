@@ -339,6 +339,24 @@ tags publish to suite `main`. RC tags and `dev` builds publish to suite
 `dev`. Both use component `main`. Pull requests, other branches and manual
 builds cannot publish. The workflow never receives a signing key.
 
+After step 1, administrators can automate steps 2–4 from a trusted checkout
+using Python 3, an authenticated GitHub CLI with repository administration
+rights, and the updated pkgpod CLI. Run the following in a private terminal.
+
+```sh
+python3 tools/apt_setup.py --github OWNER/PROJECT --server https://packages.example.org \
+  --repo packages --admin ADMIN_NAME --cli /usr/bin/pkgpod
+```
+
+The helper asks for the pkgpod password locally. It previews both grants,
+creates missing environments, requires custom deployment rules, and registers
+the current GitHub user as a reviewer for a new stable environment. The
+expected tag patterns are `v*.*.*` for stable and `v*-rc*` for development.
+Review the stable tag and commit before approval. The helper sends tokens
+through standard input to `gh secret set` and signs out of pkgpod at the end.
+Running it again replaces environment secrets. Verify the next build before
+retiring previous grants. Check for partial updates if setup is interrupted.
+
 1. Upgrade the server and CLI to a build with `apt.refresh`. As administrator,
    publish a signed hosted APT repository with both suites, component `main`,
    and both architectures. Keep its public URL separate from the management URL.
