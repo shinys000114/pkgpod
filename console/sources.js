@@ -107,8 +107,12 @@ function sourceEditor(repos,{presets},start) {
       const p = presets.find(item => item.id === preset.value);
       presetDetails.replaceChildren();
       if (!p) return;
+      if (!p.modes.includes(mode.value)) {
+        presetDetails.append(div('error',localized('This preset does not support the selected sync mode. Choose a different preset or change mode first.', '선택한 동기화 방식을 지원하지 않는 프리셋입니다. 다른 프리셋을 선택하거나 먼저 방식을 변경하세요.')));
+        preset.value = 'manual';
+        return;
+      }
       url.value = p.url;
-      mode.value = p.modes[0];
       mode.onchange();
       format.value = p.format;
       suites.reset();

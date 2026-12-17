@@ -57,6 +57,18 @@ const podNavigation = (() => {
     const state = el('small',{role:'status'});
     const destinations = [[tr("All repositories"),'#/',tr("Page")],
       ...pages.map(p => [accountPages[p],accountUrl(p),tr("Page")])];
+    const aliases = {tokens:'mcp agent api keys 토큰 에이전트',server:'settings config backup 백업 복원 설정',
+      teams:'team grants 팀 권한',github:'actions ci cd automation 자동화',keys:'gpg pgp 공개키 서명키',
+      sources:'proxy mirror upstream 프록시 미러 동기화',passkeys:'webauthn 로그인 패스키'};
+    if (pages.includes('operations')) {
+      for (const [id,terms] of Object.entries({storage:'volumes disks cache ssd 저장장치 볼륨 캐시',
+        permissions:'permissions grants access 권한 실효',deliveries:'webhook 웹훅 전송',queue:'queue jobs 작업 대기열',audit:'audit logs 감사 기록'}))
+        destinations.push([opsTabs[id],opsUrl(id),accountPages.operations,terms]);
+    }
+    for (const [key,terms] of Object.entries(aliases)) {
+      const dest = destinations.find(([,url])=>url===accountUrl(key));
+      if (dest) dest[3] = terms;
+    }
     const names = new Set([...options.stars,...recent,...items.map(r => r.name)]);
     for (const name of names) {
       destinations.push([name,route(name),options.stars.includes(name) ? tr("Favorites") :
@@ -64,7 +76,7 @@ const podNavigation = (() => {
     }
     function draw() {
       const value = input.value.trim().toLowerCase();
-      const matches = destinations.filter(([name]) => name.toLowerCase().includes(value));
+      const matches = destinations.filter(([name,,,terms='']) => (name+' '+terms).toLowerCase().includes(value));
       results.replaceChildren(...matches.slice(0,50).map(([label,url,kind]) =>
         el('a',{class:'row spread',href:url,click:() => dialog.close()},div('flex',label),small(kind))));
       state.textContent = !matches.length ? tr(" No matches.") :

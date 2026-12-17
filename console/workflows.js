@@ -67,18 +67,22 @@ function startHint({name,profile}) {
     link(localized('Setup and commands','설정과 명령어'),route(name,'/overview'),'btn'));
 }
 
-function overview({name,head,profile:p},section,source) {
+function overview({name,head,profile:p},section,source,admin) {
   const oci = p.format === 'oci';
   const commands = ['pkgpod repo show '+name,'pkgpod guide '+p.format];
   if (p.published) commands.push('pkgpod distribution install '+name);
   const step = (n,text,label,to) => div('row wrap account-row',badge(n),div('flex',text),link(label,to,'btn'));
   section.replaceChildren(div('stack',
     div('panel',
-      step('1',source ? source.url : formatAdvice(p.format),source ? tr("Sync") : oci ? 'OCI' : localized('Original files','원본 파일'),
+      !head && step('1',source ? source.url : formatAdvice(p.format),source ? tr("Sync") : oci ? 'OCI' : localized('Original files','원본 파일'),
         source ? syncRoute(name) : oci ? ociRoute(name) : route(name)),
-      !source && needsKey(p.format) && step('2',localized('Prepare the signing key.','배포 서명에 사용할 키를 준비하세요.'),tr("Signing keys"),accountUrl('keys')),
-      !oci && step(!source && needsKey(p.format) ? '3' : '2',publicStatus(p)+' · HEAD v'+head,p.published ? tr("Installation") : tr("Public distribution"),distributionRoute(name))),
-    preferences(p,source),
+      admin && !p.published && !source && needsKey(p.format) && step('2',localized('Prepare the signing key.','배포 서명에 사용할 키를 준비하세요.'),tr("Signing keys"),accountUrl('keys')),
+      !oci && (p.published || admin) && step(p.published ? '✓' : '→',publicStatus(p)+' · '+localized('Working version','작업 버전')+' v'+head,p.published ? tr("Installation") : tr("Public distribution"),distributionRoute(name)),
+      p.published && p.version !== head && div('row wrap account-row',badge(localized('Unpublished changes','미게시 변경'),'pending'),
+        link(tr("Compare"),route(name,'/diff/'+p.version+'/'+head),'btn'),
+        admin && !source && link(localized('Review public update','공개 배포 업데이트 검토'),distributionRoute(name),'btn primary')),
+      !admin && !p.published && small(publicStatus(p))),
+    admin && preferences(p,source),
     div('card stack',el('h3',{},'CLI'),commands.map(cmd => div('row spread',mono(cmd),copy(tr("Copy"),cmd))))));
 }
 
@@ -124,14 +128,14 @@ function setupChecklist(session,repos) {
   const hide=btn(t('Dismiss setup','시작 안내 닫기'),()=>{podNavigation.dismiss(true);card.remove();});
   const status=div('stack');
   card.append(div('row wrap spread',el('strong',{},t('Set up this instance','서버 시작하기')),hide),progress,status);
-  const step=(done,label,href)=>div('row wrap',badge(done?'✓':'○',done?'edit':'subtle'),link(label,href));
+  const step=(done,label,href)=>div('row wrap',badge(done?'✓':'○',done?'edit':'subtle'),typeof href==='function'?btn(label,href,'text'):link(label,href));
   Promise.all([api('/inspection'),api('/keys')]).then(([data,keys])=>{
     const repo=repos[0];
     const tasks=[
       [!session.dev,t('Administrator account','관리자 계정'),accountUrl('users')],
       [data.volumes.some(v=>v.online),tr("Storage"),opsUrl('storage')],
-      [!!repo,t('Create a repository','저장소 생성'),repo?route(repo.name):'#/'],
-      [repos.some(r=>r.head>0),t('Publish the first version','첫 버전 게시'),repo?route(repo.name):'#/'],
+      [!!repo,t('Create a repository','저장소 생성'),createRepo],
+      [repos.some(r=>r.head>0),repo?t('Publish the first version','첫 버전 게시'):t('Choose a format before uploading','업로드할 저장소 형식 선택'),repo?route(repo.name):createRepo],
       [data.repositories.some(r=>r.version!==null),t('Public address (optional)','공개 주소 (선택)'),accountUrl('distributions')]];
     progress.value=tasks.filter(r=>r[0]).length;
     status.replaceChildren(...tasks.map(row=>step(...row)),step(keys.length>0,t('Signing key (format dependent)','서명 키 (형식별 선택)'),accountUrl('keys')),
@@ -173,10 +177,10 @@ function preferences(p,source) {
       error,div('row',save));
 }
 
-function uploadDestination(file,format) {
+function uploadDestination(file,format,prefix='pool/main/') {
   const path = file.webkitRelativePath?.split('/').slice(1).join('/');
   if (path) return path;
-  return format === 'deb' && /\.(deb|dsc)$/.test(file.name) ? 'pool/main/'+file.name : file.name;
+  return format === 'deb' && /\.(deb|dsc)$/.test(file.name) ? prefix+file.name : file.name;
 }
 
 // Filename hints never replace the archive metadata used for indexing.

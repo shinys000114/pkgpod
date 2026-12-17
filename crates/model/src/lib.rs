@@ -310,6 +310,8 @@ pub trait Repository: Send + Sync + 'static {
     fn apply_plan(&self, id: &str) -> Result<Version>;
     fn create(&self, name: &str) -> Result<Repo>;
     fn published_page(&self, query: &PublishedQuery) -> Result<PublishedPage>;
+    /// Discovery for full-repository readers. Path grants alone do not qualify.
+    fn readable_profiles(&self) -> Result<Vec<RepositoryProfile>>;
     fn profiles(&self) -> Result<Vec<RepositoryProfile>>;
     fn save_profile(&self, input: &ProfileInput) -> Result<RepositoryProfile>;
     fn repos(&self) -> Result<Vec<Repo>>;

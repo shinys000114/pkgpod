@@ -424,8 +424,27 @@ async fn published_directory(
     let query = body(input)?;
     s.query(move |db| db.published_page(&query)).await.map(Json)
 }
-async fn profiles(s: Service) -> ApiResult<Json<Vec<m::RepositoryProfile>>> {
-    s.query(|db| db.profiles()).await.map(Json)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileQuery {
+    #[serde(default)]
+    readable: bool,
+}
+
+async fn profiles(
+    s: Service,
+    q: Params<ProfileQuery>,
+) -> ApiResult<Json<Vec<m::RepositoryProfile>>> {
+    let q = params(q)?;
+    s.query(move |db| {
+        if q.readable {
+            db.readable_profiles()
+        } else {
+            db.profiles()
+        }
+    })
+    .await
+    .map(Json)
 }
 async fn save_profile(
     s: Service,

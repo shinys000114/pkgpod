@@ -249,8 +249,9 @@ impl Addresses for Database {
 
     fn recommended(&self, repo: &str) -> Result<Distribution> {
         self.read(|db| {
-            access::require_admin(db, &self.actor)?;
-            let id = Head::lookup(db, repo)?.id;
+            // Installation guidance only. Administration, proofs and address
+            // management continue to require a server administrator.
+            let id = Head::authorized(db, &self.actor, repo)?.0.id;
             let mut d = distribution::current(db, id)?.ok_or(Error::NotFound)?;
             prefer(db, id, &mut d)?;
             Ok(d)

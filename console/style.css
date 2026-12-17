@@ -354,7 +354,8 @@ details.box[open] small { margin-block:8px }
 .format-tiles [aria-pressed=true] { color:var(--accent); background:var(--tint); border-color:var(--accent) }
 dialog:has(.new-repo) { width:min(640px,calc(100% - 28px)) }
 .new-repo .format-step .field { grid-template-columns:auto minmax(0,1fr); align-items:center; gap:14px }
-.new-repo .dialog-actions { position:sticky; bottom:0; background:var(--paper); padding-block:12px }
+.new-repo .dialog-actions { background:var(--paper); padding-block:12px }
+.badge.pending { color:light-dark(#854200,#ffd093); background:light-dark(#fff1da,#523615) }
 .more-tabs summary small { display:inline; margin-left:12px; font-weight:400 }
 .more-tabs[open] summary small { display:none }
 button.path-parent { font-size:12px; font-weight:400; color:var(--muted); min-height:0; padding:0; max-width:100%; white-space:normal }

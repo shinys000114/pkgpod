@@ -206,7 +206,7 @@ function aptSummary(config) {
 
 // Keep the selected commands, copy target and proof on the same suite.
 // A slower response for an earlier selection writes only to its detached node.
-function aptInstructions({distribution,commands,apt_commands,apt_deb822},preview=false) {
+function aptInstructions({distribution,commands,apt_commands,apt_deb822},preview=false,reader=false) {
   const {repo,config} = distribution;
   const suites = aptSuites(config);
   const picker = select(tr("Suite to install"),suites.map(name => [name,name]));
@@ -228,7 +228,7 @@ function aptInstructions({distribution,commands,apt_commands,apt_deb822},preview
     } else if (commands.length) {
       detail.append(small(tr("No installation command for this suite.")));
     }
-    if (preview) return;
+    if (preview || reader) return;
     const history = div('stack',small(tr("Checking signing history.")));
     detail.append(history);
     signingHistory(repo,suite).then(rows => {
@@ -409,7 +409,7 @@ function publicFiles(config,files) {
     !pager.view.hidden && search(tr("Search public paths"),render),pager.view,files.length > 0 && result);
 }
 
-async function distributionGuide(guide,head,groupFiles,source=false,liveProxy=null) {
+async function distributionGuide(guide,head,groupFiles,source=false,liveProxy=null,reader=false) {
   const {distribution,key_url,commands,extra_fingerprint} = guide;
   const {repo,config,fingerprint:hash,created_at} = distribution;
   const behind = config.version !== head;
@@ -457,7 +457,7 @@ async function distributionGuide(guide,head,groupFiles,source=false,liveProxy=nu
   }
   if (config.format === 'apk') body.append(div('box',apkWarning));
   if (config.format === 'deb') {
-    body.append(aptSummary(config),aptInstructions(guide));
+    body.append(aptSummary(config),aptInstructions(guide,false,reader));
   } else if (commands.length) {
     const snippet = commands.join('\n');
     body.append(div('row spread',el('h3',{},tr("Installation")),copy(tr("Copy command"),snippet)),
@@ -758,11 +758,15 @@ function moveAddress(repo,current) {
   }
 }
 
-async function distributionView(repo,head,access,container,source,archived,profile) {
+async function distributionView(repo,head,access,container,source,archived,profile,reader=false) {
   const guide = await api(endpoint(repo)+'/install').catch(err => {
     if (err.status !== 404) throw err;
     return null;
   });
+  if (reader) {
+    container.replaceChildren(guide ? div('card distribution',await distributionGuide(guide,head,null,false,null,true)) : small(tr('No public distribution')));
+    return;
+  }
   if (source) {
     if (!guide) throw new Error(tr("Installation instructions unavailable."));
     container.replaceChildren(div('card distribution',await distributionGuide(guide,head,null,source)));

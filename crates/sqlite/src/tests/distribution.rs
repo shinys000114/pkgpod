@@ -281,6 +281,28 @@ fn v3_migration_and_admin_only_publication() -> Test {
     owner.publish_distribution(&candidate, &index, None)?;
     assert_eq!(db.public_file(HOST, "index")?, index[0]);
     assert_eq!(reader.public_file(HOST, "index")?, index[0]);
+    use pkgpod_model::{Addresses, Grant};
+    assert!(reader.readable_profiles()?.is_empty());
+    assert!(matches!(reader.recommended("a"), Err(Error::Forbidden)));
+    owner.create("hidden")?;
+    owner.create_team("qa")?;
+    owner.set_members("qa", &["reader".into()])?;
+    owner.set_grants(
+        "a",
+        &[Grant {
+            subject: "team".into(),
+            name: "qa".into(),
+            role: "reader".into(),
+        }],
+    )?;
+    let visible = reader.readable_profiles()?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "a");
+    assert_eq!(reader.recommended("a")?.config.suite, "stable");
+    assert!(matches!(reader.distribution("a"), Err(Error::Forbidden)));
+    owner.set_members("qa", &[])?;
+    assert!(reader.readable_profiles()?.is_empty());
+    assert!(matches!(reader.recommended("a"), Err(Error::Forbidden)));
     Ok(())
 }
 

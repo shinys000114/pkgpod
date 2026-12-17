@@ -200,7 +200,7 @@ function createRepo() {
   const choice = creationFields(name,submit);
   const form = el('form',{class:'stack new-repo'},choice.panel,field(tr("Repository name"),name),
     el('small',{id:'repo-hint'},tr("Start with a letter or digit. Use up to 64 ASCII letters, digits, dots, underscores and hyphens.")),
-    el('a',{class:'text',href:templatesUrl,click:() => dialog.close()},tr("Create from template")),error,actions(submit));
+    error,el('a',{class:'text',href:templatesUrl,click:() => dialog.close()},tr("Create from template")),actions(submit));
   modal(tr("Create repository"),form);
   name.oninput = () => { error.textContent = ''; name.removeAttribute('aria-invalid'); };
   form.onsubmit = async event => {
@@ -223,7 +223,7 @@ function createRepo() {
       name.setAttribute('aria-invalid','true');
     } finally {
       busy(false);
-      if (dialog.open) name.focus();
+      if (dialog.open) { name.focus({preventScroll:true}); error.scrollIntoView({block:'center'}); }
     }
   };
 }
@@ -350,7 +350,7 @@ function validPath(path) {
     !/[\p{Cc}\\]/u.test(path) &&
     path.split('/').every(seg => seg && seg !== '.' && seg !== '..' && encoder.encode(seg).length <= 255);
 }
-function publish(repo,snapshot,rules,deletions = [],branch = null,format = null) {
+function publish(repo,snapshot,rules,deletions = [],branch = null,format = null,apt = null) {
   const staged = [];
   const pending = div('');
   const existing = new Set(snapshot.files.map(f => f.path));
@@ -404,19 +404,46 @@ function publish(repo,snapshot,rules,deletions = [],branch = null,format = null)
     hint.hidden = !staged.some(item => item.file.size >= uploadChunkSize);
     submit.replaceChildren(icon('upload'),tr("Publish new version"));
   };
+  const suite = apt && select(localized('Target suite','게시할 배포판'),aptSuites(apt).map(s => [s,s]));
+  const component = apt && select(localized('Target component','게시할 구성 요소'),[]);
+  const prefix = () => apt ? 'pool/'+component.value+'/'+(apt.additional_suites?.length ? suite.value+'/' : '') : 'pool/main/';
+  const suggested = file => uploadDestination(file,format,prefix());
+  const isApt = path => /\.(deb|dsc)$/.test(path);
+  function refreshTargets() {
+    invalidate();
+    for (const row of staged) {
+      if (!row.edited) row.target.value = suggested(row.file);
+      row.update();
+    }
+  }
+  if (apt) {
+    suite.onchange = () => {
+      const config = apt.apt_selections?.find(s => s.suite === suite.value) || apt;
+      component.replaceChildren(...config.components.map(c => option(c,c)));
+      refreshTargets();
+    };
+    component.onchange = refreshTargets;
+    suite.onchange();
+  }
   function add(files) {
     if (dialog.hasAttribute('aria-busy')) return;
     invalidate();
     for (const file of files) {
-      const target = el('input',{'aria-label':file.name+tr(" Destination path"),value:uploadDestination(file,format),required:true});
+      const target = el('input',{'aria-label':file.name+tr(" Destination path"),value:suggested(file),required:true});
       const label = small('');
       const update = () => {
+        const mismatch = apt && isApt(file.name) && !target.value.startsWith(prefix());
+        target.setAttribute('aria-invalid',String(Boolean(mismatch)));
+        if (mismatch) {
+          label.textContent = localized('Expected path under ','권장 경로 ')+prefix();
+          return;
+        }
         const replace = existing.has(target.value);
         label.textContent = replace ? tr("Replace file") : tr("New file");
       };
       update();
-      target.oninput = () => { invalidate(); update(); };
-      const item = {file,target};
+      const item = {file,target,update,edited:false};
+      target.oninput = () => { item.edited = true; invalidate(); update(); };
       const row = div('pending',div('row spread',small(file.name+' · '+bytes(file.size)),label),
         div('row',target,tool(file.name+tr(" Exclude"),'close',() => {
           staged.splice(staged.indexOf(item),1);
@@ -460,6 +487,9 @@ function publish(repo,snapshot,rules,deletions = [],branch = null,format = null)
           throw new Error(file.name+tr(" Size exceeds the repository limit (")+bytes(policy.file_bytes)+tr(")."));
         }
         invalid = target;
+        if (apt && isApt(file.name) && !target.value.startsWith(prefix())) {
+          throw new Error(localized('Choose a matching suite and component or use ','배포판과 구성 요소를 확인하세요. 권장 경로는 ')+prefix()+file.name);
+        }
         if (!validPath(target.value)) {
           throw new Error(tr("Check the destination path. Try releases/")+file.name);
         }
@@ -528,6 +558,8 @@ function publish(repo,snapshot,rules,deletions = [],branch = null,format = null)
   submit.disabled = !deletions.length;
   modal(deletions.length ? tr("Delete selected files") : tr("Publish files"),div('stack',
     div('row wrap',badge(tr("Base v")+base),mono(repo),branch && who(tr("Branch ")+branch)),
+    apt && div('dist-fields',field(localized('Target suite','게시할 배포판'),suite),
+      field(localized('Target component','게시할 구성 요소'),component)),
     drop,pending,summary,hint,status,meter,error,limits,
     rules && (rules.immutable || rules.max_file_bytes || rules.required_paths.length) ? rulesSummary(rules) : null,
     deletions.length ? div('box',el('h3',{class:'danger'},tr("Delete ")+deletions.length+localized("","개")),
@@ -700,7 +732,15 @@ function filesView(repo,head,rawVersion,container,access,settings,profile) {
     const compare = compareFolderButton(repo,version,load);
     const inspected = inspectedPackages(repo,version);
     const archive = btn(tr("Download selection"),() => downloadSelection(repo,version,[...selected]),'','download');
-    const add = access.publish && btn(tr("Publish files"),withInventory(full => publish(repo,full,rules,[],null,profile?.format)),'primary','upload');
+    const add = access.publish && btn(tr("Publish files"),withInventory(async full => {
+      const apt = profile?.published === 'deb';
+      const view = generation;
+      try {
+        const config = apt && (await api(endpoint(repo)+'/install')).distribution.config;
+        if (view === generation && !dialog.open)
+          publish(repo,full,rules,[],null,apt ? 'deb' : profile?.format,config);
+      } catch (err) { notice(explain(err)); }
+    }),'primary','upload');
     const remove = btn(tr("Delete"),event => {
       const paths = [...selected];
       return withInventory(full => publish(repo,full,rules,paths))(event);
@@ -1119,7 +1159,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (profile && !rights.paths) {
     pages.overview = localized('Overview','개요');
     if (!['files','oci'].includes(profile.format)) pages.packages = localized('Packages','패키지');
-    if (profile.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
+    if (session.admin && profile.published && profile.published !== 'oci') pages.published = localized('Published files','배포 파일');
   }
   pages.versions = tr("Version history");
   pages.diff = tr("Compare");
@@ -1130,7 +1170,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (!source || session.admin) pages.jobs = tr("Jobs");
   if (access.manage && access.publish && !source && !repo.group) pages.requests = tr("File requests");
   if (access.maintain) pages.shares = tr("Share links");
-  if (session.admin) pages.distribution = source ? tr("Installation") : tr("Public distribution");
+  if (session.admin || profile?.published) pages.distribution = (source || !session.admin) ? tr("Installation") : tr("Public distribution");
   pages.access = tr("Permissions");
   if (!source && access.publish) pages.github = tr("CI/CD integration");
   if (settings) pages.settings = tr("Settings");
@@ -1162,7 +1202,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
     session.admin ? format+(profile?.mode === 'fork' ? ' · Fork' : ' · Hosted') : format;
   main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),profile ? kind+'   /   '+publicStatus(profile) : kind),tabs,extra.lastChild.children.length > 0 ? extra : document.createDocumentFragment(),section);
   if (page === 'packages' && pages.packages) return packageView(repo,section,access);
-  if (page === 'overview' && pages.overview) return overview(repo,section,source);
+  if (page === 'overview' && pages.overview) return overview(repo,section,source,session.admin);
   if (page === 'published' && pages.published) return publishedView(repo,section,a);
   if (rights.paths) tabs.before(el('details',{class:'box',open:rights.paths.length <= 3},
     el('summary',{},tr("Files path permissions · ")+rights.paths.length+localized("","건")),small(grantNotice),
@@ -1180,11 +1220,11 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (page === 'plans' && pages.plans) return plansView(name,head,decodeURIComponent(a || ''),section,access,session);
   if (page === 'requests' && pages.requests) return requestsView(name,section,a);
   if (page === 'shares' && pages.shares) return sharesView(name,section,access);
-  if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived,profile);
+  if (page === 'distribution' && pages.distribution) return distributionView(name,head,access,section,source,archived,profile,!session.admin);
   if (page === 'github' && pages.github) return githubView(repo,section,session);
   if (page === 'settings' && settings) {
     settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
-    if (profile) section.firstChild.prepend(preferences(profile,source));
+    if (profile && session.admin) section.firstChild.prepend(preferences(profile,source));
     return;
   }
   if (page === 'access') return accessView(name,rights,session,section,source);
@@ -1224,7 +1264,7 @@ async function navigate() {
     // the effective access flags for all operations.
     const repoList = read('/repos');
     const [repos,profiles,sources,account] = await Promise.all([repoList,
-      session.admin && name !== '@' ? read('/repository-profiles') : [],
+      name !== '@' ? read('/repository-profiles'+(session.admin ? '' : '?readable=true')) : [],
       session.admin && name !== '@' ? read('/sources') : [],
       name === '@' ? accountView(parts[0],session,repoList,parts[1]) : null]);
     if (current !== generation) return;

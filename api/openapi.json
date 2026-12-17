@@ -381,10 +381,13 @@
     "/api/v1/repository-profiles": {
       "get": {
         "operationId": "listRepositoryProfiles",
-        "summary": "List repository preferences and active public versions (server admin)",
+        "summary": "List repository preferences and active public versions",
+        "parameters": [
+          {"name":"readable","in":"query","description":"Restrict to full repository read grants. The default requires a server administrator.","schema":{"type":"boolean","default":false}}
+        ],
         "responses": {
           "200": {
-            "description": "List repository preferences and active public versions (server admin)",
+            "description": "Repository profiles visible to this caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -1870,7 +1873,7 @@
       },
       "get": {
         "operationId": "getInstallGuide",
-        "summary": "Read installation instructions and the selected public key URL",
+        "summary": "Read installation instructions and the selected public key URL with repository read access",
         "parameters": [{"$ref": "#/components/parameters/Repository"}],
         "responses": {
           "200": {

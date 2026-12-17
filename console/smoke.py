@@ -2635,6 +2635,17 @@ def signed_archive(page, url):
         for args in (["update"], ["download", name+"=1.0-1"]):
             subprocess.run(["apt-get", *args], cwd=root, env=env, check=True, timeout=60)
         assert (root / filename).read_bytes() == archive
+        main.locator(".tabs").get_by_text("파일", exact=True).click()
+        main.get_by_role("button", name="파일 게시", exact=True).click()
+        dialog.get_by_label("파일 선택", exact=True).set_input_files(file(filename, archive))
+        target = dialog.get_by_label(filename + " 대상 경로")
+        expect(target).to_have_value("pool/main/stable/" + filename)
+        dialog.get_by_label("게시할 배포판").select_option("testing")
+        expect(target).to_have_value("pool/main/testing/" + filename)
+        target.fill("pool/main/" + filename)
+        dialog.get_by_role("button", name="새 버전 게시").click()
+        expect(dialog.locator("#upload-error")).to_contain_text("pool/main/testing/")
+        dialog.get_by_role("button", name="취소", exact=True).click()
         print("Console APT OK: signed archive, four key URLs, deb822 apt-get update and download")
 
 

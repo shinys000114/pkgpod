@@ -167,6 +167,19 @@ impl Repository for Database {
             crate::listing::managed(db, query)
         })
     }
+    fn readable_profiles(&self) -> Result<Vec<RepositoryProfile>> {
+        self.read(|db| {
+            let mut out = Vec::new();
+            for repo in access::visible(db, &self.actor)? {
+                let head = Head::lookup(db, &repo.name)?;
+                if access::effective(db, &self.actor, head.id)?.read {
+                    out.extend(profiles(db, Some(&repo.name))?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn profiles(&self) -> Result<Vec<RepositoryProfile>> {
         self.read(|db| {
             access::require_admin(db, &self.actor)?;
