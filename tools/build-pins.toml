@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+rust = "1.100.1"
+
+[actions."actions/checkout"]
+version = "v7"
+commit = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+
+# Multi-platform registry reference present in both native Linux runs
+# for pkgpod 1e54f65. Use labels only for selecting and displaying tests.
+[images]
+"ubuntu:focal" = "ubuntu@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214"
+"ubuntu:jammy" = "ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"
+"ubuntu:noble" = "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+"ubuntu:resolute" = "ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
+"debian:bookworm-slim" = "debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+"debian:trixie-slim" = "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+"rockylinux:8" = "rockylinux@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732"
+"rockylinux:9" = "rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4"
+"rockylinux:10" = "rockylinux@sha256:48fbd5632d0593a347f3a36b30ae857b3a4a66862a013be9d2ce47d1eb94d61c"
+"almalinux:8" = "almalinux@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342"
+"almalinux:9" = "almalinux@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047"
+"almalinux:10" = "almalinux@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375"
+"fedora:44" = "fedora@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e"
+"fedora:45" = "fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c"

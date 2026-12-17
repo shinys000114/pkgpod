@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Publish Files or back up a GitHub Release to pkgpod
+description: Publish Files, mirror GitHub Release assets or archive a pinned GHCR image.
+inputs:
+  mode:
+    description: Choose files, release, ghcr or a build phase (prepare, stage, finalize, inspect).
+    required: false
+    default: files
+  build-parts:
+    description: Required part IDs mapped to required and optional file lists as JSON for prepare.
+    required: false
+    default: ''
+  build-plan:
+    description: Exact plan output of prepare, required for stage and finalize.
+    required: false
+    default: ''
+  build-part:
+    description: Part ID to stage.
+    required: false
+    default: ''
+  build-receipts:
+    description: One stage receipt per line for finalize.
+    required: false
+    default: ''
+  release-format:
+    description: Destination layout for release mode, files, deb or rpm.
+    required: false
+    default: files
+  ghcr-image:
+    description: GHCR source without tag, e.g. ghcr.io/owner/app.
+    required: false
+    default: ''
+  image-digest:
+    description: Immutable root image digest in ghcr mode.
+    required: false
+    default: ''
+  target-image:
+    description: Image path within the destination repository, without tag.
+    required: false
+    default: ''
+  release-tag:
+    description: Exact published tag in this GitHub repository, required for release mode.
+    required: false
+    default: ''
+  release-digest:
+    description: Optional reviewed SHA-256 of release.json.
+    required: false
+    default: ''
+  repository:
+    description: Existing pkgpod repository name for the chosen mode.
+    required: true
+  expected-version:
+    description: Required for files, release and prepare modes. Pinned current repository version or 0.
+    required: false
+    default: ''
+  required-files:
+    description: Workspace-relative glob patterns, one per line. Each must match a file in files mode.
+    required: false
+  optional-files:
+    description: Additional glob patterns, one per line. Missing matches are reported.
+    required: false
+    default: ''
+  url:
+    description: Management URL. Defaults to PKGPOD_SERVER or the installed CLI default.
+    required: false
+    default: ''
+  cli:
+    description: Absolute path to a trusted pkgpod CLI. Defaults to pkgpod on PATH.
+    required: false
+    default: ''
+  request-id:
+    description: Stable ID for one publication. Defaults to an ID based on repository, run and job.
+    required: false
+    default: ''
+  detailed-summary:
+    description: Include the private CLI URL, paths and hashes only when all readers may see them.
+    required: false
+    default: 'false'
+outputs:
+  plan:
+    description: Frozen workflow, commit, base and expected artifacts from prepare.
+    value: ${{ steps.publish.outputs.plan }}
+  plan-sha256:
+    description: SHA-256 of the plan returned by prepare.
+    value: ${{ steps.publish.outputs.plan-sha256 }}
+  receipt:
+    description: Staged artifact records for one build part.
+    value: ${{ steps.publish.outputs.receipt }}
+  provenance:
+    description: Pinned provenance file path from finalize or inspect.
+    value: ${{ steps.publish.outputs.provenance }}
+  image-digest:
+    description: Verified OCI digest in ghcr mode.
+    value: ${{ steps.publish.outputs.image-digest }}
+  manifest-sha256:
+    description: SHA-256 of release.json in release mode.
+    value: ${{ steps.publish.outputs.manifest-sha256 }}
+  cli-version:
+    description: Installed pkgpod version used for this Files publication.
+    value: ${{ steps.publish.outputs.cli-version }}
+  version:
+    description: Repository version returned by pkgpod.
+    value: ${{ steps.publish.outputs.version }}
+  request-id:
+    description: Idempotency key for this publication.
+    value: ${{ steps.publish.outputs.request-id }}
+  file-count:
+    description: Number of distinct files submitted.
+    value: ${{ steps.publish.outputs.file-count }}
+runs:
+  using: composite
+  steps:
+    - name: Check artifacts and publish
+      id: publish
+      shell: bash
+      env:
+        PUBLISH_MODE: ${{ inputs.mode }}
+        BUILD_PARTS: ${{ inputs.build-parts }}
+        BUILD_PLAN: ${{ inputs.build-plan }}
+        BUILD_PART: ${{ inputs.build-part }}
+        BUILD_RECEIPTS: ${{ inputs.build-receipts }}
+        GHCR_IMAGE: ${{ inputs.ghcr-image }}
+        IMAGE_DIGEST: ${{ inputs.image-digest }}
+        TARGET_IMAGE: ${{ inputs.target-image }}
+        RELEASE_FORMAT: ${{ inputs.release-format }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+        RELEASE_DIGEST: ${{ inputs.release-digest }}
+        PUBLISH_DETAILED: ${{ inputs.detailed-summary }}
+        PUBLISH_REPOSITORY: ${{ inputs.repository }}
+        PUBLISH_EXPECTED_VERSION: ${{ inputs.expected-version }}
+        PUBLISH_REQUIRED: ${{ inputs.required-files }}
+        PUBLISH_OPTIONAL: ${{ inputs.optional-files }}
+        PUBLISH_URL: ${{ inputs.url }}
+        PUBLISH_CLI: ${{ inputs.cli }}
+        PUBLISH_REQUEST_ID: ${{ inputs.request-id }}
+      run: |
+        set -euo pipefail
+        case "$PUBLISH_MODE" in
+          prepare|stage|finalize|inspect)
+            python3 -I "$GITHUB_ACTION_PATH/tools/github_session.py"
+            ;;
+          files)
+            python3 -I "$GITHUB_ACTION_PATH/.github/actions/pkgpod-publish/publish.py"
+            ;;
+          release)
+            if [[ -n "$PUBLISH_REQUIRED$PUBLISH_OPTIONAL$PUBLISH_REQUEST_ID" ]]; then
+              echo "Release mode uses every asset and a fixed request ID." >&2
+              exit 1
+            fi
+            python3 -I "$GITHUB_ACTION_PATH/tools/github_release.py" backup \
+              --format "$RELEASE_FORMAT" --source "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --digest "$RELEASE_DIGEST" \
+              --repository "$PUBLISH_REPOSITORY" --expected-version "$PUBLISH_EXPECTED_VERSION" \
+              --directory "$(mktemp -d "$RUNNER_TEMP/pkgpod-release.XXXXXXXX")" \
+              --url "$PUBLISH_URL" --cli "${PUBLISH_CLI:-pkgpod}"
+            ;;
+          ghcr)
+            if [[ -n "$PUBLISH_REQUIRED$PUBLISH_OPTIONAL$PUBLISH_REQUEST_ID$PUBLISH_EXPECTED_VERSION" ]]; then
+              echo "GHCR mode uses a digest only." >&2
+              exit 1
+            fi
+            python3 -I "$GITHUB_ACTION_PATH/tools/github_oci.py" backup \
+              --source "$GHCR_IMAGE" --digest "$IMAGE_DIGEST" \
+              --directory "$(mktemp -d "$RUNNER_TEMP/pkgpod-ghcr.XXXXXXXX")/layout" \
+              --url "${PUBLISH_URL:-${PKGPOD_SERVER:-}}" --target "$PUBLISH_REPOSITORY/$TARGET_IMAGE"
+            ;;
+          *) echo "Unknown pkgpod Action mode." >&2; exit 1 ;;
+        esac

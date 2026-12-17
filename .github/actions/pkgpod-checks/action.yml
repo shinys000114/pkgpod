@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Reconcile GitHub and pkgpod
+description: Inspect existing artifacts or reconcile reviewed records on a trusted Linux runner.
+inputs:
+  config:
+    required: true
+    description: Trusted project selection and environment rules JSON file.
+  managed:
+    description: Read the current repo-specific selection from pkgpod. In status mode use apply and sequence to report.
+    required: false
+    default: 'false'
+  selection:
+    description: Optional reviewed GitHub App selection exported by pkgpod.
+    required: false
+    default: ''
+  report:
+    description: New local status JSON file for import into pkgpod. Requires status mode and selection.
+    required: false
+    default: ''
+  sequence:
+    description: Increasing report number per repository and feature.
+    required: false
+    default: ''
+  installation:
+    required: true
+    description: Selected GitHub App installation ID.
+  state:
+    required: true
+    description: Private persistent runner directory shared by this installation's jobs.
+  mode:
+    description: selection, inspect, status, sync or sweep.
+    required: false
+    default: inspect
+  request:
+    description: Trusted JSON request file for inspect.
+    required: false
+    default: ''
+  apply:
+    description: Explicitly update records and allow the requested operation.
+    required: false
+    default: 'false'
+outputs:
+  bundle:
+    description: Immutable candidate bundle name, when frozen.
+    value: ${{ steps.run.outputs.bundle }}
+  digest:
+    description: SHA-256 of the frozen candidate.
+    value: ${{ steps.run.outputs.digest }}
+  status:
+    description: Outcome of the requested operation.
+    value: ${{ steps.run.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - name: Reconcile reviewed records
+      id: run
+      shell: bash
+      env:
+        LINK_MANAGED: ${{ inputs.managed }}
+        LINK_SELECTION: ${{ inputs.selection }}
+        LINK_REPORT: ${{ inputs.report }}
+        LINK_SEQUENCE: ${{ inputs.sequence }}
+        LINK_CONFIG: ${{ inputs.config }}
+        LINK_INSTALLATION: ${{ inputs.installation }}
+        LINK_STATE: ${{ inputs.state }}
+        LINK_MODE: ${{ inputs.mode }}
+        LINK_REQUEST: ${{ inputs.request }}
+        LINK_APPLY: ${{ inputs.apply }}
+      run: |
+        set -euo pipefail
+        args=("$LINK_MODE" --config "$LINK_CONFIG" --installation "$LINK_INSTALLATION" --state "$LINK_STATE")
+        if [[ -n "${LINK_SELECTION:-}" ]]; then args+=(--selection "$LINK_SELECTION"); fi
+        if [[ "${LINK_MANAGED:-}" == true ]]; then args+=(--managed); fi
+        if [[ -n "${LINK_REPORT:-}" ]]; then args+=(--report "$LINK_REPORT"); fi
+        if [[ -n "${LINK_SEQUENCE:-}" ]]; then args+=(--sequence "$LINK_SEQUENCE"); fi
+        if [[ -n "$LINK_REQUEST" ]]; then args+=(--request "$LINK_REQUEST"); fi
+        if [[ "$LINK_APPLY" == true ]]; then args+=(--apply); fi
+        python3 -I "$GITHUB_ACTION_PATH/../../../tools/github_checks.py" "${args[@]}"

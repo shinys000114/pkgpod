@@ -1,0 +1,43 @@
+# Example only. Match repo IDs and fixed UTC offset to the destination.
+
+[[schedule]]
+name = "refresh-debian"
+repo = "debian"
+cron = "0 0,6,12,18 * * *"
+offset_minutes = 540
+missed = "latest"
+
+[[schedule]]
+name = "refresh-debian-security"
+repo = "debian-security"
+cron = "0 0,6,12,18 * * *"
+offset_minutes = 540
+missed = "latest"
+
+[[schedule]]
+name = "refresh-board-archive"
+repo = "board-archive"
+cron = "0 0,6,12,18 * * *"
+offset_minutes = 540
+missed = "latest"
+
+[[schedule]]
+name = "refresh-ubuntu"
+repo = "ubuntu"
+cron = "0 2,8,14,20 * * *"
+offset_minutes = 540
+missed = "latest"
+
+[[schedule]]
+name = "refresh-ubuntu-ports"
+repo = "ubuntu-ports"
+cron = "0 4,10,16,22 * * *"
+offset_minutes = 540
+missed = "latest"
+
+[[schedule]]
+name = "refresh-images-mirror"
+repo = "images-mirror"
+cron = "30 1,7,13,19 * * *"
+offset_minutes = 540
+missed = "latest"
