@@ -846,6 +846,10 @@ function configurationTransfer() {
     const run=async(body)=>{
       input.disabled=grants.disabled=preview.disabled=save.disabled=true;
       try{
+        if(new Blob([JSON.stringify(body)]).size>2097152){
+          status.textContent=t('Import exceeds 2 MiB. Split the repository list into smaller manifests.',
+            '가져오기 요청이 2 MiB를 초과합니다. 저장소 목록을 여러 파일로 나누세요.');return;
+        }
         const result=await api('/configuration/import',body);
         status.textContent=JSON.stringify(result,null,2);
         if(!body.apply && result.create.length && !result.conflicts.length){

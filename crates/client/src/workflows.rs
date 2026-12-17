@@ -434,7 +434,21 @@ pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
             }
             let manifest: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::input("Invalid manifest JSON"))?;
-            let plan=api.read(api.client.post(api.root.join("configuration/import").unwrap()).json(&serde_json::json!({"manifest":manifest,"include_grants":include_grants,"apply":apply}))).await?;
+            let body=serde_json::to_vec(&serde_json::json!({"manifest":manifest,"include_grants":include_grants,"apply":apply}))
+                .map_err(|_| Error::input("Invalid manifest JSON"))?;
+            if body.len() > m::MAX_JSON_BYTES {
+                return Err(Error::input(
+                    "Import exceeds 2 MiB. Split the repository list into smaller manifests.",
+                ));
+            }
+            let plan = api
+                .read(
+                    api.client
+                        .post(api.root.join("configuration/import").unwrap())
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body),
+                )
+                .await?;
             return crate::inspect::show(&plan, json);
         }
         Settings::List { query, changed } => (query.unwrap_or_default(), false, changed),
