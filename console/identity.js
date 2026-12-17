@@ -412,7 +412,10 @@ async function accountView(key,session,repoList,action) {
     const branding = action==='branding';
     const tabs = div('tabs',el('a',{href:accountUrl('server'),'aria-current':branding ? null : 'page'},tr("Startup settings")),
       el('a',{href:accountUrl('server')+'/branding','aria-current':branding ? 'page' : null},localized('Branding & appearance','브랜드 및 화면')));
-    page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : await startupView()];
+    const shortcuts=div('row wrap server-links',
+      ...['storage','permissions','deliveries','alerts','doctor'].map(id=>link(opsTabs[id],opsUrl(id),'btn')),
+      ...['users','teams','services','keys','github','distributions'].filter(id=>visiblePages(session).includes(id)).map(id=>link(accountPages[id],accountUrl(id),'btn')));
+    page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : [shortcuts,await startupView()]];
   }
   if (key === 'guide') page = gettingStarted(session,await repoList);
   if (key === 'search') page = globalSearch(await repoList);

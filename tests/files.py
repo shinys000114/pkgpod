@@ -118,6 +118,18 @@ class Files(unittest.TestCase):
         self.assertEqual(self.cli("distribution", "files", name)["items"][0]["path"], "pool/")
         self.assertIn(b"sample", self.request("GET", "/archive/pool/main", headers={"Accept": "text/html"})[2])
         self.assertEqual(self.cli("settings", "diff")["settings"], [])
+        brand = self.cli("settings","branding")
+        self.assertEqual(brand["name"],"pkgpod")
+        brand["name"]="New label"
+        file = self.root / "brand.json"
+        file.write_text(json.dumps(brand))
+        command = ["settings","branding","--input",file]
+        self.assertEqual(self.cli(*command),brand)
+        self.assertEqual(self.cli("settings","branding")["name"],"pkgpod")
+        self.assertEqual(self.cli(*command,"--apply")["revision"],brand["revision"]+1)
+        self.cli(*command,"--apply",status=3)
+        self.assertEqual(self.cli("settings","branding")["name"],brand["name"])
+        self.assertTrue(self.cli("settings","list","저장장치")["settings"])
         entry = self.cli("settings", "list")["settings"][0]
         self.assertEqual(self.cli("settings", "get", entry["environment"])["settings"], [entry])
 

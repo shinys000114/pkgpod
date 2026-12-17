@@ -484,8 +484,11 @@ async function startupView() {
       row.overridden.length > 0 && small(tr("Overridden values ")+row.overridden.join(', ')))));
     if (!found.length) rows.append(small(localized('No settings match. Clear the filter or include unchanged values.','일치하는 설정이 없습니다. 검색어 또는 변경 필터를 지우세요.')));
   }
-  render('');
-  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),configurationTransfer(),
+  const list=el('startup-settings',{});
+  list.viewProps={entries:report.settings,invalid:Boolean(report.error),sources:labels};
+  const bundled=customElements.get('startup-settings');
+  if(!bundled) render('');
+  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),
     small(tr("Estimates use saved settings with the current command line and environment. Check paths and ports on the host.")),
     div('card',opsStat(tr("Config file"),report.config),opsStat(tr("Path source"),labels[report.config_source]),
       opsStat(tr("Admin listener"),report.management),opsStat(tr("Distribution listener"),report.distribution || tr("Same as admin"))),
@@ -493,7 +496,8 @@ async function startupView() {
     div('box stack',localized('Read only. Edit the configuration file or service on the host. CLI flags override environment variables, then file settings. Check the result before restarting.','읽기 전용입니다. 호스트에서 설정 파일이나 서비스 실행 옵션을 수정하세요. 명령행, 환경 변수, 설정 파일 순으로 우선합니다. 재시작 전에 검사하세요.'),
       mono('pkgpod config check --host'),mono('pkgpod settings list --changed'),
       div('row wrap',link(tr("Operations"),opsUrl('overview')),link(tr("Signing keys"),accountUrl('keys')),link(tr("Public distribution"),accountUrl('distributions')))),
-    div('row wrap spread',filter,check(tr("Pending change"),pending),count),rows);
+    bundled?list:[div('row wrap spread',filter,check(tr("Pending change"),pending),count),rows],
+    configurationTransfer());
 }
 
 async function operationsView(session,tab) {

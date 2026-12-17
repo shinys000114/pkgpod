@@ -118,3 +118,7 @@ panel(
   'package-browser',
   defineAsyncComponent(() => import('./PackageBrowser.vue')),
 );
+panel(
+  'startup-settings',
+  defineAsyncComponent(() => import('./StartupSettings.vue')),
+);

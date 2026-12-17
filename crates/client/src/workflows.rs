@@ -245,7 +245,12 @@ fn profiles_url(api: &Api) -> reqwest::Url {
     api.root.join("repository-profiles").unwrap()
 }
 async fn profiles(api: &Api) -> Result<Vec<RepositoryProfile>> {
-    read(api.client.get(profiles_url(api))).await
+    read(
+        api.client
+            .get(profiles_url(api))
+            .query(&[("readable", "true")]),
+    )
+    .await
 }
 async fn profile(api: &Api, name: &str) -> Result<RepositoryProfile> {
     repo_name(name)?;
@@ -372,6 +377,15 @@ pub async fn published(
 
 #[derive(Debug, Subcommand)]
 pub enum Settings {
+    /// Show public branding or apply a complete edited JSON export with its revision.
+    Branding {
+        /// JSON saved from --json settings branding. Preview is the default.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Persist the public name, logos and appearance for the whole instance.
+        #[arg(long, requires = "input")]
+        apply: bool,
+    },
     /// Save repository definitions and review metadata without credentials.
     Export {
         #[arg(long)]
@@ -404,6 +418,79 @@ pub enum Settings {
 
 pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
     let (term, exact, changed) = match action {
+        Settings::Branding { input, apply } => {
+            let url = api.root.join("branding").unwrap();
+            let current: m::Branding = read(api.client.get(url.clone())).await?;
+            let value = if let Some(path) = input {
+                use std::io::Read;
+                let mut raw = Vec::new();
+                std::fs::File::open(path)?
+                    .take((m::MAX_JSON_BYTES + 1) as u64)
+                    .read_to_end(&mut raw)?;
+                if raw.len() > m::MAX_JSON_BYTES {
+                    return Err(Error::input(t(
+                        "Branding file too large",
+                        "브랜드 설정 파일이 너무 큽니다",
+                    )));
+                }
+                let next: m::Branding = serde_json::from_slice(&raw).map_err(|_| {
+                    Error::input(t(
+                        "Use a complete JSON export from pkgpod --json settings branding",
+                        "pkgpod --json settings branding 으로 내보낸 전체 JSON을 사용하세요",
+                    ))
+                })?;
+                if apply {
+                    read(api.client.put(url).json(&next)).await?
+                } else {
+                    if next.revision != current.revision {
+                        return Err(Error::input(t(
+                            "Branding changed. Export the latest revision.",
+                            "브랜드 설정이 바뀌었습니다. 최신 설정을 다시 내보내세요.",
+                        )));
+                    }
+                    if !json {
+                        eprintln!(
+                            "{}",
+                            t(
+                                "Preview only. Public values are validated on --apply.",
+                                "미리보기입니다. --apply 실행 시 공개 항목이 검증됩니다."
+                            )
+                        );
+                    }
+                    next
+                }
+            } else {
+                current
+            };
+            if json {
+                return print_json(&value);
+            }
+            println!(
+                "{} · {} · v{}\n{}\n{} · {} · {}",
+                value.name,
+                value.environment,
+                value.revision,
+                value.description,
+                value.mode,
+                value.color,
+                value.density
+            );
+            println!(
+                "{}: {} / {} / {}",
+                t("Logo, dark logo, favicon", "로고, 어두운 테마 로고, 파비콘"),
+                !value.logo.is_empty(),
+                !value.dark_logo.is_empty(),
+                !value.favicon.is_empty()
+            );
+            eprintln!(
+                "{}",
+                t(
+                    "Export with pkgpod --json settings branding. All fields are public.",
+                    "pkgpod --json settings branding 으로 내보내세요. 모든 필드는 공개됩니다."
+                )
+            );
+            return Ok(());
+        }
         Settings::Export { output } => {
             let data = crate::inspect::report(api, "configuration", &Default::default()).await?;
             let mut file = tempfile::NamedTempFile::new_in(
@@ -464,6 +551,30 @@ pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
                     key.eq_ignore_ascii_case(&term)
                 } else {
                     key.to_lowercase().contains(&term)
+                        || [
+                            (
+                                "저장장치 디스크 캐시 데이터 경로 storage disk",
+                                &["storage", "volume", "cache", "data"][..],
+                            ),
+                            (
+                                "로그인 인증 보안 security login",
+                                &["oidc", "passkey", "auth", "tls", "cert", "key"],
+                            ),
+                            (
+                                "호스트 서버 도메인 포트 주소 network",
+                                &["listen", "host", "port", "origin", "bind"],
+                            ),
+                            (
+                                "미러 프록시 동기화 원본 upstream",
+                                &["proxy", "mirror", "upstream", "sync"],
+                            ),
+                            ("한도 업로드 용량 quota size", &["upload", "limit", "bytes"]),
+                            ("자동화 연동 automation", &["github", "mcp", "webhook"]),
+                        ]
+                        .iter()
+                        .any(|(terms, patterns)| {
+                            terms.contains(&term) && patterns.iter().any(|p| r.name.contains(p))
+                        })
                 }
             })
     });

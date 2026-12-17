@@ -60,9 +60,10 @@ const podNavigation = (() => {
     const aliases = {tokens:'mcp agent api keys 토큰 에이전트',server:'settings config backup 백업 복원 설정',
       teams:'team grants 팀 권한',github:'actions ci cd automation 자동화',keys:'gpg pgp 공개키 서명키',
       sources:'proxy mirror upstream 프록시 미러 동기화',passkeys:'webauthn 로그인 패스키'};
+    if(pages.includes('server')) destinations.push([localized('Branding & appearance','브랜드 및 화면'),accountUrl('server')+'/branding',accountPages.server,'branding name theme accent favicon logo 테마 서버 이름 로고 색상']);
     if (pages.includes('operations')) {
       for (const [id,terms] of Object.entries({storage:'volumes disks cache ssd 저장장치 볼륨 캐시',
-        permissions:'permissions grants access 권한 실효',deliveries:'webhook 웹훅 전송',queue:'queue jobs 작업 대기열',audit:'audit logs 감사 기록'}))
+        permissions:'permissions grants access 권한 실효',deliveries:'webhook 웹훅 전송',queue:'queue jobs 작업 대기열',doctor:'doctor diagnostics 진단 장애',alerts:'alerts notification 경보 알림',audit:'audit logs 감사 기록'}))
         destinations.push([opsTabs[id],opsUrl(id),accountPages.operations,terms]);
     }
     for (const [key,terms] of Object.entries(aliases)) {
