@@ -21,6 +21,7 @@ mod inspect;
 pub mod mcp;
 mod merge;
 mod offline;
+mod profiles;
 mod projects;
 mod workflows;
 pub fn canonical_format(input: &str) -> Option<String> {
@@ -72,6 +73,25 @@ pub async fn run(command: Command, server: &str, json: bool) -> std::result::Res
         .map_err(|err| err.report(json))
 }
 
+pub async fn run_selected(
+    command: Command,
+    server: Option<String>,
+    profile: Option<String>,
+    json: bool,
+) -> std::result::Result<(), Failure> {
+    if let Command::Profile(cmd) = command {
+        return profiles::run(cmd, json).map_err(|e| e.report(json));
+    }
+    if let Some(url) = server {
+        return run(command, &url, json).await;
+    }
+    if let Some((url, key)) = profiles::resolve(profile).map_err(|e| e.report(json))? {
+        return profiles::TOKEN_NAME
+            .scope(key, run(command, &url, json))
+            .await;
+    }
+    run(command, "http://127.0.0.1:9090", json).await
+}
 async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     if let Command::Releases(releases::Releases::Bundle(releases::BundleCommand::Verify {
         directory,
@@ -102,6 +122,7 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     };
     let client = &api.client;
     match command {
+        Command::Profile(cmd) => profiles::run(cmd, json),
         Command::Doctor(cmd) => inspect::doctor(&api, cmd, false, json).await,
         Command::Events { repo, user } => inspect::show(
             &inspect::report(

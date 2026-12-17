@@ -90,7 +90,7 @@ def publish(repository, base, operation, paths):
     cli = cli or shutil.which("pkgpod")
     if not cli:
         raise ValueError("Install pkgpod on PATH or supply its absolute path in cli")
-    installed = subprocess.check_output([cli, "--version"], text=True).strip()
+    installed = subprocess.check_output([cli, "-V"], text=True).strip()
     if not re.fullmatch(r"pkgpod [A-Za-z0-9.+_-]+", installed):
         raise ValueError("Unexpected CLI version")
     print(installed)

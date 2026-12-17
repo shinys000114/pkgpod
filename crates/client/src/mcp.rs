@@ -152,7 +152,8 @@ impl Mcp {
 
 pub(crate) async fn run(api: &Api, scope: Mcp) -> Result<()> {
     validate(&scope)?;
-    let delegated = std::env::var("PKGPOD_TOKEN").is_ok_and(|v| v.starts_with("ppd_"));
+    let delegated =
+        std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
     let mut session = Session {
         api,
         scope,

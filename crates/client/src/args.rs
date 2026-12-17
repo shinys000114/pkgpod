@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Manage local server profiles and isolated token environments.
+    #[command(subcommand)]
+    Profile(crate::profiles::Profile),
     /// Diagnose the active catalog, storage, tokens or published versions (admin).
     Doctor(crate::inspect::Doctor),
     /// Show the latest publication, token, sync and trash activity (admin).

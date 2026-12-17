@@ -36,7 +36,7 @@ const TASKS: &[(&str, &str, &str)] = &[
     (
         "Server administration",
         "서버 관리",
-        "settings startup operation alert webhook audit mcp completion",
+        "profile doctor events settings startup operation alert webhook audit mcp completion",
     ),
     (
         "Local server",
@@ -78,7 +78,7 @@ pub fn parse(args: Vec<OsString>) -> Options {
     while let Some(word) = words.next() {
         match word.to_str() {
             Some("--lang") => ko = words.next().is_some_and(|s| s == "ko"),
-            Some("--server") => {
+            Some("--server" | "--profile") => {
                 words.next();
             }
             Some("--json") => (),

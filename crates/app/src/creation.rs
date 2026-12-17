@@ -7,9 +7,14 @@ pub fn route(mut args: Vec<OsString>) -> Vec<OsString> {
     let mut index = 1;
     while let Some(word) = args.get(index).and_then(|s| s.to_str()) {
         match word {
-            "--lang" | "--server" => index += 2,
+            "--lang" | "--server" | "--profile" => index += 2,
             "--json" => index += 1,
-            v if v.starts_with("--lang=") || v.starts_with("--server=") => index += 1,
+            v if v.starts_with("--profile=")
+                || v.starts_with("--lang=")
+                || v.starts_with("--server=") =>
+            {
+                index += 1
+            }
             _ => break,
         }
     }

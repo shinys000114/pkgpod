@@ -90,7 +90,26 @@ impl Error {
         let message = if json {
             serde_json::json!(self).to_string()
         } else {
-            format!("{}: {}", self.code, self.message)
+            {
+                let mut message = format!("{}: {}", self.code, self.message);
+                if let Some(id) = self.request_id {
+                    message.push_str(&format!(" [request {id}]"));
+                }
+                if let Some(hint) = match self.status {
+                    Some(401) => Some("Check the selected profile and login or token expiry."),
+                    Some(403) => Some(
+                        "Check the repository, path and token scope with pkgpod auth can-i --help.",
+                    ),
+                    Some(409) => {
+                        Some("Refresh the pinned version and review the operation before retrying.")
+                    }
+                    _ => None,
+                } {
+                    message.push(' ');
+                    message.push_str(hint);
+                }
+                message
+            }
         };
         Failure {
             exit_code: self.exit_code,
@@ -163,6 +182,12 @@ impl Api {
             .pop_if_empty()
             .extend(["api", "v1", ""]);
         let mut headers = HeaderMap::new();
+        let key = crate::profiles::credential();
+        let credential = if credential == "PKGPOD_TOKEN" {
+            &key
+        } else {
+            credential
+        };
         if let Some(raw) = std::env::var_os(credential).filter(|s| !s.is_empty()) {
             let invalid = || Error::input(format!("invalid {credential}"));
             let token = raw.to_str().ok_or_else(invalid)?;

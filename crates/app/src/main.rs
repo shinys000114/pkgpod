@@ -26,13 +26,11 @@ Automation  --json · PKGPOD_SERVER · PKGPOD_TOKEN"
 )]
 struct Options {
     /// Base URL for management commands.
-    #[arg(
-        long,
-        global = true,
-        env = "PKGPOD_SERVER",
-        default_value = "http://127.0.0.1:9090"
-    )]
-    server: String,
+    #[arg(long, global = true, conflicts_with = "profile")]
+    server: Option<String>,
+    /// Use a saved endpoint and its PKGPOD_TOKEN_NAME credential.
+    #[arg(long, global = true)]
+    profile: Option<String>,
     /// Language for guides and localized output (en or ko).
     #[arg(long,global=true,value_parser=["en","ko"])]
     lang: Option<String>,
@@ -599,7 +597,20 @@ async fn main() -> ExitCode {
             }
         }
         Action::Client(command) => {
-            if let Err(e) = pkgpod_client::run(*command, &args.server, args.json).await {
+            if let Err(e) = pkgpod_client::run_selected(
+                *command,
+                args.server.or_else(|| {
+                    if args.profile.is_none() {
+                        std::env::var("PKGPOD_SERVER").ok()
+                    } else {
+                        None
+                    }
+                }),
+                args.profile,
+                args.json,
+            )
+            .await
+            {
                 eprintln!("{e}");
                 return ExitCode::from(e.exit_code);
             }
