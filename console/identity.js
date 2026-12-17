@@ -415,7 +415,7 @@ async function accountView(key,session,repoList,action) {
     const shortcuts=div('row wrap server-links',
       ...['storage','permissions','deliveries','alerts','doctor'].map(id=>link(opsTabs[id],opsUrl(id),'btn')),
       ...['users','teams','services','keys','github','distributions'].filter(id=>visiblePages(session).includes(id)).map(id=>link(accountPages[id],accountUrl(id),'btn')));
-    page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : [shortcuts,await startupView()]];
+    page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : div('stack',shortcuts,await startupView())];
   }
   if (key === 'guide') page = gettingStarted(session,await repoList);
   if (key === 'search') page = globalSearch(await repoList);
