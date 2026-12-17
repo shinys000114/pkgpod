@@ -7,6 +7,15 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Diagnose the active catalog, storage, tokens or published versions (admin).
+    Doctor(crate::inspect::Doctor),
+    /// Show the latest publication, token, sync and trash activity (admin).
+    Events {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+    },
     /// Explain delegated token permissions.
     #[command(subcommand)]
     Auth(crate::delegation::Auth),

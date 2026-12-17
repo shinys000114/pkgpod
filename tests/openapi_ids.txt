@@ -78,6 +78,7 @@ getSyncJob get_sync_job get /api/v1/queue/{id}
 getUploadLimits get_upload_limits get /api/v1/repos/{name}/upload-limits
 getWebhookEvent get_webhook_event get /api/v1/webhooks/{id}
 health health get /api/v1/health
+inspectInstance inspect_instance get /api/v1/inspection
 inspectSubmission inspect_submission get /api/v1/repos/{name}/requests/{id}/files/{receipt}
 internalCenter internal_center get /api/v1/centers/{id}/page
 issueDelegation issue_delegation post /api/v1/delegations

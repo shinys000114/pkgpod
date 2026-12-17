@@ -268,6 +268,7 @@ fn monitoring() -> Router<App> {
         .route("/startup", get(startup::running))
         .route("/audit", get(audit::list))
         .route("/audit/verify", get(audit::verify))
+        .route("/inspection", get(diagnostics::inspect))
         .route("/diagnostics", get(diagnostics::snapshot))
         .route("/diagnostics/placement", get(diagnostics::placement))
         .route("/health", get(health))

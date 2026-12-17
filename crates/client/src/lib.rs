@@ -17,6 +17,7 @@ mod expiry;
 mod gates;
 mod group;
 mod http;
+mod inspect;
 pub mod mcp;
 mod merge;
 mod offline;
@@ -101,6 +102,20 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     };
     let client = &api.client;
     match command {
+        Command::Doctor(cmd) => inspect::doctor(&api, cmd, false, json).await,
+        Command::Events { repo, user } => inspect::show(
+            &inspect::report(
+                &api,
+                "events",
+                &inspect::Filter {
+                    repo,
+                    user,
+                    ..Default::default()
+                },
+            )
+            .await?,
+            json,
+        ),
         Command::Directory(action) => directory::run(&api, action, json).await,
         Command::Guide { .. } => unreachable!("offline guide"),
         Command::Settings(action) => workflows::settings(&api, action, json).await,

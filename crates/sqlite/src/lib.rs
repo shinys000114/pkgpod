@@ -20,6 +20,7 @@ mod github;
 mod groups;
 mod history;
 mod identity;
+pub mod inspection;
 pub mod inventory;
 mod jobs;
 mod listing;

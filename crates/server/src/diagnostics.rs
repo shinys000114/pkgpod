@@ -262,3 +262,23 @@ pub(super) async fn metrics(service: Service) -> ApiResult<impl IntoResponse> {
         body,
     ))
 }
+
+pub(super) async fn inspect(
+    service: Service,
+    params: super::Params<pkgpod_sqlite::inspection::Inspection>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    let q = super::params(params)?;
+    let health = q.view.is_empty() || q.view == "health" || q.view == "usage";
+    let mut report = service.query(move |db| db.inspect(q)).await?;
+    if health {
+        let store = service.store.clone();
+        let (volumes, cache) =
+            tokio::task::spawn_blocking(move || (store.capacity(), store.cache_status()))
+                .await
+                .map_err(crate::error::internal)?;
+        report["volumes"] = serde_json::json!(volumes);
+        report["cache"] = serde_json::json!(cache);
+        report["scheduler"] = serde_json::json!(service.remote.load.status());
+    }
+    Ok(axum::Json(report))
+}

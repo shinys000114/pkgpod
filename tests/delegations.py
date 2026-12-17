@@ -73,6 +73,16 @@ class Delegations(identity.Identity):
         self.cli(self.admin, "token", "retire", item["id"])
         self.cli(new, "repo", "list", status=7)
 
+    def test_inspect(self):
+        a = self.admin
+        self.assertEqual(self.cli(a, "doctor", "repo", "builds")["repositories"][0]["head"], 0)
+        self.assertEqual(self.cli(a, "distribution", "check", "builds")["checks"][0]["status"], "info")
+        self.assertFalse(self.cli(a, "auth", "explain", "--anonymous", "--repo", "builds")["repositories"][0]["current"]["read"])
+        self.cli(self.issue()["token"], "doctor", status=7)
+        self.publish(a, "file", 0, "inspect")
+        self.assertEqual(self.cli(a, "doctor", "storage")["logical_bytes"], 2)
+        self.assertTrue(self.cli(a, "events", "--repo", "builds")["events"])
+
     def test_team(self):
         a = self.admin
         pwd = secrets.token_urlsafe(24)
@@ -84,6 +94,9 @@ class Delegations(identity.Identity):
             self.cli(a, "repo", "set-grants", "builds", "--grant", "team:ops:" + role,
                      "--grant", "user:worker:publisher")
         grant("reader")
+        row, = self.cli(a, "auth", "impact", "--user", "worker", "--remove-team", "ops", "--repo", "builds")["repositories"]
+        self.assertTrue(row["after"]["publish"])
+        self.cli(worker, "auth", "explain", "--user", "worker", status=7)
         args = ("--team", "ops", "--allow", "artifact.create")
         self.issue(*args, owner=worker, status=7)
         grant("publisher")

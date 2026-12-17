@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 
-const opsTabs = {overview:tr(" Overview"),storage:tr("Storage"),sync:tr("Sync"),queue:tr("Job queue"),deliveries:tr("Webhooks"),startup:tr("Startup settings"),audit:tr("Audit log"),alerts:tr("Alerts")};
+const opsTabs = {doctor:localized('Diagnostics','진단'),permissions:localized('Effective access','실효 권한'),events:localized('Events','이벤트'),overview:tr(" Overview"),storage:tr("Storage"),sync:tr("Sync"),queue:tr("Job queue"),deliveries:tr("Webhooks"),startup:tr("Startup settings"),audit:tr("Audit log"),alerts:tr("Alerts")};
 const opsUrl = tab => accountUrl('operations')+(tab === 'overview' ? '' : '/'+tab);
 const opsStat = (name,value) => div('row wrap spread',small(name),el('strong',{},value));
 const opsState = online => online ? badge(tr("Connected"),'edit') : badge(tr("Unknown"),'delete');
@@ -30,6 +30,7 @@ function opsStorage({volumes,cache}) {
     el('h2',{},tr("Primary storage volumes")),
     small(tr("Volumes with the same file system ID share space. Write capacity subtracts minimum free space and reservations from available space.")),
     div('cards',disks),
+    usagePanel(),
     opsMovement(volumes),
     div('card',opsHeading(tr("SSD read cache"),cache ? opsState(cache.online) : badge(tr("Not configured"))),
       small(tr("Temporary copies managed separately. Originals remain readable without the cache.")),
@@ -501,6 +502,7 @@ async function operationsView(session,tab) {
     ['overview','sync','queue'].includes(tab) ? api('/sources') : []]);
   const body = {
     startup:startupView,
+    doctor:inspectHealth,permissions:inspectAccess,events:inspectEvents,
     overview:()=>opsOverview(session,data,sources),
     audit:publicationAudit,
     storage:()=>opsStorage(data),
@@ -652,4 +654,122 @@ function opsAlerts({rules,reviews,history}) {
     history.map(n=>div('row wrap spread account-row',who(n.status.rule.id),small(when(n.created_at)),
       badge(actions[n.action]),small(n.actor),n.status.note && small(n.status.note),
       n.delivery_id && btn(tr("Webhook history"),()=>showDelivery(n.delivery_id)))));
+}
+
+// Operations reports are fetched only from the administrator workspace.
+async function inspectHealth() {
+  const t=localized;
+  const {security:s,repositories,volumes,cache}=await api('/inspection');
+  const status=(ok,name,where)=>div('row wrap spread',link(name,where),badge(ok?t('OK','정상'):t('Review','확인 필요'),ok?'edit':'delete'));
+  const list=div('panel');
+  const render=filter=>{
+    list.replaceChildren(...repositories.filter(r=>r.name.includes(filter)).map(r=>{
+      const published=r.version!==null;
+      const root=r.host ? 'https://'+r.host+'/'+(r.prefix?r.prefix+'/':'') : '';
+      return div('stack account-row',
+        div('row wrap',link(r.name,route(r.name)),badge(formats[r.format]||r.format),small(r.mode),
+          mono('HEAD v'+r.head),published ? badge(t('Public v','공개 v')+r.version,r.version!==r.head?'delete':'edit'):
+          badge(t('Unpublished','미배포')),!!r.sync_error && badge(t('Sync failed','동기화 실패'),'delete')),
+        published && div('row wrap',mono(root),copy(tr("Public URL"),root),
+          link(t('Inspect publication','배포 상세'),distributionRoute(r.name)),r.listing===1 && badge(t('Directory listing','디렉터리 공개'))),
+        published && r.format==='deb' && small('InRelease × '+r.inrelease+' · '+r.fingerprint),
+        r.last_sync && small(when(r.last_sync)+' · '+r.files+' · '+bytes(r.bytes)),
+        div('row wrap',mono('pkgpod distribution check '+r.name+(published?' --external':'')),
+          link(t('Settings','설정'),route(r.name,'/overview'))));
+    }));
+  };
+  render('');
+  return div('stack',opsHeading(t('Instance checks','서버 진단'),badge('SQLite · '+s.schema)),
+    div('card',status(s.authentication===1,t('Account authentication','계정 인증'),accountUrl('users')),
+      status(!s.expiring_tokens,t('Tokens expiring within 7 days','7일 이내 만료 토큰')+' · '+s.expiring_tokens,accountUrl('tokens')),
+      status(!s.failed_jobs,t('Failed syncs in 24 hours','24시간 내 동기화 실패')+' · '+s.failed_jobs,opsUrl('queue')),
+      ...volumes.map((v,i)=>status(v.online&&!v.reserve_blocked&&v.usable_bytes>v.total_bytes/5,
+        tr("Volume ")+i+' · '+bytes(v.usable_bytes)+' '+t('writable','쓰기 가능'),opsUrl('storage'))),
+      cache && status(cache.online,tr("SSD read cache"),opsUrl('storage'))),
+    small(t('Catalog state only. Run the command on the client to test HTTPS reachability. A pinned public version can differ by design.',
+      '카탈로그 기준입니다. 외부 HTTPS 연결은 클라이언트에서 표시된 명령으로 확인하세요. 공개 버전은 의도적으로 고정할 수도 있습니다.')),
+    search(tr("Search repositories"),render),list);
+}
+
+function inspectAccess() {
+  const t=localized;
+  const subject=select(t('Subject','조회 대상'),[['user',tr("User")],['team',tr("Team")],['anonymous',t('Anonymous','익명')]]);
+  const input=()=>el('input',{type:'text',autocomplete:'off'});
+  const name=input(),repo=input(),path=input(),remove=input();
+  const results=div('stack'),error=alertBox();
+  const form=el('form',{class:'card stack'},field(t('Identity','주체'),subject),field(t('User or team name','사용자 또는 팀 이름'),name),
+    field(t('Repository (empty for all)','저장소 (비우면 전체)'),repo),field(t('Optional file path','파일 경로 (선택)'),path),
+    field(t('Simulate leaving this team','탈퇴를 가정할 팀'),remove),
+    small(t('Read-only. Full removal includes directory memberships. Repository roles and path grants are shown separately.',
+      '읽기 전용입니다. 외부 동기화 소속까지 해제된 상황을 가정합니다. 저장소 역할과 경로 권한을 따로 표시합니다.')),
+    error,el('button',{class:'primary'},t('Explain access','권한 확인')));
+  function clear(){results.replaceChildren();error.textContent='';}
+  form.oninput=clear;
+  subject.onchange=()=>{name.disabled=subject.value==='anonymous';remove.disabled=subject.value!=='user';};
+  form.onsubmit=async event=>{
+    event.preventDefault();clear();
+    const params={view:'access'};
+    if(!name.disabled) {
+      if(!name.value.trim()){name.focus();return;}
+      params[subject.value]=name.value.trim();
+    }
+    if(repo.value)params.repo=repo.value.trim();
+    if(path.value)params.path=path.value.trim();
+    if(!remove.disabled&&remove.value)params.remove_team=remove.value.trim();
+    try {
+      const data=await api('/inspection'+query(params));
+      const rights=x=>div('row wrap',...[[tr("Read"),x.read],[t('Publish','게시'),x.publish],[t('Delete','삭제'),x.delete],
+        [t('Manage','관리'),x.repository.manage],[t('Approve','승인'),x.repository.approve],[t('Release','배포'),x.repository.release]]
+        .map(([k,v])=>badge((v?'✓ ':'× ')+k,v?'edit':'subtle')));
+      results.replaceChildren(!data.repositories.length ? noMatches():div('stack',
+        data.administrator && badge(t('Server administrator','서버 관리자')),
+        !data.enabled && badge(t('Disabled account','비활성 계정'),'delete'),
+        ...data.repositories.map(r=>div('card stack',el('strong',{},r.repo),
+          small(t('Files API and repository roles','파일 API와 저장소 역할')),rights(r.current),
+          r.published && link(t('Separate public snapshot','별도 공개 배포본'),distributionRoute(r.repo)),
+          ...r.grants.map(g=>mono([g.kind,g.name,g.role,g.prefix].filter(Boolean).join(' · '))),
+          data.remove_team && div('stack',small(t('After leaving ','탈퇴 후 ')+data.remove_team),rights(r.after)))),
+        data.tokens.length>0 && div('box stack',small(t('Review these token IDs','검토할 토큰 ID')),
+          data.tokens.map(a=>mono([a.id,a.role,a.team].filter(Boolean).join(' · '))))));
+    }catch(err){error.textContent=explain(err);}
+  };
+  return div('stack',form,results);
+}
+
+async function inspectEvents() {
+  const t=localized;
+  const {events}=await api('/inspection?view=events');
+  const entries=div('panel');
+  function render(value) {
+    const hits=events.filter(row=>Object.values(row).join(' ').toLowerCase().includes(value.toLowerCase()));
+    entries.replaceChildren(...hits.map(row=>div('row wrap account-row',small(when(row.at)),badge(row.kind),
+      el('strong',{},row.event),row.actor,row.repo&&link(row.repo,route(row.repo)),mono(row.detail))));
+    if(!hits.length)entries.append(noMatches());
+  }
+  render('');
+  return div('stack',small(t('Latest 200 token, publication, sync and trash records. For verified publication history see Audit log.',
+    '토큰·게시·동기화·휴지통의 최근 200건입니다. 게시 기록 검증은 감사 로그를 이용하세요.')),
+    search(t('Filter recent events','최근 이벤트 검색'),render),entries);
+}
+
+function usagePanel() {
+  const t=localized,results=div('stack'),name=el('input',{placeholder:t('All repositories','전체 저장소')});
+  const action=btn(t('Calculate usage','사용량 계산'),async()=>{
+    action.disabled=true;
+    try {
+      const repo=name.value.trim();
+      const r=await api('/inspection'+query(repo?{view:'usage',repo}:{view:'usage'}));
+      results.replaceChildren(
+        opsStat(t('Live logical bytes','현재 논리 사용량'),bytes(r.logical_bytes)),
+        opsStat(t('Unique live content','현재 중복 제거 후'),bytes(r.unique_bytes)),
+        opsStat(t('Shared content savings','중복 제거 절감량'),bytes(r.logical_bytes-r.unique_bytes)),
+        opsStat(t('Only in history','이력 전용'),bytes(r.history_only_bytes)),
+        opsStat(t('Unexpired staged uploads','유효한 임시 업로드'),bytes(r.staged_bytes)),
+        opsStat(t('New distinct content in 7 days','최근 7일 신규 고유 콘텐츠'),bytes(r.new_unique_bytes_7d)),
+        small(t('Logical catalog estimates. History can still be referenced by public snapshots. Proxy content can be remote.',
+          '카탈로그 기준 추정치입니다. 이력은 공개 버전에서 참조할 수 있고 프록시 본문은 원격에 있을 수 있습니다.')));
+    }catch(err){results.textContent=explain(err);}
+    finally{action.disabled=false;}
+  });
+  return div('card stack',field(t('Repository usage','저장소 사용량'),name),action,results);
 }

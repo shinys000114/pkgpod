@@ -937,6 +937,9 @@ def exercise(port, routes, admin, upstream):
     call("getWebhookEvent", id="0"*32, expected=404)
     call("retryWebhookEvent", {"expected_attempt": 1}, id="0"*32, expected=404)
     assert call("getStartup")["check"] == "running"
+    assert call("inspectInstance")["security"]["authentication"] == 1
+    assert "events" in call("inspectInstance", view="events")
+    assert "unique_bytes" in call("inspectInstance", view="usage")
     snapshot = call("getDiagnostics")
     # No destination is configured on this single-volume server.
     call("previewStoragePlacement", expected=400, **placement)

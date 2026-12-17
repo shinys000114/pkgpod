@@ -136,6 +136,10 @@ pub async fn issue(api: &Api, mut p: Policy, json: bool) -> Result<()> {
 }
 #[derive(Debug, Subcommand)]
 pub enum Auth {
+    /// Explain direct and inherited roles, including an optional file path (admin).
+    Explain(crate::inspect::Filter),
+    /// Simulate removing a team without changing membership (admin).
+    Impact(crate::inspect::Filter),
     /// Explain a delegated token's current scope without using the secret.
     CanI {
         action: String,
@@ -150,17 +154,23 @@ pub enum Auth {
         explain: bool,
     },
 }
-pub async fn check(
-    api: &Api,
-    Auth::CanI {
-        action,
-        repo,
-        token_id,
-        path,
-        explain,
-    }: Auth,
-    json: bool,
-) -> Result<()> {
+pub async fn check(api: &Api, cmd: Auth, json: bool) -> Result<()> {
+    let (action, repo, token_id, path, explain) = match cmd {
+        Auth::Explain(f) => return crate::inspect::explain(api, f, json).await,
+        Auth::Impact(f) => {
+            if f.remove_team.is_none() {
+                return Err(Error::input("Choose --user and --remove-team"));
+            }
+            return crate::inspect::explain(api, f, json).await;
+        }
+        Auth::CanI {
+            action,
+            repo,
+            token_id,
+            path,
+            explain,
+        } => (action, repo, token_id, path, explain),
+    };
     let mut url = api.item("delegations", &token_id)?;
     url.path_segments_mut().unwrap().push("permissions");
     let rows: Vec<m::Decision> = api.read(api.client.get(url)).await?;

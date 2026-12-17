@@ -58,6 +58,12 @@ pub enum Key {
 
 #[derive(Debug, Subcommand)]
 pub enum DistributionCommand {
+    /// Compare HEAD to the public snapshot. Probe public HTTPS endpoints from this machine only with --external.
+    Check {
+        repo: String,
+        #[arg(long)]
+        external: bool,
+    },
     /// Browse generated indexes and public files, 100 children at a time (admin).
     #[command(visible_alias = "list-files")]
     Files {
@@ -384,6 +390,18 @@ pub(crate) async fn key(api: &Api, cmd: Key, json: bool) -> Result<()> {
 pub(crate) async fn run(api: &Api, cmd: DistributionCommand, json: bool) -> Result<()> {
     let client = &api.client;
     match cmd {
+        DistributionCommand::Check { repo, external } => {
+            crate::inspect::doctor(
+                api,
+                crate::inspect::Doctor {
+                    area: "repo".into(),
+                    repo: Some(repo),
+                },
+                external,
+                json,
+            )
+            .await
+        }
         DistributionCommand::Address {
             repo,
             host,
