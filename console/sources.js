@@ -29,7 +29,7 @@ async function sourcesView() {
   const sources = await api('/sources');
   const cards = sources.map(source => {
     const {input,version,checked_at} = source;
-    return div('row wrap spread account-row',div('flex',
+    return div('row wrap spread account-row',formatIcon(input.config.format),div('flex',
       div('row wrap',link(input.name,syncRoute(input.name)),badge(sourceModes[input.mode]),
         mono(formats[input.config.format]+' · v'+version),sourceState(source)),
       mono(input.url),input.config.format === 'files' && small(fileModes[input.files_mode || 'manifest']),
@@ -37,9 +37,22 @@ async function sourcesView() {
       small(tr("Last checked ")+when(checked_at)+' · '+sourceInterval(input.interval))),
       link(tr("Installation"),distributionRoute(input.name),'btn'));
   });
+  const failed=sources.filter(s=>s.last_error).length;
+  const errors=el('input',{type:'checkbox'});
+  const total=el('small',{role:'status'});
+  function applyFilter(term){
+    cards.forEach((card,i)=>{
+      const s=sources[i];
+      card.hidden=Boolean(errors.checked&&!s.last_error) || ![s.input.name,s.input.url,s.input.mode,s.input.config.format,formats[s.input.config.format]].join(' ').toLowerCase().includes(term);
+    });
+    total.textContent=cards.filter(card=>!card.hidden).length+' / '+cards.length;
+  }
+  const filter=search(localized('Find an upstream, name or format','원본 주소, 이름 또는 형식 검색'),applyFilter);
+  errors.onchange=()=>applyFilter(filter.querySelector('input').value.toLowerCase());
+  applyFilter('');
   return [title(tr("Mirrors and proxies"),link(tr("Upstream connection"),sourcesUrl+'/new','btn primary'),
     tr("Verify files from another server and publish a read-only repository.")),
-    cards.length ? div('panel',cards) : empty('server',tr("No upstreams yet"),
+    cards.length ? div('stack',div('row wrap spread',filter,check(localized('Failed only','실패만 보기')+' · '+failed,errors),total),div('panel',cards)) : empty('server',tr("No upstreams yet"),
       tr("Mirrors store all selected files. Proxies store requested files."))];
 }
 

@@ -8,7 +8,7 @@ function oidcConfig() {
     .then(res => res.ok ? res.json() : null).catch(() => null);
 }
 
-const accountPages = {server:localized("Server settings","서버 설정"),guide:localized("Getting started","시작 안내"),search:tr("Search all"),releases:tr("Releases"),operations:tr("Operations"),projects:tr("Projects"),github:'GitHub App',users:tr("Users"),teams:tr("Teams"),services:tr("Service accounts"),groups:tr("Repository groups"),templates:tr("Repository templates"),trash:tr("Trash"),sources:tr("Mirrors and proxies"),keys:tr("Signing keys"),distributions:tr("Public distribution"),tokens:tr("My tokens"),passkeys:tr("My passkeys")};
+const accountPages = {workspace:localized('My workspace','내 작업 공간'),server:localized("Server settings","서버 설정"),guide:localized("Getting started","시작 안내"),search:tr("Search all"),releases:tr("Releases"),operations:tr("Operations"),projects:tr("Projects"),github:'GitHub App',users:tr("Users"),teams:tr("Teams"),services:tr("Service accounts"),groups:tr("Repository groups"),templates:tr("Repository templates"),trash:tr("Trash"),sources:tr("Mirrors and proxies"),keys:tr("Signing keys"),distributions:tr("Public distribution"),tokens:tr("My tokens"),passkeys:tr("My passkeys")};
 const roleNames = {
   reader:tr("Read"), publisher:tr("Publish"), maintainer:tr("Publish and delete"),
   release_manager:tr("Rollback"), approver:tr("Approve"), repository_admin:tr("Repository admin"),
@@ -26,11 +26,11 @@ function select(label,choices) {
 
 function visiblePages(session) {
   if (!session) return [];
-  if (session.dev) return ['server','guide','search','releases','operations','projects','github','groups','templates','trash','sources','keys','distributions'];
-  const pages = session.admin ? Object.keys(accountPages) : ['search','guide','tokens','passkeys'];
+  if (session.dev) return ['workspace','server','guide','search','releases','operations','projects','github','groups','templates','trash','sources','keys','distributions'];
+  const pages = session.admin ? Object.keys(accountPages) : ['workspace','search','guide','tokens','passkeys'];
   return pages.filter(page => page !== 'passkeys' || session.passkeys);
 }
-const menuIcons = {
+const menuIcons = {workspace:'grid',
   search:'search',guide:'guide',server:'settings',sources:'compare',groups:'layers',templates:'grid',trash:'delete',
   distributions:'public',keys:'key',releases:'tag',projects:'folder',github:'branch',
   operations:'pulse',users:'person',teams:'team',services:'terminal'
@@ -72,7 +72,7 @@ function showSession(session) {
     admin.dataset.pages = menu;
     admin.replaceChildren();
     const sections = [
-      ['', ['search','guide','server']],
+      ['', ['workspace','search','guide','server']],
       [localized('Repositories','저장소 관리'),['sources','groups','templates','trash']],
       [localized('Delivery','배포'),['distributions','keys','releases','projects','github']],
       [localized('Administration','운영 및 권한'),['operations','users','teams','services']]
@@ -416,6 +416,16 @@ async function accountView(key,session,repoList,action) {
       ...['storage','permissions','deliveries','alerts','doctor'].map(id=>link(opsTabs[id],opsUrl(id),'btn')),
       ...['users','teams','services','keys','github','distributions'].filter(id=>visiblePages(session).includes(id)).map(id=>link(accountPages[id],accountUrl(id),'btn')));
     page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : div('stack',shortcuts,await startupView())];
+  }
+  if (key === 'workspace') {
+    const [repos,profiles]=await Promise.all([repoList,api('/repository-profiles?readable=true')]);
+    const map=new Map(profiles.map(p=>[p.name,p]));
+    const panel=el('personal-workspace',{});
+    panel.viewProps={create:createRepo,...podNavigation.visits(),repos:repos.map(({name,head})=>{
+      const profile=map.get(name);
+      return {name,head,format:formats[profile?.format] || tr("Repository"),published:formats[profile?.published],live:profile?.version};
+    })};
+    page=[title(accountPages.workspace,link(tr("All repositories"),'#/','btn')),customElements.get('personal-workspace')?panel:link(accountPages.guide,accountUrl('guide'))];
   }
   if (key === 'guide') page = gettingStarted(session,await repoList);
   if (key === 'search') page = globalSearch(await repoList);
@@ -792,14 +802,23 @@ async function accessView(repo,access,session,container,source) {
     const allowed = source ? ['reader'] : Object.keys(roleNames);
     const role = select(tr("Role"),allowed.map(k => [k,actionName(k)]));
     const hint = small('');
-    role.onchange = () => {
-      hint.textContent = ({
+    subject.onchange = role.onchange = () => {
+      const [type,name]=subjects[subject.value] || [];
+      const exists=grants.some(g=>g.name===name && g.subject===type && g.role===role.value);
+      hint.textContent = exists ? localized('Already granted directly. Select a different role or subject.','이미 직접 부여한 권한입니다. 다른 역할 또는 대상을 선택하세요.') : ({
+        reader:localized('Read versions and download files.','버전 조회와 파일 다운로드를 허용합니다.'),
+        publisher:localized('Read and publish content.','조회와 게시를 허용합니다.'),
+        maintainer:localized('Includes deleting files from the next version.','다음 버전에서 파일을 삭제할 수 있습니다.'),
+        approver:localized('Review rollback plans submitted by others.','다른 사용자가 요청한 롤백을 검토합니다.'),
+        release_manager:localized('Can request a rollback. Review requirements still apply.','롤백을 요청할 수 있으며 승인 정책이 적용됩니다.'),
         unprotect:tr("Can remove rollback approval requirements. With settings access, can also remove file overwrite and deletion restrictions."),
         permanent_delete:tr("Records permission only. Permanent history deletion is unavailable.")
       })[role.value] || '';
     };
+    role.onchange();
     editor(tr("Grant role"),[field(tr("Target"),subject),field(tr("Role"),role),small(tr("All roles include read access.")),hint],tr("Grant"),() => {
       const [type,name] = subjects[subject.value];
+      if (grants.some(g=>g.name===name && g.subject===type && g.role===role.value)) throw new Error(hint.textContent);
       return save([...grants,{subject:type,name,role:role.value}]);
     });
   }
@@ -929,6 +948,14 @@ function delegationPanel(items,repos,session) {
       scope.append(check(r.name,input));return input;
     });
     const permissions=div('delegation-options'),tools=div('delegation-options');
+    const selected=el('small',{role:'status'});
+    const repoSearch=el('input',{type:'search','aria-label':tr("Search repositories"),placeholder:tr("Search repositories")});
+    function filterRepos(){
+      const term=repoSearch.value.trim().toLowerCase();
+      for (const box of repositories) box.parentElement.hidden=!box.checked && !box.value.toLowerCase().includes(term);
+      selected.textContent=t('Selected repositories · ','선택한 저장소 · ')+repositories.filter(box=>box.checked).length+' / 64';
+    }
+    repoSearch.oninput=filterRepos;scope.onchange=filterRepos;filterRepos();
     const descriptions={
       repository_list:t('List repositories','저장소 목록'),repository_get:t('Repository details','저장소 정보'),
       instance_info:t('Instance information','인스턴스 정보'),policy_explain:t('Explain access','권한 설명'),
@@ -995,11 +1022,12 @@ function delegationPanel(items,repos,session) {
     const output=div('stack'),error=alertBox();
     const submit=el('button',{class:'primary'},t('Review permissions','권한 미리보기'));
     const reviewLabel=submit.textContent;
-    const form=el('form',{class:'card stack'},field(t('Token name','토큰 이름'),name),field(t('Use with','사용 목적'),audience),
+    const form=el('form',{class:'card stack delegation-form'},
+      div('cards',field(t('Token name','토큰 이름'),name),field(t('Use with','사용 목적'),audience)),
       small(t('Leave ownership fields empty for personal use. A team limits this grant to its current permissions.',
         '개인용은 소유 설정을 비워 두세요. 팀을 지정하면 해당 팀의 현재 권한 안에서만 사용할 수 있습니다.')),
-      field(t('Team (optional)','팀 (선택)'),team),session.admin && field(t('Service account (optional)','서비스 계정 (선택)'),service),
-      el('strong',{},t('Repositories','저장소')),scope,field(t('Preset','프리셋'),preset),
+      div('cards',field(t('Team (optional)','팀 (선택)'),team),session.admin && field(t('Service account (optional)','서비스 계정 (선택)'),service)),
+      div('row wrap spread',el('strong',{},t('Repositories','저장소')),selected),repositories.length>6 && repoSearch,scope,field(t('Preset','프리셋'),preset),
       el('strong',{},t('Allowed actions','허용할 작업')),permissions,clientHint,tools,
       small(t('A second user must approve a delegated rollback. Version actions cover a full repository.',
         '위임 토큰으로 롤백하려면 다른 사용자의 승인이 필요합니다. 버전 작업은 저장소 전체에 적용됩니다.')),
@@ -1020,14 +1048,14 @@ function delegationPanel(items,repos,session) {
       output,error,div('dialog-actions',btn(tr("Cancel"),()=>{
         content.replaceChildren();create.focus();
       }),submit));
-    let reviewed='';
-    form.oninput=()=>{reviewed='';output.replaceChildren();submit.textContent=reviewLabel;error.textContent='';};
+    let reviewed='',revision=0;
+    form.oninput=()=>{revision++;reviewed='';output.replaceChildren();submit.textContent=reviewLabel;error.textContent='';};
     const split=input=>input.value.split(',').map(s=>s.trim()).filter(Boolean);
     const values=node=>[...node.querySelectorAll('input:checked')].map(e=>e.value);
     form.onsubmit=async event=>{
       event.preventDefault();
       const repos=repositories.filter(r=>r.checked).map(r=>r.value);
-      if(!repos.length){error.textContent=t('Select a repository.','저장소를 선택하세요.');return;}
+      if(!repos.length || repos.length>64){error.textContent=t('Select 1–64 repositories.','저장소를 1~64개 선택하세요.');scope.scrollIntoView({block:'center'});repositories[0]?.focus();return;}
       const policy={name:name.value.trim(),audience:audience.value,repos,team:team.value.trim()||null,service:service.value.trim()||null,
         prefixes:split(prefixes),packages:split(packages),publish_packages:split(publishPackages),actions:values(permissions),tools:values(tools),
         ttl_seconds:ttl.valueAsNumber*60,idle_seconds:idle.valueAsNumber*60,requests_per_minute:rpm.valueAsNumber,
@@ -1036,13 +1064,27 @@ function delegationPanel(items,repos,session) {
       error.textContent='';submit.disabled=true;
       try {
         if(reviewed!==data){
+          const checkRevision=revision;
           const rows=await api('/delegations/preview',policy);
-          output.replaceChildren(...decisions(rows));
-          if(!rows.some(r=>!r.allowed && r.reason!=='token')){
+          if(!form.isConnected || revision!==checkRevision)return;
+          const area=[...policy.prefixes,...policy.packages].join(', ')||t('Whole repository','저장소 전체');
+          output.replaceChildren(div('callout stack',
+            el('strong',{},policy.name+' · '+policy.audience.toUpperCase()+' · '+ttl.value+t(' min','분')),
+            small([policy.team,policy.service,area].filter(Boolean).join(' · ')),
+            policy.tools.length && policy.audience==='mcp' ? small('MCP · '+policy.tools.join(', ')) : '',
+            policy.publish_packages.length ? small(t('Publish only · ','게시 제한 · ')+policy.publish_packages.join(', ')):'',
+            policy.networks.length ? small('CIDR · '+policy.networks.join(', ')):''),
+            ...decisions(rows));
+          if(rows.length && !rows.some(r=>!r.allowed && r.reason!=='token')){
             reviewed=data;submit.textContent=t('Issue scoped token','범위 지정 토큰 발급');
           }
           output.scrollIntoView({block:'nearest'});
-        } else showIssuedToken(await api('/delegations',policy));
+        } else {
+          const issued=await api('/delegations',policy);
+          reviewed='';
+          content.replaceChildren();
+          if(form.ownerDocument===document && content.isConnected)showIssuedToken(issued);
+        }
       } catch(err){error.textContent=explain(err);}
       finally {submit.disabled=false;}
     };

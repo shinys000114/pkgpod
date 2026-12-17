@@ -664,8 +664,18 @@ function distributionForm(repo,head,config,keys,custom,initial) {
       if (!form.isConnected || JSON.stringify(input()) !== JSON.stringify(data)) return;
       const agree = toggle(false);
       agree.required = true;
-      const files = el('details',{},el('summary',{},tr("Source files ")+snapshot.files.length+tr(" · ")+
-        bytes(size)),snapshot.files.map(file => div('mono',file.path)));
+      const files = el('details',{},el('summary',{},tr("Source files ")+snapshot.files.length+tr(" · ")+bytes(size)));
+      // A preview can cover thousands of objects. Only create rows on expansion.
+      let cursor=0;
+      const more=btn(localized('Show more files','파일 더 보기'),append);
+      function append(){
+        more.remove();
+        const batch=snapshot.files.slice(cursor,cursor+100);
+        cursor+=batch.length;
+        files.append(...batch.map(file=>div('mono',file.path)));
+        if(cursor<snapshot.files.length)files.append(more);
+      }
+      files.ontoggle=()=>{if(files.open&&!cursor)append();};
       const removed = config?.format === 'deb' && data.format === 'deb' ?
         aptSuites(config).filter(name => !aptSuites(data).includes(name)) : [];
       const fields = [

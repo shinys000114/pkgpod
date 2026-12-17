@@ -336,3 +336,46 @@ dialog:has(.file-detail) .title {
   border-bottom: 1px solid var(--border);
   padding-bottom: 12px;
 }
+.delegation-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  max-height: 19rem;
+  overflow: auto;
+  gap: 6px;
+  padding: 4px;
+}
+.delegation-options:empty {
+  display: none;
+}
+.delegation-options .choice {
+  min-height: 38px;
+  border: 1px solid var(--border);
+  padding: 6px 9px;
+  border-radius: 7px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.delegation-options .choice:has(:checked) {
+  background: var(--tint);
+  border-color: var(--accent);
+}
+.delegation-options .stack {
+  gap: 3px;
+}
+.delegation-form > .cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr));
+}
+.server-links {
+  margin-bottom: 10px;
+}
+@media (max-width: 420px) {
+  header {
+    gap: 1px;
+  }
+  header .activity {
+    width: 30px;
+  }
+  header #language {
+    max-width: 65px;
+  }
+}

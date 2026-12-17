@@ -122,3 +122,7 @@ panel(
   'startup-settings',
   defineAsyncComponent(() => import('./StartupSettings.vue')),
 );
+panel(
+  'personal-workspace',
+  defineAsyncComponent(() => import('./Workspace.vue')),
+);

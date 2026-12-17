@@ -26,8 +26,12 @@ function opsStorage({volumes,cache}) {
       opsStat(tr("Minimum free space"),bytes(v.reserve_bytes)),
       opsStat(tr("Reserved for writes"),v.reserve_bytes ? bytes(v.in_flight_bytes) : tr("Tracking off"))
     ] : small(v.attached ? tr("Device connected. Capacity unavailable.") : tr("Connection and capacity unknown. Check the server mount."))));
+  const distinct=new Set(volumes.map(v=>v.filesystem_index));
   return div('stack',
-    el('h2',{},tr("Primary storage volumes")),
+    div('row spread wrap',el('h2',{},tr("Primary storage volumes")),link(opsTabs.doctor,opsUrl('doctor'),'btn')),
+    div('box',opsStat(localized('Volumes online','온라인 볼륨'),volumes.filter(v=>v.online).length+' / '+volumes.length),
+      opsStat(localized('File systems','파일시스템'),distinct.size),
+      volumes.some(v=>v.reserve_blocked||!v.online||!v.usable_bytes)&&small(localized('Review mount availability and reserved space before scheduling writes.','쓰기 작업을 예약하기 전에 마운트와 예약 공간을 확인하세요.'))),
     small(tr("Volumes with the same file system ID share space. Write capacity subtracts minimum free space and reservations from available space.")),
     div('cards',disks),
     usagePanel(),

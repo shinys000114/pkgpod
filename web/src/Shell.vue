@@ -1,10 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
 import { watch, watchEffect, ref, nextTick, onUnmounted } from 'vue';
+import NoticeHistory from './Activity.vue';
 import { useRoute } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { PopoverRoot, PopoverContent, PopoverTrigger, PopoverPortal, PopoverClose } from 'reka-ui';
 import {
+  LayoutDashboard,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -35,13 +37,14 @@ const { t } = useI18n();
 const store = useShell();
 const route = useRoute();
 const sections = [
-  { name: '', keys: ['search', 'guide', 'server'] },
+  { name: '', keys: ['workspace', 'search', 'guide', 'server'] },
   { name: 'repositories', keys: ['sources', 'groups', 'templates', 'trash'] },
   { name: 'delivery', keys: ['distributions', 'keys', 'releases', 'projects'] },
   { name: 'automation', keys: ['github', 'operations'] },
   { name: 'access', keys: ['users', 'teams', 'services'] },
 ];
 const icons: Record<string, typeof Menu> = {
+  workspace: LayoutDashboard,
   search: Search,
   guide: BookOpen,
   server: Settings2,
@@ -167,6 +170,7 @@ watchEffect(() => {
     >
       <Menu :size="20" />
     </button>
+    <NoticeHistory v-if="store.owner" />
     <PopoverRoot>
       <PopoverTrigger id="appearance" :title="t('appearance')" :aria-label="t('appearance')"
         ><Palette :size="18"

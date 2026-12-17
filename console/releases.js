@@ -517,7 +517,8 @@ function githubPreflight(name,head,session) {
           'Workflow '+target.workflow_id].join(' · ')));
       }
       const tokens=items.filter(x=>x.policy.audience==='api' && x.policy.repos.includes(name));
-      if(!tokens.length)result.append(small(t('No delegated API tokens found for this target.','대상 저장소에 발급된 API 위임 토큰이 없습니다.')));
+      if(!tokens.length)result.append(div('row wrap',small(t('No delegated API tokens found for this target.','대상 저장소에 발급된 API 위임 토큰이 없습니다.')),
+        !session.dev&&link(accountPages.tokens,accountUrl('tokens'),'btn')));
       else{
         const token=select(t('Token ID','토큰 ID'),tokens.map(x=>[x.id,x.policy.name+' · '+x.id]));
         const details=div('stack');
@@ -529,7 +530,8 @@ function githubPreflight(name,head,session) {
             if(token.value!==item.id)return;
             details.append(small(t('Expires ','만료 ')+when(item.expires_at)),
               item.expires_at*1000<=Date.now()?badge(t('Expired','만료됨'),'delete'):small(item.policy.networks.join(', ')));
-            for(const r of rules.filter(x=>x.repo===name && ['artifact.create','artifact.overwrite'].includes(x.action))){
+            if(item.policy.publish_packages.length)details.append(small(t('Publication limited to ','게시 가능한 패키지 · ')+item.policy.publish_packages.join(', ')));
+            for(const r of rules.filter(x=>x.repo===name && ['artifact.create','artifact.overwrite','apt.refresh'].includes(x.action))){
               details.append(mono([r.path||'/',r.action,r.allowed?'✓':'✗',r.reason].join(' · ')));
             }
             if(item.policy.upload_bytes)details.append(small(item.published_bytes+' / '+item.policy.upload_bytes+' B'));

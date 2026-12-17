@@ -86,7 +86,12 @@ function exportSelection(view) {
 async function githubAppsView(repos) {
   const items = await api(installationsApi);
   return [title('GitHub App',btn(tr("Refresh"),()=>navigate()),tr("Choose repositories and features for each installation and review runner results.")),
-    div('stack',div('card stack',small(tr("Import lists and results from trusted runners. Exclude tokens and private keys.")),
+    div('stack',div('box stack',
+      el('strong',{},localized('Publish from GitHub Actions','GitHub Actions에서 게시')),
+      small(localized('For package uploads, open CI/CD integration in the destination repository. Use GitHub App below for installation inventory, checks and runner reports.',
+        '패키지 업로드는 대상 저장소의 CI/CD 연결에서 설정합니다. 아래 GitHub App은 설치 목록, 검사 결과와 실행기 보고를 관리합니다.')),
+      div('row wrap',link(tr("All repositories"),'#/','btn'),link(opsTabs.deliveries,opsUrl('deliveries'),'btn'))),
+      div('card stack',small(tr("Import lists and results from trusted runners. Exclude tokens and private keys.")),
       div('row wrap',importAppData(items,false),importAppData(items,true))),
     ...items.map(view=>{
       const {inventory:i} = view;

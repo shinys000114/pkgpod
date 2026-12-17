@@ -150,13 +150,16 @@ function requestError(path,status,result) {
     status === 410 ? tr("Plan expired. Review it again.") :
     status === 409 ? tr("State changed. Refresh and check again.") :
     status === 404 ? tr("Item not found.") : tr("Could not process the request.");
-  return Object.assign(new Error(msg+' '+(result?.message || status)),{status,code:result?.code});
+  const request = result?.request_id;
+  const detail = result?.message && result.message !== msg ? ' '+result.message : '';
+  return Object.assign(new Error(msg+detail+(request ? ' · '+localized('Request ID','요청 ID')+' '+request : '')),{status,code:result?.code});
 }
 const explain = err => err instanceof TypeError ? tr("Check the server connection and retry.") : err.message;
 let toastTimer;
 function notice(...content) {
   clearTimeout(toastTimer);
   $('#toast').replaceChildren(...content);
+  window.dispatchEvent(new CustomEvent('pkgpod:notice',{detail:$('#toast').textContent}));
   toastTimer = setTimeout(() => $('#toast').replaceChildren(),8000);
 }
 function copy(label,value) {

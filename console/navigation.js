@@ -187,7 +187,7 @@ const podNavigation = (() => {
       render();
     }),small(tr("Keep the last 20 saved searches in this browser."))),list);
   }
-  return {begin,refresh,reset,star,settings,tools,filterBy,searches,
+  return {visits:()=>({stars:options.stars||[],recent}),begin,refresh,reset,star,settings,tools,filterBy,searches,
     canInspect:()=>pages.includes('operations'),zone:()=>['Asia/Seoul','UTC'].includes(options.zone)?options.zone:undefined,
     layout:()=>options.layout==='cards'?'cards':'rows',setLayout:value=>save('layout',value),
     dismissed:()=>options.dismissed===true,dismiss:value=>save('dismissed',value)};

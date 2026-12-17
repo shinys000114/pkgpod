@@ -100,6 +100,11 @@ function overview({name,head,profile:p},section,source,admin) {
         link(tr("Compare"),route(name,'/diff/'+p.version+'/'+head),'btn'),
         admin && !source && link(localized('Review public update','공개 배포 업데이트 검토'),distributionRoute(name),'btn primary')),
       !admin && !p.published && small(publicStatus(p))),
+    div('row wrap',
+      head>0 && link(tr("Version history"),route(name,'/versions'),'btn'),
+      p.published && !oci && admin && link(localized('Published files','배포 파일'),route(name,'/published'),'btn'),
+      source && link(tr("Sync"),syncRoute(name),'btn'),
+      link(tr("Permissions"),route(name,'/access'),'btn')),
     admin && preferences(p,source),
     div('card stack',el('h3',{},'CLI'),commands.map(cmd => div('row spread',mono(cmd),copy(tr("Copy"),cmd))))));
 }
@@ -166,8 +171,10 @@ function gettingStarted(session,repos) {
     div('card stack',el('h2',{},localized('From upload to installation','업로드부터 설치까지')),
       localized('Publish files together to create a version. Choose that version under Public distribution to generate indexes and installation instructions. A later upload leaves the public version pinned.','파일을 함께 게시하면 저장소 버전이 생깁니다. 공개 배포에서 버전을 선택하면 색인과 설치 안내가 생성됩니다. 파일을 더 올려도 공개 버전은 유지됩니다.'),
       session.admin && div('row wrap',btn(tr("Create repository"),createRepo,'primary','plus'),link(accountPages.server,accountUrl('server'),'btn'))),
+    div('card stack',el('h2',{},localized('How content arrives','콘텐츠를 가져오는 방식')),
+      small(localized('Hosted receives your uploads. Mirror keeps the selected upstream in sync. Proxy downloads files on demand. Fork starts an editable copy. Group combines repositories of one format.','Hosted는 직접 게시합니다. Mirror는 선택한 원본을 동기화하고 Proxy는 요청 시 파일을 가져옵니다. Fork는 수정 가능한 사본을 만들고 Group은 같은 형식의 저장소를 묶습니다.'))),
     div('card stack',el('h2',{},localized('Choose a format','형식 선택')),
-      ...Object.entries(formats).map(([id,label]) => el('details',{},el('summary',{},label),small(formatAdvice(id)),mono('pkgpod guide '+id)))),
+      ...Object.entries(formats).map(([id,label]) => el('details',{},el('summary',{},formatIcon(id),' ',label),small(formatAdvice(id)),mono('pkgpod guide '+id)))),
     div('card stack',el('h2',{},localized('Find a command or page','명령과 페이지 찾기')),
       small(localized('Ctrl+K or ⌘K opens search. Teams contain users. Groups combine repositories.','Ctrl+K 또는 ⌘K로 화면을 찾습니다. 팀은 사용자 묶음이고 그룹은 저장소 묶음입니다.')),mono('pkgpod guide')))];
 }
