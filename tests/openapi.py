@@ -81,6 +81,7 @@ def check_models():
     model += (ROOT / "crates/model/src/centers.rs").read_text().split("pub struct CenterListing")[0]
     model += (ROOT / "crates/model/src/downloads.rs").read_text()
     model += (ROOT / "crates/model/src/identity.rs").read_text()
+    model += (ROOT / "crates/model/src/delegation.rs").read_text()
     model += (ROOT / "crates/model/src/directory.rs").read_text()
     model += (ROOT / "crates/model/src/addresses.rs").read_text()
     model += (ROOT / "crates/model/src/distribution.rs").read_text()
@@ -109,7 +110,7 @@ def check_models():
         schema = SPEC["components"]["schemas"][name]
         expected = {k: rust_type(v) for k, v in schema["properties"].items()}
         assert actual == expected, (name, actual, expected)
-        optional = {"GroupInput": {"live_proxy", "write_target"}, "SourceInput": {"images", "files_mode"}, "DistributionInput": {"key_routes","apt_policy","additional_suites","apt_selections"}, "InstallGuide": {"apt_commands", "apt_deb822"}, "KeyRoutes": set(actual)}.get(name, set())
+        optional = {"Delegation": {"team", "service", "prefixes", "packages", "publish_packages", "tools", "networks", "requests_per_minute", "idle_seconds", "upload_bytes"}, "GroupInput": {"live_proxy", "write_target"}, "SourceInput": {"images", "files_mode"}, "DistributionInput": {"key_routes","apt_policy","additional_suites","apt_selections"}, "InstallGuide": {"apt_commands", "apt_deb822"}, "KeyRoutes": set(actual)}.get(name, set())
         assert set(schema.get("required", [])) == actual.keys() - optional, name
         assert schema["additionalProperties"] is False, name
 
@@ -1017,6 +1018,18 @@ def exercise(port, routes, admin, upstream):
     assert rights["direct_upload"] and rights["kind"] == "hosted"
     assert rights["grants"][0]["grant"] == grants[0]
     assert rights["grants"][0]["rights"]["approve"]
+    policy = dict(name="metadata", repos=[repo["name"]], audience="api", actions=["artifact.read","artifact.download"], ttl_seconds=600)
+    decisions = call("previewDelegation", policy)
+    call("issueDelegation", policy)
+    delegation, = call("listDelegations")
+    token_id = delegation["id"]
+    assert call("delegationPermissions", id=token_id) == decisions
+    assert call("delegationHistory", id=token_id)[0]["event"] == "issued"
+    reduced = call("restrictDelegation", dict(actions=["artifact.download"], tools=[], repos=[]), id=token_id)
+    assert sum(d["allowed"] for d in reduced) == 1
+    call("rotateDelegation", {"grace_seconds": 0}, id=token_id)
+    replacement, = call("listDelegations")
+    call("revokeDelegation", id=replacement["id"])
     issued = call("issueToken", {"repo": repo["name"], "role": "reader", "ttl_seconds": 600})
     reader = Client(port, routes, visited)
     reader.scheme = "repositoryToken"

@@ -28,6 +28,8 @@ currentRequestContext current_request_context get /api/v1/auth/context
 currentUser current_user get /api/v1/auth/me
 decideSync decide_sync post /api/v1/queue/{id}/decision
 defineTemplate define_template post /api/v1/templates
+delegationHistory delegation_history get /api/v1/delegations/{id}/history
+delegationPermissions delegation_permissions get /api/v1/delegations/{id}/permissions
 diffVersions diff_versions get /api/v1/repos/{name}/diff
 disableServiceAccount disable_service_account post /api/v1/service-accounts/{name}/disable
 downloadFile download_file get /api/v1/repos/{name}/download
@@ -78,6 +80,7 @@ getWebhookEvent get_webhook_event get /api/v1/webhooks/{id}
 health health get /api/v1/health
 inspectSubmission inspect_submission get /api/v1/repos/{name}/requests/{id}/files/{receipt}
 internalCenter internal_center get /api/v1/centers/{id}/page
+issueDelegation issue_delegation post /api/v1/delegations
 issueFileRequest issue_file_request post /api/v1/repos/{name}/requests
 issueServiceToken issue_service_token post /api/v1/service-accounts/{name}/tokens
 issueToken issue_token post /api/v1/tokens
@@ -86,6 +89,7 @@ listAudit list_audit get /api/v1/audit
 listBundles list_bundles get /api/v1/bundles
 listCenters list_centers get /api/v1/centers
 listChannels list_channels get /api/v1/channels
+listDelegations list_delegations get /api/v1/delegations
 listDirectory list_directory get /api/v1/directory
 listDistributions list_distributions get /api/v1/distributions
 listExpiries list_expiries get /api/v1/expiry
@@ -127,6 +131,7 @@ peopleOverview people_overview get /api/v1/people
 previewAddress preview_address post /api/v1/addresses/preview
 previewAuditRetention preview_audit_retention post /api/v1/audit/retention/preview
 previewBranchMerge preview_branch_merge post /api/v1/repos/{name}/refs/merge/preview
+previewDelegation preview_delegation post /api/v1/delegations/preview
 previewDirectory preview_directory post /api/v1/directory/preview
 previewFile preview_file post /api/v1/repos/{name}/file-preview
 previewFoldDates preview_fold_dates post /api/v1/repos/{name}/fold-dates/preview
@@ -152,14 +157,17 @@ reportGithubStatus report_github_status post /api/v1/github/installations/report
 reportGithubTarget report_github_target post /api/v1/repos/{name}/github/{installation}/{repository}
 restoreFiles restore_files post /api/v1/repos/{name}/restore
 restoreRepository restore_repository post /api/v1/trash/{name}/restore
+restrictDelegation restrict_delegation post /api/v1/delegations/{id}/restrict
 resumeProject resume_project post /api/v1/projects/{id}/resume
 retireTemplate retire_template delete /api/v1/templates/{name}/{version}
 retryWebhookEvent retry_webhook_event post /api/v1/webhooks/{id}/retry
 reviewSubmissions review_submissions post /api/v1/repos/{name}/requests/{id}/review
+revokeDelegation revoke_delegation delete /api/v1/delegations/{id}
 revokeServiceToken revoke_service_token delete /api/v1/service-accounts/{name}/tokens/{id}
 revokeShare revoke_share delete /api/v1/repos/{name}/shares/{id}
 revokeToken revoke_token delete /api/v1/tokens/{id}
 rollback rollback post /api/v1/repos/{name}/rollback
+rotateDelegation rotate_delegation post /api/v1/delegations/{id}/rotate
 saveAlert save_alert post /api/v1/alerts/rules
 saveCenter save_center post /api/v1/centers
 saveOperationPlan save_operation_plan post /api/v1/operations/plans

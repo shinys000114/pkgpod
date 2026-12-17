@@ -72,7 +72,9 @@ pub(super) fn credential(headers: &HeaderMap) -> Option<&str> {
 impl FromRequestParts<App> for Service {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &App) -> ApiResult<Self> {
-        let actor = if let Some(super::mcp::Subject(actor)) =
+        let actor = if let Some(allowed) = parts.extensions.get::<super::delegation::Authorized>() {
+            allowed.0.clone()
+        } else if let Some(super::mcp::Subject(actor)) =
             parts.extensions.get::<super::mcp::Subject>()
         {
             actor.clone()
@@ -224,6 +226,15 @@ pub(super) async fn revoke(s: Service, Path(id): Path<String>) -> ApiResult<Json
 }
 
 pub(super) fn protocol_actor(app: &App, req: &axum::extract::Request) -> m::Result<m::Actor> {
+    if let Some(allowed) = req.extensions().get::<super::delegation::Authorized>() {
+        return Ok(allowed.0.clone());
+    }
+    match incoming_actor(app, req)? {
+        m::Actor::Delegated(_) => Err(Error::Forbidden),
+        actor => Ok(actor),
+    }
+}
+pub(super) fn incoming_actor(app: &App, req: &axum::extract::Request) -> m::Result<m::Actor> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     if app.dev {
         return Ok(m::Actor::Development);
@@ -252,5 +263,9 @@ pub(super) fn protocol_actor(app: &App, req: &axum::extract::Request) -> m::Resu
     if token.is_empty() {
         return Err(invalid());
     }
-    Ok(m::Actor::Session(digest(token)))
+    Ok(if token.starts_with("ppd_") {
+        m::Actor::Delegated(digest(token))
+    } else {
+        m::Actor::Session(digest(token))
+    })
 }

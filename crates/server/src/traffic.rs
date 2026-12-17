@@ -435,7 +435,14 @@ pub(super) async fn govern(State(app): State<App>, mut req: Request, next: Next)
     if let Some(repo) = repo {
         let _ = ctx.repo.set(repo);
     }
-    let mut actor = auth::protocol_actor(&app, &req).ok();
+    let mut actor = auth::incoming_actor(&app, &req).ok();
+    if let Some(m::Actor::Delegated(digest)) = actor {
+        use axum::response::IntoResponse;
+        actor = match super::delegation::authorize(&app, &mut req, digest).await {
+            Ok(a) => Some(a),
+            Err(e) => return e.into_response(),
+        };
+    }
     if actor.is_none()
         && let Some(raw) = auth::credential(req.headers())
     {

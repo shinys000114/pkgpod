@@ -75,6 +75,28 @@ pub(super) fn configure(
     path: Option<&Path>,
     address: &str,
 ) -> Result<Router<App>, String> {
+    let management = if app.dev {
+        management
+    } else {
+        let state = Local {
+            database: app.database.clone(),
+            api: management.clone().with_state(app.clone()),
+            root: Url::parse(address)
+                .map_err(|_| "Invalid management address")?
+                .join("/api/v1/")
+                .expect("constant route"),
+            client: pkgpod_http::builder(false)
+                .no_proxy()
+                .build()
+                .map_err(|_| "Cannot prepare local MCP")?,
+        };
+        management.merge(
+            Router::new()
+                .route("/mcp/local", post(local_rpc))
+                .layer(DefaultBodyLimit::max(MAX_FRAME as usize))
+                .with_state(state),
+        )
+    };
     let Some(path) = path else {
         return Ok(management);
     };
@@ -232,30 +254,75 @@ impl Remote {
         )
             .into_response()
     }
-
-    fn route(&self, actor: m::Actor) -> ManagementRoute {
-        let router = self.local.clone();
-        Arc::new(move |request| {
-            let router = router.clone();
-            let actor = actor.clone();
-            Box::pin(async move {
-                let Ok(mut request) = Request::<reqwest::Body>::try_from(request) else {
-                    return axum::http::Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(Vec::<u8>::new())
-                        .unwrap()
-                        .into();
-                };
-                request.extensions_mut().insert(Subject(actor));
-                let response = router
-                    .oneshot(request.map(Body::new))
-                    .await
-                    .expect("infallible router");
-                response
-                    .map(|body| reqwest::Body::wrap_stream(body.into_data_stream()))
-                    .into()
-            })
+}
+fn route(router: Router, actor: m::Actor) -> ManagementRoute {
+    Arc::new(move |request| {
+        let router = router.clone();
+        let actor = actor.clone();
+        Box::pin(async move {
+            let Ok(mut request) = Request::<reqwest::Body>::try_from(request) else {
+                return axum::http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Vec::<u8>::new())
+                    .unwrap()
+                    .into();
+            };
+            request.extensions_mut().insert(Subject(actor));
+            let response = router
+                .oneshot(request.map(Body::new))
+                .await
+                .expect("infallible router");
+            response
+                .map(|body| reqwest::Body::wrap_stream(body.into_data_stream()))
+                .into()
         })
+    })
+}
+#[derive(Clone)]
+struct Local {
+    database: pkgpod_sqlite::Database,
+    api: Router,
+    root: Url,
+    client: reqwest::Client,
+}
+async fn local_rpc(
+    State(local): State<Local>,
+    auth: Option<axum::Extension<super::delegation::Authorized>>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    let Some(axum::Extension(super::delegation::Authorized(actor, policy))) = auth else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if policy.audience != "mcp" || headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if input["method"] == "tools/call"
+        && let Some(tool) = input["params"]["name"].as_str()
+        && policy.tools.iter().any(|t| t == tool)
+    {
+        let db = local.database.scoped(actor.clone());
+        let tool = tool.to_owned();
+        if !matches!(
+            tokio::task::spawn_blocking(move || db.record_tool(&tool)).await,
+            Ok(Ok(()))
+        ) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let tools = Mcp::delegated(&policy);
+    match tools
+        .dispatch_http(
+            local.root,
+            local.client,
+            route(local.api, actor),
+            "mcp:read mcp:plan mcp:apply",
+            input,
+        )
+        .await
+    {
+        Some(reply) => Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
@@ -338,7 +405,7 @@ async fn rpc(State(remote): State<Arc<Remote>>, headers: HeaderMap, body: Bytes)
         .dispatch_http(
             root,
             remote.client.clone(),
-            remote.route(actor),
+            route(remote.local.clone(), actor),
             &claims.scope,
             input,
         )

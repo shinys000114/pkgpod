@@ -61,7 +61,7 @@ class Mcp(identity.Identity):
                            clientInfo={"name": "pkgpod-test", "version": "1.0"})
                 self.assertEqual(info["protocolVersion"], "2025-11-25")
                 self.assertEqual(info["serverInfo"]["name"], "pkgpod")
-                self.assertEqual(set(info["capabilities"]), {"tools", "resources"})
+                self.assertEqual(set(info["capabilities"]), {"tools"} if token.startswith("ppd_") else {"tools", "resources"})
                 rpc("notifications/initialized", notify=True)
                 self.assertEqual(rpc("ping"), {})
                 tools = {item["name"]: item for item in rpc("tools/list")["tools"]}

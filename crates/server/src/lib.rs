@@ -6,6 +6,8 @@ mod auth;
 pub mod cleanup;
 mod console;
 mod dav;
+mod delegated_packages;
+mod delegation;
 mod distribution;
 mod downloads;
 mod endpoints;
@@ -92,6 +94,7 @@ trait Catalog:
     + Identity
     + Governance
     + Distributions
+    + m::Delegations
     + m::Sources
     + m::SyncQueue
     + m::Releases
@@ -120,6 +123,7 @@ impl<
         + Identity
         + Governance
         + Distributions
+        + m::Delegations
         + m::Sources
         + m::SyncQueue
         + m::Releases

@@ -77,13 +77,19 @@ async fn endpoint(
         let _ = shutdown.changed().await;
     };
     if let Some(acceptor) = tls {
-        axum::serve(tls::Tls::new(listener, acceptor), router)
-            .with_graceful_shutdown(signal)
-            .await
+        axum::serve(
+            tls::Tls::new(listener, acceptor),
+            router.into_make_service_with_connect_info::<super::delegation::Peer>(),
+        )
+        .with_graceful_shutdown(signal)
+        .await
     } else {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(signal)
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<super::delegation::Peer>(),
+        )
+        .with_graceful_shutdown(signal)
+        .await
     }
 }
 

@@ -90,11 +90,15 @@ pub(super) async fn restore(
 
 pub(super) async fn publish(
     s: Service,
+    auth: Option<axum::Extension<super::delegation::Authorized>>,
     Path(name): Path<String>,
     input: Payload<m::Publish>,
 ) -> ApiResult<Json<m::Version>> {
     let op = body(input)?;
     verify_publish(&s, &name, &op).await?;
+    if let Some(axum::Extension(auth)) = auth {
+        super::delegated_packages::verify(&s, &op, &auth.1.publish_packages).await?;
+    }
     s.query(move |db| db.publish(&name, &op)).await.map(Json)
 }
 

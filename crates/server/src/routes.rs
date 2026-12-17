@@ -54,6 +54,22 @@ fn accounts() -> Router<App> {
             "/service-accounts/{name}/tokens/{id}",
             axum::routing::delete(services::revoke),
         )
+        .route(
+            "/delegations",
+            get(delegation::list).post(delegation::issue),
+        )
+        .route("/delegations/preview", post(delegation::preview))
+        .route(
+            "/delegations/{id}",
+            axum::routing::delete(delegation::revoke),
+        )
+        .route(
+            "/delegations/{id}/permissions",
+            get(delegation::permissions),
+        )
+        .route("/delegations/{id}/history", get(delegation::history))
+        .route("/delegations/{id}/restrict", post(delegation::restrict))
+        .route("/delegations/{id}/rotate", post(delegation::rotate))
         .route("/tokens", get(auth::tokens).post(auth::issue))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))
 }
