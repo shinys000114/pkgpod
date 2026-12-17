@@ -63,6 +63,7 @@ def client(server, token):
         binary = isinstance(payload, bytes)
         body = payload if binary or payload is None else json.dumps(payload).encode()
         request = Request(server + "/api/v1/" + path, data=body, method=method, headers={
+            "User-Agent": "pkgpod-apt-publisher/1",
             "Authorization": "Bearer " + token,
             "Content-Type": "application/octet-stream" if binary else "application/json",
         })

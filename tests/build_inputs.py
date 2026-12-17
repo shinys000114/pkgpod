@@ -11,7 +11,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -31,6 +31,32 @@ class Inputs(unittest.TestCase):
         for ref in ("refs/heads/master", "refs/heads/build/test", "refs/tags/v1.0.1", "refs/pull/1/merge"):
             with self.assertRaises(ValueError):
                 apt_publish.channel(ref, "1.0.0")
+
+    def test_apt_preflight(self):
+        response = MagicMock()
+        stream = response.__enter__.return_value
+        with patch.object(apt_setup, "urlopen", return_value=response), patch.object(
+                apt_setup.subprocess, "run") as command:
+            command.return_value = subprocess.CompletedProcess([], 0, "artifact.create")
+            stream.read.return_value = b'{"paths":{}}'
+            with self.assertRaises(RuntimeError) as failure:
+                apt_setup.preflight("pkgpod", "https://example.org", {})
+            self.assertIn("CLI", str(failure.exception))
+            self.assertIn("restart", str(failure.exception))
+            command.return_value.stdout = "artifact.create, apt.refresh"
+            with self.assertRaisesRegex(RuntimeError, "server"):
+                apt_setup.preflight("pkgpod", "https://example.org", {})
+            stream.read.return_value = (ROOT / "api/openapi.json").read_bytes()
+            apt_setup.preflight("pkgpod", "https://example.org", {})
+
+    def test_apt_secret_safe_diagnostics(self):
+        params = ("token", "delegate", "--preview", "--prefix", "pool/main/dev")
+        for error in ('{"status":403,"message":"private"}', "private"):
+            result = subprocess.CompletedProcess([], 7, "private", error)
+            message = str(apt_setup.cli_error(params, result))
+            self.assertIn("pool/main/dev", message)
+            self.assertNotIn("private", message)
+            self.assertIn("HTTP 403" if error.startswith("{") else "exit 7", message)
 
     def test_apt_environment_guards(self):
         name = "pkgpod-apt-main"

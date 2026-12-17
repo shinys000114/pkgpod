@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 
 def gh(*args, data=None):
@@ -50,11 +51,57 @@ def environment(project, suite, reviewer, existing):
     return name
 
 
+def preflight(cli, server, env):
+    """Check both ends before prompting for credentials or changing GitHub."""
+    issues = []
+    help_text = subprocess.run([cli, "token", "delegate", "--help"], env=env,
+                               capture_output=True, text=True, timeout=15)
+    if help_text.returncode or "apt.refresh" not in help_text.stdout:
+        issues.append(f"The CLI at {cli} lacks apt.refresh. Upgrade it or select the new binary with --cli.")
+    url = server.rstrip("/") + "/api/v1/openapi.json"
+    request = Request(url, headers={"User-Agent": "pkgpod-apt-setup/1", "Cache-Control": "no-cache"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            routes = json.loads(response.read(4 << 20))["paths"]
+        if "post" not in routes.get("/api/v1/repos/{name}/distribution/refresh", {}):
+            issues.append(f"The server at {server} lacks apt.refresh. Upgrade and restart the service "
+                          "behind this URL. Check its executable and reverse proxy target.")
+    except (KeyError, ValueError, AttributeError, TypeError, OSError) as error:
+        # A gateway may hide the spec while still forwarding authenticated API calls.
+        print(f"Cannot verify {url} ({type(error).__name__}). The token preview will check permissions.",
+              file=sys.stderr)
+    if issues:
+        raise RuntimeError("\n".join(issues))
+
+
+def cli_error(params, result):
+    operation = "token preview" if "--preview" in params else params[0]
+    scope = " for " + params[params.index("--prefix") + 1] if "--prefix" in params else ""
+    # Never echo CLI streams. A login or issuance response may contain credentials.
+    try:
+        problem = json.loads(result.stderr)
+    except ValueError:
+        problem = {}
+    status = problem.get("status") if isinstance(problem, dict) else None
+    if not isinstance(status, int):
+        status = None
+    hint = {401: "Check the credentials and session lifetime.",
+            403: "Verify the account is an active server administrator.",
+            404: "Check the repository name and management URL.",
+            400: "Check apt.refresh support and the delegation policy.",
+            422: "Check the server version and delegation fields."}.get(
+                status, "Check CLI and server compatibility.")
+    reason = f"HTTP {status}" if isinstance(status, int) else f"exit {result.returncode}"
+    return RuntimeError(f"pkgpod {operation}{scope} failed ({reason}). {hint}")
+
+
 def configure(args):
     parsed = urlsplit(args.server)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or
             parsed.query or parsed.fragment or not re.fullmatch(r"[\w.-]+/[\w.-]+", args.github)):
         raise ValueError("Use an HTTPS management URL and GitHub owner/repository")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PKGPOD_", "GH_", "GITHUB_"))}
+    preflight(args.cli, args.server, env)
     if not sys.stdin.isatty():
         raise ValueError("Use an interactive terminal")
     if os.getenv("GH_DEBUG") or os.getenv("GH_HOST", "github.com") != "github.com":
@@ -67,13 +114,12 @@ def configure(args):
     existing = {item["name"] for item in api(f"repos/{project}/environments?per_page=100")["environments"]}
     if len(existing) >= 100:
         raise ValueError("Check the existing deployment environments manually")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PKGPOD_", "GH_", "GITHUB_"))}
 
     def cli(*params, password=None):
         result = subprocess.run([args.cli, "--server", args.server, "--json", *params], env=env,
                                 input=password, capture_output=True, text=True, timeout=60)
         if result.returncode:
-            raise RuntimeError(f"pkgpod {params[0]} failed. Check your login, server version and signed suites.")
+            raise cli_error(params, result)
         return json.loads(result.stdout)
 
     print(f"Target {project}, management {args.server}, APT repository {args.repo}")
@@ -117,4 +163,7 @@ if __name__ == "__main__":
     parser.add_argument("--github", required=True)
     parser.add_argument("--admin", required=True)
     parser.add_argument("--cli", default="pkgpod")
-    configure(parser.parse_args())
+    try:
+        configure(parser.parse_args())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"APT setup failed. {error}")
