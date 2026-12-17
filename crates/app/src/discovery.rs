@@ -54,7 +54,7 @@ fn index(cmd: &Command, ko: bool) -> String {
     for (en, kr, names) in TASKS {
         let visible = names
             .split_whitespace()
-            .filter(|n| cmd.find_subcommand(n).is_some())
+            .filter(|n| cmd.find_subcommand(n).is_some_and(|c| !c.is_hide_set()))
             .collect::<Vec<_>>();
         if !visible.is_empty() {
             text += &format!("\n{}\n  {}\n", if ko { kr } else { en }, visible.join("  "));
@@ -112,7 +112,9 @@ pub fn completion(shell: &str) -> io::Result<()> {
     let cmd = Options::command();
     let root = names(&cmd);
     let mut out = io::stdout().lock();
-    let children = cmd.get_subcommands().filter(|c| !names(c).is_empty());
+    let children = cmd
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set() && !names(c).is_empty());
     match shell {
         "fish" => {
             writeln!(
@@ -182,8 +184,9 @@ fn all_commands_are_discoverable() {
     let cmd = Options::command();
     let text = index(&cmd, true);
     for child in cmd.get_subcommands() {
-        assert!(
+        assert_eq!(
             text.split_whitespace().any(|s| s == child.get_name()),
+            !child.is_hide_set(),
             "{}",
             child.get_name()
         );
