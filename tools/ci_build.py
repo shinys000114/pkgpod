@@ -91,10 +91,14 @@ def assemble(root, arch, version, commit, release):
             shutil.copyfile(native, output / (name + "." + ext))
     for original, suffix in (("tested.json", "build.json"), ("installed.csv", "installed.csv")):
         shutil.copyfile(root / original, output / f"pkgpod-{label}-linux-{arch}.{suffix}")
+    write_checksums(output)
+
+
+def write_checksums(output):
     with (output / "SHA256SUMS").open("x") as out:
         for item in sorted(output.iterdir()):
             if item.name != "SHA256SUMS":
-                print(digest(item), " ", item.name, file=out)
+                print(f"{digest(item)}  {item.name}", file=out)
 
 
 if __name__ == "__main__":

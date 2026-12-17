@@ -35,6 +35,15 @@ class Inputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci_build.plan("workflow_dispatch", "refs/heads/dev", arch, revision)
 
+    def test_download_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            artifact = output / "pkgpod-1.0.0-rc2.dev+git.123-cli-linux-amd64.deb"
+            artifact.write_bytes(b"payload")
+            ci_build.write_checksums(output)
+            self.assertEqual((output / "SHA256SUMS").read_text(),
+                             f"{hashlib.sha256(artifact.read_bytes()).hexdigest()}  {artifact.name}\n")
+
     def test_workflow(self):
         text = build_inputs.WORKFLOW.read_text()
         pins = tomllib.loads(build_inputs.PINS.read_text())
