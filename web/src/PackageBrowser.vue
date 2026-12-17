@@ -80,7 +80,9 @@ const download = label('Download', '다운로드');
             </div>
           </td>
           <td>
-            <code>{{ file.version || '—' }}</code>
+            <code>{{ file.version || '—' }}</code><small class="brief-size">
+              · {{ file.displaySize }}</small
+            >
           </td>
           <td class="medium">{{ file.displaySize }}</td>
           <td>
@@ -123,11 +125,15 @@ td .badge {
   padding: 1px 6px;
 }
 td {
-  padding-block: 6px;
+  height: 44px;
+  padding-block: 4px;
   min-width: 0;
 }
 td code {
   overflow-wrap: anywhere;
+}
+.brief-size {
+  display: none;
 }
 @media (max-width: 900px) {
   .table,
@@ -135,7 +141,31 @@ td code {
     display: block;
   }
   thead {
+    display: block;
+  }
+  thead tr {
+    display: flex;
+    gap: 12px;
+    background: var(--soft);
+    padding: 3px 10px;
+  }
+  thead tr th:nth-child(n) {
+    width: auto;
+    padding: 0;
+  }
+  thead th:last-child {
     display: none;
+  }
+  thead .text {
+    font-size: 12px;
+    gap: 3px;
+    min-height: 36px;
+  }
+  tbody tr:hover {
+    background: var(--soft);
+  }
+  tbody tr:hover td {
+    background: transparent;
   }
   tr {
     display: grid;
@@ -163,8 +193,12 @@ td code {
   td .text[data-entry] {
     font-size: 14px;
   }
+  .brief-size {
+    display: inline;
+    font-size: 12px;
+  }
   td code {
-    display: block;
+    display: inline;
     font-size: 13px;
   }
   td .row {

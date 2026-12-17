@@ -1283,7 +1283,8 @@ let generation = 0, navigationReads;
 let currentRoute = location.hash;
 async function navigate() {
   if (main.querySelector('[data-dirty=true]') && !confirm(localized('Discard your unsaved changes?', '저장하지 않은 변경 사항을 버릴까요?'))) {
-    history.replaceState(null,'',currentRoute || '#/');
+    history.replaceState(history.state,'',currentRoute || '#/');
+    window.dispatchEvent(new CustomEvent('pkgpod:cancel-route'));
     return;
   }
   currentRoute = location.hash;

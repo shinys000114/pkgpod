@@ -2683,6 +2683,18 @@ def discovery_workflow(page, url):
     main.get_by_role("button", name="전체 경로").click()
     main.get_by_role("link", name="패키지", exact=True).click()
     expect(main.locator("tbody")).to_contain_text("1.2.3")
+    if page.evaluate("!!customElements.get('package-browser')"):
+        # A table may be visible and still have a wrapper intercept pointer events.
+        for width in (1280, 390):
+            page.set_viewport_size({"width":width, "height":820})
+            column = main.locator("package-browser th").first
+            column.get_by_role("button").click()
+            expect(column).to_have_attribute("aria-sort","ascending" if width==1280 else "descending")
+            main.locator("package-browser [data-entry]").first.click()
+            expect(dialog).to_contain_text(filename)
+            page.keyboard.press("Escape")
+            expect(dialog).not_to_be_visible()
+        page.set_viewport_size({"width":1280, "height":720})
     main.locator(".tabs").get_by_text("공개 배포", exact=True).click()
     expect(main.get_by_label("배포 형식", exact=True)).to_have_value("deb")
     # Publish as Files to check the difference between default and active format.

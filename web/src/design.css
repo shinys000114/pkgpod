@@ -384,3 +384,31 @@ dialog:has(.file-detail) .title {
     min-height: clamp(30px, 3.5vh, 36px);
   }
 }
+package-browser,
+personal-workspace,
+startup-settings,
+instance-branding {
+  display: block;
+  min-width: 0;
+}
+svg.format-icon {
+  display: inline-block;
+}
+@media (max-width: 600px) {
+  .new-repo .format-step .field {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+  }
+  .new-repo .format-step .field .label {
+    font-size: 12px;
+  }
+  .new-repo,
+  .new-repo > .stack {
+    gap: 8px;
+  }
+  .new-repo .box {
+    padding: 8px 12px;
+    line-height: 1.4;
+    font-size: 13px;
+  }
+}

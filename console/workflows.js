@@ -189,17 +189,20 @@ function preferences(p,source) {
     save.disabled = true;
     try {
       await api('/repository-profiles',{name:p.name,format:format.value,browse:listing.checked,expected_revision:p.revision});
+      panel.dataset.dirty='false';
       await navigate();
     } catch (err) {
       error.textContent = err.status === 409 ? localized('Preferences changed. Refresh before saving.','설정이 변경됐습니다. 새로 고침 후 다시 저장하세요.') : explain(err);
     } finally { save.disabled = false; }
   },'primary');
-  return div('card stack',el('h3',{},localized('Repository preferences','저장소 기본 설정')),
+  const panel=div('card stack',el('h3',{},localized('Repository preferences','저장소 기본 설정')),
       field(localized('Default for first publication','최초 공개 배포 기본 형식'),format),
       small(localized('Changing this preference leaves your files and current distribution intact.','기본 형식을 바꿔도 원본 파일과 현재 공개 배포가 유지됩니다.')),
       p.published !== 'oci' && check(localized('List public directories in a browser','브라우저에 공개 디렉터리 목록 제공'),listing),
       small(localized('Anyone can enumerate published paths and hashes at the distribution URL. Applies to future releases too. OCI uses registry tools.','누구나 배포 주소에서 공개된 경로와 해시를 볼 수 있습니다. 이후 배포에도 적용됩니다. OCI는 레지스트리 도구를 사용합니다.')),
       error,div('row',save));
+  panel.oninput=()=>{ panel.dataset.dirty=String(format.value!==p.format || listing.checked!==p.browse); };
+  return panel;
 }
 
 function uploadDestination(file,format,prefix='pool/main/') {

@@ -76,6 +76,9 @@ const router = createRouter({
   history: createWebHashHistory(),
   routes: [{ path: '/:pathMatch(.*)*', component: Shell }],
 });
+window.addEventListener('pkgpod:cancel-route', () => {
+  void router.replace(location.hash.slice(1) || '/');
+});
 window.addEventListener('pkgpod:session', (event) => {
   const session = (event as CustomEvent<Session>).detail;
   if (session.owner !== shell.owner) client.clear();
