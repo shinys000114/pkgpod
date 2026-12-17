@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import apt_publish
 import build_inputs
 import ci_build
 import linux_matrix
@@ -22,6 +23,40 @@ import package_matrix
 
 
 class Inputs(unittest.TestCase):
+    def test_apt_channels(self):
+        self.assertEqual(apt_publish.channel("refs/heads/dev", "1.0.1"), "dev")
+        self.assertEqual(apt_publish.channel("refs/tags/v1.0.0-rc1", "1.0.0-rc1"), "dev")
+        self.assertEqual(apt_publish.channel("refs/tags/v1.0.0", "1.0.0"), "main")
+        for ref in ("refs/heads/master", "refs/heads/build/test", "refs/tags/v1.0.1", "refs/pull/1/merge"):
+            with self.assertRaises(ValueError):
+                apt_publish.channel(ref, "1.0.0")
+
+    def test_apt_retry(self):
+        # Lose the refresh response after committing the Files version.
+        state = {"version": 1, "files": []}
+        calls = []
+        def send(method, route, payload=None):
+            calls.append(route)
+            if route.endswith("/files"):
+                return state
+            if route.endswith("/refresh"):
+                if calls.count(route) == 2:
+                    raise TimeoutError
+                return payload
+            if route.startswith("blobs?"):
+                return {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+            self.assertEqual(payload["base"], 1)
+            state.update(version=2, files=payload["put"])
+            return state
+
+        args = send, "packages", {"pool/main/dev/pkg.deb": b"one"}, "build"
+        with self.assertRaises(TimeoutError):
+            apt_publish.publish(*args)
+        self.assertEqual(apt_publish.publish(*args), 2)
+        with self.assertRaises(ValueError):
+            apt_publish.publish(send, "packages", {"pool/main/dev/pkg.deb": b"two"}, "build")
+        self.assertEqual(calls.count("repos/packages/publish"), 1)
+
     def test_build_selection(self):
         for branch, arch, days in (("dev", "both", 14), ("master", "both", 30),
                                    ("feature/cli", "amd64", 7), ("build/arm64/try", "arm64", 14)):

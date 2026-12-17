@@ -478,3 +478,46 @@ jobs:
           test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$SHA"
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             --title "pkgpod $VERSION" "${flags[@]}" assets/*
+
+  publish-apt:
+    needs: [plan, files, linux-notices, release]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' &&
+      vars.PKGPOD_APT_ENABLED == 'true' &&
+      needs.plan.result == 'success' && needs.files.result == 'success' &&
+      needs.linux-notices.result == 'success' &&
+      (github.ref == 'refs/heads/dev' ||
+       (github.ref_type == 'tag' && needs.release.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: pkgpod-apt-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    environment: ${{ github.ref_type == 'tag' && !contains(needs.plan.outputs.version, '-rc') && 'pkgpod-apt-main' || 'pkgpod-apt-dev' }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: Retrieve the verified native builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "pkgpod-$VERSION-$arch-$SHA" -D "$RUNNER_TEMP/apt/$arch"
+            (cd "$RUNNER_TEMP/apt/$arch" && sha256sum --check SHA256SUMS)
+          done
+      - name: Publish both architectures and refresh the signed APT indexes
+        env:
+          SUITE: ${{ github.ref_type == 'tag' && !contains(needs.plan.outputs.version, '-rc') && 'main' || 'dev' }}
+          PKGPOD_APT_SERVER: ${{ vars.PKGPOD_APT_SERVER }}
+          PKGPOD_APT_REPO: ${{ vars.PKGPOD_APT_REPO }}
+          PKGPOD_APT_TOKEN: ${{ secrets.PKGPOD_APT_TOKEN }}
+        run: python3 -B tools/apt_publish.py

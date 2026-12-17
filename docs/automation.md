@@ -330,6 +330,52 @@ import runner status reports. Set `managed` for live selection checks and
 explicit status reporting from a runner. The [offline exchange](../.github/actions/pkgpod-checks/README.md#review-an-installation-in-pkgpod)
 uses JSON files and needs no GitHub connection from pkgpod.
 
+#### Publish signed Debian packages from this workflow
+
+The optional `publish-apt` job in [verify.yml](../.github/workflows/verify.yml)
+uses the tested server and CLI artifacts for amd64 and arm64. It runs after
+verification on pushes to `dev` and after a successful tag release. Stable
+tags publish to suite `main`. RC tags and `dev` builds publish to suite
+`dev`. Both use component `main`. Pull requests, other branches and manual
+builds cannot publish. The workflow never receives a signing key.
+
+1. Upgrade the server and CLI to a build with `apt.refresh`. As administrator,
+   publish a signed hosted APT repository with both suites, component `main`,
+   and both architectures. Keep its public URL separate from the management URL.
+   Packages use `pool/main/SUITE/FILENAME.deb`. An empty stable suite is valid.
+   Before retiring an old suite, move clients off its source entry.
+2. Configure two GitHub environments. Restrict `pkgpod-apt-main` to protected
+   stable release tags and require review. Restrict `pkgpod-apt-dev` to the
+   trusted `dev` branch and RC tags. In each environment set variables
+   `PKGPOD_APT_SERVER` (canonical HTTPS management URL) and `PKGPOD_APT_REPO`
+   (repository name). Protect workflow changes and environment settings.
+3. Give each environment its own `PKGPOD_APT_TOKEN` secret. In **My tokens**,
+   choose a personal API token with one repository, new file creation, APT
+   refresh, one directory (`pool/main/dev` or `pool/main/main`) and publication
+   selectors `deb:pkgpod` and `deb:pkgpod-cli`. Use separate credentials and
+   rotate before expiry (maximum 30 days). Keep administrator credentials out
+   of Actions. To preview the policy from an authenticated admin CLI, run
+
+   ```sh
+   pkgpod --server "$PKGPOD_APT_SERVER" token delegate --preview \
+     --name "GitHub Actions dev" --repo "$PKGPOD_APT_REPO" \
+     --prefix pool/main/dev --allow artifact.create --allow apt.refresh \
+     --publish-package deb:pkgpod --publish-package deb:pkgpod-cli --ttl-seconds 2592000
+   ```
+
+4. Set the repository variable `PKGPOD_APT_ENABLED` to `true` after both
+   environments are ready. Set it to `false` to pause future publications.
+   Confirm the expected version using `apt-cache policy pkgpod` after updating
+   an isolated client with just the selected suite.
+
+The refresh endpoint accepts only an exact repository version. It can advance
+a live signed distribution by one new version created by the same token.
+It preserves the configuration, signing fingerprint and public route. Retry
+an interrupted publication with the same credential. If a different writer
+has pending changes, publication history was pruned, signing failed or there
+is a version gap, inspect the unpublished files as administrator before
+manually publishing or recovering. No old builds are deleted automatically.
+
 ### Check a release before moving a channel
 
 Administrators configure checks per channel. A channel without a policy
