@@ -269,6 +269,7 @@ fn monitoring() -> Router<App> {
         .route("/queue", get(queue::list).post(queue::enqueue))
         .route("/queue/{id}", get(queue::show))
         .route("/queue/{id}/decision", post(queue::decide))
+        .route("/branding", get(branding::get).put(branding::save))
         .route("/startup", get(startup::running))
         .route("/audit", get(audit::list))
         .route("/audit/verify", get(audit::verify))

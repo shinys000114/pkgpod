@@ -85,7 +85,8 @@ function showSession(session) {
       admin.append(...items);
     }
   }
-  $('footer').textContent = session?.dev ? tr("pkgpod · Local development · Authentication disabled") : 'pkgpod';
+  $('footer').textContent = session?.dev ? tr("pkgpod · Local development · Authentication disabled") : instance.name;
+  if (instance.footer) $('footer').append(small(instance.footer));
   if (!session) {
     $('#count').textContent = '';
     $('#toast').replaceChildren();
@@ -137,7 +138,7 @@ function showSession(session) {
 function login() {
   showSession(null);
   $('#location').textContent = tr("Sign in");
-  document.title = tr("Sign in · pkgpod");
+  document.title = tr("Sign in · pkgpod").replace("pkgpod",()=>instance.name);
   const name = el('input',{name:'name',required:true,autocomplete:'username',autocapitalize:'none'});
   const password = el('input',{type:'password',name:'password',required:true,autocomplete:'current-password'});
   const error = alertBox();
@@ -153,7 +154,8 @@ function login() {
   alternative.hidden = true;
   passkeysAvailable.then(enabled => { alternative.hidden = !enabled; });
   const form = el('form',{class:'card login',method:'post'},
-    div('row',icon('box'),el('h1',{},'pkgpod')),small(location.host),
+    div('row',siteLogo(),el('h1',{},instance.name)),small(location.host),
+    instance.description && small(instance.description),instance.login_message && div('box',instance.login_message),
     field(tr("Username"),name),alternative,field(tr("Password"),password),error,submit);
   oidcConfig().then(config => {
     if (!config?.issuer || !form.isConnected) return;
@@ -403,10 +405,15 @@ async function accountView(key,session,repoList,action) {
   if (!visiblePages(session).includes(key)) {
     throw new Error(tr("You cannot view this page."));
   }
-  document.title = accountPages[key]+' · pkgpod';
+  document.title = accountPages[key]+' · '+instance.name;
   $('#location').textContent = accountPages[key];
   let page;
-  if (key === 'server') page = [title(accountPages.server),await startupView()];
+  if (key === 'server') {
+    const branding = action==='branding';
+    const tabs = div('tabs',el('a',{href:accountUrl('server'),'aria-current':branding ? null : 'page'},tr("Startup settings")),
+      el('a',{href:accountUrl('server')+'/branding','aria-current':branding ? 'page' : null},localized('Branding & appearance','브랜드 및 화면')));
+    page = [title(accountPages.server),tabs,branding ? div('card',el('instance-branding',{})) : await startupView()];
+  }
   if (key === 'guide') page = gettingStarted(session,await repoList);
   if (key === 'search') page = globalSearch(await repoList);
   if (key === 'github') page = await githubAppsView(await repoList);

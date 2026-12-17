@@ -28,6 +28,7 @@ import {
   Terminal,
   RefreshCw,
 } from '@lucide/vue';
+import { current } from './brand';
 import { useShell } from './session';
 import { accessible, palettes, preferences } from './theme';
 const { t } = useI18n();
@@ -222,7 +223,7 @@ watchEffect(() => {
           >
           <button
             @click="
-              store.prefs = preferences(null);
+              store.prefs = preferences(current);
               store.save();
             "
           >

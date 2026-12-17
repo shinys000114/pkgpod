@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createApp } from 'vue';
+import { createApp, createVNode, render, defineAsyncComponent } from 'vue';
 import { createPinia } from 'pinia';
 import { createI18n } from 'vue-i18n';
 import { createRouter, createWebHashHistory } from 'vue-router';
@@ -89,9 +89,27 @@ window.addEventListener('vite:preloadError', () => {
         ? '새 버전이 있습니다. 작업을 저장하고 새로 고치세요.'
         : 'Update available. Save your work and reload.';
 });
-createApp(Shell)
-  .use(pinia)
-  .use(i18n)
-  .use(router)
-  .use(VueQueryPlugin, { queryClient: client })
-  .mount(root);
+const app = createApp(Shell);
+app.use(pinia).use(i18n).use(router).use(VueQueryPlugin, { queryClient: client }).mount(root);
+
+// Standalone route panels share this application's query cache and locale.
+// Disconnecting the host also aborts pending queries and releases observers.
+function panel(name: string, component: import('vue').Component) {
+  customElements.define(
+    name,
+    class extends HTMLElement {
+      connectedCallback() {
+        const view = createVNode(component);
+        view.appContext = app._context;
+        render(view, this);
+      }
+      disconnectedCallback() {
+        render(null, this);
+      }
+    },
+  );
+}
+panel(
+  'instance-branding',
+  defineAsyncComponent(() => import('./BrandSettings.vue')),
+);

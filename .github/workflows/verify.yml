@@ -127,6 +127,7 @@ jobs:
           python3 -m pip install --disable-pip-version-check 'playwright==1.62.0'
           python3 -m playwright install --no-shell chromium
           python3 -B console/smoke.py --bin target/debug/pkgpod --signing --playwright-browser
+          python3 -B console/appearance.py --bin target/debug/pkgpod --playwright-browser
       - name: Generate per-build notices
         run: |
           python3 tools/notices.py --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/server-notices"

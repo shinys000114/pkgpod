@@ -99,10 +99,26 @@ pub(super) async fn review(
         .map(Json)
 }
 
-pub(super) async fn page() -> Html<String> {
-    Html(include_str!("../../../console/receive.html").replace(
-        "/* LANGUAGE */",
-        include_str!("../../../console/language.js"),
+pub(super) async fn page(State(app): State<App>) -> ApiResult<Html<String>> {
+    let brand = super::branding::current(&app).await?;
+    Ok(Html(
+        include_str!("../../../console/receive.html")
+            .replace(
+                "pkgpod ·",
+                &format!("{} ·", super::branding::escape(&brand.name)),
+            )
+            .replace(
+                "· pkgpod",
+                &format!("· {}", super::branding::escape(&brand.name)),
+            )
+            .replace(
+                "</head>",
+                &format!("{}</head>", super::branding::icon(&brand)),
+            )
+            .replace(
+                "/* LANGUAGE */",
+                include_str!("../../../console/language.js"),
+            ),
     ))
 }
 fn visitor(app: &App, headers: &HeaderMap) -> Database {

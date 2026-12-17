@@ -20,12 +20,15 @@ A successful build does not grant release approval.
 
 ## Try it
 
-Build with a current stable Rust toolchain, a C compiler and CMake. From Bash,
+Build with a current stable Rust toolchain, a C compiler, CMake,
+Node.js 24 and pnpm 11.25.0. Node and pnpm are build tools only.
+The server embeds the console and assets. From Bash,
 initialize a disposable directory with a local administrator. Choose a unique
 password of 12–1024 UTF-8 bytes. Open the printed URL to sign in.
 
 ```sh
-cargo build --locked -p pkgpod
+cargo xtask web-install
+cargo xtask build
 data=$(mktemp -d)
 read -rs -p 'Initial password: ' pw
 printf '%s\n' "$pw" | target/debug/pkgpod init --admin owner --data-dir "$data" --password-stdin

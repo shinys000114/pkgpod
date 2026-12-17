@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { current } from './brand';
 import { defineStore } from 'pinia';
 import { preferences } from './theme';
 export interface Session {
@@ -9,7 +10,7 @@ export const useShell = defineStore('shell', {
   state: () => ({
     owner: '',
     destinations: {} as Record<string, string>,
-    prefs: preferences(null),
+    prefs: preferences(current),
     mobile: false,
   }),
   actions: {
@@ -18,10 +19,10 @@ export const useShell = defineStore('shell', {
       if (this.owner === session.owner) return;
       this.owner = session.owner;
       this.mobile = false;
-      this.prefs = preferences(null);
+      this.prefs = preferences(current);
       try {
         this.prefs = preferences(
-          JSON.parse(localStorage.getItem('pkgpod.appearance.' + this.owner) || 'null'),
+          JSON.parse(localStorage.getItem('pkgpod.appearance.' + this.owner) || 'null') ?? current,
         );
       } catch {
         /* private storage */

@@ -9,6 +9,8 @@ macro_rules! record {
         pub struct $name { $(pub $field: $ty),* }
     };
 }
+mod branding;
+pub use branding::*;
 mod expiry;
 pub use expiry::*;
 mod directory;

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod audit;
 mod auth;
+mod branding;
 pub mod cleanup;
 mod console;
 mod dav;
@@ -107,6 +108,7 @@ trait Catalog:
     + m::Gates
     + m::Folds
     + m::Standards
+    + m::Appearance
     + m::Addresses
     + m::Centers
     + m::Directory
@@ -136,6 +138,7 @@ impl<
         + m::Gates
         + m::Folds
         + m::Standards
+        + m::Appearance
         + m::Addresses
         + m::Centers
         + m::Directory

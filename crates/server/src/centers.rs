@@ -46,7 +46,8 @@ pub(super) async fn save(
 
 pub(super) async fn private_page(s: Service, Path(id): Path<String>) -> ApiResult<Html<String>> {
     let listing = s.query(move |db| db.internal_center(&id)).await?;
-    Ok(render(listing, s.scheme))
+    let brand = s.query(|db| db.public_branding()).await?;
+    Ok(render(listing, s.scheme, &brand))
 }
 
 pub(super) async fn root(
@@ -72,7 +73,12 @@ pub(super) async fn public(app: &App, host: &str, mount: &str) -> ApiResult<Opti
     let page = tokio::task::spawn_blocking(move || db.public_center(&host, &mount))
         .await
         .map_err(internal)??;
-    Ok(page.map(|p| render(p, app.scheme)))
+    let Some(page) = page else { return Ok(None) };
+    Ok(Some(render(
+        page,
+        app.scheme,
+        &super::branding::current(app).await?,
+    )))
 }
 
 fn escape(text: &str) -> String {
@@ -93,7 +99,7 @@ const URL_PATH: &AsciiSet = &CONTROLS
     .add(b'>')
     .add(b'`');
 
-fn render(page: m::CenterListing, scheme: &str) -> Html<String> {
+fn render(page: m::CenterListing, scheme: &str, brand: &m::Branding) -> Html<String> {
     let title = escape(&page.title);
     let mut cards = String::new();
     if page.items.is_empty() {
@@ -177,7 +183,9 @@ fn render(page: m::CenterListing, scheme: &str) -> Html<String> {
         .expect("center template");
     Html(format!(
         "{}{}{}",
-        before.replace("<!-- TITLE -->", &title),
+        before
+            .replace("pkgpod /", &format!("{} /", escape(&brand.name)))
+            .replace("<!-- TITLE -->", &title),
         cards,
         after.replace(
             "/* LANGUAGE */",
@@ -250,9 +258,12 @@ pub(super) async fn directory(
     } else {
         format!("/{}/", url(dir))
     };
+    let brand = super::branding::current(app).await?;
+    let icon = super::branding::icon(&brand);
+    let site = escape(&brand.name);
     let style = include_str!("directory.css");
     let mut html = format!(
-        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0}</title><meta name=referrer content=no-referrer><style>{style}</style><body><main><small>pkgpod · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
+        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0} · {site}</title>{icon}<meta name=referrer content=no-referrer><style>{style}</style><body><main><small>{site} · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
         escape(dir)
     );
     if !listing.directory.is_empty() {
@@ -291,6 +302,10 @@ pub(super) async fn directory(
             utf8_percent_encode(&last.path, NON_ALPHANUMERIC)
         );
     }
-    html.push_str("</main></body></html>");
+    let _ = write!(
+        html,
+        "<footer>{}</footer></main></body></html>",
+        escape(&brand.footer)
+    );
     Ok(Some(Html(html)))
 }

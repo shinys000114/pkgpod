@@ -2,9 +2,23 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
+const instance = JSON.parse($('meta[name=instance]')?.content || '{"name":"pkgpod","show_name":true}');
 const deployment = $('#deployment');
 deployment.textContent = deployment.dataset.production === 'true'
   ? localized('Production', '운영 인스턴스') : localized('Local instance', '로컬 인스턴스');
+if (instance.environment) deployment.textContent = instance.environment;
+const brandLink = $('.brand');
+function siteLogo() {
+  const logos = document.createDocumentFragment();
+  const image = (bytes,cls='') => el('img',{class:cls,src:'data:image/png;base64,'+bytes,alt:''});
+  const normal = instance.logo ? image(instance.logo) : brandLink.querySelector('svg')?.cloneNode(true) || icon('box');
+  if (instance.dark_logo) {
+    normal.classList.add('day-logo');
+    logos.append(image(instance.dark_logo,'night-logo'));
+  }
+  logos.append(normal);
+  return logos;
+}
 const distributionLocation = new URL($('meta[name="pkgpod-distribution"]')?.content || location.origin,location.origin);
 const main = $('#content');
 const dialog = $('dialog');
@@ -1234,7 +1248,13 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
 
 // Superseded navigation reads can stop. Mutations and transfers keep their own lifetimes.
 let generation = 0, navigationReads;
+let currentRoute = location.hash;
 async function navigate() {
+  if (main.querySelector('[data-dirty=true]') && !confirm(localized('Discard your unsaved changes?', '저장하지 않은 변경 사항을 버릴까요?'))) {
+    history.replaceState(null,'',currentRoute || '#/');
+    return;
+  }
+  currentRoute = location.hash;
   if (dialog.hasAttribute('aria-busy')) {
     dialog.addEventListener('close',navigate,{once:true});
     return;
@@ -1249,7 +1269,7 @@ async function navigate() {
   const [name,...parts] = location.hash.slice(2).split('/');
   main.setAttribute('aria-busy','true');
   main.replaceChildren(el('small',{class:'loading'},tr("Loading…")));
-  document.title = (name || tr("Repository"))+' · pkgpod';
+  document.title = (name || tr("Repository"))+' · '+instance.name;
   const page = name === '@' && Object.hasOwn(accountPages,parts[0]) ? parts[0] : null;
   $('#location').textContent = page ? accountPages[page] : name || tr("All");
   selectDestination(name,page);
@@ -1352,6 +1372,11 @@ document.addEventListener('keydown',event => {
 });
 document.querySelectorAll('[data-icon]').forEach(n => n.replaceWith(icon(n.dataset.icon)));
 $('.skip').onclick = event => { event.preventDefault(); main.focus(); };
+if (instance.name !== 'pkgpod' || instance.logo || instance.dark_logo) {
+  brandLink.replaceChildren(siteLogo(),...(instance.show_name ? [el('span',{class:'brand-label'},instance.name)] : []));
+  brandLink.title=instance.name;
+  brandLink.setAttribute('aria-label',instance.name+' · '+tr("All repositories"));
+}
 $('#hostname').textContent = location.host;
 $('#hostname').title = location.host;
 $('#add').onclick = createRepo;

@@ -235,3 +235,47 @@ aside .section.nav-toggle:hover,
     margin-right: auto;
   }
 }
+.brand-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 16px;
+}
+.identity-preview {
+  padding: 20px;
+  background: var(--soft);
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border-left: 4px solid;
+  overflow-wrap: anywhere;
+}
+.identity-preview strong {
+  font-size: 18px;
+}
+.identity-preview img,
+.brand img,
+.login img {
+  width: 32px;
+  max-height: 38px;
+  object-fit: contain;
+}
+.brand {
+  padding-right: 32px;
+  overflow: hidden;
+}
+.brand .brand-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 18px;
+}
+.brand svg {
+  flex: none;
+}
+html[data-theme='dark'] :is(.brand, .login) .day-logo,
+:is(.brand, .login) .night-logo {
+  display: none;
+}
+html[data-theme='dark'] :is(.brand, .login) .night-logo {
+  display: block;
+}

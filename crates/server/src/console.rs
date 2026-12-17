@@ -14,9 +14,11 @@ const INDEX: &str = include_str!("../../../web/dist/index.html");
 #[cfg(not(bundled_web))]
 const INDEX: &str = include_str!("../../../console/index.html");
 
-async fn index(State(app): State<App>) -> Html<String> {
-    // The only injected value is a canonical HTTP(S) origin.
-    Html(
+async fn index(State(app): State<App>) -> super::ApiResult<Html<String>> {
+    let brand = super::branding::current(&app).await?;
+    let metadata =
+        super::branding::escape(&serde_json::to_string(&brand).map_err(super::internal)?);
+    Ok(Html(
         INDEX
             .replace(
                 "__PKGPOD_PRODUCTION__",
@@ -26,8 +28,16 @@ async fn index(State(app): State<App>) -> Html<String> {
                     "false"
                 },
             )
-            .replace("__PKGPOD_DISTRIBUTION__", app.startup.distribution_origin()),
-    )
+            .replace("__PKGPOD_DISTRIBUTION__", app.startup.distribution_origin())
+            .replacen(
+                "</head>",
+                &format!(
+                    "<meta name=instance content=\"{metadata}\">{}</head>",
+                    super::branding::icon(&brand)
+                ),
+                1,
+            ),
+    ))
 }
 
 // Literal include paths keep the build inventory auditable.

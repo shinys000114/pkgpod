@@ -76,6 +76,7 @@ def rust_type(schema):
 def check_models():
     # Parse the model's record! declarations rather than keeping a third list of fields.
     model = (ROOT / "crates/model/src/lib.rs").read_text()
+    model += (ROOT / "crates/model/src/branding.rs").read_text()
     model += (ROOT / "crates/model/src/github.rs").read_text()
     model += (ROOT / "crates/model/src/projects.rs").read_text()
     model += (ROOT / "crates/model/src/centers.rs").read_text().split("pub struct CenterListing")[0]
@@ -115,7 +116,7 @@ def check_models():
         assert schema["additionalProperties"] is False, name
 
 
-REPOSITORY_TOKEN_OPS = set("""searchFiles listReferences listRepositories getSettings listFiles fileHistory diffVersions
+REPOSITORY_TOKEN_OPS = set("""getInstallGuide listRepositoryProfiles searchFiles listReferences listRepositories getSettings listFiles fileHistory diffVersions
 getUploadLimits getDownloadList previewFile downloadTar previewSelection selectChanges
 downloadFile publishFiles beginUpload appendUpload finishUpload stageBlob previewBranchMerge
 mergeBranch publishBranch rollback getOperation previewRollback saveRollback getPlan getReview
@@ -938,6 +939,14 @@ def exercise(port, routes, admin, upstream):
     call("getWebhookEvent", id="0"*32, expected=404)
     call("retryWebhookEvent", {"expected_attempt": 1}, id="0"*32, expected=404)
     assert call("getStartup")["check"] == "running"
+    brand = call("getBranding")
+    assert brand["name"] == "pkgpod" and brand["revision"] == 0
+    call("setBranding", dict(brand, color="url(remote)"), expected=400)
+    call("setBranding", dict(brand, logo="PHN2Zz4="), expected=400)
+    updated = call("setBranding", dict(brand, name="Example <Lab>", mode="dark"))
+    assert updated["revision"] == 1 and updated == call("getBranding")
+    call("setBranding", brand, expected=409)
+    call("setBranding", dict(brand, revision=1))
     assert call("inspectInstance")["security"]["authentication"] == 1
     assert not call("importConfiguration", {"manifest":call("inspectInstance",view="configuration"),"apply":False})["applied"]
     assert "events" in call("inspectInstance", view="events")
@@ -1136,6 +1145,8 @@ def exercise(port, routes, admin, upstream):
     approver("getWebhookEvent", id="0"*32, expected=403)
     approver("retryWebhookEvent", {"expected_attempt": 1}, id="0"*32, expected=403)
     approver("getStartup", expected=403)
+    approver("getBranding", expected=403)
+    approver("setBranding", dict(brand, revision=2), expected=403)
     for pending in (plan, stale):
         assert approver("approvePlan", {}, id=pending["plan_id"])["approved"]
     approver("logout", {})
