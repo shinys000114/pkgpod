@@ -16,11 +16,25 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_inputs
+import ci_build
 import linux_matrix
 import package_matrix
 
 
 class Inputs(unittest.TestCase):
+    def test_build_selection(self):
+        for branch, arch, days in (("dev", "both", 14), ("master", "both", 30),
+                                   ("feature/cli", "amd64", 7), ("build/arm64/try", "arm64", 14)):
+            self.assertEqual(ci_build.plan("push", "refs/heads/" + branch), (arch, days, ""))
+        self.assertEqual(ci_build.plan("push", "refs/tags/v1.0.0-rc2"), ("both", 30, ""))
+        self.assertEqual(ci_build.plan("pull_request", "refs/pull/1/merge"), ("none", 7, ""))
+        sha = "a" * 40
+        self.assertEqual(ci_build.plan("workflow_dispatch", "refs/heads/dev", "arm64", sha),
+                         ("arm64", 14, sha))
+        for arch, revision in (("invalid", sha), ("both", "HEAD"), ("amd64", sha + "\n")):
+            with self.assertRaises(ValueError):
+                ci_build.plan("workflow_dispatch", "refs/heads/dev", arch, revision)
+
     def test_workflow(self):
         text = build_inputs.WORKFLOW.read_text()
         pins = tomllib.loads(build_inputs.PINS.read_text())

@@ -1,5 +1,35 @@
 # Build and verification
 
+## Download a development build
+
+Open **Actions → Verify pkgpod**, select the successful run for your commit
+and download the artifact for your architecture. Extract the ZIP and run
+`sha256sum -c SHA256SUMS`. The server includes the CLI. Use the CLI package
+alone on client machines. The DEB and RPM files are unsigned. Each download
+includes the source, SPDX inventories, build inputs and installation results.
+
+| Event | Linux artifacts | Retention |
+|---|---|---|
+| Push to dev | amd64 and arm64 | 14 days |
+| Push to master | amd64 and arm64 | 30 days |
+| Other branch push | amd64 | 7 days |
+| Manual run | selected architectures | 14 days |
+| Pull request into master or dev | regression checks only | — |
+
+One push builds its tip. A newer push supersedes an unfinished branch run.
+To request a build of a specific commit containing this workflow, push a
+temporary branch, e.g. `git push origin HEAD:refs/heads/build/arm64/my-test`.
+Replace arm64 with amd64 or both if needed. Delete the temporary branch
+after the run. This creates no tag or release.
+
+Once the default branch includes the manual trigger, **Run workflow** can
+also select a branch and architecture. Use the optional full commit SHA to
+build an ancestor of that ref with compatible packaging tools.
+
+Only a new matching `vX.Y.Z` or `vX.Y.Z-rcN` tag on master history triggers
+GitHub Release publication after regression and both native jobs pass.
+RC tags create prereleases. Manual builds never publish releases.
+
 [Documentation](../README.md)
 
 ## Checks

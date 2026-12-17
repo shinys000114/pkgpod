@@ -2,20 +2,52 @@
 name: Verify pkgpod
 on:
   push:
-    branches: [master, "rewrite/**"]
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
-    branches: [master, rewrite/core]
+    branches: [master, dev]
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Native Linux builds
+        type: choice
+        options: [both, amd64, arm64]
+        default: both
+      revision:
+        description: Optional full commit SHA from the selected ref
+        type: string
+        required: false
 
 permissions:
   contents: read
 concurrency:
-  group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  group: verify-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  files:
+  plan:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    outputs:
+      arch: ${{ steps.plan.outputs.arch }}
+      days: ${{ steps.plan.outputs.days }}
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        env:
+          BUILD_ARCH: ${{ inputs.arch }}
+          BUILD_REVISION: ${{ inputs.revision }}
+        run: python3 -B tools/ci_build.py select
+  files:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TOOLCHAIN: 1.100.1
@@ -23,10 +55,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.sha }}
       - name: Validate synthetic Files regression decisions
         run: python3 -B tests/qualification.py
       - name: Check the numbered regression catalog and evidence rules
         run: python3 -B tests/regressions.py
+      - name: Cache locked Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -256,7 +297,8 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/action-pid")" || true
           fi
   linux-arm64:
-    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[linux-matrix]')
+    needs: plan
+    if: needs.plan.outputs.arch == 'both' || needs.plan.outputs.arch == 'arm64'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     env:
@@ -265,6 +307,8 @@ jobs:
       # The immediate parent may contain only documentation or test changes.
       UPGRADE_FROM: cf49413c44d910f3005bc922d8536d915767ad7a
       ARCH: arm64
+      VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE: ${{ needs.plan.outputs.release }}
       TARGET: aarch64-unknown-linux-musl
       CC_aarch64_unknown_linux_musl: musl-gcc
     outputs:
@@ -273,7 +317,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
+      - name: Cache locked Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Select the packaging helper from this workflow revision
+        run: git show "$GITHUB_SHA:tools/ci_build.py" > "$RUNNER_TEMP/ci_build.py"
       - name: Install native musl toolchain
         run: |
           bash .github/ubuntu-packages.sh musl-tools binutils dpkg
@@ -294,6 +349,9 @@ jobs:
             cp "$CARGO_TARGET_DIR/$TARGET/${profile/dev/debug}/pkgpod" "$RUNNER_TEMP/$name"
           }
           CARGO_TARGET_DIR="$RUNNER_TEMP/previous-target" build_variant previous-bin dev --manifest-path "$RUNNER_TEMP/previous/Cargo.toml"
+          PKGPOD_LONG_VERSION=$(printf '%s\nCommit: %s\nRef: %s\nTarget: %s' \
+            "$VERSION" "$(git rev-parse HEAD)" "$GITHUB_REF_NAME" "$TARGET")
+          export PKGPOD_LONG_VERSION
           build_variant client release --no-default-features
           build_variant server release
           python3 -B tools/build_inputs.py --after "$RUNNER_TEMP/build-inputs.json" --target "$TARGET" \
@@ -328,21 +386,22 @@ jobs:
           python3 -B tools/linux_notices.py collect --candidate "$RUNNER_TEMP/candidate" \
             --inputs "$RUNNER_TEMP/tested.json" --images "$RUNNER_TEMP/images" \
             --installed "$RUNNER_TEMP/installed.csv" --github-output "$GITHUB_OUTPUT"
+      - name: Assemble tested archives, images, native packages and SPDX inventories
+        run: |
+          python3 -B "$RUNNER_TEMP/ci_build.py" assemble
+          cd "$RUNNER_TEMP/downloads"
+          sha256sum --check SHA256SUMS
       - name: Retain tested Linux archives and unsigned packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pkgpod-${{ env.ARCH }}-${{ github.sha }}
+          name: pkgpod-${{ env.VERSION }}-${{ env.ARCH }}-${{ needs.plan.outputs.sha }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
-          path: |
-            ${{ runner.temp }}/candidate/*.tar.gz
-            ${{ runner.temp }}/candidate/SHA256SUMS
-            ${{ runner.temp }}/images/*.oci.tar
-            ${{ runner.temp }}/native/*
-            ${{ runner.temp }}/installed.csv
+          retention-days: ${{ needs.plan.outputs.days }}
+          path: ${{ runner.temp }}/downloads/
   linux-amd64:
-    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[linux-matrix]')
+    needs: plan
+    if: needs.plan.outputs.arch == 'both' || needs.plan.outputs.arch == 'amd64'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -351,21 +410,56 @@ jobs:
       # The immediate parent may contain only documentation or test changes.
       UPGRADE_FROM: cf49413c44d910f3005bc922d8536d915767ad7a
       ARCH: amd64
+      VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE: ${{ needs.plan.outputs.release }}
       TARGET: x86_64-unknown-linux-musl
       CC_x86_64_unknown_linux_musl: musl-gcc
     outputs:
       evidence: ${{ steps.notices.outputs.report }}
     steps: *native-linux
   linux-notices:
-    needs: [linux-amd64, linux-arm64]
+    needs: [plan, linux-amd64, linux-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.sha }}
       - name: Compare third-party notices across both native Linux builds
         env:
           AMD64: ${{ needs.linux-amd64.outputs.evidence }}
           ARM64: ${{ needs.linux-arm64.outputs.evidence }}
         run: python3 -B tools/linux_notices.py compare
+
+  release:
+    needs: [plan, files, linux-notices]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish the verified tag without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        shell: bash
+        run: |
+          mkdir assets
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "pkgpod-$VERSION-$arch-$SHA" -D "$arch"
+            (cd "$arch" && sha256sum --check SHA256SUMS)
+            for file in "$arch"/pkgpod-*; do
+              dest="assets/$(basename "$file")"
+              if [[ -f "$dest" ]]; then cmp "$file" "$dest"; else cp "$file" "$dest"; fi
+            done
+          done
+          (cd assets && sha256sum pkgpod-* > SHA256SUMS)
+          flags=()
+          if [[ "$VERSION" == *-rc* ]]; then flags+=(--prerelease); fi
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$SHA"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "pkgpod $VERSION" "${flags[@]}" assets/*
