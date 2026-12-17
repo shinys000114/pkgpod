@@ -766,6 +766,10 @@ function usagePanel() {
         opsStat(t('Only in history','이력 전용'),bytes(r.history_only_bytes)),
         opsStat(t('Unexpired staged uploads','유효한 임시 업로드'),bytes(r.staged_bytes)),
         opsStat(t('New distinct content in 7 days','최근 7일 신규 고유 콘텐츠'),bytes(r.new_unique_bytes_7d)),
+        opsStat(t('Estimated new content in 30 days','30일간 신규 콘텐츠 예상량'),bytes(r.estimate.additional_logical_bytes_30d)),
+        opsStat(t('Writable across distinct filesystems','전체 파일시스템 쓰기 가능 용량'),bytes(r.estimate.writable_bytes)),
+        small(t('Assumes the last week repeats. Excludes replica writes, cleanup and cache activity. Use the offline cleanup preview for reclaimable space.',
+          '지난주 증가량이 유지된다고 가정하며 복제·정리·캐시는 제외합니다. 실제 회수 가능 공간은 오프라인 정리 미리보기로 확인하세요.')),
         small(t('Logical catalog estimates. History can still be referenced by public snapshots. Proxy content can be remote.',
           '카탈로그 기준 추정치입니다. 이력은 공개 버전에서 참조할 수 있고 프록시 본문은 원격에 있을 수 있습니다.')));
     }catch(err){results.textContent=explain(err);}

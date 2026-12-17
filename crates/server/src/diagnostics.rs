@@ -276,6 +276,23 @@ pub(super) async fn inspect(
             tokio::task::spawn_blocking(move || (store.capacity(), store.cache_status()))
                 .await
                 .map_err(crate::error::internal)?;
+        // Capacity is shared by all roots on a device. Never sum overlapping
+        // roots or project an individual repository onto all server disks.
+        if let Some(weekly) = report["new_unique_bytes_7d"].as_u64() {
+            let mut devices = std::collections::BTreeMap::new();
+            for volume in volumes.iter().filter(|v| v.attached && v.online) {
+                devices
+                    .entry(volume.filesystem_index)
+                    .and_modify(|v: &mut u64| *v = (*v).min(volume.usable_bytes))
+                    .or_insert(volume.usable_bytes);
+            }
+            let usable = devices.values().copied().fold(0u64, u64::saturating_add);
+            report["estimate"] = serde_json::json!({
+                "additional_logical_bytes_30d":weekly.saturating_mul(30)/7,
+                "writable_bytes":usable,"filesystems":devices.len(),
+                "assumption":"Repeat the last seven days of distinct content. Excludes replicas, cleanup and remote caching."
+            });
+        }
         report["volumes"] = serde_json::json!(volumes);
         report["cache"] = serde_json::json!(cache);
         report["scheduler"] = serde_json::json!(service.remote.load.status());
