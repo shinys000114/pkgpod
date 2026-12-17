@@ -75,6 +75,7 @@ pub(super) fn reserved(db: &Connection, repo: i64, request: &str) -> Result<Opti
 }
 
 pub(super) fn reserve(db: &Connection, actor: &Actor, input: &PlanInput) -> Result<String> {
+    crate::delegation::require_operation(db, actor, pkgpod_model::PLAN)?;
     let (head, rights) = Head::authorized(db, actor, &input.repo)?;
     if !rights.release {
         return Err(Error::Forbidden);
@@ -176,6 +177,7 @@ pub(super) fn get(db: &Connection, actor: &Actor, id: &str) -> Result<Plan> {
 }
 
 pub(super) fn apply(db: &Connection, actor: &Actor, id: &str) -> Result<Version> {
+    crate::delegation::require_operation(db, actor, pkgpod_model::APPLY)?;
     let (saved, rights) = load(db, actor, id)?;
     if !rights.release || access::identify(db, actor)? != saved.requester {
         return Err(Error::Forbidden);

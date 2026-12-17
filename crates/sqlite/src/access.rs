@@ -19,6 +19,15 @@ struct Principal {
 }
 
 fn principal(db: &Connection, actor: &Actor) -> Result<Principal> {
+    if let Actor::Delegated(digest) = actor {
+        let c = crate::delegation::load(db, digest)?;
+        return Ok(Principal {
+            name: c.owner,
+            owner_admin: false,
+            repo: Some(c.ids[0]),
+            role: Some("delegated".into()),
+        });
+    }
     if let Actor::Mcp { name, expires_at } = actor {
         return db
             .query_row(
@@ -51,7 +60,7 @@ fn principal(db: &Connection, actor: &Actor) -> Result<Principal> {
     db.query_row(
         "SELECT u.name, u.admin, s.repo, s.role
            FROM sessions s JOIN users u ON s.owner = u.name
-          WHERE s.digest = ?1 AND s.expires_at > unixepoch() AND u.enabled
+          WHERE s.digest = ?1 AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.digest=s.digest) AND s.expires_at > unixepoch() AND u.enabled
            AND NOT EXISTS(SELECT 1 FROM service_status a WHERE a.name=u.name AND (a.state<>'active' OR s.token_id IS NULL))",
         [digest],
         |r| {
@@ -104,7 +113,9 @@ pub(super) fn request_context(
     let mut request_role = account_role;
     let mut rights = None;
     let mut repo = None;
-    if let Some(id) = p.repo {
+    if matches!(actor, Actor::Delegated(_)) {
+        request_role = "delegated";
+    } else if let Some(id) = p.repo {
         let a = effective(db, actor, id)?;
         request_role = scoped_role(db, actor, id, &a)?;
         repo = Some(
@@ -198,6 +209,22 @@ pub(super) fn token_owner(db: &Connection, actor: &Actor) -> Result<String> {
 }
 
 pub(super) fn visible(db: &Connection, actor: &Actor) -> Result<Vec<Repo>> {
+    if let Actor::Delegated(digest) = actor {
+        let c = crate::delegation::load(db, digest)?;
+        let mut out = Vec::new();
+        for (i, &id) in c.ids.iter().enumerate() {
+            if c.rights(db, id)?.read || !c.dirs(db, id)?.is_empty() {
+                let head = crate::Head::lookup(db, &c.policy.repos[i])?;
+                out.push(Repo {
+                    name: c.policy.repos[i].clone(),
+                    head: head.number,
+                    group: false,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        return Ok(out);
+    }
     let p = principal(db, actor)?;
     db.prepare_cached(
         "SELECT name, head, is_group FROM repositories
@@ -225,6 +252,10 @@ pub(super) fn directories(
     actor: &Actor,
     repo: i64,
 ) -> Result<Vec<(String, bool, bool)>> {
+    if let Actor::Delegated(digest) = actor {
+        let c = crate::delegation::load(db, digest)?;
+        return c.dirs(db, repo);
+    }
     let p = principal(db, actor)?;
     if p.repo.is_some_and(|id| id != repo) {
         return Ok(Vec::new());
@@ -256,6 +287,10 @@ pub(super) fn revision(db: &Connection, repo: i64) -> Result<i64> {
 }
 
 pub(super) fn effective(db: &Connection, actor: &Actor, repo: i64) -> Result<Access> {
+    if let Actor::Delegated(digest) = actor {
+        let c = crate::delegation::load(db, digest)?;
+        return c.rights(db, repo);
+    }
     let p = principal(db, actor)?;
     if p.repo.is_some_and(|id| id != repo) || crate::recycle::hidden(db, repo)? {
         return Ok(none());
@@ -331,7 +366,7 @@ fn approval_required(db: &Connection, repo: i64) -> Result<bool> {
     .map_err(storage)
 }
 
-fn none() -> Access {
+pub(super) fn none() -> Access {
     Access {
         read: false,
         publish: false,
@@ -345,7 +380,7 @@ fn none() -> Access {
     }
 }
 
-fn add_role(access: &mut Access, role: &str) -> Result<()> {
+pub(super) fn add_role(access: &mut Access, role: &str) -> Result<()> {
     match role {
         "reader" => {}
         "publisher" => access.publish = true,

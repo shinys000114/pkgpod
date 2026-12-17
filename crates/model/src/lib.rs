@@ -32,6 +32,8 @@ mod centers;
 pub use centers::*;
 mod github;
 pub use github::*;
+mod delegation;
+pub use delegation::*;
 mod package;
 pub use package::*;
 mod projects;

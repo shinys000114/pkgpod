@@ -107,7 +107,7 @@ pub(super) fn tokens(db: &Connection, owner: &str) -> Result<Vec<TokenInfo>> {
         db,
         "SELECT s.token_id, r.name, s.role, s.expires_at FROM sessions AS s
          JOIN repositories AS r ON s.repo = r.id
-         WHERE s.owner = ?1 AND s.expires_at > unixepoch()
+         WHERE NOT EXISTS(SELECT 1 FROM delegations d WHERE d.digest=s.digest) AND s.owner = ?1 AND s.expires_at > unixepoch()
          ORDER BY s.expires_at, s.token_id",
         [owner],
         |row| {

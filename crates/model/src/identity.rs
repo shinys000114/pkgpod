@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Actor {
     Development,
     Session(String),
+    Delegated(String),
     /// A validated OAuth subject mapped by the administrator for remote MCP.
     Mcp {
         name: String,

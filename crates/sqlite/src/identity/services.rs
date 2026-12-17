@@ -42,6 +42,17 @@ pub(super) fn get(db: &Connection, name: &str) -> Result<ServiceAccount> {
 }
 
 pub(super) fn suspend_unowned(db: &Connection, actor: &str) -> Result<()> {
+    // Rejoining a team must not resurrect personal credentials delegated through it.
+    db.execute(
+        "DELETE FROM sessions WHERE digest IN (
+          SELECT d.digest FROM delegations d JOIN sessions s USING(digest)
+          WHERE json_extract(d.policy,'$.service') IS NULL
+            AND json_extract(d.policy,'$.team') IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM all_members m
+              WHERE m.member=s.owner AND m.team=json_extract(d.policy,'$.team')))",
+        [],
+    )
+    .map_err(storage)?;
     // Run once after all team members have been replaced, never midway through.
     db.execute(
         "UPDATE service_accounts SET enabled=0,revision=revision+1,updated_by=?1

@@ -11,6 +11,7 @@ repository.workspace = true
 pkgpod-model.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint","backup"] }
 serde_json.workspace = true
+ipnet = "2"
 sha2.workspace = true
 
 serde.workspace = true

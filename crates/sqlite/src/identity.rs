@@ -34,7 +34,7 @@ fn list<T>(
 fn unbound(actor: &Actor) -> Result<()> {
     match actor {
         Actor::Development => Ok(()),
-        Actor::Session(_) | Actor::Mcp { .. } => Err(Error::Forbidden),
+        Actor::Session(_) | Actor::Delegated(_) | Actor::Mcp { .. } => Err(Error::Forbidden),
     }
 }
 

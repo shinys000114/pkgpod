@@ -79,6 +79,7 @@ impl Database {
                     if matches!(operation, Operation::Image(..)) {
                         crate::identity::images::receipts(db, head.id, &requester, op)?;
                     }
+                    crate::delegation::publication(db, &self.actor, head.id, op)?;
                     let changed = stage(db, head.id, op, &requester)?;
                     record(db, head, request_id, &hash, None, changed, &requester)
                 }

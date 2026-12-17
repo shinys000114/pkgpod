@@ -2957,6 +2957,7 @@ name = "pkgpod-sqlite"
 version = "1.0.0-rc1"
 dependencies = [
  "hex",
+ "ipnet",
  "pkgpod-model",
  "pkgpod-sign",
  "rusqlite",

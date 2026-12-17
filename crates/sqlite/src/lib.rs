@@ -55,7 +55,8 @@ use pkgpod_model::{Actor, Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION: i32 = 0x504b5044; // PKPD
-const SCHEMA: i32 = 36;
+mod delegation;
+const SCHEMA: i32 = 37;
 const READERS: usize = 3;
 
 #[derive(Clone)]
@@ -473,6 +474,12 @@ fn migrate(db: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("profiles.sql"))
             .map_err(storage)?;
         tx.pragma_update(None, "user_version", 36)
+            .map_err(storage)?;
+    }
+    if schema < 37 {
+        tx.execute_batch(include_str!("delegation.sql"))
+            .map_err(storage)?;
+        tx.pragma_update(None, "user_version", 37)
             .map_err(storage)?;
     }
     tx.commit().map_err(storage)
