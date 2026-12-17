@@ -1,0 +1,6 @@
+admin.example.org {
+    reverse_proxy 127.0.0.1:9090
+}
+packages.example.org {
+    reverse_proxy 127.0.0.1:9091
+}

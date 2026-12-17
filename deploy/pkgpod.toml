@@ -1,0 +1,9 @@
+version = 1
+production = true
+data_dir = "/var/lib/pkgpod"
+listen = "127.0.0.1:9090"
+distribution_listen = "127.0.0.1:9091"
+management_origin = "https://admin.example.org"
+distribution_origin = "https://packages.example.org"
+public_https = true
+shutdown_seconds = 30

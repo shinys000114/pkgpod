@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Verify pkgpod
+on:
+  push:
+    branches: ["rewrite/**"]
+  pull_request:
+    branches: [rewrite/core]
+
+permissions:
+  contents: read
+concurrency:
+  group: rewrite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate synthetic Files regression decisions
+        run: python3 -B tests/qualification.py
+      - name: Check the numbered regression catalog and evidence rules
+        run: python3 -B tests/regressions.py
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup override set "$RUST_TOOLCHAIN"
+      - name: Record the exact compiler and build tool inputs
+        run: |
+          python3 -B tests/layers.py
+          python3 -B tests/build_inputs.py
+          python3 -B tests/linux_notices.py
+          python3 -B tools/build_inputs.py --before "$RUNNER_TEMP/build-inputs.json"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Build server and standalone client, then check both against live SQLite
+        run: PKGPOD_BUILD_INPUTS="$RUNNER_TEMP/build-inputs.json" python3 tools/check.py
+      - name: Verify console and directory uploads with Playwright's matching Chrome for Testing
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          source "$RUNNER_TEMP/browser/bin/activate"
+          python3 -m pip install --disable-pip-version-check 'playwright==1.62.0'
+          python3 -m playwright install --no-shell chromium
+          python3 -B console/smoke.py --bin target/debug/pkgpod --signing --playwright-browser
+      - name: Generate per-build notices
+        run: |
+          python3 tools/notices.py --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/server-notices"
+          python3 tools/notices.py --target x86_64-unknown-linux-gnu --client-only > "$RUNNER_TEMP/cli-notices"
+      - run: python3 -B tests/supply.py --target x86_64-unknown-linux-gnu
+      - run: python3 tests/openapi.py --bin target/debug/pkgpod
+      - name: Check effective startup settings and separate distribution endpoints
+        run: python3 -B tests/startup.py --bin target/debug/pkgpod
+      - name: Check two signed local repositories with APT
+        run: python3 tests/apt.py --bin target/debug/pkgpod
+      - name: Check scheduled mirror updates, proxy fills and pinned forks
+        run: |
+          python3 tests/sources.py --bin target/debug/pkgpod
+          python3 tests/rsync_mirror.py --bin target/debug/pkgpod
+      - name: Verify signed upstreams and independent fork signing
+        run: |
+          python3 tests/apt_source.py --bin target/debug/pkgpod
+          python3 tests/apt_all.py --bin target/debug/pkgpod
+          python3 -B tests/key_routes.py --bin target/debug/pkgpod
+          python3 -B tests/apt_dsc.py --bin target/debug/pkgpod
+          python3 -B tests/apt_policy.py --bin target/debug/pkgpod
+      - name: Exercise incremental APT and HTTP image sources on loopback
+        run: |
+          python3 -B tests/apt_large.py --bin target/debug/pkgpod
+          python3 -B tests/apt_inspect.py --bin target/debug/pkgpod
+          python3 -B tests/http_files.py --bin target/debug/pkgpod
+          python3 -B tests/mirror_inventory.py
+      - name: Rehearse and restore a multi-suite catalog on loopback
+        run: python3 -B tests/rehearsal.py --bin target/debug/pkgpod
+      - name: Check OCI resumable uploads, digest pins, indexes and referrers
+        run: python3 tests/oci.py --bin target/debug/pkgpod
+      - name: Distinguish unavailable indexes from empty registry results
+        run: |
+          python3 -B tools/regressions.py --bin target/debug/pkgpod --strict \
+            --case 02-6 --case 03-6 --output "$RUNNER_TEMP/registry-results"
+      - name: Install from local hosted registries
+        run: |
+          export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          for client in cargo go npm pypi; do
+            python3 "tests/registry_${client}.py" --bin target/debug/pkgpod
+            python3 "tests/registry_${client}.py" --bin target/debug/pkgpod --group
+            python3 "tests/registry_${client}.py" --bin target/debug/pkgpod --proxy
+          done
+          python3 tests/registry_maven.py --bin target/debug/pkgpod --proxy
+          python3 -B tests/private_packages.py --bin target/debug/pkgpod
+          if command -v helm; then
+            python3 -B tests/registry_helm.py --bin target/debug/pkgpod
+          fi
+          python3 tests/registry_proxy.py --bin target/debug/pkgpod
+          python3 -B tests/conan_proxy.py --bin target/debug/pkgpod
+          if command -v conan; then
+            python3 -B tests/registry_conan.py --bin target/debug/pkgpod --proxy
+          fi
+          if command -v terraform; then
+            python3 -B tests/registry_terraform.py --bin target/debug/pkgpod
+            python3 -B tests/registry_terraform.py --bin target/debug/pkgpod --group
+            python3 -B tests/registry_terraform.py --bin target/debug/pkgpod --proxy
+          fi
+          python3 -B tests/registry_language.py --bin target/debug/pkgpod --proxy
+          python3 -B tests/registry_nuget.py --bin target/debug/pkgpod --proxy
+          python3 -B tests/registry_gems.py --bin target/debug/pkgpod --proxy
+          python3 -B tests/registry_dart.py --bin target/debug/pkgpod --proxy test_hosted_pub
+          python3 tests/registry_group.py --bin target/debug/pkgpod
+          python3 -B tests/registry_galaxy.py --bin target/debug/pkgpod test_navigation
+          python3 -B tests/registry_galaxy.py --bin target/debug/pkgpod --group test_navigation
+          python3 -B tests/registry_galaxy.py --bin target/debug/pkgpod --proxy test_navigation
+          python3 -B tests/registry_composer.py --bin target/debug/pkgpod --proxy test_metadata
+          if command -v composer; then
+            python3 -B tests/registry_composer.py --bin target/debug/pkgpod --proxy test_p2
+          fi
+          if command -v ansible-galaxy; then
+            python3 -B tests/registry_galaxy.py --bin target/debug/pkgpod --proxy test_collections
+          fi
+          python3 -B tests/registry_dart.py --bin target/debug/pkgpod
+          python3 -B tests/registry_dart.py --bin target/debug/pkgpod --group
+      - name: Import signed Helm charts and CRAN package sources
+        run: |
+          if ! command -v R >/dev/null; then
+            bash .github/ubuntu-packages.sh r-base-core
+          fi
+          python3 -B tests/chart_import.py --bin target/debug/pkgpod
+      - name: Install dependencies from an offline APK mirror and its independent fork
+        env:
+          PKGPOD_ALPINE_IMAGE: alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+        run: python3 -B tests/registry_apk_source.py --bin target/debug/pkgpod
+      - name: Check signed Arch indexes and the independent fork with pacman
+        env:
+          PKGPOD_PACMAN_IMAGE: archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
+        run: |
+          docker pull "$PKGPOD_PACMAN_IMAGE"
+          python3 -B tests/registry_arch_source.py --bin target/debug/pkgpod
+      - name: Resolve and run a SwiftPM registry dependency
+        run: |
+          swift --version
+          python3 -B tests/registry_swift.py --bin target/debug/pkgpod --require-swift
+          python3 -B tests/registry_swift.py --bin target/debug/pkgpod --require-swift --group
+          python3 -B tests/registry_swift.py --bin target/debug/pkgpod --require-swift --proxy
+      - name: Check release channels, scoped MCP, read-only DAV and publish action
+        run: |
+          python3 tests/release_cli.py --bin target/debug/pkgpod
+          python3 tests/mcp.py --bin target/debug/pkgpod
+          python3 -B tests/mcp_http.py --bin target/debug/pkgpod
+          python3 tests/dav.py --bin target/debug/pkgpod --skip-rclone
+          python3 tests/github_action.py --bin target/debug/pkgpod
+          python3 -B tests/github_release.py --bin target/debug/pkgpod
+          python3 -B tests/github_oci.py --bin target/debug/pkgpod
+          python3 -B tests/github_session.py --bin target/debug/pkgpod
+          python3 -B tests/github_checks.py --bin target/debug/pkgpod
+          python3 -B tests/github_app.py --bin target/debug/pkgpod
+      - name: Merge pinned forks, transfer offline bundles and deliver webhooks
+        run: |
+          python3 tests/merge_cli.py --bin target/debug/pkgpod
+          python3 -B tests/refs.py --bin target/debug/pkgpod
+          python3 -B tests/histories.py --bin target/debug/pkgpod
+          python3 tests/fold_dates.py --bin target/debug/pkgpod
+          python3 tests/bundle_offline.py --bin target/debug/pkgpod
+          python3 tests/webhook.py --bin target/debug/pkgpod
+      - name: Check multiple volumes, cache recovery and signed backup restoration
+        run: |
+          python3 tests/volumes.py --bin target/debug/pkgpod
+          python3 -B tests/volumes.py --bin target/debug/pkgpod --cutover-dir "$RUNNER_TEMP"
+          python3 -B tests/placement.py --bin target/debug/pkgpod
+          python3 -B tests/tiers.py --bin target/debug/pkgpod
+          python3 tests/cleanup.py --bin target/debug/pkgpod
+          python3 tests/backup.py --bin target/debug/pkgpod
+          python3 -B tests/backup_scope.py --bin target/debug/pkgpod
+          python3 -B tests/recovery.py --bin target/debug/pkgpod
+          python3 tests/diagnostics.py --bin target/debug/pkgpod
+          python3 -B tests/alerts.py --bin target/debug/pkgpod
+          python3 -B tests/audit.py --bin target/debug/pkgpod
+      - name: Resume file uploads and verify bundle contents and replication
+        run: |
+          python3 tests/uploads.py --bin target/debug/pkgpod
+          python3 -B tests/file_sync.py --bin target/debug/pkgpod
+          python3 tests/sbom.py --bin target/debug/pkgpod
+          python3 tests/replicate.py --bin target/debug/pkgpod
+      - name: Check repository templates and an independent source worker
+        run: |
+          python3 tests/standards.py --bin target/debug/pkgpod
+          python3 -B tests/projects.py --bin target/debug/pkgpod
+          python3 -B tests/centers.py --bin target/debug/pkgpod
+          python3 -B tests/expiry.py --bin target/debug/pkgpod
+          python3 -B tests/services.py --bin target/debug/pkgpod
+          python3 -B tests/directory.py --bin target/debug/pkgpod
+          python3 -B tests/requests.py --bin target/debug/pkgpod
+          python3 -B tests/traffic.py --bin target/debug/pkgpod
+          python3 -B tests/reconciliation.py --bin target/debug/pkgpod
+          python3 -B tests/feeds.py --bin target/debug/pkgpod
+          python3 tests/worker.py --bin target/debug/pkgpod
+      - name: Verify local sign-in and distribution address changes in Chrome
+        run: |
+          source "$RUNNER_TEMP/browser/bin/activate"
+          CHROMIUM="$(command -v google-chrome)"
+          export CHROMIUM
+          "$CHROMIUM" --version
+          python3 -B tests/oidc.py --bin target/debug/pkgpod
+          python3 -B tests/passkey.py --bin target/debug/pkgpod
+          python3 -B tests/addresses.py --bin target/debug/pkgpod --browser --apt
+      - name: Start a disposable local catalog for the composite action
+        run: |
+          bin="$PWD/target/debug/pkgpod"
+          data="$RUNNER_TEMP/action-data"
+          pw=$(openssl rand -hex 24)
+          printf '%s\n' "$pw" | "$bin" init --admin owner --data-dir "$data" --password-stdin
+          "$bin" serve --data-dir "$data" --listen 127.0.0.1:0 > "$RUNNER_TEMP/action-url" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/action-pid"
+          for i in {1..100}; do
+            if grep -q '^http://127.0.0.1:' "$RUNNER_TEMP/action-url"; then break; fi
+            sleep 0.1
+          done
+          PKGPOD_SERVER=$(grep -m1 '^http://127.0.0.1:' "$RUNNER_TEMP/action-url")
+          export PKGPOD_SERVER
+          PKGPOD_TOKEN=$(printf '%s\n' "$pw" | "$bin" login --name owner --password-stdin)
+          export PKGPOD_TOKEN
+          "$bin" repo create builds
+          publisher=$("$bin" --json token create builds --role publisher --ttl-seconds 300 | jq -er .token)
+          echo "::add-mask::$publisher"
+          echo "PKGPOD_TOKEN=$publisher" >> "$GITHUB_ENV"
+          echo "PKGPOD_SERVER=$PKGPOD_SERVER" >> "$GITHUB_ENV"
+      - name: Publish two fixtures to the local runner with a scoped token
+        id: fixture
+        uses: ./.github/actions/pkgpod-publish
+        with:
+          cli: ${{ github.workspace }}/target/debug/pkgpod
+          repository: builds
+          expected-version: '0'
+          required-files: |
+            Cargo.toml
+            LICENSE
+      - name: Check the action outputs and pinned content
+        env:
+          VERSION: ${{ steps.fixture.outputs.version }}
+          COUNT: ${{ steps.fixture.outputs.file-count }}
+        run: |
+          test "$VERSION" = 1
+          test "$COUNT" = 2
+          for path in Cargo.toml LICENSE; do
+            target/debug/pkgpod file download builds "$path" --repo-version 1 | cmp - "$path"
+          done
+      - name: Stop the action fixture
+        if: always()
+        run: |
+          if test -s "$RUNNER_TEMP/action-pid"; then
+            kill "$(cat "$RUNNER_TEMP/action-pid")" || true
+          fi
+  linux-arm64:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[linux-matrix]')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST_TOOLCHAIN: 1.100.1
+      # The immediate parent may contain only documentation or test changes.
+      UPGRADE_FROM: cf49413c44d910f3005bc922d8536d915767ad7a
+      ARCH: arm64
+      TARGET: aarch64-unknown-linux-musl
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    outputs:
+      evidence: ${{ steps.notices.outputs.report }}
+    steps: &native-linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install native musl toolchain
+        run: |
+          bash .github/ubuntu-packages.sh musl-tools binutils dpkg
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup override set "$RUST_TOOLCHAIN"
+      - name: Build previous server and current server and CLI
+        run: |
+          python3 -B tools/build_inputs.py --before "$RUNNER_TEMP/build-inputs.json" --target "$TARGET"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          mkdir "$RUNNER_TEMP/previous"
+          git merge-base --is-ancestor "$UPGRADE_FROM" HEAD
+          git archive "$UPGRADE_FROM" | tar xf - -C "$RUNNER_TEMP/previous"
+          build_variant() {
+            name=$1
+            profile=$2
+            shift 2
+            cargo build --locked --target "$TARGET" -p pkgpod --profile "$profile" "$@"
+            cp "$CARGO_TARGET_DIR/$TARGET/${profile/dev/debug}/pkgpod" "$RUNNER_TEMP/$name"
+          }
+          CARGO_TARGET_DIR="$RUNNER_TEMP/previous-target" build_variant previous-bin dev --manifest-path "$RUNNER_TEMP/previous/Cargo.toml"
+          build_variant client release --no-default-features
+          build_variant server release
+          python3 -B tools/build_inputs.py --after "$RUNNER_TEMP/build-inputs.json" --target "$TARGET" \
+            --server-bin "$RUNNER_TEMP/server" --client-bin "$RUNNER_TEMP/client" > "$RUNNER_TEMP/tested.json"
+      - name: Check source and notices for both Linux archives
+        run: |
+          export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          cargo fetch --locked --target "$TARGET"
+          inputs=(--server-bin "$RUNNER_TEMP/server" --client-bin "$RUNNER_TEMP/client" --target "$TARGET" --commit HEAD)
+          python3 -B tests/candidate.py "${inputs[@]}"
+          python3 -B tools/candidate.py "${inputs[@]}" --output "$RUNNER_TEMP/candidate"
+      - name: Reproduce and run both Linux scratch images with persistent storage
+        run: |
+          python3 -B tools/image.py --candidate "$RUNNER_TEMP/candidate" --output "$RUNNER_TEMP/images"
+          python3 -B tests/image.py --arch "$ARCH" --candidate "$RUNNER_TEMP/candidate" --images "$RUNNER_TEMP/images"
+      - name: Restore a schema 12 backup and upgrade catalogs with isolated Linux clients and servers
+        run: |
+          python3 -B tests/backup_upgrade.py --bin "$RUNNER_TEMP/server" --old-bin "$RUNNER_TEMP/previous-bin"
+          python3 -B tools/linux_matrix.py --arch "$ARCH" --bin "$RUNNER_TEMP/server" --client-bin "$RUNNER_TEMP/client" \
+            --old-bin "$RUNNER_TEMP/previous-bin" --output "$RUNNER_TEMP/runtime.csv"
+      - name: Check APT and DNF clients on native Linux
+        run: |
+          python3 -B tools/package_matrix.py --arch "$ARCH" --bin "$RUNNER_TEMP/server" --output "$RUNNER_TEMP/packages.csv"
+      - name: Reproduce, install and remove Linux DEB and RPM packages for both variants
+        run: |
+          python3 -B tests/linux_package.py --arch "$ARCH" --candidate "$RUNNER_TEMP/candidate" \
+            --client-matrix "$RUNNER_TEMP/packages.csv" --csv "$RUNNER_TEMP/installed.csv"
+          cat "$RUNNER_TEMP/installed.csv"
+      - name: Bind both notice inventories to the tested binaries and installation matrix
+        id: notices
+        run: |
+          python3 -B tools/linux_notices.py collect --candidate "$RUNNER_TEMP/candidate" \
+            --inputs "$RUNNER_TEMP/tested.json" --images "$RUNNER_TEMP/images" \
+            --installed "$RUNNER_TEMP/installed.csv" --github-output "$GITHUB_OUTPUT"
+  linux-amd64:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[linux-matrix]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST_TOOLCHAIN: 1.100.1
+      # The immediate parent may contain only documentation or test changes.
+      UPGRADE_FROM: cf49413c44d910f3005bc922d8536d915767ad7a
+      ARCH: amd64
+      TARGET: x86_64-unknown-linux-musl
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    outputs:
+      evidence: ${{ steps.notices.outputs.report }}
+    steps: *native-linux
+  linux-notices:
+    needs: [linux-amd64, linux-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compare third-party notices across both native Linux builds
+        env:
+          AMD64: ${{ needs.linux-amd64.outputs.evidence }}
+          ARM64: ${{ needs.linux-arm64.outputs.evidence }}
+        run: python3 -B tools/linux_notices.py compare

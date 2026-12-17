@@ -1,0 +1,26 @@
+[Unit]
+Description=pkgpod artifact repository
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/pkgpod
+
+[Service]
+User=pkgpod
+Group=pkgpod
+StateDirectory=pkgpod
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/pkgpod config check --config /etc/pkgpod/pkgpod.toml --host
+ExecStart=/usr/local/bin/pkgpod serve --config /etc/pkgpod/pkgpod.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,298 @@
+# Releases and integrations
+
+[Documentation](../README.md)
+
+## Sharing, release channels and automation
+
+`pkgpod search` and `GET /api/v1/search` accept `mode=contains` (default),
+`exact`, and `prefix`. Contains searches path substrings and SHA-256
+prefixes, ignoring case. To avoid scanning a large snapshot when the
+relative path or its start is known, choose exact or prefix. Both use
+the existing path index, preserve case and spaces and treat wildcard
+characters literally. The same repository, version and visibility
+rules apply to all three modes.
+
+```sh
+pkgpod search summary --repo builds --version 1
+pkgpod search report.txt --mode exact --repo builds --version 1
+pkgpod search dist/ --mode prefix --repo builds
+pkgpod share create builds report.txt --version 1 --ttl-seconds 3600
+pkgpod share list builds
+pkgpod bundle create candidate --pin builds@1 --pin archive@2
+pkgpod channel promote testing --bundle candidate --expected-generation 0
+pkgpod channel show testing --generation 1
+pkgpod file list builds --bundle candidate
+pkgpod file download builds report.txt --channel testing --generation 1
+```
+
+Share URLs are returned only at creation and are bearer secrets. A link
+pins one file and rechecks the issuer's current permissions. A release
+bundle pins one or more repository versions and their content hashes.
+Promoting it updates a named channel and its history. File listing and
+download resolve a bundle or channel once per command. Pin a generation
+to reuse the same selection across commands. Missing members cause an error. Public distributions
+continue to use their explicitly published versions.
+
+### Collect files for review
+
+A repository administrator can open **File requests** in a hosted Files
+repository, set a destination, expiry, counts and byte limits, then copy
+the one-time display of the upload link. Leave the account blank for a
+link anyone can use, or name an enabled account that signs in on the
+management origin. No message is sent. Use a secure browser context
+(HTTPS or loopback) and select the same file again in the same browser
+to resume or check the receipt. After submission, **Check review status**
+refreshes the decision without sending the file again. The browser hashes
+one file in memory.
+
+Finishing an invitation upload returns HTTP 202 with the pending receipt.
+Resolve the relative `Location` header against the finish URL and use GET
+after the suggested `Retry-After` interval. A successful lookup returns
+HTTP 200 with just `id` and `state`. A repeated finish returns HTTP 202
+while pending or HTTP 200 after approval or rejection. The same rules
+apply on both listeners. Lookups require the original open invitation
+and the designated user when specified.
+
+Each reservation consumes one slot and its full declared size, including
+incomplete and rejected files. An idle checkpoint expires after 24 hours.
+Closing a request immediately stops transfers. Pending files stay available
+for review for 1–30 days after closure or expiry. Rejected and expired
+objects become eligible for normal offline cleanup. Backups include pending
+files. Review paths and SHA-256 values in the inbox, then approve selected
+files as one version. Each path includes a separate receipt ID. Receiving
+files does not publish them or change a public distribution.
+
+Use the CLI from a private terminal. The issue response includes the
+upload path once. Only give this path to the intended uploader. Use the
+request ID for administration and the receipt IDs for decisions.
+
+```sh
+pkgpod file request issue builds --title "Diagnostics" --directory incoming
+pkgpod file request list builds
+pkgpod file request inbox builds "$request"
+pkgpod file request close builds "$request"
+pkgpod file request review builds "$request" approve "$receipt" \
+  --expected-version "$head" --request-id diagnostics-1
+```
+
+Use the head version shown in the inbox. Replace `approve` with `reject`
+to discard selected submissions. Both decisions take one or more receipt IDs.
+
+### Review a release before distribution
+
+```sh
+pkgpod bundle sbom candidate -o candidate.cdx.json
+pkgpod bundle impact candidate --dependency helper --ecosystem cargo
+pkgpod bundle impact candidate --sha256 "$FILE_SHA256"
+pkgpod bundle licenses candidate --usage external -o NOTICE.draft.txt
+pkgpod bundle licenses candidate --usage external --review review.json --json
+```
+
+Dependency impact groups direct Cargo and NuGet lock references,
+unresolved references and npm declarations separately. Use
+`--resolved-version` for exact locked matches. A declaration alone
+provides no evidence of installation. SHA-256 impact starts with a file
+in the chosen bundle and reports matching repository versions, bundles
+and observed channel generations. It checks up to 128 additional pinned
+snapshots and reports any skipped pins. Channel heads can change.
+
+The license report checks standalone package.json, Cargo.toml and
+pyproject.toml declarations and collects UTF-8 LICENSE, NOTICE, COPYING,
+COPYRIGHT and AUTHORS documents. It verifies each inspected file against
+the pinned digest, up to 4 MiB per file and 32 MiB total. It preserves
+raw declarations and recognizes common SPDX identifiers, parentheses,
+`WITH`, `AND` and `OR`. Unsupported expressions and missing evidence are
+flagged for review. Archives and transitive dependencies are outside
+this check. The draft needs human review before distribution.
+
+Use `internal` (default), `external` or `source` to record intended use.
+A local review file can record decisions independently of declarations.
+Substitute the bundle digest and the package manifest's SHA-256 from
+the report. The CLI checks these bindings and the intended use. It does
+not authenticate reviewers or store decisions on the server.
+
+```json
+{"digest":"BUNDLE_SHA256","usage":"external","decisions":[
+  {"repo":"builds","path":"web/package.json","sha256":"MANIFEST_SHA256",
+   "reviewer":"Release team","conclusion":"MIT","basis":"Chose MIT under the OR declaration"}
+]}
+```
+
+### Pin custom attributes
+
+In a Files repository, publish `fields.json` with the release files.
+
+```json
+{"schema_version":1,"custom_fields":[
+  {"key":"org.product","title":"Product","revision":1,"target":"bundle",
+   "type":"enum","values":["alpha","beta"],"value":"alpha","searchable":true}
+]}
+```
+
+```sh
+pkgpod file publish builds --expected-version 2 --request-id build-3 \
+    --put bin/app=app --attributes fields.json
+pkgpod bundle create release-3 --pin builds@3
+pkgpod bundle attributes release-3 --filter org.product=alpha
+```
+
+The CLI validates and writes a regular `pkgpod.attributes.json` entry
+in the same version. Its field definitions, revisions and values travel
+with the bundle, including offline exports. All readers of that version
+can read it. A new publication can replace the document. Old versions
+retain their values. Normal file permissions and publication rules apply.
+
+Use up to 256 distinct `org.*` fields of type `string`, `integer`,
+`boolean`, `date` (YYYY-MM-DD), `enum` or `multi_enum`. Choices require
+`values`. Targets are `bundle`, `repository_version` and `file_version`.
+The last requires a matching `path` and `sha256` in the same upload.
+Queries recheck the pinned values and match only searchable fields.
+This is a CLI convention. These fields cannot grant permissions or
+replace system verification and license review.
+
+### WebDAV and MCP
+
+The read-only WebDAV endpoints `/dav/REPO/latest/` and
+`/dav/REPO/versions/NUMBER/` work with rclone using a pkgpod token as the
+Basic password. For local MCP clients run `pkgpod --server URL mcp --stdio`
+with `PKGPOD_TOKEN` in the environment. The default tool set is read-only.
+Pass `--plan-repo NAME` to create rollback plans or `--apply-repo NAME` to
+apply saved plans. Approval remains a separate human operation.
+
+Use `capabilities_get` to inspect the current tool list and write scopes.
+Administrators can also inspect templates, bundles, channels, mirror status,
+installation guides and volume space. Resources include paged file metadata
+for a specific version. Package bodies and upstream key material stay out of
+these responses.
+
+| Administrative tools | Save scope | Apply scope |
+| --- | --- | --- |
+| `template_*` | `--plan-template-repo NAME` | `--apply-template-repo NAME` |
+| `mirror_*` | `--plan-mirror NAME` | `--apply-mirror NAME` |
+| `channel_*` | `--plan-channel NAME` | `--apply-channel NAME` |
+
+Each option is repeatable and names the exact destination. For example,
+use `channel_preview` with action `channel.promote` or `channel.rollback`,
+a channel, its current generation as `base`, a frozen bundle name and a
+unique `request_id`. Save those inputs with `channel_plan_create` and review
+with `plan_get` or `pkgpod plan show ID`. Apply with `channel_plan_apply`
+or `pkgpod plan apply ID`. A rollback requires a previously used bundle.
+Protected bundle members block application. A mirror plan fixes the source
+configuration and local version. The server contacts its origin only at
+apply time, so upstream changes remain unknown during preview.
+
+Administrative plans expire after one hour. Reuse the request ID only for
+retries by the same administrator. Read a committed receipt through
+`operation_get` with its `plan_id`, including after reconnecting.
+
+#### Optional remote MCP
+
+Remote access is disabled by default. On an initialized instance, add
+`--mcp-config /path/to/mcp.toml` to `pkgpod serve`. Use management HTTPS
+or an HTTPS reverse proxy with `--public-https`. The management listener
+serves `/mcp` and `/.well-known/oauth-protected-resource/mcp`. A separate
+distribution listener serves neither. Numeric loopback HTTP is available
+for local integration tests.
+
+```toml
+resource = "https://console.example.org/mcp"
+issuer = "https://login.example.org"
+introspection_endpoint = "https://login.example.org/oauth/introspect"
+client_id = "pkgpod-resource"
+
+[[accounts]]
+subject = "operator-subject"
+user = "release-operator"
+
+[accounts.tools]
+plan_repo = ["builds"]
+apply_repo = ["builds"]
+```
+
+Preconfigure an OAuth authorization server with an RFC 7662 introspection
+endpoint on the issuer's origin. Provision the introspection client's
+Basic authentication secret as `PKGPOD_MCP_INTROSPECTION_SECRET` in the
+server environment. Register MCP clients with the authorization server
+and configure authorization code with PKCE and the exact resource URL.
+The authorization server handles login, consent, discovery and issuance.
+It must return `active`, `iss`, `sub`, `aud`, `exp` and a space-separated
+`scope` for active access tokens. Include the complete MCP resource URL
+in the audience. The server introspects each request, maps the configured
+subject to an enabled local account and rechecks local permissions.
+It uses in-process management routes without forwarding the OAuth token.
+
+All calls require `mcp:read`. Saving or applying plans additionally needs
+`mcp:plan` or `mcp:apply` respectively and an exact target in that
+account's tools table. Omit this table for read-only access. The lists
+use the stdio scope names with underscores, e.g. `plan_template_repo`,
+`apply_mirror` and `plan_channel`. Approvals stay in the console or CLI.
+
+This transport supports MCP 2025-11-25 stateless Streamable HTTP.
+POST JSON-RPC with `Accept: application/json, text/event-stream` and
+a bearer access token. Responses are JSON or an empty 202 for accepted
+notifications. There is no session ID, SSE stream or event replay.
+Browser origins must match the resource origin. The stdio command and
+its local credentials are independent.
+
+#### GitHub automation
+
+See the [GitHub composite action](../.github/actions/pkgpod-publish/README.md)
+for publishing build outputs with the existing CLI in a runner.
+The repository's **CI/CD integration** tab generates a pinned Action step or
+a manual GitHub Release backup workflow. [Release transfer commands](../.github/actions/pkgpod-publish/README.md#release)
+also support offline import and recovery from a pinned Files version.
+The optional [GitHub Checks action](../.github/actions/pkgpod-checks/README.md)
+compares existing Releases with pinned archives, updates PR previews and
+records channel changes separately from GitHub deployment results.
+Administrators can open **GitHub App** to review installation inventories,
+choose repositories, workflows and features, export the selection and
+import runner status reports. Set `managed` for live selection checks and
+explicit status reporting from a runner. The [offline exchange](../.github/actions/pkgpod-checks/README.md#review-an-installation-in-pkgpod)
+uses JSON files and needs no GitHub connection from pkgpod.
+
+### Check a release before moving a channel
+
+Administrators configure checks per channel. A channel without a policy
+continues to accept ordinary promotions. Inspect its current revision with
+`pkgpod gate show stable`. To create the first policy, save this as
+`checks.toml` and run `pkgpod gate configure checks.toml`.
+
+```toml
+channel = "stable"
+revision = 0
+[[tools]]
+name = "install"
+kind = "local"
+revision = 1
+ttl = 3600
+```
+
+`pkgpod gate status stable release-1` lists the immutable bundle digest,
+policy revision and previous sequence for each tool. A rejection blocks
+promotion. Missing, expired, failed and held checks put it on hold. A
+warning allows promotion. Policy changes invalidate earlier results.
+Both direct channel writes and saved operations enforce this policy.
+
+On a Linux runner the operator selects the checker. For example, use a
+local executable owned by the operator.
+
+```sh
+python3 tools/release_check.py --server http://127.0.0.1:9090 \
+    stable release-1 install --revision 1 --request-id build-42 \
+    --local /opt/checks/install --receipt build-42.json
+```
+
+The driver sends a JSON object on stdin, or by POST for a tool registered
+as `http` and selected with `--http https://checks.example.org/install`.
+The checker echoes the input fields and adds `outcome` and `detail`.
+For a `ci` tool use `--ci result.json` with an existing JSON result.
+Required fields are channel, bundle, digest, policy, tool, revision,
+request_id, previous, outcome and detail. Outcomes are pass, warn, hold,
+reject and error. Keep details within 4096 bytes. Each new result requires
+the last observed sequence in previous, initially zero. A delayed result
+cannot replace a newer one. After an interrupted submission use
+`pkgpod gate record build-42.json` to replay the saved receipt.
+
+Results are administrator submissions. The server does not execute a
+program supplied by a repository or authenticate a build independently.
+Keep the adapter and the checker on a trusted runner.
