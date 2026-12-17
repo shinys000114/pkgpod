@@ -76,6 +76,8 @@ def collect(target):
                             "musl-tools", "musl-dev", "binutils", "dpkg")
         tools["packages"] = sorted(installed.splitlines())
     return {"format": 1, "commit": git("rev-parse", "HEAD").decode().strip(),
+            "web_sha256": {p.relative_to(ROOT).as_posix(): digest(p)
+                           for p in sorted((ROOT / "web/dist").rglob("*")) if p.is_file()},
             "cargo_lock_sha256": digest(ROOT / "Cargo.lock"), "target": target, "host": host,
             "workflow_sha256": digest(WORKFLOW), "pins_sha256": digest(PINS), "actions": actions,
             "composite_sha256": {str(p.relative_to(ROOT)): digest(p) for p in sorted(composites)},
@@ -85,7 +87,7 @@ def collect(target):
 def compare(current, expected, same_build):
     fields = ("format", "host", "target", "actions", "tools", "pins_sha256")
     if same_build:
-        fields += ("commit", "cargo_lock_sha256", "workflow_sha256", "composite_sha256", "features")
+        fields += ("commit", "web_sha256", "cargo_lock_sha256", "workflow_sha256", "composite_sha256", "features")
     changed = [key for key in fields if expected.get(key) != current[key]]
     require(not changed, "build inputs changed: " + ", ".join(changed))
 

@@ -95,6 +95,12 @@ class Candidate(unittest.TestCase):
                         self.assertEqual(review["cargo_lock_sha256"], info["cargo_lock_sha256"])
                         self.assertEqual(review["variant"], variant)
                         self.assertEqual(review["target"], options.target)
+                        if "web/pnpm-lock.yaml" in tracked:
+                            bundle = {p.relative_to(ROOT).as_posix(): digest(p)
+                                      for p in (ROOT / "web/dist").rglob("*") if p.is_file()}
+                            self.assertEqual({k: v for k, v in review["assets"].items()
+                                              if k.startswith("web/dist/")},
+                                             bundle if variant == "server" else {})
                         sbom = json.loads(contents("SPDX.json"))
                         self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
                         root, = [p for p in sbom["packages"] if p["name"] == "pkgpod"]

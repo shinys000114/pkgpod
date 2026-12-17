@@ -189,6 +189,20 @@ def package(args):
         staged = scratch / "dist"
         staged.mkdir()
         src_archive, source = source_archive(commit, scratch, staged)
+        # The source archive remains exactly the tracked tree. The dependency
+        # report runs in an extracted copy, which needs the same ignored Vite
+        # output that was embedded into the tested server.
+        bundle = ROOT / "web/dist"
+        if (source / "web/pnpm-lock.yaml").is_file():
+            if os.environ.get("PKGPOD_REQUIRE_WEB"):
+                require((bundle / "index.html").is_file(), "missing tested console")
+            if bundle.is_dir():
+                require(commit == git("rev-parse", "HEAD").decode().strip(),
+                        "use the requested checkout and its tested console")
+                require(not bundle.is_symlink() and all(not p.is_symlink()
+                        and (p.is_file() or p.is_dir()) for p in bundle.rglob("*")),
+                        "unexpected console entry")
+                shutil.copytree(bundle, source / "web/dist")
         archives = [src_archive]
         for variant, binary in binaries.items():
             archives.append(binary_archive(variant, binary, args.target, commit, epoch, source,

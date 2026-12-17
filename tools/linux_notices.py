@@ -83,6 +83,10 @@ def collect(folder, images, installed, inputs):
                             f"member hash mismatch: {name}")
             verify(build, read(BUNDLE), read("REVIEW.json"))
             inventory = supply.inventory(target, variant == "cli")
+            if variant == "server":
+                bundle = {path: digest for path, digest in inventory["assets"].items()
+                          if path.startswith("web/dist/")}
+                require(bundle == inputs.get("web_sha256", {}), "tested console changed")
             inventory.update(commit=commit, binary_sha256=binary)
             require(json.loads(read("REVIEW.json")) == inventory, f"wrong dependency graph: {variant}")
             require(json.loads(read("SPDX.json")) == supply.spdx(inventory, binary, commit, epoch),
