@@ -938,6 +938,7 @@ def exercise(port, routes, admin, upstream):
     call("retryWebhookEvent", {"expected_attempt": 1}, id="0"*32, expected=404)
     assert call("getStartup")["check"] == "running"
     assert call("inspectInstance")["security"]["authentication"] == 1
+    assert not call("importConfiguration", {"manifest":call("inspectInstance",view="configuration"),"apply":False})["applied"]
     assert "events" in call("inspectInstance", view="events")
     assert "unique_bytes" in call("inspectInstance", view="usage")
     snapshot = call("getDiagnostics")

@@ -2,7 +2,7 @@
 //! Identity changes and their authority checks use one SQLite transaction.
 //! Password hashing and token generation belong to the application layer.
 
-mod accounts;
+pub(super) mod accounts;
 mod credentials;
 mod directory;
 pub(crate) mod images;

@@ -485,7 +485,7 @@ async function startupView() {
     if (!found.length) rows.append(small(localized('No settings match. Clear the filter or include unchanged values.','일치하는 설정이 없습니다. 검색어 또는 변경 필터를 지우세요.')));
   }
   render('');
-  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),
+  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),configurationTransfer(),
     small(tr("Estimates use saved settings with the current command line and environment. Check paths and ports on the host.")),
     div('card',opsStat(tr("Config file"),report.config),opsStat(tr("Path source"),labels[report.config_source]),
       opsStat(tr("Admin listener"),report.management),opsStat(tr("Distribution listener"),report.distribution || tr("Same as admin"))),
@@ -693,7 +693,7 @@ async function inspectHealth() {
 
 function inspectAccess() {
   const t=localized;
-  const subject=select(t('Subject','조회 대상'),[['user',tr("User")],['team',tr("Team")],['anonymous',t('Anonymous','익명')]]);
+  const subject=select(t('Subject','조회 대상'),[['user',t('User','사용자')],['team',t('Team','팀')],['anonymous',t('Anonymous','익명')]]);
   const input=()=>el('input',{type:'text',autocomplete:'off'});
   const name=input(),repo=input(),path=input(),remove=input();
   const results=div('stack'),error=alertBox();
@@ -818,4 +818,47 @@ function jobTools(job) {
   }
   status.append(controls,current);
   return status;
+}
+
+function configurationTransfer() {
+  const t=localized, input=el('input',{type:'file',accept:'.json,application/json'}),grants=el('input',{type:'checkbox'});
+  const status=el('pre',{role:'status'}),actions=div('row wrap');
+  const reset=()=>{actions.replaceChildren();status.textContent='';};
+  input.onchange=grants.onchange=reset;
+  const save=btn(t('Export definitions','정의 내보내기'),async()=>{
+    reset();
+    try{
+      const data=await api('/inspection?view=configuration');
+      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      el('a',{href:url,download:'pkgpod-configuration.json'}).click();
+      setTimeout(()=>URL.revokeObjectURL(url),5000);
+    }catch(err){status.textContent=explain(err);}
+  });
+  const preview=btn(t('Preview import','가져오기 미리보기'),async()=>{
+    reset();
+    if(!input.files.length || input.files[0].size>8388608){
+      status.textContent=t('Choose a JSON file up to 8 MiB.','8 MiB 이하의 JSON 파일을 선택하세요.');return;
+    }
+    const run=async(body)=>{
+      input.disabled=grants.disabled=preview.disabled=save.disabled=true;
+      try{
+        const result=await api('/configuration/import',body);
+        status.textContent=JSON.stringify(result,null,2);
+        if(!body.apply && result.create.length && !result.conflicts.length){
+          actions.append(btn(t('Create listed repositories','목록의 저장소 만들기'),()=>{
+            reset();run({...body,apply:true});
+          }));
+        }
+      }catch(err){status.textContent=explain(err);}
+      finally{input.disabled=grants.disabled=preview.disabled=save.disabled=false;}
+    };
+    try{
+      const file=input.files[0], include_grants=grants.checked, manifest=JSON.parse(await file.text());
+      if(file===input.files[0] && include_grants===grants.checked)await run({manifest,include_grants,apply:false});
+    }catch{status.textContent=t('Cannot read configuration JSON.','설정 JSON을 읽을 수 없습니다.');}
+  });
+  return el('details',{class:'card stack'},el('summary',{},t('Transfer repository settings','저장소 설정 이전')),
+    small(t('Export includes account names and access rules. Store privately. Import only creates new hosted repositories. Review addresses, keys, retention and other modes separately.',
+      '내보낸 파일에는 계정명과 권한이 포함됩니다. 안전하게 보관하세요. 새 hosted 저장소만 생성합니다. 주소, 키, 보존 정책과 다른 방식의 저장소는 별도 검토하세요.')),
+    save,field(t('Configuration JSON','설정 JSON'),input),check(t('Grant access to matching users and teams','이름이 일치하는 사용자와 팀에 권한 부여'),grants),preview,status,actions);
 }

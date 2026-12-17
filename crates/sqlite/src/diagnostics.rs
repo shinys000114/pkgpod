@@ -25,6 +25,7 @@ pub struct Metrics {
 }
 
 pub trait Diagnostics: Send + Sync {
+    fn import_config(&self, input: crate::inspection::Import) -> Result<serde_json::Value>;
     fn inspect(&self, q: crate::inspection::Inspection) -> Result<serde_json::Value>;
     fn diagnostics(&self) -> Result<Metrics>;
 }
@@ -83,6 +84,9 @@ fn deliveries(db: &Connection, result: &mut Metrics) -> Result<()> {
 }
 
 impl Diagnostics for Database {
+    fn import_config(&self, input: crate::inspection::Import) -> Result<serde_json::Value> {
+        self.write(|db| crate::inspection::import(db, &self.actor, input))
+    }
     fn inspect(&self, q: crate::inspection::Inspection) -> Result<serde_json::Value> {
         self.read(|db| {
             access::require_admin(db, &self.actor)?;

@@ -18,6 +18,14 @@ pub fn route(mut args: Vec<OsString>) -> Vec<OsString> {
             _ => break,
         }
     }
+    if args.get(index).is_some_and(|s| s == "config")
+        && args
+            .get(index + 1)
+            .is_some_and(|s| s == "export" || s == "import")
+    {
+        args[index] = "settings".into();
+        return args;
+    }
     if args.get(index).is_none_or(|w| w != "repo")
         || args.get(index + 1).is_none_or(|w| w != "create")
     {

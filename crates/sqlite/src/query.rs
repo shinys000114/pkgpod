@@ -138,7 +138,7 @@ impl Database {
     }
 }
 
-fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<RepositoryProfile>> {
+pub(super) fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<RepositoryProfile>> {
     rows(db, "SELECT r.name,
       coalesce(json_extract(s.declaration,'$.config.format'),p.format,json_extract(d.config,'$.format'),'files'),
       CASE WHEN r.is_group THEN 'group' WHEN f.repo IS NOT NULL THEN 'fork' ELSE coalesce(s.mode,'hosted') END,

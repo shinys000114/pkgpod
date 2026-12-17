@@ -17,7 +17,7 @@ fn revision(db: &Connection, repo: i64) -> Result<u64> {
         .unwrap_or(0))
 }
 
-fn rules(db: &Connection, repo: i64) -> Result<PathRules> {
+pub(super) fn rules(db: &Connection, repo: i64) -> Result<PathRules> {
     let grants = db
         .prepare_cached(
             "SELECT subject,name,prefix,role FROM path_grants

@@ -10,7 +10,7 @@ use pkgpod_model::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-fn validate(rules: &PublishRules) -> Result<String> {
+pub(super) fn validate(rules: &PublishRules) -> Result<String> {
     let mut paths = HashSet::new();
     if rules.max_file_bytes > i64::MAX as u64
         || rules.required_paths.len() > 32

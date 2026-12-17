@@ -282,3 +282,14 @@ pub(super) async fn inspect(
     }
     Ok(axum::Json(report))
 }
+
+pub(super) async fn import(
+    service: Service,
+    payload: super::Payload<pkgpod_sqlite::inspection::Import>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    let input = super::body(payload)?;
+    service
+        .query(move |db| db.import_config(input))
+        .await
+        .map(axum::Json)
+}

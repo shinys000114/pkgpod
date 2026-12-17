@@ -231,7 +231,7 @@ pub(super) fn set_members(db: &Connection, name: &str, members: &[String]) -> Re
     })
 }
 
-pub(super) fn grants(db: &Connection, repo: i64) -> Result<Vec<Grant>> {
+pub(crate) fn grants(db: &Connection, repo: i64) -> Result<Vec<Grant>> {
     list(
         db,
         "SELECT CASE WHEN user_name IS NOT NULL THEN 'user' ELSE 'team' END,
@@ -248,7 +248,7 @@ pub(super) fn grants(db: &Connection, repo: i64) -> Result<Vec<Grant>> {
     )
 }
 
-pub(super) fn set_grants(db: &Connection, repo: i64, grants: &[Grant]) -> Result<Vec<Grant>> {
+pub(crate) fn set_grants(db: &Connection, repo: i64, grants: &[Grant]) -> Result<Vec<Grant>> {
     db.execute("DELETE FROM repo_grants WHERE repo = ?1", [repo])
         .map_err(storage)?;
     let mut user = db

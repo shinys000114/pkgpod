@@ -87,6 +87,23 @@ class Delegations(identity.Identity):
         for value in (new, original):
             self.cli(value, "repo", "list", status=7)
 
+    def test_transfer(self):
+        f = self.root / "definitions.json"
+        a = self.admin
+        self.assertEqual(self.cli(a, "settings", "export", "--output", f)["repositories"], 3)
+        data = json.loads(f.read_text())
+        self.assertNotIn(a, f.read_text())
+        data["repositories"][0]["name"] = "four"
+        f.write_text(json.dumps(data))
+        args = ("config", "import", f, "--include-grants")
+        for _ in range(2):
+            self.assertEqual(self.cli(a, *args, "--dry-run")["create"], ["four"])
+        self.assertEqual(self.cli(a, *args, "--apply")["create"], ["four"])
+        self.assertEqual(self.cli(a, *args)["create"], [])
+        data["repositories"][0]["approval_required"] = not data["repositories"][0]["approval_required"]
+        f.write_text(json.dumps(data))
+        self.assertEqual(self.cli(a, *args)["conflicts"], ["four"])
+
     def test_inspect(self):
         a = self.admin
         self.assertEqual(self.cli(a, "doctor", "repo", "builds")["repositories"][0]["head"], 0)

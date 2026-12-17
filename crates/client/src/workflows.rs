@@ -372,6 +372,22 @@ pub async fn published(
 
 #[derive(Debug, Subcommand)]
 pub enum Settings {
+    /// Save repository definitions and review metadata without credentials.
+    Export {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Preview creation of hosted repositories. Apply only with --apply.
+    Import {
+        input: PathBuf,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+        /// Grant access to matching existing principals on new repositories.
+        #[arg(long)]
+        include_grants: bool,
+    },
     /// Match names or environment variables. Use --changed for pending changes.
     #[command(visible_alias = "search")]
     List {
@@ -387,12 +403,45 @@ pub enum Settings {
 }
 
 pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
-    let mut report: StartupReport = read(api.client.get(api.root.join("startup").unwrap())).await?;
     let (term, exact, changed) = match action {
+        Settings::Export { output } => {
+            let data = crate::inspect::report(api, "configuration", &Default::default()).await?;
+            let mut file = tempfile::NamedTempFile::new_in(
+                output.parent().unwrap_or(std::path::Path::new(".")),
+            )?;
+            serde_json::to_writer_pretty(&mut file, &data)
+                .map_err(|_| Error::input("Failed to write configuration"))?;
+            file.flush()?;
+            file.persist_noclobber(&output).map_err(|e| e.error)?;
+            return crate::inspect::show(
+                &serde_json::json!({"file":output,"repositories":data["repositories"].as_array().map(Vec::len)}),
+                json,
+            );
+        }
+        Settings::Import {
+            input,
+            apply,
+            include_grants,
+            ..
+        } => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(input)?
+                .take(8388609)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 8388608 {
+                return Err(Error::input("Manifest exceeds 8 MiB"));
+            }
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::input("Invalid manifest JSON"))?;
+            let plan=api.read(api.client.post(api.root.join("configuration/import").unwrap()).json(&serde_json::json!({"manifest":manifest,"include_grants":include_grants,"apply":apply}))).await?;
+            return crate::inspect::show(&plan, json);
+        }
         Settings::List { query, changed } => (query.unwrap_or_default(), false, changed),
         Settings::Get { name } => (name, true, false),
         Settings::Diff => (String::new(), false, true),
     };
+    let mut report: StartupReport = read(api.client.get(api.root.join("startup").unwrap())).await?;
     let term = term.to_lowercase();
     report.settings.retain(|r| {
         (!changed || r.changed)

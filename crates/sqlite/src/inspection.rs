@@ -121,6 +121,7 @@ fn permissions(db: &Connection, q: &Inspection) -> Result<Value> {
 
 pub(crate) fn inspect(db: &Connection, q: Inspection) -> Result<Value> {
     match q.view.as_str() {
+        "configuration" => export(db),
         "access" => permissions(db, &q),
         "events" => Ok(
             json!({"events":query(db,"SELECT json_object('at',at,'kind',kind,'actor',actor,'repo',repo,'event',event,'detail',detail) FROM (
@@ -164,4 +165,183 @@ fn usage(db: &Connection, q: &Inspection) -> Result<Value> {
  'new_unique_bytes_7d',(SELECT coalesce(sum(size),0) FROM (SELECT max(e.size) size FROM entries e JOIN versions v USING(repo,version) JOIN jobs j USING(repo,request_id) JOIN repositories r ON r.id=e.repo WHERE e.sha256 IS NOT NULL AND (?1 IS NULL OR r.name=?1) GROUP BY e.sha256 HAVING min(j.created_at)>=unixepoch()-604800)))
  FROM selected",[&q.repo])?;
     Ok(totals[0].clone())
+}
+
+// Export an allowlist. Never serialize sessions, key material, upstream URLs or
+// service configuration files. External bindings are review instructions.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    format: String,
+    repositories: Vec<Definition>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    name: String,
+    mode: String,
+    format: String,
+    browse: bool,
+    archived: bool,
+    approval_required: bool,
+    rules: pkgpod_model::PublishRules,
+    grants: Vec<pkgpod_model::Grant>,
+    paths: Vec<pkgpod_model::PathGrant>,
+    review: Value,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Import {
+    manifest: Manifest,
+    #[serde(default)]
+    pub apply: bool,
+    #[serde(default)]
+    include_grants: bool,
+}
+const FORMAT: &str = "pkgpod-configuration-v1";
+fn export(db: &Connection) -> Result<Value> {
+    let mut repositories = Vec::new();
+    for p in crate::query::profiles(db, None)? {
+        let id = crate::Head::lookup(db, &p.name)?.id;
+        let settings = crate::standards::settings(db, id)?;
+        let approval_required = db
+            .query_row(
+                "SELECT approval_required FROM repositories WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        let review = json!({
+ "addresses":query(db,"SELECT json_object('host',host,'prefix',prefix,'state',state) FROM distribution_addresses WHERE repo=? ORDER BY host,prefix",[id])?,
+ "distribution":query(db,"SELECT json_object('host',host,'prefix',prefix,'key',json_extract(config,'$.key'),'fingerprint',fingerprint,'suite',json_extract(config,'$.suite'),'components',json_extract(config,'$.components'),'architectures',json_extract(config,'$.architectures')) FROM releases WHERE repo=? AND active",[id])?,
+ "upstream":query(db,"SELECT json_object('mode',mode,'interval',interval,'url_required',1) FROM sources WHERE repo=?",[id])?,
+ "group":query(db,"SELECT json_object('members',json_extract(manifest,'$.preview.input.members')) FROM group_versions WHERE repo=? ORDER BY version DESC LIMIT 1",[id])?,
+ "retention":query(db,"SELECT json_object('branch',branch,'path',path,'keep_last',keep_last,'keep_days',keep_days) FROM history_rules WHERE repo=? ORDER BY branch,path",[id])?});
+        repositories.push(Definition {
+            name: p.name,
+            mode: p.mode,
+            format: p.format,
+            browse: p.browse,
+            archived: settings.archived,
+            rules: settings.rules,
+            approval_required,
+            grants: crate::identity::accounts::grants(db, id)?,
+            paths: crate::paths::rules(db, id)?.grants,
+            review,
+        });
+    }
+    Ok(json!(Manifest {
+        format: FORMAT.into(),
+        repositories
+    }))
+}
+
+pub(crate) fn import(db: &Connection, actor: &pkgpod_model::Actor, input: Import) -> Result<Value> {
+    access::require_admin(db, actor)?;
+    if input.manifest.format != FORMAT || input.manifest.repositories.len() > 1000 {
+        return Err(Error::Invalid(
+            "Expected pkgpod-configuration-v1 with at most 1000 repositories".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut create = vec![];
+    let mut conflicts = vec![];
+    let mut review = vec![];
+    let mut unchanged = vec![];
+    // Preview and apply execute the same constraints in the same transaction.
+    db.execute_batch("SAVEPOINT config_plan").map_err(storage)?;
+    for item in input.manifest.repositories {
+        let name = &item.name;
+        if !pkgpod_model::valid_repo(name)
+            || !seen.insert(name.clone())
+            || !pkgpod_model::REPOSITORY_FORMATS.contains(&item.format.as_str())
+        {
+            return Err(Error::Invalid(
+                "Duplicate or invalid repository definition".into(),
+            ));
+        }
+        if item.mode != "hosted" {
+            review.push(name.clone());
+            continue;
+        }
+        let rules = crate::standards::validate(&item.rules)?;
+        if !input.include_grants && (!item.grants.is_empty() || !item.paths.is_empty())
+            || item.review.as_object().is_some_and(|v| {
+                v.values()
+                    .any(|a| a.as_array().is_some_and(|x| !x.is_empty()))
+            })
+        {
+            review.push(name.clone());
+        }
+        let inserted=db.execute("INSERT INTO repositories(name,approval_required) VALUES(?,?) ON CONFLICT(name) DO NOTHING",params![name,item.approval_required]).map_err(storage)?;
+        if inserted == 0 {
+            let Some(p) = crate::query::profiles(db, Some(name))?.pop() else {
+                conflicts.push(name.clone());
+                continue;
+            };
+            let id = crate::Head::lookup(db, name)?.id;
+            let old = crate::standards::settings(db, id)?;
+            let approval: bool = db
+                .query_row(
+                    "SELECT approval_required FROM repositories WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            if p.mode == "hosted"
+                && p.format == item.format
+                && p.browse == item.browse
+                && old.archived == item.archived
+                && old.rules == item.rules
+                && approval == item.approval_required
+                && (!input.include_grants
+                    || (crate::identity::accounts::grants(db, id)? == item.grants
+                        && crate::paths::rules(db, id)?.grants == item.paths))
+            {
+                unchanged.push(name.clone())
+            } else {
+                conflicts.push(name.clone())
+            }
+            continue;
+        }
+        let id = crate::Head::lookup(db, name)?.id;
+        db.execute(
+            "INSERT INTO repository_profiles(repo,format,browse,revision) VALUES(?,?,?,1)",
+            params![id, item.format, item.browse],
+        )
+        .map_err(storage)?;
+        db.execute(
+            "INSERT INTO repository_settings(repo,revision,archived,rules) VALUES(?,1,?,?)",
+            params![id, item.archived, rules],
+        )
+        .map_err(storage)?;
+        if input.include_grants {
+            crate::identity::accounts::set_grants(db, id, &item.grants)?;
+            if !item.paths.is_empty() {
+                crate::paths::replace(
+                    db,
+                    actor,
+                    name,
+                    pkgpod_model::PathRules {
+                        revision: 0,
+                        grants: item.paths,
+                    },
+                )?;
+            }
+        }
+        create.push(item.name);
+    }
+    if input.apply && !conflicts.is_empty() {
+        return Err(Error::Invalid(
+            "Conflicts found. Preview again before applying.".into(),
+        ));
+    }
+    if !input.apply {
+        db.execute_batch("ROLLBACK TO config_plan")
+            .map_err(storage)?;
+    }
+    db.execute_batch("RELEASE config_plan").map_err(storage)?;
+    Ok(
+        json!({"applied":input.apply,"create":create,"conflicts":conflicts,"unchanged":unchanged,"review":review,"include_grants":input.include_grants}),
+    )
 }
