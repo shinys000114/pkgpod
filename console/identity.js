@@ -812,7 +812,9 @@ function delegationPanel(items,repos,session) {
       try {
         const [rules,events]=await Promise.all([api(url+'/permissions'),api(url+'/history')]);
         details.replaceChildren(...decisions(rules),small(t('Recent activity','최근 활동')),
-          ...events.slice(0,8).map(e=>small([when(e.at),e.event,e.operation,e.peer].join(' · '))));
+          ...events.filter(e=>['predecessor','successor'].includes(e.event)).map(e=>mono((e.event==='successor'?t('Replaced by','교체 토큰'):t('Previous token','이전 토큰'))+' · '+e.operation)),
+          small(t('HTTP status records the response, not completion of streaming downloads.','HTTP 상태는 응답 시점을 나타냅니다. 스트리밍 다운로드 완료 여부는 별도입니다.')),
+          ...events.slice(0,12).map(e=>small([when(e.at),e.event,e.operation,e.peer].join(' · '))));
       } catch(err) { details.textContent=explain(err); }
     }
     function restrict() {
@@ -840,17 +842,21 @@ function delegationPanel(items,repos,session) {
     function confirmChange(rotate) {
       const error=alertBox();
       const seconds=el('input',{type:'number',min:0,max:3600,value:0,required:true});
+      const family=el('input',{type:'checkbox'});
       const go=btn(rotate?t('Issue replacement','교체 토큰 발급'):t('Revoke now','지금 폐기'),async()=>{
         if (rotate && !seconds.reportValidity()) return;
         go.disabled=true;
         try {
           if (rotate) showIssuedToken(await api(url+'/rotate',{grace_seconds:seconds.valueAsNumber}));
-          else { await api(url,undefined,'DELETE'); navigate(); }
+          else { await api(url+(family.checked?'?family=true':''),undefined,'DELETE'); navigate(); }
         } catch(err) {error.textContent=explain(err);go.disabled=false;}
       },rotate?'primary':'danger');
       details.replaceChildren(who(item.policy.name),rotate ?
         field(t('Old token grace period in seconds (0–3600)','기존 토큰 유예 시간, 초 (0~3600)'),seconds):
         small(t('This immediately ends access for this credential.','이 토큰의 접근 권한이 즉시 사라집니다.')),
+        rotate ? small(t('A replacement has its own request and byte counters. During the grace period both tokens work.',
+          '교체 토큰의 요청 수와 게시 용량은 0에서 시작합니다. 유예 기간에는 두 토큰 모두 사용할 수 있습니다.')):
+          check(t('Also revoke all linked replacements and predecessors','연결된 이전 토큰과 교체 토큰도 모두 폐기'),family),
         error,div('row wrap',btn(tr("Cancel"),()=>details.replaceChildren()),go));
       go.focus();
     }
@@ -883,6 +889,16 @@ function delegationPanel(items,repos,session) {
       scope.append(check(r.name,input));return input;
     });
     const permissions=div('delegation-options'),tools=div('delegation-options');
+    const descriptions={
+      repository_list:t('List repositories','저장소 목록'),repository_get:t('Repository details','저장소 정보'),
+      instance_info:t('Instance information','인스턴스 정보'),policy_explain:t('Explain access','권한 설명'),
+      artifact_search:t('Search metadata','메타데이터 검색'),artifact_get:t('Inspect metadata','메타데이터 조회'),
+      version_diff:t('Compare versions','버전 비교'),change_preview:t('Preview a rollback','롤백 미리보기'),
+      plan_get:t('Inspect a plan','계획 조회'),plan_create:t('Create a rollback plan','롤백 계획 생성'),
+      plan_apply:t('Apply an approved plan','승인된 계획 실행')};
+    const clientHint=div('box stack',mono('pkgpod --server '+location.origin+' mcp --stdio'),
+      small(t('Set PKGPOD_TOKEN in the agent environment. For plans or apply, explicitly select repositories with --plan-repo or --apply-repo.',
+        '에이전트 환경에 PKGPOD_TOKEN을 설정하세요. 계획과 실행에는 --plan-repo 또는 --apply-repo로 저장소를 명시하세요.')));
     const read='artifact.read',download='artifact.download';
     const preset=select(t('Preset','프리셋'),[]);
     const observer=[read,'repository_list','repository_get','artifact_search','artifact_get'];
@@ -903,7 +919,7 @@ function delegationPanel(items,repos,session) {
     function choices(){
       permissions.replaceChildren();tools.replaceChildren();
       const mcp=audience.value==='mcp',pkg=audience.value==='package';
-      preset.replaceChildren();
+      preset.replaceChildren();clientHint.hidden=!mcp;
       if(pkg) preset.append(option('downloader',t('Download','다운로드')));
       else {
         preset.append(option('observer',t('Observer','관찰자')),option('analyst',t('Analyst','분석가')),
@@ -917,7 +933,7 @@ function delegationPanel(items,repos,session) {
         permissions.append(check(label,el('input',{type:'checkbox',value:key,checked:required,disabled:required})));
       }
       if(mcp) for(const toolName of ['repository_list','repository_get','instance_info','policy_explain','artifact_search','artifact_get','version_diff','change_preview','plan_get','plan_create','plan_apply']) {
-        tools.append(check(toolName,el('input',{type:'checkbox',value:toolName})));
+        tools.append(div('stack',check(toolName,el('input',{type:'checkbox',value:toolName})),small(descriptions[toolName])));
       }
       applyPreset();
     }
@@ -943,7 +959,7 @@ function delegationPanel(items,repos,session) {
         '개인용은 소유 설정을 비워 두세요. 팀을 지정하면 해당 팀의 현재 권한 안에서만 사용할 수 있습니다.')),
       field(t('Team (optional)','팀 (선택)'),team),session.admin && field(t('Service account (optional)','서비스 계정 (선택)'),service),
       el('strong',{},t('Repositories','저장소')),scope,field(t('Preset','프리셋'),preset),
-      el('strong',{},t('Allowed actions','허용할 작업')),permissions,tools,
+      el('strong',{},t('Allowed actions','허용할 작업')),permissions,clientHint,tools,
       small(t('A second user must approve a delegated rollback. Version actions cover a full repository.',
         '위임 토큰으로 롤백하려면 다른 사용자의 승인이 필요합니다. 버전 작업은 저장소 전체에 적용됩니다.')),
       field(t('Lifetime (minutes)','유효기간 (분)'),ttl),

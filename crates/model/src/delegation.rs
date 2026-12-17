@@ -91,7 +91,7 @@ pub trait Delegations: Send + Sync {
     fn issue_delegation(&self, p: Delegation, digest: &str) -> Result<i64>;
     fn delegation_permissions(&self, id: &str) -> Result<Vec<Decision>>;
     fn delegations(&self) -> Result<Vec<DelegationInfo>>;
-    fn revoke_delegation(&self, id: &str) -> Result<()>;
+    fn revoke_delegation(&self, id: &str, family: bool) -> Result<()>;
     fn reduce_delegation(&self, id: &str, remove: Reduction) -> Result<Vec<Decision>>;
     fn rotate_delegation(&self, id: &str, digest: &str, grace: u32) -> Result<i64>;
     fn delegation_history(&self, id: &str) -> Result<Vec<DelegationEvent>>;

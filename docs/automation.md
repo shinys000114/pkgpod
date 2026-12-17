@@ -219,7 +219,7 @@ request limits, actual file content, repository state and approval are
 evaluated at request time. History shows the newest 100 events, including
 admission, tool selection and successful publications. An admission alone
 does not establish that the operation completed. Rotation issues a new ID
-and fresh counters, with up to one hour of overlap. Revoke each ID separately.
+and fresh counters, with up to one hour of overlap. Use `token retire ID --family` to retire all linked predecessors and replacements of the same owner. Older rotations without recorded links require separate revocation. HTTP events report response status, not successful transfer of an entire response body. For MCP, HTTP 200 can carry a JSON-RPC error.
 
 Choose a lifetime of 60 seconds to 30 days, limited by the service expiry
 and to one hour for CI. Optional `--idle-seconds`, `--requests-per-minute`

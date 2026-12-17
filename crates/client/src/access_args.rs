@@ -120,7 +120,12 @@ pub enum Token {
         repos: Vec<String>,
     },
     /// Immediately revoke a delegated token, including a service delegation.
-    Retire { id: String },
+    Retire {
+        id: String,
+        /// Revoke all linked replacements and predecessors belonging to the same owner.
+        #[arg(long)]
+        family: bool,
+    },
     /// List your tokens without revealing their values.
     List,
     /// Issue a token and print its value once.

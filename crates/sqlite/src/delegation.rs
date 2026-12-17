@@ -501,11 +501,17 @@ impl m::Delegations for Database {
             Ok(out)
         })
     }
-    fn revoke_delegation(&self, id: &str) -> Result<()> {
+    fn revoke_delegation(&self, id: &str, family: bool) -> Result<()> {
         self.write(|db| {
             let d = owned(db, &self.actor, id)?;
-            db.execute("DELETE FROM sessions WHERE digest=?", [d])
-                .map_err(storage)?;
+            if family {
+                // Follow only server-created rotation links, always within the same owner.
+                db.execute("WITH RECURSIVE family(id) AS (
+                  VALUES(?1) UNION SELECT e.operation FROM delegation_events e JOIN family f ON e.token_id=f.id
+                  WHERE e.event IN ('predecessor','successor') AND e.owner=(SELECT owner FROM sessions WHERE digest=?2))
+                  DELETE FROM sessions WHERE owner=(SELECT owner FROM sessions WHERE digest=?2)
+                  AND token_id IN (SELECT id FROM family) AND digest IN (SELECT digest FROM delegations)",params![id,d]).map_err(storage)?;
+            }else{db.execute("DELETE FROM sessions WHERE digest=?", [d]).map_err(storage)?;}
             Ok(())
         })
     }
@@ -583,6 +589,9 @@ impl m::Delegations for Database {
                 return Err(Error::Forbidden);
             }
             let expires = insert(db, new, digest, &access::identify(db, &self.actor)?)?;
+            let successor = load(db, digest)?;
+            event(db, &c, "successor", "", &successor.id)?;
+            event(db, &successor, "predecessor", "", &c.id)?;
             event(db, &c, "rotated", "", &access::identify(db, &self.actor)?)?;
             db.execute(
                 "UPDATE sessions SET expires_at=min(expires_at,unixepoch()+?) WHERE digest=?",
@@ -631,6 +640,16 @@ impl Database {
             event(db, &c, "tool", "", tool)
         })
     }
+    /// Only the canonical operation and HTTP result are retained. Never log a URI or body.
+    pub fn record_response(&self, digest: &str, operation: &str, status: u16) -> Result<()> {
+        self.write(|db|{
+          let c=load(db,digest)?;
+          let kind=match status {401|403=>"denied",200..=399=>"response",_=>"failed"};
+          event(db,&c,kind,"",&format!("{operation} HTTP {status}"))?;
+          db.execute("DELETE FROM delegation_events WHERE seq IN (SELECT seq FROM delegation_events WHERE token_id=? AND event NOT IN ('predecessor','successor') ORDER BY seq DESC LIMIT 16 OFFSET 256)",[&c.id]).map_err(storage)?;
+          Ok(())
+        })
+    }
     pub fn admit_delegation(
         &self,
         digest: &str,
@@ -670,7 +689,7 @@ impl Database {
             event(db, &c, "admitted", &peer, action)?;
             db.execute(
                 "DELETE FROM delegation_events WHERE seq IN (
-                  SELECT seq FROM delegation_events WHERE token_id=?
+                  SELECT seq FROM delegation_events WHERE token_id=? AND event NOT IN ('predecessor','successor')
                     ORDER BY seq DESC LIMIT 16 OFFSET 256)",
                 [&c.id],
             )

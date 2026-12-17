@@ -185,8 +185,14 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
                 });
             show::<Vec<model::Decision>>(request, json).await
         }
-        Identity::Token(Token::Retire { id }) => {
-            show::<model::OkResult>(client.delete(api.item("delegations", &id)?), json).await
+        Identity::Token(Token::Retire { id, family }) => {
+            show::<model::OkResult>(
+                client
+                    .delete(api.item("delegations", &id)?)
+                    .query(&[("family", family)]),
+                json,
+            )
+            .await
         }
         Identity::Token(Token::List) => {
             show::<Vec<model::TokenInfo>>(client.get(route("tokens")), json).await

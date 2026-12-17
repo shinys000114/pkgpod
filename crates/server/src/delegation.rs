@@ -30,7 +30,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, supe
     }
 }
 
-fn operation(method: &str, route: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn operation(method: &str, route: &str) -> Option<(&'static str, &'static str)> {
     if route == "/mcp/local" && method == "POST" {
         return Some(("mcp", m::READ));
     }
@@ -158,7 +158,18 @@ pub(super) async fn rotate(
         .await?;
     Ok(Json(m::Issued { token, expires_at }))
 }
-pub(super) async fn revoke(s: Service, Path(id): Path<String>) -> ApiResult<Json<m::OkResult>> {
-    s.query(move |db| db.revoke_delegation(&id)).await?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Retirement {
+    #[serde(default)]
+    family: bool,
+}
+pub(super) async fn revoke(
+    s: Service,
+    Path(id): Path<String>,
+    options: super::Params<Retirement>,
+) -> ApiResult<Json<m::OkResult>> {
+    let family = super::params(options)?.family;
+    s.query(move |db| db.revoke_delegation(&id, family)).await?;
     Ok(Json(m::OkResult { ok: true }))
 }

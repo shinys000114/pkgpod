@@ -436,11 +436,31 @@ pub(super) async fn govern(State(app): State<App>, mut req: Request, next: Next)
         let _ = ctx.repo.set(repo);
     }
     let mut actor = auth::incoming_actor(&app, &req).ok();
+    let mut result_log = None;
     if let Some(m::Actor::Delegated(digest)) = actor {
+        let op = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .and_then(|route| super::delegation::operation(req.method().as_str(), route.as_str()))
+            .map(|(channel, action)| format!("{channel} {action}"))
+            .unwrap_or_else(|| "unavailable".into());
+        let db = app.database.clone();
+        let key = digest.clone();
+        let record = move |status| {
+            tokio::task::spawn_blocking(move || db.record_response(&key, &op, status))
+        };
         use axum::response::IntoResponse;
         actor = match super::delegation::authorize(&app, &mut req, digest).await {
-            Ok(a) => Some(a),
-            Err(e) => return e.into_response(),
+            Ok(a) => {
+                result_log = Some(record);
+                Some(a)
+            }
+            Err(e) => {
+                if e.0 == axum::http::StatusCode::FORBIDDEN {
+                    let _ = record(e.0.as_u16()).await;
+                }
+                return e.into_response();
+            }
         };
     }
     if actor.is_none()
@@ -470,6 +490,9 @@ pub(super) async fn govern(State(app): State<App>, mut req: Request, next: Next)
         *req.body_mut() = ctx.wrap(app.remote.load.transfer(), "upload", body);
     }
     let mut response = TRANSFER.scope(ctx.clone(), next.run(req)).await;
+    if let Some(record) = result_log {
+        let _ = record(response.status().as_u16()).await;
+    }
     // Upload handlers wait for the entire incoming stream. Do not count
     // time spent waiting on a slow sender as handler latency.
     if !upload {

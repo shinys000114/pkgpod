@@ -73,6 +73,20 @@ class Delegations(identity.Identity):
         self.cli(self.admin, "token", "retire", item["id"])
         self.cli(new, "repo", "list", status=7)
 
+    def test_rotation_chain(self):
+        a = self.admin
+        original = self.issue()["token"]
+        item, = self.cli(a, "token", "delegated")
+        self.cli(original, "doctor", status=7)
+        new = self.cli(a, "token", "rotate", item["id"], "--grace-seconds", "300")["token"]
+        self.cli(new, "repo", "list")
+        events = self.cli(a, "token", "history", item["id"])
+        successor, = [e["operation"] for e in events if e["event"] == "successor"]
+        self.assertIn("denied", [e["event"] for e in events])
+        self.cli(a, "token", "retire", successor, "--family")
+        for value in (new, original):
+            self.cli(value, "repo", "list", status=7)
+
     def test_inspect(self):
         a = self.admin
         self.assertEqual(self.cli(a, "doctor", "repo", "builds")["repositories"][0]["head"], 0)
