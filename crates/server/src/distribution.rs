@@ -377,7 +377,7 @@ pub(super) async fn public(
                 return super::source::registry::search(&app, authority, requested_path, &uri)
                     .await;
             }
-            super::source::registry::lookup(
+            match super::source::registry::lookup(
                 &app,
                 authority.clone(),
                 requested_path,
@@ -385,7 +385,17 @@ pub(super) async fn public(
                 swift_query.as_deref(),
                 &uri,
             )
-            .await?
+            .await
+            {
+                Err(err)
+                    if err.0 == axum::http::StatusCode::NOT_FOUND
+                        && !json
+                        && crate::centers::wants_html(&headers) =>
+                {
+                    return Ok(crate::centers::unavailable(&headers));
+                }
+                result => result?,
+            }
         }
         Err(err) => return Err(err.into()),
     };

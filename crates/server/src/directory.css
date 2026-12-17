@@ -15,3 +15,11 @@ tr:hover { background:var(--hover) }
 a { color:var(--accent); text-decoration:none }
 a:hover,a:focus { text-decoration:underline }
 @media(max-width:560px) { th:last-child,td:nth-child(3) { display:none } }
+nav,form:not([hidden]) { display:flex;align-items:center;gap:.75em;flex-wrap:wrap;margin:1.2em 0;overflow-wrap:anywhere }
+select,input,button { border:1px solid var(--edge);border-radius:6px;color:inherit;padding:.55em .8em;background:transparent;font:inherit;max-width:100% }
+input { flex:1;min-width:min(185px,100%) }
+button { cursor:pointer;font-size:.8rem;padding:.2em .45em;margin-inline-start:.6em;color:var(--accent) }
+button:hover { background:var(--edge) }
+td:nth-child(2),td:last-child { white-space:nowrap }
+footer { margin-block:2rem;color:var(--muted);overflow-wrap:anywhere }
+@media(max-width:560px) { td {padding:9px 3px} button {min-height:32px} }

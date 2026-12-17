@@ -258,7 +258,12 @@ class Apt(files.Files):
         self.assertIn(b"BEGIN PGP PUBLIC KEY BLOCK", self.shared_key)
         browser = {"Accept": "text/html"}
         for path in ("/alpha", "/alpha/", "/alpha/pool/"):
-            self.assertEqual(self.request("GET", path, headers=browser)[0], 404)
+            status, headers, msg = self.request("GET", path, headers=browser)
+            self.assertEqual(status, 404)
+            self.assertIn("text/html", headers["Content-Type"])
+            self.assertIn(b"Direct file links",msg)
+            self.assertNotIn(b"alpha",msg)
+            self.assertNotIn(b"href=",msg)
         profile = self.api("repository-profiles")[0]
         self.assertEqual((profile["name"], profile["format"], profile["version"]), ("alpha", "deb", 1))
         self.api("repository-profiles", dict(name="alpha", format="deb", browse=True, expected_revision=0))
@@ -274,6 +279,12 @@ class Apt(files.Files):
             self.assertEqual(self.request("GET", path)[0], 404)
         for path in ("/beta", "/alpha/no-such-dir", "/alpha-other"):
             self.assertEqual(self.request("GET", path, headers=browser)[0], 404)
+        _, _, msg = self.request("GET", "/alpha/dists/stable", headers=browser)
+        self.assertIn(b"href='/alpha/dists/'",msg)
+        self.assertNotIn(b"href='/'",msg)
+        self.assertIn(b"Search this page",msg)
+        _, headers, _ = self.request("GET","/alpha",headers={"Accept":"text/html;q=0, */*"})
+        self.assertNotIn("text/html", headers["Content-Type"])
         self.check_clients("shared", modes, releases, archives)
 
         # A new working version must not move the explicitly selected public snapshot.

@@ -4,7 +4,7 @@ use super::{ApiResult, App, Json, Path, Payload, Service, bad, body, distributio
 use axum::{
     extract::State,
     http::{HeaderMap, header, uri::Authority},
-    response::Html,
+    response::{Html, IntoResponse, Response},
 };
 use m::{Centers, Error};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -54,18 +54,39 @@ pub(super) async fn root(
     State(app): State<App>,
     headers: HeaderMap,
     uri: axum::http::Uri,
-) -> ApiResult<Html<String>> {
+) -> ApiResult<Response> {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| bad("Expected a host"))?;
     let host = host.to_ascii_lowercase();
     if let Some(page) = public(&app, &host, "").await? {
-        return Ok(page);
+        return Ok(page.into_response());
     }
-    directory(&app, &headers, &uri, &host, "")
-        .await?
-        .ok_or_else(|| Error::NotFound.into())
+    match directory(&app, &headers, &uri, &host, "").await? {
+        Some(page) => Ok(page.into_response()),
+        None if wants_html(&headers) => Ok(unavailable(&headers)),
+        None => Err(Error::NotFound.into()),
+    }
+}
+
+pub(super) fn unavailable(headers: &HeaderMap) -> Response {
+    let ko = korean(headers);
+    let (lang, title, hint) = if ko {
+        (
+            "ko",
+            "배포 주소를 열 수 없습니다",
+            "주소를 확인하세요. 디렉터리 탐색이 꺼져 있어도 전체 파일 주소나 설치 명령은 동작할 수 있습니다. 배포 담당자에게 설치 안내를 요청하세요.",
+        )
+    } else {
+        (
+            "en",
+            "Distribution unavailable",
+            "Check the address. Direct file links and install commands may work even when browsing is disabled. Ask the publisher for installation instructions.",
+        )
+    };
+    let style = include_str!("directory.css");
+    (axum::http::StatusCode::NOT_FOUND, Html(format!("<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>404 · {title}</title><style>{style}</style><main><small>404</small><h1>{title}</h1><p>{hint}</p></main></html>"))).into_response()
 }
 
 pub(super) async fn public(app: &App, host: &str, mount: &str) -> ApiResult<Option<Html<String>>> {
@@ -195,14 +216,15 @@ fn render(page: m::CenterListing, scheme: &str, brand: &m::Branding) -> Html<Str
 }
 
 // Only HTML navigations opt in. Exact objects and native indexes win first.
-pub(super) async fn directory(
-    app: &App,
-    headers: &HeaderMap,
-    uri: &axum::http::Uri,
-    host: &str,
-    path: &str,
-) -> ApiResult<Option<Html<String>>> {
-    if !headers
+fn korean(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("ko"))
+}
+
+pub(super) fn wants_html(headers: &HeaderMap) -> bool {
+    headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
@@ -218,7 +240,16 @@ pub(super) async fn directory(
                     })
             })
         })
-    {
+}
+
+pub(super) async fn directory(
+    app: &App,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    host: &str,
+    path: &str,
+) -> ApiResult<Option<Html<String>>> {
+    if !wants_html(headers) {
         return Ok(None);
     }
     let after = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
@@ -236,14 +267,11 @@ pub(super) async fn directory(
         Err(Error::NotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let ko = headers
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.starts_with("ko"));
+    let ko = korean(headers);
     let (lang, label, name, size, next) = if ko {
-        ("ko", "배포 파일", "이름", "크기 (바이트)", "다음")
+        ("ko", "배포 파일", "이름", "크기", "다음")
     } else {
-        ("en", "Published files", "Name", "Bytes", "Next")
+        ("en", "Published files", "Name", "Size", "Next")
     };
     let dir = path.trim_end_matches('/');
     let url = |value: &str| {
@@ -262,8 +290,36 @@ pub(super) async fn directory(
     let icon = super::branding::icon(&brand);
     let site = escape(&brand.name);
     let style = include_str!("directory.css");
+    // Build links relative to the requested alias, stopping at the public mount.
+    let (filter, sort, largest, root) = if ko {
+        ("이 페이지에서 검색", "정렬", "큰 파일순", "처음")
+    } else {
+        ("Search this page", "Sort", "Largest first", "Root")
+    };
+    let mut crumbs = String::new();
+    if !listing.directory.is_empty()
+        && let Some(start) = dir.strip_suffix(&listing.directory)
+    {
+        let mut path = start.to_owned();
+        let _ = write!(
+            crumbs,
+            "<nav aria-label='{label}'><a href='/{}'>{root}</a>",
+            url(start)
+        );
+        for component in listing.directory.split('/') {
+            path.push_str(component);
+            path.push('/');
+            let _ = write!(
+                crumbs,
+                " / <a href='/{}'><bdi>{}</bdi></a>",
+                url(&path),
+                escape(component)
+            );
+        }
+        crumbs.push_str("</nav>");
+    }
     let mut html = format!(
-        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0} · {site}</title>{icon}<meta name=referrer content=no-referrer><style>{style}</style><body><main><small>{site} · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
+        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0} · {site}</title>{icon}<meta name=referrer content=no-referrer><style>{style}</style><body><main><small>{site} · {label}</small><h1>/{0}</h1>{crumbs}<form hidden><input type=search placeholder='{filter}' aria-label='{filter}'><select aria-label='{sort}'><option value=name>{name}</option><option value=size>{largest}</option></select><output aria-live=polite></output></form><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
         escape(dir)
     );
     if !listing.directory.is_empty() {
@@ -275,7 +331,8 @@ pub(super) async fn directory(
     for entry in &listing.items {
         let _ = write!(
             html,
-            "<tr><td><a href='{base}{}'><bdi>{}</bdi></a></td>",
+            "<tr data-size='{}'><td><a href='{base}{}'><bdi>{}</bdi></a></td>",
+            entry.size,
             url(&entry.path),
             escape(&entry.path)
         );
@@ -284,8 +341,9 @@ pub(super) async fn directory(
         } else {
             let _ = write!(
                 html,
-                "<td align=right>{}</td><td align=center><code title='{}'>{}</code></td>",
+                "<td align=right title='{} B'>{}</td><td align=center><code title='{}'>{}</code></td>",
                 entry.size,
+                display_size(entry.size),
                 escape(&entry.sha256),
                 escape(entry.sha256.get(..12).unwrap_or(""))
             );
@@ -304,8 +362,23 @@ pub(super) async fn directory(
     }
     let _ = write!(
         html,
-        "<footer>{}</footer></main></body></html>",
-        escape(&brand.footer)
+        "<footer>{}</footer></main><script>{}</script></body></html>",
+        escape(&brand.footer),
+        include_str!("directory.js")
     );
     Ok(Some(Html(html)))
+}
+
+fn display_size(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let mut value = size as f64;
+    for suffix in ["KiB", "MiB", "GiB", "TiB", "PiB"] {
+        value /= 1024.;
+        if value < 1024. {
+            return format!("{value:.1} {suffix}");
+        }
+    }
+    format!("{size} B")
 }
