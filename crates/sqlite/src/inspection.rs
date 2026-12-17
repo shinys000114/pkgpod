@@ -14,6 +14,7 @@ pub struct Inspection {
     pub team: Option<String>,
     pub path: Option<String>,
     pub remove_team: Option<String>,
+    pub version: Option<u64>,
     pub before: Option<i64>,
 }
 
@@ -122,6 +123,31 @@ fn permissions(db: &Connection, q: &Inspection) -> Result<Value> {
 pub(crate) fn inspect(db: &Connection, q: Inspection) -> Result<Value> {
     match q.view.as_str() {
         "configuration" => export(db),
+        "provenance" => {
+            let Some((name, path)) = q
+                .repo
+                .as_deref()
+                .zip(q.path.as_deref())
+                .filter(|(_, p)| pkgpod_model::valid_path(p))
+            else {
+                return Err(Error::Invalid("Expected repository and file path".into()));
+            };
+            let repo = crate::Head::lookup(db, name)?;
+            let number = repo.resolve(db, q.version)?;
+            let mut rows=query(db,"SELECT json_object('repository',r.name,'path',e.path,'version',?3,'introduced',e.version,
+ 'sha256',e.sha256,'size',e.size,'request_id',v.request_id,'requester',j.requester,'at',j.created_at,'rollback_from',j.rollback_from,
+ 'mode',CASE WHEN r.is_group THEN 'group' WHEN f.repo IS NOT NULL THEN 'fork' ELSE coalesce(s.mode,'hosted') END,
+ 'fork_parent',o.name,'fork_base',f.source_version,
+ 'public_snapshot',l.source_version,'snapshot_key_fingerprint',l.fingerprint,
+ 'build_record',EXISTS(SELECT 1 FROM entries b WHERE b.repo=e.repo AND b.path='.pkgpod/builds/'||v.request_id||'.json'
+      AND b.version=e.version AND b.size<=98304))
+ FROM entries e JOIN repositories r ON r.id=e.repo JOIN versions v USING(repo,version) JOIN jobs j USING(repo,request_id)
+ LEFT JOIN sources s ON s.repo=e.repo LEFT JOIN fork_origins f ON f.repo=e.repo LEFT JOIN repositories o ON f.source=o.id
+ LEFT JOIN releases l ON l.repo=e.repo AND l.active AND l.source_version=?3
+ WHERE e.repo=?1 AND e.path=?2 AND e.version<=?3 AND (e.until IS NULL OR e.until>?3) AND e.sha256 IS NOT NULL LIMIT 1",
+                params![repo.id,path,number])?;
+            rows.pop().ok_or(Error::NotFound)
+        }
         "access" => permissions(db, &q),
         "events" => Ok(
             json!({"events":query(db,"SELECT json_object('at',at,'kind',kind,'actor',actor,'repo',repo,'event',event,'detail',detail) FROM (
@@ -135,7 +161,7 @@ pub(crate) fn inspect(db: &Connection, q: Inspection) -> Result<Value> {
         "usage" => usage(db, &q),
         "" | "health" => {
             let repos=query(db,"SELECT json_object('name',r.name,'head',r.head,'version',CASE WHEN l.active THEN coalesce(l.source_version,0) END,
- 'format',coalesce(json_extract(l.config,'$.format'),p.format,'files'),'mode',coalesce(s.mode,CASE WHEN r.is_group THEN 'group' ELSE 'hosted' END),
+ 'format',coalesce(json_extract(l.config,'$.format'),json_extract(s.declaration,'$.config.format'),p.format,'files'),'mode',coalesce(s.mode,CASE WHEN r.is_group THEN 'group' WHEN EXISTS(SELECT 1 FROM fork_origins WHERE repo=r.id) THEN 'fork' ELSE 'hosted' END),
  'listing',coalesce(p.browse,0),'host',coalesce(a.host,l.host),'prefix',coalesce(a.prefix,l.prefix),
  'generation',l.generation,'fingerprint',l.fingerprint,'sync_error',coalesce(s.last_error<>'',0),
  'last_sync',s.checked_at,'files',s.files,'bytes',s.bytes,

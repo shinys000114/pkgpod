@@ -112,6 +112,9 @@ class Delegations(identity.Identity):
         self.cli(self.issue()["token"], "doctor", status=7)
         self.publish(a, "file", 0, "inspect")
         self.assertEqual(self.cli(a, "doctor", "storage")["logical_bytes"], 2)
+        proof = self.cli(a, "package", "provenance", "builds", "file", "--version", "1", "--local", self.file)
+        self.assertEqual(proof["introduced"], 1)
+        self.assertTrue(proof["local_verified"])
         self.assertTrue(self.cli(a, "events", "--repo", "builds")["events"])
 
     def test_team(self):

@@ -333,18 +333,31 @@ function githubView({name,head},section,session) {
 
 // Provenance is a CI declaration, checked against the pinned Files version.
 // Never treat an arbitrary file in this namespace as a GitHub attestation.
-async function githubBuildInfo(repo,job,container) {
+async function githubBuildInfo(repo,job,container,selected) {
   const path = '.pkgpod/builds/'+job.request_id+'.json';
   const version = job.version;
-  const snapshot = await api(endpoint(repo)+'/files'+query({version}));
-  const files = new Map(snapshot.files.map(item => [item.path,item]));
-  const record = files.get(path);
+  const exact=async q=>(await api(endpoint(repo)+'/files'+query({version,q,mode:'exact',limit:1}))).files.find(f=>f.path===q);
+  const record=await exact(path);
   if (!record || record.size > 96 * 1024) return;
   const doc = await api(endpoint(repo)+'/download'+query({path,version}));
   const {source,base,parts,repository} = doc.plan;
   if (doc.format !== 'pkgpod-github-build-v1' || repository !== repo || base+1 !== version ||
       !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/.test(source.repository) ||
       !/^\d+$/.test(source.run_id) || !/^[a-f0-9]{40}$/.test(source.sha)) return;
+  const declared=new Set(doc.receipts.flatMap(r=>r.files.map(f=>f.path)));
+  if(selected && !declared.has(selected))return;
+  const files=new Map();
+  if(declared.size<=32){
+    for(const q of declared)files.set(q,await exact(q));
+  }else{
+    let after;
+    while(files.size<declared.size){
+      const page=await api(endpoint(repo)+'/files'+query({version,limit:500,...(after?{after}:{})}));
+      for(const f of page.files)if(declared.has(f.path))files.set(f.path,f);
+      if(page.files.length<500)break;
+      after=page.files.at(-1).path;
+    }
+  }
   const pending = new Set(Object.keys(parts));
   const rows = [];
   for (const receipt of doc.receipts) {
@@ -533,4 +546,27 @@ function githubPreflight(name,head,session) {
     finally{inspect.disabled=false;}
   });
   return div('card stack',inspect,result);
+}
+
+function provenancePanel(repo,file,version) {
+  const t=localized,result=div('stack');
+  const load=btn(t('Inspect origin and integrity','출처와 무결성 확인'),async()=>{
+    load.disabled=true;
+    result.replaceChildren();
+    try{
+      const info=await api('/inspection'+query({view:'provenance',repo,path:file.path,version}));
+      if(info.sha256!==file.sha256 || info.size!==file.size)throw new Error(t('Catalog mismatch. Refresh the snapshot.','카탈로그가 다릅니다. 버전을 다시 조회하세요.'));
+      result.append(div('row wrap',badge(info.mode),link('v'+info.introduced,snapshotUrl(repo,info.introduced)),
+        small(when(info.at)),small(info.requester||'–')),mono(info.request_id));
+      if(info.fork_parent)result.append(small(t('Fork base','포크 기준')+' · '+info.fork_parent+' v'+info.fork_base));
+      if(info.rollback_from!==null)result.append(small(t('Rollback source','롤백 원본')+' · v'+info.rollback_from));
+      if(info.snapshot_key_fingerprint)result.append(small(t('Distribution key for this snapshot','이 배포 버전의 서명 키')),mono(info.snapshot_key_fingerprint));
+      result.append(small(t('Verify your local file against this catalog entry. A repository signature does not authenticate the original builder.',
+        '로컬 파일을 이 기록과 대조하세요. 저장소 서명만으로 최초 빌드 주체를 검증할 수 없습니다.')),
+        mono('pkgpod package provenance '+repo+" '"+file.path.replaceAll("'","'\\''")+"' --version "+version+' --local ./artifact'));
+      if(info.build_record)await githubBuildInfo(repo,{request_id:info.request_id,version:info.introduced},result,file.path);
+    }catch(err){result.append(small(explain(err)));}
+    finally{load.disabled=false;}
+  });
+  return div('stack',load,result);
 }

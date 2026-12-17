@@ -484,6 +484,15 @@ pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
 
 #[derive(Debug, Subcommand)]
 pub enum Package {
+    /// Inspect a pinned file and optionally verify a local copy against the catalog.
+    Provenance {
+        name: String,
+        path: String,
+        #[arg(long)]
+        version: Option<u64>,
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// List or search original package files by path or digest.
     #[command(visible_alias = "search")]
     List {
@@ -513,6 +522,37 @@ pub enum Package {
 
 pub async fn package(api: &Api, action: Package, json: bool) -> Result<()> {
     match action {
+        Package::Provenance {
+            name,
+            path,
+            version,
+            local,
+        } => {
+            repo_name(&name)?;
+            file_path(&path)?;
+            let mut data: serde_json::Value = api
+                .read(
+                    api.client
+                        .get(api.root.join("inspection").unwrap())
+                        .query(&[("view", "provenance"), ("repo", &name), ("path", &path)])
+                        .query(&[("version", version)]),
+                )
+                .await?;
+            if let Some(local) = local {
+                let mut file = tokio::fs::File::open(local).await?;
+                let meta = file.metadata().await?;
+                if !meta.is_file()
+                    || data["size"] != meta.len()
+                    || data["sha256"] != transfer::describe(&mut file, meta.len()).await?.sha256
+                {
+                    return Err(Error::input(
+                        "Local file does not match the pinned size and SHA-256",
+                    ));
+                }
+                data["local_verified"] = true.into();
+            }
+            crate::inspect::show(&data, json)
+        }
         Package::List {
             name,
             query,

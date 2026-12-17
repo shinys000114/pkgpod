@@ -721,7 +721,7 @@ function inspectAccess() {
       const rights=x=>div('row wrap',...[[tr("Read"),x.read],[t('Publish','게시'),x.publish],[t('Delete','삭제'),x.delete],
         [t('Manage','관리'),x.repository.manage],[t('Approve','승인'),x.repository.approve],[t('Release','배포'),x.repository.release]]
         .map(([k,v])=>badge((v?'✓ ':'× ')+k,v?'edit':'subtle')));
-      results.replaceChildren(!data.repositories.length ? noMatches():div('stack',
+      results.replaceChildren(!data.repositories.length ? small(tr("No results")):div('stack',
         data.administrator && badge(t('Server administrator','서버 관리자')),
         !data.enabled && badge(t('Disabled account','비활성 계정'),'delete'),
         ...data.repositories.map(r=>div('card stack',el('strong',{},r.repo),

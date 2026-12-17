@@ -303,6 +303,7 @@ function fileInfo(repo,file,version,access,inspected) {
     div('row spread',small('v'+version+tr(" Pinned URL")),
       div('row',copy(tr("Copy pinned download URL"),new URL(url,location).href),download(repo,path,version))),
     btn(tr("Preview file"),() => previewFile(repo,file,version,inspected)),
+    podNavigation.canInspect() && provenancePanel(repo,file,version),
     mayShare(access) && btn(tr("Create share link"),() => shareFile(repo,version,file)),
     div('',el('h3',{},tr("File history")),history),more));
   let before;

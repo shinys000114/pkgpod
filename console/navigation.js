@@ -173,7 +173,7 @@ const podNavigation = (() => {
     }),small(tr("Keep the last 20 saved searches in this browser."))),list);
   }
   return {refresh,reset,star,settings,tools,filterBy,searches,
-    zone:()=>['Asia/Seoul','UTC'].includes(options.zone)?options.zone:undefined,
+    canInspect:()=>pages.includes('operations'),zone:()=>['Asia/Seoul','UTC'].includes(options.zone)?options.zone:undefined,
     layout:()=>options.layout==='cards'?'cards':'rows',setLayout:value=>save('layout',value),
     dismissed:()=>options.dismissed===true,dismiss:value=>save('dismissed',value)};
 })();
