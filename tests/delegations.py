@@ -87,6 +87,21 @@ class Delegations(identity.Identity):
         for value in (new, original):
             self.cli(value, "repo", "list", status=7)
 
+    def test_profiles(self):
+        path = self.root / "profiles.json"
+        def invoke(*args, **env):
+            return subprocess.run(
+                [identity.options.client_bin or identity.options.bin, "--json", *args],
+                env=dict(self.env, PKGPOD_PROFILES=str(path), **env),
+                capture_output=True, text=True, timeout=identity.TIMEOUT)
+        self.assertEqual(invoke("profile", "add", "stage", self.url).returncode, 0)
+        self.assertEqual(invoke("profile", "use", "stage").returncode, 0)
+        self.assertNotEqual(invoke("repo", "list", PKGPOD_TOKEN=self.admin).returncode, 0)
+        result = invoke("repo", "list", PKGPOD_TOKEN_STAGE=self.admin)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(json.loads(result.stdout)), 3)
+        self.assertNotIn(self.admin, path.read_text())
+
     def test_transfer(self):
         f = self.root / "definitions.json"
         a = self.admin

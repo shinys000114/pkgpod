@@ -71,6 +71,32 @@ class Sources(unittest.TestCase):
         )
         self.assertEqual((status, body), (200, expected))
 
+    def test_retry_preserves_the_original_sync_request(self):
+        def wait(job, expected):
+            deadline = time.monotonic() + files.TIMEOUT
+            while time.monotonic() < deadline:
+                current = self.cli("queue", "show", str(job["id"]))
+                if current["state"] == expected:
+                    return
+                time.sleep(.2)
+            self.fail(f"Expected {expected}, last state {current['state']}")
+
+        self.upstream.artifact = b"first"
+        self.create("nightly", "mirror")
+        self.upstream.artifact = None
+        job = self.cli("queue", "sync", "nightly", "--expected-version", "1",
+                       "--priority", "3", "--request-id", "before")
+        wait(job, "failed")
+        self.assertEqual(self.request("GET", "/nightly/bundle.bin")[2], b"first")
+        self.upstream.artifact = b"second"
+        args = ("queue", "retry", str(job["id"]), "--request-id", "after")
+        new = self.cli(*args)
+        self.assertNotEqual(new["id"], job["id"])
+        self.assertEqual(new["input"], dict(job["input"], request_id="after"))
+        wait(new, "succeeded")
+        self.assertEqual(self.cli(*args)["id"], new["id"])
+        self.assertEqual(self.request("GET", "/nightly/bundle.bin")[2], b"second")
+
     def test_mirror_keeps_previous_publication_and_resumes_schedule(self):
         self.upstream.artifact = b"first"
         first = self.create("eager", "mirror", interval=60)
