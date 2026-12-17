@@ -227,7 +227,7 @@ async function releasesView(repos,action) {
 }
 
 // Generate copyable YAML locally. The console never sends data to GitHub.
-function githubView({name,head},section) {
+function githubView({name,head},section,session) {
   const choices = [['release',tr("Back up a GitHub Release")],['deb',tr("Publish release DEBs")],
     ['rpm',tr("Publish release RPMs")],['files',tr("Publish workspace files")],['parallel',tr("Publish two jobs as one version")]];
   if (ociComponent(name)) choices.push(['ghcr',tr("Back up GHCR image")]);
@@ -328,7 +328,7 @@ function githubView({name,head},section) {
     div('card stack',el('strong',{},name+tr(" · Base v")+head),mono('PKGPOD_SERVER = '+location.origin),
       small(tr("Set the admin URL in a GitHub variable and a repository publish token in the PKGPOD_TOKEN secret. Public URLs stay unchanged.")),
       small(tr("Use a Linux runner with server access, pkgpod CLI and Python 3.9+. Release backup also needs gh."))),
-    form,result));
+    githubPreflight(name,head,session),form,result));
 }
 
 // Provenance is a CI declaration, checked against the pinned Files version.
@@ -482,4 +482,55 @@ async function requestsView(repo,section,id) {
         item.version && link('v'+item.version,snapshotUrl(repo,item.version))),
         mono(item.file.path),small('SHA-256 · '+item.file.sha256));
     })));
+}
+
+// Only inspect local metadata. No runner secrets or GitHub tokens enter this page.
+function githubPreflight(name,head,session) {
+  const t=localized,result=div('stack');
+  const inspect=btn(t('Check Actions prerequisites','Actions 사전 점검'),async()=>{
+    inspect.disabled=true;
+    result.replaceChildren();
+    try{
+      const [rights,repo,items,apps]=await Promise.all([
+        api(endpoint(name)+'/access'),api('/repos').then(rows=>rows.find(r=>r.name===name)),
+        session.dev?[]:api('/delegations'),session.admin?api('/github/installations'):[]]);
+      result.append(badge(!rights.publish?t('Publishing denied','게시 권한 없음'):
+        rights.approval_required?t('Approval required','승인 필요'):t('Current account can publish','현재 계정 게시 가능')),
+        small(repo.head===head?'Base v'+head:t('HEAD changed. Refresh the page before generating YAML.','현재 버전이 바뀌었습니다. 새로 고친 뒤 YAML을 생성하세요.')));
+      for(const app of apps)for(const target of app.targets.filter(x=>x.pkgpod===name)){
+        const source=app.inventory.repositories.find(r=>r.id===target.repository_id);
+        result.append(small(['GitHub App',source?.full_name,app.inventory.state,
+          app.enabled&&!app.unavailable.includes(name)?t('Enabled','사용 중'):t('Unavailable','사용 불가'),
+          'Workflow '+target.workflow_id].join(' · ')));
+      }
+      const tokens=items.filter(x=>x.policy.audience==='api' && x.policy.repos.includes(name));
+      if(!tokens.length)result.append(small(t('No delegated API tokens found for this target.','대상 저장소에 발급된 API 위임 토큰이 없습니다.')));
+      else{
+        const token=select(t('Token ID','토큰 ID'),tokens.map(x=>[x.id,x.policy.name+' · '+x.id]));
+        const details=div('stack');
+        const checkToken=async()=>{
+          const item=tokens.find(x=>x.id===token.value);
+          details.replaceChildren();
+          try{
+            const rules=await api('/delegations/'+encodeURIComponent(item.id)+'/permissions');
+            if(token.value!==item.id)return;
+            details.append(small(t('Expires ','만료 ')+when(item.expires_at)),
+              item.expires_at*1000<=Date.now()?badge(t('Expired','만료됨'),'delete'):small(item.policy.networks.join(', ')));
+            for(const r of rules.filter(x=>x.repo===name && ['artifact.create','artifact.overwrite'].includes(x.action))){
+              details.append(mono([r.path||'/',r.action,r.allowed?'✓':'✗',r.reason].join(' · ')));
+            }
+            if(item.policy.upload_bytes)details.append(small(item.published_bytes+' / '+item.policy.upload_bytes+' B'));
+            if(item.policy.publish_packages.length)details.append(mono(item.policy.publish_packages.join(', ')));
+          }catch(err){if(token.value===item.id)details.textContent=explain(err);}
+        };
+        token.onchange=checkToken;
+        result.append(field(t('Review delegated access','위임 권한 확인'),token),details);
+        await checkToken();
+      }
+      result.append(small(t('Local checks only. Verify runner connectivity, secret selection, paths and the Action commit in GitHub.',
+        '서버에 저장된 정보만 확인합니다. 실행기 연결과 시크릿 선택, 경로, Action 커밋은 GitHub에서 확인하세요.')));
+    }catch(err){result.append(small(explain(err)));}
+    finally{inspect.disabled=false;}
+  });
+  return div('card stack',inspect,result);
 }

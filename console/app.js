@@ -1169,7 +1169,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   if (page === 'requests' && pages.requests) return requestsView(name,section,a);
   if (page === 'shares' && pages.shares) return sharesView(name,section,access);
   if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived,profile);
-  if (page === 'github' && pages.github) return githubView(repo,section);
+  if (page === 'github' && pages.github) return githubView(repo,section,session);
   if (page === 'settings' && settings) {
     settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
     if (profile) section.firstChild.prepend(preferences(profile,source));
