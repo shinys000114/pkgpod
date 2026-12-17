@@ -498,7 +498,9 @@ async function startupView() {
 
 async function operationsView(session,tab) {
   if (!Object.hasOwn(opsTabs,tab)) tab = 'overview';
-  const [data,sources] = await Promise.all([api('/diagnostics'),
+  // Avoid a full catalog and disk sample on tabs that only use their own reports.
+  const [data,sources] = await Promise.all([
+    ['overview','sync','queue','storage','deliveries'].includes(tab) ? api('/diagnostics') : null,
     ['overview','sync','queue'].includes(tab) ? api('/sources') : []]);
   const body = {
     startup:startupView,
@@ -513,7 +515,7 @@ async function operationsView(session,tab) {
       opsScheduler(data.scheduler),sources.length ? div('panel',sources.map(s=>opsSource(s,data.observed_at))) : small(tr("No upstreams connected.")),opsBandwidth(data.bandwidth))
   };
   return [title(tr("Operations"),btn(localized("Refresh","새로 고침"),()=>navigate(),'','refresh'),
-    when(data.observed_at)+tr(" as of · Auto-refresh off")),
+    data && when(data.observed_at)+tr(" as of · Auto-refresh off")),
     el('nav',{class:'row tabs','aria-label':tr("Operations details")},Object.entries(opsTabs).map(([id,name]) =>
       el('a',{href:opsUrl(id),'aria-current':tab === id ? 'page' : null},name))),await body[tab]()];
 }

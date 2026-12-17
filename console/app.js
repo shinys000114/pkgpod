@@ -9,6 +9,17 @@ const distributionLocation = new URL($('meta[name="pkgpod-distribution"]')?.cont
 const main = $('#content');
 const dialog = $('dialog');
 const paths = {
+  guide: 'M12 6C9 4 6 4 2 4v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15',
+  settings: 'M3 6h5m4 0h9M3 12h11m4 0h3M3 18h4m4 0h10M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0m6 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0m-7 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  layers: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  public: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2q-8 10 0 20 8-10 0-20',
+  key: 'M21 8a6 6 0 1 0-11.6 2L3 16.5V21h4v-3h3v-3l2.6-1.5A6 6 0 0 0 21 8M16 7h.5',
+  tag: 'M3 3h9l10 10-9 9L3 12zM9 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0',
+  folder: 'M2 5h7l3 3h10v12H2z',
+  branch: 'M9 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 19a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M6 8v8m12-7c0 6-12 1-12 7',
+  pulse: 'M2 12h5l3-9 4 18 3-9h5',
+  team: 'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M16 4a4 4 0 0 1 0 8m2 2q4 1 4 7',
+  terminal: 'M2 4h20v16H2zM6 9l3 3-3 3m6 0h5',
   person: 'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2z',
   box: 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
   server: 'M2 14l3-10h14l3 10v6H2z M2 14h20m-5 3h1m-5 0h1',
@@ -252,7 +263,7 @@ function home(repos,session,sources) {
     div('row wrap',preferences,div('row toggle',rows,cards))),result);
   change(podNavigation.layout());
   function change(layout) {
-    podNavigation.setLayout(layout);
+    if (layout !== podNavigation.layout()) podNavigation.setLayout(layout);
     rows.setAttribute('aria-pressed',layout !== 'cards');
     cards.setAttribute('aria-pressed',layout === 'cards');
     render($('#filter').value.toLowerCase());
@@ -1181,7 +1192,8 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   throw new Error(tr("Check the URL."));
 }
 
-let generation = 0;
+// Superseded navigation reads can stop. Mutations and transfers keep their own lifetimes.
+let generation = 0, navigationReads;
 async function navigate() {
   if (dialog.hasAttribute('aria-busy')) {
     dialog.addEventListener('close',navigate,{once:true});
@@ -1189,26 +1201,40 @@ async function navigate() {
   }
   clearTimeout(expiryTimer);
   const current = ++generation;
+  navigationReads?.abort();
+  navigationReads = new AbortController();
+  const {signal} = navigationReads;
+  const read = path => api(path,undefined,undefined,signal);
   if (dialog.open) dialog.close();
   const [name,...parts] = location.hash.slice(2).split('/');
   main.setAttribute('aria-busy','true');
-  main.replaceChildren(small(tr("Loading…")));
+  main.replaceChildren(el('small',{class:'loading'},tr("Loading…")));
   document.title = (name || tr("Repository"))+' · pkgpod';
-  $('#location').textContent = name || tr("All");
+  const page = name === '@' && Object.hasOwn(accountPages,parts[0]) ? parts[0] : null;
+  $('#location').textContent = page ? accountPages[page] : name || tr("All");
+  selectDestination(name,page);
   try {
-    const session = await api('/auth/me');
+    const session = await read('/auth/me');
     session.passkeys = !session.dev && await passkeysAvailable;
     if (current !== generation) return;
+    podNavigation.begin(session);
     showSession(session);
+    selectDestination(name,page);
     // The upstream settings endpoint is admin-only. Non-admin views rely on
     // the effective access flags for all operations.
-    const [repos,profiles,sources] = await Promise.all([api('/repos'),
-      session.admin && name !== '@' ? api('/repository-profiles') : [],
-      session.admin && name !== '@' ? api('/sources') : []]);
+    const repoList = read('/repos');
+    const [repos,profiles,sources,account] = await Promise.all([repoList,
+      session.admin && name !== '@' ? read('/repository-profiles') : [],
+      session.admin && name !== '@' ? read('/sources') : [],
+      name === '@' ? accountView(parts[0],session,repoList,parts[1]) : null]);
     if (current !== generation) return;
-    if (podNavigation.refresh(session,repos,name)) return;
+    if (podNavigation.refresh(repos,name)) return;
     $('#count').textContent = repos.length;
-    $('#home').setAttribute('aria-current',name ? 'false' : 'page');
+
+    if (account) {
+      main.replaceChildren(...account);
+      return;
+    }
     const byName = new Map(profiles.map(p => [p.name,p]));
     for (const r of repos) r.profile = byName.get(r.name);
     const repo = repos.find(r => r.name === name);
@@ -1216,13 +1242,13 @@ async function navigate() {
       await groupView(repo,parts,repos);
     } else if (repo) {
       const source = sources.find(item => item.input.name === name)?.input;
-      const [access,settings] = await Promise.all([api(endpoint(name)+'/access').catch(async err => {
+      const [access,settings] = await Promise.all([read(endpoint(name)+'/access').catch(async err => {
         if (err.status !== 403 || session.admin) throw err;
-        const paths = await api(endpoint(name)+'/paths');
+        const paths = await read(endpoint(name)+'/paths');
         if (!paths.grants.length) throw err;
         return {read:true,paths:paths.grants,publish:paths.grants.some(g=>g.role!=='reader')};
       }),
-        source || repo.group ? null : api(endpoint(name)+'/settings').catch(err => {
+        source || repo.group ? null : read(endpoint(name)+'/settings').catch(err => {
           // Only instance admins know which repositories are managed sources.
           if (!session.admin && err.status === 403) return null;
           throw err;
@@ -1230,8 +1256,7 @@ async function navigate() {
       const upstream = new Set(sources.map(item => item.input.name));
       const candidates = parts[0] === 'merge' ? repos.filter(r => !upstream.has(r.name)) : [];
       if (current === generation) await repository(repo,parts,access,session,source,candidates,settings);
-    } else if (name === '@') await accountView(parts[0],session,repos,current,parts[1]);
-    else if (name) throw new Error(tr("Repository not found."));
+    } else if (name) throw new Error(tr("Repository not found."));
     else home(repos,session,new Map(sources.map(s => [s.input.name,s.input])));
   } catch (err) {
     if (current !== generation) return;
@@ -1287,6 +1312,7 @@ document.addEventListener('keydown',event => {
 document.querySelectorAll('[data-icon]').forEach(n => n.replaceWith(icon(n.dataset.icon)));
 $('.skip').onclick = event => { event.preventDefault(); main.focus(); };
 $('#hostname').textContent = location.host;
+$('#hostname').title = location.host;
 $('#add').onclick = createRepo;
 $('#refresh').onclick = navigate;
 $('#help').onclick = help;

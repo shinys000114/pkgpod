@@ -30,6 +30,22 @@ function visiblePages(session) {
   const pages = session.admin ? Object.keys(accountPages) : ['search','guide','tokens','passkeys'];
   return pages.filter(page => page !== 'passkeys' || session.passkeys);
 }
+const menuIcons = {
+  search:'search',guide:'guide',server:'settings',sources:'compare',groups:'layers',templates:'grid',trash:'delete',
+  distributions:'public',keys:'key',releases:'tag',projects:'folder',github:'branch',
+  operations:'pulse',users:'person',teams:'team',services:'terminal'
+};
+function selectDestination(name,page) {
+  const current = $('aside nav [aria-current=page]');
+  const next = !name ? $('#home') : page && $('#management a[href="'+accountUrl(page)+'"]');
+  if (current === next) return;
+  current?.removeAttribute('aria-current');
+  if (next) {
+    next.setAttribute('aria-current','page');
+    next.scrollIntoView({block:'nearest'});
+  }
+}
+
 function showSession(session) {
   if (!session) podNavigation.reset();
   const account = $('#account');
@@ -45,18 +61,24 @@ function showSession(session) {
     account.replaceChildren();
     account.removeAttribute('title');
   }
-  admin.replaceChildren();
-  const sections = [
-    ['', ['search','guide','server']],
-    [localized('Repositories','저장소 관리'),['sources','groups','templates','trash']],
-    [localized('Delivery','배포'),['distributions','keys','releases','projects','github']],
-    [localized('Administration','운영 및 권한'),['operations','users','teams','services']]
-  ];
-  for (const [label,keys] of sections) {
-    const items = keys.filter(k => pages.includes(k)).map(destination);
-    if (!items.length) continue;
-    if (label) admin.append(div('section',label));
-    admin.append(...items);
+  // Retain focus and scroll position when the available destinations haven't changed.
+  const menu = pages.join(' ');
+  if (admin.dataset.pages !== menu) {
+    admin.dataset.pages = menu;
+    admin.replaceChildren();
+    const sections = [
+      ['', ['search','guide','server']],
+      [localized('Repositories','저장소 관리'),['sources','groups','templates','trash']],
+      [localized('Delivery','배포'),['distributions','keys','releases','projects','github']],
+      [localized('Administration','운영 및 권한'),['operations','users','teams','services']]
+    ];
+    for (const [label,keys] of sections) {
+      const items = keys.filter(k => pages.includes(k)).map(key =>
+        el('a',{href:accountUrl(key)},icon(menuIcons[key]),accountPages[key]));
+      if (!items.length) continue;
+      if (label) admin.append(div('section',label));
+      admin.append(...items);
+    }
   }
   $('footer').textContent = session?.dev ? tr("pkgpod · Local development · Authentication disabled") : 'pkgpod';
   if (!session) {
@@ -372,36 +394,38 @@ function teamsView({teams,users,repositories,manual,links}) {
     rows.length ? div('panel',rows) : empty('person',tr("No teams yet"),tr("Create a team and add users.")),
     directoryPanel(links),repositoryList(repositories)];
 }
-async function accountView(key,session,repos,current,action) {
+async function accountView(key,session,repoList,action) {
   if (!visiblePages(session).includes(key)) {
     throw new Error(tr("You cannot view this page."));
   }
   document.title = accountPages[key]+' · pkgpod';
   $('#location').textContent = accountPages[key];
-  $('#management a[href="'+accountUrl(key)+'"]')?.setAttribute('aria-current','page');
   let page;
   if (key === 'server') page = [title(accountPages.server),await startupView()];
-  if (key === 'guide') page = gettingStarted(session,repos);
-  if (key === 'search') page = globalSearch(repos);
-  if (key === 'github') page = await githubAppsView(repos);
+  if (key === 'guide') page = gettingStarted(session,await repoList);
+  if (key === 'search') page = globalSearch(await repoList);
+  if (key === 'github') page = await githubAppsView(await repoList);
   if (key === 'projects') page = await projectsView();
   if (key === 'operations') page = await operationsView(session,action);
-  if (key === 'releases') page = await releasesView(repos,action);
+  if (key === 'releases') page = await releasesView(await repoList,action);
   if (key === 'services') page = servicesView(await servicePeople());
   if (key === 'users' || key === 'teams') {
-    const [people,links] = await Promise.all([servicePeople(),api('/directory')]);
+    const [people,links,manual] = await Promise.all([servicePeople(),api('/directory'),key==='teams'?api('/teams'):null]);
     people.links = links;
-    page = key === 'users' ? usersView(people,session) : teamsView({...people,manual:await api('/teams')});
+    page = key === 'users' ? usersView(people,session) : teamsView({...people,manual});
   }
-  if (key === 'groups') page = action === 'new' ? await groupEditor(repos,null,creationChoice()) : await groupsView();
-  if (key === 'sources') page = action === 'new' ? sourceEditor(repos,await api('/project-catalog'),creationChoice()) : await sourcesView();
+  if (key === 'groups') page = action === 'new' ? await groupEditor(await repoList,null,creationChoice()) : await groupsView();
+  if (key === 'sources') page = action === 'new' ? sourceEditor(await repoList,await api('/project-catalog'),creationChoice()) : await sourcesView();
   if (key === 'templates') page = await templatesView();
   if (key === 'trash') page = await trashView();
   if (key === 'keys') page = await keysView();
   if (key === 'distributions') page = distributionsView(await api('/distributions'));
   if (key === 'passkeys') page = await passkeysView(session);
-  if (key === 'tokens') page = tokensView(await api('/tokens'),repos,await api('/delegations'),session);
-  if (generation === current) main.replaceChildren(...page);
+  if (key === 'tokens') {
+    const [tokens,delegations,repos] = await Promise.all([api('/tokens'),api('/delegations'),repoList]);
+    page = tokensView(tokens,repos,delegations,session);
+  }
+  return page;
 }
 
 async function servicePeople() {

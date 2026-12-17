@@ -22,7 +22,7 @@ const podNavigation = (() => {
     palette.hidden = true;
     document.body.classList.remove('compact');
   }
-  function refresh(session,repos,current) {
+  function begin(session) {
     const key = 'pkgpod.navigation.v1.'+(session.dev ? 'development' : 'user.'+session.name);
     if (owner !== key) {
       reset();
@@ -33,6 +33,8 @@ const podNavigation = (() => {
       } catch { /* Use defaults when storage is unavailable. */ }
     }
     pages = visiblePages(session);
+  }
+  function refresh(repos,current) {
     items = repos;
     const allowed = new Set(repos.map(r => r.name));
     recent = recent.filter(name => allowed.has(name));
@@ -172,7 +174,7 @@ const podNavigation = (() => {
       render();
     }),small(tr("Keep the last 20 saved searches in this browser."))),list);
   }
-  return {refresh,reset,star,settings,tools,filterBy,searches,
+  return {begin,refresh,reset,star,settings,tools,filterBy,searches,
     canInspect:()=>pages.includes('operations'),zone:()=>['Asia/Seoul','UTC'].includes(options.zone)?options.zone:undefined,
     layout:()=>options.layout==='cards'?'cards':'rows',setLayout:value=>save('layout',value),
     dismissed:()=>options.dismissed===true,dismiss:value=>save('dismissed',value)};
