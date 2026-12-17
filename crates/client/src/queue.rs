@@ -30,6 +30,12 @@ pub enum Queue {
     },
     /// Inspect a job and its execution attempts.
     Show { id: u64 },
+    /// Resubmit a failed job with the same pinned base, prerequisites and approval policy.
+    Retry {
+        id: u64,
+        #[arg(long)]
+        request_id: String,
+    },
     /// Request a refresh at a pinned local source version.
     Sync {
         repo: String,
@@ -67,6 +73,22 @@ pub(crate) async fn run(api: &Api, command: Queue, json: bool) -> Result<()> {
             );
         }
         Queue::Show { id } => client.get(api.item("queue", &id.to_string())?),
+        Queue::Retry {
+            id,
+            request_id: key,
+        } => {
+            request_id(&key)?;
+            let job: SyncJob = read(client.get(api.item("queue", &id.to_string())?)).await?;
+            if job.state != "failed" || key == job.input.request_id {
+                return Err(crate::http::Error::input(
+                    "Retry a failed job with a new request ID",
+                ));
+            }
+            client.post(url).json(&QueueInput {
+                request_id: key,
+                ..job.input
+            })
+        }
         Queue::Sync {
             repo,
             expected_version,

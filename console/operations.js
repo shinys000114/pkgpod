@@ -337,7 +337,7 @@ function queueDetail(session,job,sources) {
       div('row wrap',link(tr("Base v")+input.version,snapshotUrl(input.repo,input.version)),
         current && small(tr("Current v")+current.version),job.result_version !== null &&
         link(tr("Result v")+job.result_version,snapshotUrl(input.repo,job.result_version))),
-      current && small(current.input.url),small(queuePin),small(queueReason(job)),actions,
+      current && small(current.input.url),small(queuePin),small(queueReason(job)),actions,jobTools(job),
       opsStat(tr("Requested by"),job.owner || (input.request_id && !input.request_id.startsWith('!timer:') ? tr(" Development mode") : tr("Scheduled"))),
       opsStat(tr("Reviewer"),job.reviewer || (input.approval_required ? tr("No record") : tr("No approval needed"))),
       opsStat(tr("Created"),when(job.queued_at)),job.ended_at && opsStat(tr("Finished"),when(job.ended_at)),
@@ -772,4 +772,50 @@ function usagePanel() {
     finally{action.disabled=false;}
   });
   return div('card stack',field(t('Repository usage','저장소 사용량'),name),action,results);
+}
+
+function jobTools(job) {
+  const t=localized,status=div('stack');
+  const current=el('div',{role:'status'});
+  const watch=el('input',{type:'checkbox'});
+  let timer;
+  const update=async()=>{
+    if(!watch.checked||!watch.isConnected)return;
+    if(document.hidden){timer=setTimeout(update,5000);return;}
+    try{
+      const info=await api('/queue/'+job.id);
+      if(!watch.checked||!watch.isConnected)return;
+      current.replaceChildren(div('row wrap',queueState(info.state),small(when(Math.floor(Date.now()/1000))),
+        small(t('Attempts · ','시도 횟수 · ')+info.attempts.length),small(queueReason(info))));
+      if(info.state!==job.state){
+        watch.checked=false;
+        current.append(btn(t('Show new state','새 상태 보기'),()=>navigate()));
+        return;
+      }
+      timer=setTimeout(update,5000);
+    }catch(err){current.textContent=explain(err);watch.checked=false;}
+  };
+  watch.onchange=()=>{clearTimeout(timer);if(watch.checked)update();};
+  const download=btn(t('Export job JSON','작업 JSON 저장'),()=>{
+    const url=URL.createObjectURL(new Blob([JSON.stringify(job,null,2)],{type:'application/json'}));
+    const a=el('a',{href:url,download:'sync-'+job.id+'.json'});a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),5000);
+  });
+  const controls=div('row wrap',download);
+  if(job.ended_at===null)controls.append(check(t('Watch status every 5 seconds','5초마다 상태 확인'),watch));
+  if(job.state==='failed'){
+    const request=crypto.randomUUID();
+    const retry=btn(t('Retry this job','이 작업 재시도'),async()=>{
+      retry.disabled=true;
+      try{
+        const result=await api('/queue',{...job.input,request_id:request});
+        location.hash=queueUrl(result.id);
+      }catch(err){current.textContent=explain(err);retry.disabled=false;}
+    });
+    controls.append(retry);
+    status.append(small(t('Retry keeps the base, prerequisites and approval requirement. A changed base needs a new job.',
+      '재시도는 기준 버전과 선행 작업, 승인 조건을 유지합니다. 기준 버전이 바뀌면 새 작업을 등록하세요.')));
+  }
+  status.append(controls,current);
+  return status;
 }
