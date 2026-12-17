@@ -31,11 +31,29 @@ function creationFields(name,submit) {
     ['group',localized('Combine repositories · Group','여러 저장소를 하나로 제공 · Group')],
   ]);
   const favorites = div('format-tiles');
-  for (const id of ['files','deb','rpm','oci','pypi','npm']) {
-    const button = btn(formats[id],() => { format.value = id; update(); },'',id === 'files' ? 'file' : 'box');
-    button.dataset.format = id;
-    favorites.append(button);
+  const common = ['files','deb','rpm','oci','pypi','npm'];
+  const prompt = localized('Find a format, e.g. Docker or Ubuntu','형식 찾기 · Docker, Ubuntu 등');
+  const find = el('input',{type:'search','aria-label':prompt,placeholder:prompt});
+  function matches() {
+    const q = find.value.trim().toLowerCase();
+    const ids = q ? [...format.options].filter(o => (o.value+' '+o.textContent).toLowerCase().includes(q)).map(o => o.value) : common;
+    favorites.replaceChildren(...ids.map(id => {
+      const button = btn([formatIcon(id),formats[id]],() => { format.value = id; update(); });
+      button.dataset.format = id;
+      button.setAttribute('aria-pressed',format.value === id);
+      return button;
+    }));
+    if (!ids.length) favorites.append(small(localized('No matching formats','일치하는 형식 없음')));
+    return ids;
   }
+  find.oninput = matches;
+  find.onkeydown = e => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    if (matches().length === 1) { favorites.firstChild.click(); purpose.focus(); }
+    else favorites.querySelector('button')?.focus();
+  };
+  matches();
   const info = div('box');
   function update() {
     const id = format.value;
@@ -47,14 +65,14 @@ function creationFields(name,submit) {
     const message = hosted ? localized('Creates an empty repository. Public distribution is a separate step.','빈 저장소를 만듭니다. 외부 공개는 별도 단계입니다.') :
       purpose.value === 'group' ? localized('Next, pin member versions and review conflicts.','다음 단계에서 멤버 버전을 고정하고 충돌을 확인합니다.') :
       localized('Next, choose an upstream and review public access before syncing.','다음 단계에서 원본과 공개 범위를 검토한 뒤 동기화합니다.');
-    info.replaceChildren(el('strong',{},formats[id]),small(message),hosted && formatAdvice(id) || '',
+    info.replaceChildren(el('strong',{},formatIcon(id),' ',formats[id]),small(message),hosted && formatAdvice(id) || '',
       lazy ? small(localized('This format supports proxying but not full mirroring.','이 형식은 프록시를 지원하며 전체 미러는 지원하지 않습니다.')) : '');
     submit.textContent = hosted ? tr("Create") : localized('Continue','계속');
     name.placeholder = id === 'files' ? 'release-files' : id+'-stable';
   }
   purpose.onchange = format.onchange = update;
   update();
-  const panel = div('stack',div('format-step',el('strong',{},localized('1 · Format','1 · 형식')),favorites,field(localized('All 23 formats','전체 23개 형식'),format)),field(localized('2 · Purpose','2 · 사용 목적'),purpose),info,
+  const panel = div('stack',div('format-step',el('strong',{},localized('1 · Format','1 · 형식')),find,favorites,field(localized('All 23 formats','전체 23개 형식'),format)),field(localized('2 · Purpose','2 · 사용 목적'),purpose),info,
     small(localized('For an editable copy, open an existing version and choose Fork.','기존 버전을 복사해 수정하려면 해당 저장소에서 포크를 선택하세요.')));
   return {panel,read:() => {
     if (purpose.value === 'hosted' && format.value === 'oci' && !ociComponent(name.value)) throw new Error(formatAdvice('oci'));
@@ -209,6 +227,15 @@ async function packageView({name,head,profile},section,access) {
   const {files} = await load({limit:101});
   const result = div('');
   function render(items) {
+    if (items.length && customElements.get('package-browser')) {
+      const view = el('package-browser',{});
+      view.viewProps = { rows: items.map(file => {
+        const [nameHint,version,target] = packageHint(profile.format,file);
+        return {name:nameHint,version,target,path:file.path,size:file.size,displaySize:bytes(file.size),
+          open:() => fileInfo(name,file,head,access,inspected),url:downloadUrl(name,file.path,head)};
+      }) };
+      return result.replaceChildren(view);
+    }
     const body = el('tbody',{});
     for (const file of items) {
       const [label,version,target] = packageHint(profile.format,file);

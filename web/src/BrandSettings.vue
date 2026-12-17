@@ -158,7 +158,10 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', preventLoss));
       <template v-if="draft[key]"
         ><img width="32" :src="image(draft[key])" alt="" /><button
           type="button"
-          @click="draft[key] = ''"
+          @click="
+            draft[key] = '';
+            if (key === 'logo') draft.show_name = true;
+          "
         >
           {{ label('Remove', '제거') }}
         </button></template

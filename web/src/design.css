@@ -279,3 +279,60 @@ html[data-theme='dark'] :is(.brand, .login) .day-logo,
 html[data-theme='dark'] :is(.brand, .login) .night-logo {
   display: block;
 }
+.format-icon {
+  vertical-align: middle;
+  color: var(--accent);
+  flex: none;
+}
+h1 > .format-icon {
+  width: 1.1em;
+  height: 1.1em;
+  vertical-align: -0.15em;
+}
+.format-tiles button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.format-tiles small {
+  grid-column: 1/-1;
+}
+.format-step input[type='search'] {
+  margin-top: 6px;
+}
+.type {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .table .row:has(> .type) {
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+  .table .type {
+    padding: 1px 4px;
+    min-height: 21px;
+    font-size: 11px;
+  }
+  .table .type + .flex {
+    flex-basis: 100%;
+  }
+}
+dialog:has(.file-detail) {
+  margin: 0 0 0 auto;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: min(525px, 100%);
+  max-width: 100%;
+  border-radius: 0;
+  padding: clamp(16px, 3vw, 28px);
+}
+dialog:has(.file-detail) .title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+}

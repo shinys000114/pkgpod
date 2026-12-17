@@ -99,7 +99,8 @@ function panel(name: string, component: import('vue').Component) {
     name,
     class extends HTMLElement {
       connectedCallback() {
-        const view = createVNode(component);
+        const props = (this as HTMLElement & { viewProps?: Record<string, unknown> }).viewProps;
+        const view = createVNode(component, props);
         view.appContext = app._context;
         render(view, this);
       }
@@ -112,4 +113,8 @@ function panel(name: string, component: import('vue').Component) {
 panel(
   'instance-branding',
   defineAsyncComponent(() => import('./BrandSettings.vue')),
+);
+panel(
+  'package-browser',
+  defineAsyncComponent(() => import('./PackageBrowser.vue')),
 );

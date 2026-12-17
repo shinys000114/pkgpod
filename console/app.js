@@ -55,6 +55,35 @@ const paths = {
   undo: 'M9 4 3 10l6 6M3 10h11a6 6 0 0 1 6 6v3',
   delete: 'M3 6h18m-12 0V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7',
 };
+// Original line glyphs. The adjacent format name is always the accessible label.
+const symbols = {
+  files:paths.file, deb:'M18 19a9 9 0 1 1 2-11c2 6-5 10-9 7s-1-8 3-6c2 1 1 4-1 3M6 17l4 5',
+  rpm:'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7 5l10 5v4',
+  oci:'M2 7h20v11H2zM6 10v5m4-5v5m4-5v5m4-5v5M4 4h16',
+  apk:'M2 18l8-14 5 8 3-4 5 10zM7 10l3 2 3-2',arch:'M3 21L12 3l9 18-6-4a3 3 0 1 0-6 0z',
+  ipk:'M3 14h18v6H3zM6 17h1m3 0h1M5 14V4m14 10V4M9 9q3-3 6 0m-4 2h2',
+  pypi:'M7 8V4q5-3 10 0v6q0 2-2 2H9q-2 0-2 2v6q5 3 10 0v-4M11 8H4q-3 4 0 8h3m6 0h7q3-4 0-8h-3M10 5h.2M14 19h.2',
+  npm:'M2 6h20v12H2zM6 14v-4h4v4m4 0v-4h4v4',cargo:'M3 5h18v14H3zM3 5l18 14M3 19 21 5M3 9h18',
+  maven:'M5 8h12v6q0 5-6 5t-6-5zM17 10h3q3 5-3 5M8 5V3m5 2V3M4 22h15',
+  go:'M2 7h10M5 12h4m-6 5h8m7-10a5 5 0 1 0 0 10 5 5 0 0 0 0-10',
+  gems:'M2 9l5-5h10l5 5-10 12zM2 9h20M12 21 8 9l4-5 4 5-4 12',
+  nuget:'M6 6h11q5 0 5 5v6q0 5-5 5H6zM3 2a1 1 0 1 0 0 2 1 1 0 0 0 0-2M10 10h.2M16 13a3 3 0 1 0 0 6 3 3 0 1 0 0-6',
+  composer:'M9 17V5l11-3v13M9 9l11-3M9 17a3 3 0 1 0 0 .1M20 15a3 3 0 1 0 0 .1',
+  pub:'M2 8l8-6 11 5v14L8 19zM2 8h9l10 13M11 8l-3 11',
+  cran:'M8 21V5h5a5 5 0 1 1 0 10H8m5 0 6 6M4 15Q-1 4 13 2',
+  conda:'M19 6A9 9 0 1 0 19 18l-3-3a5 5 0 1 1 0-6zM4 8l4 2m-4 6 4-2m4 3v4',
+  helm:'M12 4a8 8 0 1 0 .1 0M12 1v22M1 12h22M4 4l16 16M4 20 20 4',
+  terraform:'M2 3l6 3v7l-6-3zM10 7l6 3v6l-6-3zM10 15l6 3v5l-6-3zM18 10l4-2v6l-4 2z',
+  galaxy:'M12 2l9 17-10-6-5 7H3zM11 13l1-4 3 6',
+  conan:'M9 5L2 12l7 7m6-14 7 7-7 7m-4-3h4m-2-2v4',
+  swift:'M2 5l12 9L8 3l10 9 1-7q5 6 2 15l-4-2Q6 22 2 14l8 2z'
+};
+function formatIcon(id) {
+  const node = icon('box');
+  node.firstChild.setAttribute('d',symbols[id] || paths.box);
+  node.classList.add('format-icon');
+  return node;
+}
 function icon(name) {
   const node = document.createElementNS('http://www.w3.org/2000/svg','svg');
   const path = document.createElementNS(node.namespaceURI,'path');
@@ -296,7 +325,7 @@ function home(repos,session,sources) {
       const source = sources.get(name);
       const kind = group ? 'Group' : source ? sourceModes[source.mode] : profile?.mode === 'fork' ? tr("Fork") : session.admin ? 'Hosted' : tr("Repository");
       const url = route(name);
-      const label = el('a',{class:'row',href:url,'data-entry':''},profile && div('type',formats[profile.published || profile.format]),div('flex',div('name',name),profile && small(publicStatus(profile))));
+      const label = el('a',{class:'row',href:url,'data-entry':''},profile && div('type',formatIcon(profile.published || profile.format),formats[profile.published || profile.format]),div('flex',div('name',name),profile && small(publicStatus(profile))));
       const version = mono('v'+head);
       const controls = div('row end',podNavigation.star(name,redraw),copy(name+tr(" Copy console URL"),new URL(url,location).href),
         link(tr("Open"),url,'btn'));
@@ -322,7 +351,7 @@ function fileInfo(repo,file,version,access,inspected) {
   const history = div('history');
   const more = btn(tr("More changes"),load);
   const url = downloadUrl(repo,path,version);
-  modal(tr("File details"),div('stack',
+  modal(tr("File details"),div('stack file-detail',
     div('',mono(path),small('v'+version+' · '+bytes(size))),
     div('box',small('SHA-256'),div('row',div('flex',mono(sha256)),copy(tr("Copy SHA-256"),sha256))),
     div('row spread',small('v'+version+tr(" Pinned URL")),
@@ -856,7 +885,7 @@ function filesView(repo,head,rawVersion,container,access,settings,profile) {
   });
 }
 
-function versionsView(repo,head,container,access) {
+function versionsView(repo,head,container,access,profile) {
   const body = el('tbody',{});
   const more = btn(tr("More versions"),load);
   const grid = table(tr("Version history"),[[tr("Version"),'20%'],[tr("Jobs")],[tr("Published at"),'30%','wide'],['','112']],body);
@@ -875,8 +904,8 @@ function versionsView(repo,head,container,access) {
         const controls = div('row end',
           link(tr("Compare"),diffUrl(repo,Math.max(version-1,0),version),'btn'),
           access.release && version < head && link(tr("Restore"),diffUrl(repo,head,version),'btn'));
-        body.append(el('tr',{},td(div('row wrap',label,version === head && badge(tr("Current")))),
-          td(div('jobs',link(action,jobUrl(repo,request_id)),small(request_id))),
+        body.append(el('tr',{},td(div('row wrap',label,version === head && badge(tr("Current")),profile?.published && profile.version === version && badge(publicStatus(profile)))),
+          td(div('jobs',link(action,jobUrl(repo,request_id)),el('details',{},el('summary',{},localized('Request ID','요청 ID')),mono(request_id)))),
           td(when(created_at),'wide'),td(controls)));
         before = version;
       }
@@ -1214,7 +1243,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   const format = profile ? formats[profile.format] : page === 'oci' ? 'OCI' : tr("Repository");
   const kind = source ? formats[source.config.format]+' · '+sourceModes[source.mode]+tr(" · Read only") :
     session.admin ? format+(profile?.mode === 'fork' ? ' · Fork' : ' · Hosted') : format;
-  main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),profile ? kind+'   /   '+publicStatus(profile) : kind),tabs,extra.lastChild.children.length > 0 ? extra : document.createDocumentFragment(),section);
+  main.replaceChildren(title(profile ? [formatIcon(profile.format),' ',name] : name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),profile ? kind+'   /   '+publicStatus(profile) : kind),tabs,extra.lastChild.children.length > 0 ? extra : document.createDocumentFragment(),section);
   if (page === 'packages' && pages.packages) return packageView(repo,section,access);
   if (page === 'overview' && pages.overview) return overview(repo,section,source,session.admin);
   if (page === 'published' && pages.published) return publishedView(repo,section,a);
@@ -1229,7 +1258,7 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
     if (!head && profile && !source) section.before(startHint(repo));
     return filesView(name,head,a,section,access,settings,profile);
   }
-  if (page === 'versions') return versionsView(name,head,section,access);
+  if (page === 'versions') return versionsView(name,head,section,access,profile);
   if (page === 'diff') return diffView(name,head,Number(a ?? Math.max(head-1,0)),Number(b ?? head),section,access);
   if (page === 'plans' && pages.plans) return plansView(name,head,decodeURIComponent(a || ''),section,access,session);
   if (page === 'requests' && pages.requests) return requestsView(name,section,a);

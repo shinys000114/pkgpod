@@ -60,6 +60,14 @@ const icons: Record<string, typeof Menu> = {
   services: Terminal,
 };
 const menuButton = ref<HTMLButtonElement>();
+const compactWindow = window.matchMedia('(max-width: 815px)');
+const narrow = ref(compactWindow.matches);
+function resize() {
+  narrow.value = compactWindow.matches;
+  if (!narrow.value) store.mobile = false;
+}
+compactWindow.addEventListener('change', resize);
+onUnmounted(() => compactWindow.removeEventListener('change', resize));
 const darkMode = window.matchMedia('(prefers-color-scheme: dark)');
 const dark = ref(darkMode.matches);
 function updateDark() {
@@ -111,7 +119,7 @@ watchEffect(() => {
   doc.style.setProperty('--accent', accessible(p.color, isDark ? '#22303f' : '#f2f6f9', hi ? 9 : 5.6));
   doc.style.setProperty('--btn', accessible(p.color, '#ffffff', hi ? 7 : 4.8));
   doc.style.setProperty('--nav-accent', accessible(p.color, '#192e41', 7));
-  doc.toggleAttribute('data-rail', p.collapsed);
+  doc.toggleAttribute('data-rail', p.collapsed && !narrow.value);
   doc.toggleAttribute('data-menu', store.mobile);
   const workspace = document.querySelector<HTMLElement>('.workspace');
   if (workspace) workspace.inert = store.mobile;
@@ -131,7 +139,7 @@ watchEffect(() => {
         >
           {{ t(section.name) }} <ChevronDown :size="14" />
         </button>
-        <div v-show="store.prefs.collapsed || !store.prefs.closed.includes(section.name)">
+        <div v-show="(store.prefs.collapsed && !narrow) || !store.prefs.closed.includes(section.name)">
           <template v-for="id in section.keys" :key="id">
             <a
               v-if="store.destinations[id]"
