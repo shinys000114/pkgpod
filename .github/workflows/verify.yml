@@ -151,6 +151,7 @@ jobs:
           python3 tests/release_cli.py --bin target/debug/pkgpod
           python3 tests/mcp.py --bin target/debug/pkgpod
           python3 -B tests/mcp_http.py --bin target/debug/pkgpod
+          python3 -B tests/delegations.py --bin target/debug/pkgpod
           python3 tests/dav.py --bin target/debug/pkgpod --skip-rclone
           python3 tests/github_action.py --bin target/debug/pkgpod
           python3 -B tests/github_release.py --bin target/debug/pkgpod

@@ -52,6 +52,26 @@ class Packages(identity.Identity):
         self.assertEqual(proc.returncode, 0, f"{args[0]} {args[-1]} failed")
         return proc.stdout
 
+    def test_private_delegated_maven(self):
+        root = "private/maven/test/pkgpod/@"
+        self.grant("maven:test.pkgpod", root)
+        args = ["token", "delegate", "--repo", "builds", "--team", "writers",
+                "--package", "maven:test.pkgpod"]
+        publisher = self.cli(self.user, *args, "--name", "publish", "--allow", "artifact.create")
+        reader = self.cli(self.user, *args, "--name", "resolve", "--type", "package")
+        artifacts = Maven.artifacts(self)
+        self.publish(publisher["token"], {k.replace("test/pkgpod", root, 1): v for k, v in artifacts.items()})
+        Maven.resolve(self, self.base + "maven/", artifacts, "installed", credential=reader["token"])
+
+    def test_private_delegated_npm(self):
+        name = "@demo/sample"
+        self.grant("npm:@demo", "private/npm/@demo")
+        args = ["token", "delegate", "--repo", "builds", "--team", "writers", "--package", "npm:" + name]
+        publisher = self.cli(self.user, *args, "--name", "publish", "--allow", "artifact.create")
+        reader = self.cli(self.user, *args, "--name", "resolve", "--type", "package")
+        self.publish(publisher["token"], {f"private/npm/{name}/item.tgz": self.npm_archive(name, "1.1.0")})
+        self.install(reader["token"], name, "1.1.0")
+
     def test_private_maven(self):
         root = "private/maven/test/pkgpod/@"
         token = self.grant("maven:test.pkgpod", root)
