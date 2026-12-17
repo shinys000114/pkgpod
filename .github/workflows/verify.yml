@@ -372,6 +372,21 @@ jobs:
           python3 -B tests/backup_upgrade.py --bin "$RUNNER_TEMP/server" --old-bin "$RUNNER_TEMP/previous-bin"
           python3 -B tools/linux_matrix.py --arch "$ARCH" --bin "$RUNNER_TEMP/server" --client-bin "$RUNNER_TEMP/client" \
             --old-bin "$RUNNER_TEMP/previous-bin" --output "$RUNNER_TEMP/runtime.csv"
+      - name: Upgrade the published RC1 catalog and rehearse recovery on loopback
+        run: |
+          case "$ARCH" in
+            amd64) sum=f18633a14ce87060cd541ce1c8a774bac32543e94d2cb9ac575b24e4fbbe8153 ;;
+            arm64) sum=fa879189cdedff03a6e8fbab31ceced0163b57d46784737f877361d8c82eaded ;;
+            *) exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/rc1.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$archive" \
+            "https://github.com/shinys000114/pkgpod/releases/download/v1.0.0-rc1/pkgpod-1.0.0-rc1-server-linux-$ARCH.tar.gz"
+          echo "$sum  $archive" | sha256sum --check -
+          tar -xOzf "$archive" --wildcards '*/pkgpod' > "$RUNNER_TEMP/rc1"
+          chmod +x "$RUNNER_TEMP/rc1"
+          git show "$GITHUB_SHA:tests/rc1_upgrade.py" > "$RUNNER_TEMP/rc1_upgrade.py"
+          PYTHONPATH=tests python3 -B "$RUNNER_TEMP/rc1_upgrade.py" --bin "$RUNNER_TEMP/server" --old-bin "$RUNNER_TEMP/rc1"
       - name: Check APT and DNF clients on native Linux
         run: |
           python3 -B tools/package_matrix.py --arch "$ARCH" --bin "$RUNNER_TEMP/server" --output "$RUNNER_TEMP/packages.csv"
