@@ -68,6 +68,7 @@ pub(super) fn operation(method: &str, route: &str) -> Option<(&'static str, &'st
         ("POST", "/plans") => m::PLAN,
         ("GET", "/plans/{id}" | "/plans/{id}/review") => "inspect_plan",
         ("POST", "/plans/{id}/apply") => m::APPLY,
+        ("POST", "/repos/{name}/distribution/refresh") => m::APT_REFRESH,
         ("POST", "/repos/{name}/publish") => "publish",
         ("GET", "/repos/{name}/upload-limits")
         | ("PUT", "/blobs" | "/repos/{name}/uploads/{id}")

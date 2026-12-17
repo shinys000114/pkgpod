@@ -590,6 +590,7 @@ def check_distribution(call, repo):
     assert not preview["distribution"]["generation"] and not preview["key_urls"]
     call("getDistribution", **repo, expected=404)
     published = call("publishDistribution", settings, **repo)
+    call("refreshApt", {"version": 1}, **repo, expected=403)
     assert published["config"] == settings
     assert call("getDistribution", **repo) == published
     page = call("publishedDirectory", dict(**repo, directory="", after="", generation=None))

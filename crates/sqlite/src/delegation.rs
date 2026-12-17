@@ -52,12 +52,32 @@ fn validate(p: &Delegation) -> Result<()> {
     {
         return Err(invalid("Use a directory without a trailing slash"));
     }
+    if p.has(m::APT_REFRESH)
+        && (p.team.is_some()
+            || p.service.is_some()
+            || p.repos.len() != 1
+            || !p.packages.is_empty()
+            || p.prefixes.len() != 1
+            || !matches!(
+                p.prefixes[0].split('/').collect::<Vec<_>>().as_slice(),
+                ["pool", _, _]
+            )
+            || p.publish_packages.is_empty()
+            || p.publish_packages.iter().any(|s| !s.starts_with("deb:")))
+    {
+        return Err(invalid(
+            "APT refresh needs a personal API token, one repository, one pool/component/suite directory and deb package selectors",
+        ));
+    }
     if !p.publish_packages.is_empty()
         && (p.audience != "api"
             || !p.has(m::CREATE)
-            || p.actions
-                .iter()
-                .any(|op| !matches!(op.as_str(), m::READ | m::DOWNLOAD | m::CREATE))
+            || p.actions.iter().any(|op| {
+                !matches!(
+                    op.as_str(),
+                    m::READ | m::DOWNLOAD | m::CREATE | m::APT_REFRESH
+                )
+            })
             || p.publish_packages.iter().any(|item| {
                 let mut parts = item.split(':');
                 let format = parts.next().unwrap_or_default();
@@ -214,6 +234,37 @@ fn add_paths(
     }
     Ok(())
 }
+pub(super) fn apt_target(db: &Connection, c: &Cap, repo: i64) -> Result<Option<m::Distribution>> {
+    if !c.policy.has(m::APT_REFRESH)
+        || !c.bound(db, repo)?
+        || !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE name=? AND enabled AND admin)",
+                [&c.owner],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(storage)?
+        || access::for_user(db, &c.owner, repo)?.approval_required
+        || crate::sources::is_source(db, repo)?
+    {
+        return Ok(None);
+    }
+    let Some(release) = crate::distribution::current(db, repo)? else {
+        return Ok(None);
+    };
+    let config = &release.config;
+    if config.format != "deb"
+        || !config.apt_suites().any(|suite| {
+            config
+                .components
+                .iter()
+                .any(|component| c.policy.prefixes[0] == format!("pool/{component}/{suite}"))
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(release))
+}
 fn permits(a: &Access, op: &str) -> bool {
     match op {
         m::CREATE | m::OVERWRITE => a.publish,
@@ -224,7 +275,7 @@ fn permits(a: &Access, op: &str) -> bool {
     }
 }
 impl Cap {
-    fn bound(&self, db: &Connection, repo: i64) -> Result<bool> {
+    pub(super) fn bound(&self, db: &Connection, repo: i64) -> Result<bool> {
         let Some(i) = self.ids.iter().position(|id| *id == repo) else {
             return Ok(false);
         };
@@ -288,6 +339,12 @@ impl Cap {
                         "token"
                     } else if !bound {
                         "repository"
+                    } else if op == m::APT_REFRESH {
+                        if apt_target(db, self, repo)?.is_some() {
+                            "allowed"
+                        } else {
+                            "owner_or_target"
+                        }
                     } else if !permits(&a, op) {
                         "owner_or_team"
                     } else {
@@ -367,6 +424,9 @@ pub(super) fn publication(
 
 fn prepare(db: &Connection, actor: &Actor, p: Delegation) -> Result<Cap> {
     validate(&p)?;
+    if p.has(m::APT_REFRESH) {
+        access::require_admin(db, actor)?;
+    }
     let mut owner = access::token_owner(db, actor)?;
     if let Some(service) = &p.service {
         access::require_admin(db, actor)?;
@@ -543,6 +603,7 @@ impl m::Delegations for Database {
             });
             if !p.has(m::CREATE) {
                 p.publish_packages.clear();
+                p.actions.retain(|op| op != m::APT_REFRESH);
             }
             let retained: Vec<_> = p
                 .repos

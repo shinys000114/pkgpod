@@ -153,6 +153,7 @@ publishBranch publish_branch post /api/v1/repos/{name}/refs/publish
 publishDistribution publish_distribution post /api/v1/repos/{name}/distribution
 publishFiles publish_files post /api/v1/repos/{name}/publish
 publishGroup publish_group post /api/v1/groups
+refreshApt refresh_apt post /api/v1/repos/{name}/distribution/refresh
 refreshGithubApp refresh_github_app post /api/v1/github/installations/refresh
 removePasskey remove_passkey post /api/v1/passkeys/{id}/remove
 reportGithubStatus report_github_status post /api/v1/github/installations/report

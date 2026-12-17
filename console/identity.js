@@ -808,6 +808,7 @@ function delegationPanel(items,repos,session) {
   const names = {
     'artifact.read':t('Browse metadata','목록·메타데이터 조회'),
     'artifact.download':t('Download files','파일 다운로드'),
+    'apt.refresh':t('Refresh signed APT indexes after my upload','내가 업로드한 패키지로 APT 색인 재서명'),
     'artifact.create':t('Publish new files','새 파일 게시'),
     'artifact.overwrite':t('Replace existing files','기존 파일 덮어쓰기'),
     'artifact.delete':t('Delete files','파일 삭제'),
@@ -952,6 +953,7 @@ function delegationPanel(items,repos,session) {
       }
       preset.append(option('custom',t('Custom','직접 설정')));
       for(const [key,label] of Object.entries(names)){
+        if (key==='apt.refresh' && (mcp || pkg || !session.admin)) continue;
         if ((mcp && key.startsWith('artifact.') && key!==read) || (pkg && (key.startsWith('version.') || key==='artifact.delete'))) continue;
         const required=key===read || (pkg && key===download);
         permissions.append(check(label,el('input',{type:'checkbox',value:key,checked:required,disabled:required})));
@@ -986,6 +988,8 @@ function delegationPanel(items,repos,session) {
       el('strong',{},t('Allowed actions','허용할 작업')),permissions,clientHint,tools,
       small(t('A second user must approve a delegated rollback. Version actions cover a full repository.',
         '위임 토큰으로 롤백하려면 다른 사용자의 승인이 필요합니다. 버전 작업은 저장소 전체에 적용됩니다.')),
+      session.admin && small(t('APT refresh requires a personal API token with new-file access, one published repository, a pool/component/suite directory and deb:name selectors.',
+        'APT 재서명에는 개인 API 토큰, 새 파일 게시 권한, 공개된 저장소 하나, pool/컴포넌트/배포판 경로 하나와 deb:이름 제한이 필요합니다.')),
       field(t('Lifetime (minutes)','유효기간 (분)'),ttl),
       el('details',{},el('summary',{},t('Resources & limits','리소스와 한도')),div('stack',
         small(t('Separate selectors with commas. Empty selectors cover the entire repository. Version actions require whole-repository access.',

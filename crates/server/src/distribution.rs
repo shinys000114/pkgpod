@@ -186,6 +186,33 @@ pub(super) async fn preview(
     )
     .await
 }
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AptRefresh {
+    version: u64,
+}
+
+pub(super) async fn refresh_apt(
+    s: Service,
+    Path(repo): Path<String>,
+    payload: Payload<AptRefresh>,
+) -> ApiResult<Json<AptRefresh>> {
+    let input = body(payload)?;
+    let version = input.version;
+    let name = repo.clone();
+    let _permit = s.compiling.acquire().await.map_err(internal)?;
+    let (active, files) = s
+        .query(move |db| db.apt_refresh_input(&name, version))
+        .await?;
+    if active.config.version != version {
+        let mut config = active.config;
+        config.version = version;
+        let (release, entries) = prepare(&s, repo, config, files).await?;
+        s.query(move |db| db.publish_distribution(&release, &entries, Some(&active.generation)))
+            .await?;
+    }
+    Ok(Json(input))
+}
 pub(super) async fn deploy(
     s: Service,
     Path(repo): Path<String>,

@@ -390,6 +390,8 @@ record!(AptProof {
 });
 
 pub trait Distributions: Groups + Send + Sync {
+    /// Internal build input. Never expose the complete snapshot to a path-scoped client.
+    fn apt_refresh_input(&self, repo: &str, version: u64) -> Result<(Distribution, Vec<Entry>)>;
     fn publish_distribution(
         &self,
         release: &Distribution,

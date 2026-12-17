@@ -35,6 +35,51 @@ class Delegations(identity.Identity):
         return self.cli(token, "file", "publish", "builds", "--put", f"{name}={self.file}",
                         "--expected-version", str(version), "--request-id", request, status=status)
 
+    def test_apt_refresh(self):
+        def post(token, path, payload, expected):
+            request = Request(self.url + "/api/v1/" + path, data=json.dumps(payload).encode(),
+                              headers={"Authorization": "Bearer " + token,
+                                       "Content-Type": "application/json"})
+            try:
+                with urlopen(request, timeout=240) as response:
+                    self.assertEqual(response.status, expected)
+                    return json.load(response)
+            except HTTPError as err:
+                self.assertEqual(err.code, expected)
+                err.close()
+
+        admin = self.admin
+        self.file.write_bytes(apt.package(self.root, "demo", "amd64", "one"))
+        self.publish(admin, "pool/main/main/demo.deb", 0, "initial")
+        post(admin, "keys", {"id": "archive", "uid": "Test <test@example.test>"}, 200)
+        self.cli(admin, "distribution", "publish", "builds", "--version", "1", "--public",
+                 "--format", "deb", "--host", self.url.split("//")[1], "--prefix", "apt",
+                 "--key", "archive", "--repo-key", "--suite", "main", "--additional-suite", "dev")
+        args = ("--allow", "artifact.create", "--publish-package", "deb:demo")
+        scope = ("--prefix", "pool/main/dev")
+        refresh = ("--allow", "apt.refresh")
+        self.issue(*args, *refresh, status=2)
+        self.issue(*args, *scope, *refresh, "--repo", "docs", status=2)
+        plain = self.issue(*args, *scope)["token"]
+        first, second = [self.issue(*args, *scope, *refresh)["token"] for _ in range(2)]
+        route = "repos/builds/distribution/refresh"
+        self.publish(first, "pool/main/main/blocked.deb", 1, "blocked", status=7)
+        self.publish(first, "pool/main/dev/new.deb", 1, "second")
+        for token in (plain, second, admin):
+            post(token, route, {"version": 2}, 403)
+        post(first, route, {"version": 1}, 409)
+        post(first, "repos/docs/distribution/refresh", {"version": 2}, 403)
+        post(first, "repos/builds/distribution", {}, 403)
+        for _ in range(2):
+            self.assertEqual(post(first, route, {"version": 2}, 200), {"version": 2})
+        for suite in ("main", "dev"):
+            with urlopen(self.url + f"/apt/dists/{suite}/main/binary-amd64/Packages") as result:
+                self.assertIn(f"Filename: pool/main/{suite}/".encode(), result.read())
+        self.publish(admin, "pool/main/dev/other.deb", 2, "other")
+        post(first, route, {"version": 3}, 403)
+        self.publish(first, "pool/main/dev/later.deb", 3, "later")
+        post(first, route, {"version": 4}, 403)
+
     def test_scope(self):
         args = ("--repo", "docs", "--prefix", "reports", "--allow", "artifact.create",
                 "--network", "127.0.0.0/8", "--upload-bytes", "3")

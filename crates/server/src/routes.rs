@@ -205,6 +205,10 @@ fn hosting() -> Router<App> {
             get(distribution::proof::export),
         )
         .route(
+            "/repos/{name}/distribution/refresh",
+            post(distribution::refresh_apt),
+        )
+        .route(
             "/repos/{name}/distribution",
             get(distribution::current).post(distribution::deploy),
         )

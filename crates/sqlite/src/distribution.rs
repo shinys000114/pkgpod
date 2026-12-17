@@ -46,7 +46,71 @@ const APT_INDEX: &str = "
     AND f.path=CASE WHEN d.prefix='' THEN '' ELSE d.prefix||'/' END ||
         'dists/'||coalesce(?2,json_extract(d.config,'$.suite'))||'/InRelease'";
 
+// A CI credential may advance an existing signed archive by its own single
+// addition. Recheck ownership, base, path and live policy at commit time.
+fn refresh_target(
+    db: &Connection,
+    actor: &pkgpod_model::Actor,
+    head: &Head,
+    version: u64,
+) -> Result<Distribution> {
+    let pkgpod_model::Actor::Delegated(digest) = actor else {
+        return Err(Error::Forbidden);
+    };
+    let cap = crate::delegation::load(db, digest)?;
+    let active = crate::delegation::apt_target(db, &cap, head.id)?.ok_or(Error::Forbidden)?;
+    crate::groups::require_regular(db, head.id)?;
+    crate::standards::require_active(db, head.id)?;
+    if version != head.number {
+        return Err(Error::Conflict(head.number));
+    }
+    if active.config.version == version {
+        return Ok(active);
+    }
+    let prefix = format!("{}/", cap.policy.prefixes[0]);
+    let own: bool = db
+        .query_row(
+            "SELECT EXISTS (
+          SELECT 1 FROM versions v JOIN audit a USING(repo,request_id)
+          JOIN delegation_events e ON e.token_id=?3 AND e.event='published'
+            AND e.operation='repo:'||v.repo||' request:'||v.request_id
+          WHERE v.repo=?1 AND v.version=?2 AND a.previous=?4
+        ) AND EXISTS (SELECT 1 FROM entries WHERE repo=?1 AND version=?2)
+        AND NOT EXISTS (
+          SELECT 1 FROM entries WHERE repo=?1 AND
+            ((until=?2 AND sha256 IS NOT NULL) OR (version=?2 AND
+             (sha256 IS NULL OR substr(path,1,length(?5))<>?5 OR substr(path,-4)<>'.deb')))
+        )",
+            params![head.id, version, cap.id, active.config.version, prefix],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    if !own || active.config.version.checked_add(1) != Some(version) {
+        return Err(Error::Forbidden);
+    }
+    Ok(active)
+}
+
 impl Distributions for Database {
+    fn apt_refresh_input(&self, repo: &str, version: u64) -> Result<(Distribution, Vec<Entry>)> {
+        self.read(|db| {
+            let head = Head::lookup(db, repo)?;
+            let active = refresh_target(db, &self.actor, &head, version)?;
+            let files = if active.config.version == version {
+                vec![]
+            } else {
+                crate::query::rows(
+                    db,
+                    "SELECT path, sha256, size FROM working_entries
+                     WHERE repo=? AND sha256 IS NOT NULL ORDER BY path",
+                    [head.id],
+                    crate::query::entry,
+                )?
+            };
+            Ok((active, files))
+        })
+    }
+
     fn publish_distribution(
         &self,
         release: &Distribution,
@@ -54,8 +118,19 @@ impl Distributions for Database {
         previous: Option<&str>,
     ) -> Result<Distribution> {
         self.write(|db| {
-            access::require_admin(db, &self.actor)?;
+            let delegated = matches!(self.actor, pkgpod_model::Actor::Delegated(_));
+            if !delegated {
+                access::require_admin(db, &self.actor)?;
+            }
             let head = Head::lookup(db, &release.repo)?;
+            if delegated {
+                let mut original = refresh_target(db, &self.actor, &head, release.config.version)?;
+                original.config.version = release.config.version;
+                if original.config != release.config || original.fingerprint != release.fingerprint
+                {
+                    return Err(Error::Forbidden);
+                }
+            }
             crate::groups::require_regular(db, head.id)?;
             if crate::sources::is_source(db, head.id)?
                 || access::effective(db, &self.actor, head.id)?.approval_required

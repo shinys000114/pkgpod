@@ -22,7 +22,7 @@ pub(super) fn rows<T>(
         .map_err(storage)
 }
 
-fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+pub(super) fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         path: row.get(0)?,
         sha256: row.get(1)?,

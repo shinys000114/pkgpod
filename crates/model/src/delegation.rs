@@ -55,8 +55,17 @@ pub const DELETE: &str = "artifact.delete";
 pub const COMPARE: &str = "version.compare";
 pub const PLAN: &str = "version.rollback.plan";
 pub const APPLY: &str = "version.rollback.apply";
+pub const APT_REFRESH: &str = "apt.refresh";
 pub const ACTIONS: &[&str] = &[
-    READ, DOWNLOAD, CREATE, OVERWRITE, DELETE, COMPARE, PLAN, APPLY,
+    READ,
+    DOWNLOAD,
+    CREATE,
+    OVERWRITE,
+    DELETE,
+    COMPARE,
+    PLAN,
+    APPLY,
+    APT_REFRESH,
 ];
 
 pub fn tool_permission(tool: &str) -> Option<&'static str> {
