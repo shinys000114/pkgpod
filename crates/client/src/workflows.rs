@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
 };
 
-fn format_id(input: &str) -> Result<String> {
+pub(crate) fn format_id(input: &str) -> Result<String> {
     let lower = input.trim().to_ascii_lowercase();
     let id = match lower.as_str() {
         "apt" | "ubuntu" | "debian" | "ppa" => "deb",
@@ -69,34 +69,102 @@ fn example(id: &str) -> &'static str {
         _ => unreachable!(),
     }
 }
+fn introduction() -> &'static str {
+    t("Choose a task
+  Publish packages     pkgpod guide apt  |  pkgpod guide formats
+  Browse versions      pkgpod repo list  |  pkgpod file list NAME --limit 50
+  Keep a local copy    pkgpod source create --help (mirror)
+  Cache on demand      pkgpod source create --help (proxy)
+  Combine repos        pkgpod group preview --help
+  Copy one version     pkgpod repo fork NAME --version 1 --to demo
+  Check permissions    pkgpod repo access NAME
+  Server settings      pkgpod settings list
+Teams contain users. Groups combine repositories. Uploads create versions. Public distribution pins a version separately.",
+ "작업 선택
+  패키지 게시          pkgpod guide apt  |  pkgpod guide formats
+  저장소와 파일 조회   pkgpod repo list  |  pkgpod file list NAME --limit 50
+  외부 저장소 동기화   pkgpod source create --help (mirror)
+  요청 시 캐시         pkgpod source create --help (proxy)
+  저장소 묶기          pkgpod group preview --help
+  한 버전 복사         pkgpod repo fork NAME --version 1 --to demo
+  내 권한 확인         pkgpod repo access NAME
+  서버 설정 검색       pkgpod settings list
+팀은 사용자 묶음이고 그룹은 저장소 묶음입니다. 게시할 때마다 새 버전이 생기며 공개 배포는 선택한 버전에 고정됩니다.")
+}
+
+fn formats(json: bool) -> Result<()> {
+    let modes = |id: &str| {
+        if m::registry_proxy(id) {
+            "proxy"
+        } else {
+            "mirror/proxy"
+        }
+    };
+    if json {
+        let rows = m::REPOSITORY_FORMATS.iter().map(|id| serde_json::json!({
+            "format": id, "example": example(id), "mirror": !m::registry_proxy(id),
+            "proxy": true, "hosted": true, "group": true,
+            "proxy_conditional": m::registry_proxy(id) || matches!(*id, "apk" | "helm" | "cran"),
+            "fork": if m::registry_proxy(id) { "cached" } else if *id=="cran" {"selected/cached"} else {"selected"}
+        })).collect::<Vec<_>>();
+        return print_json(&rows);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{}",
+        t("FORMAT\tSOURCES\tEXAMPLE", "형식\t업스트림 방식\t예시")
+    )?;
+    for id in m::REPOSITORY_FORMATS {
+        writeln!(out, "{id}\t{}\t{}", modes(id), example(id))?;
+    }
+    writeln!(
+        out,
+        "{}",
+        t(
+            "Hosted and group support is available for all formats. Proxying depends on upstream metadata. Forks copy a selected version or its cached files.",
+            "모든 형식에서 직접 게시와 그룹을 지원합니다. 프록시는 원본 메타데이터에 따라 제한되며 포크는 선택한 버전이나 캐시된 파일을 복사합니다."
+        )
+    )?;
+    Ok(())
+}
+
+fn recipe(id: &str) -> String {
+    let sample = example(id);
+    let intro = t(
+        "Create a working repository. Example input",
+        "저장소를 만들고 예시 경로를 확인하세요.",
+    );
+    let mut msg = format!("{intro}\n  pkgpod repo create demo --format {id}\n");
+    if id == "oci" {
+        return format!("{msg}  {sample}\n  pkgpod repo access demo");
+    }
+    let path = sample.split(' ').next().unwrap();
+    let local = path.rsplit('/').next().unwrap();
+    msg += &format!(
+        "  pkgpod package upload demo ./{local} --path {path} --expected-version 0 --request-id demo-1\n"
+    );
+    let key = if matches!(id, "deb" | "rpm") {
+        msg += "  pkgpod key create archive --uid 'Demo Archive <archive@example.org>'\n";
+        " --key archive --repo-key"
+    } else {
+        ""
+    };
+    let review = t(
+        "Review the host, signing and access first. For public access use distribution publish --help.",
+        "주소와 서명, 접근 범위를 확인하세요. 공개 절차는 distribution publish --help 로 확인하세요.",
+    );
+    format!(
+        "{msg}  pkgpod distribution preview demo --version 1 --format {id} --host packages.example.org --prefix demo{key}\n{review}\n  pkgpod distribution install demo\n  pkgpod distribution files demo"
+    )
+}
+
 pub fn guide(topic: Option<&str>, json: bool) -> Result<()> {
-    let message=match topic {
- None=>t("Choose a task\n  Publish packages     pkgpod guide apt  |  pkgpod guide formats\n  Browse versions      pkgpod repo list  |  pkgpod file list NAME --limit 50\n  Keep a local copy    pkgpod source create --help (mirror)\n  Cache on demand      pkgpod source create --help (proxy)\n  Combine repos        pkgpod group preview --help\n  Copy one version     pkgpod repo fork NAME --version 1 --to demo\n  Check permissions    pkgpod repo access NAME\n  Server settings      pkgpod settings list\nTeams contain users. Groups combine repositories. Uploads create versions. Public distribution pins a version separately.",
- "작업 선택\n  패키지 게시          pkgpod guide apt  |  pkgpod guide formats\n  저장소와 파일 조회   pkgpod repo list  |  pkgpod file list NAME --limit 50\n  외부 저장소 동기화   pkgpod source create --help (mirror)\n  요청 시 캐시         pkgpod source create --help (proxy)\n  저장소 묶기          pkgpod group preview --help\n  한 버전 복사         pkgpod repo fork NAME --version 1 --to demo\n  내 권한 확인         pkgpod repo access NAME\n  서버 설정 검색       pkgpod settings list\n팀은 사용자 묶음이고 그룹은 저장소 묶음입니다. 게시할 때마다 새 버전이 생기며 공개 배포는 선택한 버전에 고정됩니다.").to_owned(),
- Some("formats")=>{
- let rows=m::REPOSITORY_FORMATS.iter().map(|id|serde_json::json!({"format":id,"example":example(id),"mirror":!m::registry_proxy(id),"proxy":true,"hosted":true,"group":true})).collect::<Vec<_>>();
- if json{return print_json(&rows)}
- let mut out=io::stdout().lock();
- writeln!(out,"{}",t("FORMAT\tSOURCES\tEXAMPLE","형식\t업스트림 방식\t예시"))?;
- for id in m::REPOSITORY_FORMATS{writeln!(out,"{id}\t{}\t{}",if m::registry_proxy(id){"proxy"}else{"mirror/proxy"},example(id))?;}
- return Ok(())
- },
- Some(topic)=>{
- let id=format_id(topic)?;
- let sample=example(&id);
- let mut msg=format!("{}\n  pkgpod repo create demo --format {id}\n",t("Create a working repository. Example input","저장소를 만들고 예시 경로를 확인하세요."));
- if id=="oci"{msg+=&format!("  {sample}\n  pkgpod repo access demo");}
- else{
- let path=sample.split(' ').next().unwrap();
- let local=path.rsplit('/').next().unwrap();
- msg+=&format!("  pkgpod package upload demo ./{local} --path {path} --expected-version 0 --request-id demo-1\n");
- let signed=matches!(id.as_str(),"deb"|"rpm");
- if signed{msg+="  pkgpod key create archive --uid 'Demo Archive <archive@example.org>'\n";}
- let key=if signed{" --key archive --repo-key"}else{""};
- msg+=&format!("  pkgpod distribution preview demo --version 1 --format {id} --host packages.example.org --prefix demo{key}\n{}\n  pkgpod distribution install demo\n  pkgpod distribution files demo",t("Review the host, signing and access first. For public access use distribution publish --help.","주소와 서명, 접근 범위를 확인하세요. 공개 절차는 distribution publish --help 로 확인하세요."));
- }
- msg}
- };
+    let message = match topic {
+        None => introduction().to_owned(),
+        Some("formats") => return formats(json),
+        Some(topic) => recipe(&format_id(topic)?),
+    };
     if json {
         print_json(&serde_json::json!({"topic":topic,"guide":message}))
     } else {

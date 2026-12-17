@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
+mod creation;
+mod discovery;
 #[cfg(feature = "server")]
 mod recovery;
 #[cfg(feature = "server")]
@@ -68,6 +70,11 @@ fn config_error(message: String, json: bool) -> ExitCode {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Write shell completion code for commands and their immediate subcommands.
+    Completion {
+        #[arg(value_parser=["bash","zsh","fish","powershell"])]
+        shell: String,
+    },
     /// Schedule local backups, rehearse recovery and extract selected files.
     #[cfg(feature = "server")]
     Recovery(recovery::Recovery),
@@ -290,11 +297,20 @@ fn report(result: Result<pkgpod_server::backup::Report, String>, json: bool) -> 
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Options::parse();
+    let args = discovery::parse(creation::route(std::env::args_os().collect()));
     if let Some(lang) = args.lang.as_deref() {
         pkgpod_client::set_language(lang);
     }
     match args.cmd {
+        Action::Completion { shell } => {
+            return match discovery::completion(&shell) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("pkgpod: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         #[cfg(feature = "server")]
         Action::InspectApt(plan) => {
             return plan.run(args.json);

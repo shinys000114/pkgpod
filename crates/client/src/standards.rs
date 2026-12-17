@@ -64,7 +64,10 @@ pub enum Repository {
     /// Create a private working repository. Use guide formats for supported package types.
     #[command(after_help = "pkgpod repo create builds --format apt --dry-run
 pkgpod repo create builds --template stable --template-version 2
-For mirrors or proxies see source create. For pinned copies use repo fork or group preview.")]
+pkgpod repo create copy --mode fork --from builds --version 1
+pkgpod repo create cache --mode proxy --help
+pkgpod repo create combined --mode group --help
+Mirrors and proxies use source create options. A group previews unless --public is given.")]
     Create {
         name: Option<String>,
         /// Default format for first publication. Aliases include apt, docker and python.

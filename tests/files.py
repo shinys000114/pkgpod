@@ -103,6 +103,8 @@ class Files(unittest.TestCase):
         self.assertEqual(self.cli(*upload, "--dry-run")["path"], "pool/main/sample.deb")
         self.assertEqual(self.cli(*upload)["version"], 1)
         self.assertEqual(self.cli(*upload)["version"], 1)
+        self.assertEqual(self.cli("job", "wait", name, "test", "--timeout", "3")["version"], 1)
+        self.assertEqual(self.cli("job", "wait", name, "absent", "--timeout", "1", status=6)["code"], "wait_timeout")
         self.assertEqual(self.cli("package", "search", name, "sample")["files"][0]["path"], "pool/main/sample.deb")
         self.assertEqual(self.cli("package", "list", name, "other")["files"], [])
         conf = ["repo", "configure", name, "--format", "files", "--browse", "true", "--expected-revision", "1"]

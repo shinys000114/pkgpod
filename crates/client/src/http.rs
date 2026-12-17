@@ -27,6 +27,15 @@ impl Error {
         matches!(self.code.as_str(), "transport" | "upload_interrupted")
             || matches!(self.status, Some(408 | 409 | 502..=504))
     }
+    pub(crate) fn not_found(&self) -> bool {
+        self.status == Some(404)
+    }
+
+    pub(crate) fn wait_timeout() -> Self {
+        Self {status:None, request_id:None, code:"wait_timeout".into(),exit_code:6,
+            message:crate::display::localized("No publication receipt before timeout. Check the repository and request ID using job show.", "시간 내에 게시 결과를 받지 못했습니다. job show 로 저장소와 요청 ID를 확인하세요.").into()}
+    }
+
     pub(crate) fn input(message: impl Into<String>) -> Self {
         Self {
             status: None,

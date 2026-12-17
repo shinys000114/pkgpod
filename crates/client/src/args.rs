@@ -364,6 +364,15 @@ pub enum Operation {
         #[command(flatten)]
         page: Page,
     },
+    /// Wait for a publication receipt, without repeating the original write.
+    #[command(visible_alias = "watch")]
+    Wait {
+        name: String,
+        request_id: String,
+        /// Stop waiting after this many seconds.
+        #[arg(long, default_value_t=60, value_parser=clap::value_parser!(u64).range(1..=86400))]
+        timeout: u64,
+    },
     /// Show the committed version for a request ID.
     Show { name: String, request_id: String },
 }

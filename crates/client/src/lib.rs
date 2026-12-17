@@ -21,7 +21,13 @@ mod merge;
 mod offline;
 mod projects;
 mod workflows;
+pub fn canonical_format(input: &str) -> Option<String> {
+    workflows::format_id(input).ok()
+}
 pub use display::set_language;
+pub fn korean() -> bool {
+    display::localized("en", "ko") == "ko"
+}
 mod queue;
 mod refs;
 mod releases;
@@ -400,6 +406,31 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
             } else {
                 print(&result.jobs, false)
             }
+        }
+        Command::Operation(Operation::Wait {
+            name,
+            request_id: id,
+            timeout,
+        }) => {
+            use std::time::Duration;
+            request_id(&id)?;
+            let mut url = api.repo(&name, "jobs")?;
+            url.path_segments_mut().expect("HTTP URL").push(&id);
+            let receipt = tokio::time::timeout(Duration::from_secs(timeout), async {
+                let mut delay = 1;
+                loop {
+                    match read::<model::Version>(client.get(url.clone())).await {
+                        Err(e) if e.not_found() => {
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                            delay = (delay * 2).min(8);
+                        }
+                        result => return result,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| http::Error::wait_timeout())??;
+            print(&receipt, json)
         }
         Command::Operation(Operation::Show {
             name,
