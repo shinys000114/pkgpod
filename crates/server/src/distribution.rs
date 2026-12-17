@@ -337,6 +337,13 @@ pub(super) async fn public(
             record
         }
         Err(Error::NotFound) => {
+            if !json
+                && let Some(page) =
+                    crate::centers::directory(&app, &headers, &uri, &authority, &requested_path)
+                        .await?
+            {
+                return Ok(page.into_response());
+            }
             if requested_path.ends_with(pkgpod_registry::search::NPM)
                 || requested_path.ends_with(pkgpod_registry::search::CARGO)
             {

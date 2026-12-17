@@ -413,6 +413,23 @@ fn request_id(id: &str) -> ApiResult<()> {
     }
     Ok(())
 }
+async fn published_directory(
+    s: Service,
+    input: Payload<m::PublishedQuery>,
+) -> ApiResult<Json<m::PublishedPage>> {
+    let query = body(input)?;
+    s.query(move |db| db.published_page(&query)).await.map(Json)
+}
+async fn profiles(s: Service) -> ApiResult<Json<Vec<m::RepositoryProfile>>> {
+    s.query(|db| db.profiles()).await.map(Json)
+}
+async fn save_profile(
+    s: Service,
+    input: Payload<m::ProfileInput>,
+) -> ApiResult<Json<m::RepositoryProfile>> {
+    let profile = body(input)?;
+    s.query(move |db| db.save_profile(&profile)).await.map(Json)
+}
 async fn repos(s: Service) -> ApiResult<Json<Vec<m::Repo>>> {
     s.query(|db| db.repos()).await.map(Json)
 }

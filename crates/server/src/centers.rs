@@ -49,12 +49,20 @@ pub(super) async fn private_page(s: Service, Path(id): Path<String>) -> ApiResul
     Ok(render(listing, s.scheme))
 }
 
-pub(super) async fn root(State(app): State<App>, headers: HeaderMap) -> ApiResult<Html<String>> {
+pub(super) async fn root(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> ApiResult<Html<String>> {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| bad("Expected a host"))?;
-    public(&app, &host.to_ascii_lowercase(), "")
+    let host = host.to_ascii_lowercase();
+    if let Some(page) = public(&app, &host, "").await? {
+        return Ok(page);
+    }
+    directory(&app, &headers, &uri, &host, "")
         .await?
         .ok_or_else(|| Error::NotFound.into())
 }
@@ -176,4 +184,110 @@ fn render(page: m::CenterListing, scheme: &str) -> Html<String> {
             include_str!("../../../console/language.js")
         )
     ))
+}
+
+// Only HTML navigations opt in. Exact objects and native indexes win first.
+pub(super) async fn directory(
+    app: &App,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    host: &str,
+    path: &str,
+) -> ApiResult<Option<Html<String>>> {
+    if !headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|part| {
+                let mut parts = part.split(';');
+                parts
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+                    && !parts.any(|p| {
+                        p.trim()
+                            .strip_prefix("q=")
+                            .is_some_and(|n| n.parse::<f32>().unwrap_or(0.) <= 0.)
+                    })
+            })
+        })
+    {
+        return Ok(None);
+    }
+    let after = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .find(|(key, _)| key == "after")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    let db = app.database.clone();
+    let (authority, dir) = (host.to_owned(), path.to_owned());
+    let listing =
+        tokio::task::spawn_blocking(move || db.public_directory(&authority, &dir, &after))
+            .await
+            .map_err(internal)?;
+    let listing = match listing {
+        Ok(page) => page,
+        Err(Error::NotFound) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let ko = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("ko"));
+    let (lang, label, name, size, next) = if ko {
+        ("ko", "배포 파일", "이름", "크기 (바이트)", "다음")
+    } else {
+        ("en", "Published files", "Name", "Bytes", "Next")
+    };
+    let dir = path.trim_end_matches('/');
+    let url = |value: &str| {
+        value
+            .split('/')
+            .map(|c| utf8_percent_encode(c, NON_ALPHANUMERIC).to_string())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let base = if dir.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}/", url(dir))
+    };
+    let mut html = format!(
+        "<!doctype html><html lang='{lang}'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{label} /{0}</title><body><main><small>pkgpod · {label}</small><h1>/{0}</h1><table width='100%'><thead><tr><th align=left>{name}</th><th align=right>{size}</th><th>SHA-256</th></tr></thead><tbody>",
+        escape(dir)
+    );
+    if !listing.directory.is_empty() {
+        let parent = dir
+            .rsplit_once('/')
+            .map_or(String::new(), |(p, _)| format!("{}/", url(p)));
+        let _ = write!(html, "<tr><td><a href='/{parent}'>../</a></td></tr>");
+    }
+    for entry in &listing.items {
+        let _ = write!(
+            html,
+            "<tr><td><a href='{base}{}'><bdi>{}</bdi></a></td>",
+            url(&entry.path),
+            escape(&entry.path)
+        );
+        if !entry.sha256.is_empty() {
+            let _ = write!(
+                html,
+                "<td align=right>{}</td><td align=center><code title='{}'>{}</code></td>",
+                entry.size,
+                escape(&entry.sha256),
+                escape(entry.sha256.get(..12).unwrap_or(""))
+            );
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table>");
+    if listing.more
+        && let Some(last) = listing.items.last()
+    {
+        let _ = write!(
+            html,
+            "<p><a rel=next href='{base}?after={}'>{next} →</a></p>",
+            utf8_percent_encode(&last.path, NON_ALPHANUMERIC)
+        );
+    }
+    html.push_str("</main></body></html>");
+    Ok(Some(Html(html)))
 }

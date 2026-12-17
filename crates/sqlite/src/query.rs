@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use pkgpod_model::{
-    Change, Entry, Error, FileMatch, Plan, PlanInput, Preview, Publish, Repo, Repository, Result,
-    Revision, Rollback, SearchMode, Snapshot, Version,
+    Change, Entry, Error, FileMatch, Plan, PlanInput, Preview, ProfileInput, Publish, Repo,
+    Repository, RepositoryProfile, Result, Revision, Rollback, SearchMode, Snapshot, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
@@ -138,7 +138,67 @@ impl Database {
     }
 }
 
+fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<RepositoryProfile>> {
+    rows(db, "SELECT r.name,
+      coalesce(json_extract(s.declaration,'$.config.format'),p.format,json_extract(d.config,'$.format'),'files'),
+      CASE WHEN r.is_group THEN 'group' WHEN f.repo IS NOT NULL THEN 'fork' ELSE coalesce(s.mode,'hosted') END,
+      coalesce(p.browse,0),coalesce(p.revision,0),json_extract(d.config,'$.format'),
+      CASE WHEN d.id IS NOT NULL THEN coalesce(d.source_version,0) END
+      FROM repositories r
+      LEFT JOIN repository_profiles p ON p.repo=r.id
+      LEFT JOIN sources s ON s.repo=r.id
+      LEFT JOIN fork_origins f ON f.repo=r.id
+      LEFT JOIN releases d ON d.repo=r.id AND d.active=1
+      WHERE (?1 IS NULL OR r.name=?1)
+      AND NOT EXISTS (SELECT 1 FROM trash WHERE repo=r.id AND restored_at IS NULL)
+      ORDER BY r.name", [name], |r| Ok(RepositoryProfile{
+        name:r.get(0)?,format:r.get(1)?,mode:r.get(2)?,browse:r.get(3)?,revision:r.get(4)?,
+        published:r.get(5)?,version:r.get(6)?,
+      }))
+}
+
 impl Repository for Database {
+    fn published_page(
+        &self,
+        query: &pkgpod_model::PublishedQuery,
+    ) -> Result<pkgpod_model::PublishedPage> {
+        self.read(|db| {
+            access::require_admin(db, &self.actor)?;
+            crate::listing::managed(db, query)
+        })
+    }
+    fn profiles(&self) -> Result<Vec<RepositoryProfile>> {
+        self.read(|db| {
+            access::require_admin(db, &self.actor)?;
+            profiles(db, None)
+        })
+    }
+    fn save_profile(&self, input: &ProfileInput) -> Result<RepositoryProfile> {
+        self.write(|db| {
+            access::require_admin(db,&self.actor)?;
+            let name=&input.name;
+            if !pkgpod_model::valid_repo(name) || !pkgpod_model::REPOSITORY_FORMATS.contains(&input.format.as_str()) {
+                return Err(Error::Invalid("Invalid repository name or format".into()));
+            }
+            if let Some(revision)=input.expected_revision {
+                let current=profiles(db,Some(name))?.pop().ok_or(Error::NotFound)?;
+                if current.revision!=revision {
+                    return Err(Error::Conflict(current.revision));
+                }
+                if matches!(current.mode.as_str(),"mirror"|"proxy") && input.format!=current.format {
+                    return Err(Error::Invalid("Source format is fixed".into()));
+                }
+            } else if db.execute("INSERT INTO repositories(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",[name]).map_err(storage)?==0 {
+                return Err(Error::Exists);
+            }
+            db.execute("INSERT INTO repository_profiles(repo,format,browse,revision)
+                SELECT id,?2,?3,1 FROM repositories WHERE name=?1
+                ON CONFLICT(repo) DO UPDATE SET format=excluded.format,browse=excluded.browse,revision=revision+1",
+                params![name,input.format,input.browse]).map_err(storage)?;
+            profiles(db,Some(name))?.pop().ok_or(Error::NotFound)
+        })
+    }
+
     fn create(&self, name: &str) -> Result<Repo> {
         if name.is_empty() {
             return Err(Error::Invalid("empty repository name".into()));

@@ -252,6 +252,24 @@ class Apt(files.Files):
         self.assertCountEqual(self.api("distributions"), list(releases.values()))
         self.shared_key = self.public("/_key.asc")
         self.assertIn(b"BEGIN PGP PUBLIC KEY BLOCK", self.shared_key)
+        browser = {"Accept": "text/html"}
+        for path in ("/alpha", "/alpha/", "/alpha/pool/"):
+            self.assertEqual(self.request("GET", path, headers=browser)[0], 404)
+        profile = self.api("repository-profiles")[0]
+        self.assertEqual((profile["name"], profile["format"], profile["version"]), ("alpha", "deb", 1))
+        self.api("repository-profiles", dict(name="alpha", format="deb", browse=True, expected_revision=0))
+        for path in ("/alpha", "/alpha/"):
+            status, headers, body = self.request("GET", path, headers=browser)
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", headers["Content-Type"])
+            self.assertIn(b"href='/alpha/dists/'", body)
+            self.assertIn(b"href='/alpha/pool/'", body)
+            self.assertNotIn(b"_key", body)
+        for path in ("/alpha/pool/", "/alpha/dists/", "/alpha/dists/stable"):
+            self.assertEqual(self.request("GET", path, headers=browser)[0], 200)
+            self.assertEqual(self.request("GET", path)[0], 404)
+        for path in ("/beta", "/alpha/no-such-dir", "/alpha-other"):
+            self.assertEqual(self.request("GET", path, headers=browser)[0], 404)
         self.check_clients("shared", modes, releases, archives)
 
         # A new working version must not move the explicitly selected public snapshot.

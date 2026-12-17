@@ -22,6 +22,7 @@ mod history;
 mod identity;
 pub mod inventory;
 mod jobs;
+mod listing;
 mod merge;
 mod operations;
 mod paths;
@@ -54,7 +55,7 @@ use pkgpod_model::{Actor, Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION: i32 = 0x504b5044; // PKPD
-const SCHEMA: i32 = 35;
+const SCHEMA: i32 = 36;
 const READERS: usize = 3;
 
 #[derive(Clone)]
@@ -466,6 +467,12 @@ fn migrate(db: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("github.sql"))
             .map_err(storage)?;
         tx.pragma_update(None, "user_version", 35)
+            .map_err(storage)?;
+    }
+    if schema < 36 {
+        tx.execute_batch(include_str!("profiles.sql"))
+            .map_err(storage)?;
+        tx.pragma_update(None, "user_version", 36)
             .map_err(storage)?;
     }
     tx.commit().map_err(storage)

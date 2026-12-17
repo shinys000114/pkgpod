@@ -101,6 +101,50 @@ record!(UploadStatus {
     size: u64,
     offset: u64
 });
+pub const REPOSITORY_FORMATS: &[&str] = &[
+    "files",
+    "deb",
+    "rpm",
+    "apk",
+    "arch",
+    "ipk",
+    "oci",
+    "pypi",
+    "npm",
+    "cargo",
+    "maven",
+    "go",
+    "gems",
+    "nuget",
+    "composer",
+    "pub",
+    "cran",
+    "conda",
+    "helm",
+    "terraform",
+    "galaxy",
+    "conan",
+    "swift",
+];
+
+record!(PublishedQuery {
+    name: String, directory: String, after: String, generation: Option<String>
+});
+record!(PublishedItem {
+    path: String,
+    sha256: String,
+    size: u64
+});
+record!(PublishedPage {
+    directory: String, generation: String, items: Vec<PublishedItem>, more: bool
+});
+record!(RepositoryProfile {
+    name: String, format: String, mode: String, browse: bool, revision: u64,
+    published: Option<String>, version: Option<u64>
+});
+record!(ProfileInput {
+    name: String, format: String, browse: bool, expected_revision: Option<u64>
+});
 record!(Repo {
     name: String,
     head: u64,
@@ -263,6 +307,9 @@ pub trait Repository: Send + Sync + 'static {
     fn plan(&self, id: &str) -> Result<Plan>;
     fn apply_plan(&self, id: &str) -> Result<Version>;
     fn create(&self, name: &str) -> Result<Repo>;
+    fn published_page(&self, query: &PublishedQuery) -> Result<PublishedPage>;
+    fn profiles(&self) -> Result<Vec<RepositoryProfile>>;
+    fn save_profile(&self, input: &ProfileInput) -> Result<RepositoryProfile>;
     fn repos(&self) -> Result<Vec<Repo>>;
     fn publish(&self, name: &str, op: &Publish) -> Result<Version>;
     fn restore(&self, name: &str, op: &Restore) -> Result<Version>;

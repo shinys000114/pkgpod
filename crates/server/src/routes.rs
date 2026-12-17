@@ -129,6 +129,8 @@ fn revisions() -> Router<App> {
         .route("/repos/{name}/refs/merge", post(refs::merge))
         .route("/repos/{name}/merge/preview", post(releases::preview_merge))
         .route("/repos/{name}/merge", post(releases::merge))
+        .route("/published-directory", post(published_directory))
+        .route("/repository-profiles", get(profiles).post(save_profile))
         .route("/repos", get(repos).post(create))
         .route("/repos/{name}/publish", post(files::publish))
         .route("/repos/{name}/files", get(files::snapshot))

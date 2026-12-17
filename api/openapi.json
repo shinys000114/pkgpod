@@ -376,6 +376,146 @@
         "security": []
       }
     },
+    "/api/v1/repository-profiles": {
+      "get": {
+        "operationId": "listRepositoryProfiles",
+        "summary": "List repository preferences and active public versions (server admin)",
+        "responses": {
+          "200": {
+            "description": "List repository preferences and active public versions (server admin)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RepositoryProfile"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "post": {
+        "operationId": "saveRepositoryProfile",
+        "summary": "Create a hosted repository with null expected_revision or change preferences at an exact revision. Browse enables HTML directory indexes on active public versions (server admin).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Create a hosted repository with null expected_revision or change preferences at an exact revision. Browse enables HTML directory indexes on active public versions (server admin).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          }
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
+    "/api/v1/published-directory": {
+      "post": {
+        "operationId": "publishedDirectory",
+        "summary": "List up to 100 direct children of an active distribution. Folders end in slash and have an empty digest. Pass the last path as after and pin generation for the next page (server admin).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishedQuery"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List up to 100 direct children of an active distribution. Folders end in slash and have an empty digest. Pass the last path as after and pin generation for the next page (server admin).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          }
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
     "/api/v1/repos": {
       "get": {
         "operationId": "listRepositories", "security": [{"session": []}, {"bearer": []}, {"repositoryToken": []}],
@@ -2228,6 +2368,11 @@
         "required": ["name"],
         "properties": {"name": {"$ref": "#/components/schemas/Name"}}
       },
+      "RepositoryProfile": {"type": "object", "additionalProperties": false, "required": ["name", "format", "mode", "browse", "revision", "published", "version"], "properties": {"name": {"type": "string"}, "format": {"type": "string"}, "mode": {"type": "string"}, "browse": {"type": "boolean"}, "revision": {"type": "integer", "format": "uint64", "minimum": 0}, "published": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "version": {"anyOf": [{"type": "integer", "format": "uint64", "minimum": 0}, {"type": "null"}]}}},
+      "ProfileInput": {"type": "object", "additionalProperties": false, "required": ["name", "format", "browse", "expected_revision"], "properties": {"name": {"type": "string"}, "format": {"type": "string"}, "browse": {"type": "boolean"}, "expected_revision": {"anyOf": [{"type": "integer", "format": "uint64", "minimum": 0}, {"type": "null"}]}}},
+      "PublishedQuery": {"type": "object", "additionalProperties": false, "required": ["name", "directory", "after", "generation"], "properties": {"name": {"type": "string"}, "directory": {"type": "string"}, "after": {"type": "string"}, "generation": {"anyOf": [{"type": "string"}, {"type": "null"}]}}},
+      "PublishedItem": {"type": "object", "additionalProperties": false, "required": ["path", "sha256", "size"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^([a-f0-9]{64})?$"}, "size": {"type": "integer", "format": "uint64", "minimum": 0}}},
+      "PublishedPage": {"type": "object", "additionalProperties": false, "required": ["directory", "generation", "items", "more"], "properties": {"directory": {"type": "string"}, "generation": {"type": "string"}, "items": {"type": "array", "items": {"$ref": "#/components/schemas/PublishedItem"}}, "more": {"type": "boolean"}}},
       "Repo": {
         "type": "object",
         "additionalProperties": false,

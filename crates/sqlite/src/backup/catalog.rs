@@ -147,6 +147,7 @@ pub(super) fn expected_layout(version: i32) -> Option<&'static str> {
         32 => Some("a1d9c294e89b30de75b976c21a53b76f5a84ba6597d8ce51c33070135412eae9"),
         33 => Some("a1d9c294e89b30de75b976c21a53b76f5a84ba6597d8ce51c33070135412eae9"),
         34 => Some("fe0a319d49d4003949354a24c4eada5aac6a75d7d8cd6d9207c6ca48c716120f"),
+        36 => Some("d3ce7889b52bb57259176066791396a1ffafa075cff255d0e98b6584b8d61485"),
         35 => Some("68049e2656dc0ecaf307850d31361cce95880eabc3805b9e13b624fed0dd821b"),
         _ => None,
     }

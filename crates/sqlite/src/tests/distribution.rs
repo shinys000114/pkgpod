@@ -242,6 +242,25 @@ fn v3_migration_and_admin_only_publication() -> Test {
     let reader = db.scoped(Actor::Session("reader-session".into()));
     let candidate = release("a", "", "first");
     let index = [file("index", "public")];
+    assert!(matches!(reader.profiles(), Err(Error::Forbidden)));
+    assert!(matches!(
+        reader.save_profile(&pkgpod_model::ProfileInput {
+            name: "a".into(),
+            format: "deb".into(),
+            browse: true,
+            expected_revision: Some(0)
+        }),
+        Err(Error::Forbidden)
+    ));
+    assert!(matches!(
+        reader.published_page(&pkgpod_model::PublishedQuery {
+            name: "a".into(),
+            directory: String::new(),
+            after: String::new(),
+            generation: None
+        }),
+        Err(Error::Forbidden)
+    ));
     assert!(matches!(reader.distribution("a"), Err(Error::Forbidden)));
     assert!(matches!(reader.distributions(), Err(Error::Forbidden)));
     assert!(matches!(reader.apt_history("a"), Err(Error::Forbidden)));
@@ -428,5 +447,84 @@ fn apt_history_selects_the_suite_within_each_generation() -> Test {
         db.apt_proof_for("archive", "two", Some("stable")),
         Err(Error::NotFound)
     ));
+    Ok(())
+}
+
+#[test]
+fn directory_indexes_follow_one_active_mount_and_skip_subtrees() -> Test {
+    use pkgpod_model::{ProfileInput, PublishedQuery};
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    let mut input = ProfileInput {
+        name: "archive".into(),
+        format: "deb".into(),
+        browse: false,
+        expected_revision: None,
+    };
+    let created = db.save_profile(&input)?;
+    let mut files: Vec<_> = (0..120)
+        .map(|n| file(&format!("linux/pool/pkg-{n:03}.deb"), "package"))
+        .collect();
+    files.extend([
+        file("linux/dists/current/InRelease", "index"),
+        file("linux/pool0", "sibling"),
+    ]);
+    db.publish_distribution(&release("archive", "linux", "one"), &files, None)?;
+    assert!(matches!(
+        db.public_directory(HOST, "linux", ""),
+        Err(Error::NotFound)
+    ));
+    let q = PublishedQuery {
+        name: "archive".into(),
+        directory: "pool".into(),
+        after: String::new(),
+        generation: Some("one".into()),
+    };
+    let page = db.published_page(&q)?;
+    assert_eq!(page.items.len(), 100);
+    assert!(page.more);
+    input.browse = true;
+    input.expected_revision = Some(created.revision);
+    db.save_profile(&input)?;
+    assert!(matches!(db.save_profile(&input), Err(Error::Conflict(2))));
+    for path in ["linux/", "linux"] {
+        let top = db.public_directory(HOST, path, "")?;
+        assert_eq!(
+            top.items
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect::<Vec<_>>(),
+            ["dists/", "pool/", "pool0"]
+        );
+    }
+    let last = db.public_directory(HOST, "linux/pool/", &page.items[99].path)?;
+    assert_eq!(last.items.len(), 20);
+    assert!(!last.more);
+    assert_eq!(last.items[0].path, "pkg-100.deb");
+    for path in [
+        "",
+        "lin",
+        "linux-other",
+        "linux//pool",
+        "linux/../pool",
+        "linux/pool0",
+    ] {
+        assert!(matches!(
+            db.public_directory(HOST, path, ""),
+            Err(Error::NotFound)
+        ));
+    }
+    assert!(matches!(
+        db.public_directory("another.test", "linux", ""),
+        Err(Error::NotFound)
+    ));
+    db.publish_distribution(
+        &release("archive", "", "two"),
+        &[file("root/a", "a")],
+        Some("one"),
+    )?;
+    assert!(db.published_page(&q).is_err());
+    assert_eq!(db.public_directory(HOST, "", "")?.items[0].path, "root/");
+    assert!(db.public_directory(HOST, "linux", "").is_err());
     Ok(())
 }

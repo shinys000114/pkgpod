@@ -275,6 +275,7 @@ def check_formats():
     assert formats(cli, "REGISTRY_FORMATS") == extra
     assert set(hosted["properties"]["format"]["enum"]) == shared | extra | {"oci"}
     available = shared | extra | {"oci"}
+    assert formats("crates/model/src/lib.rs", "REPOSITORY_FORMATS") == available
     # Keep the support matrix tied to the actual registry and test files.
     table = (ROOT / "tests/clients.md").read_text().splitlines()
     rows = [[part.strip() for part in row.split("|")[1:-1]]
@@ -590,6 +591,8 @@ def check_distribution(call, repo):
     published = call("publishDistribution", settings, **repo)
     assert published["config"] == settings
     assert call("getDistribution", **repo) == published
+    page = call("publishedDirectory", dict(**repo, directory="", after="", generation=None))
+    assert page["generation"] == published["generation"] and page["items"]
     assert published in call("listDistributions")
     assert call("aptSignerHistory", **repo) == []
     call("exportAptProof", **repo, generation=published["generation"], expected=404)
@@ -968,6 +971,12 @@ def exercise(port, routes, admin, upstream):
     call("createRepository", repo)
     call("createRepository", repo, expected=409)
     assert call("listRepositories") == [{**repo, "head": 0, "group": False}]
+    initial, = call("listRepositoryProfiles")
+    assert initial["revision"] == 0 and not initial["browse"]
+    preference = dict(**repo, format="deb", expected_revision=0, browse=False)
+    assert call("saveRepositoryProfile", preference)["revision"] == 1
+    call("saveRepositoryProfile", preference, expected=409)
+    call("saveRepositoryProfile", dict(preference, expected_revision=None), expected=409)
     rights = call("getAccess", **repo)
     assert rights["manage"] and rights["unprotect"] and not rights["permanent_delete"]
     extra = [{"subject": "team", "role": "unprotect", **team},
