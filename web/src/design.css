@@ -1,0 +1,237 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root {
+  --tint: color-mix(in srgb, var(--accent) 10%, var(--paper));
+  --control: #788899;
+}
+:root[data-theme='dark'] {
+  --tint: color-mix(in srgb, var(--accent) 12%, var(--paper));
+  --control: #73879b;
+}
+:root[data-contrast] {
+  --paper: #000;
+  --bg: #000;
+  --muted: #fff;
+  --ink: #fff;
+  --control: #ddd;
+  --border: #aaa;
+  --soft: #151515;
+}
+:where(.panel, .card, .appearance, .field) input:not([type='checkbox']):not([aria-invalid='true']),
+.search,
+select,
+textarea {
+  border-color: var(--control);
+}
+.primary:hover {
+  background: color-mix(in srgb, var(--btn) 85%, black);
+}
+#theme,
+.mobile-menu {
+  display: none;
+}
+header #appearance {
+  order: -1;
+}
+header .home {
+  order: -4;
+  min-height: 36px;
+  min-width: 28px;
+}
+header .slash {
+  order: -3;
+}
+header #location {
+  order: -2;
+}
+aside {
+  z-index: 6;
+}
+aside nav a {
+  display: flex;
+  align-items: center;
+}
+aside nav a[aria-current='page'] {
+  color: var(--nav-accent);
+  box-shadow: inset 3px 0 var(--nav-accent);
+  background: color-mix(in srgb, var(--nav-accent) 12%, #101f2e);
+}
+aside .section.nav-toggle {
+  background: none;
+  border: 0;
+  min-height: 21px;
+  padding: 0;
+  margin: 10px 9px 2px;
+  width: calc(100% - 18px);
+  justify-content: space-between;
+}
+aside .section.nav-toggle::after {
+  display: none;
+}
+.nav-toggle[aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+aside .section.nav-toggle:hover,
+.nav-rail:hover,
+.mobile-close:hover {
+  color: #fff;
+  background: #1d3347;
+}
+.nav-rail,
+.mobile-close {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+  width: 32px;
+  padding: 0;
+  background: none;
+  border: none;
+}
+.appearance {
+  width: min(calc(100vw - 24px), 336px);
+  max-height: 90dvh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  background: var(--paper);
+  box-shadow: 0 12px 38px #001c3d22;
+  z-index: 20;
+}
+.appearance h2 {
+  font-size: 16px;
+}
+.modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.modes [aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.swatches {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.swatches button,
+.swatches input[type='color'] {
+  width: 27px;
+  height: 27px;
+  min-height: 27px;
+  border-radius: 50%;
+  padding: 0;
+}
+.swatches button[aria-pressed='true'] {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+:root[data-density='comfortable'] td {
+  padding-block: 13px;
+}
+:root[data-density='compact'] td {
+  height: 40px;
+  padding-block: 3px;
+}
+:root[data-density='compact'] td button {
+  min-height: 28px;
+}
+@media (min-width: 816px) {
+  :root[data-rail] aside {
+    width: 64px;
+  }
+  :root[data-rail] body:not(.signed-out) .workspace {
+    margin-left: 64px;
+  }
+  :root[data-rail] aside :is(.brand, .host, .nav-toggle, nav span) {
+    display: none;
+  }
+  :root[data-rail] aside nav {
+    margin: 48px -6px 12px;
+    scrollbar-gutter: auto;
+  }
+  :root[data-rail] aside nav a,
+  :root[data-rail] #add {
+    font-size: 0;
+    gap: 0;
+    justify-content: center;
+  }
+  :root[data-rail] .nav-rail {
+    right: 16px;
+  }
+}
+@media (max-width: 815px) {
+  .mobile-menu {
+    display: flex;
+    order: -5;
+  }
+  .nav-rail,
+  header .slash {
+    display: none;
+  }
+  header .home {
+    font-size: 0;
+    width: 35px;
+    justify-content: center;
+    gap: 0;
+  }
+  :root[data-menu] aside {
+    display: flex;
+    width: min(300px, 86vw);
+    padding-bottom: 16px;
+    overflow-y: auto;
+  }
+  :root[data-menu] aside nav a {
+    min-height: 42px;
+  }
+  .nav-mask {
+    position: fixed;
+    inset: 0;
+    background: #03122280;
+    z-index: 5;
+  }
+  :root[data-menu] body {
+    overflow: hidden;
+  }
+  aside .section.nav-toggle {
+    min-height: 36px;
+  }
+}
+@media (max-width: 600px) {
+  #location {
+    flex: 1;
+  }
+  header #appearance {
+    order: 1;
+  }
+  header button,
+  header .mobile-menu {
+    width: 35px;
+  }
+  header #refresh {
+    display: none;
+  }
+  .tabs [aria-current='page'] {
+    background: var(--tint);
+    border-radius: 6px 6px 0 0;
+  }
+  .table .name + small {
+    font-size: 12px;
+  }
+}
+.attribution {
+  display: block;
+  margin: 0 auto 18px;
+  padding-inline: clamp(16px, 3vw, 44px);
+  width: min(100%, 1840px);
+  font-size: 12px;
+  color: var(--muted);
+}
+@media (max-width: 360px) {
+  header #location {
+    display: none;
+  }
+  header .home {
+    margin-right: auto;
+  }
+}

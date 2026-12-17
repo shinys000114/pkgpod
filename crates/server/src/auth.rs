@@ -49,6 +49,13 @@ pub fn initialize(root: &FsPath, admin: &str, password: &str) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 pub(super) async fn no_store(mut response: Response) -> Response {
+    if response
+        .extensions()
+        .get::<super::console::Immutable>()
+        .is_some()
+    {
+        return response;
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),

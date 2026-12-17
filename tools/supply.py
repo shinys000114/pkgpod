@@ -83,6 +83,10 @@ def inventory(target, client_only):
             for path in re.findall(r'include_(?:str|bytes)!\s*\(\s*"(?:\.\./)+(console/[^"]+)"',
                                    module.read_text()):
                 assets[path] = digest(ROOT / path)
+        for path in sorted((ROOT / "web/dist").rglob("*")):
+            if path.is_file():
+                assets[path.relative_to(ROOT).as_posix()] = digest(path)
+        assets["web/pnpm-lock.yaml"] = digest(ROOT / "web/pnpm-lock.yaml")
         assets["notices/aptly.txt"] = digest(ROOT / "notices/aptly.txt")
     for package in packages.values():
         # Include features, incoming paths, provenance and the complete notice map.

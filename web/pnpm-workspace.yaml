@@ -1,0 +1,4 @@
+allowBuilds:
+  vue-demi: false
+minimumReleaseAgeExclude:
+  - '@lucide/vue@1.94.0'

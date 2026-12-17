@@ -44,11 +44,43 @@ jobs:
           BUILD_ARCH: ${{ inputs.arch }}
           BUILD_REVISION: ${{ inputs.revision }}
         run: python3 -B tools/ci_build.py select
-  files:
+  web:
     needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Check and bundle the console once for both Linux targets
+        working-directory: web
+        run: |
+          npm install --ignore-scripts --prefix "$RUNNER_TEMP/web-tools" pnpm@11.25.0
+          export PATH="$RUNNER_TEMP/web-tools/node_modules/.bin:$PATH"
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run check
+          pnpm test
+          pnpm build
+      - id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: console-${{ needs.plan.outputs.sha }}-${{ github.run_attempt }}
+          path: web/dist/
+          if-no-files-found: error
+          retention-days: 3
+  files:
+    needs: [plan, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
+      PKGPOD_REQUIRE_WEB: "1"
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TOOLCHAIN: 1.100.1
     steps:
@@ -60,6 +92,11 @@ jobs:
         run: python3 -B tests/qualification.py
       - name: Check the numbered regression catalog and evidence rules
         run: python3 -B tests/regressions.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.web.outputs.artifact }}
+          merge-multiple: true
+          path: web/dist
       - name: Cache locked Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -297,11 +334,12 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/action-pid")" || true
           fi
   linux-arm64:
-    needs: plan
+    needs: [plan, web]
     if: needs.plan.outputs.arch == 'both' || needs.plan.outputs.arch == 'arm64'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     env:
+      PKGPOD_REQUIRE_WEB: "1"
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TOOLCHAIN: 1.100.1
       # The immediate parent may contain only documentation or test changes.
@@ -319,6 +357,11 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.web.outputs.artifact }}
+          merge-multiple: true
+          path: web/dist
       - name: Cache locked Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -415,11 +458,12 @@ jobs:
           retention-days: ${{ needs.plan.outputs.days }}
           path: ${{ runner.temp }}/downloads/
   linux-amd64:
-    needs: plan
+    needs: [plan, web]
     if: needs.plan.outputs.arch == 'both' || needs.plan.outputs.arch == 'amd64'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
+      PKGPOD_REQUIRE_WEB: "1"
       CARGO_PROFILE_DEV_DEBUG: 0
       RUST_TOOLCHAIN: 1.100.1
       # The immediate parent may contain only documentation or test changes.

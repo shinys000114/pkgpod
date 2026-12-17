@@ -1309,6 +1309,7 @@ async function navigate() {
 }
 const media = matchMedia('(prefers-color-scheme: dark)');
 function theme() {
+  if ($('#shell')) return;
   const value = localStorage.getItem('theme') || 'auto';
   document.documentElement.dataset.theme = value === 'auto' ? media.matches ? 'dark' : 'light' : value;
   const next = {auto:'light',light:'dark',dark:'auto'}[value];

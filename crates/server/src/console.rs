@@ -3,10 +3,21 @@
 use super::App;
 use axum::{Router, extract::State, http::header, response::Html, routing::get};
 
+#[derive(Clone)]
+pub(super) struct Immutable;
+
+#[cfg(bundled_web)]
+mod assets;
+
+#[cfg(bundled_web)]
+const INDEX: &str = include_str!("../../../web/dist/index.html");
+#[cfg(not(bundled_web))]
+const INDEX: &str = include_str!("../../../console/index.html");
+
 async fn index(State(app): State<App>) -> Html<String> {
     // The only injected value is a canonical HTTP(S) origin.
     Html(
-        include_str!("../../../console/index.html")
+        INDEX
             .replace(
                 "__PKGPOD_PRODUCTION__",
                 if app.startup.effective.production == Some(true) {
@@ -20,6 +31,7 @@ async fn index(State(app): State<App>) -> Html<String> {
 }
 
 // Literal include paths keep the build inventory auditable.
+#[cfg(not(bundled_web))]
 const SCRIPTS: &[(&str, &str)] = &[
     (
         "/workflows.js",
@@ -61,6 +73,12 @@ const SCRIPTS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(bundled_web)]
+pub(super) fn router() -> Router<App> {
+    assets::router().route("/", get(index))
+}
+
+#[cfg(not(bundled_web))]
 pub(super) fn router() -> Router<App> {
     let mut router = Router::new();
     for &(path, source) in SCRIPTS {

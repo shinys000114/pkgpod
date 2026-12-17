@@ -63,7 +63,12 @@ function showSession(session) {
   }
   // Retain focus and scroll position when the available destinations haven't changed.
   const menu = pages.join(' ');
-  if (admin.dataset.pages !== menu) {
+  if (document.getElementById('shell')) {
+    window.dispatchEvent(new CustomEvent('pkgpod:session',{detail:{
+      owner:session ? (session.dev ? 'development' : 'user.'+session.name) : '',
+      destinations:Object.fromEntries(pages.map(key=>[key,accountPages[key]]))
+    }}));
+  } else if (admin.dataset.pages !== menu) {
     admin.dataset.pages = menu;
     admin.replaceChildren();
     const sections = [
