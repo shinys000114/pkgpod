@@ -58,6 +58,17 @@ pub enum Key {
 
 #[derive(Debug, Subcommand)]
 pub enum DistributionCommand {
+    /// Browse generated indexes and public files, 100 children at a time (admin).
+    #[command(visible_alias = "list-files")]
+    Files {
+        repo: String,
+        #[arg(default_value = "")]
+        directory: String,
+        #[arg(long, requires = "generation")]
+        after: Option<String>,
+        #[arg(long)]
+        generation: Option<String>,
+    },
     /// Preview and manage public read addresses. Always prints JSON.
     Address {
         repo: String,
@@ -106,6 +117,7 @@ pub enum DistributionCommand {
         output: std::path::PathBuf,
     },
     /// Print the server's client setup instructions, without running them.
+    #[command(visible_alias = "install-guide")]
     Install {
         repo: String,
         /// Print APT deb822 .sources setup instead of the legacy .list form.
@@ -462,6 +474,12 @@ pub(crate) async fn run(api: &Api, cmd: DistributionCommand, json: bool) -> Resu
             }
             Ok(())
         }
+        DistributionCommand::Files {
+            repo,
+            directory,
+            after,
+            generation,
+        } => crate::workflows::published(api, repo, directory, after, generation, json).await,
         DistributionCommand::Install {
             repo,
             suite,

@@ -7,6 +7,14 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offline first steps, format requirements and examples. Try guide apt or guide formats.
+    Guide { topic: Option<String> },
+    /// Search active server settings and compare restart values. Requires server admin.
+    #[command(subcommand)]
+    Settings(crate::workflows::Settings),
+    /// Find package files or upload a package as a new version.
+    #[command(subcommand)]
+    Package(crate::workflows::Package),
     /// Preview, apply and unlink external team memberships as an administrator.
     #[command(subcommand)]
     Directory(crate::directory::Command),

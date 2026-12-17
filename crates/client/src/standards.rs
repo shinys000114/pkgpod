@@ -46,12 +46,43 @@ pub enum Templates {
 
 #[derive(Debug, Subcommand)]
 pub enum Repository {
-    /// Create an empty repository, optionally with rules from one template version.
-    #[command(
-        after_help = "Example: pkgpod repo create builds --template stable --template-version 2"
-    )]
-    Create {
+    /// Show repository formats, active distribution versions and browse settings (admin).
+    Show { name: Option<String> },
+    /// Set preferences without republishing. Use repo show for the current revision.
+    Configure {
         name: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        format: Option<String>,
+        /// Allow browser listing of public paths and hashes at active distribution URLs.
+        #[arg(long,value_parser=clap::value_parser!(bool),action=clap::ArgAction::Set)]
+        browse: Option<bool>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create a private working repository. Use guide formats for supported package types.
+    #[command(after_help = "pkgpod repo create builds --format apt --dry-run
+pkgpod repo create builds --template stable --template-version 2
+For mirrors or proxies see source create. For pinned copies use repo fork or group preview.")]
+    Create {
+        name: Option<String>,
+        /// Default format for first publication. Aliases include apt, docker and python.
+        #[arg(long, conflicts_with = "template")]
+        format: Option<String>,
+        #[arg(long,default_value="hosted",value_parser=["hosted","proxy","mirror","group","fork"])]
+        mode: String,
+        /// Ask for missing values using a terminal.
+        #[arg(long,conflicts_with_all=["template","non_interactive"])]
+        interactive: bool,
+        #[arg(long)]
+        non_interactive: bool,
+        /// Confirm interactive creation.
+        #[arg(long)]
+        yes: bool,
+        /// Validate the request locally and print it without sending it.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, requires = "template_version")]
         template: Option<String>,
         #[arg(long, requires="template", value_parser=clap::value_parser!(u64).range(1..))]
@@ -176,12 +207,61 @@ pub(crate) async fn templates(api: &Api, action: Templates, json: bool) -> Resul
 
 pub(crate) async fn repository(api: &Api, action: Repository, json: bool) -> Result<()> {
     let (name, input) = match action {
+        Repository::Show { name } => return crate::workflows::show(api, name, json).await,
+        Repository::Configure {
+            name,
+            format,
+            browse,
+            expected_revision,
+            dry_run,
+        } => {
+            return crate::workflows::configure(
+                api,
+                name,
+                format,
+                browse,
+                expected_revision,
+                dry_run,
+                json,
+            )
+            .await;
+        }
         Repository::Create {
             name,
+            format,
+            mode,
+            interactive,
+            non_interactive,
+            yes,
+            dry_run,
             template,
             template_version,
         } => {
-            repo_name(&name)?;
+            let ask = interactive || (name.is_none() && !non_interactive && !json);
+            let (name, format) =
+                crate::workflows::creation(name, format, &mode, ask, yes || dry_run, json)?;
+            if let Some(format) = format {
+                return crate::workflows::save(
+                    api,
+                    pkgpod_model::ProfileInput {
+                        name,
+                        format,
+                        browse: false,
+                        expected_revision: None,
+                    },
+                    dry_run,
+                    json,
+                )
+                .await;
+            }
+            if dry_run {
+                if let Some(t) = &template {
+                    repo_name(t)?;
+                }
+                return crate::display::print_json(
+                    &serde_json::json!({"name":name,"template":template,"version":template_version}),
+                );
+            }
             let request = match (template, template_version) {
                 (None, None) => api.client.post(api.repos()).json(&Create { name }),
                 (Some(template), Some(version)) => {

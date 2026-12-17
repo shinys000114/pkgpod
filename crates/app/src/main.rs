@@ -8,7 +8,15 @@ use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version, about = "Versioned files and package repositories")]
+#[command(
+    version,
+    about = "Versioned files and package repositories",
+    before_help = "Start here: pkgpod guide  |  pkgpod --lang ko guide  |  pkgpod guide apt",
+    after_help = "Publish     repo create → package upload → distribution preview → distribution publish
+Browse      repo show · file list · distribution files · distribution install
+Admin       settings list · repo access · job list · source create --help
+Automation  --json · PKGPOD_SERVER · PKGPOD_TOKEN"
+)]
 struct Options {
     /// Base URL for management commands.
     #[arg(
@@ -18,6 +26,9 @@ struct Options {
         default_value = "http://127.0.0.1:9090"
     )]
     server: String,
+    /// Language for guides and localized output (en or ko).
+    #[arg(long,global=true,value_parser=["en","ko"])]
+    lang: Option<String>,
     /// Print machine-readable responses.
     #[arg(long, global = true)]
     json: bool,
@@ -280,6 +291,9 @@ fn report(result: Result<pkgpod_server::backup::Report, String>, json: bool) -> 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Options::parse();
+    if let Some(lang) = args.lang.as_deref() {
+        pkgpod_client::set_language(lang);
+    }
     match args.cmd {
         #[cfg(feature = "server")]
         Action::InspectApt(plan) => {

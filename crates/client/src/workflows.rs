@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Discovery and guided commands. Keep existing wire contracts and stdout stable.
+use crate::{
+    args::{Commit, Upload},
+    display::{localized as t, print, print_json},
+    http::{Api, Error, Result, file_path, read, repo_name},
+    transfer,
+};
+use clap::Subcommand;
+use pkgpod_model::{self as m, ProfileInput, RepositoryProfile, StartupReport};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+};
+
+fn format_id(input: &str) -> Result<String> {
+    let lower = input.trim().to_ascii_lowercase();
+    let id = match lower.as_str() {
+        "apt" | "ubuntu" | "debian" | "ppa" => "deb",
+        "dnf" | "yum" | "fedora" => "rpm",
+        "docker" | "oras" => "oci",
+        "python" | "pip" => "pypi",
+        "node" => "npm",
+        "rust" => "cargo",
+        "alpine" => "apk",
+        "pacman" => "arch",
+        "golang" => "go",
+        "rubygems" => "gems",
+        "dart" => "pub",
+        "r" => "cran",
+        "opkg" => "ipk",
+        "ansible" => "galaxy",
+        "file" | "raw" => "files",
+        v => v,
+    };
+    if !m::REPOSITORY_FORMATS.contains(&id) {
+        return Err(Error::input(t(
+            "Unknown format. Run pkgpod guide formats.",
+            "알 수 없는 형식입니다. pkgpod guide formats 로 확인하세요.",
+        )));
+    }
+    Ok(id.to_owned())
+}
+fn example(id: &str) -> &'static str {
+    match id {
+        "files" => "builds/app.zip",
+        "deb" => "pool/main/demo_1.0_amd64.deb",
+        "rpm" => "Packages/demo-1.0.x86_64.rpm",
+        "oci" => "docker push REGISTRY/demo/app:1.0",
+        "helm" => "demo-1.0.0.tgz",
+        "apk" => "x86_64/demo-1.0-r0.apk",
+        "arch" => "demo-1.0-1-x86_64.pkg.tar.zst",
+        "ipk" => "demo_1.0_aarch64.ipk",
+        "pypi" => "demo-1.0-py3-none-any.whl",
+        "npm" => "demo-1.0.0.tgz",
+        "cargo" => "demo-1.0.0.crate",
+        "maven" => "org/example/demo/1.0/demo-1.0.jar",
+        "go" => "demo.zip (go.mod)",
+        "gems" => "demo-1.0.gem",
+        "nuget" => "Demo.1.0.0.nupkg",
+        "composer" => "demo.zip (composer.json)",
+        "pub" => "demo.tar.gz (pubspec.yaml)",
+        "cran" => "demo_1.0.tar.gz",
+        "conda" => "demo-1.0-0.conda",
+        "terraform" => "modules/example/demo/aws/1.0.0.tar.gz",
+        "galaxy" => "example-demo-1.0.0.tar.gz",
+        "conan" => "demo/1.0/_/_/RREV/conanfile.py",
+        "swift" => "scope/demo/1.0.0.zip",
+        _ => unreachable!(),
+    }
+}
+pub fn guide(topic: Option<&str>, json: bool) -> Result<()> {
+    let message=match topic {
+ None=>t("Choose a task\n  Publish packages     pkgpod guide apt  |  pkgpod guide formats\n  Browse versions      pkgpod repo list  |  pkgpod file list NAME --limit 50\n  Keep a local copy    pkgpod source create --help (mirror)\n  Cache on demand      pkgpod source create --help (proxy)\n  Combine repos        pkgpod group preview --help\n  Copy one version     pkgpod repo fork NAME --version 1 --to demo\n  Check permissions    pkgpod repo access NAME\n  Server settings      pkgpod settings list\nTeams contain users. Groups combine repositories. Uploads create versions. Public distribution pins a version separately.",
+ "작업 선택\n  패키지 게시          pkgpod guide apt  |  pkgpod guide formats\n  저장소와 파일 조회   pkgpod repo list  |  pkgpod file list NAME --limit 50\n  외부 저장소 동기화   pkgpod source create --help (mirror)\n  요청 시 캐시         pkgpod source create --help (proxy)\n  저장소 묶기          pkgpod group preview --help\n  한 버전 복사         pkgpod repo fork NAME --version 1 --to demo\n  내 권한 확인         pkgpod repo access NAME\n  서버 설정 검색       pkgpod settings list\n팀은 사용자 묶음이고 그룹은 저장소 묶음입니다. 게시할 때마다 새 버전이 생기며 공개 배포는 선택한 버전에 고정됩니다.").to_owned(),
+ Some("formats")=>{
+ let rows=m::REPOSITORY_FORMATS.iter().map(|id|serde_json::json!({"format":id,"example":example(id),"mirror":!m::registry_proxy(id),"proxy":true,"hosted":true,"group":true})).collect::<Vec<_>>();
+ if json{return print_json(&rows)}
+ let mut out=io::stdout().lock();
+ writeln!(out,"{}",t("FORMAT\tSOURCES\tEXAMPLE","형식\t업스트림 방식\t예시"))?;
+ for id in m::REPOSITORY_FORMATS{writeln!(out,"{id}\t{}\t{}",if m::registry_proxy(id){"proxy"}else{"mirror/proxy"},example(id))?;}
+ return Ok(())
+ },
+ Some(topic)=>{
+ let id=format_id(topic)?;
+ let sample=example(&id);
+ let mut msg=format!("{}\n  pkgpod repo create demo --format {id}\n",t("Create a working repository. Example input","저장소를 만들고 예시 경로를 확인하세요."));
+ if id=="oci"{msg+=&format!("  {sample}\n  pkgpod repo access demo");}
+ else{
+ let path=sample.split(' ').next().unwrap();
+ let local=path.rsplit('/').next().unwrap();
+ msg+=&format!("  pkgpod package upload demo ./{local} --path {path} --expected-version 0 --request-id demo-1\n");
+ let signed=matches!(id.as_str(),"deb"|"rpm");
+ if signed{msg+="  pkgpod key create archive --uid 'Demo Archive <archive@example.org>'\n";}
+ let key=if signed{" --key archive --repo-key"}else{""};
+ msg+=&format!("  pkgpod distribution preview demo --version 1 --format {id} --host packages.example.org --prefix demo{key}\n{}\n  pkgpod distribution install demo\n  pkgpod distribution files demo",t("Review the host, signing and access first. For public access use distribution publish --help.","주소와 서명, 접근 범위를 확인하세요. 공개 절차는 distribution publish --help 로 확인하세요."));
+ }
+ msg}
+ };
+    if json {
+        print_json(&serde_json::json!({"topic":topic,"guide":message}))
+    } else {
+        writeln!(io::stdout(), "{message}")?;
+        Ok(())
+    }
+}
+
+fn ask(label: &str) -> Result<String> {
+    eprint!("{label} ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_owned())
+}
+
+pub fn creation(
+    name: Option<String>,
+    format: Option<String>,
+    mode: &str,
+    interactive: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(String, Option<String>)> {
+    if mode != "hosted" {
+        let cmd = match mode {
+            "group" => "pkgpod group preview --help",
+            "fork" => "pkgpod repo fork --help",
+            _ => "pkgpod source create --help",
+        };
+        return Err(Error::input(format!("{mode} → {cmd}")));
+    }
+    if interactive && (json || !io::stdin().is_terminal() || !io::stderr().is_terminal()) {
+        return Err(Error::input(t(
+            "Supply NAME and --format, or use --interactive in a terminal.",
+            "이름과 --format 을 지정하거나 터미널에서 --interactive 를 사용하세요.",
+        )));
+    }
+    let name = match name {
+        Some(name) => name,
+        None if interactive => ask(t("Repository name", "저장소 이름"))?,
+        None => return Err(Error::input("pkgpod repo create NAME --format files")),
+    };
+    repo_name(&name)?;
+    let id = match format {
+        Some(f) => Some(format_id(&f)?),
+        None if interactive => {
+            eprintln!("{}", m::REPOSITORY_FORMATS.join(", "));
+            let f = ask(t("Format [files]", "형식 [files]"))?;
+            Some(format_id(if f.is_empty() { "files" } else { &f })?)
+        }
+        None => None,
+    };
+    if id.as_deref() == Some("oci") && !m::valid_oci_component(&name) {
+        return Err(Error::input(
+            "Use a lowercase OCI component, e.g. demo-images",
+        ));
+    }
+    if interactive && !yes {
+        eprintln!(
+            "{} · {name} · {}",
+            t(
+                "Hosted, no public distribution",
+                "직접 게시, 공개 배포 없음"
+            ),
+            id.as_deref().unwrap_or("files")
+        );
+        if !matches!(
+            ask(t("Create? [y/N]", "생성할까요? [y/N]"))?.as_str(),
+            "y" | "Y" | "yes" | "예"
+        ) {
+            return Err(Error::input(t("Cancelled", "취소했습니다")));
+        }
+    }
+    Ok((name, id))
+}
+fn profiles_url(api: &Api) -> reqwest::Url {
+    api.root.join("repository-profiles").unwrap()
+}
+async fn profiles(api: &Api) -> Result<Vec<RepositoryProfile>> {
+    read(api.client.get(profiles_url(api))).await
+}
+async fn profile(api: &Api, name: &str) -> Result<RepositoryProfile> {
+    repo_name(name)?;
+    profiles(api)
+        .await?
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| {
+            Error::input(t(
+                "Unknown repository. Run pkgpod repo list.",
+                "저장소를 찾을 수 없습니다. pkgpod repo list 로 확인하세요.",
+            ))
+        })
+}
+impl crate::display::Row for RepositoryProfile {
+    const HEADER: &'static str = "NAME\tMODE\tFORMAT\tPUBLIC\tBROWSE\tREVISION";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        let public = self
+            .published
+            .as_deref()
+            .map(|f| format!("{f} v{}", self.version.unwrap_or_default()))
+            .unwrap_or_else(|| "-".into());
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.name, self.mode, self.format, public, self.browse, self.revision
+        )
+    }
+}
+pub async fn show(api: &Api, name: Option<String>, json: bool) -> Result<()> {
+    match name {
+        Some(name) => print(&profile(api, &name).await?, json),
+        None => print(&profiles(api).await?, json),
+    }
+}
+pub async fn save(api: &Api, input: ProfileInput, dry: bool, json: bool) -> Result<()> {
+    if dry {
+        return print_json(&input);
+    }
+    let result: RepositoryProfile = read(api.client.post(profiles_url(api)).json(&input)).await?;
+    print(&result, json)?;
+    if !json {
+        eprintln!("{} pkgpod guide {}", t("Next", "다음 단계"), result.format);
+    }
+    Ok(())
+}
+pub async fn configure(
+    api: &Api,
+    name: String,
+    format: Option<String>,
+    browse: Option<bool>,
+    expected: u64,
+    dry: bool,
+    json: bool,
+) -> Result<()> {
+    if format.is_none() && browse.is_none() {
+        return Err(Error::input("Specify --format or --browse true|false"));
+    }
+    let current = profile(api, &name).await?;
+    if current.revision != expected {
+        return Err(Error::conflict("Refresh with pkgpod repo show NAME"));
+    }
+    let format = match format {
+        Some(f) => format_id(&f)?,
+        None => current.format,
+    };
+    save(
+        api,
+        ProfileInput {
+            name,
+            format,
+            browse: browse.unwrap_or(current.browse),
+            expected_revision: Some(expected),
+        },
+        dry,
+        json,
+    )
+    .await
+}
+pub async fn published(
+    api: &Api,
+    name: String,
+    directory: String,
+    after: Option<String>,
+    generation: Option<String>,
+    json: bool,
+) -> Result<()> {
+    repo_name(&name)?;
+    let q = m::PublishedQuery {
+        name,
+        directory: directory.trim_end_matches('/').into(),
+        after: after.unwrap_or_default(),
+        generation,
+    };
+    let page: m::PublishedPage = read(
+        api.client
+            .post(api.root.join("published-directory").unwrap())
+            .json(&q),
+    )
+    .await?;
+    if json {
+        return print_json(&page);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{}",
+        t("PATH\tBYTES\tSHA-256", "경로\t바이트\tSHA-256")
+    )?;
+    for item in &page.items {
+        if item.path.ends_with('/') {
+            writeln!(out, "{}", item.path)?;
+        } else {
+            writeln!(out, "{}\t{}\t{}", item.path, item.size, item.sha256)?;
+        }
+    }
+    if page.more
+        && let Some(last) = page.items.last()
+    {
+        eprintln!("--generation {} --after {:?}", page.generation, last.path);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Settings {
+    /// Match names or environment variables. Use --changed for pending changes.
+    #[command(visible_alias = "search")]
+    List {
+        query: Option<String>,
+        #[arg(long)]
+        changed: bool,
+    },
+    /// Show an exact key, its source and when it applies.
+    #[command(visible_alias = "explain", visible_alias = "show")]
+    Get { name: String },
+    /// Show changes pending restart.
+    Diff,
+}
+
+pub async fn settings(api: &Api, action: Settings, json: bool) -> Result<()> {
+    let mut report: StartupReport = read(api.client.get(api.root.join("startup").unwrap())).await?;
+    let (term, exact, changed) = match action {
+        Settings::List { query, changed } => (query.unwrap_or_default(), false, changed),
+        Settings::Get { name } => (name, true, false),
+        Settings::Diff => (String::new(), false, true),
+    };
+    let term = term.to_lowercase();
+    report.settings.retain(|r| {
+        (!changed || r.changed)
+            && [&r.name, &r.environment].iter().any(|key| {
+                if exact {
+                    key.eq_ignore_ascii_case(&term)
+                } else {
+                    key.to_lowercase().contains(&term)
+                }
+            })
+    });
+    if exact && report.settings.is_empty() {
+        return Err(Error::input(t(
+            "Unknown setting. Try pkgpod settings list.",
+            "알 수 없는 설정입니다. pkgpod settings list 로 확인하세요.",
+        )));
+    }
+    print(&report, json)?;
+    if !json {
+        if let Some(error) = report.error {
+            eprintln!("{error}");
+        }
+        if exact {
+            let row = &report.settings[0];
+            eprintln!(
+                "{} · {} · {:?}",
+                row.environment, row.format, row.overridden
+            );
+        }
+        eprintln!(
+            "{}",
+            t(
+                "Read only. Edit the host configuration or service, then run pkgpod config check --host before restarting.",
+                "읽기 전용입니다. 호스트에서 설정이나 서비스를 수정하고 재시작 전에 pkgpod config check --host 로 확인하세요."
+            )
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Package {
+    /// List or search original package files by path or digest.
+    #[command(visible_alias = "search")]
+    List {
+        name: String,
+        query: Option<String>,
+        #[arg(long)]
+        version: Option<u64>,
+        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+        #[arg(long, requires = "version")]
+        after: Option<String>,
+    },
+    /// Publish one package file. APT defaults to pool/main/. Other layouts may require --path.
+    Upload {
+        name: String,
+        local: PathBuf,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
+        #[command(flatten)]
+        commit: Commit,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+pub async fn package(api: &Api, action: Package, json: bool) -> Result<()> {
+    match action {
+        Package::List {
+            name,
+            query,
+            version,
+            limit,
+            after,
+        } => {
+            let mut req = api
+                .client
+                .get(api.repo(&name, "files")?)
+                .query(&[("limit", limit)]);
+            if let Some(q) = query {
+                req = req.query(&[("q", q)]);
+            }
+            if let Some(v) = version {
+                req = req.query(&[("version", v)]);
+            }
+            if let Some(path) = after {
+                req = req.query(&[("after", path)]);
+            }
+            let page: m::Snapshot = read(req).await?;
+            print(&page, json)
+        }
+        Package::Upload {
+            name,
+            local,
+            path,
+            format,
+            commit,
+            dry_run,
+        } => {
+            repo_name(&name)?;
+            crate::request_id(&commit.request_id)?;
+            let filename = local
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::input("Expected a UTF-8 filename"))?;
+            let id = format.as_deref().map(format_id).transpose()?;
+            if id.as_deref() == Some("oci") {
+                return Err(Error::input(
+                    "Use docker push or ORAS. Run pkgpod guide oci.",
+                ));
+            }
+            let path = match (path, id.as_deref()) {
+                (Some(p), _) => p,
+                (None, Some("maven" | "conan" | "terraform" | "swift")) => {
+                    return Err(Error::input("Specify --path. See pkgpod guide FORMAT."));
+                }
+                (None, Some("deb")) => format!("pool/main/{filename}"),
+                (None, None) if filename.ends_with(".deb") || filename.ends_with(".dsc") => {
+                    format!("pool/main/{filename}")
+                }
+                _ => filename.to_owned(),
+            };
+            file_path(&path)?;
+            if dry_run {
+                let meta = tokio::fs::metadata(&local).await?;
+                if !meta.is_file() {
+                    return Err(Error::input("Expected a regular file"));
+                }
+                return print_json(
+                    &serde_json::json!({"name":name,"path":path,"bytes":meta.len(),"expected_version":commit.expected_version,"request_id":commit.request_id}),
+                );
+            }
+            let version = transfer::publish(
+                api,
+                &name,
+                None,
+                commit,
+                vec![Upload { path, local }],
+                vec![],
+                transfer::PublishOptions {
+                    collect_dsc: true,
+                    attributes: None,
+                },
+            )
+            .await?;
+            print(&version, json)?;
+            if !json {
+                eprintln!(
+                    "{}",
+                    t(
+                        "Version saved. Public distribution is unchanged. See pkgpod distribution preview --help.",
+                        "새 버전을 저장했습니다. 공개 배포는 유지됩니다. pkgpod distribution preview --help 로 확인하세요."
+                    )
+                );
+            }
+            Ok(())
+        }
+    }
+}

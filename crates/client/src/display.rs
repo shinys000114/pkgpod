@@ -53,7 +53,15 @@ impl<T: Row> DisplayRows for T {
     }
 }
 
-fn localized(en: &'static str, ko: &'static str) -> &'static str {
+static LANGUAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub fn set_language(lang: &str) {
+    let _ = LANGUAGE.set(lang == "ko");
+}
+
+pub(crate) fn localized(en: &'static str, ko: &'static str) -> &'static str {
+    if let Some(korean) = LANGUAGE.get() {
+        return if *korean { ko } else { en };
+    }
     let lang = ["PKGPOD_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())

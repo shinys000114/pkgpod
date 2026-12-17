@@ -20,6 +20,8 @@ pub mod mcp;
 mod merge;
 mod offline;
 mod projects;
+mod workflows;
+pub use display::set_language;
 mod queue;
 mod refs;
 mod releases;
@@ -81,6 +83,9 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     if let Command::Audit(audit::Command::Verify { file: Some(file) }) = &command {
         return audit::offline(file, json);
     }
+    if let Command::Guide { topic } = &command {
+        return workflows::guide(topic.as_deref(), json);
+    }
     let api = match &command {
         Command::Source(source::SourceCommand::Create(_) | source::SourceCommand::Sync { .. }) => {
             Api::for_source_sync(server)?
@@ -90,6 +95,9 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     let client = &api.client;
     match command {
         Command::Directory(action) => directory::run(&api, action, json).await,
+        Command::Guide { .. } => unreachable!("offline guide"),
+        Command::Settings(action) => workflows::settings(&api, action, json).await,
+        Command::Package(action) => workflows::package(&api, action, json).await,
         Command::Startup => {
             let url = api.root.join("startup").expect("constant relative URL");
             let report: model::StartupReport = read(client.get(url)).await?;

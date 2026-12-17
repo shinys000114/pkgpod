@@ -86,6 +86,39 @@ class Files(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_guided_repository(self):
+        formats = self.cli("guide", "formats")
+        self.assertEqual(len(formats), 23)
+        self.assertIn("pool/main/", self.cli("--lang", "ko", "guide", "apt")["guide"])
+        name = "example"
+        create = ["repo", "create", name, "--format", "apt"]
+        self.assertEqual(self.cli(*create, "--dry-run")["format"], "deb")
+        self.assertEqual(self.cli("repo", "list"), [])
+        self.assertEqual(self.cli(*create)["revision"], 1)
+        self.cli(*create, status=3)
+        self.cli("repo", "create", "bad", "--format", "unknown", status=2)
+        local = self.root / "sample.deb"
+        local.write_bytes(b"sample")
+        upload = ["package", "upload", name, local, "--expected-version", "0", "--request-id", "test"]
+        self.assertEqual(self.cli(*upload, "--dry-run")["path"], "pool/main/sample.deb")
+        self.assertEqual(self.cli(*upload)["version"], 1)
+        self.assertEqual(self.cli(*upload)["version"], 1)
+        self.assertEqual(self.cli("package", "search", name, "sample")["files"][0]["path"], "pool/main/sample.deb")
+        self.assertEqual(self.cli("package", "list", name, "other")["files"], [])
+        conf = ["repo", "configure", name, "--format", "files", "--browse", "true", "--expected-revision", "1"]
+        self.assertEqual(self.cli(*conf)["revision"], 2)
+        self.cli(*conf, status=3)
+        self.cli("distribution", "publish", name, "--version", "1", "--format", "files",
+                 "--host", urlsplit(self.url).netloc, "--prefix", "archive", "--public")
+        self.stop(self.process)
+        self.start(self.port)
+        self.assertEqual(self.cli("repo", "show", name)["published"], "files")
+        self.assertEqual(self.cli("distribution", "files", name)["items"][0]["path"], "pool/")
+        self.assertIn(b"sample", self.request("GET", "/archive/pool/main", headers={"Accept": "text/html"})[2])
+        self.assertEqual(self.cli("settings", "diff")["settings"], [])
+        entry = self.cli("settings", "list")["settings"][0]
+        self.assertEqual(self.cli("settings", "get", entry["environment"])["settings"], [entry])
+
     def upload(self, data):
         status, _, raw = self.request(
             "PUT", "/api/v1/blobs", data, {"Content-Type": "application/octet-stream"},
