@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+'use strict';
+
+const opsTabs = {overview:tr(" Overview"),storage:tr("Storage"),sync:tr("Sync"),queue:tr("Job queue"),deliveries:tr("Webhooks"),startup:tr("Startup settings"),audit:tr("Audit log"),alerts:tr("Alerts")};
+const opsUrl = tab => accountUrl('operations')+(tab === 'overview' ? '' : '/'+tab);
+const opsStat = (name,value) => div('row wrap spread',small(name),el('strong',{},value));
+const opsState = online => online ? badge(tr("Connected"),'edit') : badge(tr("Unknown"),'delete');
+const opsHeading = (name,extra) => div('row wrap spread',el('h3',{},name),extra);
+function cacheRate(cache) {
+  if (!cache) return tr("Not configured");
+  const reads = cache.hits+cache.misses;
+  return reads ? (100*cache.hits/reads).toFixed(1)+'%' : tr("No samples");
+}
+
+function opsStorage({volumes,cache}) {
+  const disks = volumes.map((v,i) => div('card',
+    opsHeading(tr("Volume ")+i,v.online ? opsState(true) : badge(v.attached ? tr("Unavailable") : tr("Connection unknown"),'delete')),
+    small((i ? tr("Additional storage") : tr("Primary storage and upload staging"))+tr(" · File system ")+v.filesystem_index),
+    v.reserve_blocked && badge(tr("Free space below minimum at last check"),'delete'),
+    v.online ? [
+      opsStat(tr("Write capacity"),bytes(v.usable_bytes)),
+      v.total_bytes > 0 && el('meter',{'aria-label':tr("Writable share of total capacity"),min:0,
+        max:v.total_bytes,value:v.usable_bytes}),
+      opsStat(tr("Total capacity"),bytes(v.total_bytes)),
+      opsStat(tr("Available"),bytes(v.available_bytes)),
+      opsStat(tr("Minimum free space"),bytes(v.reserve_bytes)),
+      opsStat(tr("Reserved for writes"),v.reserve_bytes ? bytes(v.in_flight_bytes) : tr("Tracking off"))
+    ] : small(v.attached ? tr("Device connected. Capacity unavailable.") : tr("Connection and capacity unknown. Check the server mount."))));
+  return div('stack',
+    el('h2',{},tr("Primary storage volumes")),
+    small(tr("Volumes with the same file system ID share space. Write capacity subtracts minimum free space and reservations from available space.")),
+    div('cards',disks),
+    opsMovement(volumes),
+    div('card',opsHeading(tr("SSD read cache"),cache ? opsState(cache.online) : badge(tr("Not configured"))),
+      small(tr("Temporary copies managed separately. Originals remain readable without the cache.")),
+      cache && div('cards',opsStat(tr("Capacity limit"),bytes(cache.limit_bytes)),
+        opsStat(tr("Hit rate"),cacheRate(cache)),opsStat(tr("Hits"),cache.hits),opsStat(tr("Misses"),cache.misses),
+        opsStat(tr("Cache error fallbacks"),cache.fallbacks)),
+      cache && small(tr("Counts initial lookups of eligible objects since startup. Fallbacks may also count as misses."))));
+}
+
+function opsMovement(volumes) {
+  const title = opsHeading(tr("Preview move or copy"),badge(tr("Read only")));
+  if (volumes.length < 2) return div('card',title,
+    small(tr("Requires at least two storage volumes. Excludes SSD read cache.")));
+  const choices = volumes.map((v,i) => [String(i),tr("Volume ")+i+tr(" · File system ")+v.filesystem_index]);
+  const mode = select(tr("Operation"),[['replicate',tr("Copy")],['move',tr("Move")]]);
+  const from = select(tr("Source volume"),choices);
+  const to = select(tr("Destination volume"),choices);
+  to.value = '1';
+  const hash = el('input',{placeholder:tr("Leave blank for entire source volume"),maxlength:64,spellcheck:'false'});
+  const result = el('div',{class:'stack','aria-live':'polite'});
+  const submit = el('button',{type:'submit'},tr("Estimate"));
+  const form = el('form',{class:'stack'},div('cards',field(tr("Operation"),mode),
+    field(tr("Source volume"),from),field(tr("Destination volume"),to)),field(tr("Single SHA-256 (optional)"),hash),submit);
+  form.oninput = () => result.replaceChildren();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const params = {mode:mode.value,from:from.value,to:to.value};
+    const digest = hash.value.trim().toLowerCase();
+    if (from.value === to.value) {
+      result.textContent = tr("Choose a different destination volume.");
+      return;
+    }
+    if (digest && !/^[0-9a-f]{64}$/.test(digest)) {
+      result.textContent = tr("Use 64 hexadecimal digits for SHA-256.");
+      return;
+    }
+    if (digest) params.sha256 = digest;
+    const controls = [mode,from,to,hash,submit];
+    controls.forEach(control => { control.disabled = true; });
+    result.textContent = tr("Checking file sizes and copy locations.");
+    try {
+      const data = await api('/diagnostics/placement'+query(params));
+      result.replaceChildren(opsMovementResult(data,volumes.length));
+    } catch (err) {
+      result.textContent = err.code === 'placement_busy' ? tr("Another preview is running. Try again shortly.") :
+        err.code === 'placement_unavailable' ? tr("Check connections, copy sizes and drain policy.") :
+        err.status === 400 ? tr("Check volume IDs and object counts. For large plans specify one SHA-256 or use the local CLI.") :
+        explain(err);
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  };
+  return div('card stack',title,
+    small(tr("Counts objects once per digest on the source volume. May include temporary uploads. Excludes SSD cache.")),
+    small(tr("Inspects up to 10,000 objects and 50,000 locations. No data movement or space reservation.")),
+    form,result);
+}
+
+function opsMovementResult(data,count) {
+  const p = data.selection;
+  const move = p.mode === 'move';
+  const planned = data.objects + data.already_present;
+  const roots = Array.from({length:count-1},(_,i) => ' --volume "$volume'+(i+1)+'"').join('');
+  const command = 'pkgpod storage '+p.mode+' --data-dir "$data"'+roots+
+    ' --from '+p.from+' --to '+p.to+(p.sha256 ? ' --sha256 '+p.sha256 : ' --all')+
+    ' --reserve-bytes '+p.reserve_bytes+' --plan';
+  return div('stack',
+    opsHeading(tr("Volume ")+p.from+tr(" → Volume ")+p.to+' · '+(move ? tr("Move") : tr("Copy"))),
+    div('cards',opsStat(tr("Objects to transfer"),data.objects+localized("","개")),opsStat(tr("Estimated transfer"),bytes(data.bytes)),
+      opsStat(tr("Already at destination"),data.already_present+localized("","개")),opsStat(tr("Missing at source"),data.source_missing+localized("","개")),
+      opsStat(tr("Destination write capacity"),bytes(data.usable_bytes)),opsStat(tr("Minimum free space"),bytes(p.reserve_bytes)),
+      opsStat(tr("Estimated shortfall"),bytes(data.shortfall_bytes)),
+      opsStat(tr("Minimum copies per object after transfer"),planned ? data.minimum_roots_after+localized("","개") : tr("No targets")),
+      opsStat(tr("Minimum file systems retaining copies"),planned ? data.minimum_filesystems_after+localized("","개") : tr("No targets")),
+      opsStat(tr("Copy policy at risk"),data.below_policy+localized("","개"))),
+    small(tr("Distinct file systems required per object ")+data.required_copies+tr(". Existing copies at both ends are kept.")),
+    data.same_filesystem && badge(tr("These volumes share space. Extra copies provide no independent failure protection."),'delete'),
+    data.source_missing > 0 && badge(tr("Check the source and SHA-256."),'delete'),
+    data.shortfall_bytes > 0 && badge(tr("Destination needs more space."),'delete'),
+    data.below_policy > 0 && badge(tr("Choose another file system and review copy policy."),'delete'),
+    small(move ? tr("A move verifies each copy before removing its source. It leaves the volume connected and does not drain it.") :
+      tr("Copying preserves originals on the source.")),
+    small(tr("Concurrent writes, allocation units and digest checks affect estimates. Shortfall excludes space reclaimed during moves.")),
+    opsHeading(tr("Review verification plan on server"),copy(tr("Copy storage plan command"),command)),
+    small(tr("Set data to the server data path and volume1 onward to additional volumes in absolute path order. Keep all sources connected for CLI verification and separate approval.")),
+    mono(command));
+}
+
+function opsScheduler(s) {
+  if (!s) return null;
+  const cap = n => n ? n / 1048576 + tr(" MiB/s") : tr("No automatic limit");
+  return div('card',opsHeading(tr("Sync throttling"),
+      s.constrained ? badge(tr("New job limit"),'delete') : badge(s.limit < 32 ? tr("Adjusting jobs") : tr("Normal"))),
+    small(tr("Peak latency and average transfer rates sampled every five seconds. External workers decide independently.")),
+    div('cards',opsStat(tr("Active requests"),s.requests),opsStat(tr("Transfers in progress"),s.transfers),
+      opsStat(tr("Transfer rate"),bytes(s.bytes_per_second)+tr("/s")),opsStat(tr("Response headers"),s.header_ms+' ms'),
+      opsStat(tr("Storage operations"),s.storage_ms+' ms'),opsStat(tr("DB write wait"),s.writer_wait_ms+' ms'),
+      opsStat(tr("Runnable jobs"),s.runnable),opsStat(tr("Longest wait"),s.oldest_seconds+tr(" s")),
+      opsStat(tr("Automatic mirror cap"),cap(s.mirror_bps)),opsStat(tr("Automatic proxy cap"),cap(s.proxy_bps)),
+      opsStat(tr(" Runs per pass"),s.limit),opsStat(tr("Consecutive overload samples"),s.busy_samples)));
+}
+
+function opsBandwidth(rules) {
+  const kinds = {all:tr("All transfers"),download:tr("Downloads"),upload:tr("Uploads"),proxy:tr("Proxy inbound"),mirror:tr("Sync inbound")};
+  if (!rules?.length) return small(tr("No custom bandwidth rules."));
+  const cards = rules.map(r => {
+    const scope = [kinds[r.kind],r.repo && tr("Repository ")+r.repo,r.user && tr("Account ")+r.user,
+      r.team && tr("Teams ")+r.team].filter(Boolean).join(' · ');
+    const days = r.days.length ? r.days.map(d=>localized(["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][d-1],"월화수목금토일"[d-1])).join('·') : tr("Daily");
+    const offset = (r.offset_minutes < 0 ? '−' : '+')+
+      Math.floor(Math.abs(r.offset_minutes)/60)+':'+String(Math.abs(r.offset_minutes)%60).padStart(2,'0');
+    const range = r.start ? r.start+'–'+r.end : tr("All day");
+    return div('card',opsHeading(r.name,badge(r.active ? localized("Active","적용 중") : tr(" Outside window"),r.active ? 'edit' : '')),
+      small(scope),small(days+' '+range+' · UTC'+offset),
+      opsStat(tr("Shared limit"),bytes(r.bytes_per_second)+tr("/s")),
+      opsStat(tr("Bytes processed"),bytes(r.bytes)),opsStat(tr("Total throttling delay"),r.wait_ms.toLocaleString()+' ms'));
+  });
+  return div('stack',el('h3',{},tr("Bandwidth")),
+    small(tr("Matching transfers share the limit. All overlapping rules apply. Delay accrues to the limiting rule. Totals start at server startup and exclude external workers.")),
+    div('cards',cards));
+}
+
+function opsDeliveries(c) {
+  return div('card',opsHeading(tr("Webhook deliveries"),badge(c.webhook_configured ? tr("Subscribed") : tr("No subscriptions"))),
+    opsStat(tr("Queued"),c.webhook_pending),opsStat(tr("Held for review"),c.webhook_paused),
+    opsStat(tr("Completed"),c.webhook_delivered),opsStat(tr("Final failure"),c.webhook_failed),
+    opsStat(tr("Final response unknown"),c.webhook_unconfirmed),opsStat(tr("Recent attempt errors"),c.webhook_errors),
+    small(tr("Unconfirmed deliveries may have reached the recipient. Recent errors may also appear as pending or failed.")));
+}
+
+const deliveryStates = {pending:tr("Pending"),sending:tr(" Sending"),delivered:tr("Completed"),failed:tr("Failed"),paused:tr("On hold")};
+const deliveryKinds = {'alert.changed':tr("Alert changed"),'repository.version':tr("Version committed"),'job.completed':tr("Job completed"),
+  'operation.completed':tr("Operations plan applied"),'channel.changed':tr("Channel changed"),
+  'label.changed':tr("Label changed"),'reference.changed':tr("Reference changed")};
+
+async function showDelivery(id) {
+  try {
+    const url = '/webhooks/'+encodeURIComponent(id);
+    const {delivery:d,history,payload} = await api(url);
+    const details = [
+      div('row wrap',mono(id),copy(tr("Copy delivery ID"),id),badge(deliveryStates[d.state])),
+      small(tr("Created ")+when(d.created_at)+(d.next_attempt && d.state === 'pending' ?
+        tr(" · Next attempt ")+when(d.next_attempt) : d.delivered_at ? tr(" · Completed ")+when(d.delivered_at) : '')),
+      el('details',{},el('summary',{},tr("Payload")),el('pre',{},payload)),
+      ...history.map(a => opsStat(a.attempt+tr(" attempts · ")+when(a.started_at),
+        a.status ? 'HTTP '+a.status : a.finished_at ? tr("No response") : tr("Outcome unknown")))
+    ];
+    if (d.state !== 'failed') return modal(tr("Webhook delivery details"),div('stack',details));
+    editor(tr("Failed webhook delivery"),[...details,
+      small(tr("The recipient may have processed this delivery. Resend with the same ID and payload."))],
+      tr("Resend"),()=>api(url+'/retry',{expected_attempt:d.attempts}),()=>{
+        dialog.close();
+        notice(tr("Resend scheduled."));
+        navigate();
+      });
+  } catch (err) { notice(explain(err)); }
+}
+
+async function deliveryList() {
+  const list = div('panel');
+  const more = btn(tr("Next events"),async () => {
+    more.disabled = true;
+    try { await load(); }
+    catch (err) { notice(explain(err)); }
+    finally { more.disabled = false; }
+  });
+  let after = 0;
+  async function load() {
+    const events = await api('/webhooks?limit=21&after='+after);
+    for (const event of events.slice(0,20)) {
+      list.append(div('row wrap spread account-row',div('flex',
+        div('row wrap',mono('#'+event.seq),deliveryKinds[event.event] || event.event,
+          badge(deliveryStates[event.state], event.state === 'failed' ? 'delete' : '')),
+        small(when(event.created_at)+tr(" · Attempts ")+event.attempts+localized("","회")),div('',mono(event.delivery_id))),
+        btn(tr("Delivery details"),()=>showDelivery(event.delivery_id))));
+      after = event.seq;
+    }
+    more.hidden = events.length <= 20;
+    if (!after) list.append(div('account-row',tr("No events recorded.")));
+  }
+  await load();
+  return div('stack',el('h2',{},tr("Event history")),small(tr("Listed in recorded order. Refresh to update delivery results.")),list,more);
+}
+
+function opsSource(s,now) {
+  const {name,interval,mode} = s.input;
+  const overdue = interval && now >= s.checked_at+interval;
+  return div('row wrap spread account-row',div('flex',
+    div('row wrap',link(name,syncRoute(name)),badge(sourceModes[mode]),mono('v'+s.version),sourceState(s)),
+    small(tr("Last checked ")+when(s.checked_at)+' · '+sourceInterval(interval))),
+    overdue ? badge(tr("Overdue ")+(now-s.checked_at-interval)+tr(" s"),'delete') : null,
+    link(tr("Sync details"),syncRoute(name),'btn'),btn(localized("Queued","큐에 등록"),()=>queueEditor([s])));
+}
+
+const queueUrl = id => opsUrl('queue')+'/'+id;
+const queueStates = {waiting:tr("Pending approval"),queued:tr("Waiting to run"),running:localized("Running","실행 중"),succeeded:tr("Completed"),
+  failed:tr("Failed"),cancelled:tr("Canceled"),rejected:localized("Rejected","반려됨"),skipped:tr(" Skipped"),interrupted:tr("Interrupted")};
+const queueConditions = {success:tr("On success"),failure:tr("On failure or rejection"),finished:tr("On completion")};
+const queuePin = tr("A local version change prevents execution. The upstream is read at runtime.");
+const queueState = state => badge(queueStates[state] || state,
+  ['failed','rejected','skipped','interrupted'].includes(state) ? 'delete' : state === 'succeeded' ? 'edit' : '');
+
+function queueReason(job) {
+  if (job.state === 'waiting') return tr("Another administrator must review.");
+  if (job.state === 'skipped') return tr("A prerequisite was not met.");
+  if (job.state === 'cancelled') return tr("Canceled before execution. No automatic restart.");
+  if (job.reason === 'outside schedule window') return tr("Waiting for the scheduled window.");
+  if (job.reason === 'worker interrupted') return tr("Previous attempt interrupted. Waiting for worker restart.");
+  const waiting = /^waiting for job (\d+)$/.exec(job.reason);
+  if (waiting) return tr("Prerequisite #")+waiting[1]+tr(" pending completion.");
+  if (job.reason) return job.reason;
+  return {queued:tr("Waiting for a worker."),running:tr("Cannot cancel during processing."),
+    rejected:tr("Administrator rejected the request."),succeeded:tr("Sync committed.")}[job.state];
+}
+
+function queueEditor(sources,parent) {
+  const repo = select(tr("Sync source"),sources.map(s=>[s.input.name,s.input.name+' · v'+s.version]));
+  const source = () => sources[repo.selectedIndex];
+  const pin = div('box');
+  repo.onchange = () => pin.replaceChildren(opsHeading(tr("Pin base version"),mono(repo.value+' · v'+source().version)),
+    small(source().input.url),small(queuePin));
+  repo.onchange();
+  const priority = select(tr("Priority"),[0,1,2,3,4].map(p=>[p,'P'+p+[tr(" · Highest"),'',tr(" · Default"),'',tr(" · Lowest")][p]]));
+  priority.value = '2';
+  const approval = el('input',{type:'checkbox'});
+  const edges = new Map();
+  const parents = div('stack');
+  const pending = el('input',{type:'number',min:1,step:1,placeholder:tr("Job ID")});
+  const error = alertBox();
+  function connect(job) {
+    if (edges.has(job.id)) throw new Error(tr("Job already listed."));
+    if (edges.size >= 32) throw new Error(tr("Up to 32 prerequisites."));
+    const condition = select(tr("Job #")+job.id+tr(" Run condition"),Object.entries(queueConditions));
+    edges.set(job.id,condition);
+    const node = div('row wrap spread',div('',mono('#'+job.id+' · '+job.input.repo),queueState(job.state),
+      job.result_version !== null && small(tr("Committed v")+job.result_version)),condition,
+      btn(tr("Unlink"),()=>{edges.delete(job.id);node.remove();}));
+    parents.append(node);
+  }
+  if (parent) connect(parent);
+  const attach = btn(tr("Add prerequisite"),async ()=>{
+    error.textContent = '';
+    const id = pending.valueAsNumber;
+    if (!Number.isSafeInteger(id) || id < 1) {
+      error.textContent = tr("Enter an existing job number.");
+      return pending.focus();
+    }
+    busy(true);
+    try {
+      connect(await api('/queue/'+id));
+      pending.value = '';
+    } catch (err) { error.textContent = explain(err); }
+    finally { busy(false); }
+  });
+  const request = crypto.randomUUID();
+  editor(tr("Queue sync job"),[field(tr("Sync source"),repo),pin,field(tr("Priority"),priority),
+    small(tr("Lower numbers run first. Priority increases every five minutes of waiting.")),
+    check(tr("Require approval from another admin"),approval),el('h3',{},tr("Prerequisites")),
+    small(tr("All conditions must hold. Completion includes canceled and skipped jobs.")),
+    div('row wrap',field(tr("Prerequisite job number"),pending),attach),error,parents,
+    small(tr("Request ID · ")+request),small(tr("If no response arrives, submit the same input here to retrieve the same job."))],tr("Add to sync queue"),()=>{
+      if (pending.value) throw new Error(tr("Add the prerequisite or clear its number."));
+      return api('/queue',{repo:repo.value,version:source().version,request_id:request,
+        priority:Number(priority.value),approval_required:approval.checked,
+        after:Array.from(edges,([id,condition])=>({id,on:condition.value}))});
+    },job=>{
+      dialog.close();
+      location.hash = queueUrl(job.id);
+    });
+}
+
+function queueDecision(job,action) {
+  const [label,description] = {
+    approve:[tr("Approve execution"),tr("The worker syncs once prerequisites are met. ")+queuePin],
+    reject:[tr("Reject job"),tr("Job will stop. Jobs waiting for failure, rejection or completion may proceed.")],
+    cancel:[tr("Cancel job"),tr("No automatic restart. Jobs waiting for completion may proceed.")]
+  }[action];
+  editor(label,[mono('#'+job.id+' · '+job.input.repo+tr(" · Base v")+job.input.version),
+    small(tr("Requester · ")+(job.owner || tr("System"))),small(description)],label+tr(" Committed"),
+    ()=>api('/queue/'+job.id+'/decision',{action}),()=>{
+      dialog.close();
+      notice(label+tr(" Processing complete."));
+      navigate();
+    });
+}
+
+function queueDetail(session,job,sources) {
+  const {input,id,state} = job;
+  const current = sources.find(s=>s.input.name === input.repo);
+  const actions = div('row wrap');
+  if (state === 'waiting') {
+    if (!session.dev && job.owner === session.name) actions.append(small(tr("Requesters cannot approve or reject their own jobs.")));
+    else {
+      if (current?.version === input.version) actions.append(btn(tr("Approve execution"),()=>queueDecision(job,'approve'),'primary'));
+      else actions.append(small(tr("Base version changed. Queue a new job.")));
+      actions.append(btn(tr("Reject job"),()=>queueDecision(job,'reject'),'danger'));
+    }
+  }
+  if (['queued','waiting'].includes(state)) actions.append(btn(tr("Cancel job"),()=>queueDecision(job,'cancel'),'danger'));
+  if (sources.length) actions.append(btn(tr("Add follow-up job"),()=>queueEditor(sources,job)));
+  const conditions = new Map(input.after.map(edge=>[edge.id,queueConditions[edge.on]]));
+  return div('stack',opsHeading(tr("Sync job #")+id,link(tr("Queue"),opsUrl('queue'))),
+    div('card',div('row wrap',link(input.repo,syncRoute(input.repo)),queueState(state),badge('P'+input.priority)),
+      div('row wrap',link(tr("Base v")+input.version,snapshotUrl(input.repo,input.version)),
+        current && small(tr("Current v")+current.version),job.result_version !== null &&
+        link(tr("Result v")+job.result_version,snapshotUrl(input.repo,job.result_version))),
+      current && small(current.input.url),small(queuePin),small(queueReason(job)),actions,
+      opsStat(tr("Requested by"),job.owner || (input.request_id && !input.request_id.startsWith('!timer:') ? tr(" Development mode") : tr("Scheduled"))),
+      opsStat(tr("Reviewer"),job.reviewer || (input.approval_required ? tr("No record") : tr("No approval needed"))),
+      opsStat(tr("Created"),when(job.queued_at)),job.ended_at && opsStat(tr("Finished"),when(job.ended_at)),
+      input.request_id && div('row wrap',small(tr("Request ID")),mono(input.request_id),copy(tr("Copy request ID"),input.request_id))),
+    el('h3',{},tr("Prerequisites · ")+job.parents.length+localized("","건")),
+    job.parents.length ? div('panel',job.parents.map(p=>div('row wrap account-row',
+      link('#'+p.id+' · '+p.repo,queueUrl(p.id)),badge(conditions.get(p.id)),queueState(p.state),
+      p.result_version !== null ? link(tr("Committed v")+p.result_version,snapshotUrl(p.repo,p.result_version)) : small(tr("No committed result"))))) :
+      small(tr("No prerequisites.")),
+    el('h3',{},tr("Run history · ")+job.attempts.length+localized("","회")),
+    job.attempts.length ? div('panel',job.attempts.map(a=>div('row wrap account-row',
+      mono(a.generation+tr(" · #")+a.seq),queueState(a.state),small(when(a.started_at)+(a.ended_at ? ' → '+when(a.ended_at) : ''))))) :
+      small(tr("No runs yet.")),
+    small(tr("Interrupted attempts may restart on the next worker pass. For a final failure, check the cause and submit a new job.")));
+}
+
+async function queueView(session,sources,scheduler) {
+  // Keep the cursor in the fragment so refresh and Back preserve the page.
+  const [key,start,count] = location.hash.split('/').slice(4);
+  if (key && key !== 'after') {
+    if (!/^[1-9]\d*$/.test(key) || !Number.isSafeInteger(Number(key))) throw new Error(tr("Check job number."));
+    return queueDetail(session,await api('/queue/'+key),sources);
+  }
+  const after = Number(start || 0);
+  const limit = Number(count || 20);
+  if (!Number.isSafeInteger(after) || after < 0 || ![5,20,50].includes(limit)) throw new Error(tr("Check range."));
+  const jobs = await api('/queue'+query({after,limit:limit+1}));
+  const list = div('panel',jobs.slice(0,limit).map(job=>div('row spread wrap account-row',
+    div('flex',div('row wrap',link('#'+job.id+' · '+job.input.repo,queueUrl(job.id)),queueState(job.state),
+      badge('P'+job.input.priority)),small(tr("Base v")+job.input.version+
+        (job.result_version === null ? '' : tr(" → Result v")+job.result_version)+' · '+when(job.queued_at)),
+      small(queueReason(job))),link(tr("Details"),queueUrl(job.id),'btn'))));
+  if (!jobs.length) list.append(div('account-row',tr("No jobs to display.")));
+  const cursor = el('input',{type:'number',min:0,step:1,value:after,required:true});
+  const size = select(tr("Page size"),[5,20,50].map(n=>[n,n+localized("","건")]));
+  size.value = String(limit);
+  function show(id) {
+    if (!Number.isSafeInteger(id) || id < 0) return notice(tr("Check job number."));
+    const url = opsUrl('queue')+'/after/'+id+'/'+size.value;
+    if (location.hash === url) navigate();
+    else location.hash = url;
+  }
+  const form = el('form',{class:'row wrap'},field(tr("After job number"),cursor),field(tr("Page size"),size),el('button',{},tr("Look up")));
+  form.onsubmit = event=>{ event.preventDefault(); show(cursor.valueAsNumber); };
+  const more = div('row wrap',after > 0 && btn(tr("First page"),()=>show(0)),
+    jobs.length > limit && btn(tr("Next jobs"),()=>show(jobs[limit-1].id)));
+  return div('stack',opsHeading(tr("Sync queue"),sources.length ?
+    btn(tr("Queue sync job"),()=>queueEditor(sources),'primary') : link(tr("Upstream connection"),sourcesUrl+'/new')),
+    small(tr("Ordered by job number. Start times depend on prerequisites, scheduling and available workers.")),
+    form,list,more,opsScheduler(scheduler));
+}
+
+function opsOverview(session,{volumes,cache,catalog:c,observed_at,scheduler},sources) {
+  const alerts = [];
+  function alert(msg,tab) {
+    alerts.push(div('row wrap spread account-row',msg,link(opsTabs[tab]+tr(" Details"),opsUrl(tab))));
+  }
+  volumes.forEach((v,i) => {
+    if (!v.online) alert(tr("Volume ")+i+(v.attached ? tr(" · Capacity unknown") : tr(" · Status unknown")),'storage');
+    else if (v.reserve_blocked || !v.usable_bytes) alert(tr("Volume ")+i+tr(" · No write capacity"),'storage');
+  });
+  if (cache && !cache.online) alert(tr("Cache unavailable · Reading originals"),'storage');
+  for (const source of sources) {
+    if (source.last_error) alerts.push(opsSource(source,observed_at));
+  }
+  if (c.due_sources) alert(tr("Sync overdue ")+c.due_sources+localized("","건"),'sync');
+  if (c.webhook_failed || c.webhook_paused || c.webhook_unconfirmed)
+    alert(tr("Webhook failures ")+c.webhook_failed+tr(" · Held ")+c.webhook_paused+tr(" · Unconfirmed ")+c.webhook_unconfirmed,'deliveries');
+
+  const widgets = {
+    storage: [opsTabs.storage,opsStat(tr("Connected source volumes"),volumes.filter(v=>v.attached).length+' / '+volumes.length),
+      opsStat(tr("Cache hit rate"),cacheRate(cache)),small(tr("Since startup"))],
+    sync: [opsTabs.sync,opsStat(tr("Automatic sync"),c.scheduled_sources+' / '+c.sources),
+      opsStat(tr("Overdue"),c.due_sources),opsStat(tr("Recent failures"),c.source_errors)],
+    queue: [opsTabs.queue,opsStat(tr("Runnable jobs"),scheduler?.runnable ?? tr("Not measured")),
+      opsStat(tr("Longest wait"),scheduler ? scheduler.oldest_seconds+tr(" s") : tr("Not measured")),
+      small(tr("Excludes requests waiting for approval or prerequisites."))],
+    deliveries: [opsTabs.deliveries,opsStat(tr("Queued"),c.webhook_pending),
+      opsStat(tr("Completed"),c.webhook_delivered),opsStat(tr("Final failure"),c.webhook_failed)],
+    catalog: [tr("Catalog"),opsStat(tr("Repository"),c.repositories),opsStat(tr("Version"),c.versions),
+      opsStat(tr("Unique objects"),c.known_objects),opsStat(tr("Logical size"),bytes(c.known_object_bytes)),
+      small(tr("Includes pending proxy downloads and temporary uploads."))]
+  };
+  // Persist layout only. A hidden widget must never hide an alert.
+  const key = 'operations:'+JSON.stringify([session.dev,session.name]);
+  const defaults = Object.keys(widgets);
+  let order = defaults.slice();
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved)) order = [...new Set(saved.filter(id => defaults.includes(id)))];
+  } catch { /* Layout preferences are optional. */ }
+  const controls = el('details',{class:'panel account-row'});
+  const cards = div('cards');
+  function draw() {
+    function update(next) {
+      order = next;
+      try { localStorage.setItem(key,JSON.stringify(order)); }
+      catch { notice(tr("Cannot save preferences in this browser.")); }
+      draw();
+    }
+    controls.replaceChildren(el('summary',{},tr("Widget settings")),...defaults.map(id => {
+      const input = el('input',{type:'checkbox',checked:order.includes(id),
+        change:()=>update(input.checked ? [...order,id] : order.filter(k=>k!==id))});
+      return div('row wrap spread',check(widgets[id][0],input),order.indexOf(id)>0 &&
+        btn(widgets[id][0]+tr(" Move to front"),()=>update([id,...order.filter(k=>k!==id)])));
+    }));
+    cards.replaceChildren(...order.map(id => {
+      const [name,...stats] = widgets[id];
+      return div('card',opsHeading(name,id !== 'catalog' && link(tr("Details"),opsUrl(id))),stats);
+    }));
+  }
+  draw();
+  return div('stack',el('h2',{},tr("Needs attention")),
+    alerts.length ? div('panel',alerts) : small(tr("No warnings for the items checked.")),
+    controls,cards,small(tr("Traffic and backup verification history are unavailable.")));
+}
+
+async function startupView() {
+  const report = await api('/startup');
+  const labels = {cli:tr("Command line"),file:tr("File"),environment:localized("Environment","환경 변수"),default:tr("Default"),unset:tr("Unspecified"),invalid:tr("Error")};
+  const text = value => value === null ? tr("Unspecified") : value === '[file]' ? tr("File reference") : value;
+  return div('stack',opsHeading(tr("Startup settings"),badge(tr("Applies on restart"))),
+    small(tr("Estimates use saved settings with the current command line and environment. Check paths and ports on the host.")),
+    div('card',opsStat(tr("Config file"),report.config),opsStat(tr("Path source"),labels[report.config_source]),
+      opsStat(tr("Admin listener"),report.management),opsStat(tr("Distribution listener"),report.distribution || tr("Same as admin"))),
+    report.error && div('card',badge(tr("Check configuration"),'delete'),report.error),
+    div('cards',report.settings.map(row=>div('card',
+      opsHeading(row.name,badge(labels[row.source])),
+      row.changed && badge(tr("Pending change"),'edit'),
+      opsStat(tr("Saved value"),report.error ? tr("Unknown") : text(row.saved)),
+      opsStat(tr("Running · ")+labels[row.active_source],text(row.active)),
+      opsStat(tr("After restart"),report.error ? tr("Unknown") : text(row.next)),
+      small(tr("Environment variable ")+row.environment),
+      row.overridden.length > 0 && small(tr("Overridden values ")+row.overridden.join(', '))))));
+}
+
+async function operationsView(session,tab) {
+  if (!Object.hasOwn(opsTabs,tab)) tab = 'overview';
+  const [data,sources] = await Promise.all([api('/diagnostics'),
+    ['overview','sync','queue'].includes(tab) ? api('/sources') : []]);
+  const body = {
+    startup:startupView,
+    overview:()=>opsOverview(session,data,sources),
+    audit:publicationAudit,
+    storage:()=>opsStorage(data),
+    queue:()=>queueView(session,sources,data.scheduler),
+    alerts:async ()=>opsAlerts(await api('/alerts')),
+    deliveries:async ()=>div('stack',opsDeliveries(data.catalog),await deliveryList()),
+    sync:()=>div('stack',opsHeading(tr("Sync status"),link(tr("Mirrors and proxies"),sourcesUrl)),
+      opsScheduler(data.scheduler),sources.length ? div('panel',sources.map(s=>opsSource(s,data.observed_at))) : small(tr("No upstreams connected.")),opsBandwidth(data.bandwidth))
+  };
+  return [title(tr("Operations"),btn(localized("Refresh","새로 고침"),()=>navigate(),'','refresh'),
+    when(data.observed_at)+tr(" as of · Auto-refresh off")),
+    el('nav',{class:'row tabs','aria-label':tr("Operations details")},Object.entries(opsTabs).map(([id,name]) =>
+      el('a',{href:opsUrl(id),'aria-current':tab === id ? 'page' : null},name))),await body[tab]()];
+}
+
+async function publicationAudit() {
+  const {report} = await api('/audit?limit=1');
+  const list = div('panel');
+  const status = el('p',{role:'status'});
+  const period = n => n ? n+tr(" days") : tr("Keep forever");
+  const verify = btn(tr("Verify chain"),async () => {
+    verify.disabled = true;
+    status.textContent = tr("Verifying audit records.");
+    try {
+      const {head,anchor} = await api('/audit/verify');
+      status.textContent = tr("Verified · Retained records ")+(head.seq-anchor.seq)+tr(" · Last ID ")+head.seq;
+    } catch (err) { status.textContent = tr("Verification failed · ")+explain(err); }
+    finally { verify.disabled = false; }
+  });
+  const days = el('input',{type:'number',min:0,max:36500,required:true,value:report.keep_days});
+  const preview = btn(tr("Preview retention"),async () => {
+    if (!days.reportValidity()) return;
+    // Keep the trigger focusable while the confirmation is prepared.
+    if (preview.hasAttribute('aria-disabled')) return;
+    preview.setAttribute('aria-disabled','true');
+    try {
+      const plan = await api('/audit/retention/preview',{keep_days:days.valueAsNumber});
+      const count = plan.through.seq-plan.anchor.seq;
+      editor(tr("Change audit retention"),[
+        opsStat(tr("Retention"),period(plan.previous_days)+' → '+period(plan.keep_days)),
+        opsStat(tr("Records to delete now"),count+localized("","건")),
+        count > 0 && small(tr("Deletion range #")+(plan.anchor.seq+1)+' ~ #'+plan.through.seq),
+        small(plan.keep_days ? tr("Expired records are deleted daily. This cannot be undone.") :
+          tr("Deleted records cannot be restored."))
+      ],tr("Apply retention"),()=>api('/audit/retention',plan));
+    } catch (err) { notice(explain(err)); }
+    finally { preview.removeAttribute('aria-disabled'); }
+  });
+  let through = report.head.seq;
+  const more = btn(tr("Older records"),async () => {
+    more.disabled = true;
+    try { await load(); } catch (err) { notice(explain(err)); }
+    finally { more.disabled = false; }
+  });
+  async function load() {
+    const after = Math.max(report.anchor.seq,through-20);
+    const {entries} = await api('/audit'+query({after,through,limit:20}));
+    for (const a of entries.reverse()) {
+      list.append(div('account-row stack',
+        div('row wrap',mono('#'+a.seq),el('strong',{},a.repo),
+          mono('v'+a.previous+' → v'+a.version),small(when(a.created_at))),
+        div('row wrap',tr("Requested by"),a.requester || tr("No record"),tr("· Job"),mono(a.request_id),
+          a.event_id && small(tr("Event #")+a.event_id)),
+        a.plan_id && div('row wrap',tr("Plans"),mono(a.plan_id),tr("· Reviewer"),a.approvers.join(', ') || tr("None")),
+        a.rollback_from != null && small(tr("Rollback target v")+a.rollback_from),
+        el('details',{},el('summary',{},tr("Chain hash")),mono(a.digest))));
+    }
+    through = after;
+    more.hidden = through <= report.anchor.seq;
+  }
+  if (report.head.seq > report.anchor.seq) await load();
+  else {
+    more.hidden = true;
+    list.append(div('account-row',tr("No retained records.")));
+  }
+  const command = 'pkgpod audit export --output audit.jsonl';
+  return div('stack',opsHeading(tr("Publication audit log"),verify),
+    small(tr("Checked daily from startup. Last deleted ID ")+report.anchor.seq+tr(" · Current ")+period(report.keep_days)),
+    status,div('row wrap',field(tr("Retention days (0 keeps forever)"),days),preview),
+    div('row wrap',mono(command),copy(tr("Copy export command"),command)),list,more);
+}
+
+function opsAlerts({rules,reviews,history}) {
+  const states = {watching:tr("Watching"),pending:tr("Checking duration"),open:tr("Triggered"),acknowledged:tr("Acknowledged"),
+    resolved:tr("Recovered"),completed:tr("Resolved"),disabled:tr("Stopped")};
+  const actions = {opened:tr("Initial notification"),matched:tr("Condition met"),reminder:tr("Reminder"),resolved:tr("Confirm recovery"),
+    ack:tr("Acknowledge"),assign:tr("Assign"),note:tr("Note"),mute:tr("Mute"),unmute:tr("Unmute"),
+    reviewed:tr("Review complete"),enabled:tr("Apply rule"),disabled:tr("Stop rule")};
+  function edit(rule) {
+    const json = el('textarea',{rows:12,required:true,spellcheck:'false',class:'mono'});
+    json.value = JSON.stringify(rule || {id:'usage',revision:0,enabled:true,event:'repository.bytes',
+      target:'sample',threshold:100,recover:50,delay:0,repeat:0,severity:'warning',
+      action:'review',owner:'ops'},null,2);
+    const samples = el('input',{value:'100,120,50',required:true});
+    const elapsed = el('input',{value:0,type:'number',min:0,max:2592000,required:true});
+    const result = div('stack');
+    let checked;
+    json.oninput = samples.oninput = elapsed.oninput = () => { checked=null; result.replaceChildren(); };
+    const test = btn(tr("Simulate"),async () => {
+      const source = json.value;
+      try {
+        const trial = await api('/alerts/trial',{rule:JSON.parse(source),
+          samples:samples.value.trim().split(/[,\s]+/).map(Number),elapsed:elapsed.valueAsNumber});
+        if (source !== json.value || !result.isConnected) return;
+        checked = source;
+        const target = trial.rules[0].rule;
+        result.replaceChildren(el('strong',{},target.target+' · '+target.action+tr(" · Review requested ")+trial.reviews.length+localized("","건")),
+          small(trial.history.map(n=>actions[n.action]).join(' → ') || tr("No notifications")));
+      } catch (err) { result.textContent=explain(err); }
+    });
+    editor(tr("Alert rules"),[field(tr("Rule JSON"),json),
+      small(tr("Choose repository.bytes, repository.version, sync.failed, sync.overdue, channel.changed, file.submitted or gate.passed.")),
+      small(tr("Choose inbox, review or webhook. Webhooks send real events to the registered destination after saving.")),
+      field(tr("Simulated value"),samples),field(tr("Seconds since last sample"),elapsed),test,result,
+      small(tr("Simulation sends and saves nothing. Revisions stop pending observations and keep existing requests."))],
+      tr("Save rule"),() => {
+        if (checked !== json.value) throw new Error(tr("Simulate the edited rule first."));
+        return api('/alerts/rules',JSON.parse(checked));
+      });
+  }
+  function control(s,action) {
+    const note = el('input',{maxlength:1024,required:['mute','reviewed','note'].includes(action)});
+    const owner = el('input',{value:s.owner,required:true,maxlength:128});
+    const duration = el('input',{type:'number',value:60,min:1,max:43200,required:true});
+    editor(actions[action],[small(s.rule.id+' · '+s.rule.target+tr(" · Event ")+s.incident),
+      action === 'assign' && field(tr("Owner"),owner),action === 'mute' && field(tr("Mute duration (minutes)"),duration),
+      field(action === 'mute' ? tr("Reason for muting") : tr("Resolution note"),note),
+      small(tr("The alert remains active after acknowledgement until recovery conditions hold."))],actions[action],
+      () => api('/alerts/control',{id:s.rule.id,revision:s.rule.revision,incident:s.incident,action,
+        note:note.value,owner:owner.value,until:action === 'mute' ? Math.floor(Date.now()/1000)+duration.valueAsNumber*60 : 0}));
+  }
+  const rows = rules.map(s => {
+    const muted = s.muted_until*1000>Date.now();
+    const choices = ['assign','note',muted ? 'unmute' : 'mute'];
+    if (s.state === 'open') choices.unshift('ack');
+    return div('card',opsHeading(s.rule.id,badge(states[s.state])),
+      small(s.rule.event+' · '+s.rule.target+' · '+s.rule.severity+tr(" · Revision ")+s.rule.revision),
+      opsStat(tr("Assigned to"),s.owner || tr("Unspecified")),opsStat(tr("Latest value"),s.metric),opsStat(tr("Occurrences"),s.count),
+      s.first && small(tr("First ")+when(s.first)+tr(" · Latest ")+when(s.last)),
+      muted && small(tr("Muted until ")+when(s.muted_until)+' · '+s.reason),s.note && small(s.note),
+      div('row wrap',btn(tr("Edit rule"),()=>edit(s.rule)),s.rule.enabled && choices.map(a=>btn(actions[a],()=>control(s,a)))));
+  });
+  return div('stack',opsHeading(tr("Alert rules"),btn(tr("New alert rule"),()=>edit(),'primary','plus')),
+    rows.length ? div('cards',rows) : small(tr("No alert rules.")),
+    el('h3',{},tr("Pending review")),reviews.length ? div('panel',reviews.map(n=>div('row wrap spread account-row',
+      small(n.status.rule.target+' · '+n.status.rule.id+' · '+n.status.reference),
+      btn(tr("Review complete"),()=>control(n.status,'reviewed'))))) : small(tr("No pending reviews.")),
+    el('h3',{},tr("Recent notifications and activity")),
+    history.map(n=>div('row wrap spread account-row',who(n.status.rule.id),small(when(n.created_at)),
+      badge(actions[n.action]),small(n.actor),n.status.note && small(n.status.note),
+      n.delivery_id && btn(tr("Webhook history"),()=>showDelivery(n.delivery_id)))));
+}

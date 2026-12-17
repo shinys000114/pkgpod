@@ -11,13 +11,16 @@
 mod cache;
 mod capacity;
 pub mod cleanup;
+pub use cache::CacheStatus;
 pub use capacity::Capacity;
 #[cfg(test)]
 mod media_tests;
+pub mod placement;
 mod range;
 #[cfg(test)]
 mod tests;
 mod volume;
+pub use volume::check_layout;
 
 use std::fs;
 use std::io::{self, SeekFrom};
@@ -71,6 +74,7 @@ pub struct Read {
 #[derive(Debug, Clone)]
 pub struct Store {
     disks: Arc<[Disk]>,
+    io_ms: Arc<std::sync::atomic::AtomicU64>,
     reserve_bytes: u64,
     cache: Option<Arc<cache::Cache>>,
 }
@@ -83,6 +87,17 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 impl Store {
+    /// Peak staging write, flush or source-open latency in this process.
+    pub fn take_io_ms(&self) -> u64 {
+        self.io_ms.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn observe_io(&self, start: std::time::Instant) {
+        self.io_ms.fetch_max(
+            start.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     /// Synchronous final check for the catalog writer. The cache is disposable.
     pub fn check_media(&self) -> io::Result<()> {
         for disk in self.disks.iter() {
@@ -141,6 +156,7 @@ impl Store {
             .map(Arc::new);
         Ok(Self {
             disks: disks.into(),
+            io_ms: Default::default(),
             reserve_bytes,
             cache,
         })
@@ -204,7 +220,10 @@ impl Store {
             let store = self.clone();
             (file, buf) = blocking(move || {
                 let _reservation = store.reserve_staging(n as u64)?;
-                io::Write::write_all(&mut file, &buf[..n])?;
+                let start = std::time::Instant::now();
+                let written = io::Write::write_all(&mut file, &buf[..n]);
+                store.observe_io(start);
+                written?;
                 Ok((file, buf))
             })
             .await?;
@@ -217,7 +236,10 @@ impl Store {
         let store = self.clone();
         let blob = Blob { sha256, size };
         blocking(move || {
-            file.sync_all()?;
+            let start = std::time::Instant::now();
+            let synced = file.sync_all();
+            store.observe_io(start);
+            synced?;
             drop(file);
             store.publish(temp, &blob)?;
             Ok(blob)
@@ -228,6 +250,9 @@ impl Store {
     fn publish(&self, temp: TempPath, blob: &Blob) -> Result<(), Error> {
         let hash = &blob.sha256;
         let _guard = self.disks[0].lock(false)?;
+        if let Some(policy) = placement::policy::load(&self.disks)? {
+            return policy.publish(&self.disks, blob, &temp, self.reserve_bytes);
+        }
         // Search before placement: adding a disk must not move or duplicate
         // an existing object. Offline roots could contain this digest.
         for disk in self.disks.iter() {
@@ -281,11 +306,29 @@ impl Store {
         durable(disk, hash)
     }
 
-    fn canonical(&self, digest: &str, size: u64) -> Result<(fs::File, &Disk), Error> {
+    fn canonical(
+        &self,
+        digest: &str,
+        size: u64,
+        require_copies: bool,
+    ) -> Result<(fs::File, &Disk), Error> {
         if !valid_digest(digest) {
             return Err(Error::InvalidDigest);
         }
+        // A move may switch to a root already passed in this search.
+        // Keep the selected file open as the move releases the old name.
+        #[cfg(unix)]
+        let _location = self.disks[0].lock(false)?;
         self.disks[0].check()?;
+        if let Some(policy) = placement::policy::load(&self.disks)? {
+            return policy.open(
+                &self.disks,
+                digest,
+                size,
+                self.reserve_bytes,
+                require_copies,
+            );
+        }
         let mut offline = None;
         for disk in self.disks.iter() {
             // Healthy disks remain readable while a sibling is offline.
@@ -305,12 +348,28 @@ impl Store {
             .into())
     }
 
+    /// Check an already verified, unchanged publication without hashing the
+    /// entire mirror at every poll. This does not replace a content scrub.
+    pub async fn check_present(&self, sha256: &str, expected_size: u64) -> Result<bool, Error> {
+        let store = self.clone();
+        let hash = sha256.to_owned();
+        blocking(move || match store.canonical(&hash, expected_size, true) {
+            Ok((_, disk)) => {
+                disk.check()?;
+                Ok(true)
+            }
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        })
+        .await
+    }
+
     /// Verification always reads the authoritative data volume.
     pub async fn verify(&self, sha256: &str, expected_size: u64) -> Result<(), Error> {
         let store = self.clone();
         let hash = sha256.to_owned();
         blocking(move || {
-            let (mut file, disk) = store.canonical(&hash, expected_size)?;
+            let (mut file, disk) = store.canonical(&hash, expected_size, true)?;
             copy_verified(&mut file, &mut io::sink(), &hash, expected_size)?;
             disk.check()?;
             Ok(())
@@ -336,7 +395,10 @@ impl Store {
         let store = self.clone();
         let hash = sha256.to_owned();
         let file = blocking(move || {
-            let (source, disk) = store.canonical(&hash, expected_size)?;
+            let start = std::time::Instant::now();
+            let opened = store.canonical(&hash, expected_size, false);
+            store.observe_io(start);
+            let (source, disk) = opened?;
             let file = match &store.cache {
                 Some(cache) => cache.read(source, &hash, expected_size)?,
                 None => source,

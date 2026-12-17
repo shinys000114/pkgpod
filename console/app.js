@@ -2,6 +2,10 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
+const deployment = $('#deployment');
+deployment.textContent = deployment.dataset.production === 'true'
+  ? localized('Production', '운영 인스턴스') : localized('Local instance', '로컬 인스턴스');
+const distributionLocation = new URL($('meta[name="pkgpod-distribution"]')?.content || location.origin,location.origin);
 const main = $('#content');
 const dialog = $('dialog');
 const paths = {
@@ -57,8 +61,8 @@ const empty = (glyph,name,hint,action) => div('panel empty',icon(glyph),el('h3',
 const route = (repo,rest='') => '#/'+repo+rest;
 const endpoint = repo => '/repos/'+repo;
 const query = params => '?'+new URLSearchParams(params);
-const bytes = n => n.toLocaleString('en-US')+' B';
-const when = seconds => new Date(seconds*1000).toLocaleString('ko-KR',{timeZoneName:'short'});
+const bytes = n => n.toLocaleString(uiLocale)+' B';
+const when = seconds => new Date(seconds*1000).toLocaleString(uiLocale,{timeZoneName:'short'});
 const table = (name,columns,body) => div('panel',el('table',{class:'table','aria-label':name},
   el('thead',{},el('tr',{},columns.map(([col,width,cls]) => el('th',{scope:'col',width,class:cls},col)))),body));
 const td = (content,cls='') => el('td',{class:cls},content);
@@ -72,21 +76,29 @@ async function api(path,body,method='POST') {
     : method === 'DELETE' ? {method} : {};
   const res = await fetch('/api/v1'+path,{cache:'no-store',...options});
   const result = await res.json().catch(() => null);
-  if (!res.ok || !result) {
-    if (res.status === 401 && path !== '/auth/login' && path !== '/auth/me' && !path.startsWith('/passkeys/')) {
-      if (dialog.open) dialog.close();
-      login();
-    }
-    const msg = result?.code === 'approval_required' ? '계획을 저장하고 다른 사용자의 승인을 받으세요.' :
-      res.status === 403 ? '이 작업에 필요한 권한이 없습니다.' :
-      res.status === 410 ? '계획이 만료됐습니다. 다시 검토하세요.' :
-      res.status === 409 ? '상태가 바뀌었습니다. 새로 고침 후 다시 확인하세요.' :
-      res.status === 404 ? '요청한 항목을 찾지 못했습니다.' : '요청을 처리하지 못했습니다.';
-    throw Object.assign(new Error(msg+' '+(result?.message || res.status)),{status:res.status});
-  }
+  if (!res.ok || !result) throw requestError(path,res.status,result);
   return result;
 }
-const explain = err => err instanceof TypeError ? '서버 연결을 확인한 뒤 다시 시도하세요.' : err.message;
+function requestError(path,status,result) {
+  if (status === 401 && path !== '/auth/login' && path !== '/auth/me' && !path.startsWith('/passkeys/')) {
+    if (dialog.open) dialog.close();
+    login();
+  }
+  const msg = status === 413 ? (result?.code ? tr("Request exceeds the server limit.") :
+    tr("Check the request size limit on the server and reverse proxy.")) :
+    status === 408 ? tr("Transfer timed out. Check the connection and retry.") :
+    result?.code === 'upload_interrupted' ? tr("Transfer interrupted. Check the connection and retry.") :
+    result?.code === 'invalid_check_evidence' ? tr("Cannot parse the saved check result.") :
+    result?.code === 'check_read_failed' ? tr("Cannot read the check result. Check the server log.") :
+    status === 507 ? tr("Insufficient server storage.") :
+    result?.code === 'approval_required' ? tr("Save the plan and ask a different user to approve it.") :
+    status === 403 ? tr("You do not have permission to perform this action.") :
+    status === 410 ? tr("Plan expired. Review it again.") :
+    status === 409 ? tr("State changed. Refresh and check again.") :
+    status === 404 ? tr("Item not found.") : tr("Could not process the request.");
+  return Object.assign(new Error(msg+' '+(result?.message || status)),{status,code:result?.code});
+}
+const explain = err => err instanceof TypeError ? tr("Check the server connection and retry.") : err.message;
 let toastTimer;
 function notice(...content) {
   clearTimeout(toastTimer);
@@ -109,27 +121,48 @@ function copy(label,value) {
   });
   return button;
 }
+let dialogOrigin;
 function modal(name,...content) {
-  const close = tool('닫기','close',() => dialog.close());
+  if (!dialog.open) dialogOrigin = document.activeElement;
+  const close = tool(tr("Close"),'close',() => dialog.close());
   dialog.replaceChildren(div('title',el('h2',{id:'dialog-title'},name),close),...content);
   if (!dialog.open) dialog.showModal();
+  else (dialog.querySelector('[autofocus]') || close).focus({preventScroll:true});
+  dialog.scrollTop = 0;
 }
 // Native dialogs isolate background content. Keep Tab within the current dialog even at its edges.
 dialog.onkeydown = event => {
   if (event.key !== 'Tab') return;
-  const nodes = [...dialog.querySelectorAll('a[href],input:enabled,button:enabled,select:enabled,textarea:enabled')]
-    .filter(n => n.getClientRects().length);
+  const nodes = [...dialog.querySelectorAll('a[href],input:enabled,button:enabled,select:enabled,textarea:enabled,summary,[tabindex]')]
+    .filter(n => n.tabIndex >= 0 && n.getClientRects().length);
   if (!nodes.length) return event.preventDefault();
   const edge = event.shiftKey ? nodes[0] : nodes.at(-1);
-  if (edge === document.activeElement) {
+  if (edge === document.activeElement || !nodes.includes(document.activeElement)) {
     event.preventDefault();
     (event.shiftKey ? nodes.at(-1) : nodes[0]).focus();
   }
 };
 dialog.addEventListener('close',() => {
-  if (!dialog.open) dialog.replaceChildren();
+  if (!dialog.open) {
+    dialog.replaceChildren();
+    if (dialogOrigin?.isConnected && document.activeElement === document.body) dialogOrigin.focus();
+    dialogOrigin = null;
+  }
 });
 dialog.oncancel = event => { if (dialog.hasAttribute('aria-busy')) event.preventDefault(); };
+// Issuance results refresh their list on close, replacing the original
+// button. Restore its counterpart only while the same view still owns focus.
+function refreshAfterDialog() {
+  const id = dialogOrigin?.id;
+  const route = location.hash;
+  dialog.addEventListener('close',async () => {
+    if (dialog.open || location.hash !== route) return;
+    const expected = generation+1;
+    await navigate();
+    if (id && generation === expected && document.activeElement === document.body && !dialog.open)
+      document.getElementById(id)?.focus();
+  },{once:true});
+}
 function busy(flag) {
   if (flag) {
     dialog.setAttribute('aria-busy','true');
@@ -146,29 +179,29 @@ function busy(flag) {
   }
 }
 function actions(...buttons) {
-  return div('dialog-actions',btn('취소',() => dialog.close()),...buttons);
+  return div('dialog-actions',btn(tr("Cancel"),() => dialog.close()),...buttons);
 }
 function createRepo() {
   const name = el('input',{placeholder:'release-files',autocomplete:'off',required:true,
     'aria-describedby':'repo-hint repo-error',autofocus:true});
   const error = el('div',{id:'repo-error',role:'alert',class:'error'});
-  const submit = el('button',{class:'primary'},'만들기');
-  const form = el('form',{class:'stack'},field('저장소 이름',name),
-    el('small',{id:'repo-hint'},'영문이나 숫자로 시작하고 영문, 숫자, 점, 밑줄, 하이픈을 포함해 64자까지 입력하세요.'),
-    el('a',{class:'text',href:templatesUrl,click:() => dialog.close()},'템플릿에서 만들기'),error,actions(submit));
-  modal('Files 저장소 만들기',form);
+  const submit = el('button',{class:'primary'},tr("Create"));
+  const form = el('form',{class:'stack'},field(tr("Repository name"),name),
+    el('small',{id:'repo-hint'},tr("Start with a letter or digit. Use up to 64 ASCII letters, digits, dots, underscores and hyphens.")),
+    el('a',{class:'text',href:templatesUrl,click:() => dialog.close()},tr("Create from template")),error,actions(submit));
+  modal(tr("Create a Files repository"),form);
   name.oninput = () => { error.textContent = ''; name.removeAttribute('aria-invalid'); };
   form.onsubmit = async event => {
     event.preventDefault();
     busy(true);
     try {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name.value)) throw new Error('이름 형식을 확인하세요. 예시 release-files');
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name.value)) throw new Error(tr("Check the name. Try release-files."));
       const repo = await api('/repos',{name:name.value});
       dialog.close();
       location.hash = route(repo.name);
-      notice(repo.name+' 저장소를 만들었습니다.');
+      notice(repo.name+tr(" Repository created."));
     } catch (err) {
-      error.textContent = err.status === 409 ? '이미 있는 이름입니다. 다른 이름을 입력하세요.' : explain(err);
+      error.textContent = err.status === 409 ? tr("Name taken. Try another name, such as ")+name.value.slice(0,61)+'-v2' : explain(err);
       name.setAttribute('aria-invalid','true');
     } finally {
       busy(false);
@@ -182,7 +215,7 @@ function search(label,render) {
   return el('label',{class:'search'},icon('search'),input,el('kbd',{},'/'));
 }
 function noMatches() {
-  return empty('search','검색 결과가 없습니다','다른 검색어를 입력하세요.',btn('검색 지우기',() => {
+  return empty('search',tr("No results"),tr("Try a different search."),btn(tr("Clear search"),() => {
     const input = $('#filter');
     input.value = '';
     input.oninput();
@@ -190,23 +223,26 @@ function noMatches() {
   }));
 }
 function home(repos,session,sources) {
-  const add = session.admin && btn('저장소 만들기',createRepo,'primary','plus');
-  const heading = title('전체 저장소',div('row',link('통합 검색',accountUrl('search'),'btn'),add));
+  const add = session.admin && btn(tr("Create repository"),createRepo,'primary','plus');
+  const heading = title(tr("All repositories"),div('row',link(tr("Search all"),accountUrl('search'),'btn'),add));
   heading.querySelector('h1').append(' ',el('span',{class:'counter'},repos.length));
   if (!repos.length && !session.admin) {
-    main.replaceChildren(heading,empty('box','접근 가능한 저장소가 없습니다','관리자에게 저장소 역할을 요청하세요.'));
+    main.replaceChildren(heading,empty('box',tr("No accessible repositories"),tr("Ask your administrator for a repository role.")));
     return;
   }
   if (!repos.length) {
-    main.replaceChildren(title('전체 저장소'),empty('box','첫 저장소를 만들어 보세요',
-      'Files 저장소에 파일을 함께 게시하고 이전 버전을 비교하거나 복원할 수 있습니다.',add));
+    main.replaceChildren(title(tr("All repositories")),empty('box',tr("Create your first repository"),
+      tr("Publish files together in a Files repository, compare versions and restore earlier content."),add));
     return;
   }
   const result = div('');
-  const rows = btn('표',() => change('rows'),'','rows');
-  const cards = btn('카드',() => change('cards'),'','grid');
-  const filter = search('저장소 이름 검색',render);
-  main.replaceChildren(heading,div('row spread toolbar',filter,div('row toggle',rows,cards)),result);
+  const rows = btn(tr("Table"),() => change('rows'),'','rows');
+  const cards = btn(tr("Cards"),() => change('cards'),'','grid');
+  const filter = search(tr("Search repositories"),render);
+  const redraw = () => render($('#filter').value.toLowerCase());
+  const preferences = podNavigation.tools(filter,redraw);
+  main.replaceChildren(heading,div('row spread toolbar',filter,
+    div('row wrap',preferences,div('row toggle',rows,cards))),result);
   change(localStorage.getItem('layout') || 'rows');
   function change(layout) {
     localStorage.setItem('layout',layout);
@@ -215,23 +251,28 @@ function home(repos,session,sources) {
     render($('#filter').value.toLowerCase());
   }
   function render(value) {
-    const filtered = repos.filter(r => r.name.toLowerCase().includes(value));
+    const filtered = podNavigation.filterBy(repos,value);
+    if (!filtered.length && !value) {
+      const order = preferences.querySelector('select');
+      return result.replaceChildren(empty('box',tr("No favorites"),tr("Select the star next to a repository to add it."),
+        btn(tr("Show all"),() => { order.value = 'name'; order.onchange(); })));
+    }
     if (!filtered.length) return result.replaceChildren(noMatches());
     const grid = localStorage.getItem('layout') === 'cards';
     const body = grid ? div('cards') : el('tbody',{});
     for (const {name,head,group} of filtered) {
       const source = sources.get(name);
-      const kind = group ? 'Group' : source ? sourceModes[source.mode] : session.admin ? 'Hosted' : '저장소';
+      const kind = group ? 'Group' : source ? sourceModes[source.mode] : session.admin ? 'Hosted' : tr("Repository");
       const url = route(name);
       const label = el('a',{class:'row',href:url,'data-entry':''},div('type',group ? 'Group' : source ? formats[source.config.format] : 'Files'),div('name',name));
       const version = mono('v'+head);
-      const controls = div('row end',copy(name+' 콘솔 주소 복사',new URL(url,location).href),
-        link('열기',url,'btn'));
+      const controls = div('row end',podNavigation.star(name,redraw),copy(name+tr(" Copy console URL"),new URL(url,location).href),
+        link(tr("Open"),url,'btn'));
       body.append(grid ? div('card',label,div('row spread',badge(kind,'subtle'),version),controls) :
         el('tr',{},td(label),td(kind,'medium'),td(version),td(controls)));
     }
-    result.replaceChildren(grid ? body : table('전체 저장소',[
-      ['저장소 이름'],['유형','20%','medium'],['버전','22%'],['','112']],body));
+    result.replaceChildren(grid ? body : table(tr("All repositories"),[
+      [tr("Repository name")],[tr("Type"),'20%','medium'],[tr("Version"),'19%'],['','145']],body));
   }
 }
 
@@ -240,22 +281,23 @@ const jobUrl = (repo,id) => route(repo,'/jobs/'+id);
 const diffUrl = (repo,from,to) => route(repo,'/diff/'+from+'/'+to);
 const downloadUrl = (repo,path,version) => '/api/v1'+endpoint(repo)+'/download'+query({path,version});
 function download(repo,path,version) {
-  const label = path+' v'+version+' 다운로드';
+  const label = path+' v'+version+tr(" Download");
   return el('a',{class:'btn icon',href:downloadUrl(repo,path,version),download:path.split('/').at(-1),
     title:label,'aria-label':label},icon('download'));
 }
-function fileInfo(repo,file,version,access) {
+function fileInfo(repo,file,version,access,inspected) {
   const {path,sha256,size} = file;
   const history = div('history');
-  const more = btn('이전 변경 더 보기',load);
+  const more = btn(tr("More changes"),load);
   const url = downloadUrl(repo,path,version);
-  modal('파일 상세',div('stack',
+  modal(tr("File details"),div('stack',
     div('',mono(path),small('v'+version+' · '+bytes(size))),
-    div('box',small('SHA-256'),div('row',div('flex',mono(sha256)),copy('SHA-256 복사',sha256))),
-    div('row spread',small('v'+version+' 고정 주소'),
-      div('row',copy('고정 다운로드 주소 복사',new URL(url,location).href),download(repo,path,version))),
-    mayShare(access) && btn('공유 링크 만들기',() => shareFile(repo,version,file)),
-    div('',el('h3',{},'파일 이력'),history),more));
+    div('box',small('SHA-256'),div('row',div('flex',mono(sha256)),copy(tr("Copy SHA-256"),sha256))),
+    div('row spread',small('v'+version+tr(" Pinned URL")),
+      div('row',copy(tr("Copy pinned download URL"),new URL(url,location).href),download(repo,path,version))),
+    btn(tr("Preview file"),() => previewFile(repo,file,version,inspected)),
+    mayShare(access) && btn(tr("Create share link"),() => shareFile(repo,version,file)),
+    div('',el('h3',{},tr("File history")),history),more));
   let before;
   async function load() {
     more.disabled = true;
@@ -266,11 +308,11 @@ function fileInfo(repo,file,version,access) {
         before = version;
         history.append(div('row spread',link('v'+version,snapshotUrl(repo,version)),entry ?
           div('row',small(bytes(entry.size)),mono(entry.sha256.slice(0,10)),download(repo,path,version)) :
-          badge('삭제','delete')));
+          badge(tr("Delete"),'delete')));
       }
       if (revisions.length < 50) more.remove();
     } catch (err) {
-      more.textContent = explain(err)+' 재시도';
+      more.textContent = explain(err)+tr(" Retry");
     } finally { more.disabled = false; }
   }
   load();
@@ -281,7 +323,7 @@ function saved(repo,version) {
   const href = route(repo);
   if (location.hash === href) navigate();
   else location.hash = href;
-  notice('v'+version.version+' 게시 완료',link('작업 결과',jobUrl(repo,version.request_id),''));
+  notice('v'+version.version+tr(" Published"),link(tr("Job result"),jobUrl(repo,version.request_id),''));
 }
 function validPath(path) {
   const encoder = new TextEncoder();
@@ -289,55 +331,78 @@ function validPath(path) {
     !/[\p{Cc}\\]/u.test(path) &&
     path.split('/').every(seg => seg && seg !== '.' && seg !== '..' && encoder.encode(seg).length <= 255);
 }
-function publish(repo,snapshot,rules,deletions = []) {
+function publish(repo,snapshot,rules,deletions = [],branch = null) {
   const staged = [];
   const pending = div('');
   const existing = new Set(snapshot.files.map(f => f.path));
   const removed = new Set(deletions);
-  const input = el('input',{type:'file',hidden:true,multiple:true,'aria-label':'파일 선택'});
-  const drop = div('drop',input,btn('파일 선택',() => input.click(),'','plus'),
-    small('파일을 여기로 끌어 놓으세요. 파일당 최대 256 MiB'));
+  const input = el('input',{type:'file',hidden:true,multiple:true,'aria-label':tr("Select files")});
+  const folder = el('input',{type:'file',hidden:true,multiple:true,webkitdirectory:true,'aria-label':tr("Choose folder")});
+  folder.onchange = () => { add(folder.files); folder.value = ''; };
+  const drop = div('drop',input,folder,div('row wrap',btn(tr("Select files"),() => input.click(),'','plus'),
+    'webkitdirectory' in folder && btn(tr("Choose folder"),() => folder.click(),'','plus')),
+    small(tr("Drop files here.")));
+  const limits = div('stack',small(tr("Checking transfer limits.")));
+  let policy;
+  async function loadLimits() {
+    try {
+      policy = await api(endpoint(repo)+'/upload-limits');
+      limits.replaceChildren(...uploadLimits(policy));
+    } catch (err) {
+      limits.replaceChildren(div('error',explain(err)),btn(tr("Recheck limits"),loadLimits));
+    }
+  }
+  const loading = loadLimits();
+  const summary = small('');
+  const totalSize = () => staged.reduce((total,item) => total+item.file.size,0);
+  function countFiles() {
+    summary.textContent = staged.length ? tr("Selected ")+staged.length+tr(" · ")+bytes(totalSize()) : '';
+  }
   const status = el('div',{role:'status',class:'muted'});
-  const error = el('div',{role:'alert',class:'error'});
-  const submit = btn('새 버전 게시',save,'primary','upload');
+  const error = el('div',{id:'upload-error',role:'alert',class:'error'});
+  const submit = btn(tr("Publish new version"),save,'primary','upload');
   const base = snapshot.version;
-  const progress = el('progress',{'aria-label':'파일 전송 진행률',class:'flex'});
-  const pause = btn('일시 정지',() => {
+  const progress = el('progress',{'aria-label':tr("File transfer progress"),class:'flex'});
+  const pause = btn(tr(" Pause"),() => {
     paused = true;
     pause.disabled = true;
-    status.textContent = '현재 단계가 끝나면 전송을 멈춥니다.';
+    status.textContent = tr("Transfer will pause after this step.");
   });
   pause.disabled = true;
   const meter = div('row',progress,pause);
-  const hint = small('8 MiB 이상은 나눠 올립니다. 중단되면 같은 저장소에서 같은 파일을 다시 선택해 이어 올릴 수 있습니다.');
+  const hint = small(tr("Files of 8 MiB or more upload in chunks. To resume, select the same file in this repository."));
   hint.hidden = meter.hidden = true;
   let requestId;
   let paused = false;
   const invalidate = () => {
     requestId = null;
+    for (const {target} of staged) {
+      target.removeAttribute('aria-invalid');
+      target.removeAttribute('aria-describedby');
+    }
     error.textContent = status.textContent = '';
     meter.hidden = true;
     hint.hidden = !staged.some(item => item.file.size >= uploadChunkSize);
-    submit.replaceChildren(icon('upload'),'새 버전 게시');
+    submit.replaceChildren(icon('upload'),tr("Publish new version"));
   };
   function add(files) {
     if (dialog.hasAttribute('aria-busy')) return;
     invalidate();
     for (const file of files) {
-      const target = el('input',{'aria-label':file.name+' 대상 경로',value:file.name,required:true});
+      const target = el('input',{'aria-label':file.name+tr(" Destination path"),value:file.webkitRelativePath?.split('/').slice(1).join('/') || file.name,required:true});
       const label = small('');
       const update = () => {
-        invalidate();
         const replace = existing.has(target.value);
-        label.textContent = replace ? '기존 파일 교체' : '새 파일';
+        label.textContent = replace ? tr("Replace file") : tr("New file");
       };
       update();
-      target.oninput = update;
+      target.oninput = () => { invalidate(); update(); };
       const item = {file,target};
       const row = div('pending',div('row spread',small(file.name+' · '+bytes(file.size)),label),
-        div('row',target,tool(file.name+' 제외','close',() => {
+        div('row',target,tool(file.name+tr(" Exclude"),'close',() => {
           staged.splice(staged.indexOf(item),1);
           row.remove();
+          countFiles();
           invalidate();
           submit.disabled = !staged.length && !deletions.length;
         })));
@@ -345,6 +410,7 @@ function publish(repo,snapshot,rules,deletions = []) {
       staged.push(item);
       if (file.size >= uploadChunkSize) hint.hidden = false;
     }
+    countFiles();
     submit.disabled = !staged.length && !deletions.length;
   }
   input.onchange = () => { add(input.files); input.value = ''; };
@@ -358,65 +424,223 @@ function publish(repo,snapshot,rules,deletions = []) {
   async function save() {
     const put = [];
     const seen = new Set(removed);
+    let invalid;
+    let active;
     paused = false;
     busy(true);
     error.textContent = '';
     try {
-      if (staged.length + removed.size > 1000) throw new Error('한 번에 1,000개까지 변경할 수 있습니다.');
+      await loading;
+      if (!policy) throw new Error(tr("Recheck the transfer limits before publishing."));
+      if (staged.length + removed.size > policy.changes) {
+        throw new Error(tr("Change up to ")+policy.changes.toLocaleString(uiLocale)+tr(" items at a time."));
+      }
       for (const {file,target} of staged) {
-        if (file.size > 256*1024**2) throw new Error(file.name+' 크기가 256 MiB를 초과합니다.');
-        if (rules?.max_file_bytes && file.size > rules.max_file_bytes) {
-          throw new Error(file.name+' 크기가 저장소 제한('+bytes(rules.max_file_bytes)+')을 초과합니다.');
+        if (file.size > policy.object_bytes) throw new Error(file.name+tr(" Size ")+bytes(policy.object_bytes)+tr(" exceeds the limit."));
+        if (file.size > policy.file_bytes) {
+          throw new Error(file.name+tr(" Size exceeds the repository limit (")+bytes(policy.file_bytes)+tr(")."));
         }
+        invalid = target;
         if (!validPath(target.value)) {
-          throw new Error('대상 경로를 확인하세요. 예시 releases/'+file.name);
+          throw new Error(tr("Check the destination path. Try releases/")+file.name);
         }
-        if (seen.has(target.value)) throw new Error('대상 경로가 중복됩니다. '+target.value);
+        if (seen.has(target.value)) throw new Error(tr("Duplicate destination. Choose a different path, such as releases/")+file.name);
+        invalid = null;
         seen.add(target.value);
       }
       for (const path of rules?.required_paths || []) {
         if (removed.has(path) || (!existing.has(path) && !seen.has(path))) {
-          throw new Error('필수 파일이 빠졌습니다. '+path);
+          throw new Error(tr("Required file missing. ")+path);
         }
       }
       requestId ??= crypto.randomUUID();
+      // Validate the entire JSON request before sending any file bytes.
+      const estimate = {request_id:requestId,base,delete:deletions,
+        put:staged.map(({file,target}) => ({path:target.value,size:file.size,sha256:'0'.repeat(64)}))};
+      if (new Blob([JSON.stringify(branch ? {branch,change:estimate} : estimate)]).size > policy.publish_json_bytes) {
+        throw new Error(tr("Publish request exceeds ")+bytes(policy.publish_json_bytes)+tr(". Shorten paths or split the publication."));
+      }
+      const total = totalSize();
+      let complete = 0;
       for (const item of staged) {
+        active = item;
+        const size = item.file.size;
         const count = (put.length+1)+' / '+staged.length;
-        status.textContent = '파일 전송 '+count;
-        item.blob ??= await stageFile(repo,item,(phase,offset,finishing=false) => {
-          const size = item.file.size;
-          progress.max = size;
-          progress.value = offset;
+        const report = (phase,offset,finishing=false,inflight=false) => {
+          // Hashing reads local bytes. Only transfer progress advances the batch.
+          const uploaded = complete + (phase === tr("Computing SHA-256") ? 0 : offset);
+          progress.max = total || 1;
+          progress.value = uploaded;
           meter.hidden = false;
-          pause.disabled = finishing;
-          status.textContent = item.file.name+' ('+count+') · '+phase+' '+Math.floor(offset/size*100)+
-            '% · '+bytes(offset)+' / '+bytes(size);
-          if (paused) throw Object.assign(new Error('전송을 일시 정지했습니다.'),{paused:true});
-        });
-        meter.hidden = true;
-        pause.disabled = true;
+          pause.disabled = paused || finishing;
+          if (!paused) status.textContent = item.file.name+' ('+count+') · '+phase+' '+
+            bytes(offset)+' / '+bytes(size)+tr(" · Total ")+bytes(uploaded)+' / '+bytes(total);
+          if (paused && !inflight) throw Object.assign(new Error(tr("Transfer paused.")),{paused:true});
+        };
+        item.blob ??= await stageFile(repo,item,report);
+        report(tr("Transfer complete"),size);
+        complete += size;
         put.push({path:item.target.value,...item.blob});
       }
-      status.textContent = '변경 사항을 게시하는 중입니다.';
-      const result = await api(endpoint(repo)+'/publish',{request_id:requestId,base,put,delete:deletions});
-      saved(repo,result);
+      active = null;
+      meter.hidden = pause.disabled = true;
+      status.textContent = tr("Publishing changes.");
+      const change = {request_id:requestId,base,put,delete:deletions};
+      if (branch) savedBranch(repo,branch,await api(endpoint(repo)+'/refs/publish',{branch,change}));
+      else saved(repo,await api(endpoint(repo)+'/publish',change));
     } catch (err) {
       if (!meter.hidden) {
         pause.disabled = true;
-        submit.replaceChildren(icon('upload'),err.paused ? '전송 계속' : '전송 재시도');
-        status.textContent += err.paused ? ' · '+err.message : ' · 재시도하면 서버에 저장된 위치에서 이어 올립니다.';
+        submit.replaceChildren(icon('upload'),err.paused ? tr("Resume transfer") : tr("Retry transfer"));
+        const retry = active?.file.size >= uploadChunkSize ?
+          tr("Retry to resume from the saved offset.") : tr("Retry skips completed files.");
+        status.textContent = err.paused ? err.message : active.file.name+' · '+retry;
       } else status.textContent = '';
       error.textContent = err.paused ? '' : explain(err);
-    } finally { busy(false); }
+      if (invalid) {
+        invalid.setAttribute('aria-invalid','true');
+        invalid.setAttribute('aria-describedby',error.id);
+      }
+    } finally {
+      busy(false);
+      if (dialog.open) (invalid || submit).focus();
+    }
   }
   submit.disabled = !deletions.length;
-  modal(deletions.length ? '선택한 파일 삭제' : '파일 게시',div('stack',
-    div('row wrap',badge('기준 v'+base),mono(repo)),
+  modal(deletions.length ? tr("Delete selected files") : tr("Publish files"),div('stack',
+    div('row wrap',badge(tr("Base v")+base),mono(repo),branch && who(tr("Branch ")+branch)),
+    drop,pending,summary,hint,status,meter,error,limits,
     rules && (rules.immutable || rules.max_file_bytes || rules.required_paths.length) ? rulesSummary(rules) : null,
-    drop,
-    deletions.length ? div('box',el('h3',{class:'danger'},'삭제 '+deletions.length+'개'),
-      deletions.map(path => div('mono',path)),small('이전 버전에서는 계속 내려받을 수 있습니다.')) : null,
-    pending,hint,status,meter,error,actions(submit)));
+    deletions.length ? div('box',el('h3',{class:'danger'},tr("Delete ")+deletions.length+localized("","개")),
+      deletions.map(path => div('mono',path)),small(tr("Downloads remain available in earlier versions."))) : null,
+    actions(submit)));
+}
+
+async function restoreSelection(repo,base,{files,version},access) {
+  const panel = div('stack',small(tr("Loading changes.")));
+  modal(tr("Restore files or folders"),panel);
+  let changes;
+  try {
+    changes = await api(endpoint(repo)+'/diff'+query({from:base,to:version}));
+  } catch (err) {
+    panel.replaceChildren(div('error',explain(err)));
+    return;
+  }
+  const folders = new Set(['/']);
+  for (const {path} of files) {
+    for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/',i+1)) folders.add(path.slice(0,i+1));
+  }
+  const path = el('select',{},el('optgroup',{label:tr("Folder")},
+    [...folders].sort().map(value => el('option',{value},value))),
+    el('optgroup',{label:tr("File")},files.map(f => el('option',{value:f.path},f.path))));
+  const exact = el('input',{type:'checkbox'});
+  const match = el('label',{class:'row'},exact,tr("Delete newer files to match this version"));
+  const preview = div('stack');
+  const error = el('div',{role:'alert',class:'error'});
+  let request;
+  const submit = btn(tr("Publish selected restoration"),async () => {
+    busy(true);
+    try {
+      saved(repo,await api(endpoint(repo)+'/restore',request));
+    } catch (err) {
+      error.textContent = explain(err);
+    } finally { busy(false); }
+  },'primary','undo');
+  function render() {
+    const scope = path.value;
+    const folder = scope.endsWith('/');
+    match.hidden = !folder || !access.maintain;
+    const remove = !match.hidden && exact.checked;
+    const selected = changes.filter(c => scope === '/' || (folder ? c.path.startsWith(scope) : c.path === scope));
+    const applied = selected.filter(c => c.after || remove);
+    const count = selected.length-applied.length;
+    preview.replaceChildren(small(tr("Changes ")+applied.length+tr(" · Keep newer files ")+count+localized("","개")),changesPanel(applied));
+    request = {base,target:version,path:scope,delete:remove,request_id:crypto.randomUUID()};
+    error.textContent = '';
+    submit.disabled = !applied.length;
+  }
+  path.onchange = () => { exact.checked = false; render(); };
+  exact.onchange = render;
+  panel.replaceChildren(small(localized(`Restore selected paths from v${version} over v${base}. Use / for the entire folder.`,
+    `v${version}에서 선택한 경로만 현재 v${base}에 반영합니다. /는 전체 폴더입니다.`)),
+    field(tr("Restore path"),path),match,preview,error,actions(submit));
+  render();
+}
+
+// Page an already materialized inventory for local operations.
+function filePager(render) {
+  const size = 100;
+  let offset = 0;
+  let filter = '';
+  const previous = btn(tr("Previous files"),() => move(-size));
+  const next = btn(tr("Next files"),() => move(size));
+  const range = el('small',{role:'status'});
+  const view = div('row wrap end',previous,range,next);
+  function move(by) {
+    offset += by;
+    render(filter);
+    if (next.disabled) previous.focus();
+    else if (previous.disabled) next.focus();
+  }
+  function page(items,value) {
+    if (filter !== value) offset = 0;
+    filter = value;
+    const end = Math.min(offset+size,items.length);
+    previous.disabled = offset === 0;
+    next.disabled = end === items.length;
+    view.hidden = items.length <= size;
+    range.textContent = view.hidden ? '' : (offset+1)+'–'+end+' / '+items.length;
+    return items.slice(offset,end);
+  }
+  return {view,page};
+}
+
+// The extra row determines whether there is another page. Keep only the
+// current page and a stack of exclusive path cursors for backward navigation.
+function snapshotPager(load,initial,render,pending) {
+  let cursors = [];
+  let rows = initial;
+  let term = '';
+  let generation = 0;
+  let timer;
+  const status = el('small',{role:'status'});
+  const previous = btn(tr("Previous files"),() => fetchPage(term,cursors.slice(0,-1)));
+  const next = btn(tr("Next files"),() => fetchPage(term,[...cursors,rows[99].path]));
+  const view = div('row wrap end',previous,status,next);
+  function display() {
+    previous.disabled = !cursors.length;
+    next.disabled = rows.length <= 100;
+    const start = cursors.length*100;
+    status.textContent = rows.length ? (start+1)+'–'+(start+Math.min(100,rows.length)) : '0';
+    view.hidden = previous.disabled && next.disabled;
+    render(rows.slice(0,100));
+  }
+  function fetchPage(q,stack,delay=0) {
+    clearTimeout(timer);
+    const id = ++generation;
+    const focus = document.activeElement;
+    next.disabled = previous.disabled = true;
+    view.hidden = false;
+    pending();
+    status.textContent = localized('Loading…','불러오는 중…');
+    timer = setTimeout(async () => {
+      try {
+        const state = await load({limit:101,q,...(stack.length ? {after:stack.at(-1)} : {})});
+        if (id !== generation || !view.isConnected) return;
+        rows = state.files;
+        cursors = stack;
+        term = q;
+        display();
+        if ((focus === next || focus === previous) && document.activeElement === document.body) {
+          (focus.disabled ? (focus === next ? previous : next) : focus).focus();
+        }
+      } catch (err) {
+        if (id !== generation) return;
+        status.replaceChildren(explain(err),' ',btn(localized('Retry','재시도'),() => fetchPage(q,stack)));
+      }
+    },delay);
+  }
+  return {view,display,search:value => fetchPage(value,[],180)};
 }
 
 function filesView(repo,head,rawVersion,container,access,settings) {
@@ -424,109 +648,159 @@ function filesView(repo,head,rawVersion,container,access,settings) {
   const canDelete = rawVersion == null && access.maintain && !settings?.archived && !rules?.immutable;
   const pinned = rawVersion != null;
   const requested = pinned ? Number(rawVersion) : head;
-  return api(endpoint(repo)+'/files'+query({version:requested})).then(snapshot => {
+  const load = params => api(endpoint(repo)+'/files'+query({version:requested,...params}));
+  return load({limit:101}).then(snapshot => {
     const {files,version} = snapshot;
+    const paged = files.length > 100;
+    let current = files.slice(0,100);
+    // A partial page is never a safe input to a whole-directory operation.
+    const withInventory = action => async event => {
+      if (!paged) return action(snapshot);
+      const origin = event.currentTarget;
+      origin.disabled = true;
+      try {
+        const full = await load({});
+        if (origin.isConnected && !dialog.open) {
+          origin.disabled = false;
+          origin.focus();
+          action(full);
+        }
+      } catch (err) { notice(explain(err)); }
+      finally { origin.disabled = false; }
+    };
     const selected = new Set();
-    const add = access.publish && btn('파일 게시',() => publish(repo,snapshot,rules),'primary','upload');
-    const remove = btn('삭제',() => publish(repo,snapshot,rules,[...selected]),'danger','delete');
-    const all = el('input',{type:'checkbox','aria-label':'검색된 파일 전체 선택'});
+    let selecting = canDelete;
+    const pick = btn(tr("Select files"),() => {
+      selecting = !selecting;
+      selected.clear();
+      pick.textContent = selecting ? tr("Clear selection") : tr("Select files");
+      render(current);
+    });
+    const compare = compareFolderButton(repo,withInventory);
+    const inspected = inspectedPackages(repo,version);
+    const archive = btn(tr("Download selection"),() => downloadSelection(repo,version,[...selected]),'','download');
+    const add = access.publish && btn(tr("Publish files"),withInventory(full => publish(repo,full,rules)),'primary','upload');
+    const remove = btn(tr("Delete"),event => {
+      const paths = [...selected];
+      return withInventory(full => publish(repo,full,rules,paths))(event);
+    },'danger','delete');
+    const all = el('input',{type:'checkbox','aria-label':paged ? localized('Select this page','현재 페이지 전체 선택') : tr("Select all matching files")});
     const result = div('');
     const totals = div('row spread totals');
-    const filter = search('경로 또는 해시 검색',render);
-    const selection = div('row');
+    const pager = paged && snapshotPager(load,files,render,() => {
+      current = [];
+      result.replaceChildren();
+      totals.replaceChildren();
+    });
+    const filter = search(tr("Search paths or hashes"),value => {
+      if (pager) pager.search(value);
+      else render(files.filter(file => file.path.toLowerCase().includes(value) || file.sha256.includes(value)));
+    });
+    const selection = div('row wrap');
     const instructions = pinned ? div('row spread wrap callout',
-      div('', '고정 v'+version+' · 읽기 전용'),
-      div('row',link('현재 버전',route(repo),'btn'),
-        access.release && version !== head && link('롤백 검토',diffUrl(repo,head,version),'btn'))) : null;
+      div('', tr("Pinned v")+version+tr(" · Read only")),
+      div('row wrap',link(tr("Current version"),route(repo),'btn'),
+        access.release && access.publish && !access.approval_required && !settings?.archived &&
+          version < head && files.length > 0 && btn(tr("Restore selection"),withInventory(full => restoreSelection(repo,head,full,access))),
+        access.release && version !== head && link(tr("Review rollback"),diffUrl(repo,head,version),'btn'))) : null;
     if (!files.length) {
-      const prompt = pinned ? link('현재 버전',route(repo),'btn') : add;
-      container.replaceChildren(...[instructions,empty('file','파일이 없습니다',
-        pinned || !access.publish ? '이 버전에 파일이 없습니다.' : '여러 파일을 하나의 버전으로 게시할 수 있습니다.',prompt)].filter(Boolean));
+      const prompt = pinned ? link(tr("Current version"),route(repo),'btn') : add;
+      container.replaceChildren(...[instructions,empty('file',tr("No files"),
+        pinned || !access.publish ? tr("This version has no files.") : tr("Publish multiple files as one version."),prompt),compare].filter(Boolean));
       return;
     }
-    const fold = canDelete && !access.approval_required && foldDatesButton(repo,snapshot);
-    const toolbar = div('row spread toolbar',filter,!pinned && div('row wrap',selection,fold,add));
-    container.replaceChildren(...[instructions,toolbar,result,totals].filter(Boolean));
-    function render(value) {
-      const filtered = files.filter(file => file.path.toLowerCase().includes(value) || file.sha256.includes(value));
+    const fold = canDelete && !access.approval_required && (paged ?
+      btn(tr("Group dated files"),withInventory(full => {
+        const choose = foldDates(repo,full);
+        if (choose) choose();
+        else notice(localized('No dated files in this version.','이 버전에 날짜가 붙은 파일이 없습니다.'));
+      })) : foldDatesButton(repo,snapshot));
+    const toolbar = div('row wrap spread toolbar',filter,div('row wrap',inspected.lookup,compare,!canDelete && pick,selection,fold,!pinned && add));
+    container.replaceChildren(...[instructions,toolbar,pager && pager.view,result,totals].filter(Boolean));
+    function render(filtered) {
+      current = filtered;
       const body = el('tbody',{});
-      const columns = [['파일 경로'],['크기','22%','size'],['SHA-256',155,'wide'],['','97','actions']];
-      if (canDelete) columns.unshift([all,36]);
+      const columns = [[tr("File path")],[tr("Size"),'22%','size'],['SHA-256',155,'wide'],['','97','actions']];
+      if (selecting) columns.unshift([all,36]);
       const update = () => {
         const count = filtered.filter(file => selected.has(file.path)).length;
         all.checked = count > 0 && count === filtered.length;
         all.indeterminate = count > 0 && count < filtered.length;
-        remove.textContent = selected.size+'개 삭제';
+        remove.textContent = selected.size+tr(" selected for deletion");
         if (fold) fold.hidden = selected.size > 0;
-        selection.replaceChildren(...(selected.size ? [remove] : []));
+        const buttons = canDelete ? [archive,remove] : [archive];
+        selection.replaceChildren(...(selected.size ? buttons : []));
       };
       all.onchange = () => {
         const checked = all.checked;
         for (const {path} of filtered) checked ? selected.add(path) : selected.delete(path);
-        render(value);
+        render(filtered);
         all.focus();
       };
       for (const file of filtered) {
         const {path,sha256,size} = file;
-        const checkbox = el('input',{type:'checkbox','aria-label':path+' 선택',checked:selected.has(path)});
+        const checkbox = el('input',{type:'checkbox','aria-label':path+tr(" Selected"),checked:selected.has(path)});
         checkbox.onchange = () => {
           checkbox.checked ? selected.add(path) : selected.delete(path);
           update();
         };
         const dir = path.slice(0,path.lastIndexOf('/')+1);
-        const details = btn(path.slice(dir.length),() => fileInfo(repo,file,version,access),'text path mono');
+        const details = btn(path.slice(dir.length),() => fileInfo(repo,file,version,access,inspected),'text path mono');
         if (dir) details.prepend(small(dir));
         details.setAttribute('aria-label',path);
         details.dataset.entry = '';
-        const controls = div('row end',copy(path+' 고정 주소 복사',
+        const controls = div('row end',copy(path+tr(" Copy pinned URL"),
           new URL(downloadUrl(repo,path,version),location).href),download(repo,path,version));
-        body.append(el('tr',{},canDelete && td(checkbox),td(details),td(mono(bytes(size)),'size'),
+        body.append(el('tr',{},selecting && td(checkbox),td(details),td(mono(bytes(size)),'size'),
           td(mono(sha256.slice(0,12)),'wide'),td(controls,'actions')));
       }
       update();
-      result.replaceChildren(filtered.length ? table('파일',columns,body) : noMatches());
-      totals.replaceChildren('파일 '+filtered.length+'개 · '+bytes(filtered.reduce((sum,f) => sum+f.size,0)),mono('v'+version));
+      result.replaceChildren(filtered.length ? table(tr("File"),columns,body) : noMatches());
+      totals.replaceChildren((paged ? localized('On this page ','현재 페이지 ') : tr("Files "))+filtered.length+tr(" · ")+bytes(filtered.reduce((sum,f) => sum+f.size,0)),mono('v'+version));
     }
-    render('');
+    if (pager) pager.display();
+    else render(files);
   });
 }
 
 function versionsView(repo,head,container,access) {
   const body = el('tbody',{});
-  const more = btn('이전 버전 더 보기',load);
-  const grid = table('버전 이력',[['버전','20%'],['작업'],['게시 시각','30%','wide'],['','112']],body);
+  const more = btn(tr("More versions"),load);
+  const grid = table(tr("Version history"),[[tr("Version"),'20%'],[tr("Jobs")],[tr("Published at"),'30%','wide'],['','112']],body);
   const layout = div('stack',grid,more);
   let before;
   async function load() {
     more.disabled = true;
     try {
-      const versions = await api(endpoint(repo)+'/versions'+(before == null ? '' : query({before})));
+      const limit = 50;
+      const versions = await api(endpoint(repo)+'/versions'+query(before == null ? {limit} : {before,limit}));
+      more.textContent = tr("More versions");
       for (const {version,request_id,created_at,rollback_from} of versions) {
         const label = link('v'+version,snapshotUrl(repo,version));
         label.dataset.entry = '';
-        const action = rollback_from == null ? '게시' : 'v'+rollback_from+' 롤백';
+        const action = rollback_from == null ? tr("Publish") : 'v'+rollback_from+tr(" restored");
         const controls = div('row end',
-          link('비교',diffUrl(repo,Math.max(version-1,0),version),'btn'),
-          access.release && version < head && link('복구',diffUrl(repo,head,version),'btn'));
-        body.append(el('tr',{},td(div('row wrap',label,version === head && badge('현재'))),
+          link(tr("Compare"),diffUrl(repo,Math.max(version-1,0),version),'btn'),
+          access.release && version < head && link(tr("Restore"),diffUrl(repo,head,version),'btn'));
+        body.append(el('tr',{},td(div('row wrap',label,version === head && badge(tr("Current")))),
           td(div('jobs',link(action,jobUrl(repo,request_id)),small(request_id))),
           td(when(created_at),'wide'),td(controls)));
         before = version;
       }
-      if (!body.children.length) container.replaceChildren(empty('rows','게시 이력이 없습니다','파일을 게시하면 버전이 만들어집니다.',link('파일 보기',route(repo),'btn')));
-      if (versions.length < 50) more.remove();
+      if (!body.children.length) container.replaceChildren(empty('rows',tr("No publications"),tr("Publishing files creates a version."),link(tr("View files"),route(repo),'btn')));
+      if (versions.length < limit || before === 1) more.remove();
     } catch (err) {
-      more.textContent = explain(err)+' 다시 시도';
+      more.textContent = explain(err)+tr(" Try again");
     } finally { more.disabled = false; }
   }
   container.replaceChildren(layout);
   return load();
 }
 function changesPanel(changes) {
-  if (!changes.length) return empty('compare','차이가 없습니다','두 버전에 같은 파일이 들어 있습니다.');
+  if (!changes.length) return empty('compare',tr(" No differences"),tr("Both versions contain the same files."));
   return div('panel',changes.map(({path,before,after}) => {
-    const state = before && after ? badge('수정','edit') : after ? badge('추가') : badge('삭제','delete');
-    const info = file => file ? bytes(file.size)+' · '+file.sha256.slice(0,12) : '없음';
+    const state = before && after ? badge(tr("Modified"),'edit') : after ? badge(tr("Added")) : badge(tr("Delete"),'delete');
+    const info = file => file ? bytes(file.size)+' · '+file.sha256.slice(0,12) : tr("None");
     return div('change',state,div('',mono(path),small(info(before)+' → '+info(after))));
   }));
 }
@@ -535,19 +809,21 @@ const planEndpoint = id => '/plans/'+encodeURIComponent(id);
 const applyPlan = id => api(planEndpoint(id)+'/apply',null);
 
 function planSummary({repo,base,target,changes}) {
-  return el('p',{},mono(repo),'의 기준 v'+base+'에서 '+changes.length+'개 경로가 변경됩니다. v'+target+
-    '의 내용을 새 버전으로 게시하며 기존 이력은 유지됩니다.');
+  if (uiLanguage === 'en') return el('p',{},mono(repo),
+    ` · ${changes.length} paths differ from v${base}. Publish v${target} as a new version and retain existing history.`);
+  return el('p',{},mono(repo),tr(" base v")+base+tr(" from ")+changes.length+tr(" paths will change. Publish v")+target+
+    tr(" as a new version and retain existing history."));
 }
 
 async function rollback(repo,base,target,protectedRepo) {
   const request = {repo,base,target,request_id:crypto.randomUUID()};
-  const review = div('stack',small('서버에서 변경 사항을 확인하고 있습니다.'));
-  modal('저장소 전체 롤백',review);
+  const review = div('stack',small(tr("Checking changes on the server.")));
+  modal(tr("Roll back entire repository"),review);
   let preview;
   try {
     preview = await api('/previews',request);
   } catch (err) {
-    review.replaceChildren(div('error',explain(err)),btn('비교 새로 고침',navigate));
+    review.replaceChildren(div('error',explain(err)),btn(tr("Refresh comparison"),navigate));
     return;
   }
   if (!review.isConnected || !dialog.open) return;
@@ -564,23 +840,23 @@ async function rollback(repo,base,target,protectedRepo) {
       } else {
         dialog.close();
         location.hash = planUrl(repo,plan.plan_id);
-        notice('롤백 계획을 저장했습니다.');
+        notice(tr("Rollback plan saved."));
       }
     } catch (err) {
       error.append(explain(err));
-      if (plan) error.append(link('저장된 계획 확인',planUrl(repo,plan.plan_id)));
-      else if (err.status === 409) error.append(btn('비교 새로 고침',navigate));
+      if (plan) error.append(link(tr("View saved plan"),planUrl(repo,plan.plan_id)));
+      else if (err.status === 409) error.append(btn(tr("Refresh comparison"),navigate));
     } finally { busy(false); }
   }
   review.replaceChildren(planSummary(preview),changesPanel(preview.changes),error,
-    small(protectedRepo ? '저장 후 다른 승인자 한 명의 승인이 필요합니다.' : '계획만 저장하면 현재 버전은 바뀌지 않습니다.'),
-    actions(btn('계획 저장',() => submit(false),protectedRepo ? 'primary' : ''),!protectedRepo && btn('롤백 게시',() => submit(true),'primary','undo')));
+    small(protectedRepo ? tr("One other reviewer must approve the saved plan.") : tr("Saving a plan leaves the current version unchanged.")),
+    actions(btn(tr("Save plan"),() => submit(false),protectedRepo ? 'primary' : ''),!protectedRepo && btn(tr("Publish rollback"),() => submit(true),'primary','undo')));
 }
 
 let expiryTimer;
 async function plansView(repo,head,id,container,access,session) {
-  const input = el('input',{placeholder:'저장한 계획 ID',required:true,value:id,autocomplete:'off'});
-  const lookup = el('form',{class:'row controls'},div('flex',field('계획 ID',input)),el('button',{},'조회'));
+  const input = el('input',{placeholder:tr("Saved plan ID"),required:true,value:id,autocomplete:'off'});
+  const lookup = el('form',{class:'row controls'},div('flex',field(tr("Plan ID"),input)),el('button',{},tr("Look up")));
   lookup.onsubmit = event => {
     event.preventDefault();
     const href = planUrl(repo,input.value.trim());
@@ -591,12 +867,12 @@ async function plansView(repo,head,id,container,access,session) {
   input.oninput = () => { result.hidden = input.value.trim() !== id; };
   container.replaceChildren(div('stack',lookup,result));
   if (!id) {
-    result.append(small(access.release ? '버전 이력에서 복구할 버전을 고르고 변경 사항을 검토한 뒤 계획을 저장하세요.' : '전달받은 계획 ID를 입력해 변경 사항을 검토하세요.'),
-      div('row',link('버전 이력 보기',route(repo,'/versions'),'btn')));
+    result.append(small(access.release ? tr("Select a version to restore, review changes and save the plan.") : tr("Enter the plan ID to review changes.")),
+      div('row',link(tr("View version history"),route(repo,'/versions'),'btn')));
     return;
   }
   if (!/^[a-f0-9]+$/.test(id)) {
-    result.append(div('error','계획 ID의 형식을 확인하세요.'));
+    result.append(div('error',tr("Check the plan ID format.")));
     return;
   }
   let plan,review;
@@ -609,76 +885,77 @@ async function plansView(repo,head,id,container,access,session) {
   if (!container.isConnected) return;
   const {preview,expires_at,plan_id} = plan;
   if (preview.repo !== repo || plan_id !== id) {
-    result.append(div('error','계획과 현재 저장소가 일치하지 않습니다.'));
+    result.append(div('error',tr("Plan belongs to a different repository.")));
     return;
   }
   const state = div('stack');
   const currentLink = new URL(planUrl(repo,id),location).href;
   result.append(div('card',
-    div('row spread',el('h3',{},'롤백 계획'),copy('계획 주소 복사',currentLink)),
-    div('',small('계획 ID'),mono(plan_id)),div('',small('요청 ID'),mono(preview.request_id)),
-    small('적용 기한 · '+when(expires_at)),planSummary(preview),
-    div('box',div('row wrap',small('요청자'),who(review.requester || '개발 모드')),
-      small(review.required ? '승인자 · '+(review.approvers.join(', ') || '승인 대기 중') : '별도 승인 없이 적용 가능')),
+    div('row spread',el('h3',{},tr("Rollback plan")),copy(tr("Copy plan URL"),currentLink)),
+    div('',small(tr("Plan ID")),mono(plan_id)),div('',small(tr("Request ID")),mono(preview.request_id)),
+    small(tr("Apply by · ")+when(expires_at)),planSummary(preview),
+    div('box',div('row wrap',small(tr("Requested by")),who(review.requester || tr(" Development mode"))),
+      small(review.required ? tr("Reviewer · ")+(review.approvers.join(', ') || tr("Awaiting approval")) : tr("No approval required"))),
     state),changesPanel(preview.changes));
   function render() {
     if (!state.isConnected) return;
     if (plan.result) {
-      state.replaceChildren(div('row wrap',badge('적용 완료'),
-        link('게시된 v'+plan.result.version,snapshotUrl(repo,plan.result.version)),
-        link('작업 결과',jobUrl(repo,plan.result.request_id))));
+      state.replaceChildren(div('row wrap',badge(tr("Applied")),
+        link(tr("Published v")+plan.result.version,snapshotUrl(repo,plan.result.version)),
+        link(tr("Job result"),jobUrl(repo,plan.result.request_id))));
       return;
     }
     const remaining = expires_at*1000-Date.now();
     if (remaining <= 0 || head !== preview.base) {
-      state.replaceChildren(div('error',remaining <= 0 ? '계획이 만료됐습니다.' :
-        '기준 버전이 바뀌었습니다. 현재 v'+head+'에서 다시 검토하세요.'),
-        link('현재 버전과 비교',diffUrl(repo,head,preview.target)));
+      state.replaceChildren(div('error',remaining <= 0 ? tr("Plan expired.") :
+        tr("Base version changed. Review again at v")+head+tr(".")),
+        link(tr("Compare with current version"),diffUrl(repo,head,preview.target)));
       return;
     }
     const error = el('div',{role:'alert',class:'error'});
-    const apply = btn('계획 적용',async () => {
+    const apply = btn(tr("Apply plan"),async () => {
       apply.disabled = true;
       error.replaceChildren();
       clearTimeout(expiryTimer);
       try {
         plan.result = await applyPlan(plan_id);
         if (result.isConnected) navigate();
-        notice('v'+plan.result.version+' 게시 완료',link('작업 결과',jobUrl(repo,plan.result.request_id),''));
+        notice('v'+plan.result.version+tr(" Published"),link(tr("Job result"),jobUrl(repo,plan.result.request_id),''));
       } catch (err) {
-        error.append(explain(err),btn('계획 새로 고침',navigate));
+        error.append(explain(err),btn(tr("Refresh plan"),navigate));
         if (err.status !== 409 && err.status !== 410) apply.disabled = false;
       }
     },'primary','undo');
     const pending = review.required && !review.approved;
     const self = session.dev ? !review.requester : review.requester === session.name;
-    const approve = btn('계획 승인',async () => {
+    const approve = btn(tr("Approve plan"),async () => {
       approve.disabled = true;
       try {
         await api(planEndpoint(id)+'/approve',{});
         if (result.isConnected) navigate();
-        notice('롤백 계획을 승인했습니다.');
+        notice(tr("Rollback plan approved."));
       } catch (err) {
-        error.replaceChildren(explain(err),btn('계획 새로 고침',navigate));
+        error.replaceChildren(explain(err),btn(tr("Refresh plan"),navigate));
         approve.disabled = false;
       }
     },'primary');
     const action = pending ? (access.approve && !self && approve) : self && access.release && apply;
-    const status = pending ? '승인 대기' : review.required ? '승인 완료' : '적용 대기';
+    const status = pending ? tr("Pending approval") : review.required ? tr("Approved") : tr("Ready to apply");
     state.replaceChildren(div('row spread wrap',badge(status,'edit'),action),error);
-    if (self && pending) state.append(small('다른 승인자에게 계획 주소를 전달하세요.'));
-    if (!pending && (!self || !access.release)) state.append(small('롤백 권한이 있는 요청자만 적용할 수 있습니다.'));
+    if (self && pending) state.append(small(tr("Share the plan URL with a different reviewer.")));
+    if (!pending && (!self || !access.release)) state.append(small(tr("Only the requester with rollback permission can apply it.")));
     expiryTimer = setTimeout(render,Math.min(remaining,2147483647));
   }
   render();
 }
 
 async function diffView(repo,head,from,to,container,access) {
-  const number = n => el('input',{type:'number',min:0,max:head,required:true,value:n});
+  // A non-default branch can be newer than the default head.
+  const number = n => el('input',{type:'number',min:0,required:true,value:n});
   const source = number(from);
   const target = number(to);
-  const form = el('form',{class:'row controls wrap'},field('기준 버전',source),field('비교 버전',target),
-    el('button',{},icon('compare'),'비교'));
+  const form = el('form',{class:'row controls wrap'},field(tr("Base version"),source),field(tr("Compare version"),target),
+    el('button',{},icon('compare'),tr("Compare")));
   form.onsubmit = event => {
     event.preventDefault();
     location.hash = diffUrl(repo,source.valueAsNumber,target.valueAsNumber);
@@ -686,16 +963,69 @@ async function diffView(repo,head,from,to,container,access) {
   container.replaceChildren(form);
   const changes = await api(endpoint(repo)+'/diff'+query({from,to}));
   const action = access.release && from === head && to < head && changes.length ?
-    btn('v'+to+' 롤백 검토',() => rollback(repo,head,to,access.approval_required),'','undo') : null;
-  const review = div('stack',div('row spread wrap',el('h3',{},'v'+from+' → v'+to+' · 변경 '+changes.length+'개'),action),
+    btn('v'+to+tr(" Review rollback"),() => rollback(repo,head,to,access.approval_required),'','undo') : null;
+  const review = div('stack',div('row spread wrap',el('h3',{},'v'+from+' → v'+to+tr(" · Changes ")+changes.length+localized("","개")),action),
     changesPanel(changes));
   form.oninput = () => { review.hidden = source.valueAsNumber !== from || target.valueAsNumber !== to; };
   form.oninput();
   container.append(review);
 }
-async function jobsView(repo,id,container) {
-  const input = el('input',{value:id,placeholder:'작업 ID 입력',required:true,pattern:'[A-Za-z0-9_\\-]{1,80}'});
-  const form = el('form',{class:'row'},div('flex',field('작업 ID',input)),el('button',{},'조회'));
+async function checkResult(sequence) {
+  const body = div('stack',small(tr("Reading results.")));
+  modal(tr("Check result #")+sequence,body);
+  try {
+    const e = await api('/gates/results/'+sequence);
+    body.replaceChildren(div('row',badge(e.outcome),mono(e.tool+' v'+e.revision)),
+      small(e.channel+tr(" · Policy v")+e.policy+' · '+e.bundle),mono(e.digest),
+      el('p',{},e.detail || tr("No details provided.")),small(tr("Request ID ")+e.request_id));
+  } catch (err) { body.replaceChildren(div('error',explain(err))); }
+}
+
+function jobList(repo,container) {
+  const labels = {publish:tr("Publish"),rollback:tr("Restore"),sync:tr("Sync"),scan:tr("Checks")};
+  const states = {submitted:tr("Submitted"),committed:tr("Published"),waiting:tr("Pending approval"),queued:tr("Waiting"),
+    running:tr("Running"),succeeded:tr("Completed"),failed:tr("Failed"),cancelled:tr("Cancel"),rejected:tr("Rejected"),skipped:tr(" Skipped")};
+  const menu = el('select',{change:() => load(true)});
+  const rows = div('stack');
+  const more = btn(tr("More jobs"),() => load(false));
+  const error = div('error');
+  const limit = 50;
+  let before;
+  async function load(reset) {
+    if (reset) { before = null; rows.replaceChildren(); }
+    more.disabled = menu.disabled = true;
+    error.hidden = true;
+    const args = {limit};
+    if (before != null) args.before = before;
+    if (menu.value) args.kind = menu.value;
+    try {
+      const page = await api(endpoint(repo)+'/jobs'+query(args));
+      menu.replaceChildren(...page.kinds.map(k => option(k,labels[k] ? labels[k]+' · '+k : k)));
+      menu.value = page.kind;
+      for (const job of page.jobs) {
+        const info = [job.channel,job.bundle,job.tool,job.request_id].filter(Boolean).join(' · ');
+        const action = page.kind === 'scan' ? btn(tr("View check results"),() => checkResult(job.sequence)) :
+          page.kind === 'sync' ? link(tr("Sync"),route(repo,'/sync')) : link(tr("Publications"),jobUrl(repo,job.request_id));
+        rows.append(div('card',div('row wrap',mono('#'+job.sequence),badge(states[job.state] || job.state),
+          small('v'+job.version+' · '+when(job.created_at)),action),small(info)));
+        before = job.sequence;
+      }
+      if (!rows.children.length) rows.append(small(tr("No jobs of this type.")));
+      more.hidden = page.jobs.length < limit || before === 1;
+      more.textContent = tr("More jobs");
+    } catch (err) {
+      error.textContent = explain(err);
+      error.hidden = more.hidden = false;
+      more.textContent = tr("Retry");
+    } finally { more.disabled = menu.disabled = false; }
+  }
+  container.append(field(tr("Job type"),menu),rows,error,more);
+  return load(true);
+}
+
+async function jobsView(repo,id,container,admin) {
+  const input = el('input',{value:id,placeholder:tr("Enter job ID"),required:true,pattern:'[A-Za-z0-9_\\-]{1,80}'});
+  const form = el('form',{class:'row'},div('flex',field(tr("Job ID"),input)),el('button',{},tr("Look up")));
   form.onsubmit = event => {
     event.preventDefault();
     location.hash = jobUrl(repo,input.value);
@@ -703,15 +1033,34 @@ async function jobsView(repo,id,container) {
   const result = div('stack');
   container.replaceChildren(div('stack',form,result));
   if (!id) {
-    result.append(small('버전 이력에서 게시 작업을 선택하거나 작업 ID를 입력하세요.'));
+    result.append(small(tr("Choose a publication in version history or enter a job ID.")));
+    if (admin) await jobList(repo,result);
     return;
   }
   try {
     const job = await api(endpoint(repo)+'/jobs/'+encodeURIComponent(id));
-    result.append(div('card',div('row',badge('완료'),el('h3',{},job.rollback_from == null ?
-      '파일 게시' : 'v'+job.rollback_from+' 롤백')),mono(job.request_id),small(when(job.created_at)),
-      div('row',link('게시된 v'+job.version,snapshotUrl(repo,job.version),'btn'),
-        copy('작업 주소 복사',location.href))));
+    result.append(div('card',div('row',badge(tr("Completed")),el('h3',{},job.rollback_from == null ?
+      tr("Publish files") : 'v'+job.rollback_from+tr(" restored"))),mono(job.request_id),small(when(job.created_at)),
+      div('row',link(tr("Published v")+job.version,snapshotUrl(repo,job.version),'btn'),
+        copy(tr("Copy job URL"),location.href))));
+    if (/^ghb-[a-f0-9]{64}$/.test(job.request_id)) {
+      await githubBuildInfo(repo,job,result).catch(() => result.append(small(tr("Build provenance unavailable."))));
+    }
+    const {files} = await api(endpoint(repo)+'/files'+query({version:job.version}));
+    const list = div('panel');
+    let offset = 0;
+    const more = btn(tr("More files"),next);
+    function next() {
+      for (const item of files.slice(offset,offset+25)) {
+        list.append(div('row wrap spread account-row',mono(item.path),small(bytes(item.size))));
+      }
+      offset += 25;
+      more.hidden = offset >= files.length;
+    }
+    if (files.length) {
+      next();
+      result.append(el('h3',{},tr("Published files ")+files.length+localized("","개")),list,more);
+    }
   } catch (err) {
     result.append(div('error',explain(err)));
   }
@@ -725,42 +1074,54 @@ function repository(repo,[page='files',a,b],rights,session,source,candidates,set
   const tabs = div('tabs');
   const pinned = (page === 'files' || page === 'oci') && a != null;
   const version = pinned ? Number(a) : head;
-  const pages = {files:'파일'};
+  const pages = {files:localized("Files","파일")};
   if (!source && ociComponent(name)) pages.oci = 'OCI';
-  pages.versions = '버전 이력';
-  pages.diff = '비교';
-  if (!archived && access.maintain && !access.approval_required && head > 0) pages.merge = '포크 병합';
-  if (rights.release || rights.approve) pages.plans = '계획';
-  if (source) pages.sync = '동기화';
-  else pages.jobs = '작업';
-  if (access.maintain) pages.shares = '공유 링크';
-  if (session.admin) pages.distribution = source ? '설치 안내' : '공개 배포';
-  pages.access = '권한';
-  if (settings) pages.settings = '설정';
+  pages.versions = tr("Version history");
+  pages.diff = tr("Compare");
+  if (settings && !source && !repo.group && head > 0) pages.refs = tr("Branches and labels");
+  if (!archived && access.maintain && !access.approval_required && head > 0) pages.merge = tr("Merge fork");
+  if (rights.release || rights.approve) pages.plans = tr("Plans");
+  if (source) pages.sync = tr("Sync");
+  if (!source || session.admin) pages.jobs = tr("Jobs");
+  if (access.manage && access.publish && !source && !repo.group) pages.requests = tr("File requests");
+  if (access.maintain) pages.shares = tr("Share links");
+  if (session.admin) pages.distribution = source ? tr("Installation") : tr("Public distribution");
+  pages.access = tr("Permissions");
+  if (!source && access.publish) pages.github = tr("CI/CD integration");
+  if (settings) pages.settings = tr("Settings");
+  if (rights.paths) for (const key of Object.keys(pages)) {
+    if (!['files','diff'].includes(key)) delete pages[key];
+  }
   for (const [key,label] of Object.entries(pages)) {
     const href = key === 'files' ? (pinned ? snapshotUrl(name,version) : route(name)) :
       key === 'oci' ? ociRoute(name,pinned ? version : null) : route(name,'/'+key);
     tabs.append(el('a',{href,'aria-current':key === page ? 'page' : null},label));
   }
   const fork = session.admin && !access.approval_required && version > 0 &&
-    btn('포크',() => forkRepo(repo,version,source?.mode === 'proxy'));
+    btn(tr("Fork"),() => forkRepo(repo,version,source?.mode === 'proxy' && (source.files_mode || source.config.format)));
   const format = page === 'oci' ? 'OCI' : 'Files';
-  const kind = source ? formats[source.config.format]+' · '+sourceModes[source.mode]+' · 읽기 전용' :
+  const kind = source ? formats[source.config.format]+' · '+sourceModes[source.mode]+tr(" · Read only") :
     session.admin ? format+' · Hosted' : format;
-  main.replaceChildren(title(name,div('row wrap',archived && badge('보관 중 · 읽기 전용','subtle'),badge('현재 v'+head),fork),kind),tabs,section);
+  main.replaceChildren(title(name,div('row wrap',archived && badge(tr("Archived · Read only"),'subtle'),badge(tr("Current v")+head),fork),kind),tabs,section);
+  if (rights.paths) tabs.before(el('details',{class:'box',open:rights.paths.length <= 3},
+    el('summary',{},tr("Files path permissions · ")+rights.paths.length+localized("","건")),small(grantNotice),
+    rights.paths.map(g => grantSummary(name,g))));
   if (page === 'oci' && pages.oci) return ociView(repo,a,section,access,session);
+  if (page === 'refs' && pages.refs) return referencesView(name,access,settings,section);
   if (page === 'merge' && pages.merge) return mergeView(repo,candidates,section);
   if (page === 'sync' && source) return syncView(name,section);
   if (page === 'files') return filesView(name,head,a,section,access,settings);
   if (page === 'versions') return versionsView(name,head,section,access);
   if (page === 'diff') return diffView(name,head,Number(a ?? Math.max(head-1,0)),Number(b ?? head),section,access);
   if (page === 'plans' && pages.plans) return plansView(name,head,decodeURIComponent(a || ''),section,access,session);
+  if (page === 'requests' && pages.requests) return requestsView(name,section,a);
   if (page === 'shares' && pages.shares) return sharesView(name,section,access);
   if (page === 'distribution' && session.admin) return distributionView(name,head,access,section,source,archived);
-  if (page === 'settings' && settings) return settingsView(name,settings,rights.manage,section);
+  if (page === 'github' && pages.github) return githubView(repo,section);
+  if (page === 'settings' && settings) return settingsView(name,settings,rights.manage,section,session.admin && !source && !repo.group,head,rights.unprotect);
   if (page === 'access') return accessView(name,rights,session,section,source);
-  if (page === 'jobs') return jobsView(name,a || '',section);
-  throw new Error('주소를 확인하세요.');
+  if (page === 'jobs') return jobsView(name,a || '',section,session.admin);
+  throw new Error(tr("Check the URL."));
 }
 
 let generation = 0;
@@ -774,9 +1135,9 @@ async function navigate() {
   if (dialog.open) dialog.close();
   const [name,...parts] = location.hash.slice(2).split('/');
   main.setAttribute('aria-busy','true');
-  main.replaceChildren(small('불러오는 중…'));
-  document.title = (name || '저장소')+' · pkgpod';
-  $('#location').textContent = name || '전체';
+  main.replaceChildren(small(tr("Loading…")));
+  document.title = (name || tr("Repository"))+' · pkgpod';
+  $('#location').textContent = name || tr("All");
   try {
     const session = await api('/auth/me');
     session.passkeys = !session.dev && await passkeysAvailable;
@@ -787,6 +1148,7 @@ async function navigate() {
     const [repos,sources] = await Promise.all([api('/repos'),
       session.admin && name !== '@' ? api('/sources') : []]);
     if (current !== generation) return;
+    if (podNavigation.refresh(session,repos,name)) return;
     $('#count').textContent = repos.length;
     $('#home').setAttribute('aria-current',name ? 'false' : 'page');
     $('#shortcuts').replaceChildren(...repos.map(r => el('a',{
@@ -797,7 +1159,12 @@ async function navigate() {
       await groupView(repo,parts,repos);
     } else if (repo) {
       const source = sources.find(item => item.input.name === name)?.input;
-      const [access,settings] = await Promise.all([api(endpoint(name)+'/access'),
+      const [access,settings] = await Promise.all([api(endpoint(name)+'/access').catch(async err => {
+        if (err.status !== 403 || session.admin) throw err;
+        const paths = await api(endpoint(name)+'/paths');
+        if (!paths.grants.length) throw err;
+        return {read:true,paths:paths.grants,publish:paths.grants.some(g=>g.role!=='reader')};
+      }),
         source || repo.group ? null : api(endpoint(name)+'/settings').catch(err => {
           // Only instance admins know which repositories are managed sources.
           if (!session.admin && err.status === 403) return null;
@@ -807,13 +1174,13 @@ async function navigate() {
       const candidates = parts[0] === 'merge' ? repos.filter(r => !upstream.has(r.name)) : [];
       if (current === generation) await repository(repo,parts,access,session,source,candidates,settings);
     } else if (name === '@') await accountView(parts[0],session,repos,current,parts[1]);
-    else if (name) throw new Error('저장소를 찾지 못했습니다.');
+    else if (name) throw new Error(tr("Repository not found."));
     else home(repos,session,new Map(sources.map(s => [s.input.name,s.input])));
   } catch (err) {
     if (current !== generation) return;
     if (err.status === 401) return login();
-    main.replaceChildren(empty('help','화면을 불러오지 못했습니다',explain(err),
-      div('row',btn('다시 시도',navigate),link('전체 저장소','#/','btn'))));
+    main.replaceChildren(empty('help',tr("Could not load this page"),explain(err),
+      div('row',btn(tr("Retry"),navigate),link(tr("All repositories"),'#/','btn'))));
   } finally {
     if (current === generation) main.removeAttribute('aria-busy');
   }
@@ -823,16 +1190,16 @@ function theme() {
   const value = localStorage.getItem('theme') || 'auto';
   document.documentElement.dataset.theme = value === 'auto' ? media.matches ? 'dark' : 'light' : value;
   const next = {auto:'light',light:'dark',dark:'auto'}[value];
-  const label = {auto:'시스템',light:'밝게',dark:'어둡게'};
+  const label = {auto:tr("System"),light:tr("Light"),dark:tr("Dark")};
   const button = $('#theme');
   button.replaceChildren(icon(value === 'dark' ? 'moon' : value === 'auto' ? 'monitor' : 'sun'));
-  button.title = '테마 '+label[value]+' → '+label[next];
+  button.title = tr("Theme ")+label[value]+' → '+label[next];
   button.setAttribute('aria-label',button.title);
-  button.onclick = () => { localStorage.setItem('theme',next); theme(); notice('테마 · '+label[next]); };
+  button.onclick = () => { localStorage.setItem('theme',next); theme(); notice(tr("Theme · ")+label[next]); };
 }
 function help() {
-  const shortcuts = [['/','목록 검색'],['↑ ↓','목록 이동'],['Enter','선택 항목 열기'],['Esc','대화상자 닫기 또는 검색 해제'],['?','단축키 보기']];
-  modal('단축키',div('stack',shortcuts.map(([key,hint]) => div('row spread',hint,el('kbd',{},key)))));
+  const shortcuts = [['Ctrl / ⌘ K',tr("Quick switcher")],['/',tr("Search list")],['↑ ↓',tr("Navigate list")],['Enter',tr("Open selection")],['Esc',tr("Close dialog or clear search")],['?',tr("Show shortcuts")]];
+  modal(tr("Keyboard shortcuts"),div('stack',shortcuts.map(([key,hint]) => div('row spread',hint,el('kbd',{},key)))));
 }
 document.addEventListener('keydown',event => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || dialog.open) return;

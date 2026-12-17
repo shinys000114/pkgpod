@@ -85,7 +85,12 @@ fn only_matching_immutable_indexes_survive_the_switch_until_expiry() -> Test {
 
 #[test]
 fn old_packages_must_be_raw_and_unambiguous_and_active_always_wins() -> Test {
-    for (format, filename) in [("deb", "pool/main/tool.deb"), ("rpm", "Packages/tool.rpm")] {
+    for (format, filename) in [
+        ("deb", "pool/main/tool.deb"),
+        ("deb", "pool/main/tool.dsc"),
+        ("deb", "pool/main/tool.orig.tar.gz"),
+        ("rpm", "Packages/tool.rpm"),
+    ] {
         let dir = tempfile::tempdir()?;
         let db = Database::open(dir.path().join("state"))?;
         db.create("os")?;
@@ -185,7 +190,9 @@ fn v6_migration_does_not_reopen_old_generations_or_retain_files_mounts() -> Test
     old.pragma_update(None, "application_id", crate::APPLICATION)?;
     old.pragma_update(None, "user_version", 6)?;
     old.execute("INSERT INTO repositories(name) VALUES ('os')", [])?;
-    let config = serde_json::to_string(&release("os", "", "legacy").config)?;
+    let mut config = release("os", "", "legacy").config;
+    config.repo_key = true;
+    let config = serde_json::to_string(&config)?;
     let legacy = index("deb", "", "retired");
     for (id, active) in [(1, false), (2, true)] {
         old.execute("INSERT INTO releases(id,repo,generation,host,prefix,config,fingerprint,created_at,active)
@@ -196,9 +203,23 @@ fn v6_migration_does_not_reopen_old_generations_or_retain_files_mounts() -> Test
         "INSERT INTO release_files VALUES(1,?1,?2,?3,0)",
         rusqlite::params![legacy.path, legacy.sha256, legacy.size],
     )?;
+    let signer = file("key.asc", "original certificate");
+    let signed = file("dists/stable/InRelease", "signed metadata");
+    for entry in [&signer, &signed] {
+        old.execute(
+            "INSERT INTO release_files VALUES(1,?1,?2,?3,0)",
+            rusqlite::params![entry.path, entry.sha256, entry.size],
+        )?;
+    }
     drop(old);
     let db = Database::open(&path)?;
     missing(&db, &legacy.path);
+    missing(&db, &signer.path);
+    missing(&db, "");
+    let (recorded, cert) = db.apt_proof("os", "1")?;
+    assert_eq!(recorded, signed);
+    assert_eq!(cert.sha256, signer.sha256);
+    assert!(db.apt_history("os")?[0].available);
     let hidden = index("deb", "", "user file");
     let mut files = release("os", "", "files");
     files.config.format = "files".into();

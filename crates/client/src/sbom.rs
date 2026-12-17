@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Evidence from individual pinned files. Do not join across manifests or
 //! promote version constraints to resolved versions.
+pub(crate) mod attributes;
+pub(crate) mod impact;
+pub(crate) mod licenses;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     io::{self, Write},
@@ -127,14 +130,14 @@ impl Inventory {
         let requirement = constraint(requirement);
         let state = if source.ecosystem == "npm" {
             "declared"
-        } else if to.is_some() {
+        } else if to.is_some_and(|pkg| pkg.version.is_some()) {
             "locked"
         } else {
             "unresolved"
         };
         self.relations.push(json!({
             "repo":source.pin.repo,"version":source.pin.version,"path":source.file.path,
-            "ecosystem":source.ecosystem,"context":from.framework,"kind":kind,"state":state,
+            "manifest_sha256":source.file.sha256,"ecosystem":source.ecosystem,"context":from.framework,"kind":kind,"state":state,
             "from":from.name,"from_version":from.version,"dependency":name,"requirement":requirement,
             "resolved_version":to.and_then(|p|p.version.as_deref())
         }));
@@ -272,13 +275,12 @@ fn npm(inv: &mut Inventory, source: &Source<'_>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn inspect(api: &Api, source: &Source<'_>, parse: bool) -> Result<Vec<u8>> {
-    let file = source.file;
+async fn inspect(api: &Api, pin: &Pin, file: &Entry, parse: bool) -> Result<Vec<u8>> {
     let req = api
         .client
-        .get(api.repo(&source.pin.repo, "download")?)
+        .get(api.repo(&pin.repo, "download")?)
         .query(&[("path", &file.path)])
-        .query(&[("version", source.pin.version)]);
+        .query(&[("version", pin.version)]);
     let mut response = checked(req).await?;
     let mut hash = Sha256::new();
     let mut remaining = file.size;
@@ -296,6 +298,34 @@ async fn inspect(api: &Api, source: &Source<'_>, parse: bool) -> Result<Vec<u8>>
         return Err(Error::protocol("file does not match bundle digest"));
     }
     Ok(bytes)
+}
+
+async fn document(api: &Api, pin: &Pin, file: &Entry) -> Result<Vec<u8>> {
+    inspect(api, pin, file, true).await
+}
+
+fn details(report: &Value, json: bool) -> Result<()> {
+    if json {
+        return print_json(report);
+    }
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, report).map_err(io::Error::other)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn local_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut data = Vec::new();
+    if !file.metadata()?.is_file()
+        || file.take(MAX_DOCUMENT + 1).read_to_end(&mut data)? as u64 > MAX_DOCUMENT
+    {
+        return Err(Error::input(
+            "expected a regular JSON file of at most 4 MiB",
+        ));
+    }
+    serde_json::from_slice(&data).map_err(|e| Error::input(format!("invalid JSON document: {e}")))
 }
 
 async fn inventory(api: &Api, manifest: &offline::Manifest) -> Result<Inventory> {
@@ -338,7 +368,7 @@ async fn inventory(api: &Api, manifest: &offline::Manifest) -> Result<Inventory>
                     {"name":"pkgpod:size","value":file.size.to_string()}
                 ]}));
             if checked.insert(&file.sha256) || parse {
-                let bytes = inspect(api, &source, parse).await?;
+                let bytes = inspect(api, pin, file, parse).await?;
                 match ecosystem {
                     "cargo" => cargo_lock(&mut inv, &source, &bytes)?,
                     "npm" => npm(&mut inv, &source, &bytes)?,

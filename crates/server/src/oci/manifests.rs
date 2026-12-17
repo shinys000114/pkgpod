@@ -3,6 +3,8 @@
 //! Tag pointers, media markers and reverse links are references to those
 //! same bytes, published as one catalog transaction.
 
+mod group;
+mod source;
 use super::{
     Failure, Image, Result, digest, fail, publish, publish_if_unchanged, snapshot, valid_tag,
 };
@@ -13,14 +15,16 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header, response::Builder},
     response::Response,
 };
-use futures_util::TryStreamExt;
+
+pub(crate) use group::validate_members;
 use pkgpod_model::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(crate) use source::{check_images, fetch};
 use std::collections::{BTreeMap, HashMap};
 use tokio::io::AsyncReadExt;
 
-const LIMIT: usize = 4 << 20;
+use crate::transfer::MANIFEST_BYTES as LIMIT;
 const MAX_DESCRIPTORS: usize = 4096;
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -217,27 +221,20 @@ fn reference_path(reference: &str) -> Result<String> {
 }
 
 async fn read_body(body: Body) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream
-        .try_next()
+    crate::transfer::bounded(body, LIMIT)
         .await
-        .map_err(|_| invalid("Manifest upload interrupted"))?
-    {
-        if chunk.len() > LIMIT - data.len() {
-            return Err(too_large());
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
+        .map_err(|err| match err.0 {
+            StatusCode::PAYLOAD_TOO_LARGE => too_large(),
+            StatusCode::BAD_REQUEST => invalid("Manifest upload interrupted"),
+            _ => err.into(),
+        })
 }
 
-async fn stored(s: &Service, file: &Entry) -> Result<Vec<u8>> {
+async fn stored(store: &crate::Store, file: &Entry) -> Result<Vec<u8>> {
     if file.size > LIMIT as u64 {
         return Err(too_large());
     }
-    let mut source = s
-        .store
+    let mut source = store
         .read(&file.sha256, file.size, None)
         .await?
         .reader
@@ -285,9 +282,14 @@ fn stored_type(files: &Files<'_>, image: &Image, sha: &str) -> Option<&'static s
     })
 }
 
-async fn get(s: &Service, image: &Image, reference: &str, req: Request) -> Result<Response> {
+pub(super) async fn get(
+    store: &crate::Store,
+    entries: &[Entry],
+    image: &Image,
+    reference: &str,
+    req: Request,
+) -> Result<Response> {
     let path = image.path(&reference_path(reference)?);
-    let entries = snapshot(s, image).await?;
     let files: Files = entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let file = files.get(path.as_str()).ok_or_else(missing)?;
     let sha = &file.sha256;
@@ -318,7 +320,7 @@ async fn get(s: &Service, image: &Image, reference: &str, req: Request) -> Resul
     let body = if req.method() == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(stored(s, file).await?)
+        Body::from(stored(store, file).await?)
     };
     response(builder.header(header::CONTENT_LENGTH, file.size), body)
 }
@@ -410,7 +412,7 @@ async fn put(s: &Service, image: &Image, reference: &str, req: Request) -> Resul
     let files = entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let (put, checks) = prepare(image, reference, &sha, size, &doc, media, &files)?;
     s.store.put_verified(&data[..], size, &sha).await?;
-    publish(s, image, put, Vec::new(), checks).await?;
+    publish(s, image, put, Vec::new(), checks, None).await?;
     let mut builder = Response::builder()
         .status(StatusCode::CREATED)
         .header(
@@ -472,7 +474,6 @@ pub(super) async fn handle(
     req: Request,
 ) -> Result<Response> {
     match *req.method() {
-        Method::GET | Method::HEAD => get(s, image, reference, req).await,
         Method::PUT => put(s, image, reference, req).await,
         Method::DELETE => {
             let entries = snapshot(s, image).await?;
@@ -547,7 +548,8 @@ impl Filter {
 }
 
 pub(super) async fn referrers(
-    s: &Service,
+    store: &crate::Store,
+    entries: &[Entry],
     image: &Image,
     subject: &str,
     req: Request,
@@ -572,7 +574,6 @@ pub(super) async fn referrers(
         .map(digest)
         .transpose()?
         .unwrap_or_default();
-    let entries = snapshot(s, image).await?;
     let files = entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut links: Vec<_> = entries
         .iter()
@@ -599,7 +600,7 @@ pub(super) async fn referrers(
             break;
         }
         let stored_media = stored_type(&files, image, &file.sha256).ok_or_else(missing)?;
-        let data = stored(s, file).await?;
+        let data = stored(store, file).await?;
         let (doc, media) = Document::parse(&data, Some(stored_media))?;
         let item = Referrer::new(file, doc, media, subject)?;
         if filter.artifact_type.is_none() || filter.artifact_type == item.artifact_type {

@@ -5,6 +5,33 @@ source headers. The terms below follow the SPDX BSD-3-Clause text.
 https://github.com/dignifiedquire/cx448/tree/58785c9ea154f646d03ccec4185f0a1ffa1c67e5
 https://github.com/spdx/license-list-data/blob/v3.26.0/text/BSD-3-Clause.txt
 
+Source acknowledgments and reference revisions
+
+cx448 was published by dignifiedquire. Its README identifies two bases,
+both declared BSD-3-Clause in their respective Cargo.toml files.
+
+crate-crypto/x448, author Kevaundray Wedderburn
+Contributors credited in Git history include Ralf Sager and StormWind Studios.
+https://github.com/crate-crypto/x448/tree/b134ae68d1181adc1b0f05eba6ccfdcc9c9905a4
+
+RustCrypto Developers, ed448, elliptic-curves PR 1121
+https://github.com/RustCrypto/elliptic-curves/tree/363ed9dc5a8d2184d6e96927755c958ed7480e6b/ed448
+
+Additional notices accompanying this text
+
+src/sign/signing_key.rs and src/sign/verifying_key.rs credit Thomas Pornin's
+CRRL implementation. The MIT terms are included in cx448-crrl.txt.
+https://github.com/pornin/crrl/blob/4cc7cbbe8796ee8d459b815d81318603279879e4/LICENSE
+
+The curve and scalar sources refer to curve25519-dalek. src/x448.rs
+references x25519-dalek. The signing API references ed25519-dalek.
+The BSD texts accompany this notice as cx448-curve25519-dalek.txt,
+cx448-x25519-dalek.txt and cx448-ed25519-dalek.txt, respectively.
+https://github.com/dalek-cryptography/curve25519-dalek/tree/fbf1fb5339b22eaf9925e520c90f1821f79ef5db
+
+These revisions document the sources of the notices. The crate does not
+identify the exact revision of every borrowed fragment.
+
 src/curve/montgomery.rs
 The original file was a part of curve25519-dalek.
 Copyright (c) 2016-2019 Isis Lovecruft, Henry de Valence

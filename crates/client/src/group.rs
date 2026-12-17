@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Group operations always select specific member versions. A preview never publishes.
+//! Members stay pinned. A Maven proxy fallback requires an explicit choice.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -13,6 +13,21 @@ use crate::http::{Api, Error, Result, read, repo_name};
 
 #[derive(Debug, Subcommand)]
 pub enum GroupCommand {
+    /// Publish through the configured hosted member and rebuild the public group.
+    Upload {
+        name: String,
+        /// Reviewed group version, not the member version.
+        #[arg(long)]
+        expected_version: u64,
+        #[arg(long)]
+        request_id: String,
+        /// Include a local file. Repeat to commit several files together.
+        #[arg(long,required=true,value_name="PATH=LOCAL",value_parser=crate::args::parse_put)]
+        put: Vec<crate::args::Upload>,
+        /// Confirm public access to the resulting snapshot.
+        #[arg(long, required = true)]
+        public: bool,
+    },
     /// List the current publications.
     List,
     /// Show selected packages, sources and the group version.
@@ -40,14 +55,20 @@ pub struct GroupArgs {
     /// Current group version, or 0 for a new group.
     #[arg(long, visible_alias = "base")]
     expected_version: u64,
-    /// Pin a repository version. Repeat for each of 2–32 members.
-    #[arg(long,required=true,value_name="REPO@VERSION",value_parser=parse_member)]
+    /// Pin a repository version. Repeat for each member.
+    #[arg(long,required_unless_present="live_proxy",value_name="REPO@VERSION",value_parser=parse_member)]
     member: Vec<GroupMember>,
-    /// Resolve conflicts by package name for deb and rpm, by exact input path for other formats.
+    /// Read missing Maven paths from this proxy. Live results are not part of the group snapshot.
+    #[arg(long, value_name = "REPO")]
+    live_proxy: Option<String>,
+    /// Route group uploads to this pinned hosted member. Not available for APT/RPM.
+    #[arg(long, value_name = "REPO")]
+    write_target: Option<String>,
+    /// Resolve by package name for deb and rpm, IMAGE:TAG for OCI, or exact input path.
     #[arg(long,value_name="PACKAGE_OR_PATH=REPO",value_parser=parse_preference)]
     prefer: Vec<Preference>,
     #[command(flatten)]
-    destination: Destination,
+    destination: Destination<false, true>,
 }
 
 fn parse_member(text: &str) -> std::result::Result<GroupMember, String> {
@@ -81,7 +102,7 @@ impl GroupArgs {
     fn build(self) -> Result<GroupInput> {
         repo_name(&self.name)?;
         let sources: HashSet<_> = self.member.iter().map(|m| m.repo.as_str()).collect();
-        if !(2..=32).contains(&self.member.len()) || self.member.len() != sources.len() {
+        if self.member.len() != sources.len() {
             return Err(Error::input("use 2–32 distinct repositories as members"));
         }
         let mut packages = HashSet::new();
@@ -92,12 +113,18 @@ impl GroupArgs {
                 ));
             }
         }
-        Ok(GroupInput {
+        let input = GroupInput {
             name: self.name,
+            live_proxy: self.live_proxy.unwrap_or_default(),
+            write_target: self.write_target.unwrap_or_default(),
             members: self.member,
             preferred: self.prefer,
             config: self.destination.into_input(self.expected_version)?,
-        })
+        };
+        input
+            .validate_membership()
+            .map_err(|e| Error::input(e.to_string()))?;
+        Ok(input)
     }
 }
 
@@ -105,6 +132,60 @@ pub(crate) async fn run(api: &Api, action: GroupCommand, json: bool) -> Result<(
     let client = &api.client;
     let url = api.root.join("groups").expect("constant relative URL");
     match action {
+        GroupCommand::Upload {
+            name,
+            expected_version,
+            request_id,
+            put,
+            public: _,
+        } => {
+            crate::http::request_id(&request_id)?;
+            repo_name(&name)?;
+            let mut endpoint = api.item("groups", &name)?;
+            let current: Group = read(
+                client
+                    .get(endpoint.clone())
+                    .query(&[("version", expected_version)]),
+            )
+            .await?;
+            let pins = current.preview.input;
+            let target = &pins.write_target;
+            let member = pins
+                .members
+                .iter()
+                .find(|m| m.repo == *target)
+                .ok_or_else(|| Error::input("this group is read-only"))?;
+            let mut paths = HashSet::new();
+            for item in &put {
+                crate::http::file_path(&item.path)?;
+                if !paths.insert(&item.path) || put.len() > 1000 {
+                    return Err(Error::input("expected up to 1000 distinct paths"));
+                }
+            }
+            let mut files = Vec::new();
+            for item in put {
+                let blob = crate::transfer::stage(api, target, &item.local).await?;
+                files.push(pkgpod_model::Entry {
+                    path: item.path,
+                    sha256: blob.sha256,
+                    size: blob.size,
+                });
+            }
+            let input = pkgpod_model::GroupUpload {
+                expected_version,
+                change: pkgpod_model::Publish {
+                    base: member.version,
+                    request_id,
+                    put: files,
+                    delete: vec![],
+                },
+            };
+            endpoint
+                .path_segments_mut()
+                .expect("HTTP URL")
+                .push("upload");
+            show(&read(client.post(endpoint).json(&input)).await?, json)
+        }
         GroupCommand::List => print(&read::<Vec<Group>>(client.get(url)).await?, json),
         GroupCommand::Show { name, version } => {
             repo_name(&name)?;
@@ -150,6 +231,10 @@ impl Row for Group {
             .members
             .iter()
             .map(|m| format!("{}@{}", m.repo, m.version))
+            .chain(
+                (!self.preview.input.live_proxy.is_empty())
+                    .then(|| format!("{}@live", self.preview.input.live_proxy)),
+            )
             .collect::<Vec<_>>();
         writeln!(
             out,
@@ -166,8 +251,21 @@ impl Row for Group {
 
 impl DisplayRows for GroupPreview {
     fn header(&self) -> String {
+        let target = if self.input.write_target.is_empty() {
+            String::new()
+        } else {
+            format!("Hosted upload target: {}\n", self.input.write_target)
+        };
+        let live = if self.input.live_proxy.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Live Maven proxy for missing paths: {} (outside the snapshot)\n",
+                self.input.live_proxy
+            )
+        };
         format!(
-            "{} choices, {} unresolved conflicts\nPACKAGE\tVERSION\tARCH\tSELECTED\tORIGIN\tSHA256\tPATH",
+            "{target}{live}{} choices, {} unresolved conflicts\nPACKAGE\tVERSION\tARCH\tSELECTED\tORIGIN\tSHA256\tPATH",
             self.choices.len(),
             self.conflicts
         )

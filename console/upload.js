@@ -63,42 +63,89 @@ const uploadDigest = (() => {
   };
 })();
 
+function uploadLimits(policy) {
+  const unit = n => n % 1024**3 === 0 ? (n / 1024**3)+' GiB' :
+    n % 1024**2 === 0 ? (n / 1024**2)+' MiB' : bytes(n);
+  return [
+    small(tr("Maximum per file ")+unit(policy.file_bytes)+tr(" · Per chunk ")+unit(policy.chunk_bytes)+
+      tr(" · Per publication ")+policy.changes.toLocaleString(uiLocale)+tr(" changes")),
+    el('details',{class:'box'},el('summary',{},tr("Request and format limits")),
+      div('stack',
+        small(tr("Files transfer separately. A single file request allows ")+unit(policy.object_bytes)+
+          tr(", a publication including paths and digests allows ")+unit(policy.publish_json_bytes)+localized(".","까지 허용합니다.")),
+        small(tr("Transfer timeout ")+policy.idle_seconds+tr(" s · Chunk retention ")+policy.checkpoint_seconds/3600+
+          tr(" hours. Reverse proxies may impose smaller limits.")),
+        small(tr("Package index inputs ")+unit(policy.registry_bytes)+tr(" · Up to ")+
+          policy.registry_files.toLocaleString(uiLocale)+tr(" files · Generated indexes total ")+unit(policy.registry_bytes)),
+        small(policy.registry_formats.map(id => formats[id] || id).join(' · ')),
+        small(tr("APT and RPM metadata total ")+unit(policy.metadata_bytes)),
+        small(tr("Direct OCI publishing · Per layer ")+unit(policy.oci_layer_bytes)+tr(" · Per manifest ")+unit(policy.oci_manifest_bytes))))];
+}
+
+// The browser reports bytes sent, not durable checkpoints. Pause only
+// between requests, after the current response has been processed.
+function sendFile(path,file,report) {
+  return new Promise((resolve,reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT','/api/v1'+path);
+    xhr.responseType = 'json';
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.upload.onprogress = event => report(tr("File transfer"),event.loaded,false,true);
+    xhr.onerror = xhr.onabort = () => reject(new TypeError(tr("Transfer interrupted.")));
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+        reject(requestError(path,xhr.status,xhr.response));
+      } else if (xhr.response.size !== file.size) {
+        reject(new Error(tr("Transferred size mismatch.")));
+      } else resolve(xhr.response);
+    };
+    xhr.send(file);
+  });
+}
+
 async function stageFile(repo,item,report) {
   const {file} = item;
-  if (file.size < uploadChunkSize) return api('/blobs'+query({repo}),file);
+  if (file.size < uploadChunkSize) {
+    report(tr("File transfer"),0);
+    return sendFile('/blobs'+query({repo}),file,report);
+  }
   const root = endpoint(repo)+'/uploads';
   if (!item.sha256) {
-    const hashing = offset => report('SHA-256 계산',offset);
+    const hashing = offset => report(tr("Computing SHA-256"),offset);
     hashing(0);
     item.sha256 = await uploadDigest(file,hashing);
   }
-  report('이전 전송 확인',0);
+  report(tr("Check previous transfer"),0);
   const {sha256} = item;
   // Ask for the committed offset again after every interruption, including
   // when a previous PUT may have succeeded without a response reaching us.
   const start = await api(root,{sha256,size:file.size});
   const path = root+'/'+encodeURIComponent(start.id);
-  const phase = start.offset ? '이어 올리기' : '파일 전송';
+  const phase = start.offset ? tr("Resume upload") : tr("File transfer");
   let offset = start.offset;
   if (start.sha256 !== sha256 || start.size !== file.size || !Number.isSafeInteger(offset) ||
-      offset < 0 || offset > file.size) throw new Error('서버의 전송 상태와 선택한 파일이 일치하지 않습니다.');
+      offset < 0 || offset > file.size) throw new Error(tr("Server upload state differs from the selected file."));
   report(phase,offset);
   while (offset < file.size) {
     const end = Math.min(offset+uploadChunkSize,file.size);
     const result = await api(path+query({offset}),file.slice(offset,end));
-    if (result.id !== start.id || result.offset !== end) throw new Error('서버의 전송 위치를 확인할 수 없습니다.');
+    if (result.id !== start.id || result.offset !== end) throw new Error(tr("Cannot determine server offset."));
     offset = end;
     report(phase,offset);
   }
-  report('서버에서 파일 확인',offset,true);
+  report(tr("Verify file on server"),offset,true);
   const blob = await api(path+'/finish',{});
-  if (blob.size !== file.size || blob.sha256 !== sha256) throw new Error('전송한 파일의 크기나 SHA-256이 다릅니다.');
+  if (blob.size !== file.size || blob.sha256 !== sha256) throw new Error(tr("Transferred size or SHA-256 mismatch."));
   return blob;
 }
 
 // The browser chooses a directory. The server alone interprets dates and
 // assigns the version numbers. Confirmation reuses the exact preview body.
-function foldDatesButton(repo,{files,version}) {
+function foldDatesButton(repo,snapshot) {
+  const choose = foldDates(repo,snapshot);
+  return choose && btn(tr("Group dated files"),choose);
+}
+function foldDates(repo,{files,version}) {
   const directories = new Set();
   for (const {path} of files) {
     let split = path.lastIndexOf('/');
@@ -113,43 +160,108 @@ function foldDatesButton(repo,{files,version}) {
   }
   if (!directories.size) return null;
   const endpointUrl = endpoint(repo)+'/fold-dates';
-  const folderName = path => path ? path+'/' : '저장소 전체';
+  const folderName = path => path ? path+'/' : tr("Entire repository");
   function choose(previous) {
-    const directory = select('대상 폴더',[...directories].sort().map(path => [path,folderName(path)]));
+    const directory = select(tr("Destination folder"),[...directories].sort().map(path => [path,folderName(path)]));
     directory.required = false; // The root directory has the empty value.
     if (previous != null) directory.value = previous;
-    const context = div('row wrap',who(repo),badge('기준 v'+version));
-    editor('날짜별 파일 통합',[context,
-      small('파일명에 있는 날짜(YYYYMMDD)를 빼고 같은 경로의 파일을 오래된 순으로 이력에 쌓습니다.'),
+    const context = div('row wrap',who(repo),badge(tr("Base v")+version));
+    editor(tr("Group dated files"),[context,
+      small(tr("Remove YYYYMMDD from filenames and add each file to path history in chronological order.")),
       div('box',mono('hello-20261001.img → hello.img'),mono('hello-20261101.img → hello.img')),
-      field('대상 폴더',directory),
-      small('검색 필터와 관계없이 하위 폴더까지 검사합니다. 대상 경로가 이미 있으면 건너뜁니다. 한 번에 1,000개까지 통합할 수 있습니다.')],
-      '미리보기',async () => {
+      field(tr("Destination folder"),directory),
+      small(tr("Include subfolders regardless of filters. Skip existing destinations. Up to 1,000 files per operation."))],
+      tr("Preview"),async () => {
         const input = {base:version,request_id:crypto.randomUUID(),directory:directory.value};
         return {input,preview:await api(endpointUrl+'/preview',input)};
       },review);
   }
   function review({input,preview:{moves,skipped}}) {
-    const change = btn('폴더 변경',() => choose(input.directory));
-    const heading = div('row wrap spread',div('flex',who(folderName(input.directory)),small(repo+' · 기준 v'+version)),change);
+    const change = btn(tr("Change folder"),() => choose(input.directory));
+    const heading = div('row wrap spread',div('flex',who(folderName(input.directory)),small(repo+tr(" · Base v")+version)),change);
     const omitted = skipped.length > 0 && div('box',
-      el('h3',{},'건너뜀 '+skipped.length+'개 · 기존 경로 유지'),skipped.map(path => div('mono',path)));
+      el('h3',{},tr(" Skipped ")+skipped.length+tr(" · Existing paths kept")),skipped.map(path => div('mono',path)));
     if (!moves.length) {
-      modal('통합 미리보기',div('stack',heading,
-        small('통합할 파일이 없습니다. 대상 경로가 이미 있으면 건너뜁니다.'),omitted,
-        div('row end',btn('확인',() => dialog.close(),'primary'))));
+      modal(tr("Preview grouping"),div('stack',heading,
+        small(tr("Nothing to group. Existing destination paths are skipped.")),omitted,
+        div('row end',btn(tr("Confirm"),() => dialog.close(),'primary'))));
     } else {
       const rows = moves.map(({source,target,version}) => div('change',badge('v'+version),
-        div('jobs',small('원본 경로'),mono(source.path),small('대상 경로'),who(target))));
+        div('jobs',small(tr("Original path")),mono(source.path),small(tr("Destination path")),who(target))));
       const confirm = el('input',{type:'checkbox',required:true});
-      editor('통합 미리보기',[heading,
-        div('box','원본 파일 하나마다 새 저장소 버전이 생깁니다. 원본 경로는 이동한 버전부터 사라지며 이전 버전에서 내려받을 수 있습니다.'),
-        el('h3',{},'새 버전 '+moves.length+'개'),div('panel',rows),omitted,
-        check('원본 경로와 대상 경로, 새 버전을 확인했습니다.',confirm)],
-        '통합 적용',() => api(endpointUrl,input),result => saved(repo,result));
+      editor(tr("Preview grouping"),[heading,
+        div('box',tr("Each source file creates a version. Old paths remain downloadable in earlier versions.")),
+        el('h3',{},tr("New version ")+moves.length+localized("","개")),div('panel',rows),omitted,
+        check(tr("I checked original paths, destinations and new versions."),confirm)],
+        tr("Apply grouping"),() => api(endpointUrl,input),result => saved(repo,result));
     }
     dialog.scrollTop = 0;
     change.focus({preventScroll:true});
   }
-  return btn('날짜별 파일 통합',() => choose());
+  return () => choose();
+}
+
+// Compare the visible, pinned inventory locally. No file or path is sent to
+// the server. Closing the dialog cancels work at the next digest block.
+function compareFolderButton(repo,withInventory) {
+  const title = localized('Compare folder','폴더 비교');
+  if (!('webkitdirectory' in document.createElement('input'))) return null;
+  return btn(title,withInventory(snapshot => {
+    const input = el('input',{type:'file',hidden:true,multiple:true,webkitdirectory:true});
+    const scope = el('input',{type:'text',placeholder:'/',autocomplete:'off'});
+    const pick = btn(localized('Choose local folder','로컬 폴더 선택'),() => input.click(),'primary');
+    const status = el('div',{role:'status'});
+    const output = div('stack');
+    const active = () => dialog.open && dialog.contains(input);
+    const description = localized('Compares paths, sizes and SHA-256 with visible files in this version. Your files stay in the browser.',
+      '이 버전에서 볼 수 있는 파일과 경로, 크기, SHA-256을 비교합니다. 로컬 파일은 전송하지 않습니다.');
+    scope.oninput = () => { status.textContent = ''; output.replaceChildren(); };
+    input.onchange = async () => {
+      const files = Array.from(input.files);
+      input.value = '';
+      if (!files.length) return;
+      pick.disabled = scope.disabled = true;
+      output.replaceChildren();
+      try {
+        const prefix = scope.value === '/' ? '' : scope.value.replace(/\/$/,'');
+        if (prefix && !validPath(prefix)) {
+          throw new Error(localized('Enter a relative folder path.','상대 폴더 경로를 입력하세요.'));
+        }
+        const base = prefix ? prefix+'/' : '';
+        const remaining = new Map(snapshot.files.filter(f => f.path.startsWith(base)).map(f => [f.path,f]));
+        const rows = [];
+        let equal = 0;
+        for (const [index,file] of files.entries()) {
+          if (!active()) return;
+          const path = base+file.webkitRelativePath.split('/').slice(1).join('/');
+          if (!validPath(path)) throw new Error(localized('Unsupported file path','지원하지 않는 파일 경로')+' · '+path);
+          const remote = remaining.get(path);
+          remaining.delete(path);
+          status.textContent = (index+1)+' / '+files.length+' · '+path;
+          if (!remote) rows.push([localized('Local only','로컬에만 있음'),path]);
+          else if (file.size !== remote.size || await uploadDigest(file,() => {
+            if (!active()) throw new DOMException('Cancelled','AbortError');
+          }) !== remote.sha256) rows.push([localized('Changed','내용 다름'),path]);
+          else equal++;
+        }
+        for (const path of remaining.keys()) rows.push([localized('Remote only','저장소에만 있음'),path]);
+        status.textContent = localized('Matched','일치')+' '+equal+' · '+localized('Differences','차이')+' '+rows.length;
+        if (rows.length) {
+          const list = div('panel');
+          const pager = filePager(render);
+          function render() {
+            list.replaceChildren(...pager.page(rows,'').map(([label,path]) => div('change',badge(label),mono(path))));
+          }
+          render();
+          output.replaceChildren(pager.view,list);
+        }
+      } catch (err) {
+        if (active()) status.textContent = err.message;
+      } finally {
+        pick.disabled = scope.disabled = false;
+      }
+    };
+    modal(title,div('stack',mono(repo+' · v'+snapshot.version),small(description),
+      field(localized('Repository folder','저장소 폴더'),scope),input,pick,status,output));
+  }),'','compare');
 }

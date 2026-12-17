@@ -4,6 +4,8 @@
 
 use std::{fs::File, io::Read, path::Path, time::Duration};
 
+use super::{Params, Payload, Service, body, error::ApiResult, m, params};
+use axum::{Json, extract::Path as ApiPath};
 use hmac::{Hmac, Mac};
 use pkgpod_sqlite::{
     Database,
@@ -36,6 +38,8 @@ pub(crate) fn start(
     db: Database,
     url: Option<&str>,
     key_file: Option<&Path>,
+    all_events: bool,
+    config: Option<&Path>,
 ) -> Result<Option<task::JoinHandle<()>>, String> {
     let (url, key_file) = match (url, key_file) {
         (None, None) => {
@@ -64,9 +68,12 @@ pub(crate) fn start(
         .build()
         .map_err(|_| "Could not initialize webhook client")?;
     let target = Sha256::digest(url.as_str().as_bytes()).into();
-    let queue = Queue::configure(db, Some(target))
-        .map_err(|e| e.to_string())?
-        .expect("configured webhook target");
+    let queue = match config {
+        Some(path) => Queue::selected(db, target, super::WebhookPolicy::load(path)?),
+        None => Queue::subscribe(db, Some(target), all_events),
+    }
+    .map_err(|e| e.to_string())?
+    .expect("configured webhook target");
     Ok(Some(task::spawn(worker(queue, client, url, key))))
 }
 
@@ -74,8 +81,11 @@ async fn send(client: &Client, url: &Url, key: &Signer, delivery: &Delivery) -> 
     let mut mac = key.clone();
     mac.update(delivery.payload.as_bytes());
     let signature = hex::encode(mac.finalize().into_bytes());
-    client
-        .post(url.clone())
+    let mut request = client.post(url.clone());
+    if let Some(revision) = &delivery.revision {
+        request = request.header("X-Pkgpod-Template", revision);
+    }
+    request
         .header("Content-Type", "application/json")
         .header("X-Pkgpod-Delivery", &delivery.id)
         .header("X-Pkgpod-Attempt", delivery.attempt.to_string())
@@ -120,4 +130,36 @@ async fn worker(queue: Queue, client: Client, url: Url, key: Signer) {
             sleep(Duration::from_secs(5)).await;
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Page {
+    after: Option<u64>,
+    limit: Option<u32>,
+}
+
+pub(super) async fn list(s: Service, input: Params<Page>) -> ApiResult<Json<Vec<m::WebhookEvent>>> {
+    let page = params(input)?;
+    s.query(move |db| db.webhook_events(page.after.unwrap_or(0), page.limit.unwrap_or(50)))
+        .await
+        .map(Json)
+}
+
+pub(super) async fn detail(
+    s: Service,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<m::WebhookDetail>> {
+    s.query(move |db| db.webhook_detail(&id)).await.map(Json)
+}
+
+pub(super) async fn retry(
+    s: Service,
+    ApiPath(id): ApiPath<String>,
+    input: Payload<m::WebhookRetry>,
+) -> ApiResult<Json<m::WebhookEvent>> {
+    let retry = body(input)?;
+    s.query(move |db| db.webhook_retry(&id, retry.expected_attempt))
+        .await
+        .map(Json)
 }

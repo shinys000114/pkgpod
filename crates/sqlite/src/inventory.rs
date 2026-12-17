@@ -70,7 +70,9 @@ impl Inventory {
             "CREATE TEMP TABLE live(hash TEXT PRIMARY KEY) WITHOUT ROWID;
              INSERT OR IGNORE INTO live SELECT sha256 FROM entries WHERE sha256 IS NOT NULL;
              INSERT OR IGNORE INTO live SELECT sha256 FROM release_files;
-             INSERT OR IGNORE INTO live SELECT sha256 FROM staged_objects;",
+             INSERT OR IGNORE INTO live SELECT sha256 FROM registry_cache;
+             INSERT OR IGNORE INTO live SELECT sha256 FROM staged_objects;
+             INSERT OR IGNORE INTO live SELECT sha256 FROM live_submissions;",
         )?;
         Ok(Self {
             db,

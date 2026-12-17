@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{Database, Head, access, distribution, publish, storage};
 
+// Keep backup eligibility aligned with the download resolver.
+pub(super) const PROXY_SOURCE: &str = "s.mode = 'proxy' AND json_extract(s.declaration,'$.config.format') IN ('files','rpm','deb','oci','arch','apk','helm','ipk','conda')";
+
 pub(super) fn is_source(db: &Connection, repo: i64) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM sources WHERE repo = ?1)",
@@ -35,7 +38,7 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<Source> {
     })
 }
 
-fn load(db: &Connection, repo: i64) -> Result<Source> {
+pub(super) fn load(db: &Connection, repo: i64) -> Result<Source> {
     db.query_row(
         "SELECT s.declaration, r.head, s.checked_at, s.last_error, s.files, s.bytes
          FROM sources s JOIN repositories r ON r.id = s.repo WHERE s.repo = ?1",
@@ -71,6 +74,26 @@ impl Database {
         }
     }
 
+    /// Called only after the registry checked the host or image grant.
+    /// A worker may refresh a live proxy, never reactivate a retired route.
+    pub fn active_pull_source(&self, name: &str) -> Result<Option<Source>> {
+        if !self.worker || !matches!(self.actor, Actor::Development) {
+            return Err(Error::Forbidden);
+        }
+        self.read_transaction(|db| {
+            let id: Option<i64> = db.query_row(
+                "SELECT r.id FROM repositories r JOIN sources s ON r.id=s.repo
+                 JOIN releases d ON d.repo=r.id AND d.active=1 AND d.source_version=r.head
+                 WHERE r.name=?1 AND s.mode='proxy' AND json_extract(s.declaration,'$.config.format')='oci'",
+                [name],
+                |row| row.get(0),
+            ).optional().map_err(storage)?;
+            id.map(|id| load(db, id))
+                .transpose()
+                .map(|source| source.filter(|s| s.input.pull_through()))
+        })
+    }
+
     pub fn due_sources(&self, now: i64) -> Result<Vec<Source>> {
         if !matches!(self.actor, Actor::Development) {
             return Err(Error::Forbidden);
@@ -83,15 +106,28 @@ impl Database {
     pub fn proxy_url(&self, entry: &Entry) -> Result<Option<(String, String)>> {
         self.read(|db| {
             db.query_row(
-                "SELECT s.base_url, e.path FROM entries e JOIN sources s ON s.repo = e.repo
-                 WHERE s.mode = 'proxy' AND e.sha256 = ?1 AND e.size = ?2
+                &format!(
+                    "SELECT s.base_url, e.path, json_extract(s.declaration,'$.config.format')='oci'
+                 FROM entries e JOIN sources s ON s.repo = e.repo
+                 WHERE {PROXY_SOURCE}
+                  AND e.sha256 = ?1 AND e.size = ?2
                  ORDER BY (e.until IS NULL) DESC, (e.path = ?3) DESC,
-                          e.version DESC, e.repo, e.path LIMIT 1",
+                          e.version DESC, e.repo, e.path LIMIT 1"
+                ),
                 params![entry.sha256, entry.size, entry.path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
             )
             .optional()
             .map_err(storage)
+            .map(|row| {
+                row.and_then(|(url, path, oci)| {
+                    if !oci {
+                        return Some((url, path));
+                    }
+                    let (name, hash) = path.strip_prefix("oci/")?.split_once("/@/blobs/")?;
+                    Some((url, format!("{name}/blobs/sha256:{hash}")))
+                })
+            })
         })
     }
 
@@ -124,6 +160,40 @@ impl Sources for Database {
         })
     }
 
+    fn source_files(&self, name: &str, version: u64) -> Result<Vec<Entry>> {
+        self.read_transaction(|db| {
+            if self.worker && !matches!(self.actor, Actor::Development) {
+                return Err(Error::Forbidden);
+            }
+            if !self.worker {
+                access::require_admin(db, &self.actor)?;
+            }
+            let head = Head::lookup(db, name)?;
+            let input = load(db, head.id)?.input;
+            if input.mode != "mirror" && !input.pull_through() {
+                return Err(Error::Forbidden);
+            }
+            if version != head.number {
+                return Err(Error::Conflict(head.number));
+            }
+            db.prepare_cached(
+                "SELECT path,sha256,size FROM entries
+                WHERE repo=?1 AND until IS NULL AND sha256 IS NOT NULL ORDER BY path",
+            )
+            .map_err(storage)?
+            .query_map([head.id], |row| {
+                Ok(Entry {
+                    path: row.get(0)?,
+                    sha256: row.get(1)?,
+                    size: row.get(2)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(storage)
+        })
+    }
+
     fn sync_source(
         &self,
         input: &SourceInput,
@@ -136,32 +206,16 @@ impl Sources for Database {
             return Err(Error::Forbidden);
         }
         let (manifest, bytes) = describe(input, release, files, entries)?;
-        let mut declaration = input.clone();
-        declaration.config.version = 0;
         self.refresh(|db, requester| {
-            let head = destination(db, &declaration, base)?;
-            let repo = head.id;
-            let changed = db.execute(
-                "UPDATE sources SET manifest = ?2, files = ?3, bytes = ?4
-                 WHERE repo = ?1 AND (?5 = 0 OR manifest <> ?2)",
-                params![repo, manifest.as_slice(), files.len() as u64, bytes, base],
-            ).map_err(storage)?;
-            if changed != 0 {
-                let keys = distribution::validate(&release.config, entries)?;
-                let mut stage = db.prepare_cached(
-                    "INSERT INTO pending(path, sha256, size) VALUES (?1, ?2, ?3)"
-                ).map_err(storage)?;
-                for file in files {
-                    stage.execute(params![file.path, file.sha256, file.size]).map_err(storage)?;
-                }
-                publish::replace(db, head, "sync", &manifest, requester)?;
-                distribution::store(db, repo, release, entries, &keys)?;
-            }
-            db.execute(
-                "UPDATE sources SET checked_at = max(checked_at, ?2), last_error = '' WHERE repo = ?1",
-                params![repo, release.created_at],
-            ).map_err(storage)?;
-            load(db, repo)
+            commit_sync(
+                db,
+                requester,
+                input,
+                release,
+                files,
+                entries,
+                (manifest, bytes),
+            )
         })
     }
 
@@ -200,7 +254,7 @@ impl Sources for Database {
             if access::effective(db, &self.actor, source.id)?.approval_required {
                 return Err(Error::Forbidden);
             }
-            let version = source.resolve(Some(input.version))?;
+            let version = source.resolve(db, Some(input.version))?;
             let head = create(db, &input.name)?;
             db.execute(
                 "INSERT INTO pending(path,sha256,size)
@@ -211,7 +265,11 @@ impl Sources for Database {
             )
             .map_err(storage)?;
             db.execute(
-                "INSERT INTO fork_origins(repo,source,source_version) VALUES (?1,?2,?3)",
+                "INSERT INTO fork_origins(repo,source,source_version,apt_release)
+                 VALUES (?1,?2,?3,(
+                    SELECT id FROM releases WHERE repo=?2 AND source_version=?3
+                      AND json_extract(config,'$.format')='deb' ORDER BY id DESC LIMIT 1
+                 ))",
                 params![head.id, source.id, version],
             )
             .map_err(storage)?;
@@ -242,7 +300,11 @@ fn create(db: &Connection, name: &str) -> Result<Head> {
         .optional()
         .map_err(storage)?
         .ok_or(Error::Exists)?;
-    Ok(Head { id, number: 0 })
+    Ok(Head {
+        id,
+        number: 0,
+        latest: 0,
+    })
 }
 
 fn destination(db: &Connection, declaration: &SourceInput, base: u64) -> Result<Head> {
@@ -278,12 +340,13 @@ fn destination(db: &Connection, declaration: &SourceInput, base: u64) -> Result<
 
 // Omit generation and check time from the identity. The same input reordered
 // by the origin must not create another release or another audit event.
-fn describe(
+pub(super) fn describe(
     input: &SourceInput,
     release: &Distribution,
     files: &[Entry],
     entries: &[Entry],
 ) -> Result<([u8; 32], u64)> {
+    input.validate_files_mode()?;
     let mut expected = input.config.clone();
     expected.version = expected
         .version
@@ -301,17 +364,28 @@ fn describe(
     let mut hash = Sha256::new();
     hash.update(release.fingerprint.as_bytes());
     let mut bytes = 0u64;
-    for section in [files, entries] {
-        let mut sorted: Vec<_> = section.iter().collect();
+    // Reuse one serialization buffer for both inventories. The manifest
+    // remains byte-for-byte compatible with earlier catalog versions.
+    let mut encoded = Vec::new();
+    for (is_index, section) in [(false, files), (true, entries)] {
+        // The retained public certificate is not an upstream object. The
+        // fingerprint is already in the hash. Adding offline verification
+        // to an existing source must not create a spurious new version.
+        let mut sorted: Vec<_> = section
+            .iter()
+            .filter(|e| !(is_index && e.path.is_empty() && input.config.format == "deb"))
+            .collect();
         sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut previous = None;
-        hash.update((section.len() as u64).to_le_bytes());
+        hash.update((sorted.len() as u64).to_le_bytes());
         for item in sorted {
             if !valid_path(&item.path) || previous == Some(&item.path) {
                 return Err(Error::Invalid("invalid or duplicate source path".into()));
             }
             previous = Some(&item.path);
-            hash.update(serde_json::to_vec(item).map_err(storage)?);
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, item).map_err(storage)?;
+            hash.update(&encoded);
         }
     }
     for item in files {
@@ -321,4 +395,66 @@ fn describe(
             .ok_or_else(|| Error::Invalid("excessive source size".into()))?;
     }
     Ok((hash.finalize().into(), bytes))
+}
+
+pub(super) fn commit_sync(
+    db: &Connection,
+    requester: &str,
+    input: &SourceInput,
+    release: &Distribution,
+    files: &[Entry],
+    entries: &[Entry],
+    (manifest, bytes): ([u8; 32], u64),
+) -> Result<Source> {
+    let base = input.config.version;
+    let mut declaration = input.clone();
+    declaration.config.version = 0;
+
+    let head = destination(db, &declaration, base)?;
+    let repo = head.id;
+    if base > 0 && input.pull_through() && !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM releases WHERE repo=?1 AND active=1 AND source_version=?2)",
+        params![repo, base],
+        |row| row.get::<_, bool>(0),
+    ).map_err(storage)? {
+        return Err(Error::Conflict(head.number));
+    }
+    let captured;
+    let (files, manifest, bytes) = if input.mode == "proxy"
+        && (input.files_mode == "on-demand"
+            || input.config.format == "cran"
+            || pkgpod_model::registry_proxy(&input.config.format))
+    {
+        captured = crate::registry_cache::checkpoint(db, repo)?;
+        let (digest, size) = describe(input, release, &captured, entries)?;
+        (captured.as_slice(), digest, size)
+    } else {
+        (files, manifest, bytes)
+    };
+    let changed = db
+        .execute(
+            "UPDATE sources SET manifest = ?2, files = ?3, bytes = ?4
+                 WHERE repo = ?1 AND (?5 = 0 OR manifest <> ?2)",
+            params![repo, manifest.as_slice(), files.len() as u64, bytes, base],
+        )
+        .map_err(storage)?;
+    if changed != 0 {
+        let keys = distribution::validate(&release.config, entries)?;
+        let mut stage = db
+            .prepare_cached("INSERT INTO pending(path, sha256, size) VALUES (?1, ?2, ?3)")
+            .map_err(storage)?;
+        for file in files {
+            stage
+                .execute(params![file.path, file.sha256, file.size])
+                .map_err(storage)?;
+        }
+        publish::replace(db, head, "sync", &manifest, requester)?;
+        distribution::store(db, repo, release, entries, &keys)?;
+    }
+    db.execute(
+        "UPDATE sources SET checked_at = max(checked_at, ?2), last_error = '' WHERE repo = ?1",
+        params![repo, release.created_at],
+    )
+    .map_err(storage)?;
+    load(db, repo)
 }

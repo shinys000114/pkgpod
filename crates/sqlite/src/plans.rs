@@ -10,14 +10,23 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{Head, access, publish, query, storage};
 
-fn check(head: &Head, input: &PlanInput) -> Result<()> {
+fn check(db: &Connection, head: &Head, input: &PlanInput) -> Result<()> {
     if input.request_id.is_empty() {
         return Err(Error::Invalid("empty request ID".into()));
     }
     if head.number != input.base {
         return Err(Error::Conflict(head.number));
     }
-    head.resolve(Some(input.target))?;
+    check_target(db, head, input.target)
+}
+
+pub(super) fn check_target(db: &Connection, head: &Head, target: u64) -> Result<()> {
+    head.resolve(db, Some(target))?;
+    if target > head.number {
+        return Err(Error::Invalid(
+            "Cannot roll forward to a newer branch version. Use branch merge or promote".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -36,7 +45,7 @@ pub(super) fn preview(db: &Connection, actor: &Actor, input: &PlanInput) -> Resu
     if !rights.release {
         return Err(Error::Forbidden);
     }
-    check(&head, input)?;
+    check(db, &head, input)?;
     compare(db, head.id, input)
 }
 
@@ -82,7 +91,7 @@ pub(super) fn reserve(db: &Connection, actor: &Actor, input: &PlanInput) -> Resu
     if query::job(db, head.id, &input.request_id)?.is_some() {
         return Err(Error::Reused);
     }
-    check(&head, input)?;
+    check(db, &head, input)?;
     db.query_row(
         "INSERT INTO rollback_plans(plan_id, repo, request_id, base, target, expires_at, requester)
          VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?4, unixepoch() + 3600, nullif(?5, ''))
@@ -113,7 +122,8 @@ fn load(db: &Connection, actor: &Actor, id: &str) -> Result<(Saved, Access)> {
         .query_row(
             "SELECT p.repo, r.head, r.name, p.request_id, p.base, p.target,
                 p.expires_at, p.expires_at <= unixepoch(),
-                j.version, j.created_at, j.rollback_from, coalesce(p.requester, '')
+                j.version, j.created_at, j.rollback_from, coalesce(p.requester, ''), max(coalesce((SELECT max(version) FROM versions WHERE repo=r.id),0),
+                    coalesce((SELECT through FROM issuance_limits WHERE kind='repository' AND name=r.name),0))
              FROM rollback_plans p JOIN repositories r ON p.repo = r.id
              LEFT JOIN jobs j ON j.repo = p.repo AND j.request_id = p.request_id
              WHERE p.plan_id = ?1",
@@ -121,7 +131,7 @@ fn load(db: &Connection, actor: &Actor, id: &str) -> Result<(Saved, Access)> {
             |r| {
                 Ok(Saved {
                     requester: r.get(11)?,
-                    head: Head {
+                    head: Head { latest:r.get(12)?,
                         id: r.get(0)?,
                         number: r.get(1)?,
                     },
@@ -177,7 +187,7 @@ pub(super) fn apply(db: &Connection, actor: &Actor, id: &str) -> Result<Version>
     if saved.expired {
         return Err(Error::Expired);
     }
-    check(&saved.head, &saved.input)?;
+    check(db, &saved.head, &saved.input)?;
     if rights.approval_required && !decisions(db, id, &saved, &rights)?.approved {
         return Err(Error::ApprovalRequired);
     }
@@ -237,7 +247,7 @@ pub(super) fn approve(db: &Connection, actor: &Actor, id: &str) -> Result<Review
     if saved.expired {
         return Err(Error::Expired);
     }
-    check(&saved.head, &saved.input)?;
+    check(db, &saved.head, &saved.input)?;
     let revision = access::revision(db, saved.head.id)?;
     db.execute(
         "INSERT INTO approvals(plan_id, approver, policy_revision, approved_at)

@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::TryStreamExt;
 use pkgpod_storage::{Blob, Error};
 use serde::Deserialize;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -19,7 +18,7 @@ use super::{
     m, params, request_id,
 };
 
-pub(super) const MAX_OBJECT: u64 = 256 * 1024 * 1024;
+pub(super) use m::MAX_FILE_BYTES as MAX_OBJECT;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,13 +45,13 @@ pub(super) async fn upload(
     }
     let repo = params(query)?.repo;
     if let Some(name) = repo.clone() {
-        if !s.query(move |db| db.access(&name)).await?.publish {
+        if !s.query(move |db| db.can_stage_file(&name)).await? {
             return Err(m::Error::Forbidden.into());
         }
     } else if !s.dev {
         return Err(bad("A staging repository is required"));
     }
-    let reader = StreamReader::new(input.into_data_stream().map_err(io::Error::other));
+    let reader = StreamReader::new(crate::transfer::input(input));
     let blob = s.store.put(reader, MAX_OBJECT).await?;
     if let Some(name) = repo {
         let hash = blob.sha256.clone();
@@ -61,14 +60,47 @@ pub(super) async fn upload(
     Ok(Json(blob))
 }
 
+pub(super) async fn restore(
+    s: Service,
+    Path(name): Path<String>,
+    input: Payload<m::Restore>,
+) -> ApiResult<Json<m::Version>> {
+    let op = body(input)?;
+    op.validate()?;
+    let target = op.target;
+    let repo = name.clone();
+    let files = s
+        .query(move |db| {
+            let rights = db.access(&repo)?;
+            if !rights.publish || !rights.release || (op.delete && !rights.maintain) {
+                return Err(m::Error::Forbidden);
+            }
+            db.snapshot(&repo, Some(target))
+        })
+        .await?
+        .files;
+    let mut verified = HashSet::new();
+    for file in files {
+        if op.includes(&file.path) && verified.insert(file.sha256.clone()) {
+            s.store.verify(&file.sha256, file.size).await?;
+        }
+    }
+    s.query(move |db| db.restore(&name, &op)).await.map(Json)
+}
+
 pub(super) async fn publish(
     s: Service,
     Path(name): Path<String>,
     input: Payload<m::Publish>,
 ) -> ApiResult<Json<m::Version>> {
     let op = body(input)?;
+    verify_publish(&s, &name, &op).await?;
+    s.query(move |db| db.publish(&name, &op)).await.map(Json)
+}
+
+pub(super) async fn verify_publish(s: &Service, name: &str, op: &m::Publish) -> ApiResult<()> {
     request_id(&op.request_id)?;
-    if !(1..=1000).contains(&(op.put.len() + op.delete.len())) {
+    if !(1..=crate::transfer::MAX_CHANGES).contains(&(op.put.len() + op.delete.len())) {
         return Err(bad("Expected 1–1000 changes"));
     }
     let mut seen = HashSet::new();
@@ -77,9 +109,12 @@ pub(super) async fn publish(
             return Err(bad("Invalid or duplicate path"));
         }
     }
-    let repo = name.clone();
-    let access = s.query(move |db| db.access(&repo)).await?;
-    if !access.publish || (!op.delete.is_empty() && !access.maintain) {
+    let repo = name.to_owned();
+    let proposed = op.clone();
+    if !s
+        .query(move |db| db.can_publish_files(&repo, &proposed))
+        .await?
+    {
         return Err(m::Error::Forbidden.into());
     }
     let mut verified = HashSet::new();
@@ -97,13 +132,29 @@ pub(super) async fn publish(
             result => result?,
         }
     }
-    s.query(move |db| db.publish(&name, &op)).await.map(Json)
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pin {
     version: Option<u64>,
+    limit: Option<usize>,
+    after: Option<String>,
+    #[serde(default)]
+    mode: Match,
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Match {
+    #[default]
+    Contains,
+    Prefix,
+    Exact,
+    Literal,
 }
 pub(super) async fn snapshot(
     s: Service,
@@ -111,9 +162,40 @@ pub(super) async fn snapshot(
     query: Params<Pin>,
 ) -> ApiResult<Json<m::Snapshot>> {
     let pin = params(query)?;
-    s.query(move |db| db.snapshot(&name, pin.version))
-        .await
-        .map(Json)
+    if pin.limit.is_some_and(|n| !(1..=1000).contains(&n)) || pin.q.len() > 4096 {
+        return Err(bad(
+            "Expected a limit of 1–1000 and at most 4096 query bytes",
+        ));
+    }
+    if let Some(cursor) = &pin.after
+        && (pin.version.is_none() || pin.limit.is_none() || !m::valid_path(cursor))
+    {
+        return Err(bad(
+            "Use a valid file path, version and limit to continue a listing",
+        ));
+    }
+    s.query(move |db| {
+        let q = pin.q;
+        let lower;
+        let filter = match pin.mode {
+            Match::Contains => {
+                lower = q.to_lowercase();
+                m::FileMatch::Browse(&lower)
+            }
+            Match::Prefix => m::FileMatch::Search(m::SearchMode::Prefix, &q),
+            Match::Exact => m::FileMatch::Search(m::SearchMode::Exact, &q),
+            Match::Literal => m::FileMatch::Literal(&q),
+        };
+        db.file_window(
+            &name,
+            pin.version,
+            filter,
+            pin.after.as_deref().unwrap_or(""),
+            pin.limit.unwrap_or(usize::MAX),
+        )
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -144,8 +226,14 @@ pub(super) async fn send(
     file: m::Entry,
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
+    let etag = format!("\"{}\"", file.sha256);
     let range = headers
         .get(header::RANGE)
+        .filter(|_| {
+            headers
+                .get(header::IF_RANGE)
+                .is_none_or(|value| value == etag.as_str())
+        })
         .map(|v| v.to_str().map_err(|_| bad("Invalid Range")))
         .transpose()?;
     let mut result = store.read(&file.sha256, file.size, range).await;
@@ -168,7 +256,7 @@ pub(super) async fn send(
         .header(header::CONTENT_DISPOSITION, "attachment")
         .header(header::CONTENT_LENGTH, read.len)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ETAG, format!("\"{}\"", file.sha256));
+        .header(header::ETAG, etag);
     if read.partial {
         response = response.status(StatusCode::PARTIAL_CONTENT).header(
             header::CONTENT_RANGE,
@@ -181,7 +269,10 @@ pub(super) async fn send(
         );
     }
     response
-        .body(Body::from_stream(ReaderStream::new(read.reader)))
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            read.reader,
+            read.len.clamp(1, 64 * 1024) as usize,
+        )))
         .map_err(internal)
 }
 

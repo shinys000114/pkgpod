@@ -4,12 +4,14 @@
 
 mod archive;
 mod index;
+mod source;
+pub use source::SourceFiles;
 #[cfg(test)]
 mod tests;
 pub mod upstream;
 mod version;
 
-pub use index::build;
+pub use index::{OUTPUT_LIMIT, build, build_bounded, build_with_policy};
 pub use version::compare as compare_versions;
 
 use std::collections::BTreeSet;

@@ -325,6 +325,8 @@ fn read_only_sources_and_groups_do_not_accept_hosted_settings() -> Test {
     let db = Database::open(root.path().join("state"))?;
     let mut dist = release("mirror", "mirror", "one");
     let origin = SourceInput {
+        files_mode: String::new(),
+        images: vec![],
         name: "mirror".into(),
         mode: "mirror".into(),
         url: "https://example.test/".into(),

@@ -445,9 +445,14 @@ pub(crate) async fn prepare(api: &Api, manifest: &Manifest, prefix: &str) -> Res
     for member in &manifest.members {
         let repo = format!("{prefix}-{}", member.pin.repo);
         repo_name(&repo)?;
-        if member.files.is_empty() || member.files.iter().any(|file| file.size > 256 << 20) {
+        if member.files.is_empty()
+            || member
+                .files
+                .iter()
+                .any(|file| file.size > pkgpod_model::MAX_FILE_BYTES)
+        {
             return Err(Error::input(
-                "import requires nonempty snapshots with objects up to 256 MiB",
+                "import requires nonempty snapshots with objects up to 10 GiB",
             ));
         }
         pins.push(Pin {

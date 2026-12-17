@@ -5,7 +5,7 @@ use crate::{Database, access, storage};
 use pkgpod_model::Result;
 use rusqlite::Connection;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct Metrics {
     pub repositories: u64,
     pub versions: u64,
@@ -36,6 +36,7 @@ fn objects(db: &Connection, result: &mut Metrics) -> Result<()> {
         .prepare_cached(
             "SELECT max(size) FROM (
           SELECT sha256,size FROM entries WHERE sha256 IS NOT NULL
+          UNION ALL SELECT sha256,size FROM registry_cache
           UNION ALL SELECT sha256,size FROM release_files
           UNION ALL SELECT sha256,size FROM staged_objects WHERE expires_at>unixepoch()
          ) GROUP BY sha256",

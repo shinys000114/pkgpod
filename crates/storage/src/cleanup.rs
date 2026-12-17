@@ -8,8 +8,9 @@ use crate::{
     copy_verified, identity, valid_digest,
     volume::{self, Disk},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::{BufReader, BufWriter, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -28,17 +29,24 @@ pub struct Plan {
     #[serde(skip)]
     disks: Vec<Disk>,
     #[serde(skip)]
-    candidates: Vec<Candidate>,
+    candidates: fs::File,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     size: u64,
-    modified: SystemTime,
+    modified: i128,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
     changed: (i64, i64),
+}
+
+fn nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(t) => t.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
 }
 
 impl Stamp {
@@ -54,7 +62,7 @@ impl Stamp {
         let _ = device;
         Ok(Some(Self {
             size: meta.len(),
-            modified: meta.modified()?,
+            modified: nanos(meta.modified()?),
             #[cfg(unix)]
             inode: meta.ino(),
             #[cfg(unix)]
@@ -64,11 +72,7 @@ impl Stamp {
 
     fn hash(&self, digest: &mut Sha256) {
         digest.update(self.size.to_le_bytes());
-        let nanos = match self.modified.duration_since(UNIX_EPOCH) {
-            Ok(t) => t.as_nanos() as i128,
-            Err(e) => -(e.duration().as_nanos() as i128),
-        };
-        digest.update(nanos.to_le_bytes());
+        digest.update(self.modified.to_le_bytes());
         #[cfg(unix)]
         {
             digest.update(self.inode.to_le_bytes());
@@ -78,8 +82,8 @@ impl Stamp {
     }
 }
 
-#[derive(Debug)]
-struct Candidate {
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Candidate {
     disk: usize,
     shard: (u64, u64),
     hash: String,
@@ -87,11 +91,45 @@ struct Candidate {
 }
 
 fn changed() -> io::Error {
-    io::Error::other("object or shard changed since cleanup scan")
+    io::Error::other("object or shard changed since inventory")
 }
 
 impl Candidate {
-    fn check(&self, disk: &Disk) -> io::Result<()> {
+    // Relocations use the same file and directory checks as cleanup, but
+    // require a verified replacement instead of an unreferenced digest.
+    pub(super) fn verified(disk: &Disk, hash: &str) -> io::Result<Option<Self>> {
+        let Some(mut file) = disk.object(hash)? else {
+            return Ok(None);
+        };
+        let shard = identity(&disk.root.join(&hash[..2]))?;
+        if shard.0 != disk.device_id() {
+            return Err(changed());
+        }
+        let stamp = Stamp::get(&file.metadata()?, disk.device_id())?.ok_or_else(changed)?;
+        copy_verified(&mut file, &mut io::sink(), hash, stamp.size).map_err(io::Error::other)?;
+        let entry = Self {
+            disk: 0,
+            shard,
+            hash: hash.to_owned(),
+            stamp,
+        };
+        entry.check(disk)?;
+        Ok(Some(entry))
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.stamp.size
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.shard.0.to_le_bytes());
+        digest.update(self.shard.1.to_le_bytes());
+        self.stamp.hash(&mut digest);
+        hex::encode(digest.finalize())
+    }
+
+    pub(super) fn check(&self, disk: &Disk) -> io::Result<()> {
         disk.check()?;
         let path = disk.path(&self.hash);
         if identity(path.parent().ok_or_else(changed)?)? != self.shard
@@ -104,7 +142,12 @@ impl Candidate {
     }
 
     #[cfg(unix)]
-    fn unlink(&self, disk: &Disk, removed: &mut u64) -> io::Result<()> {
+    pub(super) fn unlink(&self, disk: &Disk, removed: &mut u64) -> io::Result<()> {
+        self.unlink_pinned(disk, removed)?.sync_all()
+    }
+
+    #[cfg(unix)]
+    fn unlink_pinned(&self, disk: &Disk, removed: &mut u64) -> io::Result<fs::File> {
         use rustix::fs::{self as at, AtFlags, Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let shard = fs::File::from(at::open(
@@ -128,15 +171,33 @@ impl Candidate {
         // Keep the parent directory pinned even if the mount is detached.
         at::unlinkat(&shard, self.hash.as_str(), AtFlags::empty())?;
         *removed += 1;
-        shard.sync_all()
+        Ok(shard)
     }
 
     #[cfg(not(unix))]
-    fn unlink(&self, disk: &Disk, removed: &mut u64) -> io::Result<()> {
+    pub(super) fn unlink(&self, disk: &Disk, removed: &mut u64) -> io::Result<()> {
         fs::remove_file(disk.path(&self.hash))?;
         *removed += 1;
         Ok(())
     }
+}
+
+// Candidates are already ordered by disk and shard. Keep one directory
+// pinned and bound the unsynced tail, including on an early error. A crash
+// may leave garbage to rescan, never an unflushed successful cleanup.
+#[cfg(unix)]
+struct PendingDirectory {
+    id: (u64, u64),
+    file: fs::File,
+    count: u32,
+}
+
+#[cfg(unix)]
+fn flush(pending: &mut Option<PendingDirectory>) -> io::Result<()> {
+    if let Some(directory) = pending.take() {
+        directory.file.sync_all()?;
+    }
+    Ok(())
 }
 
 impl Plan {
@@ -145,24 +206,65 @@ impl Plan {
     pub fn apply(self) -> io::Result<()> {
         self.apply_counted(&mut 0)
     }
-    pub fn apply_counted(self, removed: &mut u64) -> io::Result<()> {
-        // Preflight the complete plan before mutating any volume.
-        for disk in &self.disks {
-            disk.check()?
+    pub fn apply_counted(mut self, removed: &mut u64) -> io::Result<()> {
+        // Check the entire private spool, including its digest, before
+        // the first unlink. Each entry is rechecked just before removal.
+        let mut hash = fingerprint(&self.disks)?;
+        for item in candidates(&mut self.candidates)? {
+            let item = item?;
+            if !valid_digest(&item.hash) {
+                return Err(changed());
+            }
+            item.check(self.disks.get(item.disk).ok_or_else(changed)?)?;
+            update(&mut hash, &item);
         }
-        for item in &self.candidates {
-            item.check(&self.disks[item.disk])?
+        if hex::encode(hash.finalize()) != self.digest {
+            return Err(changed());
         }
-        for item in &self.candidates {
-            let disk = &self.disks[item.disk];
+        #[cfg(unix)]
+        let mut pending: Option<PendingDirectory> = None;
+        let result = candidates(&mut self.candidates)?.try_for_each(|item| {
+            let item = item?;
+            let disk = self.disks.get(item.disk).ok_or_else(changed)?;
+            if !valid_digest(&item.hash) {
+                return Err(changed());
+            }
             item.check(disk)?;
+            #[cfg(unix)]
+            {
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| p.id != item.shard || p.count >= 128)
+                {
+                    flush(&mut pending)?;
+                }
+                let file = item.unlink_pinned(disk, removed)?;
+                pending
+                    .get_or_insert(PendingDirectory {
+                        id: item.shard,
+                        file,
+                        count: 0,
+                    })
+                    .count += 1;
+            }
+            #[cfg(not(unix))]
             item.unlink(disk, removed)?;
-        }
-        Ok(())
+            Ok(())
+        });
+        #[cfg(unix)]
+        flush(&mut pending)?;
+        result
     }
 }
 
-fn fingerprint(disks: &[Disk], items: &[Candidate]) -> io::Result<String> {
+fn candidates(file: &mut fs::File) -> io::Result<impl Iterator<Item = io::Result<Candidate>> + '_> {
+    file.rewind()?;
+    Ok(serde_json::Deserializer::from_reader(BufReader::new(file))
+        .into_iter::<Candidate>()
+        .map(|item| item.map_err(io::Error::other)))
+}
+
+fn fingerprint(disks: &[Disk]) -> io::Result<Sha256> {
     let mut hash = Sha256::new();
     hash.update(b"pkgpod-cleanup-v1\0");
     hash.update((disks.len() as u64).to_le_bytes());
@@ -174,14 +276,15 @@ fn fingerprint(disks: &[Disk], items: &[Candidate]) -> io::Result<String> {
         hash.update(Sha256::digest(disk.root.as_os_str().as_encoded_bytes()));
         hash.update(Sha256::digest(disk.marker_bytes()));
     }
-    for item in items {
-        hash.update((item.disk as u64).to_le_bytes());
-        hash.update(item.shard.0.to_le_bytes());
-        hash.update(item.shard.1.to_le_bytes());
-        hash.update(item.hash.as_bytes());
-        item.stamp.hash(&mut hash);
-    }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hash)
+}
+
+fn update(hash: &mut Sha256, item: &Candidate) {
+    hash.update((item.disk as u64).to_le_bytes());
+    hash.update(item.shard.0.to_le_bytes());
+    hash.update(item.shard.1.to_le_bytes());
+    hash.update(item.hash.as_bytes());
+    item.stamp.hash(hash);
 }
 
 pub fn scan(
@@ -190,34 +293,45 @@ pub fn scan(
     mut is_live: impl FnMut(&str) -> io::Result<bool>,
 ) -> io::Result<Plan> {
     let disks = volume::existing(root, volumes)?;
-    let now = SystemTime::now();
+    let cutoff = nanos(SystemTime::now()) - GRACE.as_nanos() as i128;
     let mut bytes = 0u64;
-    let mut candidates = vec![];
+    // The primary and each extra volume have only 256 canonical shards.
+    // Sort one shard at a time and spool verified candidates to a private
+    // temporary file. This preserves the original preview digest order.
+    let mut total = 0u64;
+    let mut digest = fingerprint(&disks)?;
+    let mut spool = BufWriter::new(tempfile::tempfile()?);
     for (index, disk) in disks.iter().enumerate() {
+        let mut prefixes = vec![];
         for shard in fs::read_dir(&disk.root)? {
             let shard = shard?;
-            let prefix = shard.file_name();
-            let Some(prefix) = prefix.to_str().filter(|p| {
-                p.len() == 2
-                    && p.bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            }) else {
+            let Ok(name) = shard.file_name().into_string() else {
                 continue;
             };
-            if !shard.file_type()?.is_dir() {
-                continue;
+            if name.len() == 2
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+                && shard.file_type()?.is_dir()
+            {
+                prefixes.push(name);
             }
+        }
+        prefixes.sort_unstable();
+        for prefix in prefixes {
+            let shard = disk.root.join(&prefix);
             disk.check()?;
-            let id = identity(&shard.path())?;
+            let id = identity(&shard)?;
             if id.0 != disk.device_id() {
                 continue;
             }
-            for object in fs::read_dir(shard.path())? {
+            let mut batch = vec![];
+            for object in fs::read_dir(&shard)? {
                 let object = object?;
                 let name = object.file_name();
                 let Some(name) = name
                     .to_str()
-                    .filter(|n| n.starts_with(prefix) && valid_digest(n))
+                    .filter(|n| n.starts_with(&prefix) && valid_digest(n))
                 else {
                     continue;
                 };
@@ -226,11 +340,7 @@ pub fn scan(
                 else {
                     continue;
                 };
-                if !now
-                    .duration_since(stamp.modified)
-                    .is_ok_and(|age| age >= GRACE)
-                    || is_live(name)?
-                {
+                if stamp.modified > cutoff || is_live(name)? {
                     continue;
                 }
                 // Preserve unknown content even when its name resembles a hash.
@@ -250,17 +360,26 @@ pub fn scan(
                 bytes = bytes
                     .checked_add(candidate.stamp.size)
                     .ok_or_else(|| io::Error::other("cleanup inventory size overflow"))?;
-                candidates.push(candidate);
+                batch.push(candidate);
+            }
+            batch.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
+            total += batch.len() as u64;
+            for item in batch {
+                update(&mut digest, &item);
+                serde_json::to_writer(&mut spool, &item)?;
+                spool.write_all(b"\n")?;
             }
         }
     }
-    candidates.sort_unstable_by(|a, b| (a.disk, &a.hash).cmp(&(b.disk, &b.hash)));
+    for disk in &disks {
+        disk.check()?
+    }
     Ok(Plan {
-        digest: fingerprint(&disks, &candidates)?,
-        objects: candidates.len() as u64,
+        digest: hex::encode(digest.finalize()),
+        objects: total,
         bytes,
         disks,
-        candidates,
+        candidates: spool.into_inner().map_err(|e| e.into_error())?,
     })
 }
 
@@ -328,6 +447,47 @@ mod tests {
             assert!(path.is_file())
         }
         assert_eq!(plan().objects, 0);
+    }
+
+    #[test]
+    fn cleanup_spans_multiple_batches_and_preserves_the_live_file() {
+        let dir = tempdir().unwrap();
+        let live = object(dir.path(), b"keep", true);
+        // More than 128 entries in one shard plus a second shard.
+        let mut count = 0;
+        for n in 0..200_000u32 {
+            let body = n.to_le_bytes();
+            if Sha256::digest(body)[0] == 0 {
+                object(dir.path(), &body, true);
+                count += 1;
+                if count == 130 {
+                    break;
+                }
+            }
+        }
+        object(dir.path(), b"other", true);
+        let plan = scan(dir.path(), &[], |hash| {
+            Ok(hash == live.file_name().unwrap().to_str().unwrap())
+        })
+        .unwrap();
+        assert_eq!(plan.objects, 131);
+        let mut removed = 0;
+        plan.apply_counted(&mut removed).unwrap();
+        assert_eq!(removed, 131);
+        assert_eq!(fs::read(live).unwrap(), b"keep");
+        assert_eq!(scan(dir.path(), &[], |_| Ok(false)).unwrap().objects, 1);
+    }
+
+    #[test]
+    fn interrupted_spool_cannot_authorize_partial_removal() {
+        let dir = tempdir().unwrap();
+        let a = object(dir.path(), b"first", true);
+        let b = object(dir.path(), b"second", true);
+        let plan = scan(dir.path(), &[], |_| Ok(false)).unwrap();
+        assert_eq!(plan.objects, 2);
+        plan.candidates.set_len(0).unwrap();
+        assert!(plan.apply().is_err());
+        assert!(a.exists() && b.exists());
     }
 
     #[test]

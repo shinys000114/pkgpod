@@ -3,6 +3,7 @@
 //! filesystem blocks across all Store instances in this process. External
 //! writers remain subject to the filesystem's own allocation rules.
 use crate::{Error, Store, volume::Disk};
+use std::sync::atomic::Ordering;
 use std::{
     collections::BTreeMap,
     io,
@@ -11,9 +12,15 @@ use std::{
 
 /// One canonical volume. Available space excludes blocks reserved for the OS.
 /// Usable space is further reduced by the configured floor and in-flight writes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Capacity {
+    /// Index of the first configured volume on this filesystem.
+    pub filesystem_index: u64,
+    pub attached: bool,
+    /// Both identity and capacity were verified for this sample.
     pub online: bool,
+    /// Last successful sample left less than one block above the floor.
+    pub reserve_blocked: bool,
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub reserve_bytes: u64,
@@ -87,12 +94,37 @@ fn full() -> io::Error {
 /// The free space sample and reservation must be serialized. A stale
 /// sample from before another writer dropped its guard would overcommit.
 pub(super) fn reserve(disk: &Disk, bytes: u64, floor: u64) -> io::Result<Option<Reservation>> {
+    reserve_with(disk, bytes, floor, space)
+}
+
+fn sample(
+    disk: &Disk,
+    held: u64,
+    floor: u64,
+    measure: impl FnOnce(&Disk) -> io::Result<Space>,
+) -> io::Result<Space> {
+    let space = measure(disk)?;
+    disk.check()?;
+    let blocked =
+        floor > 0 && space.available.saturating_sub(held).saturating_sub(floor) < space.block;
+    disk.reserve_blocked.store(blocked, Ordering::Relaxed);
+    Ok(space)
+}
+
+fn reserve_with(
+    disk: &Disk,
+    bytes: u64,
+    floor: u64,
+    measure: impl FnOnce(&Disk) -> io::Result<Space>,
+) -> io::Result<Option<Reservation>> {
+    // Even when admission checks are disabled the staging path must
+    // still belong to the registered volume.
+    disk.check()?;
     if floor == 0 {
         return Ok(None);
     }
-    disk.check()?;
     let mut held = disk.account.lock().unwrap_or_else(|e| e.into_inner());
-    let space = space(disk)?;
+    let space = sample(disk, *held, floor, measure)?;
     let bytes = bytes
         .checked_next_multiple_of(space.block)
         .ok_or_else(full)?;
@@ -123,23 +155,39 @@ impl Store {
     /// mount keeps its slot and reports offline instead of its parent device.
     /// Distinct roots on one filesystem report the same backing capacity.
     pub fn capacity(&self) -> Vec<Capacity> {
+        self.capacity_with(space)
+    }
+
+    fn capacity_with(&self, measure: impl Fn(&Disk) -> io::Result<Space>) -> Vec<Capacity> {
+        let mut roots = BTreeMap::new();
         self.disks
             .iter()
-            .map(|disk| {
+            .enumerate()
+            .map(|(index, disk)| {
+                let filesystem_index = *roots.entry(disk.device_id()).or_insert(index as u64);
                 let offline = Capacity {
+                    filesystem_index,
                     reserve_bytes: self.reserve_bytes,
+                    reserve_blocked: disk.reserve_blocked.load(Ordering::Relaxed),
                     ..Capacity::default()
                 };
                 if disk.check().is_err() {
                     return offline;
                 }
                 let held = disk.account.lock().unwrap_or_else(|e| e.into_inner());
-                let Ok(space) = space(disk) else {
-                    return offline;
+                let Ok(space) = sample(disk, *held, self.reserve_bytes, &measure) else {
+                    return Capacity {
+                        attached: disk.check().is_ok(),
+                        reserve_blocked: disk.reserve_blocked.load(Ordering::Relaxed),
+                        ..offline
+                    };
                 };
                 let held = *held;
                 Capacity {
+                    filesystem_index,
+                    attached: true,
                     online: true,
+                    reserve_blocked: disk.reserve_blocked.load(Ordering::Relaxed),
                     total_bytes: space.total,
                     available_bytes: space.available,
                     reserve_bytes: self.reserve_bytes,
@@ -161,7 +209,42 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::AsyncReadExt;
 
-    // Both tests use the temporary filesystem's shared accounting object.
+    #[tokio::test]
+    async fn missing_measurement_preserves_denial_until_fresh_headroom() {
+        let _test = CLAIM_TEST.lock().await;
+        let root = tempdir().unwrap();
+        let store = Store::open_reserved(root.path(), &[], None, 0, 1024).unwrap();
+        let disk = &store.disks[0];
+        // Only simulate the free-space query. No disk filling or device
+        // changes. An unavailable measurement must also reject new writes.
+        let low = |_: &Disk| {
+            Ok(Space {
+                total: 8192,
+                available: 1400,
+                block: 512,
+            })
+        };
+        let high = |_: &Disk| {
+            Ok(Space {
+                total: 8192,
+                available: 8192,
+                block: 512,
+            })
+        };
+        let missing = |_: &Disk| Err(io::Error::other("measurement unavailable"));
+        assert!(reserve_with(disk, 1, 1024, low).is_err());
+        let state = store.capacity_with(missing)[0];
+        assert!(state.attached && !state.online && state.reserve_blocked);
+        assert!(reserve_with(disk, 1, 1024, missing).is_err());
+        assert!(store.capacity_with(missing)[0].reserve_blocked);
+        assert!(store.capacity_with(low)[0].reserve_blocked);
+        let recovered = store.capacity_with(high)[0];
+        assert!(recovered.attached && recovered.online && !recovered.reserve_blocked);
+        assert!(reserve_with(disk, 1, 1024, high).is_ok());
+        assert!(!store.capacity_with(missing)[0].reserve_blocked);
+    }
+
+    // These tests use the temporary filesystem's shared accounting object.
     static CLAIM_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]

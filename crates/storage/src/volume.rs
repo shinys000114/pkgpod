@@ -22,6 +22,8 @@ pub(super) struct Disk {
     pub root: PathBuf,
     device: (u64, u64),
     pub(super) account: std::sync::Arc<std::sync::Mutex<u64>>,
+    // Last measured reserve status. A failed measurement cannot clear it.
+    pub(super) reserve_blocked: std::sync::atomic::AtomicBool,
     marker: Option<Marker>,
 }
 
@@ -31,7 +33,7 @@ struct Marker {
     expected: Option<Vec<u8>>,
 }
 
-fn optional(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn optional(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let path = root.join(name);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -56,6 +58,7 @@ impl Disk {
             device,
             account: crate::capacity::account(device.0),
             root,
+            reserve_blocked: std::sync::atomic::AtomicBool::new(false),
             marker: None,
         })
     }
@@ -137,6 +140,8 @@ struct Membership {
     id: String,
     volumes: BTreeMap<PathBuf, String>,
     caches: BTreeMap<PathBuf, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<String>,
 }
 
 fn id() -> io::Result<String> {
@@ -145,7 +150,7 @@ fn id() -> io::Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn save(root: &Path, name: &str, data: &[u8], replace: bool) -> io::Result<()> {
+pub(super) fn save(root: &Path, name: &str, data: &[u8], replace: bool) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(root)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
@@ -181,6 +186,12 @@ impl Membership {
         };
         let prefix = format!("{}:{role}:", self.id);
         let marker = optional(&disk.root, MARKER)?;
+        if marker
+            .as_ref()
+            .is_some_and(|value| self.retired.iter().any(|id| id.as_bytes() == value))
+        {
+            return Err(io::Error::other("retired volume cannot rejoin this store"));
+        }
         let token = match (known.get(&disk.root), marker) {
             (Some(expected), Some(bytes)) if expected.as_bytes() == bytes => expected.clone(),
             (Some(_), _) => return Err(io::Error::other("configured volume identity changed")),
@@ -263,6 +274,7 @@ pub(super) fn configure(
             id: id()?,
             volumes: BTreeMap::new(),
             caches: BTreeMap::new(),
+            retired: vec![],
         };
         // Record this store's identity before initializing external media.
         save(&primary.root, MAP, &empty.encode()?, false)?;
@@ -301,7 +313,7 @@ pub(super) fn configure(
 // it must never attach a freshly created mountpoint or recreate a marker.
 pub(super) fn existing(root: &Path, volumes: &[PathBuf]) -> io::Result<Vec<Disk>> {
     let invalid =
-        || io::Error::other("cleanup requires the registered primary and every data volume");
+        || io::Error::other("maintenance requires the registered primary and every data volume");
     let mut primary = Disk::existing(root)?;
     if optional(&primary.root, MARKER)?.is_some() {
         return Err(invalid());
@@ -366,4 +378,93 @@ impl Disk {
             .and_then(|m| m.expected.as_deref())
             .unwrap_or_default()
     }
+}
+
+/// Inspect a prospective startup without creating a missing mount point or
+/// attaching new volumes. Previously registered devices must retain markers.
+pub fn check_layout(data: &Path, volumes: &[PathBuf], cache: Option<&Path>) -> io::Result<()> {
+    fn accessible(path: &Path) -> io::Result<()> {
+        fs::read_dir(path)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Access, access};
+            access(path, Access::WRITE_OK | Access::EXEC_OK)?;
+        }
+        Ok(())
+    }
+    let base = fs::canonicalize(data)?;
+    accessible(&base)?;
+    let catalog = base.join("catalog.sqlite");
+    if catalog.try_exists()? {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(catalog)?;
+    }
+    let root = base.join("objects");
+    let mut membership = None;
+    if root.try_exists()? {
+        Disk::existing(&root)?;
+        accessible(&root)?;
+        if optional(&root, MARKER)?.is_some() {
+            return Err(io::Error::other("invalid primary object root"));
+        }
+        membership = optional(&root, MAP)?
+            .map(|bytes| serde_json::from_slice::<Membership>(&bytes))
+            .transpose()
+            .map_err(io::Error::other)?;
+    }
+    let mut roots = vec![root];
+    for (path, is_cache) in volumes
+        .iter()
+        .map(|v| (v.as_path(), false))
+        .chain(cache.map(|p| (p, true)))
+    {
+        let disk = Disk::existing(path)?;
+        accessible(&disk.root)?;
+        if roots
+            .iter()
+            .any(|r| r.starts_with(&disk.root) || disk.root.starts_with(r))
+            || optional(&disk.root, MAP)?.is_some()
+        {
+            return Err(io::Error::other(
+                "storage roots must be distinct and non-overlapping",
+            ));
+        }
+        let expected = membership.as_mut().and_then(|map| {
+            if is_cache {
+                map.caches.remove(&disk.root)
+            } else {
+                map.volumes.remove(&disk.root)
+            }
+        });
+        if optional(&disk.root, MARKER)?.as_deref() != expected.as_deref().map(str::as_bytes) {
+            return Err(io::Error::other("configured volume identity changed"));
+        }
+        roots.push(disk.root);
+    }
+    if membership.is_some_and(|m| !m.volumes.is_empty()) {
+        return Err(io::Error::other(
+            "all registered data volumes must be configured",
+        ));
+    }
+    Ok(())
+}
+
+/// Stop requiring an already empty extra volume at the next startup.
+/// Retain its marker and tombstone the ID so it cannot be mistaken for
+/// an interrupted attachment when reconnected.
+pub(super) fn retire(primary: &Disk, old: &Disk) -> io::Result<()> {
+    primary.check()?;
+    old.check()?;
+    let mut map: Membership = serde_json::from_slice(primary.marker_bytes())?;
+    let token = map
+        .volumes
+        .remove(&old.root)
+        .ok_or_else(|| io::Error::other("unregistered volume"))?;
+    if token.as_bytes() != old.marker_bytes() {
+        return Err(io::Error::other("volume identity changed"));
+    }
+    map.retired.push(token);
+    save(&primary.root, MAP, &map.encode()?, true)
 }

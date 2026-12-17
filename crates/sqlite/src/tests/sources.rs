@@ -17,13 +17,19 @@ fn proposal(mode: &str, base: u64, time: i64) -> (SourceInput, Distribution) {
         prefix: String::new(),
         host_key: false,
         repo_key: false,
+        apt_policy: None,
+        key_routes: None,
         central_key: false,
         key: String::new(),
+        apt_selections: Vec::new(),
+        additional_suites: Vec::new(),
         suite: String::new(),
         components: vec![],
         architectures: vec![],
     };
     let input = SourceInput {
+        files_mode: String::new(),
+        images: vec![],
         name: mode.into(),
         mode: mode.into(),
         url: URL.into(),
@@ -42,6 +48,28 @@ fn proposal(mode: &str, base: u64, time: i64) -> (SourceInput, Distribution) {
         generation: format!("release-{time}"),
     };
     (input, release)
+}
+
+#[test]
+fn retaining_the_apt_signer_does_not_advance_an_unchanged_mirror() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    let (mut input, mut release) = proposal("mirror", 0, 100);
+    for cfg in [&mut input.config, &mut release.config] {
+        cfg.format = "deb".into();
+        cfg.suite = "stable".into();
+        cfg.key = "upstream".into();
+    }
+    release.fingerprint = "fixture".into();
+    let index = file("dists/stable/InRelease", "signed");
+    db.sync_source(&input, &release, &[], std::slice::from_ref(&index))?;
+    input.config.version = 1;
+    release.config.version = 2;
+    release.generation = "refresh".into();
+    let entries = [index, file("", "signer")];
+    assert_eq!(db.sync_source(&input, &release, &[], &entries)?.version, 1);
+    assert_eq!(db.apt_history("mirror")?.len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -244,5 +272,118 @@ fn v5_upgrade_and_atomic_failure_during_release() -> Test {
     assert_eq!(db.distribution("mirror")?, Some(release));
     assert_eq!(db.public_file(HOST, "ok")?, good[0]);
     assert_eq!(db.snapshot("mirror", None)?.files, good);
+    Ok(())
+}
+
+#[test]
+fn alert_on_consecutive_failed_checks_and_recover_after_verified_sync() -> Test {
+    use pkgpod_model::{AlertRule, Alerts};
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    let (original, first) = proposal("mirror", 0, 100);
+    let files = [file("one", "a")];
+    db.sync_source(&original, &first, &files, &files)?;
+    let rule = AlertRule {
+        id: "consecutive".into(),
+        revision: 0,
+        target: "mirror".into(),
+        enabled: true,
+        event: "sync.failed".into(),
+        action: "inbox".into(),
+        threshold: 2,
+        recover: 0,
+        delay: 0,
+        repeat: 0,
+        severity: "warning".into(),
+        owner: "operators".into(),
+    };
+    db.alert_rule(&rule)?;
+    db.alert_rule(&AlertRule {
+        id: "overdue".into(),
+        event: "sync.overdue".into(),
+        threshold: 120,
+        recover: 60,
+        ..rule
+    })?;
+    db.source_failed("mirror", 1, 160, "offline")?;
+    let first = db.alert_process()?;
+    assert_eq!(first.rules[0].state, "watching");
+    assert_eq!(first.rules[1].state, "open");
+    db.source_failed("mirror", 1, 220, "offline")?;
+    db.source_failed("mirror", 1, 280, "offline")?;
+    let second = db.alert_process()?;
+    assert_eq!(second.rules[0].metric, 3);
+    assert_eq!(second.rules[0].state, "open");
+    assert_eq!(
+        second
+            .history
+            .iter()
+            .filter(|n| n.action == "opened")
+            .count(),
+        2
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let (input, check) = proposal("mirror", 1, now);
+    db.sync_source(&input, &check, &files, &files)?;
+    // A fresh check must be recorded before the next periodic evaluation.
+    let pending: i64 = db.pool.writer.lock().unwrap().query_row(
+        "SELECT count(*) FROM alert_signals WHERE rule='overdue' AND NOT consumed AND value<=60",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(pending, 1);
+    let fixed = db.alert_process()?;
+    assert!(fixed.rules.iter().all(|s| s.state == "resolved"));
+    assert_eq!(fixed, db.alert_process()?);
+    Ok(())
+}
+
+#[test]
+fn scheduled_sync_coalesces_and_fences_an_interrupted_attempt() -> Test {
+    use pkgpod_model::{PreparedSync, SyncQueue};
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    let (input, release) = proposal("mirror", 0, 100);
+    let first = [file("one", "first")];
+    db.sync_source(&input, &release, &first, &first)?;
+    let worker = db.worker();
+    worker.schedule_syncs()?;
+    worker.schedule_syncs()?;
+    assert_eq!(db.queue(0, 10)?.len(), 1);
+    assert!(worker.claim_sync(true)?.is_none());
+    db.write(|db| {
+        db.execute("UPDATE sync_jobs SET queued_at=queued_at-301", [])
+            .map_err(crate::storage)?;
+        Ok(())
+    })?;
+    let old = worker.claim_sync(true)?.unwrap();
+    worker.recover_syncs()?;
+    let current = worker.claim_sync(false)?.unwrap();
+    let (input, release) = proposal("mirror", 1, 200);
+    let files = vec![file("one", "next")];
+    let prepared = PreparedSync {
+        input,
+        release,
+        entries: files.clone(),
+        files,
+    };
+    assert!(matches!(
+        worker.publish_sync(&old, &prepared),
+        Err(Error::Policy(_))
+    ));
+    assert!(matches!(
+        worker.fail_sync(&old, "late"),
+        Err(Error::Policy(_))
+    ));
+    assert_eq!(db.source("mirror")?.version, 1);
+    worker.publish_sync(&current, &prepared)?;
+    assert_eq!(db.source("mirror")?.version, 2);
+    let job = db.sync_job(1)?;
+    assert_eq!(job.result_version, Some(2));
+    assert_eq!(job.generation, 2);
+    assert_eq!(job.attempts[0].state, "interrupted");
+    assert_eq!(job.attempts[1].state, "succeeded");
     Ok(())
 }

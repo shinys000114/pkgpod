@@ -6,6 +6,12 @@ use super::{
 };
 use axum::{Json, extract::Path};
 
+pub(super) async fn context(s: Service) -> ApiResult<Json<m::RequestContext>> {
+    s.query(|db| db.request_context()).await.map(Json)
+}
+pub(super) async fn overview(s: Service) -> ApiResult<Json<m::People>> {
+    s.query(|db| db.people()).await.map(Json)
+}
 pub(super) async fn users(s: Service) -> ApiResult<Json<Vec<m::User>>> {
     s.query(|db| db.users()).await.map(Json)
 }
@@ -56,6 +62,21 @@ pub(super) async fn set_members(
 pub(super) async fn access(s: Service, Path(name): Path<String>) -> ApiResult<Json<m::Access>> {
     s.query(move |db| db.access(&name)).await.map(Json)
 }
+pub(super) async fn paths(s: Service, Path(name): Path<String>) -> ApiResult<Json<m::PathRules>> {
+    s.query(move |db| db.path_rules(&name, None))
+        .await
+        .map(Json)
+}
+pub(super) async fn set_paths(
+    s: Service,
+    Path(name): Path<String>,
+    input: Payload<m::PathRules>,
+) -> ApiResult<Json<m::PathRules>> {
+    let input = body(input)?;
+    s.query(move |db| db.path_rules(&name, Some(input)))
+        .await
+        .map(Json)
+}
 pub(super) async fn grants(s: Service, Path(name): Path<String>) -> ApiResult<Json<Vec<m::Grant>>> {
     s.query(move |db| db.grants(&name)).await.map(Json)
 }
@@ -83,5 +104,32 @@ pub(super) async fn review(s: Service, Path(id): Path<String>) -> ApiResult<Json
     s.query(move |db| db.review(&id)).await.map(Json)
 }
 pub(super) async fn approve(s: Service, Path(id): Path<String>) -> ApiResult<Json<m::Review>> {
-    s.query(move |db| db.approve(&id)).await.map(Json)
+    s.query(move |db| db.approve(&id))
+        .await
+        .map(Json)
+        .map_err(crate::plans::review_again)
+}
+
+pub(super) async fn links(s: Service) -> ApiResult<Json<Vec<m::DirectoryLink>>> {
+    s.query(|db| db.directory_links()).await.map(Json)
+}
+
+pub(super) async fn directory_preview(
+    s: Service,
+    request: Payload<m::DirectoryInput>,
+) -> ApiResult<Json<m::DirectoryPreview>> {
+    let input = body(request)?;
+    s.query(move |db| db.directory_preview(&input))
+        .await
+        .map(Json)
+}
+
+pub(super) async fn directory_apply(
+    s: Service,
+    request: Payload<m::DirectoryPreview>,
+) -> ApiResult<Json<m::DirectoryPreview>> {
+    let input = body(request)?;
+    s.query(move |db| db.directory_apply(&input))
+        .await
+        .map(Json)
 }

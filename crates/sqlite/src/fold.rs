@@ -103,8 +103,8 @@ fn prepare(db: &Connection, head: &Head, input: &FoldInput) -> Result<FoldPrevie
     // ends, including when a directory name contains literal '%' or '_'.
     let mut scan = db
         .prepare_cached(
-            "SELECT path, sha256, size FROM entries
-         WHERE repo=?1 AND until IS NULL AND sha256 IS NOT NULL AND path>=?2 ORDER BY path",
+            "SELECT path, sha256, size FROM working_entries
+         WHERE repo=?1 AND sha256 IS NOT NULL AND path>=?2 ORDER BY path",
         )
         .map_err(storage)?;
     let mut rows = scan.query(params![head.id, prefix]).map_err(storage)?;
@@ -133,9 +133,9 @@ fn prepare(db: &Connection, head: &Head, input: &FoldInput) -> Result<FoldPrevie
     // snapshot. Never free up a name by applying a different group first.
     let mut occupied = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM entries WHERE repo=?1 AND until IS NULL
+            "SELECT EXISTS(SELECT 1 FROM working_entries WHERE repo=?1
                        AND sha256 IS NOT NULL AND path=?2)
-             OR EXISTS(SELECT 1 FROM entries WHERE repo=?1 AND until IS NULL
+             OR EXISTS(SELECT 1 FROM working_entries WHERE repo=?1
                        AND sha256 IS NOT NULL AND path>=?3 AND path<?4)",
         )
         .map_err(storage)?;
@@ -161,7 +161,7 @@ fn prepare(db: &Connection, head: &Head, input: &FoldInput) -> Result<FoldPrevie
             preview.moves.push(FoldMove {
                 source,
                 target: target.clone(),
-                version: head.number + preview.moves.len() as u64 + 1,
+                version: head.latest + preview.moves.len() as u64 + 1,
             });
         }
     }
@@ -224,6 +224,7 @@ impl Folds for Database {
                     head = Head {
                         id,
                         number: movement.version,
+                        latest: movement.version,
                     };
                 }
                 move_file(last)?;

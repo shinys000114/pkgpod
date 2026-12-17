@@ -21,32 +21,12 @@ impl Head {
 impl Governance for Database {
     fn stage(&self, repo: &str, sha256: &str, size: u64) -> Result<()> {
         self.write(|db| {
-            let (head, rights) = Head::authorized(db, &self.actor, repo)?;
-            if !rights.publish {
+            let (head, scope) = crate::paths::scope(db, &self.actor, repo)?;
+            if !scope.stage() {
                 return Err(Error::Forbidden);
             }
             let owner = access::identify(db, &self.actor)?;
-            if owner.is_empty() {
-                return Ok(());
-            }
-            // Reclaim a bounded batch of expired receipts, never their blobs.
-            db.execute(
-                "DELETE FROM staged_objects WHERE (repo, owner, sha256) IN (
-                    SELECT repo, owner, sha256 FROM staged_objects
-                    WHERE expires_at <= unixepoch() ORDER BY expires_at LIMIT 16
-                 )",
-                [],
-            )
-            .map_err(storage)?;
-            db.execute(
-                "INSERT INTO staged_objects(repo, owner, sha256, size, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, unixepoch() + 86400)
-                 ON CONFLICT(repo, owner, sha256) DO UPDATE
-                 SET size = excluded.size, expires_at = excluded.expires_at",
-                params![head.id, owner, sha256, size],
-            )
-            .map_err(storage)?;
-            Ok(())
+            receipt(db, head.id, &owner, sha256, size)
         })
     }
 
@@ -57,6 +37,36 @@ impl Governance for Database {
     fn approve(&self, id: &str) -> Result<Review> {
         self.write(|db| plans::approve(db, &self.actor, id))
     }
+}
+
+pub(super) fn receipt(
+    db: &Connection,
+    repo: i64,
+    owner: &str,
+    sha256: &str,
+    size: u64,
+) -> Result<()> {
+    if owner.is_empty() {
+        return Ok(());
+    }
+    // Reclaim a bounded batch of expired receipts, never their blobs.
+    db.execute(
+        "DELETE FROM staged_objects WHERE (repo, owner, sha256) IN (
+            SELECT repo, owner, sha256 FROM staged_objects
+            WHERE expires_at <= unixepoch() ORDER BY expires_at LIMIT 16
+         )",
+        [],
+    )
+    .map_err(storage)?;
+    db.execute(
+        "INSERT INTO staged_objects(repo, owner, sha256, size, expires_at)
+         VALUES (?1, ?2, ?3, ?4, unixepoch() + 86400)
+         ON CONFLICT(repo, owner, sha256) DO UPDATE
+         SET size = excluded.size, expires_at = excluded.expires_at",
+        params![repo, owner, sha256, size],
+    )
+    .map_err(storage)?;
+    Ok(())
 }
 
 pub(super) fn check_uploads(db: &Connection, repo: i64, owner: &str) -> Result<()> {

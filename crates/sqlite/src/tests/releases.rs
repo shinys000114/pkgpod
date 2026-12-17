@@ -315,3 +315,57 @@ fn v7_migration_preserves_repositories_and_bundle_creation_is_atomic() -> Test {
     assert_eq!(saved.pins.len(), 2);
     Ok(())
 }
+
+#[test]
+fn channel_rules_queue_one_delivery_per_change_at_the_original_destination() -> Test {
+    use pkgpod_model::{AlertRule, Alerts};
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    seed(&db)?;
+    db.freeze(&pins("a"), &"a".repeat(64))?;
+    let mut next = pins("b");
+    next.pins[1].version = 1;
+    db.freeze(&next, &"b".repeat(64))?;
+    db.promote("stable", &promote("a", 0))?;
+    let rule = AlertRule {
+        id: "stable".into(),
+        revision: 0,
+        target: "stable".into(),
+        enabled: true,
+        event: "channel.changed".into(),
+        action: "webhook".into(),
+        threshold: 2,
+        recover: 0,
+        delay: 0,
+        repeat: 0,
+        severity: "info".into(),
+        owner: "ops".into(),
+    };
+    assert!(db.alert_rule(&rule).is_err());
+    // Only the local outbox is exercised. This test never starts a sender.
+    db.pool.writer.lock().unwrap().execute(
+        "INSERT INTO webhook_subscription(singleton,target) VALUES(1,zeroblob(32))",
+        [],
+    )?;
+    db.alert_rule(&rule)?;
+    let release = db.promote("stable", &promote("b", 1))?;
+    assert_eq!(release, db.promote("stable", &promote("b", 1))?);
+    db.pool
+        .writer
+        .lock()
+        .unwrap()
+        .execute("UPDATE webhook_subscription SET target=randomblob(32)", [])?;
+    let report = db.alert_process()?;
+    assert_eq!(report, db.alert_process()?);
+    assert_eq!(report.history[0].action, "matched");
+    assert_eq!(report.history[0].status.reference, "b");
+    assert_eq!(report.history[0].delivery_id.len(), 32);
+    let queued: i64 = db.pool.writer.lock().unwrap().query_row(
+        "SELECT count(*) FROM webhook_deliveries WHERE target=zeroblob(32)
+         AND json_extract(payload,'$.event')='alert.changed'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(queued, 1);
+    Ok(())
+}

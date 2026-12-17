@@ -116,6 +116,7 @@ fn concurrent_destination_creation_is_not_overwritten() {
         fs::create_dir(&target)?;
         fs::write(stage.join("data"), b"never published")?;
         Ok(Report {
+            coverage: None,
             objects: 0,
             object_bytes: 0,
             database_bytes: 0,
@@ -207,4 +208,55 @@ fn sealed_backups_require_a_supported_matching_catalog() {
     manifest.catalog_sha256 = hex::encode(Sha256::digest(&original));
     reject(&manifest, "catalog table layout");
     assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn reconciliation_holds_unconfirmed_work_and_preserves_receipts() -> Checked<()> {
+    use crate::{Database, webhook::Queue};
+    use pkgpod_model::{Branches, RefEdit, Repository};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("source");
+    fs::create_dir(&root)?;
+    let db = Database::open(root.join(DB))?;
+    let queue = Queue::subscribe(db.clone(), Some([7; 32]), true)?.unwrap();
+    db.create("files")?;
+    for name in ["sent", "waiting"] {
+        db.edit_ref(
+            "files",
+            &RefEdit {
+                name: name.into(),
+                action: "branch".into(),
+                expected: 0,
+                version: 0,
+            },
+        )?;
+    }
+    let point = tmp.path().join("point");
+    create(&root, &point, &[])?;
+    let event = queue.claim()?.unwrap();
+    queue.finish(&event, Some(204))?;
+    let evidence = tmp.path().join("record.json");
+    reconcile::evidence(&point, &root, &evidence)?;
+    let preview = reconcile::preview(&point, &evidence)?;
+    let review = preview["review"]["external"].as_array().unwrap();
+    assert_eq!(review.len(), 2);
+    assert!(
+        review
+            .iter()
+            .any(|r| r["observed"] == "delivered" && r["backup"] == "unconfirmed")
+    );
+    assert!(review.iter().any(|r| r["observed"] == "unconfirmed"));
+    let restored = tmp.path().join("restored");
+    restore_checked(
+        &point,
+        &restored,
+        Some((&evidence, preview["digest"].as_str().unwrap())),
+    )?;
+    let copy = Database::open(restored.join(DB))?;
+    let after = Queue::subscribe(copy, Some([7; 32]), true)?.unwrap();
+    assert!(after.claim()?.is_none());
+    assert!(queue.claim()?.is_some());
+    verify(&point)?;
+    Ok(())
 }

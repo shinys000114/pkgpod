@@ -72,7 +72,11 @@ pub(super) fn credential(headers: &HeaderMap) -> Option<&str> {
 impl FromRequestParts<App> for Service {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &App) -> ApiResult<Self> {
-        let actor = if state.dev {
+        let actor = if let Some(super::mcp::Subject(actor)) =
+            parts.extensions.get::<super::mcp::Subject>()
+        {
+            actor.clone()
+        } else if state.dev {
             m::Actor::Development
         } else {
             let raw = credential(&parts.headers)
@@ -152,7 +156,7 @@ pub(super) async fn verify_password(app: &App, name: &str, password: String) -> 
     Ok(hash)
 }
 
-fn session_cookie(value: &str, ttl: u32, app: &App) -> String {
+pub(super) fn session_cookie(value: &str, ttl: u32, app: &App) -> String {
     let flag = if app.scheme == "https"
         || app
             .passkeys

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! npm packuments built from npm pack tarballs. Name validation follows
 //! pkgpod's original crates/formats/npm/src/lib.rs conventions.
-use crate::{Artifact, Index};
+use crate::{Artifact, Index, search};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use semver::Version;
@@ -13,22 +13,7 @@ use std::{
     io::{self, Read},
 };
 
-fn valid_name(name: &str) -> bool {
-    let part = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with(['.', '_'])
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._~".contains(&b))
-    };
-    name.len() <= 214
-        && name != "-"
-        && match name.strip_prefix('@') {
-            Some(rest) => rest
-                .split_once('/')
-                .is_some_and(|(scope, package)| part(scope) && part(package)),
-            None => part(name),
-        }
-}
+use pkgpod_model::valid_npm_name as valid_name;
 
 // Shared with Python sdists. Inspect headers without expanding GNU/PAX
 // extensions. Stream through the gzip trailer to check its integrity.
@@ -130,6 +115,7 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             .insert(format!("{name}/{version}"), encode(&doc)?);
         versions.insert(version, doc);
     }
+    let mut rows = Vec::new();
     for (name, versions) in packages {
         // npm install with no selector prefers stable versions. Use the
         // highest prerelease only when no stable release exists.
@@ -139,6 +125,24 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             .find(|v| v.pre.is_empty())
             .or_else(|| versions.keys().next_back())
             .ok_or("missing npm versions")?;
+        let doc = &versions[latest];
+        let keywords = doc["keywords"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(
+                doc["keywords"]
+                    .as_str()
+                    .into_iter()
+                    .flat_map(str::split_whitespace),
+            );
+        rows.push(search::Row::new(
+            &name,
+            &latest.to_string(),
+            doc["description"].as_str().unwrap_or_default(),
+            keywords,
+        ));
         let tags = json!({"latest":latest.to_string()});
         idx.assets
             .insert(format!("{name}/latest"), encode(&versions[latest])?);
@@ -152,6 +156,7 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
         packument["versions"] = Value::Object(versions);
         idx.assets.insert(name, encode(&packument)?);
     }
+    search::save(&mut idx, search::NPM.into(), rows)?;
     idx.assets.insert("-/ping".into(), b"{}".to_vec());
     Ok(idx)
 }

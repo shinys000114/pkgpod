@@ -17,6 +17,8 @@ pub(super) fn release(repo: &str, prefix: &str, generation: &str) -> Distributio
         config: DistributionInput {
             version: 0,
             format: "deb".into(),
+            apt_selections: Vec::new(),
+            additional_suites: Vec::new(),
             suite: "stable".into(),
             components: vec!["main".into()],
             architectures: vec!["amd64".into()],
@@ -25,6 +27,8 @@ pub(super) fn release(repo: &str, prefix: &str, generation: &str) -> Distributio
             prefix: prefix.into(),
             host_key: false,
             repo_key: false,
+            apt_policy: None,
+            key_routes: None,
             central_key: false,
         },
         fingerprint: "fixture".into(),
@@ -240,6 +244,11 @@ fn v3_migration_and_admin_only_publication() -> Test {
     let index = [file("index", "public")];
     assert!(matches!(reader.distribution("a"), Err(Error::Forbidden)));
     assert!(matches!(reader.distributions(), Err(Error::Forbidden)));
+    assert!(matches!(reader.apt_history("a"), Err(Error::Forbidden)));
+    assert!(matches!(
+        reader.apt_proof("a", "first"),
+        Err(Error::Forbidden)
+    ));
     assert!(matches!(
         reader.publish_distribution(&candidate, &index, None),
         Err(Error::Forbidden)
@@ -253,5 +262,171 @@ fn v3_migration_and_admin_only_publication() -> Test {
     owner.publish_distribution(&candidate, &index, None)?;
     assert_eq!(db.public_file(HOST, "index")?, index[0]);
     assert_eq!(reader.public_file(HOST, "index")?, index[0]);
+    Ok(())
+}
+
+#[test]
+fn apt_policy_migration_pins_only_unambiguous_fork_origins() -> Test {
+    use pkgpod_model::{ForkInput, Sources};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let db = Database::open(&path)?;
+    db.create("origin")?;
+    let mut first = release("origin", "archive", "first");
+    first.config.version = 1;
+    let original = file("archive/dists/stable/InRelease", "manual");
+    db.publish("origin", &put(0, "one", &[("pool/main/a.deb", "one")]))?;
+    db.publish_distribution(&first, std::slice::from_ref(&original), None)?;
+    db.fork(
+        "origin",
+        &ForkInput {
+            name: "copy".into(),
+            version: 1,
+        },
+    )?;
+    assert_eq!(db.apt_origin("copy")?, Some(original.clone()));
+    drop(db);
+    // The v16 fork record included only the parent repository and version.
+    let replay_origin_migration = || -> Test {
+        let prior = rusqlite::Connection::open(&path)?;
+        // Replay only this migration. Later schemas add unrelated columns.
+        prior.execute_batch("ALTER TABLE fork_origins DROP COLUMN apt_release")?;
+        prior.execute_batch(include_str!("../apt_origin.sql"))?;
+        Ok(())
+    };
+    replay_origin_migration()?;
+    let db = Database::open(&path)?;
+    assert_eq!(db.apt_origin("copy")?, Some(original.clone()));
+    let mut second = first.clone();
+    second.generation = "second".into();
+    second.config.apt_policy = Some("upgrades".into());
+    let replacement = file("archive/dists/stable/InRelease", "upgrades");
+    db.publish_distribution(&second, &[replacement], Some("first"))?;
+    assert_eq!(db.apt_origin("copy")?, Some(original));
+    drop(db);
+    replay_origin_migration()?;
+    let db = Database::open(&path)?;
+    assert_eq!(db.apt_origin("copy")?, None);
+    Ok(())
+}
+
+#[test]
+fn download_page_requires_a_matching_active_public_file() -> Test {
+    use pkgpod_model::{
+        CenterItem, CenterPage, Centers, PROJECT_CATALOG, ProjectCatalog, Projects,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("catalog");
+    let db = Database::open(&path)?;
+    let catalog: ProjectCatalog = serde_json::from_str(PROJECT_CATALOG)?;
+    let spec = catalog.examples.iter().find(|p| p.id == "release").unwrap();
+    db.project_apply(&db.project_preview(spec)?)?;
+    let repo = "pkgpod-deb";
+    let package = "pool/main/app.deb";
+    let public = format!("apt/{package}");
+    db.publish(repo, &put(0, "build", &[(package, "one")]))?;
+    let mut page = CenterPage {
+        id: "product".into(),
+        project: "release".into(),
+        revision: 0,
+        title: "Product".into(),
+        visibility: "public".into(),
+        host: HOST.into(),
+        mount: "downloads".into(),
+        items: vec![CenterItem {
+            label: "First".into(),
+            stage: "stable".into(),
+            platform: "Linux".into(),
+            architecture: "amd64".into(),
+            notes: String::new(),
+            repo: repo.into(),
+            version: 1,
+            generation: "first".into(),
+            path: public.clone(),
+            bundle: String::new(),
+            channel: String::new(),
+        }],
+    };
+    assert!(db.center_save(&page).is_err());
+    let mut first = release(repo, "apt", "first");
+    first.config.version = 1;
+    let entry = file(&public, "one");
+    db.publish_distribution(&first, std::slice::from_ref(&entry), None)?;
+    page.items[0].path = package.into();
+    assert!(db.center_save(&page).is_err());
+    page.items[0].path = public.clone();
+    let saved = db.center_save(&page)?;
+    assert!(matches!(db.center_save(&page), Err(Error::Conflict(1))));
+    assert!(db.public_center("other.example", "downloads")?.is_none());
+    drop(db);
+    let db = Database::open(&path)?;
+    let listing = db.public_center(HOST, "downloads")?.unwrap();
+    assert_eq!(listing.items[0].file, Some(entry));
+    db.publish(repo, &put(1, "update", &[(package, "two")]))?;
+    first.generation = "second".into();
+    first.config.version = 2;
+    db.publish_distribution(&first, &[file(&public, "two")], Some("first"))?;
+    assert!(
+        db.public_center(HOST, "downloads")?
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    db.center_save(&CenterPage {
+        visibility: "closed".into(),
+        ..saved
+    })?;
+    assert!(db.public_center(HOST, "downloads")?.is_none());
+    assert_eq!(db.public_file(HOST, &public)?, file(&public, "two"));
+    Ok(())
+}
+
+#[test]
+fn apt_history_selects_the_suite_within_each_generation() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    db.create("archive")?;
+    let mut first = release("archive", "debian", "one");
+    first.config.additional_suites.push("testing".into());
+    let cert = file("", "first signer");
+    let stable = file("debian/dists/stable/InRelease", "original stable");
+    let testing = file("debian/dists/testing/InRelease", "original testing");
+    db.publish_distribution(
+        &first,
+        &[stable.clone(), testing.clone(), cert.clone()],
+        None,
+    )?;
+    let mut next = release("archive", "debian", "two");
+    next.config.suite = "testing".into();
+    let replacement = file("debian/dists/testing/InRelease", "new testing");
+    db.publish_distribution(
+        &next,
+        &[replacement.clone(), file("", "later signer")],
+        Some("one"),
+    )?;
+
+    let defaults = db.apt_history("archive")?;
+    assert_eq!(defaults.len(), 2);
+    assert_eq!(defaults[0].sha256, replacement.sha256);
+    assert_eq!(defaults[1].sha256, stable.sha256);
+    let selected = db.apt_history_for("archive", Some("testing"))?;
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0], defaults[0]);
+    assert_eq!(selected[1].generation, defaults[1].generation);
+    assert_eq!(selected[1].sha256, testing.sha256);
+    assert!(!selected[1].active && selected[1].available);
+    assert_eq!(db.apt_proof("archive", "one")?, (stable, cert.clone()));
+    assert_eq!(
+        db.apt_proof_for("archive", "one", Some("testing"))?,
+        (testing, cert)
+    );
+    assert_eq!(
+        db.apt_history_for("archive", Some("stable"))?,
+        vec![defaults[1].clone()]
+    );
+    assert!(matches!(
+        db.apt_proof_for("archive", "two", Some("stable")),
+        Err(Error::NotFound)
+    ));
     Ok(())
 }

@@ -9,30 +9,32 @@ use axum::{
 };
 use pkgpod_model::{self as m, Entry, Error};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
-pub(super) async fn lookup(s: &Service, image: &Image, tail: &str) -> Result<Option<Entry>> {
-    let repo = image.repo.clone();
-    let path = image.path(tail);
-    Ok(s.query(move |db| match db.file(&repo, None, &path) {
-        Ok(e) => Ok(Some(e)),
-        Err(Error::NotFound) => Ok(None),
-        Err(e) => Err(e),
-    })
+pub(super) async fn lookup(
+    s: &Service,
+    image: &Image,
+    hash: &str,
+    mount: bool,
+) -> Result<Option<Entry>> {
+    let image = image.clone();
+    let hash = hash.to_owned();
+    Ok(s.query(
+        move |db| match db.oci_blob(&image.repo, &image.name, &hash) {
+            // The registry protocol permits falling back to a normal upload.
+            Err(Error::Forbidden | Error::NotFound) if mount => Ok(None),
+            result => result,
+        },
+    )
     .await?)
 }
+
 pub(super) async fn snapshot(s: &Service, image: &Image) -> Result<Vec<Entry>> {
-    let repo = image.repo.clone();
-    let prefix = image.path("");
-    Ok(s.query(move |db| {
-        Ok(db
-            .snapshot(&repo, None)?
-            .files
-            .into_iter()
-            .filter(|f| f.path.starts_with(&prefix))
-            .collect())
-    })
-    .await?)
+    let image = image.clone();
+    Ok(
+        s.query(move |db| Ok(db.oci_snapshot(&image.repo, &image.name)?.files))
+            .await?,
+    )
 }
 
 pub(super) async fn publish(
@@ -41,8 +43,9 @@ pub(super) async fn publish(
     put: Vec<Entry>,
     delete: Vec<String>,
     checks: Vec<Entry>,
+    mount: Option<Image>,
 ) -> Result<()> {
-    commit(s, image, put, delete, checks, false).await
+    commit(s, image, put, delete, checks, false, mount).await
 }
 pub(super) async fn publish_if_unchanged(
     s: &Service,
@@ -51,7 +54,7 @@ pub(super) async fn publish_if_unchanged(
     delete: Vec<String>,
     snapshot: Vec<Entry>,
 ) -> Result<()> {
-    commit(s, image, put, delete, snapshot, true).await
+    commit(s, image, put, delete, snapshot, true, None).await
 }
 
 async fn commit(
@@ -61,9 +64,9 @@ async fn commit(
     delete: Vec<String>,
     checks: Vec<Entry>,
     exact: bool,
+    mount: Option<Image>,
 ) -> Result<()> {
-    let repo = image.repo.clone();
-    let prefix = image.path("");
+    let image = image.clone();
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(crate::error::internal)?;
     let mut op = m::Publish {
@@ -73,39 +76,25 @@ async fn commit(
         delete,
     };
     s.query(move |db| {
-        let mut staged = HashSet::new();
-        for entry in &op.put {
-            if !entry.path.starts_with(&prefix) || !m::valid_path(&entry.path) {
-                return Err(Error::Invalid("Invalid OCI tree path".into()));
-            }
-            if staged.insert(&entry.sha256) {
-                db.stage(&repo, &entry.sha256, entry.size)?;
-            }
-        }
-        if op.delete.iter().any(|p| !p.starts_with(&prefix)) {
-            return Err(Error::Invalid("Invalid OCI deletion".into()));
-        }
+        let source = mount.as_ref().map(|m| (m.repo.as_str(), m.name.as_str()));
         for _ in 0..16 {
-            let state = db.snapshot(&repo, None)?;
-            let found: HashMap<_, _> = state
-                .files
-                .iter()
-                .filter(|e| e.path.starts_with(&prefix))
-                .map(|e| (&e.path, e))
-                .collect();
+            let state = db.oci_snapshot(&image.repo, &image.name)?;
+            let found: HashMap<_, _> = state.files.iter().map(|e| (&e.path, e)).collect();
             if (exact && checks.len() != found.len())
                 || checks.iter().any(|e| found.get(&e.path) != Some(&e))
             {
                 return Err(Error::Conflict(state.version));
             }
             op.base = state.version;
-            match db.publish(&repo, &op) {
+            match db.oci_publish(&image.repo, &image.name, &op, source) {
                 Ok(_) => return Ok(()),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
             }
         }
-        Err(Error::Conflict(db.snapshot(&repo, None)?.version))
+        Err(Error::Conflict(
+            db.oci_snapshot(&image.repo, &image.name)?.version,
+        ))
     })
     .await?;
     Ok(())
@@ -149,8 +138,7 @@ fn page(req: &Request, values: BTreeSet<String>, name: Option<&str>) -> Result<R
     Ok(response)
 }
 
-pub(super) async fn tags(s: &Service, image: &Image, req: Request) -> Result<Response> {
-    let entries = snapshot(s, image).await?;
+pub(super) fn tags(entries: &[Entry], image: &Image, req: Request) -> Result<Response> {
     if entries.is_empty() {
         return Err(fail(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "Unknown image"));
     }
@@ -169,24 +157,10 @@ pub(super) async fn tags(s: &Service, image: &Image, req: Request) -> Result<Res
 }
 pub(super) async fn list(s: &Service, req: Request) -> Result<Response> {
     let values = s
-        .query(|db| {
-            let mut names = BTreeSet::new();
-            for repo in db.repos()? {
-                for file in db.snapshot(&repo.name, None)?.files {
-                    if let Some((image, _)) = file
-                        .path
-                        .strip_prefix("oci/")
-                        .and_then(|p| p.split_once("/@/manifests/"))
-                    {
-                        let name = format!("{}/{image}", repo.name);
-                        if parse_image(&name).is_ok() {
-                            names.insert(name);
-                        }
-                    }
-                }
-            }
-            Ok(names)
-        })
-        .await?;
+        .query(|db| db.oci_catalog())
+        .await?
+        .into_iter()
+        .filter(|name| parse_image(name).is_ok())
+        .collect();
     page(&req, values, None)
 }

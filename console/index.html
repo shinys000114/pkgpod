@@ -1,53 +1,64 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="pkgpod-distribution" content="__PKGPOD_DISTRIBUTION__">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>저장소 · pkgpod</title>
+  <title data-ko="저장소 · pkgpod">Repositories · pkgpod</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/language.js" defer></script>
+  <script src="/korean.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/upload.js" defer></script>
   <script src="/identity.js" defer></script>
+  <script src="/operations.js" defer></script>
   <script src="/passkeys.js" defer></script>
   <script src="/distribution.js" defer></script>
   <script src="/groups.js" defer></script>
   <script src="/sources.js" defer></script>
   <script src="/oci.js" defer></script>
   <script src="/releases.js" defer></script>
+  <script src="/github.js" defer></script>
   <script src="/merge.js" defer></script>
+  <script src="/downloads.js" defer></script>
+  <script src="/refs.js" defer></script>
   <script src="/standards.js" defer></script>
+  <script src="/trash.js" defer></script>
+  <script src="/navigation.js" defer></script>
 </head>
 <body class="signed-out">
-  <a class="skip" href="#content">본문으로 이동</a>
+  <a class="skip" href="#content" data-ko="본문으로 이동">Skip to content</a>
   <aside>
-    <a href="#/" class="brand" aria-label="pkgpod 전체 저장소">
+    <a href="#/" class="brand" aria-label="pkgpod repositories" data-ko-aria-label="pkgpod 전체 저장소">
       <svg width="32" height="34" viewBox="0 0 32 34" aria-hidden="true">
         <path fill="#5ce2cb" d="M1 8 7 5 22 13 16 16zM10 3.5 16 .5 31 8 25 11.5z"/>
         <path fill="#14a996" d="M1 10.5 15 18v15L1 25z"/>
         <path fill="#39cbb6" d="M17 18 23 15V21L25 20v-6l6-3.5V25L17 33z"/>
       </svg>pkgpod
     </a>
-    <div class="host"><span data-icon="server"></span><div><strong id="hostname"></strong><small>로컬 인스턴스</small></div></div>
-    <nav aria-label="저장소 탐색">
-      <a href="#/" id="home"><span data-icon="box"></span>전체 저장소 <span id="count"></span></a>
+    <div class="host"><span data-icon="server"></span><div><strong id="hostname"></strong><small id="deployment" data-production="__PKGPOD_PRODUCTION__"></small></div></div>
+    <nav aria-label="Repository navigation" data-ko-aria-label="저장소 탐색">
+      <a href="#/" id="home" data-ko="전체 저장소 "><span data-icon="box"></span>All repositories <span id="count"></span></a>
       <div id="management"></div>
-      <div class="section">저장소</div>
+      <div class="section" data-ko="저장소">Repositories</div>
       <div id="shortcuts"></div>
     </nav>
-    <button hidden class="quiet" id="add"><span data-icon="plus"></span>저장소 만들기</button>
+    <button hidden class="quiet" id="add" data-ko="저장소 만들기"><span data-icon="plus"></span>Create repository</button>
   </aside>
   <div class="workspace">
     <header>
-      <a href="#/" class="home"><span data-icon="box"></span>저장소</a>
-      <span class="slash">/</span><strong id="location">전체</strong>
-      <button id="refresh" aria-label="새로 고침" title="새로 고침"><span data-icon="refresh"></span></button>
-      <button id="theme" aria-label="테마 전환"><span data-icon="sun"></span></button>
-      <button hidden id="account" aria-label="내 계정"></button>
-      <button id="help" aria-label="단축키" title="단축키 (?)"><span data-icon="help"></span></button>
+      <a href="#/" class="home" aria-label="All repositories" data-ko-aria-label="전체 저장소" data-ko="저장소"><span data-icon="box"></span>Repositories</a>
+      <span class="slash">/</span><strong id="location" data-ko="전체">All</strong>
+      <select id="language" aria-label="Language" data-ko-aria-label="언어"><option lang="en" value="en">EN</option><option lang="ko" value="ko">한국어</option></select>
+      <button hidden id="palette" aria-label="Quick switcher" data-ko-aria-label="빠른 이동" title="Quick switcher (Ctrl+K)" data-ko-title="빠른 이동 (Ctrl+K)"><span data-icon="search"></span></button>
+      <button id="refresh" aria-label="Refresh" data-ko-aria-label="새로 고침" title="Refresh" data-ko-title="새로 고침"><span data-icon="refresh"></span></button>
+      <button id="theme" aria-label="Switch theme" data-ko-aria-label="테마 전환"><span data-icon="sun"></span></button>
+      <button hidden id="account" aria-label="My account" data-ko-aria-label="내 계정"></button>
+      <button id="help" aria-label="Keyboard shortcuts" data-ko-aria-label="단축키" title="Keyboard shortcuts (?)" data-ko-title="단축키 (?)"><span data-icon="help"></span></button>
     </header>
-    <main id="content" tabindex="-1" aria-label="저장소"></main>
+    <main id="content" tabindex="-1" aria-label="Repository" data-ko-aria-label="저장소"></main>
     <footer>pkgpod</footer>
   </div>
   <dialog aria-labelledby="dialog-title"></dialog>

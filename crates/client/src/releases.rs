@@ -18,6 +18,16 @@ use crate::{
 impl crate::args::ReadPin {
     pub(crate) async fn resolve(&self, api: &Api, repo: &str) -> Result<Option<u64>> {
         repo_name(repo)?;
+        if let Some(name) = &self.reference {
+            repo_name(name)?;
+            return crate::refs::list(api, repo)
+                .await?
+                .refs
+                .iter()
+                .find(|item| &item.name == name)
+                .map(|item| Some(item.version))
+                .ok_or_else(|| Error::input(format!("Unknown reference {name} in {repo}")));
+        }
         let bundle: Bundle = if let Some(name) = &self.bundle {
             repo_name(name)?;
             read(api.client.get(api.item("bundles", name)?)).await?
@@ -47,6 +57,9 @@ pub enum Releases {
     #[command(after_help = "Example: pkgpod search 'linux amd64' --repo builds --version 3")]
     Search {
         query: String,
+        /// Exact and prefix match case-sensitive repository-relative paths.
+        #[arg(long, default_value="contains", value_parser=["contains","exact","prefix"])]
+        mode: String,
         /// Limit results to one repository.
         #[arg(long)]
         repo: Option<String>,
@@ -118,6 +131,42 @@ pub enum BundleCommand {
         A missing record does not imply a dependency-free artifact."
     )]
     Dependencies { name: String },
+    /// Review declarations, collect license texts and optionally write a notice draft.
+    Licenses {
+        name: String,
+        /// Intended distribution context.
+        #[arg(long,default_value="internal",value_parser=["internal","external","source"])]
+        usage: String,
+        /// Human decisions bound to this bundle digest and specific manifests.
+        #[arg(long, value_name = "JSON")]
+        review: Option<std::path::PathBuf>,
+        /// Write a new UTF-8 notice draft with the original document text.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Find direct reverse dependencies or exact file references.
+    #[command(group(clap::ArgGroup::new("target").args(["dependency","sha256"]).required(true)))]
+    Impact {
+        name: String,
+        /// Direct dependency name. Declarations are not installation evidence.
+        #[arg(long)]
+        dependency: Option<String>,
+        /// Match this exact SHA-256 across visible pinned versions and channels.
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long,requires="dependency",value_parser=["npm","cargo","nuget"])]
+        ecosystem: Option<String>,
+        /// Limit to lock references with this resolved version.
+        #[arg(long, requires = "dependency")]
+        resolved_version: Option<String>,
+    },
+    /// Inspect pinned custom field definitions, revisions and values.
+    Attributes {
+        name: String,
+        /// Filter on searchable fields by exact value or a multi-select member.
+        #[arg(long, value_name = "KEY=VALUE")]
+        filter: Option<String>,
+    },
     /// Write a bundle manifest and unique objects to a new directory.
     #[command(after_help = "Example: pkgpod bundle export release-3 --output release-3.offline")]
     Export {
@@ -204,17 +253,21 @@ pub(crate) async fn run(api: &Api, action: Releases, json: bool) -> Result<()> {
     match action {
         Releases::Search {
             query,
+            mode,
             repo,
             version,
             limit,
         } => {
-            if query.trim().is_empty() {
+            if query.is_empty() || (mode == "contains" && query.trim().is_empty()) {
                 return Err(Error::input("provide a nonempty search query"));
             }
             let mut request = client
                 .get(route("search"))
                 .query(&[("q", query)])
                 .query(&[("limit", limit)]);
+            if mode != "contains" {
+                request = request.query(&[("mode", mode)]);
+            }
             if let Some(repo) = repo {
                 repo_name(&repo)?;
                 request = request.query(&[("repo", repo)]);
@@ -233,6 +286,43 @@ pub(crate) async fn run(api: &Api, action: Releases, json: bool) -> Result<()> {
         }
         Releases::Bundle(BundleCommand::Dependencies { name }) => {
             crate::sbom::run(api, &name, crate::sbom::Mode::Dependencies, json).await
+        }
+        Releases::Bundle(BundleCommand::Licenses {
+            name,
+            usage,
+            review,
+            output,
+        }) => {
+            crate::sbom::licenses::report(
+                api,
+                &name,
+                &usage,
+                review.as_deref(),
+                output.as_deref(),
+                json,
+            )
+            .await
+        }
+        Releases::Bundle(BundleCommand::Impact {
+            name,
+            dependency,
+            sha256,
+            ecosystem,
+            resolved_version,
+        }) => {
+            crate::sbom::impact::report(
+                api,
+                &name,
+                dependency,
+                sha256,
+                ecosystem,
+                resolved_version,
+                json,
+            )
+            .await
+        }
+        Releases::Bundle(BundleCommand::Attributes { name, filter }) => {
+            crate::sbom::attributes::report(api, &name, filter.as_deref(), json).await
         }
         Releases::Bundle(BundleCommand::Export { name, output }) => {
             crate::offline::export(api, &name, &output, json).await
@@ -312,7 +402,22 @@ async fn share(api: &Api, action: ShareCommand, json: bool) -> Result<()> {
             if json {
                 return print_json(&link);
             }
-            // Keep any reverse proxy prefix preceding the management API.
+            // A split listener issues an absolute URL. Combined listeners
+            // keep the reverse proxy prefix preceding the management API.
+            if let Ok(url) = reqwest::Url::parse(&link.path)
+                && matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url
+                    .path()
+                    .strip_prefix("/s/")
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                writeln!(io::stdout().lock(), "{url}")?;
+                return Ok(());
+            }
             let path = link
                 .path
                 .strip_prefix("/s/")

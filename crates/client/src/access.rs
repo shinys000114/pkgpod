@@ -46,7 +46,7 @@ async fn show<T: DeserializeOwned + DisplayRows + Serialize>(
 }
 
 // Only login and explicit token creation use this output path.
-async fn issued(request: RequestBuilder, json: bool) -> Result<()> {
+pub(crate) async fn issued(request: RequestBuilder, json: bool) -> Result<()> {
     let result: model::Issued = read(request).await?;
     if json {
         print_json(&result)
@@ -67,7 +67,43 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
             };
             issued(client.post(route("auth/cli")).json(&input), json).await
         }
-        Identity::Whoami => show::<model::Session>(client.get(route("auth/me")), json).await,
+        Identity::Whoami { details: false } => {
+            show::<model::Session>(client.get(route("auth/me")), json).await
+        }
+        Identity::Whoami { details: true } => {
+            show::<model::RequestContext>(client.get(route("auth/context")), json).await
+        }
+        Identity::People { user, team } => {
+            let mut view: model::People = read(client.get(route("people"))).await?;
+            if let Some(name) = &user {
+                view.users.retain(|u| u.name == *name);
+                if view.users.is_empty() {
+                    return Err(Error::input("unknown user"));
+                }
+                view.teams.retain(|t| t.members.contains(name));
+            } else if let Some(name) = &team {
+                view.teams.retain(|t| t.name == *name);
+                let selected = view
+                    .teams
+                    .first()
+                    .ok_or_else(|| Error::input("unknown team"))?;
+                view.users.retain(|u| selected.members.contains(&u.name));
+            }
+            if user.is_some() || team.is_some() {
+                for r in &mut view.repositories {
+                    r.grants.retain(|d| {
+                        let g = &d.grant;
+                        if g.subject == "team" {
+                            view.teams.iter().any(|t| t.name == g.name)
+                        } else {
+                            user.as_ref() == Some(&g.name)
+                        }
+                    });
+                }
+                view.repositories.retain(|r| !r.grants.is_empty());
+            }
+            print(&view, json)
+        }
         Identity::Logout => {
             show::<model::OkResult>(
                 client
@@ -77,6 +113,7 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
             )
             .await
         }
+        Identity::Service(action) => crate::services::run(api, action, json).await,
         Identity::User(User::List) => {
             show::<Vec<model::User>>(client.get(route("users")), json).await
         }
@@ -136,15 +173,65 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
     }
 }
 
+fn path_rules(
+    repo: &str,
+    revision: u64,
+    mut grants: Vec<model::PathGrant>,
+    packages: Vec<model::PathGrant>,
+) -> Result<model::PathRules> {
+    for grant in packages {
+        if let Some(image) = grant
+            .prefix
+            .strip_prefix("oci/")
+            .and_then(|p| p.strip_suffix("/@"))
+            && (!model::valid_oci_component(repo) || repo.len() + 1 + image.len() > 255)
+        {
+            return Err(Error::input(
+                "expected a lower-case OCI repository/image of at most 255 bytes",
+            ));
+        }
+        grants.push(grant);
+    }
+    Ok(model::PathRules { revision, grants })
+}
+
 pub(crate) async fn permissions(api: &Api, command: Permissions, json: bool) -> Result<()> {
     let client = &api.client;
     match command {
         Permissions::Access { name } => {
             show::<model::Access>(client.get(api.repo(&name, "access")?), json).await
         }
-        Permissions::Grants { name } => {
-            show::<Vec<model::Grant>>(client.get(api.repo(&name, "grants")?), json).await
+        Permissions::Paths { name } => {
+            print_json(&read::<model::PathRules>(client.get(api.repo(&name, "paths")?)).await?)
         }
+        Permissions::SetPaths {
+            name,
+            revision,
+            grant,
+            package_grant,
+            ..
+        } => {
+            let rules = path_rules(&name, revision, grant, package_grant)?;
+            let request = client.put(api.repo(&name, "paths")?).json(&rules);
+            print_json(&read::<model::PathRules>(request).await?)
+        }
+        Permissions::Grants {
+            name,
+            details: true,
+        } => {
+            let view: model::People =
+                read(client.get(api.root.join("people").expect("constant relative URL"))).await?;
+            let repo = view
+                .repositories
+                .into_iter()
+                .find(|repo| repo.repo == name)
+                .ok_or_else(|| Error::input("unknown repository"))?;
+            print(&repo.grants, json)
+        }
+        Permissions::Grants {
+            name,
+            details: false,
+        } => show::<Vec<model::Grant>>(client.get(api.repo(&name, "grants")?), json).await,
         Permissions::SetGrants {
             name,
             grant: grants,
@@ -170,6 +257,35 @@ pub(crate) async fn permissions(api: &Api, command: Permissions, json: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_grants_share_the_directory_rules_request() {
+        let directory = model::PathGrant {
+            subject: "team".into(),
+            name: "qa".into(),
+            role: "reader".into(),
+            prefix: "reports".into(),
+        };
+        let package = model::PathGrant {
+            prefix: model::package_prefix("oci", "tools/base").unwrap(),
+            ..directory.clone()
+        };
+        let rules =
+            path_rules("builds", 7, vec![directory.clone()], vec![package.clone()]).unwrap();
+        assert_eq!(rules.revision, 7);
+        assert_eq!(rules.grants, vec![directory, package.clone()]);
+        let long_image = model::PathGrant {
+            prefix: model::package_prefix("oci", &"x".repeat(249)).unwrap(),
+            ..package
+        };
+        assert!(path_rules("builds", 7, vec![], vec![long_image]).is_err());
+        assert!(
+            path_rules("builds", 7, vec![], vec![])
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+    }
 
     #[test]
     fn password_keeps_spaces_and_only_strips_line_endings() {

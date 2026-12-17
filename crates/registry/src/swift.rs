@@ -15,6 +15,21 @@ const MAX_FILES: u64 = 100_000;
 const MAX_MANIFEST: u64 = 1 << 20;
 const DEFAULT: &str = "Package.swift";
 
+/// Accept the same package identities for hosted archives and registry reads.
+pub fn valid_package(scope: &str, name: &str) -> bool {
+    let valid = |s: &str, max, extra: &[u8]| {
+        s.len() <= max
+            && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
+    valid(scope, 39, b"-") && valid(name, 100, b"-_")
+}
+
+pub fn valid_version(value: &str) -> bool {
+    value.len() <= 128 && Version::parse(value).is_ok()
+}
+
 fn identity(path: &str) -> Result<(String, String, Version), String> {
     let mut parts = path.split('/');
     let (Some(scope), Some(name), Some(file), None) =
@@ -22,13 +37,7 @@ fn identity(path: &str) -> Result<(String, String, Version), String> {
     else {
         return Err("expected scope/name/version.zip".into());
     };
-    let valid = |s: &str, max, extra: &[u8]| {
-        s.len() <= max
-            && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
-    };
-    if !valid(scope, 39, b"-") || !valid(name, 100, b"-_") {
+    if !valid_package(scope, name) {
         return Err("invalid Swift scope or package name".into());
     }
     let v = file
@@ -39,7 +48,7 @@ fn identity(path: &str) -> Result<(String, String, Version), String> {
     Ok((scope.to_ascii_lowercase(), name.to_ascii_lowercase(), v))
 }
 
-fn variant(name: &str) -> bool {
+pub fn variant(name: &str) -> bool {
     let Some(v) = name
         .strip_prefix("Package@swift-")
         .and_then(|n| n.strip_suffix(".swift"))

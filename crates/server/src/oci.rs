@@ -18,6 +18,20 @@ use pkgpod_model as m;
 use serde_json::json;
 pub(crate) use uploads::Uploads;
 
+pub(super) use manifests::{check_images, fetch, validate_members};
+pub(super) fn destination(
+    repo: &str,
+    config: &mut pkgpod_model::DistributionInput,
+) -> crate::error::ApiResult<()> {
+    if !m::valid_oci_component(repo) || (!config.prefix.is_empty() && config.prefix != repo) {
+        return Err(crate::error::bad(
+            "OCI uses the lower-case repository name as its registry prefix",
+        ));
+    }
+    config.prefix = repo.to_owned();
+    Ok(())
+}
+
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug)]
@@ -31,6 +45,8 @@ impl From<ApiError> for Failure {
             StatusCode::UNAUTHORIZED => "UNAUTHORIZED",
             StatusCode::FORBIDDEN => "DENIED",
             StatusCode::NOT_FOUND => "NAME_UNKNOWN",
+            StatusCode::BAD_REQUEST if e.1 == "upload_interrupted" => "BLOB_UPLOAD_INVALID",
+            StatusCode::REQUEST_TIMEOUT => "BLOB_UPLOAD_INVALID",
             StatusCode::PAYLOAD_TOO_LARGE => "SIZE_INVALID",
             _ => "UNKNOWN",
         };
@@ -105,33 +121,11 @@ fn valid_tag(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
-fn component(value: &str) -> bool {
-    let is_word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    let mut bytes = value.bytes().peekable();
-    if !bytes.next().is_some_and(is_word) {
-        return false;
-    }
-    while let Some(b) = bytes.next() {
-        match b {
-            b'_' => {
-                bytes.next_if_eq(&b'_');
-            }
-            b'-' => while bytes.next_if_eq(&b'-').is_some() {},
-            b'.' => (),
-            c if is_word(c) => continue,
-            _ => return false,
-        }
-        if !bytes.next().is_some_and(is_word) {
-            return false;
-        }
-    }
-    true
-}
 fn parse_image(value: &str) -> Result<Image> {
     if let Some((repo, name)) = value.split_once('/')
         && value.len() <= 255
         && m::valid_repo(repo)
-        && value.split('/').all(component)
+        && value.split('/').all(m::valid_oci_component)
     {
         return Ok(Image {
             repo: repo.into(),
@@ -157,7 +151,14 @@ pub(super) async fn dispatch(State(app): State<App>, req: Request) -> Response {
     response
 }
 async fn route(app: App, req: Request) -> Result<Response> {
-    let s = app.service(auth::protocol_actor(&app, &req)?);
+    let actor = auth::protocol_actor(&app, &req);
+    let anonymous = !app.dev && !req.headers().contains_key(header::AUTHORIZATION);
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let path = req
         .uri()
         .path()
@@ -168,11 +169,21 @@ async fn route(app: App, req: Request) -> Result<Response> {
         .to_string();
     let read = matches!(*req.method(), Method::GET | Method::HEAD);
     if path.is_empty() && read {
-        s.query(|db| db.me()).await?;
+        if anonymous {
+            let db = app.database.clone();
+            if !tokio::task::spawn_blocking(move || db.has_public_oci(&host))
+                .await
+                .map_err(crate::error::internal)??
+            {
+                return Err(m::Error::Unauthenticated.into());
+            }
+        } else {
+            app.service(actor?).query(|db| db.me()).await?;
+        }
         return Ok(Json(json!({})).into_response());
     }
     if path == "_catalog" && read {
-        return catalog::list(&s, req).await;
+        return catalog::list(&app.service(actor?), req).await;
     }
     let (name, last) = path
         .rsplit_once('/')
@@ -195,12 +206,43 @@ async fn route(app: App, req: Request) -> Result<Response> {
         (parse_image(prefix)?, action, last)
     };
     let repo = image.repo.clone();
-    let rights = s.query(move |db| db.access(&repo)).await?;
+    if anonymous && read && operation != "uploads" {
+        let db = app.database.clone();
+        let prefix = image.path("");
+        let origin = host.clone();
+        let mut entries = tokio::task::spawn_blocking(move || db.public_oci(&host, &repo, &prefix))
+            .await
+            .map_err(crate::error::internal)??;
+        if operation == "manifests" && refresh(&app, &image, reference, &entries).await? {
+            let db = app.database.clone();
+            let repo = image.repo.clone();
+            let prefix = image.path("");
+            entries = tokio::task::spawn_blocking(move || db.public_oci(&origin, &repo, &prefix))
+                .await
+                .map_err(crate::error::internal)??;
+        }
+        return pull(&app, &image, operation, reference, req, entries).await;
+    }
+    let s = app.service(actor?);
+    let selector = image.name.clone();
+    let rights = s.query(move |db| db.oci_access(&repo, &selector)).await?;
     if !rights.read
         || ((!read || operation == "uploads") && !rights.publish)
         || (req.method() == Method::DELETE && operation != "uploads" && !rights.maintain)
     {
         return Err(m::Error::Forbidden.into());
+    }
+    if read && operation != "uploads" {
+        let mut entries = if operation == "blobs" {
+            let hash = digest(reference)?;
+            lookup(&s, &image, hash, false).await?.into_iter().collect()
+        } else {
+            snapshot(&s, &image).await?
+        };
+        if operation == "manifests" && refresh(&app, &image, reference, &entries).await? {
+            entries = snapshot(&s, &image).await?;
+        }
+        return pull(&app, &image, operation, reference, req, entries).await;
     }
     match operation {
         "uploads" => {
@@ -213,15 +255,55 @@ async fn route(app: App, req: Request) -> Result<Response> {
             .await
         }
         "manifests" => manifests::handle(&s, &image, reference, req).await,
-        "referrers" if read => manifests::referrers(&s, &image, reference, req).await,
-        "tags" if reference == "list" && read => catalog::tags(&s, &image, req).await,
-        "blobs" if read => {
+        _ => Err(fail(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "UNSUPPORTED",
+            "Unsupported registry operation",
+        )),
+    }
+}
+
+async fn refresh(app: &App, image: &Image, reference: &str, entries: &[m::Entry]) -> Result<bool> {
+    let target = if valid_tag(reference) {
+        image.path(&format!("tags/{reference}"))
+    } else {
+        image.path(&format!("manifests/{}", digest(reference)?))
+    };
+    let cached = entries.iter().any(|e| e.path == target);
+    if cached && reference.contains(':') {
+        return Ok(false);
+    }
+    match crate::source::pull::resolve(app, &image.repo, &image.name, reference, cached).await {
+        Ok(value) => Ok(value),
+        Err(e) if e.0 == StatusCode::NOT_FOUND => Err(fail(
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+            "Unknown upstream manifest",
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn pull(
+    app: &App,
+    image: &Image,
+    operation: &str,
+    reference: &str,
+    req: Request,
+    entries: Vec<m::Entry>,
+) -> Result<Response> {
+    match operation {
+        "manifests" => manifests::get(&app.store, &entries, image, reference, req).await,
+        "referrers" => manifests::referrers(&app.store, &entries, image, reference, req).await,
+        "tags" if reference == "list" => catalog::tags(&entries, image, req),
+        "blobs" => {
             let hash = digest(reference)?;
-            let file = lookup(&s, &image, &format!("blobs/{hash}"))
-                .await?
-                .filter(|f| f.sha256 == hash)
+            let path = image.path(&format!("blobs/{hash}"));
+            let file = entries
+                .into_iter()
+                .find(|f| f.path == path && f.sha256 == hash)
                 .ok_or_else(|| fail(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "Unknown image blob"))?;
-            let mut response = files::send(&s.store, &s.remote, file, req.headers()).await?;
+            let mut response = files::send(&app.store, &app.remote, file, req.headers()).await?;
             response.headers_mut().insert(
                 "docker-content-digest",
                 HeaderValue::from_str(reference).expect("validated digest"),

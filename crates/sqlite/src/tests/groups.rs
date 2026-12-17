@@ -45,8 +45,12 @@ fn candidate(base: u64, target: u64) -> (Group, Vec<Entry>) {
         prefix: "all".into(),
         host_key: false,
         repo_key: false,
+        apt_policy: None,
+        key_routes: None,
         central_key: false,
         key: String::new(),
+        apt_selections: Vec::new(),
+        additional_suites: Vec::new(),
         suite: String::new(),
         components: vec![],
         architectures: vec![],
@@ -69,6 +73,8 @@ fn candidate(base: u64, target: u64) -> (Group, Vec<Entry>) {
     };
     let preview = GroupPreview {
         input: GroupInput {
+            live_proxy: String::new(),
+            write_target: String::new(),
             name: "all".into(),
             config: config.clone(),
             members,

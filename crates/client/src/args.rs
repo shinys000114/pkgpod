@@ -7,12 +7,33 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Preview, apply and unlink external team memberships as an administrator.
+    #[command(subcommand)]
+    Directory(crate::directory::Command),
+    /// Show this server's active and next-start settings as an administrator.
+    Startup,
+    /// Show the session or inspect a repository's current package files.
+    Status {
+        repo: Option<String>,
+        /// Match an exact file path or filename in this repository.
+        #[arg(long, requires = "repo", value_name = "PATH")]
+        package: Option<String>,
+    },
+    /// Verify, export and retain the server's publication history.
+    #[command(subcommand)]
+    Audit(crate::audit::Command),
+    /// Configure release checks or submit pinned evidence.
+    #[command(subcommand)]
+    Gate(crate::gates::Gate),
     #[command(flatten)]
     Releases(crate::releases::Releases),
     /// Connect an MCP client to this server. Read-only unless explicitly scoped.
     Mcp(crate::mcp::Mcp),
     #[command(flatten)]
     Identity(Identity),
+    /// Preview and create sets of repositories, or browse built-in presets.
+    #[command(subcommand)]
+    Project(crate::projects::Project),
     /// Define, export and retire versioned repository templates.
     #[command(subcommand)]
     Template(crate::standards::Templates),
@@ -28,7 +49,25 @@ pub enum Command {
     /// Manage mirrors and on-demand proxy repositories.
     #[command(subcommand)]
     Source(crate::source::SourceCommand),
-    /// Create, configure, archive, fork and merge repositories.
+    /// Schedule, review and inspect durable mirror or proxy refreshes.
+    #[command(subcommand)]
+    Queue(crate::queue::Queue),
+    /// Manage branches and merge versions in a repository.
+    #[command(subcommand)]
+    Branch(crate::refs::Branch),
+    /// Name repository versions with movable or fixed labels.
+    #[command(subcommand)]
+    Label(crate::refs::Label),
+    /// Schedule and recover temporary repositories and branches.
+    #[command(subcommand)]
+    Expiry(crate::expiry::Timer),
+    /// Preview and configure version or file history retention.
+    #[command(subcommand)]
+    Retention(crate::expiry::Retention),
+    /// List and restore trashed repositories as an instance administrator.
+    #[command(subcommand)]
+    Trash(crate::trash::Trash),
+    /// Create, configure, archive, trash, fork and merge repositories.
     #[command(subcommand)]
     Repo(Repo),
     /// Publish and retrieve repository files.
@@ -37,12 +76,37 @@ pub enum Command {
     /// Inspect or restore repository versions.
     #[command(subcommand)]
     Version(Version),
-    /// Inspect or apply a saved rollback plan.
+    /// Inspect or apply a saved rollback or administrative plan.
     #[command(subcommand)]
     Plan(Plan),
-    /// Look up a completed publication or rollback.
+    /// Look up publications or browse repository jobs.
     #[command(subcommand, visible_alias = "job")]
     Operation(Operation),
+    /// Test and manage operational alerts as an administrator.
+    #[command(subcommand)]
+    Alert(crate::alerts::Alert),
+    /// Inspect and retry webhook deliveries as an administrator.
+    #[command(subcommand)]
+    Webhook(Webhook),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Webhook {
+    /// Read events by ascending sequence, starting after the supplied cursor.
+    List {
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+    },
+    /// Inspect the original payload and all delivery attempts.
+    Show { id: String },
+    /// Queue a failed delivery again with the same ID and bytes.
+    Retry {
+        id: String,
+        #[arg(long)]
+        expected_attempt: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,6 +132,8 @@ pub enum Repo {
         Review again with --dry-run, then omit it to apply."
     )]
     Merge(crate::merge::Merge),
+    /// Move a hosted repository or fork to the trash as an instance administrator.
+    Trash(crate::trash::Move),
     /// Show repository names and current versions.
     List,
 }
@@ -84,16 +150,19 @@ pub struct Commit {
 
 #[derive(Debug, Args, serde::Serialize)]
 pub struct Page {
-    /// Start before this version (exclusive).
+    /// Start before this version or sequence (exclusive).
     #[arg(long)]
     pub before: Option<u64>,
-    /// Maximum number of versions to return.
+    /// Maximum number of entries to return.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
     pub limit: u32,
 }
 
 #[derive(Debug, Args)]
 pub struct ReadPin {
+    /// Resolve a branch or label to an exact version before reading.
+    #[arg(long="ref",conflicts_with_all=["repo_version","bundle","channel"])]
+    pub reference: Option<String>,
     /// Pin to an exact version. Defaults to the current version without a selector.
     #[arg(long, conflicts_with_all=["bundle", "channel"])]
     pub repo_version: Option<u64>,
@@ -110,6 +179,20 @@ pub struct ReadPin {
 
 #[derive(Debug, Subcommand)]
 pub enum File {
+    /// Manage upload-only links and review submissions.
+    #[command(subcommand)]
+    Request(crate::requests::Command),
+    /// List the source archives in a Debian descriptor without connecting to a server.
+    InspectDsc {
+        local: PathBuf,
+        /// Require an offline signature check with gpg and this exported binary public keyring.
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Sync(crate::sync::Command),
+    #[command(flatten)]
+    Exchange(crate::sync::exchange::Command),
     /// Turn dated files into versions of the undated path, oldest first.
     #[command(
         group(clap::ArgGroup::new("mode").args(["plan", "apply"]).required(true)),
@@ -134,13 +217,22 @@ pub enum File {
     },
     /// Publish additions, replacements and deletions together as one version.
     #[command(
-        group(clap::ArgGroup::new("changes").args(["put", "delete"]).required(true).multiple(true)),
+        group(clap::ArgGroup::new("changes").args(["put", "delete", "attributes"]).required(true).multiple(true)),
         after_help = "Example: pkgpod file publish builds --expected-version 0 --request-id build-1 \
                       --put bin/app=./app --put README=README.md"
     )]
     Publish {
         name: String,
-        /// Add or replace a repository file. Repeat for more files.
+        /// Update this branch instead of the repository default.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Validate and publish pkgpod.attributes.json in this version.
+        #[arg(long, value_name = "JSON")]
+        attributes: Option<PathBuf>,
+        /// Upload .dsc files alone without automatically collecting listed source files.
+        #[arg(long)]
+        no_dsc: bool,
+        /// Add or replace a file. A Debian .dsc also includes adjacent source files.
         #[arg(long, value_name = "PATH=LOCAL", value_parser = parse_put)]
         put: Vec<Upload>,
         /// Delete a repository file in this version. Repeat for more files.
@@ -152,6 +244,15 @@ pub enum File {
     /// List the files and hashes in one repository version.
     List {
         name: String,
+        /// Return up to this many visible paths. Omit for the full inventory.
+        #[arg(long,value_parser=clap::value_parser!(u16).range(1..=1000))]
+        limit: Option<u16>,
+        /// Continue after the last path. Pin the original version with --repo-version.
+        #[arg(long,requires_all=["limit","repo_version"])]
+        after: Option<String>,
+        /// Match a literal, case-sensitive path prefix.
+        #[arg(long)]
+        prefix: Option<String>,
         #[command(flatten)]
         pin: ReadPin,
     },
@@ -164,6 +265,12 @@ pub enum File {
         /// Single byte range, e.g. 0-99, 100- or -100.
         #[arg(long, allow_hyphen_values = true)]
         range: Option<String>,
+        /// Require this trusted SHA-256 in addition to verifying the server's ETag.
+        #[arg(long, conflicts_with = "range", value_name = "HEX")]
+        sha256: Option<String>,
+        /// Resume a full download from a digest-specific partial file and verify SHA-256.
+        #[arg(long, requires = "output", conflicts_with = "range")]
+        resume: bool,
         /// Write to a new file without overwriting. Required with --json.
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
@@ -183,7 +290,7 @@ pub struct Upload {
     pub local: PathBuf,
 }
 
-fn parse_put(value: &str) -> Result<Upload, String> {
+pub(crate) fn parse_put(value: &str) -> Result<Upload, String> {
     let (path, local) = value
         .split_once('=')
         .filter(|(path, local)| !path.is_empty() && !local.is_empty())
@@ -218,7 +325,7 @@ pub enum Version {
         /// Show changes without saving a plan or changing the repository.
         #[arg(long, conflicts_with = "save_plan")]
         dry_run: bool,
-        /// Save the proposed changes for a later `plan apply`.
+        /// Save the proposed changes for one hour. Reusing the request ID keeps the original expiry.
         #[arg(long)]
         save_plan: bool,
         #[command(flatten)]
@@ -234,12 +341,21 @@ pub enum Plan {
     Approve { id: String },
     /// Show a saved plan, its expiry and any committed result.
     Show { id: String },
-    /// Apply a saved plan if unexpired and still based on the current version.
+    /// Apply a saved plan or return its existing receipt, even after expiry.
+    /// For an expired or stale unapplied plan, review again and use a new request ID.
     Apply { id: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Operation {
+    /// List repository jobs by kind as an administrator.
+    List {
+        name: String,
+        #[arg(long, default_value = pkgpod_model::JobKind::default().name(), value_parser = clap::builder::PossibleValuesParser::new(pkgpod_model::JobKind::names()))]
+        kind: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Show the committed version for a request ID.
     Show { name: String, request_id: String },
 }
@@ -274,6 +390,37 @@ mod tests {
         };
         assert_eq!(put[0].local, PathBuf::from("local=a"));
         assert_eq!(delete, ["old"]);
+    }
+
+    #[test]
+    fn branch_and_label_commands_require_their_pins() {
+        let parse = |args: &str| {
+            Cli::try_parse_from(std::iter::once("pkgpod").chain(args.split_ascii_whitespace()))
+        };
+        for good in [
+            "branch create project empty --version 0",
+            "label create project tag --version 3 --fixed",
+            "label move project nightly --expected-version 2 --version 3",
+            "branch default project stable --expected-version 1 --version 2",
+            "branch merge project --branch main --version 4 --base 2 --request-id job --dry-run",
+            "repo merge project --branch fork --version 1 --base 3 --request-id job",
+            "file publish project --branch dev --base 1 --request-id job --delete file",
+            "file list project --ref dev",
+            "file download project file --ref tag",
+        ] {
+            parse(good).unwrap();
+        }
+        for bad in [
+            "label create project tag --version 0",
+            "label move project nightly --version 3",
+            "branch default project stable --expected-version 1",
+            "branch merge project --branch main --version 4 --request-id job",
+            "file list project --ref dev --repo-version 1",
+            "file download project file --ref tag --channel stable",
+            "file download project file --ref tag --bundle staged",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

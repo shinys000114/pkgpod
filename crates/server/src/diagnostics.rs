@@ -5,8 +5,94 @@ use super::{Service, error::ApiResult};
 use axum::{http::header, response::IntoResponse};
 use std::fmt::Write;
 
+#[derive(serde::Serialize)]
+pub(super) struct Snapshot {
+    observed_at: u64,
+    scheduler: super::load::Status,
+    catalog: pkgpod_sqlite::diagnostics::Metrics,
+    volumes: Vec<pkgpod_storage::Capacity>,
+    cache: Option<pkgpod_storage::CacheStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bandwidth: Vec<super::traffic::Status>,
+}
+
+// Both representations share the same administrator check and live values.
+pub(super) async fn snapshot(service: Service) -> ApiResult<axum::Json<Snapshot>> {
+    let catalog = service.query(|db| db.diagnostics()).await?;
+    let store = service.store.clone();
+    let (volumes, cache) =
+        tokio::task::spawn_blocking(move || (store.capacity(), store.cache_status()))
+            .await
+            .map_err(crate::error::internal)?;
+    let observed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(crate::error::internal)?
+        .as_secs();
+    Ok(axum::Json(Snapshot {
+        observed_at,
+        scheduler: service.remote.load.status(),
+        bandwidth: service.remote.traffic.snapshot(),
+        catalog,
+        volumes,
+        cache,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlacementQuery {
+    mode: pkgpod_storage::placement::Mode,
+    from: usize,
+    to: usize,
+    sha256: Option<String>,
+}
+
+pub(super) async fn placement(
+    service: Service,
+    input: super::Params<PlacementQuery>,
+) -> ApiResult<axum::Json<pkgpod_storage::placement::Estimate>> {
+    use super::error::{ApiError, bad, internal};
+    use axum::http::StatusCode;
+    static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    super::distribution::admin(&service).await?;
+    let p = super::params(input)?;
+    let slot = SCAN.try_acquire().map_err(|_| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "placement_busy",
+            "Another placement preview is running.".into(),
+        )
+    })?;
+    let store = service.store.clone();
+    let estimate = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        store.estimate_placement(p.mode, p.from, p.to, p.sha256)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            bad(e.to_string())
+        } else {
+            ApiError(
+                StatusCode::CONFLICT,
+                "placement_unavailable",
+                "Check volume availability, copy sizes and placement policy before retrying."
+                    .into(),
+            )
+        }
+    })?;
+    Ok(axum::Json(estimate))
+}
+
 pub(super) async fn metrics(service: Service) -> ApiResult<impl IntoResponse> {
-    let state = service.query(|db| db.diagnostics()).await?;
+    let axum::Json(Snapshot {
+        scheduler,
+        catalog: state,
+        volumes,
+        cache,
+        ..
+    }) = snapshot(service).await?;
     let mut body = String::new();
     macro_rules! gauge {
         ($name:literal,$help:literal,$value:expr) => {
@@ -28,6 +114,16 @@ pub(super) async fn metrics(service: Service) -> ApiResult<impl IntoResponse> {
             .expect("writing to a String")
         };
     }
+    gauge!(
+        "sync_pass_limit",
+        "Maximum jobs in a scheduler pass.",
+        scheduler.limit
+    );
+    gauge!(
+        "sync_constrained",
+        "One during sustained scheduler pressure.",
+        u8::from(scheduler.constrained)
+    );
     gauge!(
         "repositories",
         "Repositories including groups and sources.",
@@ -88,10 +184,38 @@ pub(super) async fn metrics(service: Service) -> ApiResult<impl IntoResponse> {
         )
         .expect("writing to a String");
     }
-    let store = service.store.clone();
-    let volumes = tokio::task::spawn_blocking(move || store.capacity())
-        .await
-        .map_err(crate::error::internal)?;
+    gauge!(
+        "cache_configured",
+        "One when the optional read cache is configured.",
+        u8::from(cache.is_some())
+    );
+    if let Some(cache) = cache {
+        gauge!(
+            "cache_online",
+            "One when the configured cache roots are available.",
+            u8::from(cache.online)
+        );
+        gauge!(
+            "cache_limit_bytes",
+            "Configured read cache payload limit.",
+            cache.limit_bytes
+        );
+        gauge!(
+            "cache_hits",
+            "Verified cache hits on first lookup since startup.",
+            cache.hits
+        );
+        gauge!(
+            "cache_misses",
+            "Eligible reads missing on first lookup since startup.",
+            cache.misses
+        );
+        gauge!(
+            "cache_fallbacks",
+            "Reads falling back to canonical storage after cache I/O errors since startup.",
+            cache.fallbacks
+        );
+    }
     macro_rules! volume_gauge {
         ($attr:ident, $help:literal) => {{
             let name = concat!("pkgpod_volume_", stringify!($attr));
@@ -103,6 +227,15 @@ pub(super) async fn metrics(service: Service) -> ApiResult<impl IntoResponse> {
             }
         }};
     }
+    volume_gauge!(
+        filesystem_index,
+        "First volume index sharing this filesystem."
+    );
+    volume_gauge!(attached, "Whether the configured root identity is intact.");
+    volume_gauge!(
+        reserve_blocked,
+        "Last measured capacity was below one free block above the reserve."
+    );
     volume_gauge!(
         online,
         "Whether the configured object root and filesystem are available."

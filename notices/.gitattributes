@@ -1,0 +1,3 @@
+# Preserve exact upstream LICENSE bytes, including the final space on the disclaimer.
+cx448-*-dalek.txt -text whitespace=-blank-at-eol
+cx448-crrl.txt -text

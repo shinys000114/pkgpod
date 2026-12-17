@@ -161,3 +161,69 @@ fn real_dpkg_control_compressions() {
         assert_eq!(pkg.sha256, hex::encode(Sha256::digest(data)));
     }
 }
+
+#[test]
+fn source_set_is_complete_and_reproducible() {
+    use crate::{SourceFiles, upstream};
+    use pkgpod_model::Entry;
+    let archive = b"payload";
+    let sha = hex::encode(Sha256::digest(archive));
+    let dsc = format!(
+        "Format: 3.0 (native)\nSource: sample\nVersion: 2\nArchitecture: all\nChecksums-Sha256:\n {sha} 7 sample_2.tar.xz\n"
+    );
+    let file = |name: &str, bytes: &[u8]| Entry {
+        path: format!("pool/main/s/{name}"),
+        sha256: hex::encode(Sha256::digest(bytes)),
+        size: bytes.len() as u64,
+    };
+    let descriptor = file("sample_2.dsc", dsc.as_bytes());
+    let tar = file("sample_2.tar.xz", archive);
+    let mut sources = SourceFiles::default();
+    for (entry, bytes) in [(&tar, &archive[..]), (&descriptor, dsc.as_bytes())] {
+        sources.push(bytes, entry).unwrap();
+    }
+    let packages = sources.packages().unwrap();
+    assert!(compile(&["amd64"], packages.clone()).is_err());
+    let source_only = compile(&["source"], packages.clone()).unwrap();
+    let release = std::str::from_utf8(&source_only["dists/noble/Release"]).unwrap();
+    assert!(release.lines().all(|line| line == line.trim_end()));
+    assert!(!release.contains("/binary-"));
+    let outputs = compile(&["amd64", "source"], packages).unwrap();
+    let sources = &outputs["dists/noble/main/source/Sources"];
+    assert_eq!(
+        upstream::sources(sources).unwrap(),
+        [descriptor.clone(), tar.clone()]
+    );
+    assert!(!outputs.contains_key("dists/noble/main/binary-source/Packages"));
+    let release = &outputs["dists/noble/Release"];
+    assert_eq!(upstream::indexes(release).unwrap().len(), 4);
+    for bad in [None, Some(&b"changed"[..])] {
+        let mut invalid = SourceFiles::default();
+        invalid.push(dsc.as_bytes(), &descriptor).unwrap();
+        if let Some(body) = bad {
+            invalid.push(body, &file("sample_2.tar.xz", body)).unwrap();
+        }
+        assert!(invalid.packages().is_err());
+    }
+    let mut orphan = SourceFiles::default();
+    orphan.push(&archive[..], &tar).unwrap();
+    assert!(orphan.packages().is_err());
+}
+
+#[test]
+fn sources_require_unique_limited_relative_paths_and_complete_hashes() {
+    let hash = "ab".repeat(32);
+    let valid = format!(
+        "Directory: pool/main/sample\nChecksums-Sha256:\n {hash} 1 sample.dsc\n {hash} 2 sample.tar.gz"
+    );
+    for invalid in [
+        valid.replace("pool/main", "../main"),
+        valid.replace("sample.dsc", "../sample.dsc"),
+        valid.replace("sample.dsc", "sample.tar.gz"),
+        valid.replace("sample.dsc", "sample.bin"),
+        valid.replace(&hash, "abcd"),
+        format!("{valid}\n\n{}", valid.replace(" 2 ", " 1 ")),
+    ] {
+        assert!(crate::upstream::sources(invalid.as_bytes()).is_err());
+    }
+}

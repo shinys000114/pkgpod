@@ -17,7 +17,7 @@ use pkgpod_model::{self as m, Error, Releases};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-fn secret<const N: usize>() -> ApiResult<String> {
+pub(super) fn secret<const N: usize>() -> ApiResult<String> {
     let mut data = [0u8; N];
     getrandom::fill(&mut data).map_err(internal)?;
     Ok(hex::encode(data))
@@ -25,6 +25,7 @@ fn secret<const N: usize>() -> ApiResult<String> {
 
 pub(super) async fn share(
     s: Service,
+    State(app): State<App>,
     Path(repo): Path<String>,
     payload: Payload<m::ShareInput>,
 ) -> ApiResult<Json<m::NewShare>> {
@@ -42,7 +43,7 @@ pub(super) async fn share(
         .await?;
     Ok(Json(m::NewShare {
         share,
-        path: format!("/s/{token}"),
+        path: format!("{}/s/{token}", app.startup.distribution_origin()),
     }))
 }
 pub(super) async fn shares(s: Service, Path(repo): Path<String>) -> ApiResult<Json<Vec<m::Share>>> {
@@ -63,9 +64,22 @@ pub(super) async fn shared(
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::NotFound.into());
     }
-    let file = tokio::task::spawn_blocking(move || app.database.shared_file(&auth::digest(&token)))
-        .await
-        .map_err(internal)??;
+    let enabled = app.remote.traffic.enabled();
+    let (file, repo) = tokio::task::spawn_blocking(move || -> m::Result<_> {
+        let digest = auth::digest(&token);
+        let file = app.database.shared_file(&digest)?;
+        let repo = if enabled {
+            Some(app.database.share_transfer_repo(&digest)?)
+        } else {
+            None
+        };
+        Ok((file, repo))
+    })
+    .await
+    .map_err(internal)??;
+    if let Some(repo) = repo {
+        crate::traffic::repository(repo);
+    }
     let mut r = files::send(&app.store, &app.remote, file, &headers).await?;
     r.headers_mut().insert(
         "referrer-policy",
@@ -160,6 +174,8 @@ pub(super) async fn promote(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Search {
+    #[serde(default)]
+    mode: m::SearchMode,
     q: String,
     repo: Option<String>,
     version: Option<u64>,
@@ -168,11 +184,14 @@ pub(super) struct Search {
 
 pub(super) async fn search(s: Service, query: Params<Search>) -> ApiResult<Json<Vec<m::Hit>>> {
     let search = params(query)?;
-    let q = search.q.trim().to_lowercase();
+    let (q, max_bytes) = match search.mode {
+        m::SearchMode::Contains => (search.q.trim().to_lowercase(), 1024),
+        _ => (search.q, 4096),
+    };
     let limit = search.limit.unwrap_or(100);
     if !(1..=500).contains(&limit)
         || q.is_empty()
-        || q.len() > 1024
+        || q.len() > max_bytes
         || (search.version.is_some() && search.repo.is_none())
     {
         return Err(bad(
@@ -187,18 +206,15 @@ pub(super) async fn search(s: Service, query: Params<Search>) -> ApiResult<Json<
         };
         let mut hits = Vec::new();
         for repo in names {
-            let state = db.snapshot(&repo, search.version)?;
-            for file in state.files {
-                if file.path.to_lowercase().contains(&q) || file.sha256.starts_with(&q) {
-                    hits.push(m::Hit {
-                        repo: repo.clone(),
-                        version: state.version,
-                        file,
-                    });
-                    if hits.len() == limit {
-                        return Ok(hits);
-                    }
-                }
+            let state =
+                db.search_snapshot(&repo, search.version, &q, search.mode, limit - hits.len())?;
+            hits.extend(state.files.into_iter().map(|file| m::Hit {
+                repo: repo.clone(),
+                version: state.version,
+                file,
+            }));
+            if hits.len() == limit {
+                break;
             }
         }
         Ok(hits)

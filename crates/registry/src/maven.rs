@@ -167,6 +167,12 @@ fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
+    build_at(files, time::OffsetDateTime::now_utc())
+}
+
+/// On-demand indexes need a stable publication time: Maven may request
+/// metadata and its companion checksums in separate HTTP transactions.
+pub fn build_at(files: &[Artifact], now: time::OffsetDateTime) -> Result<Index, String> {
     let mut out = Index::default();
     let mut catalog = BTreeMap::<&str, Versions>::new();
     for item in files {
@@ -201,7 +207,6 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
         }
         checksums(&mut out, path, &item.data);
     }
-    let now = time::OffsetDateTime::now_utc();
     let updated = format!(
         "{:04}{:02}{:02}{:02}{:02}{:02}",
         now.year(),

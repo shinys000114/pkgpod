@@ -3,7 +3,9 @@
 use std::io::{self, Write};
 
 use clap::{Args, Subcommand};
-use pkgpod_model::{Distribution, DistributionInput, InstallGuide, KeyInfo, KeyInput};
+use pkgpod_model::{
+    AptProof, AptSigner, Distribution, DistributionInput, InstallGuide, KeyInfo, KeyInput,
+};
 
 use crate::display::{DisplayRows, Row, print};
 use crate::http::{Api, Error, Result, file_path, read};
@@ -31,9 +33,14 @@ const REGISTRY_FORMATS: &[&str] = &[
     "swift",
 ];
 
-fn formats(source: bool) -> clap::builder::PossibleValuesParser {
-    let extra: &[&str] = if source { &["apk"] } else { REGISTRY_FORMATS };
-    clap::builder::PossibleValuesParser::new(SHARED_FORMATS.iter().chain(extra).copied())
+fn formats(source: bool, group: bool) -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(
+        SHARED_FORMATS
+            .iter()
+            .chain(REGISTRY_FORMATS)
+            .copied()
+            .chain((group || source).then_some("oci")),
+    )
 }
 
 #[derive(Debug, Subcommand)]
@@ -51,14 +58,63 @@ pub enum Key {
 
 #[derive(Debug, Subcommand)]
 pub enum DistributionCommand {
+    /// Preview and manage public read addresses. Always prints JSON.
+    Address {
+        repo: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Apply a reviewed action at the previewed generation and revision.
+        #[arg(long,value_parser=["stage","promote","retire"],requires_all=["generation","revision"])]
+        action: Option<String>,
+        #[arg(long, requires = "action")]
+        generation: Option<String>,
+        #[arg(long, requires = "action")]
+        revision: Option<u64>,
+    },
     /// List all public snapshots.
     List,
     /// Show the current public snapshot for a repository.
     Show { repo: String },
     /// Publish an immutable version at a public address.
     Publish(Publish),
+    /// Show the proposed installation instructions and check public key routes without publishing.
+    Preview {
+        repo: String,
+        #[arg(long, visible_alias = "repo-version")]
+        version: u64,
+        #[command(flatten)]
+        destination: Destination,
+    },
+    /// List APT signing generations, fingerprints and signed index hashes.
+    History {
+        repo: String,
+        /// Select one suite across generations. Defaults to each generation's primary suite.
+        #[arg(long)]
+        suite: Option<String>,
+    },
+    /// Save an original InRelease and signer certificate for offline verification.
+    ExportProof {
+        repo: String,
+        /// Select a published suite. Defaults to this generation's primary suite.
+        #[arg(long)]
+        suite: Option<String>,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// Print the server's client setup instructions, without running them.
-    Install { repo: String },
+    Install {
+        repo: String,
+        /// Print APT deb822 .sources setup instead of the legacy .list form.
+        #[arg(long)]
+        deb822: bool,
+        /// Show the instructions for this APT suite instead of the primary.
+        #[arg(long)]
+        suite: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -75,8 +131,8 @@ pub struct Publish {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct Destination<const SOURCE: bool = false> {
-    #[arg(long, value_parser = formats(SOURCE))]
+pub struct Destination<const SOURCE: bool = false, const GROUP: bool = false> {
+    #[arg(long, value_parser = formats(SOURCE, GROUP))]
     format: String,
     /// Public host with optional port, without a URL scheme.
     #[arg(long)]
@@ -100,13 +156,55 @@ pub(crate) struct Destination<const SOURCE: bool = false> {
     /// Expose the public key under /keys/ID/key.asc.
     #[arg(long)]
     central_key: bool,
-    /// Debian suite (default stable).
+    /// Replace the default host public key filename.
+    #[arg(long, default_value = "")]
+    host_key_name: String,
+    /// Add a host public key alias (repeatable).
+    #[arg(long)]
+    host_key_alias: Vec<String>,
+    /// Replace the default repo public key filename.
+    #[arg(long, default_value = "")]
+    repo_key_name: String,
+    /// Add a repo public key alias (repeatable).
+    #[arg(long)]
+    repo_key_alias: Vec<String>,
+    /// Publish central key files on this host[:port] instead of the repository host.
+    #[arg(long, default_value = "")]
+    central_key_host: String,
+    /// Publish a current or earlier APT signer by full fingerprint (repeatable).
+    #[arg(long)]
+    pin_key: Vec<String>,
+    /// Replace the default central public key filename.
+    #[arg(long, default_value = "")]
+    central_key_name: String,
+    /// Add a central public key alias (repeatable).
+    #[arg(long)]
+    central_key_alias: Vec<String>,
+    /// Prefer this scope when enabled, otherwise use the first active address.
+    #[arg(long, value_parser=["auto","host","repo","central"])]
+    prefer_key: Option<String>,
+    /// Plain text for users who need to register the public key separately.
+    #[arg(long, default_value = "")]
+    manual_key: String,
+    /// Also distribute this public certificate during APT signing key rotation.
+    #[arg(long, default_value = "")]
+    extra_key: String,
+    /// Informational APT keyring update deadline (YYYY-MM-DD).
+    #[arg(long, default_value = "")]
+    transition_until: String,
+    /// APT priority. Omit to preserve the suite or inherit on first fork publication.
+    #[arg(long,value_parser=["automatic","manual","upgrades","inherit"])]
+    apt_policy: Option<String>,
+    /// Debian suite (default stable) or Arch mirror database name (default pkgpod).
     #[arg(long)]
     suite: Option<String>,
-    /// Debian component (repeatable, default main).
+    /// Also publish or import this APT suite. Repeat up to 15 times for hosted or 127 times for sources.
+    #[arg(long)]
+    additional_suite: Vec<String>,
+    /// Debian component (default main) or Helm/CRAN NAME[@VERSION]. Repeatable.
     #[arg(long)]
     component: Vec<String>,
-    /// APT architecture (default amd64) or APK mirror architecture (default x86_64). Repeatable.
+    /// APT architecture (default amd64, source for deb-src), APK source (x86_64), or Conda subdirectory (linux-64 plus noarch). Repeatable.
     #[arg(long)]
     architecture: Vec<String>,
 }
@@ -120,13 +218,18 @@ impl Publish {
     }
 }
 
-impl<const SOURCE: bool> Destination<SOURCE> {
+impl<const SOURCE: bool, const GROUP: bool> Destination<SOURCE, GROUP> {
     pub(crate) fn into_input(mut self, version: u64) -> Result<DistributionInput> {
         if !self.prefix.is_empty() {
             file_path(&self.prefix)?;
         }
         let expose_key = self.host_key || self.repo_key || self.central_key;
         match self.format.as_str() {
+            "terraform" if SOURCE && (self.key.is_some() || expose_key) => {
+                return Err(Error::input(
+                    "Terraform proxies preserve upstream provider signatures",
+                ));
+            }
             "terraform" if self.key.is_none() && !expose_key => {}
             "deb" | "rpm" | "terraform" => {
                 if !self.key.as_deref().is_some_and(pkgpod_model::valid_repo) {
@@ -146,13 +249,39 @@ impl<const SOURCE: bool> Destination<SOURCE> {
             if self.architecture.is_empty() {
                 self.architecture.push("amd64".into());
             }
+        } else if SOURCE && matches!(self.format.as_str(), "helm" | "cran") {
+            if !(1..=64).contains(&self.component.len())
+                || self.suite.is_some()
+                || !self.architecture.is_empty()
+            {
+                return Err(Error::input(
+                    "Select 1–64 packages with --component NAME[@VERSION]",
+                ));
+            }
+        } else if SOURCE && self.format == "arch" {
+            if self
+                .suite
+                .as_deref()
+                .is_some_and(|db| !pkgpod_model::valid_repo(db))
+                || !self.component.is_empty()
+                || !self.architecture.is_empty()
+            {
+                return Err(Error::input("use --suite NAME for an Arch mirror database"));
+            }
         } else if SOURCE
-            && self.format == "apk"
+            && matches!(self.format.as_str(), "apk" | "conda")
             && self.suite.is_none()
             && self.component.is_empty()
         {
             if self.architecture.is_empty() {
-                self.architecture.push("x86_64".into())
+                self.architecture.push(
+                    if self.format == "conda" {
+                        "linux-64"
+                    } else {
+                        "x86_64"
+                    }
+                    .into(),
+                )
             }
         } else if self.suite.is_some()
             || !self.component.is_empty()
@@ -162,7 +291,44 @@ impl<const SOURCE: bool> Destination<SOURCE> {
                 "suite, component and architecture options require deb",
             ));
         }
-        Ok(DistributionInput {
+        let routes = pkgpod_model::KeyRoutes {
+            host_name: self.host_key_name,
+            repo_name: self.repo_key_name,
+            central_name: self.central_key_name,
+            central_host: self.central_key_host,
+            pinned_keys: self
+                .pin_key
+                .iter()
+                .map(|s| s.to_ascii_uppercase())
+                .collect(),
+            host_aliases: self.host_key_alias,
+            repo_aliases: self.repo_key_alias,
+            central_aliases: self.central_key_alias,
+            preferred: self.prefer_key.unwrap_or_default(),
+            manual: self.manual_key,
+            extra_key: self.extra_key,
+            transition_until: self.transition_until,
+        };
+        if SOURCE && !routes.extra_key.is_empty() {
+            return Err(Error::input("Sources retain their upstream key"));
+        }
+        if self.apt_policy.is_some()
+            && (self.format != "deb"
+                || SOURCE
+                || GROUP && self.apt_policy.as_deref() == Some("inherit"))
+        {
+            return Err(Error::input(
+                "APT policy requires a hosted APT distribution. Only forks can inherit.",
+            ));
+        }
+        if GROUP && !self.additional_suite.is_empty() {
+            return Err(Error::input("APT groups accept a single suite"));
+        }
+        let input = DistributionInput {
+            apt_selections: Vec::new(),
+            additional_suites: self.additional_suite,
+            apt_policy: self.apt_policy,
+            key_routes: (routes != Default::default()).then_some(routes),
             version,
             format: self.format,
             host: self.host,
@@ -174,7 +340,18 @@ impl<const SOURCE: bool> Destination<SOURCE> {
             host_key: self.host_key,
             repo_key: self.repo_key,
             central_key: self.central_key,
-        })
+        };
+        // Source overrides may reduce the total number of targets. Count them
+        // in Create::into_input once all of the overrides have been applied.
+        if !SOURCE {
+            input
+                .validate_hosted_suites()
+                .map_err(|e| Error::input(e.to_string()))?;
+        }
+        input
+            .validate_key_routes()
+            .map_err(|e| Error::input(e.to_string()))?;
+        Ok(input)
     }
 }
 
@@ -195,6 +372,31 @@ pub(crate) async fn key(api: &Api, cmd: Key, json: bool) -> Result<()> {
 pub(crate) async fn run(api: &Api, cmd: DistributionCommand, json: bool) -> Result<()> {
     let client = &api.client;
     match cmd {
+        DistributionCommand::Address {
+            repo,
+            host,
+            prefix,
+            action,
+            generation,
+            revision,
+        } => {
+            let target = pkgpod_model::AddressInput { repo, host, prefix };
+            let req = if let Some(action) = action {
+                client
+                    .post(api.root.join("addresses").expect("constant URL"))
+                    .json(&pkgpod_model::AddressChange {
+                        target,
+                        action,
+                        generation: generation.expect("required"),
+                        revision: revision.expect("required"),
+                    })
+            } else {
+                client
+                    .post(api.root.join("addresses/preview").expect("constant URL"))
+                    .json(&target)
+            };
+            crate::display::print_json(&read::<pkgpod_model::AddressPlan>(req).await?)
+        }
         DistributionCommand::List => {
             let url = api
                 .root
@@ -211,10 +413,100 @@ pub(crate) async fn run(api: &Api, cmd: DistributionCommand, json: bool) -> Resu
             let request = client.post(url).json(&args.into_input()?);
             print(&read::<Distribution>(request).await?, json)
         }
-        DistributionCommand::Install { repo } => {
+        DistributionCommand::Preview {
+            repo,
+            version,
+            destination,
+        } => {
             let url = api.repo(&repo, "install")?;
-            print(&read::<InstallGuide>(client.get(url)).await?, json)
+            let req = api.client.post(url).json(&destination.into_input(version)?);
+            print(&read::<InstallGuide>(req).await?, json)
         }
+        DistributionCommand::History { repo, suite } => {
+            let mut url = api.repo(&repo, "distribution")?;
+            url.path_segments_mut().expect("HTTP URL").push("history");
+            if let Some(suite) = suite {
+                url.query_pairs_mut().append_pair("suite", &suite);
+            }
+            print(&read::<Vec<AptSigner>>(client.get(url)).await?, json)
+        }
+        DistributionCommand::ExportProof {
+            repo,
+            suite,
+            generation,
+            output,
+        } => {
+            let mut url = api.repo(&repo, "distribution")?;
+            url.path_segments_mut()
+                .expect("HTTP URL")
+                .extend(["proof", &generation]);
+            if let Some(suite) = suite {
+                url.query_pairs_mut().append_pair("suite", &suite);
+            }
+            let proof: AptProof = read(client.get(url)).await?;
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(&mut tmp, &proof).map_err(|e| Error::input(e.to_string()))?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&output).map_err(|e| e.error)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"output":output,"generation":generation})
+                );
+            } else {
+                println!("Saved APT verification material to {}", output.display());
+            }
+            Ok(())
+        }
+        DistributionCommand::Install {
+            repo,
+            suite,
+            deb822,
+        } => {
+            let url = api.repo(&repo, "install")?;
+            let mut guide = read::<InstallGuide>(client.get(url)).await?;
+            let cfg = &guide.distribution.config;
+            if deb822 || suite.is_some() {
+                let suite = suite.as_deref().unwrap_or(&cfg.suite);
+                if cfg.format != "deb" || !cfg.apt_suites().any(|s| s == suite) {
+                    return Err(Error::input("Choose a published APT suite"));
+                }
+                if deb822 {
+                    guide.commands = guide.apt_deb822.get(suite).cloned().ok_or_else(|| {
+                        Error::input(
+                            "APT deb822 instructions require a public key URL and server support",
+                        )
+                    })?;
+                } else if suite != cfg.suite {
+                    guide.commands =
+                        guide.apt_commands.get(suite).cloned().ok_or_else(|| {
+                            Error::input("APT installation instructions unavailable")
+                        })?;
+                }
+            }
+            print(&guide, json)
+        }
+    }
+}
+
+impl Row for AptSigner {
+    const HEADER: &'static str =
+        "GENERATION\tVERSION\tACTIVE\tAVAILABLE\tFINGERPRINT\tINRELEASE_SHA256";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.generation,
+            self.version,
+            self.active,
+            self.available,
+            self.fingerprint,
+            self.sha256
+        )
     }
 }
 
@@ -253,12 +545,40 @@ impl DisplayRows for InstallGuide {
         )
     }
     fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        if let Some(policy) = &self.distribution.config.apt_policy {
+            writeln!(out, "# APT policy {policy}")?;
+        }
         if !self.distribution.fingerprint.is_empty() {
             writeln!(
                 out,
                 "# OpenPGP fingerprint {}",
                 self.distribution.fingerprint
             )?;
+            if let Some(r) = &self.distribution.config.key_routes {
+                if !self.extra_fingerprint.is_empty() {
+                    writeln!(
+                        out,
+                        "# Update the local keyring by {}. Additional fingerprint {}",
+                        r.transition_until, self.extra_fingerprint
+                    )?;
+                }
+                if self.key_url.is_none() && !r.manual.is_empty() {
+                    writeln!(out, "# {}", r.manual)?;
+                }
+            }
+            let cfg = &self.distribution.config;
+            if let Some((scheme, _)) = self.key_url.as_ref().and_then(|url| url.split_once("://")) {
+                for (_, path) in cfg.pinned_keys() {
+                    writeln!(
+                        out,
+                        "# Historical verification only: {scheme}://{}/{path}",
+                        cfg.central_host()
+                    )?;
+                }
+            }
+            for url in self.key_urls.iter().skip(1) {
+                writeln!(out, "# Alternative key URL {url}")?;
+            }
             if let Some(url) = &self.key_url {
                 writeln!(out, "# Public key {url}")?;
             } else {
@@ -267,6 +587,17 @@ impl DisplayRows for InstallGuide {
                     "# Obtain the public key separately and verify its fingerprint."
                 )?;
             }
+        }
+        if !self.apt_commands.is_empty() {
+            writeln!(
+                out,
+                "# Available APT suites (--suite): {}",
+                self.distribution
+                    .config
+                    .apt_suites()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
         }
         for command in &self.commands {
             writeln!(out, "{command}")?;
@@ -345,16 +676,12 @@ mod tests {
                 .find(|a| a.get_id() == "format")
                 .unwrap();
             let choices = format.get_possible_values();
-            let extra: &[&str] = if kind == "source" {
-                &["apk"]
-            } else {
-                REGISTRY_FORMATS
-            };
             assert!(
-                choices
+                choices.iter().map(|v| v.get_name()).eq(SHARED_FORMATS
                     .iter()
-                    .map(|v| v.get_name())
-                    .eq(SHARED_FORMATS.iter().chain(extra).copied())
+                    .chain(REGISTRY_FORMATS)
+                    .copied()
+                    .chain(Some("oci")))
             );
         }
     }

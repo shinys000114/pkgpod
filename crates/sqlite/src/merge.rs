@@ -43,7 +43,7 @@ fn lineage(db: &Connection, actor: &Actor, repo: &str, input: &MergeInput) -> Re
         .optional()
         .map_err(storage)?
         .ok_or_else(|| Error::Invalid("expected a direct fork of the target repository".into()))?;
-    branch.resolve(Some(input.version))?;
+    branch.resolve(db, Some(input.version))?;
     Ok(Lineage {
         parent,
         branch,
@@ -57,15 +57,15 @@ fn lineage(db: &Connection, actor: &Actor, repo: &str, input: &MergeInput) -> Re
 // files. Version columns are local to their respective repositories.
 const DELTA: &str = "
 WITH affected AS (
-    SELECT path FROM entries WHERE repo=?1 AND version>?2
+    SELECT path FROM entries WHERE repo=?1 AND version>?2 AND version<=?6
     UNION
-    SELECT path FROM entries WHERE repo=?3 AND version>1 AND version<=?4
+    SELECT path FROM entries WHERE repo=?3 AND version>?5 AND version<=?4
 )
 SELECT d.path, a.sha256, a.size, c.sha256, c.size, i.sha256, i.size
 FROM affected d
 LEFT JOIN entries a ON a.repo=?3 AND a.path=d.path AND a.version<=?5
     AND (a.until IS NULL OR a.until>?5)
-LEFT JOIN entries c ON c.repo=?1 AND c.path=d.path AND c.until IS NULL
+LEFT JOIN entries c ON c.repo=?1 AND c.path=d.path AND c.version<=?6 AND (c.until IS NULL OR c.until>?6)
 LEFT JOIN entries i ON i.repo=?3 AND i.path=d.path AND i.version<=?4
     AND (i.until IS NULL OR i.until>?4)
 WHERE a.sha256 IS NOT c.sha256 OR a.size IS NOT c.size
@@ -87,6 +87,26 @@ fn compare(db: &Connection, tree: &Lineage, input: &MergeInput) -> Result<MergeP
     if tree.parent.number != input.base {
         return Err(Error::Conflict(tree.parent.number));
     }
+    delta(
+        db,
+        input,
+        tree.parent.id,
+        tree.branch.id,
+        tree.fork_point,
+        tree.previous.unwrap_or(1),
+        tree.previous.unwrap_or(tree.fork_point),
+    )
+}
+
+pub(super) fn delta(
+    db: &Connection,
+    input: &MergeInput,
+    destination: i64,
+    source: i64,
+    fork_point: u64,
+    baseline: u64,
+    ancestor: u64,
+) -> Result<MergePreview> {
     let mut choices = BTreeMap::new();
     for choice in &input.resolutions {
         if !valid_path(&choice.path)
@@ -101,21 +121,22 @@ fn compare(db: &Connection, tree: &Lineage, input: &MergeInput) -> Result<MergeP
         }
     }
     let mut preview = MergePreview {
-        ancestor: tree.previous.unwrap_or(tree.fork_point),
+        ancestor,
         entries: Vec::new(),
         conflicts: 0,
     };
-    let baseline = tree.previous.unwrap_or(1);
+
     if input.version > baseline {
         let mut query = db.prepare_cached(DELTA).map_err(storage)?;
         let rows = query
             .query_map(
                 params![
-                    tree.parent.id,
-                    tree.fork_point,
-                    tree.branch.id,
+                    destination,
+                    fork_point,
+                    source,
                     input.version,
-                    baseline
+                    baseline,
+                    input.base
                 ],
                 |r| {
                     Ok((
@@ -183,23 +204,7 @@ impl Merges for Database {
             if preview.conflicts != 0 {
                 return Err(Error::Conflict(tree.parent.number));
             }
-            // Incoming bodies already belong to a readable pinned snapshot;
-            // the client never supplies an arbitrary object key.
-            let mut stage = db
-                .prepare_cached("INSERT INTO pending(path,sha256,size) VALUES (?1,?2,?3)")
-                .map_err(storage)?;
-            for change in preview.entries {
-                if change.side == "incoming" {
-                    let object = change.incoming;
-                    stage
-                        .execute(params![
-                            change.path,
-                            object.as_ref().map(|e| &e.sha256),
-                            object.as_ref().map(|e| e.size)
-                        ])
-                        .map_err(storage)?;
-                }
-            }
+            stage(db, preview)?;
             // An explicit choice of the current side still incorporates this
             // lineage. Only a previously incorporated version is a no-op.
             let advance = input.version > tree.previous.unwrap_or(1);
@@ -229,4 +234,25 @@ impl Merges for Database {
             Ok(result)
         })
     }
+}
+
+pub(super) fn stage(db: &Connection, preview: MergePreview) -> Result<()> {
+    // Incoming bodies already belong to a readable pinned snapshot;
+    // the client never supplies an arbitrary object key.
+    let mut stage = db
+        .prepare_cached("INSERT INTO pending(path,sha256,size) VALUES (?1,?2,?3)")
+        .map_err(storage)?;
+    for change in preview.entries {
+        if change.side == "incoming" {
+            let object = change.incoming;
+            stage
+                .execute(params![
+                    change.path,
+                    object.as_ref().map(|e| &e.sha256),
+                    object.as_ref().map(|e| e.size)
+                ])
+                .map_err(storage)?;
+        }
+    }
+    Ok(())
 }

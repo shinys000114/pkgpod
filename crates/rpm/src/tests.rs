@@ -41,6 +41,7 @@ fn fixture(payload: &[u8]) -> Vec<u8> {
         (1049, 8, 2, b"base\0rpmlib(A)\0"),
         (1048, 4, 2, &[0, 0, 2, 12, 0, 0, 0, 0]),
         (1050, 8, 2, b"3:2.0-1\0\0"),
+        (1028, 4, 1, &123u32.to_be_bytes()),
         (1117, 8, 1, b"program\0"),
         (1118, 8, 1, b"/usr/bin/\0"),
         (1116, 4, 1, &0u32.to_be_bytes()),
@@ -85,6 +86,11 @@ fn checked_index(input: Vec<Package>) -> String {
 #[test]
 fn reads_dependencies_and_keeps_the_assigned_location() {
     let bytes = fixture(&[0; 70000]);
+    let (files, truncated) = installed(&bytes, 10).unwrap();
+    assert!(!truncated);
+    assert_eq!(files[0].path, "/usr/bin/program");
+    assert_eq!(files[0].size, 123);
+    assert!(files[0].sha256.is_empty());
     let pkg = read(bytes.as_slice(), "Packages/a b.rpm").unwrap();
     assert_eq!(pkg.sha256, hex::encode(Sha256::digest(&bytes)));
     assert_eq!(pkg.evr(), "1:1.0-2");

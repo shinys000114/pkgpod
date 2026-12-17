@@ -15,12 +15,15 @@ pub struct Failure {
     pub code: &'static str,
     pub message: String,
     pub removed: u64,
+    /// Unknown when the candidate inventory itself failed.
+    pub planned: Option<u64>,
 }
 fn failed(e: impl std::fmt::Display) -> Failure {
     Failure {
         code: "inventory_failed",
         message: e.to_string(),
         removed: 0,
+        planned: None,
     }
 }
 pub fn run(root: &Path, volumes: &[PathBuf], apply: Option<&str>) -> Result<Report, Failure> {
@@ -41,6 +44,7 @@ pub fn run(root: &Path, volumes: &[PathBuf], apply: Option<&str>) -> Result<Repo
                 code: "plan_changed",
                 message: "Cleanup plan changed. Run cleanup --plan again.".into(),
                 removed: 0,
+                planned: Some(report.objects),
             });
         }
         let mut removed = 0;
@@ -52,6 +56,7 @@ pub fn run(root: &Path, volumes: &[PathBuf], apply: Option<&str>) -> Result<Repo
             },
             message: e.to_string(),
             removed,
+            planned: Some(report.objects),
         })?;
     }
     Ok(report)

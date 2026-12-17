@@ -392,7 +392,7 @@ async fn download(s: &Service, path: String, mut headers: HeaderMap) -> ApiResul
             .into_response());
     }
     if headers
-        .get(header::IF_RANGE)
+        .remove(header::IF_RANGE)
         .is_some_and(|v| v != etag.as_str() && v != modified.as_str())
     {
         headers.remove(header::RANGE);

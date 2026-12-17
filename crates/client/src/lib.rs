@@ -5,25 +5,39 @@
 mod access;
 mod access_args;
 mod access_display;
+mod alerts;
 mod args;
+mod audit;
+mod directory;
 mod display;
 mod distribution;
+mod dsc;
+mod expiry;
+mod gates;
 mod group;
 mod http;
-mod mcp;
+pub mod mcp;
 mod merge;
 mod offline;
+mod projects;
+mod queue;
+mod refs;
 mod releases;
 mod replicate;
+mod requests;
 mod sbom;
+mod services;
 mod source;
 mod standards;
+mod sync;
 mod transfer;
+mod trash;
 
 pub use access::read_password;
 pub use args::Command;
 use args::{File, Operation, Plan, Repo, Version};
 use display::print;
+pub use display::print_startup;
 use http::{Api, Result, file_path, read, repo_name, request_id};
 use pkgpod_model as model;
 
@@ -56,14 +70,61 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
     {
         return offline::verify(directory, digest.as_deref(), json);
     }
-    let api = Api::new(server)?;
+    if let Command::Project(action) = &command
+        && let Some(result) = projects::offline(action, json)
+    {
+        return result;
+    }
+    if let Command::File(File::InspectDsc { local, keyring }) = &command {
+        return dsc::inspect(local, keyring.as_deref(), json).await;
+    }
+    if let Command::Audit(audit::Command::Verify { file: Some(file) }) = &command {
+        return audit::offline(file, json);
+    }
+    let api = match &command {
+        Command::Source(source::SourceCommand::Create(_) | source::SourceCommand::Sync { .. }) => {
+            Api::for_source_sync(server)?
+        }
+        _ => Api::new(server)?,
+    };
     let client = &api.client;
     match command {
+        Command::Directory(action) => directory::run(&api, action, json).await,
+        Command::Startup => {
+            let url = api.root.join("startup").expect("constant relative URL");
+            let report: model::StartupReport = read(client.get(url)).await?;
+            print(&report, json)
+        }
+        Command::File(File::InspectDsc { .. }) => unreachable!("local command"),
+        Command::Status { repo: None, .. } => {
+            access::identity(&api, access_args::Identity::Whoami { details: false }, json).await
+        }
+        Command::Status {
+            repo: Some(name),
+            package,
+        } => {
+            if let Some(path) = &package {
+                file_path(path)?;
+            }
+            let mut snapshot: model::Snapshot = read(client.get(api.repo(&name, "files")?)).await?;
+            if let Some(path) = package {
+                snapshot
+                    .files
+                    .retain(|f| f.path == path || f.path.rsplit('/').next() == Some(path.as_str()));
+            }
+            print(&snapshot, json)
+        }
         Command::Releases(action) => releases::run(&api, action, json).await,
+        Command::Audit(command) => audit::run(&api, command, json).await,
+        Command::Gate(gate) => gates::run(&api, gate).await,
         Command::Mcp(scope) => mcp::run(&api, scope).await,
+        Command::Project(action) => projects::run(&api, action, json).await,
         Command::Template(action) => standards::templates(&api, action, json).await,
         Command::Repo(Repo::Standards(action)) => standards::repository(&api, action, json).await,
+        Command::Queue(action) => queue::run(&api, action, json).await,
         Command::Source(action) => source::run(&api, action, json).await,
+        Command::Branch(action) => refs::branch(&api, action, json).await,
+        Command::Label(action) => refs::label(&api, action, json).await,
         Command::Repo(Repo::Merge(input)) => merge::run(&api, input, json).await,
         Command::Repo(Repo::Fork {
             source: repo,
@@ -75,10 +136,17 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
         Command::Distribution(action) => distribution::run(&api, action, json).await,
         Command::Identity(action) => access::identity(&api, action, json).await,
         Command::Repo(Repo::Permissions(action)) => access::permissions(&api, action, json).await,
+        Command::Expiry(action) => expiry::expiry(&api, action, json).await,
+        Command::Retention(action) => expiry::retention(&api, action, json).await,
+        Command::Trash(action) => trash::run(&api, action, json).await,
+        Command::Repo(Repo::Trash(input)) => trash::move_repo(&api, input, json).await,
         Command::Repo(Repo::List) => {
             let repos: Vec<model::Repo> = read(client.get(api.repos())).await?;
             print(&repos, json)
         }
+        Command::File(File::Request(action)) => requests::run(&api, action, json).await,
+        Command::File(File::Exchange(action)) => sync::exchange::run(&api, action, json).await,
+        Command::File(File::Sync(action)) => sync::run(&api, action, json).await,
         Command::File(File::FoldDates {
             name,
             directory,
@@ -110,15 +178,45 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
         }
         Command::File(File::Publish {
             name,
+            no_dsc,
+            branch,
             delete,
             put,
+            attributes,
             commit,
         }) => {
-            let version = transfer::publish(&api, &name, commit, put, delete).await?;
+            let version = transfer::publish(
+                &api,
+                &name,
+                branch,
+                commit,
+                put,
+                delete,
+                transfer::PublishOptions {
+                    collect_dsc: !no_dsc,
+                    attributes,
+                },
+            )
+            .await?;
             print(&version, json)
         }
-        Command::File(File::List { name, pin }) => {
+        Command::File(File::List {
+            name,
+            pin,
+            limit,
+            after,
+            prefix,
+        }) => {
             let mut request = client.get(api.repo(&name, "files")?);
+            if let Some(n) = limit {
+                request = request.query(&[("limit", n)]);
+            }
+            if let Some(key) = after {
+                request = request.query(&[("after", key)]);
+            }
+            if let Some(q) = prefix {
+                request = request.query(&[("mode", "prefix"), ("q", &q)]);
+            }
             if let Some(v) = pin.resolve(&api, &name).await? {
                 request = request.query(&[("version", v)]);
             }
@@ -130,16 +228,39 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
             path,
             pin,
             range,
+            sha256,
+            resume,
             output,
         }) => {
+            let expected = sha256
+                .as_deref()
+                .map(transfer::expected_digest)
+                .transpose()?;
+            if resume {
+                return transfer::resume_download(
+                    &api,
+                    &name,
+                    &path,
+                    pin.resolve(&api, &name).await?,
+                    expected,
+                    output
+                        .as_deref()
+                        .ok_or_else(|| http::Error::input("missing --output"))?,
+                    json,
+                )
+                .await;
+            }
             transfer::download(
                 &api,
                 &name,
                 &path,
                 pin.resolve(&api, &name).await?,
-                range.as_deref(),
-                output.as_deref(),
-                json,
+                transfer::DownloadOptions {
+                    range: range.as_deref(),
+                    expected,
+                    output: output.as_deref(),
+                    json,
+                },
             )
             .await
         }
@@ -210,6 +331,15 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
             let result: model::Review = read(client.post(url).json(&serde_json::json!({}))).await?;
             print(&result, json)
         }
+        Command::Plan(Plan::Show { ref id } | Plan::Apply { ref id }) if id.starts_with("op-") => {
+            let plan = mcp::operation(
+                &api,
+                id,
+                matches!(command, Command::Plan(Plan::Apply { .. })),
+            )
+            .await?;
+            print(&plan, json)
+        }
         Command::Plan(Plan::Show { id }) => {
             let plan: model::Plan = read(client.get(api.plan(&id)?)).await?;
             print(&plan, json)
@@ -219,6 +349,49 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
             url.path_segments_mut().expect("HTTP URL").push("apply");
             let result: model::Version = read(client.post(url)).await?;
             print(&result, json)
+        }
+        Command::Alert(action) => alerts::run(&api, action).await,
+        Command::Webhook(args::Webhook::List { after, limit }) => {
+            let url = api.root.join("webhooks").expect("constant relative URL");
+            let events: Vec<model::WebhookEvent> = read(
+                client
+                    .get(url)
+                    .query(&[("after", after), ("limit", u64::from(limit))]),
+            )
+            .await?;
+            print(&events, json)
+        }
+        Command::Webhook(args::Webhook::Show { id }) => {
+            let event: model::WebhookDetail = read(client.get(api.item("webhooks", &id)?)).await?;
+            print(&event, json)
+        }
+        Command::Webhook(args::Webhook::Retry {
+            id,
+            expected_attempt,
+        }) => {
+            let mut url = api.item("webhooks", &id)?;
+            url.path_segments_mut().expect("HTTP URL").push("retry");
+            let event: model::WebhookEvent = read(
+                client
+                    .post(url)
+                    .json(&model::WebhookRetry { expected_attempt }),
+            )
+            .await?;
+            print(&event, json)
+        }
+        Command::Operation(Operation::List { name, kind, page }) => {
+            let result: model::JobPage = read(
+                client
+                    .get(api.repo(&name, "jobs")?)
+                    .query(&page)
+                    .query(&[("kind", kind)]),
+            )
+            .await?;
+            if json {
+                display::print_json(&result)
+            } else {
+                print(&result.jobs, false)
+            }
         }
         Command::Operation(Operation::Show {
             name,

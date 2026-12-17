@@ -8,6 +8,8 @@ use crate::{Database, Head, access, permissions, plans, query, storage};
 
 pub(super) enum Operation<'a> {
     Publish(&'a Publish),
+    Image(&'a Publish, &'a str, Option<(&'a str, &'a str)>),
+    Restore(&'a pkgpod_model::Restore),
     Rollback(&'a Rollback),
 }
 
@@ -18,7 +20,10 @@ pub(super) fn fingerprint(payload: serde_json::Result<Vec<u8>>) -> Result<[u8; 3
 impl Database {
     pub(super) fn apply(&self, name: &str, operation: Operation<'_>) -> Result<Version> {
         let (base, request_id, payload) = match operation {
-            Operation::Publish(op) => (op.base, &op.request_id, serde_json::to_vec(op)),
+            Operation::Publish(op) | Operation::Image(op, ..) => {
+                (op.base, &op.request_id, serde_json::to_vec(op))
+            }
+            Operation::Restore(op) => (op.base, &op.request_id, serde_json::to_vec(op)),
             Operation::Rollback(op) => (op.base, &op.request_id, serde_json::to_vec(op)),
         };
         if request_id.is_empty() {
@@ -26,10 +31,23 @@ impl Database {
         }
         let hash = fingerprint(payload)?;
         self.write(|db| {
-            let (head, rights) = Head::authorized(db, &self.actor, name)?;
-            let permitted = match operation {
+            let (head, rights) = match operation {
                 Operation::Publish(op) => {
-                    rights.publish && (op.delete.is_empty() || rights.maintain)
+                    let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+                    if !scope.publish(op) {
+                        return Err(Error::Forbidden);
+                    }
+                    (head, scope.full)
+                }
+                Operation::Image(op, image, mount) => {
+                    crate::identity::images::publication(db, &self.actor, name, image, op, mount)?
+                }
+                _ => Head::authorized(db, &self.actor, name)?,
+            };
+            let permitted = match operation {
+                Operation::Publish(_) | Operation::Image(..) => true,
+                Operation::Restore(op) => {
+                    rights.publish && rights.release && (!op.delete || rights.maintain)
                 }
                 Operation::Rollback(_) => rights.release,
             };
@@ -45,7 +63,9 @@ impl Database {
                 }
                 return Ok(job.result);
             }
-            if rights.approval_required && matches!(operation, Operation::Rollback(_)) {
+            if rights.approval_required
+                && matches!(operation, Operation::Rollback(_) | Operation::Restore(_))
+            {
                 return Err(Error::ApprovalRequired);
             }
             if plans::reserved(db, head.id, request_id)?.is_some() {
@@ -55,14 +75,63 @@ impl Database {
                 return Err(Error::Conflict(head.number));
             }
             match operation {
-                Operation::Publish(op) => {
+                Operation::Publish(op) | Operation::Image(op, ..) => {
+                    if matches!(operation, Operation::Image(..)) {
+                        crate::identity::images::receipts(db, head.id, &requester, op)?;
+                    }
                     let changed = stage(db, head.id, op, &requester)?;
                     record(db, head, request_id, &hash, None, changed, &requester)
                 }
+                Operation::Restore(op) => restore(db, head, op, &hash, &requester),
                 Operation::Rollback(op) => rollback(db, head, op, &hash, &requester),
             }
         })
     }
+}
+
+fn restore(
+    db: &Connection,
+    head: Head,
+    op: &pkgpod_model::Restore,
+    hash: &[u8],
+    requester: &str,
+) -> Result<Version> {
+    head.resolve(db, Some(op.target))?;
+    // Match the literal path, including the separator on a directory.
+    // A misspelled source must never become a deletion-only operation.
+    let present: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE repo=?1 AND version<=?2
+        AND (until IS NULL OR until>?2) AND sha256 IS NOT NULL
+        AND (?3='/' OR path=?3 OR (substr(?3,-1)='/' AND instr(path,?3)=1)))",
+            params![head.id, op.target, op.path],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !present {
+        return Err(Error::NotFound);
+    }
+    let count = db
+        .execute(
+            concat!(
+                "INSERT INTO pending(path, sha256, size)
+             SELECT path, new_hash, new_size FROM (",
+                include_str!("diff.sql"),
+                ") WHERE (?4='/' OR path=?4 OR (substr(?4,-1)='/' AND instr(path,?4)=1))
+             AND (?5 OR new_hash IS NOT NULL)"
+            ),
+            params![head.id, op.base, op.target, op.path, op.delete],
+        )
+        .map_err(storage)?;
+    record(
+        db,
+        head,
+        &op.request_id,
+        hash,
+        Some(op.target),
+        count > 0,
+        requester,
+    )
 }
 
 pub(super) fn rollback(
@@ -74,7 +143,7 @@ pub(super) fn rollback(
 ) -> Result<Version> {
     let base = op.base;
 
-    head.resolve(Some(op.target))?;
+    plans::check_target(db, &head, op.target)?;
     db.execute(
         concat!(
             "INSERT INTO pending(path, sha256, size)
@@ -100,7 +169,7 @@ pub(super) fn rollback(
     )
 }
 
-fn stage(db: &Connection, repo: i64, op: &Publish, requester: &str) -> Result<bool> {
+pub(super) fn stage(db: &Connection, repo: i64, op: &Publish, requester: &str) -> Result<bool> {
     if op.put.is_empty() && op.delete.is_empty() {
         return Err(Error::Invalid("empty publication".into()));
     }
@@ -132,7 +201,7 @@ fn stage(db: &Connection, repo: i64, op: &Publish, requester: &str) -> Result<bo
         .query_row(
             "SELECT EXISTS (
            SELECT 1 FROM pending p
-           LEFT JOIN entries e ON e.repo = ?1 AND e.path = p.path AND e.until IS NULL
+           LEFT JOIN working_entries e ON e.repo = ?1 AND e.path = p.path
            WHERE p.sha256 IS NULL AND e.sha256 IS NULL
         )",
             [repo],
@@ -151,8 +220,7 @@ fn stage(db: &Connection, repo: i64, op: &Publish, requester: &str) -> Result<bo
 fn skip_unchanged(db: &Connection, repo: i64) -> Result<usize> {
     db.execute(
         "DELETE FROM pending AS p WHERE EXISTS (
-           SELECT 1 FROM entries e WHERE e.repo = ?1 AND e.path = p.path
-           AND e.until IS NULL AND e.sha256 = p.sha256 AND e.size = p.size
+           SELECT 1 FROM working_entries e WHERE e.repo = ?1 AND e.path = p.path AND e.sha256 = p.sha256 AND e.size = p.size
         )",
         [repo],
     )
@@ -196,14 +264,14 @@ pub(super) fn replace(
     requester: &str,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO pending(path) SELECT path FROM entries
-         WHERE repo = ?1 AND until IS NULL AND sha256 IS NOT NULL
+        "INSERT INTO pending(path) SELECT path FROM working_entries
+         WHERE repo = ?1 AND sha256 IS NOT NULL
            AND path NOT IN (SELECT path FROM pending)",
         [head.id],
     )
     .map_err(storage)?;
     skip_unchanged(db, head.id)?;
-    let key = format!("{action}-{}", head.number + 1);
+    let key = format!("{action}-{}", head.latest + 1);
     record(db, head, &key, hash, None, true, requester)?;
     Ok(())
 }
@@ -218,7 +286,11 @@ pub(super) fn record(
     requester: &str,
 ) -> Result<Version> {
     crate::standards::check_publication(db, head.id)?;
-    let version = head.number + u64::from(changed);
+    let version = if changed {
+        head.latest + 1
+    } else {
+        head.number
+    };
     let created_at = db
         .query_row(
             "INSERT INTO jobs(repo, request_id, fingerprint, version, created_at, rollback_from, requester)
@@ -227,14 +299,36 @@ pub(super) fn record(
             |row| row.get(0),
         )
         .map_err(storage)?;
-    db.execute(
-        "INSERT INTO audit(repo, request_id, previous) VALUES (?1, ?2, ?3)",
-        params![head.id, request_id, head.number],
-    )
-    .map_err(storage)?;
     if changed {
+        // Intervals span the global publication order. Carry over only
+        // differing paths from this parent, leaving explicit edits intact.
+        if head.number != head.latest {
+            db.execute(
+                concat!(
+                    "INSERT OR IGNORE INTO pending(path,sha256,size)
+                 SELECT path,new_hash,new_size FROM (",
+                    include_str!("diff.sql"),
+                    ")"
+                ),
+                params![head.id, head.latest, head.number],
+            )
+            .map_err(storage)?;
+        }
         publish(db, head.id, version, request_id)?;
+        db.execute(
+            "INSERT INTO ancestry(repo,version,branch,parent)
+            SELECT id,?2,default_branch,?3 FROM repositories WHERE id=?1",
+            params![head.id, version, head.number],
+        )
+        .map_err(storage)?;
+        db.execute(
+            "UPDATE repo_refs SET version=?2 WHERE repo=?1 AND name=(
+            SELECT default_branch FROM repositories WHERE id=?1)",
+            params![head.id, version],
+        )
+        .map_err(storage)?;
     }
+    crate::audit::append(db, head.id, request_id, head.number)?;
     Ok(Version {
         version,
         created_at,

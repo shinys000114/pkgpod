@@ -179,3 +179,43 @@ async fn publication_across_filesystems() {
     assert!(!path(primary.path(), &blob).exists());
     assert_eq!(bytes(&store, &blob, Some("bytes=1-")).await, b"ol");
 }
+
+#[tokio::test]
+async fn staging_rechecks_primary_on_each_reservation_even_without_a_floor() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let parked = temp.path().join("original");
+    let store = Store::open(&root).unwrap();
+    let blob = store.put(&b"old"[..], 3).await.unwrap();
+    fs::rename(&root, &parked).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(store.reserve_staging(1).is_err());
+    assert!(store.put(&b"new"[..], 3).await.is_err());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&parked, &root).unwrap();
+    assert_eq!(bytes(&store, &blob, None).await, b"old");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn busy_cache_fill_does_not_block_other_reads() {
+    let primary = tempdir().unwrap();
+    let cache = tempdir().unwrap();
+    let store = Store::open_with(primary.path(), &[], Some(cache.path()), 32).unwrap();
+    let blob = store.put(&b"abc"[..], 3).await.unwrap();
+    let dir = cache.path().join(".pkgpod-cache");
+    let lock = fs::File::open(&dir).unwrap();
+    lock.lock().unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        bytes(&store, &blob, None),
+    )
+    .await;
+    drop(lock);
+    assert_eq!(result.unwrap(), b"abc");
+    assert_eq!(store.cache_status().unwrap().fallbacks, 1);
+    assert!(!dir.join(&blob.sha256).exists());
+    assert_eq!(bytes(&store, &blob, None).await, b"abc");
+    assert!(dir.join(&blob.sha256).exists());
+}

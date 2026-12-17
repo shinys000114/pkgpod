@@ -20,14 +20,14 @@ struct Recipe<'a> {
     packages: Packages<'a>,
 }
 
-fn part(s: &str) -> bool {
+pub fn valid_part(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 101
         && !s.starts_with(['.', '-', '+'])
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
 }
-fn revision(s: &str) -> bool {
+pub fn valid_revision(s: &str) -> bool {
     matches!(s.len(), 32 | 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -258,7 +258,7 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
         let &[name, version, user, channel, rrev, ref tail @ ..] = parts.as_slice() else {
             return Err(format!("invalid Conan path {path}"));
         };
-        if ![name, version, user, channel].into_iter().all(part) || !revision(rrev) {
+        if ![name, version, user, channel].into_iter().all(valid_part) || !valid_revision(rrev) {
             return Err("invalid Conan reference".into());
         }
         let recipe = recipes
@@ -268,7 +268,7 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
             .or_default();
         let (group, filename) = match *tail {
             [filename] => (&mut recipe.files, filename),
-            ["packages", pid, prev, filename] if revision(pid) && revision(prev) => (
+            ["packages", pid, prev, filename] if valid_revision(pid) && valid_revision(prev) => (
                 recipe
                     .packages
                     .entry(pid)

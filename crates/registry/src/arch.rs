@@ -49,6 +49,9 @@ fn metadata(file: &Artifact, budget: &mut u64) -> io::Result<(Info, String)> {
             }
             let mut text = String::new();
             entry.read_to_string(&mut text)?;
+            if text.len() as u64 != entry.size() {
+                return Err(io::Error::other("truncated .PKGINFO"));
+            }
             info = Some(Info::parse(&text).map_err(io::Error::other)?);
         } else if !path.starts_with('.') && !path.is_empty() {
             if path.len() > 4096 || path.contains(['\n', '\r', '\0']) || listing.len() > 16 << 20 {
@@ -177,6 +180,50 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pkginfo_requires_the_last_field_within_the_member_limit() {
+        let file = |len: usize, truncate: bool| {
+            let mut data = b"pkgname = sample\npkgver = 1.0-1\narch = any\n#".to_vec();
+            let end = b"\ndepend = final-library\n";
+            data.resize(len - end.len(), b'x');
+            data.extend_from_slice(end);
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, ".PKGINFO", data.as_slice())
+                .unwrap();
+            let mut bytes = tar.into_inner().unwrap();
+            if truncate {
+                bytes.truncate(512 + len - end.len());
+            }
+            Artifact {
+                entry: pkgpod_model::Entry {
+                    path: "sample.pkg.tar".into(),
+                    size: bytes.len() as u64,
+                    sha256: "0".repeat(64),
+                },
+                data: bytes,
+            }
+        };
+        let max = 256 << 10;
+        let valid = file(max, false);
+        let index = build("", &[valid]).unwrap();
+        let bytes = &index.assets["pkgpod.db"];
+        let mut db = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let mut desc = String::new();
+        db.entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .read_to_string(&mut desc)
+            .unwrap();
+        assert!(desc.contains("%DEPENDS%\nfinal-library\n"));
+        for incomplete in [file(max + 1, false), file(max, true)] {
+            assert!(build("", &[incomplete]).is_err());
+        }
+    }
+
     #[test]
     fn zstd_and_xz_packages() {
         let mut b = tar::Builder::new(Vec::new());

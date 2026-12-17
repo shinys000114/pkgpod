@@ -178,6 +178,7 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
             selected.extend(specific);
         }
         let mut text = String::new();
+        let mut hashes = BTreeMap::new();
         for (name, pkg) in selected {
             let path = format!("{arch}/{name}");
             let record = stanza(&pkg.info, pkg.file.entry.size, &pkg.checksum, &arch);
@@ -186,16 +187,29 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
             }
             remaining -= record.len();
             text.push_str(&record);
+            hashes.insert(path.clone(), pkg.file.entry.sha256.clone());
             if path != pkg.file.entry.path {
                 output.aliases.insert(path, pkg.file.entry.path.clone());
             }
         }
+        let data = index(&text).map_err(|e| e.to_string())?;
         output.assets.insert(
-            format!("{arch}/APKINDEX.tar.gz"),
-            index(&text).map_err(|e| e.to_string())?,
+            format!("{arch}/APKINDEX.pkgpod.json"),
+            sidecar(&data, &hashes)?,
         );
+        output
+            .assets
+            .insert(format!("{arch}/APKINDEX.tar.gz"), data);
     }
     Ok(output)
+}
+
+/// Q1 covers the control stream only. Bind full object hashes to the exact
+/// compressed index so lazy clients can reject mismatched generations.
+pub fn sidecar(index: &[u8], hashes: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+    let digest = hex::encode(Sha256::digest(index));
+    serde_json::to_vec(&serde_json::json!({"index_sha256":digest,"files":hashes}))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Hosted pub v2. Keep every pubspec (including dependencies) in the listing.
-use crate::{Artifact, Index, cran::TarBudget};
+use crate::{Artifact, Index, cran::TarBudget, yanks};
 use flate2::read::MultiGzDecoder;
 use semver::Version;
 use serde_json::{Value, json};
@@ -87,7 +87,8 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
     let published = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|e| e.to_string())?;
-    for file in files {
+    let mut withdrawals = yanks::Yanks::read(files, false)?;
+    for file in files.iter().filter(|f| f.entry.path != yanks::PATH) {
         if !file.entry.path.ends_with(".tar.gz") {
             return Err("expected a Dart package .tar.gz".into());
         }
@@ -95,10 +96,13 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             budget.read(MultiGzDecoder::new(&file.data[..]), |p| p == "pubspec.yaml")?;
         let (name, version, spec) = parse(&text)?;
         let archive = format!("api/archives/{name}-{version}.tar.gz");
+        let retracted = withdrawals
+            .reason(&name, &version.to_string(), None)
+            .is_some();
         let doc = json!({
             "version":version.to_string(),"pubspec":spec,
             "archive_url":format!("{base}{archive}"), "archive_sha256":file.entry.sha256,
-            "published":published,"retracted":false
+            "published":published,"retracted":retracted
         });
         let route = format!("api/packages/{name}/versions/{version}");
         if packages
@@ -113,6 +117,7 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             index.aliases.insert(archive, file.entry.path.clone());
         }
     }
+    withdrawals.check()?;
     for (name, versions) in packages {
         let route = format!("api/packages/{name}");
         for (version, doc) in &versions {
@@ -123,11 +128,9 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
         }
         let latest = versions
             .iter()
-            .rev()
-            .find(|(v, _)| v.pre.is_empty())
-            .or_else(|| versions.last_key_value())
-            .ok_or("missing package versions")?
-            .1;
+            .filter(|(_, doc)| doc["retracted"] == false)
+            .max_by_key(|(v, _)| (v.pre.is_empty(), *v))
+            .map(|(_, doc)| doc);
         let listing =
             json!({"name":name,"latest":latest,"versions":versions.values().collect::<Vec<_>>()});
         index.assets.insert(

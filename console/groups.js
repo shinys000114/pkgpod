@@ -2,7 +2,10 @@
 'use strict';
 
 const groupsUrl = accountUrl('groups');
-const groupPathHint = '우선 출처는 입력 경로가 정확히 일치하는 항목에만 적용됩니다.';
+const liveProxyNote = proxy => proxy && div('box',
+  badge(tr("Live Maven proxy · ")+proxy,'edit'),
+  small(tr("Missing paths use the proxy. These responses may change upstream and are excluded from group versions and forks.")));
+const groupPathHint = tr("Preferences apply to exact input paths only.");
 const groupApi = name => '/groups/'+encodeURIComponent(name);
 const memberLinks = members => div('row wrap',members.map(m =>
   link(m.repo+' · v'+m.version,snapshotUrl(m.repo,m.version),'btn')));
@@ -13,18 +16,20 @@ async function groupsView() {
     const {repo,config} = distribution;
     return div('row wrap spread account-row',div('flex',
       div('row wrap',link(repo,route(repo)),badge(formats[config.format]),mono('v'+config.version)),
-      small('멤버 '+preview.input.members.length+'개 · 합성 항목 '+preview.choices.length+'개'),
-      mono(publicBase(config))),link('설치 안내',distributionRoute(repo),'btn'));
+      small(tr("Pinned members ")+preview.input.members.length+tr(" · Combined entries ")+preview.choices.length+localized("","개")),
+      preview.input.live_proxy && badge(tr("Live Maven proxy · ")+preview.input.live_proxy),
+      badge(preview.input.write_target ? tr("Write target · ")+preview.input.write_target : tr("Read only"),'subtle'),
+      mono(publicBase(config))),link(tr("Installation"),distributionRoute(repo),'btn'));
   });
-  return [title('저장소 그룹',link('그룹 만들기',groupsUrl+'/new','btn primary'),
-    '여러 저장소의 고정 버전을 하나의 읽기 전용 주소로 제공합니다.'),
+  return [title(tr("Repository groups"),link(tr("Create group"),groupsUrl+'/new','btn primary'),
+    tr("Serve pinned member versions at one URL. Group uploads go to the configured write target.")),
     groups.length ? div('panel',cards) :
-      empty('box','아직 그룹이 없습니다','같은 형식의 저장소 두 개 이상을 선택해 합성하세요.')];
+      empty('box',tr("No groups yet"),tr("Select at least two pinned members of the same format or one live Maven proxy."))];
 }
 
 function choiceRows(choices,changePreference) {
   const rows = div('panel');
-  const more = btn('항목 더 보기',next);
+  const more = btn(tr("More entries"),next);
   let index = 0;
   // Unresolved choices must remain discoverable even for large package sets.
   const ordered = [...choices].sort((a,b) => Boolean(a.selected)-Boolean(b.selected));
@@ -36,20 +41,20 @@ function choiceRows(choices,changePreference) {
       const origins = item.candidates.map(origin => div('row spread wrap origin',
         div('flex',link(origin.repo+' · v'+origin.version,snapshotUrl(origin.repo,origin.version)),
           div('mono',origin.file.path),small(bytes(origin.file.size)),mono(origin.file.sha256))));
-      const note = !item.selected ? badge('출처 선택 필요','delete') :
-        conflict ? badge('우선 출처 · '+item.selected.repo,'edit') :
-        item.candidates.length > 1 ? badge('동일 내용 합침') : badge(item.selected.repo,'subtle');
+      const note = !item.selected ? badge(tr("Select source"),'delete') :
+        conflict ? badge(tr("Preferred source · ")+item.selected.repo,'edit') :
+        item.candidates.length > 1 ? badge(tr("Identical content combined")) : badge(item.selected.repo,'subtle');
       const identity = [item.package,item.version,item.architecture].filter(Boolean).join(' · ');
       const row = div('stack account-row',div('row wrap spread',who(identity),note),
         item.path && item.path !== item.package && mono(item.path));
       if (changePreference && conflict) {
         const repos = [...new Set(item.candidates.map(c => c.repo))];
-        const pick = select('우선 출처 '+identity,[['','출처 선택'],...repos.map(name => [name,name])]);
+        const pick = select(tr("Preferred source ")+identity,[['',tr("Choose source")],...repos.map(name => [name,name])]);
         pick.value = item.preferred || '';
         pick.onchange = () => changePreference(item.package,pick.value);
-        row.append(field('우선 출처 '+identity,pick));
+        row.append(field(tr("Preferred source ")+identity,pick));
       }
-      row.append(el('details',{open:!item.selected},el('summary',{},'원본 '+origins.length+'개 · 경로와 SHA-256'),origins));
+      row.append(el('details',{open:!item.selected},el('summary',{},tr("Source ")+origins.length+tr(" · Paths and SHA-256")),origins));
       rows.append(row);
     }
     if (index === ordered.length) more.remove();
@@ -64,20 +69,22 @@ function publishGroup(preview) {
   const agree = el('input',{type:'checkbox',required:true});
   const fields = [
     div('row wrap',who(name),badge(formats[config.format]),mono('v'+(config.version+1))),
-    div('box',small('공개 주소'),mono(publicBase(config))),
-    small('합성 항목 '+preview.choices.length+'개 · 우선 출처 '+preferred.length+'건'),
+    div('box',small(tr("Public URL")),mono(publicBase(config))),
+    small(tr("Combined entries ")+preview.choices.length+tr(" · Preferred sources ")+preferred.length+localized("","건")),
+    liveProxyNote(preview.input.live_proxy),
+    preview.input.write_target && badge(tr("Write target · ")+preview.input.write_target),
     div('row wrap',members.map(m => badge(m.repo+' · v'+m.version,'subtle'))),
-    registryInfo[config.format] && small('선택한 입력 경로의 원본 파일과 새 색인을 공개합니다. '+groupPathHint),
-    registryInfo[config.format] && preferred.length > 0 && div('box',el('h3',{},'우선 출처'),
+    registryInfo[config.format] && small(tr("Make selected originals and the new index public. ")+groupPathHint),
+    registryInfo[config.format] && preferred.length > 0 && div('box',el('h3',{},tr("Preferred source")),
       preferred.map(rule => div('mono',rule.package+' → '+rule.repo))),
-    config.key && div('',small('서명 키'),mono(config.key)),
+    config.key && div('',small(tr("Signing keys")),mono(config.key)),
     ...keyAddresses(config).map(([label,value]) => div('',small(label),mono(value))),
-    check('그룹을 로그인 없이 읽을 수 있도록 공개합니다.',agree)
+    check(tr("Allow public reads without signing in."),agree)
   ];
-  editor('저장소 그룹 공개',fields,'그룹 게시',() => api('/groups',preview.input),group => {
+  editor(tr("Publish group publicly"),fields,tr("Publish group"),() => api('/groups',preview.input),group => {
     dialog.close();
     location.hash = route(group.distribution.repo);
-    notice('그룹 v'+group.distribution.config.version+' 게시 완료');
+    notice(tr("Group v")+group.distribution.config.version+tr(" Published"));
   });
 }
 
@@ -86,9 +93,9 @@ function pinControls(available,pins = [],onChange = () => {}) {
     const pinned = pins.find(m => m.repo === r.name);
     const use = el('input',{type:'checkbox',checked:Boolean(pinned)});
     const version = el('input',{type:'number',min:1,max:r.head,value:pinned?.version ?? r.head,
-      required:true,disabled:!pinned,'aria-label':r.name+' 멤버 버전'});
+      required:true,disabled:!pinned,'aria-label':r.name+tr(" Member versions")});
     use.onchange = () => { version.disabled = !use.checked; onChange(); };
-    const row = div('row spread account-row',div('flex',check(r.name,use),small('현재 v'+r.head)),version);
+    const row = div('row spread account-row',div('flex',check(r.name,use),small(tr("Current v")+r.head)),version);
     return {repo:r.name,use,version,row};
   });
 }
@@ -98,18 +105,30 @@ const selectedPins = members => members.filter(m => m.use.checked)
 async function groupEditor(repos,current) {
   const prior = current?.preview.input;
   const base = current?.distribution.config.version || 0;
-  const heading = title(prior ? prior.name+' · 새 버전' : '그룹 만들기',
-    link('그룹 목록',groupsUrl,'btn'),'멤버의 고정 버전을 합성합니다. 원본이 변경돼도 게시한 그룹 버전은 유지됩니다.');
+  const heading = title(prior ? prior.name+tr(" · New version") : tr("Create group"),
+    link(tr("Group list"),groupsUrl,'btn'),tr("Use pinned member versions. Maven can also use a live proxy."));
   const available = repos.filter(r => !r.group && r.head > 0);
-  if (available.length < 2) return [heading,empty('box','멤버 저장소가 부족합니다',
-    '파일을 게시한 일반 저장소가 두 개 이상 필요합니다.',link('전체 저장소','#/','btn'))];
+  const origins = await api('/sources');
+  const hosted = available.filter(r => !origins.some(({input}) => input.name === r.name));
+  const writer = select(tr("Write target"),[['',tr("Read only")],...hosted.map(r => [r.name,r.name])]);
+  writer.required = false;
+  writer.value = prior?.write_target || '';
+  const proxies = origins.filter(({input}) => input.mode === 'proxy' && input.config.format === 'maven');
+  const proxy = select(tr("Live Maven proxy"),[['',tr("Disabled")],...proxies.map(({input}) => [input.name,input.name])]);
+  proxy.required = false;
+  proxy.value = prior?.live_proxy || '';
+  const live = div('stack',field(tr("Live Maven proxy"),proxy),
+    small(tr("Use one proxy alone or with up to 31 pinned members. Pinned files take precedence.")));
+  if (available.length < 2 && !proxies.length) return [heading,empty('box',tr("Too few repositories"),
+    tr("Two pinned members or one live Maven proxy required."),link(tr("All repositories"),'#/','btn'))];
   const name = el('input',{value:prior?.name || '',readonly:Boolean(prior),required:true,placeholder:'release-all',maxlength:64});
   const members = pinControls(available,prior?.members,updatePreferred);
   const preferred = new Map((prior?.preferred || []).map(p => [p.package,p.repo]));
   const policies = div('stack');
-  const controls = div('stack',field('그룹 이름',name),el('h3',{},'멤버 저장소와 버전'),
-    small('멤버를 2~32개 선택하세요. 승인이 필요한 저장소와 다른 그룹은 포함할 수 없습니다.'),
-    div('panel members',members.map(m => m.row)),policies);
+  const controls = div('stack',field(tr("Group name"),name),el('h3',{},tr("Member repositories and versions")),
+    small(tr("Select 2–32 pinned members. Groups and repositories requiring approval are excluded.")),
+    div('panel members',members.map(m => m.row)),
+    field(tr("Write target"),writer),small(tr("Route group uploads to the selected pinned member. APT and RPM are read only.")),policies);
   const output = div('stack');
   let epoch = 0;
   let form;
@@ -119,12 +138,12 @@ async function groupEditor(repos,current) {
   }
   function updatePreferred() {
     const items = [...preferred].map(([pkg,repo]) => div('row wrap spread',
-      mono(pkg+' → '+repo),btn('우선 출처 해제',() => {
+      mono(pkg+' → '+repo),btn(tr("Clear preference"),() => {
         preferred.delete(pkg);
         updatePreferred();
         invalidate();
       })));
-    policies.replaceChildren(...(items.length ? [el('h3',{},'우선 출처'),...items] : []));
+    policies.replaceChildren(...(items.length ? [el('h3',{},tr("Preferred source")),...items] : []));
   }
   function bind(prefix,node) {
     form = node;
@@ -143,31 +162,43 @@ async function groupEditor(repos,current) {
     invalidate();
     const request = epoch;
     const selected = selectedPins(members);
-    if (selected.length < 2 || selected.length > 32) throw new Error('멤버를 2~32개 선택하세요.');
-    if (!prior && repos.some(r => r.name === name.value)) throw new Error('이미 사용 중인 저장소 이름입니다.');
+    const fallback = config.format === 'maven' && proxy.value;
+    if (fallback && (selected.length > 31 || selected.some(m => m.repo === fallback))) {
+      throw new Error(tr("Select a live proxy and up to 31 other pinned members."));
+    }
+    if (!fallback && (selected.length < 2 || selected.length > 32)) throw new Error(tr("Select 2–32 members."));
+    if (!prior && repos.some(r => r.name === name.value)) throw new Error(tr("Repository name already in use."));
     const rules = Array.from(preferred,([pkg,repo]) => ({package:pkg,repo}));
     if (rules.some(rule => !selected.some(m => m.repo === rule.repo))) {
-      throw new Error('제외한 멤버에 연결된 우선 출처를 해제하세요.');
+      throw new Error(tr("Clear preferences for excluded members."));
     }
     const input = {name:name.value,members:selected,preferred:rules,config};
+    if (writer.value) {
+      if (['deb','rpm'].includes(config.format)) throw new Error(tr("Select read only for APT and RPM."));
+      if (!selected.some(m => m.repo === writer.value)) throw new Error(tr("Select a pinned member as the write target."));
+      input.write_target = writer.value;
+    }
+    if (fallback) input.live_proxy = fallback;
     const preview = await api('/groups/preview',input);
     if (!form.isConnected || epoch !== request) return;
     const missingKey = config.format === 'terraform' && !config.key &&
       preview.choices.some(choice => choice.package.startsWith('providers/'));
     const message = preview.conflicts ?
-      '충돌 '+preview.conflicts+'건 · 각 항목에서 우선 출처를 선택하면 다시 비교합니다.' :
-      '충돌 없음 · '+preview.choices.length+'개 항목';
+      tr("Conflicts ")+preview.conflicts+tr(" · Choose a source for each conflict to compare again.") :
+      tr("No conflicts · ")+preview.choices.length+tr(" entries");
     const summary = el('h3',{tabindex:'-1',role:'status'},message);
     output.replaceChildren(div('row spread wrap',summary,
-      !preview.conflicts && !missingKey && btn('그룹 공개 검토',() => publishGroup(preview),'primary')),
-      missingKey && div('error','Terraform 공급자 파일이 있습니다. 서명 키를 선택한 뒤 다시 미리 보세요.'),
-      small(registryInfo[config.format] ? groupPathHint : '우선 출처는 같은 패키지 이름 또는 파일 경로 전체에 적용됩니다.'),
+      !preview.conflicts && !missingKey && btn(tr("Review public group"),() => publishGroup(preview),'primary')),
+      ...(input.write_target ? [badge(tr("Write target · ")+input.write_target)] : []),
+      ...(input.live_proxy ? [liveProxyNote(input.live_proxy)] : []),
+      ...(missingKey ? [div('error',tr("Terraform provider files found. Choose a signing key and preview again."))] : []),
+      small(registryInfo[config.format] ? groupPathHint : tr("Source preferences apply to the entire package name or path.")),
       choiceRows(preview.choices,changePreference));
     summary.focus();
   }
   updatePreferred();
   const keys = await api('/keys');
-  const config = distributionForm(prior?.name || '',base,prior?.config,keys,{controls,bind,invalidate,review});
+  const config = distributionForm(prior?.name || '',base,prior?.config,keys,{controls,bind,invalidate,review,live:proxies.length ? live : null});
   return [heading,div('stack',config,output)];
 }
 
@@ -175,38 +206,50 @@ async function groupView({name,head},[page='files',number],repos) {
   const version = number == null ? head : Number(number);
   const body = div('stack');
   const tabs = div('tabs');
-  const pages = {files:'구성 이력',distribution:'설치 안내',edit:'새 버전 게시'};
+  const pages = {files:tr("Configuration history"),distribution:tr("Installation"),edit:tr("Publish new version")};
   for (const [key,label] of Object.entries(pages)) {
     tabs.append(el('a',{href:route(name,'/'+key),'aria-current':page === key ? 'page' : null},label));
   }
-  const fork = btn('포크',() => forkRepo({name,head},version,false));
-  main.replaceChildren(title(name,div('row',badge('공개 v'+head),fork),'Group · 읽기 전용'),tabs,body);
-  if (!Number.isSafeInteger(version) || version < 1 || version > head) throw new Error('그룹 버전을 확인하세요.');
+  const fork = btn(tr("Fork"),() => forkRepo({name,head},version,false));
+  main.replaceChildren(title(name,div('row',badge(tr("Public v")+head),fork),tr("Group · Public distribution")),tabs,body);
+  if (!Number.isSafeInteger(version) || version < 1 || version > head) throw new Error(tr("Check the group version."));
   const current = await api(groupApi(name)+query({version}));
   if (page === 'edit' && version === head) {
     body.append(...await groupEditor(repos,current));
     return;
   }
   const {preview,distribution} = current;
+  const target = preview.input.write_target;
+  if (version < head) {
+    body.append(small(tr("Cannot upload to an earlier version.")+(target ? tr(" Previous write target · ")+target : '')));
+  } else if (target) {
+    const {repositories} = await api('/people');
+    const item = repositories.find(r => r.repo === name && r.write_target === target);
+    if (!item) throw new Error(tr("Group changed. Refresh the page."));
+    body.append(div('box stack',small(repositoryStatus(item)),
+      item.group_upload === 'ready' && mono('pkgpod group upload '+name+' --expected-version '+head+' --request-id CHANGE_ID --put PATH=LOCAL --public')));
+  } else {
+    body.append(small(tr("Publish to a member first and combine pinned versions. Direct group uploads are unavailable.")));
+  }
   if (page === 'distribution' && version === head) {
     const guide = await api(endpoint(name)+'/install');
-    if (guide.distribution.generation !== distribution.generation) throw new Error('그룹이 변경됐습니다. 새로 고침하세요.');
+    if (guide.distribution.generation !== distribution.generation) throw new Error(tr("Group changed. Refresh the page."));
     const entries = preview.choices.map(item => ({...item.selected.file,path:item.path}));
-    body.append(div('card distribution',await distributionGuide(guide,head,entries)));
+    body.append(div('card distribution',await distributionGuide(guide,head,entries,false,preview.input.live_proxy)));
     return;
   }
   const input = el('input',{type:'number',min:1,max:head,value:version,required:true});
-  const history = el('form',{class:'row wrap controls'},field('그룹 버전',input),el('button',{},'조회'),
-    version > 1 && link('이전 버전',snapshotUrl(name,version-1),'btn'),
-    version < head && link('현재 버전',route(name),'btn'));
+  const history = el('form',{class:'row wrap controls'},field(tr("Group version"),input),el('button',{},tr("Look up")),
+    version > 1 && link(tr("Previous version"),snapshotUrl(name,version-1),'btn'),
+    version < head && link(tr("Current version"),route(name),'btn'));
   history.onsubmit = event => {
     event.preventDefault();
     location.hash = snapshotUrl(name,input.valueAsNumber);
   };
   body.append(history,div('card',
-    div('row wrap spread',el('h3',{},formats[distribution.config.format]+' · 그룹 v'+version),small(when(distribution.created_at))),
-    version === head ? addressRow('공개 주소',publicBase(distribution.config)) : small('과거 버전의 구성입니다. 공개 주소는 현재 버전을 제공합니다.'),
-    registryInfo[distribution.config.format] && small('입력 경로 기준 합성 · '+groupPathHint),
-    memberLinks(preview.input.members)),
-    el('h3',{},'합성 결과 '+preview.choices.length+'개'),choiceRows(preview.choices));
+    div('row wrap spread',el('h3',{},formats[distribution.config.format]+tr(" · Group v")+version),small(when(distribution.created_at))),
+    version === head ? addressRow(tr("Public URL"),publicBase(distribution.config)) : small(tr("Historical configuration. The public URL serves the current version.")),
+    registryInfo[distribution.config.format] && small(tr("Combined by input path · ")+groupPathHint),
+    liveProxyNote(preview.input.live_proxy),memberLinks(preview.input.members)),
+    el('h3',{},tr("Combined result ")+preview.choices.length+localized("","개")),choiceRows(preview.choices));
 }

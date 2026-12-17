@@ -54,6 +54,11 @@ pub fn verify_clear(armor: &str, inrelease: &[u8]) -> Result<(String, Vec<u8>), 
     Ok((fingerprint, signed.replace("\r\n", "\n").into_bytes()))
 }
 
+/// Validate the public key even when the current upstream has no signatures.
+pub fn check_public_certificate(armor: &str) -> Result<(), String> {
+    certificate(armor).map(|_| ())
+}
+
 fn certificate(armor: &str) -> Result<SignedPublicKey, String> {
     let armor = armor.trim();
     if armor.len() > KEY_LIMIT
@@ -65,7 +70,7 @@ fn certificate(armor: &str) -> Result<SignedPublicKey, String> {
     }
     let (mut keys, _) =
         SignedPublicKey::from_string_many(armor).map_err(|_| "invalid public certificate")?;
-    let key = keys
+    let mut key = keys
         .next()
         .ok_or("missing public certificate")?
         .map_err(|_| "invalid public certificate")?;
@@ -74,6 +79,28 @@ fn certificate(armor: &str) -> Result<SignedPublicKey, String> {
     }
     if !key.details.revocation_signatures.is_empty() {
         return Err("the configured public certificate is revoked".into());
+    }
+    // Debian archive UIDs carry endorsements by other archive keys. pgp's
+    // verify_bindings checks every UID certification as a self-signature.
+    // Exclude explicit third-party certifications from both that check and
+    // self-signature policy selection. Never infer trust from issuer hints.
+    let primary = key.fingerprint();
+    for uid in &mut key.details.users {
+        uid.signatures.retain(|sig| {
+            if !matches!(
+                sig.typ(),
+                Some(
+                    SignatureType::CertGeneric
+                        | SignatureType::CertPersona
+                        | SignatureType::CertCasual
+                        | SignatureType::CertPositive
+                )
+            ) {
+                return true;
+            }
+            let issuers = sig.issuer_fingerprint();
+            issuers.is_empty() || issuers.contains(&&primary)
+        });
     }
     // Also checks subkey bindings against the primary and the embedded
     // primary-key binding (back signature) of each signing-capable subkey.

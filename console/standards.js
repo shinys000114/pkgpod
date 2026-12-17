@@ -9,27 +9,28 @@ const templateName = t => t.name+' · v'+t.version;
 function rulesSummary(rules) {
   const required = rules.required_paths;
   return div('stack',div('row wrap',
-    badge(rules.immutable ? '교체·삭제 금지' : '교체·삭제 허용','subtle'),
-    badge(rules.max_file_bytes ? '파일당 '+bytes(rules.max_file_bytes) : '추가 용량 제한 없음','subtle'),
-    badge('필수 경로 '+required.length+'개','subtle')),
+    badge(rules.immutable ? tr("Block overwrite and deletion") : tr("Allow overwrite and deletion"),'subtle'),
+    badge(rules.max_file_bytes ? tr("Per file ")+bytes(rules.max_file_bytes) : tr("No additional size limit"),'subtle'),
+    badge(tr("Required paths ")+required.length+localized("","개"),'subtle')),
     required.length > 0 && div('box',required.map(p => div('mono',p))));
 }
 
-function rulesEditor(rules) {
+function rulesEditor(rules,canUnprotect=true) {
   const max = el('input',{type:'number',required:true,min:0,max:Number.MAX_SAFE_INTEGER,value:rules?.max_file_bytes ?? 0});
-  const immutable = el('input',{type:'checkbox',checked:rules?.immutable});
+  const immutable = el('input',{type:'checkbox',checked:rules?.immutable,disabled:rules?.immutable && !canUnprotect});
   const paths = el('textarea',{rows:4,class:'mono',placeholder:'README.md\nreleases/index.json',spellcheck:'false'},
     rules?.required_paths.join('\n'));
-  const controls = div('stack',field('파일당 최대 크기(바이트)',max),
-    small('0이면 서버의 기본 한도만 적용합니다.'),
-    check('기존 파일 교체와 삭제 금지',immutable),
-    field('필수 경로',paths),small('저장소에 항상 남아 있어야 하는 파일 경로를 한 줄에 하나씩, 최대 32개까지 입력하세요.'));
+  const controls = div('stack',field(tr("Maximum bytes per file"),max),
+    small(tr("Use 0 for the server limit.")),
+    check(tr("Block file replacement and deletion"),immutable),
+    immutable.disabled ? small(tr("Removing this restriction requires permission to remove protection.")) : null,
+    field(tr("Required paths"),paths),small(tr("Enter up to 32 required file paths, one per line.")));
   function value() {
     const required = paths.value.split('\n').filter(Boolean);
-    if (required.length > 32) throw new Error('필수 경로는 32개까지 지정할 수 있습니다.');
-    if (new Set(required).size !== required.length) throw new Error('중복된 필수 경로가 있습니다.');
+    if (required.length > 32) throw new Error(tr("Up to 32 required paths."));
+    if (new Set(required).size !== required.length) throw new Error(tr("Duplicate required path."));
     for (const path of required) {
-      if (!validPath(path)) throw new Error('필수 경로를 확인하세요. '+path);
+      if (!validPath(path)) throw new Error(tr("Check required paths. ")+path);
     }
     return {max_file_bytes:max.valueAsNumber,immutable:immutable.checked,required_paths:required};
   }
@@ -42,37 +43,37 @@ function defineTemplate(previous) {
   const description = el('textarea',{required:true,rows:2,maxlength:512,autofocus:Boolean(previous)},previous?.description);
   const remaining = small('');
   description.oninput = () => {
-    remaining.textContent = 'UTF-8 '+new TextEncoder().encode(description.value).length+' / 512바이트';
+    remaining.textContent = 'UTF-8 '+new TextEncoder().encode(description.value).length+tr(" / 512 bytes");
   };
   description.oninput();
   const rules = rulesEditor(previous?.rules);
   const base = previous?.version || 0;
-  editor(previous ? '템플릿 새 버전' : '템플릿 만들기',[
-    div('row wrap',badge('v'+(base+1)),small('새 버전은 기존 저장소의 설정을 바꾸지 않습니다.')),
-    field('템플릿 이름',name),div('',field('설명',description),remaining),rules.controls
-  ],'템플릿 저장',() => {
+  editor(previous ? tr("New template version") : tr("Create template"),[
+    div('row wrap',badge('v'+(base+1)),small(tr("New versions preserve existing repository settings."))),
+    field(tr("Template name"),name),div('',field(tr("Description"),description),remaining),rules.controls
+  ],tr("Save template"),() => {
     const text = description.value.trim();
-    if (!text || new TextEncoder().encode(text).length > 512) throw new Error('설명을 1~512바이트로 입력하세요.');
+    if (!text || new TextEncoder().encode(text).length > 512) throw new Error(tr("Enter a description of 1–512 bytes."));
     return api('/templates',{name:name.value,base,description:text,rules:rules.value()});
   });
 }
 
 function retireTemplate(template) {
-  editor('템플릿 버전 사용 중지',[who(templateName(template)),
-    small('이 버전으로 새 저장소를 만들 수 없게 됩니다. 이미 만든 저장소와 다른 버전은 유지됩니다.')],
-    '사용 중지',() => api('/templates/'+encodeURIComponent(template.name)+'/'+template.version,undefined,'DELETE'));
+  editor(tr("Retire template version"),[who(templateName(template)),
+    small(tr("Prevent new repositories from using this version. Existing repositories and other versions stay unchanged."))],
+    localized("Disabled","사용 중지"),() => api('/templates/'+encodeURIComponent(template.name)+'/'+template.version,undefined,'DELETE'));
 }
 
 function createFromTemplate(template) {
   const name = el('input',{required:true,maxlength:64,autofocus:true,placeholder:'release-files'});
-  editor('템플릿으로 저장소 만들기',[who(templateName(template)),small(template.description),rulesSummary(template.rules),
-    field('저장소 이름',name),
-    small('게시 규칙을 복사한 빈 저장소를 만듭니다. 권한, 비밀값, 롤백 승인 정책은 따로 설정하세요.')],
-    '저장소 생성',() => api('/templates/create',{name:name.value,template:template.name,version:template.version}),
+  editor(localized("Create from template","템플릿으로 저장소 만들기"),[who(templateName(template)),small(template.description),rulesSummary(template.rules),
+    field(tr("Repository name"),name),
+    small(tr("Create an empty repository with copied publishing rules. Set permissions, secrets and rollback approval separately."))],
+    localized("Create repository","저장소 생성"),() => api('/templates/create',{name:name.value,template:template.name,version:template.version}),
     repo => {
       dialog.close();
       location.hash = settingsUrl(repo.name);
-      notice(repo.name+' 저장소를 만들었습니다.');
+      notice(repo.name+tr(" Repository created."));
     });
 }
 
@@ -86,50 +87,214 @@ async function templatesView() {
   function card(template,latest) {
     return div('card distribution',
       div('row wrap spread',div('row wrap',who(template.name),badge('v'+template.version),
-        template.retired && badge('사용 중지됨','delete')),small('생성한 저장소 '+template.uses+'개')),
+        template.retired && badge(localized("Retired","사용 중지됨"),'delete')),small(tr("Created repositories ")+template.uses+localized("","개"))),
       div('',template.description),rulesSummary(template.rules),
       (latest || !template.retired) && div('row wrap',
-        !template.retired && btn('저장소 만들기',() => createFromTemplate(template),'primary'),
-        latest && btn('새 버전',() => defineTemplate(template)),
-        !template.retired && btn('사용 중지',() => retireTemplate(template),'danger')));
+        !template.retired && btn(tr("Create repository"),() => createFromTemplate(template),'primary'),
+        latest && btn(tr("New version"),() => defineTemplate(template)),
+        !template.retired && btn(localized("Disabled","사용 중지"),() => retireTemplate(template),'danger')));
   }
   const items = Array.from(groups.values(),versions => {
     const [latest,...older] = versions.sort((a,b) => b.version-a.version);
     return div('stack',card(latest,true),older.length > 0 && el('details',{},
-      el('summary',{},latest.name+' 이전 버전 '+older.length+'개'),div('stack',older.map(t => card(t,false)))));
+      el('summary',{},latest.name+tr(" Earlier versions ")+older.length+localized("","개")),div('stack',older.map(t => card(t,false)))));
   });
-  return [title('저장소 템플릿',btn('템플릿 만들기',() => defineTemplate(),'primary','plus'),
-    '새 저장소에 적용할 게시 규칙을 버전별로 관리합니다. 기존 저장소는 생성할 때 복사한 규칙을 유지합니다.'),
-    items.length ? div('stack',items) : empty('box','아직 템플릿이 없습니다','파일 크기와 교체·삭제 제한, 필수 경로를 정해 보세요.')];
+  return [title(tr("Repository templates"),btn(tr("Create template"),() => defineTemplate(),'primary','plus'),
+    tr("Manage publishing rules by template version. Existing repositories keep the original rules.")),
+    items.length ? div('stack',items) : empty('box',tr("No templates yet"),tr("Set file limits, overwrite and deletion rules and required paths."))];
 }
 
-function settingsView(repo,settings,canManage,section) {
+function settingsView(repo,settings,canManage,section,canTrash,head,canUnprotect) {
   const {revision,template,template_version,rules,archived} = settings;
   function update(nextRules,nextArchived) {
     if (!Number.isSafeInteger(nextRules.max_file_bytes)) {
-      throw new Error('현재 파일 크기 한도가 브라우저의 정확한 정수 범위를 넘습니다. CLI에서 변경하세요.');
+      throw new Error(tr("File size limit exceeds browser integer precision. Use the CLI."));
     }
     return api(endpoint(repo)+'/settings',{base:revision,archived:nextArchived,rules:nextRules},'PUT');
   }
   function edit() {
-    const next = rulesEditor(rules);
-    editor('게시 규칙 편집',[who(repo),next.controls,
-      small('이 저장소만 변경합니다. 이미 게시된 파일에는 소급 적용하지 않습니다.')],
-      '규칙 저장',() => update(next.value(),archived));
+    const next = rulesEditor(rules,canUnprotect);
+    editor(tr("Edit publishing rules"),[who(repo),next.controls,
+      small(tr("Applies to future publications in this repository only."))],
+      tr("Save rule"),() => update(next.value(),archived));
   }
   function changeState() {
-    const action = archived ? '보관 해제' : '저장소 보관';
+    const action = archived ? tr("Unarchive") : tr("Archive repository");
     editor(action,[who(repo),small(archived ?
-      '보관을 해제하면 기존 권한과 게시 규칙에 따라 다시 변경할 수 있습니다.' :
-      '읽기 전용으로 전환합니다. 기존 파일과 버전 이력은 유지되며 나중에 보관을 해제할 수 있습니다.')],
+      tr("Re-enable changes under existing permissions and publishing rules.") :
+      tr("Make this repository read only. Files and history remain available. You can unarchive later."))],
       action,() => update(rules,!archived));
   }
   section.replaceChildren(div('stack',div('card distribution',
-    div('row wrap spread',el('h3',{},'게시 규칙'),badge('설정 리비전 '+revision,'subtle')),
-    template ? div('row wrap',small('생성 템플릿'),who(template+' · v'+template_version)) : small('이 저장소에서 직접 관리합니다.'),
-    rulesSummary(rules),small('게시, 병합, 롤백으로 새 버전을 만들 때 검사합니다. 기존 파일과 롤백 승인 정책은 유지됩니다.'),
-    canManage && div('row',btn('규칙 편집',edit))),
-    div('card distribution',div('row wrap spread',el('h3',{},'저장소 상태'),badge(archived ? '보관 중' : '활성')),
-      small(archived ? '보관 중인 저장소는 읽기 전용입니다.' : '보관하면 저장소가 읽기 전용으로 전환됩니다.'),
-      canManage && div('row',btn(archived ? '보관 해제' : '저장소 보관',changeState,archived ? '' : 'danger')))));
+    div('row wrap spread',el('h3',{},tr("Publishing rules")),badge(tr("Settings revision ")+revision,'subtle')),
+    template ? div('row wrap',small(tr("Source template")),who(template+' · v'+template_version)) : small(tr("Managed in this repository.")),
+    rulesSummary(rules),small(tr("Checked on publication, merge and rollback. Existing files and rollback policy remain unchanged.")),
+    canManage && div('row',btn(tr("Edit rule"),edit))),
+    div('card distribution',div('row wrap spread',el('h3',{},tr("Repository status")),badge(archived ? tr("Archived") : tr("Active"))),
+      small(archived ? tr("Archived repositories are read only.") : tr("Archiving makes this repository read only.")),
+      canManage && div('row',btn(archived ? tr("Unarchive") : tr("Archive repository"),changeState,archived ? '' : 'danger'))),
+    canTrash && trashControls(repo,head)));
+}
+
+// A project view does not grant access or change repository addresses.
+async function projectsView() {
+  const [views,catalog,centers,distributions] = await Promise.all([api('/projects'),api('/project-catalog'),api('/centers'),api('/distributions')]);
+  const text = el('input',{type:'search',placeholder:tr("Project name or ID")});
+  const environments = [...new Set(views.map(v => v.environment).filter(Boolean))].sort();
+  const environment = el('select',{},option('',tr("All environments")),environments.map(e => option(e,e)));
+  const closed = el('input',{type:'checkbox'});
+  const list = div('stack');
+  function edit(view) {
+    const name = el('input',{value:view.project,required:true});
+    const env = el('input',{value:view.environment});
+    const hide = el('input',{type:'checkbox',checked:view.closed});
+    editor(tr("Edit project view"),[field(tr("Project name"),name),field(tr("Environment"),env),check(tr("Close view"),hide),
+      small(tr("Only the view changes. Repository names, permissions, files and distribution URLs stay unchanged."))],tr("Save view"),
+      () => api('/projects/'+view.plan.input.id,{base:view.revision,project:name.value.trim(),
+        environment:env.value.trim(),closed:hide.checked},'PUT'));
+  }
+  function center(view,current) {
+    const id = view.plan.input.id;
+    const spec = el('textarea',{rows:14,required:true,spellcheck:'false',class:'mono'});
+    spec.value = JSON.stringify(current || {id,revision:0,project:id,title:view.project,visibility:'internal',
+      host:location.host,mount:'downloads/'+id,items:[]},null,2);
+    const candidates = view.bindings.filter(b=>b.repo_id && b.version);
+    const repo = select(tr("Repository to add"),candidates.map(b=>[b.name,b.name+' · v'+b.version]));
+    repo.required=false;
+    const confirm = el('input',{type:'checkbox'});
+    spec.oninput=()=>{confirm.checked=false;};
+    const error = alertBox();
+    function append(isPublic) {
+      error.textContent='';
+      try {
+        const p=JSON.parse(spec.value);
+        const target=candidates.find(b=>b.name===repo.value);
+        const release=isPublic && distributions.find(d=>d.repo===repo.value);
+        if (isPublic && !release) throw new Error(tr("No active public distribution for this repository."));
+        if (p.items.length && p.visibility!==(isPublic ? 'public' : 'internal')) {
+          throw new Error(tr("Use separate pages for public and internal items."));
+        }
+        p.visibility=isPublic ? 'public' : 'internal';
+        const version=isPublic ? release.config.version : target.version;
+        p.items.push({repo:target.name,version,generation:isPublic ? release.generation : '',
+          path:'',label:'v'+version,platform:'Linux',architecture:'amd64',stage:'stable',notes:'',bundle:'',channel:''});
+        spec.value=JSON.stringify(p,null,2);
+        spec.oninput();
+      } catch (e) {error.textContent=explain(e);}
+    }
+    editor(tr("Download center"),[
+      candidates.length>0 && field(tr("Repository to add"),repo),
+      candidates.length>0 && div('row wrap',btn(tr("Add internal file"),()=>append(false)),btn(tr("Add public distribution"),()=>append(true))),
+      field(tr("Page JSON"),spec),error,
+      small(tr("For internal paths use the pinned file path. Public paths include the distribution prefix without the initial slash.")),
+      small(tr("Check public host and mount. Set visibility to closed to close the page.")),
+      check(tr("Display title, description, selected files and installation instructions publicly."),confirm)],
+      tr("Save page"),()=>{
+        const p=JSON.parse(spec.value);
+        if (p.project!==id || (current && p.id!==current.id)) throw new Error(tr("Check page and project IDs."));
+        if (p.visibility==='public' && !confirm.checked) throw new Error(tr("Check visibility."));
+        return api('/centers',p);
+      });
+  }
+  function pages(view) {
+    return div('stack',div('row spread wrap',el('h4',{},tr("Download center")),
+      !view.closed && btn(tr("Add page"),()=>center(view))),
+      centers.filter(c=>c.project===view.plan.input.id).map(c=>{
+        const href=c.visibility==='internal' ? '/api/v1/centers/'+c.id+'/page' :
+          location.protocol+'//'+c.host+'/'+(c.mount ? c.mount+'/' : '');
+        return div('row spread wrap',view.closed || c.visibility==='closed' ? who(c.title) :
+          el('a',{href,target:'_blank',rel:'noopener'},c.title),
+          badge(({public:tr("Public"),internal:tr("Internal"),closed:tr("Closed")})[c.visibility]),
+          small(tr(" Revision ")+c.revision),btn(tr("Edit page"),()=>center(view,c)));
+      }));
+  }
+  function render() {
+    const q = text.value.trim().toLowerCase();
+    const selected = views.filter(v => v.closed === closed.checked &&
+      (!environment.value || environment.value === v.environment) &&
+      (v.project+' '+v.plan.input.id).toLowerCase().includes(q));
+    list.replaceChildren(...selected.map(view => {
+      const input = view.plan.input;
+      const rows = view.bindings.map(b => {
+        const target = input.targets.find(t => t.name === b.name);
+        const failed = b.state === 'failed_group';
+        const pending = failed || b.state === 'pending_group';
+        return div('row spread wrap account-row',
+          div('flex',div('row wrap',pending ? who(b.name) : link(b.name,route(b.name)),badge(target.format),
+            small(target.action === 'link' ? tr("Existing link") : tr("New target"))),
+          pending ? small((failed ? tr("Group publication failed · ") : tr("Group pending · "))+target.members.join(', ')) : small(tr("Repository ID ")+b.repo_id+' · v'+b.version)),
+          pending ? view.closed ? badge(tr("View closed")) :
+            mono('pkgpod project resume '+input.id+' group.json --public') :
+            badge(b.state === 'archived' ? tr("Archived") : tr("Ready")));
+      });
+      const count = state => view.bindings.filter(b => b.state === state).length;
+      const totals = tr("Total ")+rows.length+tr(" · Ready ")+count('ready')+tr(" · Archived ")+count('archived')+
+        tr(" · Group pending ")+count('pending_group')+tr(" · Publication failed ")+count('failed_group');
+      return div('card',div('row spread wrap',el('h3',{},view.project),
+        btn(tr("Edit view"),() => edit(view))),small(input.id+' · '+(view.environment || tr("Environment unspecified"))),small(totals),rows,pages(view));
+    }));
+    if (!selected.length) list.append(small(tr("No matching project views.")));
+  }
+  function create() {
+    const example = select(tr("Default setup"),[['release','DEB · RPM · OCI · Files'],['python',tr("Publish and install Python packages")]]);
+    const input = el('textarea',{rows:13,required:true,spellcheck:'false',class:'mono'});
+    const choices = div('stack');
+    const proposal = div('stack');
+    const error = alertBox();
+    let plan;
+    const clear = () => { plan=null; proposal.replaceChildren(); error.textContent=''; };
+    function actions() {
+      clear();
+      choices.replaceChildren();
+      let spec;
+      try { spec = JSON.parse(input.value); } catch { return; }
+      if (!Array.isArray(spec?.targets) || spec.targets.length > 64) return;
+      for (const item of spec.targets) {
+        if (typeof item?.name !== 'string') continue;
+        const options = [['link',tr("Link existing")],['exclude',tr("Exclude")]];
+        if (['hosted','group'].includes(item.kind)) options.unshift(['create',tr("Create new")]);
+        const action = select(item.name+tr(" Action"),options);
+        action.value = item.action;
+        const members = item.members;
+        action.onchange = () => {
+          clear();
+          item.action = action.value;
+          if (item.kind === "group") item.members = item.action === "create" ? members : [];
+          input.value = JSON.stringify(spec,null,2);
+        };
+        choices.append(div('row spread wrap',who(item.name),action));
+      }
+    }
+    example.onchange = () => {
+      input.value=JSON.stringify(catalog.examples.find(e => e.id === example.value),null,2);
+      actions();
+    };
+    example.onchange();
+    input.oninput = actions;
+    const review = btn(tr("Preview configuration"),async () => {
+      clear();
+      const value = input.value;
+      try {
+        const result = await api('/project-preview',JSON.parse(value));
+        if (value !== input.value || !input.isConnected) return;
+        plan = result;
+        const labels = {create:tr("New repository"),link:tr("Existing link"),pending_group:tr("Prepare group")};
+        const linked = plan.bindings.filter(b => b.state === 'link').length;
+        const summary = tr("New targets ")+(plan.bindings.length-linked)+tr(" · Existing links ")+linked+tr(" · No existing settings changed");
+        proposal.replaceChildren(el('strong',{},summary),...plan.bindings.map(b => div('row wrap',
+          badge(labels[b.state]),who(b.name),b.repo_id ? small(tr("Repository ID ")+b.repo_id+' · v'+b.version) : null)));
+      } catch (err) { error.textContent = explain(err); }
+    });
+    editor(tr("Configure project"),[field(tr("Default setup"),example),choices,field(tr("Configuration JSON"),input),
+      small(tr("Use create, link or exclude. Sync sources and publish groups separately.")),
+      review,error,proposal],tr("Confirm configuration"),() => {
+      if (!plan) throw new Error(tr("Preview your changes first."));
+      return api('/projects',plan);
+    });
+  }
+  text.oninput=environment.onchange=closed.onchange=render;
+  render();
+  return [title(tr("Projects"),btn(tr("Configure project"),create,'primary','plus'),
+    tr("Organize different repository formats by environment. Creating repositories keeps them private.")),
+    div('row wrap controls',field(tr("Find projects"),text),field(tr("Environment"),environment),check(tr("Closed views"),closed)),list];
 }

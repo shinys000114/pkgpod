@@ -56,7 +56,7 @@ impl Releases for Database {
             {
                 return Err(Error::Invalid("invalid share parameters".into()));
             }
-            let version = head.resolve(Some(input.version))?;
+            let version = head.resolve(db, Some(input.version))?;
             let entry_version: u64 = db
                 .query_row(
                     "SELECT version FROM entries WHERE repo=?1 AND path=?2 AND version<=?3
@@ -234,59 +234,28 @@ impl Releases for Database {
     }
 
     fn promote(&self, name: &str, input: &Promotion) -> Result<Channel> {
-        self.write(|db| {
-            access::require_admin(db, &self.actor)?;
-            if !valid_repo(name) || !valid_repo(&input.bundle) || input.base >= i64::MAX as u64 {
-                return Err(Error::Invalid("invalid channel or bundle name".into()));
-            }
-            let current: u64 = db
-                .query_row(
-                    "SELECT coalesce(max(generation),0) FROM channel_history WHERE name=?1",
-                    [name],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            if input.base < current {
-                let original = channel(db, name, Some(input.base + 1))?;
-                if original.bundle.name == input.bundle {
-                    return Ok(original);
-                }
-            }
-            if input.base != current {
-                return Err(Error::Conflict(current));
-            }
-            let release = bundle(db, &input.bundle)?;
-            check_pins(db, &self.actor, &release.pins)?;
-            let author = access::identify(db, &self.actor)?;
-            db.execute(
-                "INSERT INTO channel_history(name,generation,bundle,author,created_at)
-                 VALUES (?1,?2,?3,nullif(?4,''),unixepoch())",
-                params![name, current + 1, input.bundle, author],
-            )
-            .map_err(storage)?;
-            channel(db, name, Some(current + 1))
-        })
+        self.write(|db| promote(db, &self.actor, name, input))
     }
 }
 
-fn check_pins(db: &Connection, actor: &Actor, pins: &[Pin]) -> Result<Vec<i64>> {
+pub(super) fn check_pins(db: &Connection, actor: &Actor, pins: &[Pin]) -> Result<Vec<i64>> {
     pins.iter()
         .map(|pin| {
             let (head, rights) = Head::authorized(db, actor, &pin.repo)?;
             if rights.approval_required {
                 return Err(Error::Forbidden);
             }
-            head.resolve(Some(pin.version))?;
+            head.resolve(db, Some(pin.version))?;
             Ok(head.id)
         })
         .collect()
 }
 
-fn bundle(db: &Connection, name: &str) -> Result<Bundle> {
+pub(super) fn bundle(db: &Connection, name: &str) -> Result<Bundle> {
     load_bundles(db, Some(name))?.pop().ok_or(Error::NotFound)
 }
 
-fn channel(db: &Connection, name: &str, generation: Option<u64>) -> Result<Channel> {
+pub(super) fn channel(db: &Connection, name: &str, generation: Option<u64>) -> Result<Channel> {
     if generation.is_some_and(|g| g == 0 || g > i64::MAX as u64) {
         return Err(Error::NotFound);
     }
@@ -390,4 +359,54 @@ fn load_channels(
             .push(load_pin(row).map_err(storage)?);
     }
     Ok(out)
+}
+
+pub(super) fn promote(
+    db: &Connection,
+    actor: &Actor,
+    name: &str,
+    input: &Promotion,
+) -> Result<Channel> {
+    access::require_admin(db, actor)?;
+    if !valid_repo(name) || !valid_repo(&input.bundle) || input.base >= i64::MAX as u64 {
+        return Err(Error::Invalid("invalid channel or bundle name".into()));
+    }
+    let current: u64 = db
+        .query_row(
+            "SELECT coalesce(max(generation),0) FROM channel_history WHERE name=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if input.base < current {
+        let successor: u64 = db
+            .query_row(
+                "SELECT min(generation) FROM channel_history WHERE name=?1 AND generation>?2
+             AND (?2=0 OR EXISTS(SELECT 1 FROM channel_history WHERE name=?1 AND generation=?2))",
+                params![name, input.base],
+                |r| r.get::<_, Option<u64>>(0),
+            )
+            .map_err(storage)?
+            .ok_or(Error::Conflict(current))?;
+        let original = channel(db, name, Some(successor))?;
+        if original.bundle.name == input.bundle {
+            return Ok(original);
+        }
+    }
+    if input.base != current {
+        return Err(Error::Conflict(current));
+    }
+    let release = bundle(db, &input.bundle)?;
+    check_pins(db, actor, &release.pins)?;
+    crate::gates::require(db, name, &release)?;
+    let author = access::identify(db, actor)?;
+    let through:u64=db.query_row("SELECT max(?1,coalesce((SELECT through FROM issuance_limits WHERE kind='channel' AND name=?2),0))",
+        params![current,name],|r|r.get(0)).map_err(storage)?;
+    db.execute(
+        "INSERT INTO channel_history(name,generation,bundle,author,created_at)
+                 VALUES (?1,?2,?3,nullif(?4,''),unixepoch())",
+        params![name, through + 1, input.bundle, author],
+    )
+    .map_err(storage)?;
+    channel(db, name, Some(through + 1))
 }

@@ -55,6 +55,18 @@ impl From<Error> for ApiError {
             Error::Conflict(_) => (StatusCode::CONFLICT, "version_conflict"),
             Error::Reused => (StatusCode::CONFLICT, "request_reused"),
             Error::Exists => (StatusCode::CONFLICT, "already_exists"),
+            Error::CheckEvidence { .. } => {
+                eprintln!("pkgpod: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "invalid_check_evidence")
+            }
+            Error::CheckRead(_) => {
+                eprintln!("pkgpod: {e}");
+                return Self(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "check_read_failed",
+                    "Stored check results could not be read. See the server log.".into(),
+                );
+            }
             Error::Internal(_) => return internal(e),
         };
         Self(status, code, e.to_string())
@@ -63,7 +75,7 @@ impl From<Error> for ApiError {
 impl From<ObjectError> for ApiError {
     fn from(e: ObjectError) -> Self {
         let (status, code) = match e {
-            ObjectError::Input(_) => return bad("Upload stream was interrupted"),
+            ObjectError::Input(err) => return crate::transfer::failure(err),
             ObjectError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             ObjectError::Io(ref err) if err.kind() == std::io::ErrorKind::StorageFull => {
                 return Self(
@@ -77,5 +89,11 @@ impl From<ObjectError> for ApiError {
             _ => return internal(e),
         };
         Self(status, code, e.to_string())
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(e: std::io::Error) -> Self {
+        internal(e)
     }
 }

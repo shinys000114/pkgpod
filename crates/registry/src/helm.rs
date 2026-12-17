@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Classic Helm chart repository. Chart fields follow the original pkgpod
 //! crates/formats/helm/src/lib.rs conventions. OCI charts use the OCI service.
+#[path = "helm_source.rs"]
+pub mod source;
 use crate::{Artifact, Index, npm::tar_metadata};
 use semver::Version;
 use serde_json::{Value, json};

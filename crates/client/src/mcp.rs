@@ -2,20 +2,25 @@
 //! Model Context Protocol. Only the stdio adapter reads or writes the process
 //! streams. A session is bound to one authenticated management API and scope.
 
-use crate::http::{Api, Error, Result, read, repo_name};
+use crate::http::{Api, Error, Result, repo_name};
 use clap::Args;
 use pkgpod_model as m;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const PROTOCOL: &str = "2025-11-25";
-const MAX_FRAME: u64 = 256 * 1024;
+mod admin;
+pub(crate) use admin::operation;
+
+pub const PROTOCOL: &str = "2025-11-25";
+pub const MAX_FRAME: u64 = 256 * 1024;
 const PAGE: usize = 20;
 
-#[derive(Debug, Args)]
+#[derive(Clone, Default, Debug, Args, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Mcp {
     /// Read newline-delimited JSON-RPC from stdin. Use --server and PKGPOD_TOKEN.
     #[arg(long, required = true)]
+    #[serde(skip)]
     stdio: bool,
     /// Allow saving rollback plans for this repository. Repeat for additional repositories.
     #[arg(long, value_name = "NAME")]
@@ -23,12 +28,111 @@ pub struct Mcp {
     /// Allow applying existing rollback plans for this repository. Does not grant approval.
     #[arg(long, value_name = "NAME")]
     apply_repo: Vec<String>,
+    /// Allow planning creation of this exact repository from a pinned template.
+    #[arg(long, value_name = "NAME")]
+    plan_template_repo: Vec<String>,
+    /// Allow applying creation plans for this exact destination repository.
+    #[arg(long, value_name = "NAME")]
+    apply_template_repo: Vec<String>,
+    /// Allow saving refresh plans for this configured mirror.
+    #[arg(long, value_name = "NAME")]
+    plan_mirror: Vec<String>,
+    /// Allow applying existing refresh plans for this configured mirror.
+    #[arg(long, value_name = "NAME")]
+    apply_mirror: Vec<String>,
+    /// Allow saving promotions and rollbacks for this channel.
+    #[arg(long, value_name = "NAME")]
+    plan_channel: Vec<String>,
+    /// Allow applying promotions and rollbacks for this channel.
+    #[arg(long, value_name = "NAME")]
+    apply_channel: Vec<String>,
+}
+
+fn validate(scope: &Mcp) -> Result<()> {
+    for name in [
+        &scope.plan_repo,
+        &scope.apply_repo,
+        &scope.plan_template_repo,
+        &scope.apply_template_repo,
+        &scope.plan_mirror,
+        &scope.apply_mirror,
+        &scope.plan_channel,
+        &scope.apply_channel,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        repo_name(name)?;
+    }
+    Ok(())
+}
+
+/// The embedded adapter supplies a local management router. No OAuth
+/// credential enters a management request or the stdio client's context.
+pub type ManagementRoute = std::sync::Arc<
+    dyn Fn(
+            reqwest::Request,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = reqwest::Response> + Send>>
+        + Send
+        + Sync,
+>;
+
+impl Mcp {
+    pub fn valid(&self) -> bool {
+        validate(self).is_ok()
+    }
+
+    /// Stateless Streamable HTTP uses no protocol session ID. Authorize
+    /// each request independently, including calls after initialization.
+    pub async fn dispatch_http(
+        &self,
+        root: reqwest::Url,
+        client: reqwest::Client,
+        route: ManagementRoute,
+        permissions: &str,
+        request: Value,
+    ) -> Option<Value> {
+        let api = Api {
+            client,
+            root,
+            internal: Some(route),
+        };
+        let mut scope = self.clone();
+        let has = |name: &str| {
+            permissions
+                .split_ascii_whitespace()
+                .any(|value| value == name)
+        };
+        if !has("mcp:plan") {
+            scope.plan_repo.clear();
+            scope.plan_template_repo.clear();
+            scope.plan_mirror.clear();
+            scope.plan_channel.clear();
+        }
+        if !has("mcp:apply") {
+            scope.apply_repo.clear();
+            scope.apply_template_repo.clear();
+            scope.apply_mirror.clear();
+            scope.apply_channel.clear();
+        }
+        let phase = if request["method"] == "initialize" {
+            Phase::New
+        } else {
+            Phase::Ready
+        };
+        Session {
+            api: &api,
+            scope,
+            phase,
+        }
+        .dispatch(request)
+        .await
+    }
 }
 
 pub(crate) async fn run(api: &Api, scope: Mcp) -> Result<()> {
-    for name in scope.plan_repo.iter().chain(&scope.apply_repo) {
-        repo_name(name)?;
-    }
+    validate(&scope)?;
     let mut session = Session {
         api,
         scope,
@@ -172,12 +276,12 @@ impl Session<'_> {
                     }
                 }
             }
-            "resources/templates/list" => json!({"resourceTemplates":[]}),
+            "resources/templates/list" => self.templates().await,
             "resources/read" => {
                 let Some(uri) = params["uri"].as_str() else {
                     return invalid();
                 };
-                match self.resource(uri).await {
+                match self.read_resource(uri).await {
                     Ok(value) => {
                         json!({"contents":[{"uri":uri,"mimeType":"application/json","text":value.to_string()}]})
                     }
@@ -192,8 +296,102 @@ impl Session<'_> {
 
 struct Tool(&'static str, &'static str, &'static [&'static str]);
 
+const TEMPLATE: &[&str] = &["repo", "template", "version", "request_id"];
+const MIRROR: &[&str] = &["repo", "base", "request_id"];
+const CHANNEL: &[&str] = &["channel", "action", "bundle", "base", "request_id"];
 const ROLLBACK: &[&str] = &["repo", "base", "target", "request_id"];
 const TOOLS: &[Tool] = &[
+    Tool(
+        "capabilities_get",
+        "Show supported tools and current connection scopes.",
+        &[],
+    ),
+    Tool("bundle_list", "List immutable bundles.", &["cursor"]),
+    Tool(
+        "bundle_get",
+        "Read a bundle digest and its pinned versions.",
+        &["bundle"],
+    ),
+    Tool(
+        "channel_list",
+        "List current channel generations.",
+        &["cursor"],
+    ),
+    Tool(
+        "channel_get",
+        "Read the channel head or one historical generation.",
+        &["channel", "generation"],
+    ),
+    Tool(
+        "template_get",
+        "Inspect the exact rules of one template version.",
+        &["template", "version"],
+    ),
+    Tool(
+        "template_list",
+        "List template versions and retirement state.",
+        &["cursor"],
+    ),
+    Tool(
+        "mirror_get",
+        "Read sync status for one configured mirror.",
+        &["repo"],
+    ),
+    Tool(
+        "storage_status",
+        "Read volume space and reservations in bytes.",
+        &["cursor"],
+    ),
+    Tool(
+        "installation_get",
+        "Read the current published version and installation guide as data.",
+        &["repo"],
+    ),
+    Tool(
+        "template_preview",
+        "Preview creating an empty repository from an exact template version.",
+        TEMPLATE,
+    ),
+    Tool(
+        "template_plan_create",
+        "Save a template creation plan for an exact destination.",
+        TEMPLATE,
+    ),
+    Tool(
+        "template_plan_apply",
+        "Apply a saved template creation plan.",
+        &["repo", "plan_id"],
+    ),
+    Tool(
+        "mirror_preview",
+        "Preview a configured mirror refresh without contacting its origin.",
+        MIRROR,
+    ),
+    Tool(
+        "mirror_plan_create",
+        "Save a mirror refresh request at the expected local version.",
+        MIRROR,
+    ),
+    Tool(
+        "mirror_plan_apply",
+        "Fetch and publish the configured upstream of a planned mirror.",
+        &["repo", "plan_id"],
+    ),
+    Tool(
+        "channel_preview",
+        "Preview a pinned promotion or rollback. Base is the expected generation.",
+        CHANNEL,
+    ),
+    Tool(
+        "channel_plan_create",
+        "Save a pinned promotion or rollback with the expected generation.",
+        CHANNEL,
+    ),
+    Tool(
+        "channel_plan_apply",
+        "Apply a saved channel promotion or rollback.",
+        &["channel", "plan_id"],
+    ),
     Tool(
         "instance_info",
         "Show the connected management server and current account.",
@@ -231,7 +429,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "operation_get",
-        "Look up a completed change by repository and request ID.",
+        "Read a repository job by repo and request_id or an administrative receipt by plan_id.",
         &["repo", "request_id"],
     ),
     Tool(
@@ -241,7 +439,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "plan_get",
-        "Read an existing rollback plan, approval state and any result.",
+        "Read a saved plan and any committed result, including administrative operations.",
         &["plan_id"],
     ),
     Tool(
@@ -256,6 +454,26 @@ const TOOLS: &[Tool] = &[
     ),
 ];
 
+// The cursor carries only a visible path. Each page rechecks the caller's
+// current rights on the same pinned version. Hex keeps resource URIs literal.
+fn file_cursor(args: &Value) -> Result<Option<String>> {
+    let invalid = || Error::input("invalid file cursor");
+    let Some(token) = args.get("cursor") else {
+        return Ok(None);
+    };
+    let text = token
+        .as_str()
+        .and_then(|v| v.strip_prefix("p-"))
+        .filter(|s| s.len() <= 8192)
+        .ok_or_else(invalid)?;
+    let path =
+        String::from_utf8(hex::decode(text).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    if !m::valid_path(&path) {
+        return Err(invalid());
+    }
+    Ok(Some(path))
+}
+
 fn cursor(params: &Value) -> Option<usize> {
     match params.get("cursor") {
         None => Some(0),
@@ -264,10 +482,22 @@ fn cursor(params: &Value) -> Option<usize> {
 }
 
 impl Tool {
+    fn admin(&self) -> bool {
+        ["bundle_", "channel_", "template_", "mirror_"]
+            .iter()
+            .any(|prefix| self.0.starts_with(prefix))
+            || matches!(self.0, "storage_status" | "installation_get")
+    }
     fn valid(&self, args: &Value) -> bool {
         let Some(fields) = args.as_object() else {
             return false;
         };
+        if self.0 == "operation_get" && fields.contains_key("plan_id") {
+            return fields.len() == 1
+                && args["plan_id"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("op-") && m::valid_request_id(s));
+        }
         if fields.keys().any(|key| !self.2.contains(&key.as_str())) {
             return false;
         }
@@ -275,8 +505,13 @@ impl Tool {
             let value = &args[key];
             match key {
                 "base" | "target" | "version" | "from" | "to" => value.is_u64(),
+                "cursor" if self.0 == "artifact_search" => file_cursor(args).is_ok(),
                 "cursor" => cursor(args).is_some(),
-                "repo" => value.as_str().is_some_and(m::valid_repo),
+                "generation" => !fields.contains_key(key) || value.as_u64().is_some_and(|n| n > 0),
+                "repo" | "template" | "bundle" | "channel" => {
+                    value.as_str().is_some_and(m::valid_repo)
+                }
+                "action" => matches!(value.as_str(), Some("channel.promote" | "channel.rollback")),
                 "path" => value.as_str().is_some_and(m::valid_path),
                 "request_id" | "plan_id" => value.as_str().is_some_and(m::valid_request_id),
                 _ => value.is_string(),
@@ -288,25 +523,37 @@ impl Tool {
         let mut properties = json!({});
         let mut required = Vec::new();
         for &field in self.2 {
-            if field != "cursor" {
+            if !matches!(field, "cursor" | "generation") {
                 required.push(field);
             }
             properties[field] = match field {
                 "base" | "target" | "version" | "from" | "to" => {
                     json!({"type":"integer","minimum":0})
                 }
-                "repo" if !allowed.is_empty() => json!({"type":"string","enum":allowed}),
+                "generation" => json!({"type":"integer","minimum":1}),
+                "action" => json!({"type":"string","enum":["channel.promote","channel.rollback"]}),
+                "repo" | "channel" if !allowed.is_empty() => {
+                    json!({"type":"string","enum":allowed})
+                }
                 "cursor" => {
                     json!({"type":"string","description":"Pass nextCursor from the previous result."})
                 }
                 _ => json!({"type":"string"}),
             };
         }
+        let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+        if self.0 == "operation_get" {
+            schema["properties"]["plan_id"] =
+                json!({"type":"string","pattern":"^op-[a-zA-Z0-9_-]{1,77}$"});
+            schema["required"] = json!([]);
+            schema["oneOf"] = json!([{"required":["repo","request_id"],"maxProperties":2},
+                                    {"required":["plan_id"],"maxProperties":1}]);
+        }
         json!({
             "name":self.0,"description":self.1,
-            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
-            "annotations":{"readOnlyHint":!matches!(self.0,"plan_create"|"plan_apply"),
-                           "destructiveHint":self.0=="plan_apply","idempotentHint":true,"openWorldHint":false}
+            "inputSchema":schema,
+            "annotations":{"readOnlyHint":!self.0.ends_with("plan_create")&&!self.0.ends_with("plan_apply"),
+                           "destructiveHint":self.0.ends_with("plan_apply"),"idempotentHint":true,"openWorldHint":self.0=="mirror_plan_apply"}
         })
     }
 }
@@ -348,6 +595,12 @@ fn preview(mut data: m::Preview) -> Value {
 impl Session<'_> {
     fn allowed(&self, tool: &str) -> Option<&[String]> {
         match tool {
+            "template_plan_create" => Some(&self.scope.plan_template_repo),
+            "template_plan_apply" => Some(&self.scope.apply_template_repo),
+            "mirror_plan_create" => Some(&self.scope.plan_mirror),
+            "mirror_plan_apply" => Some(&self.scope.apply_mirror),
+            "channel_plan_create" => Some(&self.scope.plan_channel),
+            "channel_plan_apply" => Some(&self.scope.apply_channel),
             "plan_create" => Some(&self.scope.plan_repo),
             "plan_apply" => Some(&self.scope.apply_repo),
             _ => None,
@@ -360,12 +613,15 @@ impl Session<'_> {
 
     async fn tools(&self) -> Vec<Value> {
         let mut tools = Vec::new();
+        let admin = self.account().await.is_ok_and(|a| a.admin);
         for tool in TOOLS {
+            if tool.admin() && !admin {
+                continue;
+            }
             let mut allowed = Vec::new();
             if let Some(configured) = self.allowed(tool.0) {
                 for repo in configured {
-                    if let Ok(access) = self.access(repo).await
-                        && access.release
+                    if (tool.admin() || self.access(repo).await.is_ok_and(|access| access.release))
                         && !allowed.contains(&repo.as_str())
                     {
                         allowed.push(repo.as_str());
@@ -381,7 +637,7 @@ impl Session<'_> {
     }
 
     async fn repos(&self) -> Result<Vec<m::Repo>> {
-        read(self.api.client.get(self.api.repos())).await
+        self.api.read(self.api.client.get(self.api.repos())).await
     }
 
     async fn repository(&self, name: &str) -> Result<m::Repo> {
@@ -393,7 +649,9 @@ impl Session<'_> {
     }
 
     async fn access(&self, repo: &str) -> Result<m::Access> {
-        read(self.api.client.get(self.api.repo(repo, "access")?)).await
+        self.api
+            .read(self.api.client.get(self.api.repo(repo, "access")?))
+            .await
     }
 
     async fn resources(&self, offset: usize) -> Result<Value> {
@@ -407,20 +665,11 @@ impl Session<'_> {
         Ok(result)
     }
 
-    async fn resource(&self, uri: &str) -> Result<Value> {
-        let name = uri
-            .strip_prefix("pkgpod://repositories/")
-            .ok_or_else(|| Error::input("invalid resource"))?;
-        repo_name(name)?;
-        let repo = self.repository(name).await?;
-        Ok(json!({"repository":repo,"access":self.access(name).await?}))
-    }
-
     async fn plan_summary(&self, plan: m::Plan) -> Result<Value> {
         let api = self.api;
         let mut url = api.plan(&plan.plan_id)?;
         url.path_segments_mut().expect("HTTP URL").push("review");
-        let review: m::Review = read(api.client.get(url)).await?;
+        let review: m::Review = api.read(api.client.get(url)).await?;
         Ok(
             json!({"plan_id":plan.plan_id,"expires_at":plan.expires_at,"preview":preview(plan.preview),
                   "review":review,"result":plan.result}),
@@ -434,15 +683,20 @@ impl Session<'_> {
         let repo = args["repo"].as_str().unwrap_or_default();
         let id = args["plan_id"].as_str().unwrap_or_default();
         if let Some(scope) = self.allowed(tool)
-            && !scope.iter().any(|name| name == repo)
+            && !scope
+                .iter()
+                .any(|name| name == args["channel"].as_str().unwrap_or(repo))
         {
-            return Err(Error::input("repository outside the configured tool scope"));
+            return Err(Error::input("target outside the configured tool scope"));
         }
         let offset = cursor(args).unwrap_or_default();
         match tool {
+            "capabilities_get" => self.capabilities().await,
+            "plan_get" | "operation_get" if id.starts_with("op-") => {
+                Ok(json!(operation(api, id, false).await?))
+            }
             "instance_info" => {
-                let url = api.root.join("auth/me").expect("constant relative URL");
-                let account: m::Session = read(client.get(url)).await?;
+                let account = self.account().await?;
                 Ok(json!({"server":api.root.origin().ascii_serialization(),"account":account}))
             }
             "repository_list" => Ok(page(&self.repos().await?, offset, "repositories")),
@@ -450,22 +704,45 @@ impl Session<'_> {
             "policy_explain" => Ok(json!(self.access(repo).await?)),
             "artifact_get" | "artifact_search" => {
                 let version = args["version"].as_u64().unwrap();
-                let request = client
+                let mut request = client
                     .get(api.repo(repo, "files")?)
                     .query(&[("version", version)]);
-                let mut snapshot: m::Snapshot = read(request).await?;
                 if tool == "artifact_get" {
                     let path = args["path"].as_str().unwrap();
+                    let snapshot: m::Snapshot = api
+                        .read(request.query(&[("mode", "exact"), ("q", path), ("limit", "1")]))
+                        .await?;
                     let file = snapshot
                         .files
                         .iter()
-                        .find(|entry| entry.path == path)
+                        .find(|e| e.path == path && snapshot.version == version)
                         .ok_or_else(|| Error::input("file unavailable in this version"))?;
                     return Ok(json!({"repo":repo,"version":version,"file":file}));
                 }
                 let query = args["query"].as_str().unwrap();
-                snapshot.files.retain(|entry| entry.path.contains(query));
-                let mut result = page(&snapshot.files, offset, "files");
+                if let Some(key) = file_cursor(args)? {
+                    request = request.query(&[("after", key)]);
+                }
+                let mut snapshot: m::Snapshot = api
+                    .read(
+                        request
+                            .query(&[("mode", "literal"), ("q", query)])
+                            .query(&[("limit", PAGE + 1)]),
+                    )
+                    .await?;
+                if snapshot.version != version
+                    || snapshot.files.len() > PAGE + 1
+                    || snapshot.files.iter().any(|f| !f.path.contains(query))
+                {
+                    return Err(Error::protocol("unexpected file search response"));
+                }
+                let more = snapshot.files.len() > PAGE;
+                snapshot.files.truncate(PAGE);
+                let mut result = json!({"files":snapshot.files});
+                if more {
+                    let path = &snapshot.files[PAGE - 1].path;
+                    result["nextCursor"] = json!(format!("p-{}", hex::encode(path)));
+                }
                 result["repo"] = json!(repo);
                 result["version"] = json!(version);
                 Ok(result)
@@ -474,29 +751,29 @@ impl Session<'_> {
                 let request = client
                     .get(api.repo(repo, "diff")?)
                     .query(&[("from", &args["from"]), ("to", &args["to"])]);
-                let changes: Vec<m::Change> = read(request).await?;
+                let changes: Vec<m::Change> = api.read(request).await?;
                 Ok(page(&changes, offset, "changes"))
             }
             "operation_get" => {
                 let request = args["request_id"].as_str().unwrap();
                 let mut url = api.repo(repo, "jobs")?;
                 url.path_segments_mut().expect("HTTP URL").push(request);
-                Ok(json!(read::<m::Version>(client.get(url)).await?))
+                Ok(json!(api.read::<m::Version>(client.get(url)).await?))
             }
             "change_preview" | "plan_create" => {
                 let input: m::PlanInput = serde_json::from_value(args.clone())
                     .map_err(|_| Error::input("invalid rollback arguments"))?;
                 if tool == "change_preview" {
                     let url = api.root.join("previews").expect("constant relative URL");
-                    return Ok(preview(read(client.post(url).json(&input)).await?));
+                    return Ok(preview(api.read(client.post(url).json(&input)).await?));
                 }
                 let url = api.root.join("plans").expect("constant relative URL");
-                self.plan_summary(read(client.post(url).json(&input)).await?)
+                self.plan_summary(api.read(client.post(url).json(&input)).await?)
                     .await
             }
             "plan_get" | "plan_apply" => {
                 let mut url = api.plan(id)?;
-                let plan: m::Plan = read(client.get(url.clone())).await?;
+                let plan: m::Plan = api.read(client.get(url.clone())).await?;
                 if tool == "plan_get" {
                     return self.plan_summary(plan).await;
                 }
@@ -505,9 +782,9 @@ impl Session<'_> {
                     return Err(Error::input("plan does not match the selected repository"));
                 }
                 url.path_segments_mut().expect("HTTP URL").push("apply");
-                Ok(json!(read::<m::Version>(client.post(url)).await?))
+                Ok(json!(api.read::<m::Version>(client.post(url)).await?))
             }
-            _ => Err(Error::input("unknown tool")),
+            _ => self.admin_tool(tool, args, offset).await,
         }
     }
 }

@@ -53,11 +53,93 @@ impl<T: Row> DisplayRows for T {
     }
 }
 
+fn localized(en: &'static str, ko: &'static str) -> &'static str {
+    let lang = ["PKGPOD_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    if lang.split(['_', '-', '.']).next() == Some("ko") {
+        ko
+    } else {
+        en
+    }
+}
+
+impl DisplayRows for pkgpod_model::StartupReport {
+    fn header(&self) -> String {
+        format!(
+            "{} ({})\n{}",
+            self.config,
+            self.check,
+            localized(
+                "SETTING\tSAVED\tACTIVE\tACTIVE_SOURCE\tNEXT\tNEXT_SOURCE\tAPPLIES",
+                "설정\t저장값\t현재값\t현재 출처\t예정값\t예정 출처\t적용"
+            )
+        )
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        if let Some(message) = &self.error {
+            writeln!(out, "{message}")?;
+        }
+        for row in &self.settings {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                row.name,
+                row.saved.as_deref().unwrap_or("-"),
+                row.active.as_deref().unwrap_or("-"),
+                row.active_source.as_deref().unwrap_or("-"),
+                row.next.as_deref().unwrap_or("-"),
+                row.source,
+                row.applies
+            )?;
+            if row.changed {
+                writeln!(
+                    out,
+                    "  {}",
+                    localized("changed on restart", "재시작 후 변경")
+                )?;
+            }
+            if !row.overridden.is_empty() {
+                writeln!(out, "  overridden: {}", row.overridden.join(", "))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn print_startup(
+    report: &pkgpod_model::StartupReport,
+    json: bool,
+) -> std::result::Result<(), crate::Failure> {
+    print(report, json).map_err(|e| e.report(json))
+}
+
 impl Row for Repo {
     const HEADER: &'static str = "HEAD\tKIND\tNAME";
     fn row(&self, out: &mut impl Write) -> io::Result<()> {
         let kind = if self.group { "group" } else { "repo" };
         writeln!(out, "{}\t{}\t{}", self.head, kind, self.name)
+    }
+}
+
+impl Row for pkgpod_model::JobSummary {
+    const HEADER: &'static str =
+        "SEQUENCE\tVERSION\tCREATED_UNIX\tSTATE\tREQUEST_ID\tCHANNEL\tBUNDLE\tTOOL";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.sequence,
+            self.version,
+            self.created_at,
+            self.state,
+            self.request_id.as_deref().unwrap_or("-"),
+            self.channel.as_deref().unwrap_or("-"),
+            self.bundle.as_deref().unwrap_or("-"),
+            self.tool.as_deref().unwrap_or("-")
+        )
     }
 }
 
@@ -171,5 +253,64 @@ impl DisplayRows for Plan {
 
     fn rows(&self, out: &mut impl Write) -> io::Result<()> {
         self.preview.rows(out)
+    }
+}
+
+impl DisplayRows for pkgpod_model::OperationPlan {
+    fn header(&self) -> String {
+        format!(
+            "Plan {} by {} (expires {})",
+            self.plan_id, self.requester, self.expires_at
+        )
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "{}", self.preview.summary)?;
+        writeln!(out, "Digest {}", self.preview.digest)?;
+        match &self.result {
+            Some(r) => writeln!(
+                out,
+                "Applied by {} at {}. Resulting version or generation {}",
+                r.actor, r.applied_at, r.version
+            ),
+            None => writeln!(out, "No receipt yet"),
+        }
+    }
+}
+
+impl Row for pkgpod_model::WebhookEvent {
+    const HEADER: &'static str = "SEQ\tDELIVERY_ID\tEVENT\tSTATE\tATTEMPTS\tCREATED_UNIX";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.seq, self.delivery_id, self.event, self.state, self.attempts, self.created_at
+        )
+    }
+}
+
+impl DisplayRows for pkgpod_model::WebhookDetail {
+    fn header(&self) -> String {
+        self.delivery.header()
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        self.delivery.row(out)?;
+        writeln!(
+            out,
+            "{}\nATTEMPT\tSTARTED_UNIX\tFINISHED_UNIX\tHTTP",
+            self.payload
+        )?;
+        for attempt in &self.history {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}",
+                attempt.attempt,
+                attempt.started_at,
+                attempt
+                    .finished_at
+                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                attempt.status.map_or_else(|| "-".into(), |n| n.to_string())
+            )?;
+        }
+        Ok(())
     }
 }

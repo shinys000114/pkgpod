@@ -34,11 +34,15 @@ pub(super) fn lock(root: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     root: &Path,
     volumes: &[PathBuf],
     upstreams: &[String],
+    upstream_config: Option<&Path>,
     reserve_bytes: u64,
+    bandwidth: Option<&Path>,
+    sync_schedule: Option<&Path>,
     once: bool,
 ) -> Result<Option<Report>, Box<dyn std::error::Error>> {
     let catalog = root.join("catalog.sqlite");
@@ -50,13 +54,21 @@ pub async fn run(
     let store = Store::open_reserved(&root.join("objects"), volumes, None, 0, reserve_bytes)?;
     let media = store.clone();
     let database = database.with_publication_check(move || media.check_media())?;
-    let remote = Arc::new(Remote::new(upstreams, database.clone())?);
+    let remote = Arc::new(Remote::new(
+        upstreams,
+        upstream_config,
+        super::traffic::Policy::load(bandwidth)?,
+        super::schedule::Calendar::load(sync_schedule)?,
+        database.clone(),
+    )?);
+    let monitor = remote.load.clone().monitor(database.clone(), store.clone());
     let scheduler = Scheduler::new(database, store, remote, guard);
     if once {
         return Ok(Some(scheduler.tick().await.map_err(|e| e.2)?));
     }
     tokio::select! {
         ()=scheduler.run()=>(),
+        ()=monitor=>(),
         stopped=tokio::signal::ctrl_c()=>stopped?,
     }
     Ok(None)

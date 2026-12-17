@@ -16,54 +16,7 @@ pub fn compare(a: &str, b: &str) -> Ordering {
         .then_with(|| cmp_part(ra, rb))
 }
 
-/// What dpkg finds wrong with a version (`parseversion`, with the
-/// warnings dpkg-deb refuses to build), or None. Blanks around it are
-/// refused too: the version is part of the pool file's name.
-pub fn problem(v: &str) -> Option<&'static str> {
-    if v.is_empty() {
-        return Some("empty");
-    }
-    if v.contains(char::is_whitespace) {
-        return Some("it has spaces");
-    }
-    let rest = match v.split_once(':') {
-        Some((epoch, rest)) => {
-            match epoch.parse::<i32>() {
-                Ok(n) if n >= 0 && epoch.bytes().all(|b| b.is_ascii_digit()) => {}
-                _ if epoch.is_empty() => return Some("the epoch is empty"),
-                Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => {
-                    return Some("the epoch is too big");
-                }
-                _ => return Some("the epoch is not a number"),
-            }
-            if rest.is_empty() {
-                return Some("nothing after the epoch");
-            }
-            rest
-        }
-        None => v,
-    };
-    let (upstream, revision) = rest.rsplit_once('-').unwrap_or((rest, ""));
-    if rest.ends_with('-') {
-        return Some("the revision is empty");
-    }
-    if !upstream.starts_with(|c: char| c.is_ascii_digit()) {
-        return Some("it does not start with a digit");
-    }
-    if !upstream
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || ".+~-:".contains(c))
-    {
-        return Some("it has a character other than letters, digits and . + ~ - :");
-    }
-    if !revision
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || ".+~".contains(c))
-    {
-        return Some("its revision has a character other than letters, digits and . + ~");
-    }
-    None
-}
+pub use pkgpod_model::dsc::version_problem as problem;
 
 fn split(v: &str) -> (&str, &str, &str) {
     let v = v.trim();

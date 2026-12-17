@@ -37,15 +37,22 @@ fn compare(format: &str, a: &Identity, b: &Identity) -> Ordering {
 fn destination(config: &DistributionInput, file: &Entry) -> ApiResult<String> {
     let hash = &file.sha256;
     match config.format.as_str() {
-        f if f == "files" || registry::supports(f) => Ok(file.path.clone()),
+        f if matches!(f, "files" | "oci") || registry::supports(f) => Ok(file.path.clone()),
         "deb" => {
             let (component, tail) = file
                 .path
                 .strip_prefix("pool/")
                 .and_then(|p| p.split_once('/'))
                 .ok_or_else(|| bad("Expected pool/COMPONENT/NAME.deb"))?;
-            if !tail.ends_with(".deb") || !config.components.iter().any(|c| c == component) {
-                return Err(bad("Expected a .deb in a selected APT component"));
+            if !config.components.iter().any(|c| c == component) {
+                return Err(bad("Expected a selected APT component"));
+            }
+            if !tail.ends_with(".deb") {
+                if config.architectures.iter().any(|a| a == "source") {
+                    // A .dsc references companions by their literal basenames.
+                    return Ok(file.path.clone());
+                }
+                return Err(bad("Expected a .deb or a selected source index"));
             }
             Ok(format!("pool/{component}/{hash}.deb"))
         }
@@ -111,21 +118,30 @@ pub(super) async fn resolve(
     origins: Vec<Origin>,
 ) -> ApiResult<GroupPreview> {
     let config = &input.config;
-    let by_path = config.format == "files" || registry::supports(&config.format);
+    let by_path =
+        matches!(config.format.as_str(), "files" | "oci") || registry::supports(&config.format);
     let mut objects = HashMap::new();
     let mut files = HashSet::new();
     let mut candidates = Vec::with_capacity(origins.len());
     for origin in origins {
         let file = &origin.file;
         let key = (file.sha256.clone(), file.size);
-        let id = if by_path {
+        let source = config.format == "deb" && !file.path.ends_with(".deb");
+        let id = if by_path || source {
+            if source {
+                destination(config, file)?;
+            }
             if files.insert(key) {
                 s.store.verify(&file.sha256, file.size).await?;
             }
             Arc::new(Identity {
                 name: file.path.clone(),
                 version: String::new(),
-                architecture: String::new(),
+                architecture: if source {
+                    "source".into()
+                } else {
+                    String::new()
+                },
             })
         } else {
             // Validate member placement even when another member already
@@ -243,6 +259,8 @@ mod tests {
 
     fn request(format: &str, preferred: Option<&str>) -> GroupInput {
         GroupInput {
+            live_proxy: String::new(),
+            write_target: String::new(),
             name: "group".into(),
             members: ["a", "b", "c"]
                 .map(|repo| GroupMember {
@@ -262,12 +280,16 @@ mod tests {
                 host: "example.test".into(),
                 prefix: "archive".into(),
                 version: 0,
+                apt_selections: Vec::new(),
+                additional_suites: Vec::new(),
                 suite: "stable".into(),
                 components: vec!["main".into()],
                 architectures: vec!["amd64".into()],
                 key: "archive".into(),
                 host_key: true,
                 repo_key: false,
+                apt_policy: None,
+                key_routes: None,
                 central_key: false,
             },
         }

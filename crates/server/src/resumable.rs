@@ -18,7 +18,6 @@ use serde::Deserialize;
 use std::{
     io,
     path::{Path as FsPath, PathBuf},
-    time::Duration,
 };
 use tokio::{
     fs::{self, File},
@@ -26,8 +25,7 @@ use tokio::{
     sync::Mutex,
 };
 
-const MAX_CHUNK: usize = 8 << 20;
-const IDLE: Duration = Duration::from_secs(86400);
+use crate::transfer::{CHECKPOINT as IDLE, MAX_CHUNK};
 pub(super) struct Staging {
     root: PathBuf,
     locks: [Mutex<()>; 64],
@@ -69,7 +67,7 @@ impl Staging {
 }
 async fn scope(s: &Service, repo: String) -> ApiResult<String> {
     s.query(move |db| {
-        if !db.access(&repo)?.publish {
+        if !db.can_stage_file(&repo)? {
             return Err(m::Error::Forbidden);
         }
         let me = db.me()?;
@@ -77,7 +75,7 @@ async fn scope(s: &Service, repo: String) -> ApiResult<String> {
     })
     .await
 }
-fn identifier(scope: &str, sha: &str, size: u64) -> String {
+pub(super) fn identifier(scope: &str, sha: &str, size: u64) -> String {
     crate::auth::digest(&format!("{scope}:{sha}:{size}"))
 }
 fn conflict() -> ApiError {
@@ -129,14 +127,25 @@ pub(super) async fn begin(
     input: Payload<m::UploadInput>,
 ) -> ApiResult<Json<m::UploadStatus>> {
     let m::UploadInput { sha256, size } = body(input)?;
-    if !valid(&sha256) || size > MAX_OBJECT {
-        return Err(bad("Expected a SHA-256 digest and at most 256 MiB"));
+    if size > MAX_OBJECT {
+        return Err(Error::TooLarge.into());
+    }
+    if !valid(&sha256) {
+        return Err(bad("Expected a SHA-256 digest"));
     }
     let scope = scope(&s, repo).await?;
-    let id = identifier(&scope, &sha256, size);
-    let _guard = s.staging.lock(&id).await?;
-    let dir = s.staging.root.join(&id);
-    if let Some(status) = load(&dir, &scope, &id).await? {
+    start(&s.staging, &scope, sha256, size).await
+}
+pub(super) async fn start(
+    staging: &Staging,
+    scope: &str,
+    sha256: String,
+    size: u64,
+) -> ApiResult<Json<m::UploadStatus>> {
+    let id = identifier(scope, &sha256, size);
+    let _guard = staging.lock(&id).await?;
+    let dir = staging.root.join(&id);
+    if let Some(status) = load(&dir, scope, &id).await? {
         return Ok(Json(status));
     }
     fs::create_dir_all(&dir).await.map_err(internal)?;
@@ -154,7 +163,7 @@ pub(super) async fn begin(
     };
     save(&dir, &status).await.map_err(internal)?;
     #[cfg(unix)]
-    File::open(&s.staging.root)
+    File::open(&staging.root)
         .await
         .map_err(internal)?
         .sync_all()
@@ -175,6 +184,18 @@ pub(super) async fn append(
     headers: HeaderMap,
     input: Body,
 ) -> ApiResult<Json<m::UploadStatus>> {
+    let scope = scope(&s, repo).await?;
+    append_to(&s.staging, &s.store, &scope, id, query, headers, input).await
+}
+pub(super) async fn append_to(
+    staging: &Staging,
+    store: &super::Store,
+    scope: &str,
+    id: String,
+    query: Params<Offset>,
+    headers: HeaderMap,
+    input: Body,
+) -> ApiResult<Json<m::UploadStatus>> {
     let offset = params(query)?.offset;
     if headers
         .get(header::CONTENT_TYPE)
@@ -187,27 +208,18 @@ pub(super) async fn append(
             "Expected application/octet-stream".into(),
         ));
     }
-    let scope = scope(&s, repo).await?;
-    let _guard = s.staging.lock(&id).await?;
-    let dir = s.staging.root.join(&id);
-    let mut state = load(&dir, &scope, &id).await?.ok_or(m::Error::NotFound)?;
+
+    let _guard = staging.lock(&id).await?;
+    let dir = staging.root.join(&id);
+    let mut state = load(&dir, scope, &id).await?.ok_or(m::Error::NotFound)?;
     if state.offset != offset {
         return Err(conflict());
     }
-    let bytes = axum::body::to_bytes(input, MAX_CHUNK).await.map_err(|e| {
-        use std::error::Error as _;
-        if e.source()
-            .is_some_and(|e| e.is::<http_body_util::LengthLimitError>())
-        {
-            ApiError::from(Error::TooLarge)
-        } else {
-            bad("Upload stream was interrupted")
-        }
-    })?;
+    let bytes = crate::transfer::bounded(input, MAX_CHUNK).await?;
     if bytes.is_empty() || offset + bytes.len() as u64 > state.size {
         return Err(bad("Chunk does not fit remaining upload"));
     }
-    let store = s.store.clone();
+    let store = store.clone();
     let needed = bytes.len() as u64;
     let _reservation = tokio::task::spawn_blocking(move || store.reserve_staging(needed))
         .await
@@ -241,14 +253,29 @@ pub(super) async fn finish(
 ) -> ApiResult<Json<Blob>> {
     body(input)?;
     let scope = scope(&s, repo.clone()).await?;
-    let _guard = s.staging.lock(&id).await?;
-    let dir = s.staging.root.join(&id);
-    let state = load(&dir, &scope, &id).await?.ok_or(m::Error::NotFound)?;
+    finish_for(&s.staging, &s.store, &scope, id, async |blob| {
+        let hash = blob.sha256.clone();
+        s.query(move |db| db.stage(&repo, &hash, blob.size)).await?;
+        Ok(Json(blob))
+    })
+    .await
+}
+
+pub(super) async fn finish_for<T>(
+    staging: &Staging,
+    store: &super::Store,
+    scope: &str,
+    id: String,
+    record: impl AsyncFnOnce(Blob) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let _guard = staging.lock(&id).await?;
+    let dir = staging.root.join(&id);
+    let state = load(&dir, scope, &id).await?.ok_or(m::Error::NotFound)?;
     if state.offset != state.size {
         return Err(conflict());
     }
     let file = File::open(dir.join("body")).await.map_err(internal)?;
-    let blob = match s.store.put_verified(file, state.size, &state.sha256).await {
+    let blob = match store.put_verified(file, state.size, &state.sha256).await {
         Ok(blob) => blob,
         Err(Error::Corrupt) => {
             fs::remove_dir_all(dir).await.map_err(internal)?;
@@ -256,10 +283,9 @@ pub(super) async fn finish(
         }
         Err(e) => return Err(e.into()),
     };
-    let hash = blob.sha256.clone();
-    s.query(move |db| db.stage(&repo, &hash, blob.size)).await?;
+    let result = record(blob).await?;
     if let Err(e) = fs::remove_dir_all(dir).await {
         eprintln!("Removing finished upload: {e}")
     }
-    Ok(Json(blob))
+    Ok(result)
 }

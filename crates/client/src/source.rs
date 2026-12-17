@@ -35,13 +35,29 @@ pub struct Create {
     /// Mirror fetches files immediately. Proxy loads file bodies on demand.
     #[arg(long, value_parser = ["mirror", "proxy"])]
     mode: String,
-    /// Server-allowed upstream HTTP(S) base ending with a slash.
+    /// Server-allowed upstream HTTP(S) or rsync base ending with a slash.
     #[arg(long)]
     url: String,
     /// Seconds between syncs. Use 0 for manual sync or 60–604800 for scheduled syncs.
     #[arg(long, default_value_t = 0)]
     interval: u64,
-    /// Upstream OpenPGP public key file for deb or rpm. --key sets its label.
+    /// OCI image relative to the allowed registry API base. Repeat for more tags or digests.
+    #[arg(
+        long = "image",
+        value_name = "IMAGE:TAG|IMAGE@sha256:DIGEST",
+        conflicts_with = "pull_through"
+    )]
+    images: Vec<String>,
+    /// Allow first pulls of any image under the approved OCI proxy namespace.
+    #[arg(long)]
+    pull_through: bool,
+    /// Override both defaults for a selected upstream APT suite. Repeat per suite.
+    #[arg(long, value_name = "SUITE:COMPONENTS:ARCHES")]
+    apt_selection: Vec<pkgpod_model::AptSelection>,
+    /// Files mirrors may read HTTP directories. Proxies may fetch paths on demand.
+    #[arg(long, value_parser = ["directory", "on-demand"])]
+    files_mode: Option<String>,
+    /// Upstream OpenPGP public key for deb, rpm or signed Arch indexes. Use --key for deb and rpm.
     #[arg(long, value_name = "FILE", required_if_eq_any([("format","deb"), ("format","rpm")]))]
     key_armor: Option<PathBuf>,
     /// Acknowledge that this source will be downloadable without login.
@@ -61,7 +77,7 @@ impl Create {
             return Err(Error::input("expected --interval 0 or 60–604800 seconds"));
         }
         let url = Url::parse(&self.url).map_err(|_| Error::input("expected an upstream URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
+        if !matches!(url.scheme(), "http" | "https" | "rsync")
             || url.host().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -70,16 +86,55 @@ impl Create {
             || !self.url.ends_with('/')
         {
             return Err(Error::input(
-                "expected an HTTP(S) base ending in / without credentials, query or fragment",
+                "expected an HTTP(S) or rsync base ending in / without credentials, query or fragment",
             ));
         }
-        let config = self.destination.into_input(0)?;
-        if config.format == "apk" && self.mode != "mirror" {
-            return Err(Error::input("APK sources require --mode mirror"));
+        let mut config = self.destination.into_input(0)?;
+        if url.scheme() == "rsync"
+            && (self.mode != "mirror" || !matches!(config.format.as_str(), "files" | "deb"))
+        {
+            return Err(Error::input("rsync requires an APT or Files mirror"));
+        }
+        config.apt_selections = self.apt_selection;
+        config
+            .validate_suites()
+            .map_err(|e| Error::input(e.to_string()))?;
+        if config.format == "conan" && config.prefix.is_empty() {
+            return Err(Error::input("Conan 2 sources require a separate --prefix"));
+        }
+        if pkgpod_model::registry_proxy(&config.format)
+            && (self.mode != "proxy" || self.key_armor.is_some())
+        {
+            return Err(Error::input(
+                "Language sources require --mode proxy without --key-armor",
+            ));
+        }
+        if self.pull_through
+            && (config.format != "oci" || self.mode != "proxy" || self.interval != 0)
+        {
+            return Err(Error::input(
+                "--pull-through requires an OCI proxy with interval 0",
+            ));
+        }
+        if config.format == "oci"
+            && !self.pull_through
+            && (self.images.is_empty() || self.images.iter().any(|i| i == "*"))
+        {
+            return Err(Error::input("Choose --image or opt in with --pull-through"));
+        }
+        if config.format != "oci" && !self.images.is_empty() {
+            return Err(Error::input("--image requires --format oci"));
         }
         let key_armor = match self.key_armor {
-            Some(_) if matches!(config.format.as_str(), "files" | "apk") => {
-                return Err(Error::input("Files and APK sources do not use --key-armor"));
+            Some(_)
+                if matches!(
+                    config.format.as_str(),
+                    "files" | "apk" | "oci" | "helm" | "cran" | "ipk" | "conda"
+                ) =>
+            {
+                return Err(Error::input(
+                    "Files, OCI, APK, Helm, CRAN, IPK and Conda sources do not use --key-armor",
+                ));
             }
             Some(path) => {
                 let key = tokio::fs::read_to_string(&path).await?;
@@ -97,14 +152,30 @@ impl Create {
             }
             None => String::new(),
         };
-        Ok(SourceInput {
+        let input = SourceInput {
+            files_mode: self.files_mode.unwrap_or_else(|| {
+                if url.scheme() == "rsync" && config.format == "files" {
+                    "directory".into()
+                } else {
+                    String::new()
+                }
+            }),
+            images: if self.pull_through {
+                vec!["*".into()]
+            } else {
+                self.images
+            },
             name: self.name,
             mode: self.mode,
             url: self.url,
             key_armor,
             interval: self.interval,
             config,
-        })
+        };
+        input
+            .validate_files_mode()
+            .map_err(|e| Error::input(e.to_string()))?;
+        Ok(input)
     }
 }
 

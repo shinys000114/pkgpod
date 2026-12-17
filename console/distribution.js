@@ -4,42 +4,42 @@
 // Public distributions point to an immutable version, independently of the
 // working repository. The server produces the final installation instructions.
 const distributionRoute = repo => route(repo,'/distribution');
-// Groups accept the hosted formats. Upstreams offer the common list plus APK mirrors.
+// Groups accept the hosted formats. Upstreams add supported feeds with their available sync modes.
 const sharedFormats = {files:'Files',deb:'APT',rpm:'RPM'};
 const registries = {
-  '운영체제 패키지': {
-    apk:['Alpine APK','Alpine v2 .apk 파일로 아키텍처별 APKINDEX를 만듭니다.'],
-    arch:['Arch Linux','패키지 이름마다 .pkg.tar.zst, .pkg.tar.xz, .pkg.tar.gz 또는 .pkg.tar 한 개를 올리세요. 같은 파일명의 .sig도 함께 올릴 수 있습니다.'],
-    ipk:['OpenWrt IPK','control.tar.gz가 들어 있는 .ipk 파일로 opkg용 Packages 목록을 만듭니다.']
+  [tr("OS packages")]: {
+    apk:['Alpine APK',tr("Build APKINDEX per architecture from Alpine v2 .apk files.")],
+    arch:['Arch Linux',tr("Upload one .pkg.tar.zst, .pkg.tar.xz, .pkg.tar.gz or .pkg.tar per package. Add a matching .sig if available.")],
+    ipk:['OpenWrt IPK',tr("Build an opkg Packages list from .ipk files containing control.tar.gz.")]
   },
-  '언어 패키지': {
-    pypi:['PyPI','원본 파일명을 유지한 .whl 또는 .tar.gz로 simple/ 색인을 만듭니다.'],
-    npm:['npm','npm pack으로 만든 .tgz를 올리세요. package/package.json에서 이름과 버전을 읽습니다.'],
-    cargo:['Cargo','cargo package로 만든 .crate 파일에서 Cargo.toml을 읽어 sparse 색인을 만듭니다.'],
-    maven:['Maven','Maven 2 경로를 유지하세요. 예시 com/example/app/1.0/app-1.0.jar 및 app-1.0.pom'],
-    go:['Go 모듈','모듈 경로@버전/ 디렉터리와 go.mod가 포함된 Go 모듈 .zip을 올리세요.'],
-    gems:['RubyGems','gem build로 만든 .gem 파일에서 metadata.gz를 읽습니다.'],
-    nuget:['NuGet','루트에 .nuspec 파일이 있는 .nupkg로 NuGet v3 index.json을 만듭니다.'],
-    composer:['Composer','composer.json에 name과 version을 지정한 .zip을 올리세요.'],
-    pub:['Dart pub','루트에 이름과 버전이 적힌 pubspec.yaml이 있는 .tar.gz를 올리세요.'],
-    cran:['CRAN','R CMD build로 만든 .tar.gz를 올리세요. 최신 버전은 src/contrib/에, 이전 버전은 Archive/에 배포합니다.'],
-    conda:['Conda','info/index.json을 포함한 .conda 또는 .tar.bz2로 플랫폼별 repodata.json을 만듭니다.'],
-    conan:['Conan 2','레시피 경로는 name/version/user/channel/rrev/입니다. 바이너리는 그 아래 packages/pid/prev/에 두고, 비어 있는 user와 channel은 _로 표시하세요.'],
-    swift:['Swift','Package.swift를 포함한 소스 압축 파일을 scope/name/version.zip 경로에 올리세요.']
+  [tr("Language packages")]: {
+    pypi:['PyPI',tr("Build a simple/ index from original .whl or .tar.gz filenames. Include pkgpod-yanks.json at the root to yank files or versions.")],
+    npm:['npm',tr("Upload .tgz files from npm pack. Names and versions come from package/package.json.")],
+    cargo:['Cargo',tr("Build a sparse index from Cargo.toml in each .crate produced by cargo package.")],
+    maven:['Maven',tr("Keep the Maven 2 layout, e.g. com/example/app/1.0/app-1.0.jar and app-1.0.pom.")],
+    go:[tr("Go modules"),tr("Upload a Go module .zip with a module-path@version/ directory and go.mod.")],
+    gems:['RubyGems',tr("Read metadata.gz from .gem files produced by gem build.")],
+    nuget:['NuGet',tr("Build a NuGet v3 index.json from .nupkg files with a .nuspec at the root.")],
+    composer:['Composer',tr("Upload a .zip with name and version in composer.json.")],
+    pub:['Dart pub',tr("Upload a .tar.gz with name and version in pubspec.yaml at the root. Record retractions in pkgpod-yanks.json at the repository root.")],
+    cran:['CRAN',tr("Upload .tar.gz files from R CMD build. Latest versions go to src/contrib/ and earlier versions to Archive/.")],
+    conda:['Conda',tr("Build platform repodata.json from .conda or .tar.bz2 files containing info/index.json.")],
+    conan:['Conan 2',tr("Place recipes in name/version/user/channel/rrev/ and binaries in packages/pid/prev/ below it. Use _ for empty user and channel.")],
+    swift:['Swift',tr("Upload a source archive containing Package.swift to scope/name/version.zip.")]
   },
-  '인프라 패키지': {
-    helm:['Helm','helm package로 만든 .tgz를 올리세요. 같은 이름의 .tgz.prov도 함께 올릴 수 있습니다.'],
-    terraform:['Terraform','모듈 경로는 modules/NS/NAME/SYSTEM/VERSION.tar.gz입니다. 공급자는 providers/NS/TYPE/VERSION/terraform-provider-TYPE_VERSION_OS_ARCH.zip 경로에 올리고 서명 키를 지정하세요.'],
-    galaxy:['Ansible Galaxy','ansible-galaxy collection build로 만든 .tar.gz에서 MANIFEST.json을 읽습니다.']
+  [tr("Infrastructure packages")]: {
+    helm:['Helm',tr("Upload the .tgz from helm package and optionally its .tgz.prov.")],
+    terraform:['Terraform',tr("Use modules/NS/NAME/SYSTEM/VERSION.tar.gz for modules. Put providers at providers/NS/TYPE/VERSION/terraform-provider-TYPE_VERSION_OS_ARCH.zip and select a signing key.")],
+    galaxy:['Ansible Galaxy',tr("Read MANIFEST.json from the .tar.gz produced by ansible-galaxy collection build.")]
   }
 };
 const registryInfo = Object.assign({},...Object.values(registries));
-const formats = {...sharedFormats,...Object.fromEntries(Object.entries(registryInfo).map(([id,[label]]) => [id,label]))};
-const publicBase = c => location.protocol+'//'+c.host+'/'+(c.prefix ? c.prefix+'/' : '');
+const formats = {oci:"OCI",...sharedFormats,...Object.fromEntries(Object.entries(registryInfo).map(([id,[label]]) => [id,label]))};
+const publicBase = c => c.format === 'oci' ? c.host+'/'+c.prefix+'/' : location.protocol+'//'+c.host+'/'+(c.prefix ? c.prefix+'/' : '');
 const needsKey = format => format === 'deb' || format === 'rpm';
 
 function formatPicker(includeRegistries) {
-  const picker = select('배포 형식',Object.entries(sharedFormats));
+  const picker = select(tr("Distribution format"),Object.entries(sharedFormats));
   if (includeRegistries) {
     for (const [label,items] of Object.entries(registries)) {
       picker.append(el('optgroup',{label},Object.keys(items).map(id => option(id,formats[id]))));
@@ -48,16 +48,16 @@ function formatPicker(includeRegistries) {
   return picker;
 }
 const publicObject = (config,path) => publicBase(config)+path.split('/').map(encodeURIComponent).join('/');
-const fingerprint = value => div('row',div('flex',small('전체 지문'),mono(value)),copy('지문 복사',value));
+const fingerprint = value => div('row',div('flex',small(tr("Full fingerprint")),mono(value)),copy(tr("Copy fingerprint"),value));
 
 function createKey(onCreated) {
   const id = el('input',{required:true,placeholder:'archive',maxlength:64,autofocus:true});
   const uid = el('input',{required:true,placeholder:'Example Archive <apt@example.test>'});
   const progress = el('div',{role:'status',class:'muted'});
-  editor('서명 키 만들기',[field('키 ID',id),field('OpenPGP 사용자 ID',uid),progress,
-    small('서버에서 새 키를 생성합니다. 공개키를 제공할 주소는 저장소별로 선택하세요.')],
-    '키 생성',async () => {
-      progress.textContent = '서명 키를 생성하고 있습니다. 잠시 기다려 주세요.';
+  editor(tr("Create signing key"),[field(tr("Key ID"),id),field(tr("OpenPGP user ID"),uid),progress,
+    small(tr("Generate a key on this server. Choose public key URLs per repository."))],
+    tr("Generate key"),async () => {
+      progress.textContent = tr("Generating signing key. Please wait.");
       try { return await api('/keys',{id:id.value.trim(),uid:uid.value.trim()}); }
       finally { progress.textContent = ''; }
     },onCreated);
@@ -66,66 +66,405 @@ function createKey(onCreated) {
 async function keysView() {
   const [keys,releases] = await Promise.all([api('/keys'),api('/distributions')]);
   const cards = keys.map(key => {
-    const usages = releases.filter(item => item.config.key === key.id);
-    return div('card',div('row spread wrap',who(key.id),badge('저장소 '+usages.length+'개')),
+    const usages = releases.filter(item => item.config.key === key.id || item.config.key_routes?.extra_key === key.id);
+    return div('card',div('row spread wrap',who(key.id),badge(tr("Repository ")+usages.length+localized("","개"))),
       div('',key.uid),fingerprint(key.fingerprint),
       usages.length ? div('row wrap',usages.map(item => link(item.repo,distributionRoute(item.repo)))) :
-        small('아직 공개 배포에 사용하지 않았습니다.'));
+        small(tr("Unused in public distributions.")));
   });
-  return [title('서명 키',btn('서명 키 만들기',() => createKey(),'primary','plus'),
-    'APT, RPM, Terraform 공급자 배포에 같은 키를 연결할 수 있습니다.'),
-    keys.length ? div('stack',cards) : empty('box','아직 서명 키가 없습니다','서명 키를 만든 뒤 저장소의 공개 배포에서 선택하세요.')];
+  return [title(tr("Signing keys"),btn(tr("Create signing key"),() => createKey(),'primary','plus'),
+    tr("Share a key across APT, RPM and Terraform provider distributions.")),
+    div('box stack',el('h3',{},tr("Register existing key")),
+      small(tr("To preserve a fingerprint, register the key under a new ID on the server host. The console does not upload keys.")),
+      mono('pkgpod import-signing-key --help'),
+      small(tr("To rotate keys, select an additional key and a deadline in the public distribution settings."))),
+    keys.length ? div('stack',cards) : empty('box',tr("No signing keys yet"),tr("Create a key and select it in the public distribution settings."))];
 }
 
 function distributionsView(releases) {
   const cards = releases.map(({repo,config,created_at}) => div('row spread wrap account-row',
     div('flex',div('row wrap',link(repo,distributionRoute(repo)),badge(formats[config.format]),mono('v'+config.version)),
-      mono(publicBase(config)),small(when(created_at))),
-    link('설치 안내',distributionRoute(repo),'btn')));
-  return [title('공개 배포',link('저장소 보기','#/','btn'),'아래 주소는 로그인이 필요 없습니다.'),
-    cards.length ? div('panel',cards) : empty('box','공개 배포가 없습니다','저장소에서 배포할 버전과 공개 주소를 지정하세요.')];
+      mono(publicBase(config)),(config.additional_suites?.length > 0 || config.apt_selections?.length > 0) && aptSummary(config),small(when(created_at))),
+    link(tr("Installation"),distributionRoute(repo),'btn')));
+  return [title(tr("Public distribution"),link(tr("View repositories"),'#/','btn'),tr("These URLs require no sign-in.")),
+    cards.length ? div('panel',cards) : empty('box',tr("No public distributions"),tr("Choose a version and a public URL in a repository."))];
 }
 
 function addressRow(label,url) {
-  return div('row',div('flex',small(label),mono(url)),copy(label+' 복사',url));
+  return div('row',div('flex',small(label),mono(url)),copy(label+tr(" Copy"),url));
 }
+const keyScopes = [['host',tr("Host-wide"),'_key.asc'],['repo',tr("Per repository"),'key.asc'],['central',tr("Central distribution"),'key.asc']];
 function keyAddresses(config) {
   const host = location.protocol+'//'+config.host;
-  return [
-    config.host_key && ['호스트 공용',host+'/_key.asc'],
-    config.repo_key && ['저장소별',publicBase(config)+'key.asc'],
-    config.central_key && ['중앙 배포',host+'/keys/'+config.key+'/key.asc']
-  ].filter(Boolean);
+  const central = location.protocol+'//'+(config.key_routes?.central_host || config.host);
+  const bases = {host:host+'/',repo:publicBase(config),central:central+'/keys/'+config.key+'/'};
+  const routes = config.key_routes || {};
+  const rank = ([scope]) => scope === routes.preferred ? 0 : 1;
+  return keyScopes.filter(([scope]) => config[scope+'_key']).sort((a,b) => rank(a)-rank(b))
+    .flatMap(([scope,label,fallback]) => [routes[scope+'_name'] || fallback,...(routes[scope+'_aliases'] || [])]
+      .map((name,i) => [label+(i ? tr(" Aliases") : ''),bases[scope]+name]));
 }
-async function distributionGuide({distribution,key_url,commands},head,groupFiles,source=false) {
+
+function pinnedAddresses(config) {
+  if (!config.central_key || config.format !== 'deb') return [];
+  const root = location.protocol+'//'+(config.key_routes?.central_host || config.host);
+  return (config.key_routes?.pinned_keys || []).map(fp =>
+    addressRow(tr("Historical verification"),root+'/keys/by-fingerprint/'+fp+'.asc'));
+}
+
+function keyOptions(config,keys,upstream) {
+  const saved = config?.key_routes || {};
+  const centralHost = el('input',{value:saved.central_host || '',placeholder:'keys.example.test'});
+  const pins = el('input',{value:(saved.pinned_keys || []).join(', ')});
+  const pinField = field(tr("Public signing fingerprints, comma-separated"),pins);
+  const central = div('stack',field(tr("Central key host and port"),centralHost),
+    small(tr("Enter another host pointing here. Leave blank to use the distribution host.")),pinField);
+  const preferred = select(tr("Preferred URL"),[['auto',tr("Automatic")],['host',tr("Host")],['repo',tr("Repository")],['central',tr("Central")]]);
+  preferred.value = saved.preferred || 'auto';
+  const manual = el('input',{value:saved.manual || '',placeholder:tr("Ask the administrator for the keyring.")});
+  const extra = select(tr("Additional key during rotation"),[['none',tr("Disabled")],...keys.map(k => ['id-'+k.id,k.id])]);
+  extra.value = saved.extra_key ? 'id-'+saved.extra_key : 'none';
+  const until = el('input',{type:'date',value:saved.transition_until || ''});
+  const rotation = div('stack',div('dist-fields',field(tr("Additional key during rotation"),extra),field(tr("Keyring update deadline"),until)),
+    small(tr("Publish both keys. Remove the additional key after the deadline and republish.")));
+  const scopes = keyScopes.map(([scope,,fallback]) => {
+    const name = el('input',{value:saved[scope+'_name'] || '',placeholder:fallback});
+    const aliases = el('input',{value:(saved[scope+'_aliases'] || []).join(', '),placeholder:'legacy.asc'});
+    const title = {host:tr("Shared"),repo:tr("Dedicated"),central:tr("Central")}[scope];
+    const row = div('dist-fields',field(title+tr(" Filename"),name),field(title+tr(" Aliases"),aliases));
+    return {scope,name,aliases,row};
+  });
+  const view = el('details',{},el('summary',{},tr("Filenames, aliases and preferred URL")),
+    div('stack',small(tr("Use an .asc filename and up to eight comma-separated aliases.")),
+      scopes.map(s => s.row),central,field(tr("Preferred URL"),preferred),field(tr("Manual setup"),manual),rotation));
+  function read(data) {
+    const routes = {};
+    central.hidden = !data.central_key;
+    pinField.hidden = data.format !== 'deb';
+    if (centralHost.value.trim()) routes.central_host = centralHost.value.trim().toLowerCase();
+    if (!pinField.hidden && pins.value.trim()) routes.pinned_keys = pins.value.toUpperCase().split(/[,\s]+/).filter(Boolean);
+    rotation.hidden = Boolean(upstream) || data.format !== 'deb';
+    for (const {scope,name,aliases,row} of scopes) {
+      row.hidden = !data[scope+'_key'];
+      if (name.value.trim()) routes[scope+'_name'] = name.value.trim();
+      if (aliases.value.trim()) routes[scope+'_aliases'] = aliases.value.trim().split(/[,\s]+/).filter(Boolean);
+    }
+    if (preferred.value !== 'auto') routes.preferred = preferred.value;
+    if (manual.value.trim()) routes.manual = manual.value.trim();
+    if (!rotation.hidden && extra.value !== 'none') {
+      routes.extra_key = extra.value.slice(3);
+      routes.transition_until = until.value;
+    }
+    if (data.key && Object.keys(routes).length) data.key_routes = routes;
+    return data;
+  }
+  return {view,read,add:key => extra.append(option('id-'+key.id,key.id))};
+}
+
+function rotationDetails(config,extra) {
+  return extra && div('stack',badge(tr("Key rotation")),small(tr("Update local keyring by ")+config.key_routes.transition_until+
+    tr(". Repeat the download and installation steps on existing clients and check both fingerprints.")),fingerprint(extra));
+}
+function manualInstructions(config) {
+  return config.key_routes?.manual || tr("No public key URL enabled. Register the key separately.");
+}
+async function signingHistory(repo,suite) {
+  const suffix = suite ? query({suite}) : '';
+  const rows = await api(endpoint(repo)+'/distribution/history'+suffix);
+  if (!rows.length) return null;
+  return el('details',{},el('summary',{},tr("APT signing history · ")+rows.length+localized("","건")),
+    small(tr("Use this to verify historical releases. For new installations use the current keyring. Compare fingerprints and InRelease hashes with an independent record.")),
+    rows.map(row => {
+      const file = (suite ? suite+'-' : '')+row.generation+'.json';
+      const cmd = 'pkgpod verify-apt-proof --input '+file+' --fingerprint '+row.fingerprint+' --sha256 '+row.sha256;
+      return div('box stack',div('row wrap',badge(row.active ? tr("Current distribution") : tr("Previous distribution")),
+        small('v'+row.version+' · '+when(row.created_at))),mono(row.generation),fingerprint(row.fingerprint),
+        small('InRelease SHA-256'),mono(row.sha256),
+        row.available ? div('stack',el('a',{class:'btn',download:file,href:'/api/v1'+endpoint(repo)+'/distribution/proof/'+encodeURIComponent(row.generation)+suffix},
+          tr("Download verification files")),div('row',mono(cmd),copy(tr("Copy verification commands"),cmd))) :
+          small(tr("Individual signer certificates were not retained.")));
+    }));
+}
+
+const aptPolicies = {
+  automatic:tr(" Normal (500)"),manual:tr("Low priority (1)"),upgrades:tr("Allow installed packages to update (100)")
+};
+
+const aptSuites = config => [config.suite,...(config.additional_suites || [])];
+
+function aptSummary(config) {
+  const suites = aptSuites(config);
+  const describe = item => tr("Components ")+item.components.join(', ')+tr(" · Architectures ")+item.architectures.join(', ');
+  const overrides = config.apt_selections || [];
+  const defaults = suites.filter(name => !overrides.some(item => item.suite === name));
+  const rows = overrides.map(item => small(item.suite+' · '+describe(item)));
+  return div('apt-summary',
+    defaults.length > 0 && small(tr("Suite ")+defaults.join(', ')+' · '+describe(config)),
+    rows.length > 4 ? el('details',{},el('summary',{},tr(" Customize ")+rows.length+localized("","개")),rows) : rows);
+}
+
+// Keep the selected commands, copy target and proof on the same suite.
+// A slower response for an earlier selection writes only to its detached node.
+function aptInstructions({distribution,commands,apt_commands,apt_deb822},preview=false) {
+  const {repo,config} = distribution;
+  const suites = aptSuites(config);
+  const picker = select(tr("Suite to install"),suites.map(name => [name,name]));
+  const style = select(tr("APT configuration"),[['list',tr("One line (.list)")],['deb822','deb822 (.sources)']]);
+  const detail = div('stack');
+  function show() {
+    const suite = picker.value;
+    const lines = style.value === 'deb822' ? apt_deb822?.[suite] :
+      suite === config.suite ? commands : apt_commands?.[suite];
+    const snippet = Array.isArray(lines) && lines.join('\n');
+    detail.replaceChildren();
+    if (config.apt_selections?.length) {
+      const selected = config.apt_selections.find(item => item.suite === suite) || config;
+      detail.append(small(tr("Target architecture · ")+selected.architectures.join(', ')));
+    }
+    if (snippet) {
+      detail.append(div('row spread wrap',mono(suite),copy(tr("Copy command"),snippet)),
+        el('pre',{class:'box mono instructions'},snippet));
+    } else if (commands.length) {
+      detail.append(small(tr("No installation command for this suite.")));
+    }
+    if (preview) return;
+    const history = div('stack',small(tr("Checking signing history.")));
+    detail.append(history);
+    signingHistory(repo,suite).then(rows => {
+      if (rows) history.replaceChildren(rows);
+      else history.remove();
+    }).catch(err => history.replaceChildren(div('error',explain(err)),btn(tr("Reload signing history"),show)));
+  }
+  picker.onchange = show;
+  style.onchange = show;
+  show();
+  return div('stack',!preview && el('h3',{},tr("Installation")),div('row wrap',
+    suites.length > 1 && field(tr("Suite to install"),picker),
+    apt_deb822 && field(tr("APT configuration"),style)),
+    apt_deb822 && small(tr("Use either .list or .sources for a repository. Avoid duplicate entries.")),detail);
+}
+
+const splitValues = input => input.value.trim().split(/[,\s]+/).filter(Boolean);
+const aptLabel = /^[a-zA-Z0-9][a-zA-Z0-9+._-]{0,127}$/;
+
+// Keep overrides attached to the corresponding suite input through renames and deletions.
+function aptOverride(suite,defaults) {
+  const use = el('input',{type:'checkbox'});
+  const components = el('input',{required:true,placeholder:'main, universe'});
+  const architectures = el('input',{required:true,placeholder:'amd64, arm64'});
+  const fields = div('dist-fields',field(tr("Components"),components),field(tr("Architectures"),architectures));
+  use.oninput = () => {
+    if (use.checked) {
+      components.value ||= defaults.components.value;
+      architectures.value ||= defaults.arch.value;
+    }
+  };
+  function update(label,apt) {
+    use.setAttribute('aria-label',label+tr(" Customize"));
+    components.setAttribute('aria-label',label+tr(" Components"));
+    architectures.setAttribute('aria-label',label+tr(" Architectures"));
+    fields.hidden = components.disabled = architectures.disabled = !apt || !use.checked;
+  }
+  function selection() {
+    return use.checked ? [{suite:suite.value.trim(),components:splitValues(components),
+      architectures:splitValues(architectures)}] : [];
+  }
+  function reset() {
+    use.checked = false;
+    components.value = architectures.value = '';
+  }
+  return {view:div('stack',check(tr(" Custom settings"),use),fields),update,selection,reset};
+}
+
+function aptSuiteEditor(config,defaults) {
+  const limit = defaults ? 128 : 16;
+  const primary = defaults && aptOverride(defaults.suite,defaults);
+  const bulk = el('textarea',{rows:2,placeholder:'jammy, noble, noble-updates'});
+  const feedback = alertBox();
+  const batch = el('details',{},el('summary',{},tr("Add multiple suites")),
+    field(tr("Additional suites"),bulk),small(tr("Separate with commas, spaces or line breaks.")),feedback,
+    btn(tr("Add list"),() => {
+      const names = splitValues(bulk);
+      const all = [defaults.suite.value.trim(),...extra.map(row => row.input.value.trim()),...names];
+      if (!names.length || names.some(name => !aptLabel.test(name)) ||
+          all.length > limit || new Set(all).size !== all.length) {
+        feedback.textContent = tr("Check names and duplicates. Maximum including the default suite ")+limit+localized(".","개입니다.");
+        bulk.focus();
+        return;
+      }
+      const start = extra.length;
+      names.forEach(append);
+      bulk.value = feedback.textContent = '';
+      batch.open = false;
+      changed();
+      extra[start].input.focus();
+    }));
+  const extra = [];
+  const rows = div('dist-fields');
+  const examples = div('box');
+  const add = btn(tr("Add suite"),() => {
+    append('');
+    changed();
+    extra.at(-1).input.focus();
+  },'','plus');
+  const view = div('stack',defaults && small(tr("First suite is the default. Up to 128 suites share one key. Customize components and architectures per suite.")),
+    primary?.view,rows,div('row wrap',add,
+      !defaults && small(tr("First suite is the default. Up to 16 suites share components, architectures and signing key."))),
+    defaults && batch,examples);
+  function changed() {
+    view.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  function append(name) {
+    const input = el('input',{value:name,required:true,maxlength:128,placeholder:'testing'});
+    const label = field('',input);
+    const remove = btn(tr("Delete"),() => {
+      const i = extra.indexOf(item);
+      extra.splice(i,1);
+      row.remove();
+      changed();
+      (extra[i]?.input || extra.at(-1)?.input || add).focus();
+    });
+    const override = defaults && aptOverride(input,defaults);
+    const row = div('stack apt-option',div('row apt-suite',div('flex',label),remove),override?.view);
+    const item = {input,label,remove,override};
+    extra.push(item);
+    rows.append(row);
+  }
+  function reset(values=[]) {
+    primary?.reset();
+    bulk.value = feedback.textContent = '';
+    batch.open = false;
+    rows.replaceChildren();
+    extra.length = 0;
+    values.forEach(append);
+  }
+  function update(data) {
+    rows.hidden = !extra.length;
+    add.disabled = extra.length >= limit-1;
+    primary?.update(tr("Default suite"),data.format === 'deb');
+    extra.forEach(({input,label,remove,override},i) => {
+      input.disabled = data.format !== 'deb';
+      const text = tr("Additional suites ")+(i+1);
+      label.querySelector('.label').textContent = text;
+      remove.setAttribute('aria-label',text+tr(" Remove"));
+      override?.update(text,data.format === 'deb');
+    });
+    examples.hidden = Boolean(defaults) || !data.additional_suites?.length;
+    if (!examples.hidden) {
+      const component = data.components[0] || 'main';
+      examples.replaceChildren(small(tr("Upload all packages under suite folders, including the default. Example paths use the first component.")),
+        ...aptSuites(data).map(name => div('mono','pool/'+component+'/'+(name || tr("Suite"))+'/NAME.deb')));
+    }
+  }
+  function selections() {
+    return primary ? [...primary.selection(),...extra.flatMap(row => row.override.selection())] : [];
+  }
+  function validate(first) {
+    if (bulk.value.trim()) {
+      batch.open = true;
+      bulk.focus();
+      throw new Error(tr("Add the list or clear the input."));
+    }
+    const names = new Set();
+    for (const input of [first,...extra.map(row => row.input)]) {
+      const name = input.value.trim();
+      if (!aptLabel.test(name)) {
+        input.focus();
+        throw new Error(tr("Start with a letter or digit. Use up to 128 ASCII letters, digits or + . _ - characters."));
+      }
+      if (names.has(name)) {
+        input.focus();
+        throw new Error(tr("Duplicate suite name. ")+name);
+      }
+      names.add(name);
+    }
+    for (const selection of selections()) {
+      for (const values of [selection.components,selection.architectures]) {
+        if (!values.length || new Set(values).size !== values.length || values.some(v => !aptLabel.test(v))) {
+          throw new Error(selection.suite+tr(" requires distinct components and architectures."));
+        }
+      }
+    }
+  }
+  reset(config?.additional_suites || []);
+  return {view,update,reset,validate,selections,values:() => extra.map(row => row.input.value.trim())};
+}
+
+function publicFiles(config,files) {
+  const result = div('');
+  const pager = filePager(render);
+  function render(value) {
+    const matches = value ? files.filter(file => file.path.toLowerCase().includes(value)) : files;
+    const links = div('panel');
+    for (const entry of pager.page(matches,value)) {
+      const url = publicObject(config,entry.path);
+      links.append(div('row account-row',div('flex',el('a',{class:'text mono',href:url,download:entry.path.split('/').at(-1)},entry.path),
+        small(bytes(entry.size))),copy(entry.path+tr(" Copy public URL"),url)));
+    }
+    result.replaceChildren(matches.length ? links : noMatches());
+  }
+  render('');
+  return div('stack',el('h3',{},tr("Public files ")+files.length+localized("","개")),
+    !pager.view.hidden && search(tr("Search public paths"),render),pager.view,files.length > 0 && result);
+}
+
+async function distributionGuide(guide,head,groupFiles,source=false,liveProxy=null) {
+  const {distribution,key_url,commands,extra_fingerprint} = guide;
   const {repo,config,fingerprint:hash,created_at} = distribution;
   const behind = config.version !== head;
   const body = div('stack',div('row spread wrap',div('row wrap',
-    badge('공개','edit'),el('h3',{},formats[config.format]+' · v'+config.version)),small(when(created_at))),
-    addressRow('공개 주소',publicBase(config)),
-    div('row wrap',link('원본 v'+config.version,snapshotUrl(repo,config.version)),
-      small(source ? '동기화로 새 버전이 생성되면 공개 배포가 자동으로 바뀝니다.' : groupFiles ? '고정된 멤버 버전으로 합성한 읽기 전용 배포입니다.' : behind ? '작업 저장소는 v'+head+'입니다. 현재 공개 버전은 유지됩니다.' : '새 파일을 게시해도 이 배포는 자동으로 바뀌지 않습니다.')));
+    badge(tr("Public"),'edit'),el('h3',{},formats[config.format]+' · v'+config.version)),small(when(created_at))),
+    addressRow(tr("Public URL"),publicBase(config)),
+    div('row wrap',link(tr("Source v")+config.version,snapshotUrl(repo,config.version)),
+      liveProxy ? liveProxyNote(liveProxy) : small(source ? tr("New versions from sync update this distribution automatically.") : groupFiles ? tr("Read-only distribution built from pinned member versions.") : behind ? tr("Working version v")+head+tr(". The public version remains unchanged.") : tr("Publishing new files leaves this distribution unchanged."))));
   if (config.format === 'files') {
-    const snapshot = groupFiles ? {files:groupFiles} : await api(endpoint(repo)+'/files'+query({version:config.version}));
-    const links = div('panel');
-    for (const entry of snapshot.files) {
-      const url = publicObject(config,entry.path);
-      links.append(div('row account-row',div('flex',el('a',{class:'text mono',href:url,download:entry.path.split('/').at(-1)},entry.path),
-        small(bytes(entry.size))),copy(entry.path+' 공개 주소 복사',url)));
+    if (source.files_mode === 'on-demand') {
+      body.append(small(tr("Append the upstream relative path to the public URL. Only files saved at the last sync appear below.")));
     }
-    body.append(el('h3',{},'공개 파일 '+snapshot.files.length+'개'),links);
+    const load = async () => publicFiles(config,groupFiles ||
+      (await api(endpoint(repo)+'/files'+query({version:config.version}))).files);
+    if (source.files_mode === 'directory') {
+      const error = alertBox();
+      const open = btn(tr("Show public files"),async () => {
+        open.disabled = true;
+        open.textContent = tr("Loading…");
+        error.textContent = '';
+        try {
+          const list = await load();
+          open.replaceWith(list);
+          list.querySelector('input,a')?.focus();
+        } catch (err) {
+          error.textContent = explain(err);
+          open.disabled = false;
+          open.textContent = tr("Reopen public files");
+          open.focus();
+        }
+      });
+      body.append(small(tr("Opening this list loads all file metadata for this version.")),open,error);
+    } else body.append(await load());
   } else if (config.key) {
     const addresses = keyAddresses(config);
-    body.append(div('box stack',el('h3',{},(source ? '업스트림 공개키 · ' : '서명 키 · ')+config.key),fingerprint(hash),
-      addresses.map(([label,url]) => addressRow(label,url)),
-      config.format === 'terraform' ? small('공급자 메타데이터에 체크섬 서명 검증용 공개키가 포함됩니다.') :
-        key_url ? small('설치 안내에 사용한 주소 · '+key_url) : small('공개키 주소를 켜지 않았습니다. 별도로 키를 등록하세요.')));
+    body.append(div('box stack',el('h3',{},(source ? tr("Upstream public key · ") : tr("Signing key · "))+config.key),fingerprint(hash),
+      rotationDetails(config,extra_fingerprint),
+      addresses.map(([label,url]) => addressRow(label,url)),...pinnedAddresses(config),
+      config.format === 'terraform' ? small(tr("Provider metadata includes the public key for verifying checksum signatures.")) :
+        key_url ? small(tr("Installation URL · ")+key_url) : small(manualInstructions(config))));
+  }
+  if (config.format === 'arch') {
+    body.append(div('box stack',hash ? [small(tr("Both index signatures verified.")),fingerprint(hash)] :
+      small(tr("Unsigned Arch index.")),small(tr("Verify package signatures with pacman."))));
   }
   if (config.format === 'apk') body.append(div('box',apkWarning));
-  if (commands.length) {
+  if (config.format === 'deb') {
+    body.append(aptSummary(config),aptInstructions(guide));
+  } else if (commands.length) {
     const snippet = commands.join('\n');
-    body.append(div('row spread',el('h3',{},'설치 안내'),copy('명령 복사',snippet)),
+    body.append(div('row spread',el('h3',{},tr("Installation")),copy(tr("Copy command"),snippet)),
       el('pre',{class:'box mono instructions'},snippet));
+  }
+  if (config.format === 'deb') {
+    body.append(small(source ? tr("APT priorities follow the signed upstream policy.") :
+      tr("APT default priority · ")+aptPolicies[config.apt_policy || 'automatic']));
   }
   return body;
 }
@@ -137,17 +476,26 @@ function distributionForm(repo,head,config,keys,custom) {
   const group = custom && !upstream;
   const version = el('input',{type:'number',min:1,max:head,value:head,required:true});
   const format = formatPicker(!upstream);
-  if (upstream) format.append(option('apk',formats.apk+' · 미러 전용'));
+  const registryProxies = ['pypi','npm','cargo','go','maven','pub','nuget','gems','terraform','conan','swift','composer','galaxy'];
+  if (upstream) {
+    format.append(option('apk',formats.apk),option('arch',formats.arch));
+    format.append(option('helm',formats.helm),option('cran',formats.cran));
+    for (const id of ['ipk','conda']) format.append(option(id,formats[id]));
+    for (const kind of registryProxies) format.append(option(kind,formats[kind]+tr(" · Proxy only")));
+  }
+  if (custom) format.append(option('oci','OCI'));
   format.value = config?.format || 'files';
-  const host = el('input',{required:true,value:config?.host || location.host,placeholder:'repo.example.test'});
-  const prefix = el('input',{value:config?.prefix ?? repo,placeholder:'비워 두면 호스트 루트 사용'});
+  const host = el('input',{required:true,value:config?.host || distributionLocation.host,placeholder:'repo.example.test'});
+  const prefix = el('input',{value:config?.prefix ?? repo,placeholder:tr("Leave blank for host root")});
   const suite = el('input',{value:config?.suite || 'stable'});
   const components = el('input',{value:config?.components.join(', ') || 'main'});
   const arch = el('input',{value:config?.architectures.join(', ') || 'amd64'});
-  const key = upstream?.label || select('서명 키',[['','키 선택'],...keys.map(k => [k.id,k.id+' · '+k.uid])]);
+  const suites = group ? null : aptSuiteEditor(config,upstream && {suite,components,arch});
+  const key = upstream?.label || select(tr("Signing keys"),[['',tr("Choose key")],...keys.map(k => [k.id,k.id+' · '+k.uid])]);
   if (config?.key) key.value = config.key;
-  const addKey = btn('서명 키 만들기',() => createKey(created => {
+  const addKey = btn(tr("Create signing key"),() => createKey(created => {
     keys.push(created);
+    options.add(created);
     key.append(option(created.id,created.id+' · '+created.uid));
     key.value = created.id;
     custom?.invalidate?.();
@@ -159,70 +507,112 @@ function distributionForm(repo,head,config,keys,custom) {
   const hostKey = toggle(config?.host_key);
   const repoKey = toggle(config?.key ? config.repo_key : true);
   const centralKey = toggle(config?.central_key);
-  const deb = div('stack',div('dist-fields',field('배포판',suite),field('구성 요소',components),field('아키텍처',arch)),
-    small('여러 구성 요소나 아키텍처는 쉼표 또는 공백으로 나누세요.'));
+  const policy = select(tr("APT policy"),[
+    ['',group ? tr("Keep policy, default to normal installation") : tr("Keep policy, inherit for new forks")],
+    ...Object.entries(aptPolicies),...(group ? [] : [['inherit',tr("Copy upstream policy at fork time")]])
+  ]);
+  policy.required = false;
+  const deb = div('stack',div('dist-fields',field(tr("Suite"),suite),field(tr("Components"),components),field(tr("Architectures"),arch)),
+    small(group ? tr("Separate values with commas or spaces. Add source to architectures for source packages.") :
+      tr("Separate components and architectures with commas or spaces. Add source for source packages.")),
+    suites?.view,
+    upstream ? small(tr("Keep the signed upstream APT policy.")) : field(tr("Default APT priority"),policy));
   const details = div('stack');
-  const addresses = div('stack',el('h3',{},'공개키 배포'),
-    div('row wrap',check('호스트 공용',hostKey),check('저장소별',repoKey),check('중앙 배포',centralKey)),details);
-  const signing = div('stack',upstream?.fields || div('row wrap',div('flex',field('서명 키',key)),addKey),addresses);
+  const options = keyOptions(config,keys,upstream);
+  const addresses = div('stack',el('h3',{},tr("Public key distribution")),
+    div('row wrap',check(tr("Host-wide"),hostKey),check(tr("Per repository"),repoKey),check(tr("Central distribution"),centralKey)),options.view,details);
+  const signing = div('stack',upstream?.fields || div('row wrap',div('flex',field(tr("Signing keys"),key)),addKey),addresses);
   const hint = small('');
   const limit = small(group ?
-    '멤버의 입력 파일은 총 10,000개까지, 합성한 원본은 합계 128 MiB까지 지원합니다. 원본과 색인이 모두 공개됩니다.' :
-    '원본은 최대 10,000개, 합계 128 MiB까지 올릴 수 있습니다. 원본과 색인이 모두 공개됩니다.');
-  const matching = group && div('box',el('h3',{},'입력 경로 기준 합성'),
-    small('멤버의 전체 입력 경로가 같으면 내용을 비교합니다. 내용이 다르면 해당 경로의 우선 출처를 선택하세요.'),
-    small('경로가 다르면 모두 포함합니다. 같은 패키지와 버전이 중복되면 색인을 만들지 못할 수 있습니다.'));
+    tr("Up to 10,000 input files across members and 128 MiB of combined sources. Sources and indexes become public.") :
+    tr("Up to 10,000 files and 128 MiB total. Sources and indexes become public."));
+  const matching = group && div('box',el('h3',{},tr("Combine by input path")),
+    small(tr("Compare files with identical full paths. Choose the preferred source for any conflicts.")),
+    small(tr("Include every distinct path. Duplicate package versions can prevent indexing.")));
   const url = div('mono');
   const error = alertBox();
-  const submit = el('button',{class:'primary'},group ? '합성 미리보기' : '공개 범위 검토');
+  const submit = el('button',{class:'primary'},group ? tr("Preview combination") : tr("Review public access"));
   const form = el('form',{class:'card distribution'},custom?.controls,
-    el('h3',{},upstream ? '공개 배포 설정' : group ? '그룹 공개 배포 설정' : config ? '공개 버전 변경' : '고정 버전 공개'),
-    div('dist-fields',field('배포 형식',format),!custom && field('원본 버전',version)),hint,matching,limit,
-    div('dist-fields',field('호스트와 포트',host),field('경로',prefix)),
-    small('호스트에는 이름과 포트만 입력하세요. 경로 양끝의 /는 생략합니다.'),url,
-    deb,upstream?.apkFields,signing,error,div('row end',submit));
-  const split = field => field.value.trim().split(/[,\s]+/).filter(Boolean);
+    el('h3',{},upstream ? tr("Public distribution settings") : group ? tr("Group distribution settings") : config ? tr("Change public version") : tr("Publish pinned version")),
+    div('dist-fields',field(tr("Distribution format"),format),!custom && field(tr("Source version"),version)),hint,custom?.live,matching,limit,
+    upstream?.filesField,
+    div('dist-fields',field(tr("Host and port"),host),field(tr("Path"),prefix)),
+    small(tr("Enter only the host and port. Omit leading and trailing slashes from the path.")),url,
+    deb,upstream?.packageFields,upstream?.condaFields,upstream?.apkFields,upstream?.pacmanFields,upstream?.ociFields,signing,error,div('row end',submit));
   function input() {
     const apt = format.value === 'deb';
-    const signed = needsKey(format.value) || (format.value === 'terraform' && Boolean(key.value));
-    return {
+    const additional = apt && suites ? suites.values() : [];
+    const selections = apt && upstream ? suites.selections() : [];
+    const signed = needsKey(format.value) || (!upstream && format.value === 'terraform' && Boolean(key.value));
+    return options.read({
       version:custom ? head : version.valueAsNumber,format:format.value,host:host.value.trim().toLowerCase(),prefix:prefix.value.trim(),
-      suite:apt ? suite.value.trim() : '',components:apt ? split(components) : [],
-      architectures:apt ? split(arch) : upstream && format.value === 'apk' ? split(upstream.apkArch) : [],
+      suite:apt ? suite.value.trim() : upstream && format.value === 'arch' ? upstream.pacmanDB.value.trim() : '',components:apt ? splitValues(components) : upstream && ['helm','cran'].includes(format.value) ? splitValues(upstream.packages) : [],
+      architectures:apt ? splitValues(arch) : upstream && format.value === 'conda' ? splitValues(upstream.condaArch) :
+        upstream && format.value === 'apk' ? splitValues(upstream.apkArch) : [],
+      ...(additional.length ? {additional_suites:additional} : {}),
+      ...(selections.length ? {apt_selections:selections} : {}),
+      ...(apt && !upstream && policy.value ? {apt_policy:policy.value} : {}),
       key:signed ? key.value : '',host_key:signed && hostKey.checked,repo_key:signed && repoKey.checked,
       central_key:signed && centralKey.checked
-    };
+    });
   }
   function render() {
     const data = input();
     const apt = data.format === 'deb';
-    const optionalKey = data.format === 'terraform';
+    const optionalKey = !upstream && data.format === 'terraform';
     const signed = needsKey(data.format);
     deb.hidden = !apt;
+    suites?.update(data);
     signing.hidden = !signed && !optionalKey;
     key.disabled = signing.hidden;
     key.required = signed;
-    if (!upstream) key.options[0].textContent = optionalKey ? '키 없음 · 모듈 전용' : '키 선택';
+    if (!upstream) key.options[0].textContent = optionalKey ? tr("No key · Modules only") : tr("Choose key");
     addresses.hidden = optionalKey && !data.key;
     limit.hidden = Boolean(upstream) || !registryInfo[data.format];
+    if (custom?.live) custom.live.hidden = data.format !== 'maven';
     if (matching) matching.hidden = !registryInfo[data.format];
     for (const item of [suite,components,arch]) item.required = apt;
+    let filesHint;
     if (upstream) {
+      upstream.packageFields.hidden = upstream.packages.disabled = !['helm','cran'].includes(data.format);
       const apk = data.format === 'apk';
+      const lazy = registryProxies.includes(data.format);
+      upstream.mode.querySelector('option[value=mirror]').disabled = lazy;
+      if (lazy) upstream.mode.value = 'proxy';
+      filesHint = upstream.updateFiles(data.format);
+      upstream.mode.onchange();
+      const pacman = data.format === 'arch';
+      upstream.pacmanFields.hidden = upstream.pacmanDB.disabled = !pacman;
+      upstream.ociFields.hidden = upstream.images.disabled = data.format !== 'oci';
       upstream.armor.disabled = !signed;
+      upstream.condaFields.hidden = upstream.condaArch.disabled = data.format !== 'conda';
       upstream.apkFields.hidden = upstream.apkArch.disabled = !apk;
-      upstream.mode.querySelector('option[value=proxy]').disabled = apk;
-      format.querySelector('option[value=apk]').disabled = upstream.mode.value !== 'mirror';
     }
     hint.textContent = upstream ? {
-      files:'원본 주소의 manifest.json에서 파일 경로와 SHA-256, 크기를 읽습니다.',
-      deb:'원본 APT 저장소에서 동기화할 배포판, 구성 요소, 아키텍처를 지정하세요.',
-      rpm:'원본 RPM 저장소에서 서명된 메타데이터를 읽습니다.',
-      apk:'pkgpod에서 만든 서명 없는 Alpine APK v2 색인만 미러링할 수 있습니다.'
-    }[data.format] : registryInfo[data.format]?.[1] ?? {
-      files:group ? '멤버별 파일 경로를 합칩니다. 같은 경로의 내용이 다르면 출처를 지정하세요.' : '선택한 버전의 모든 파일을 로그인 없이 내려받을 수 있습니다.',
-      deb:'pool/구성요소/ 아래의 .deb 파일로 APT 색인을 만듭니다.',
-      rpm:'Packages/ 아래의 .rpm 파일로 RPM 색인을 만듭니다.'
+      oci:tr("Include /v2/ and a repository path in the source URL. Use the new repository name for the destination path."),
+      files:filesHint,
+      deb:tr("Select suites, components and architectures from the APT repository."),
+      rpm:tr("Read signed metadata from the RPM repository."),
+      pub:tr("Enter a pub v2 URL serving both api/packages/ and api/archives/."),
+      nuget:tr("Enter a NuGet v3 base URL with index.json and v3-flatcontainer/. A registration/ subdirectory is supported."),
+      composer:tr("Enter a Composer v2 base URL with packages.json, p2/ and ZIPs under files/."),
+      galaxy:tr("Enter a Galaxy base URL with api/v3/collections/ and download/."),
+      swift:tr("Enter a Swift v1 registry root serving versions, Package.swift and ZIPs."),
+      conan:tr("Enter a Conan 2 remote URL with its own path separate from OCI."),
+      terraform:tr("Use discovery at the registered host root. Store module archives and provider signatures and checksums. Allow any additional file servers."),
+      gems:tr("Enter a RubyGems URL with compact and Marshal 4.8 indexes and gems/."),
+      arch:tr("Use the directory containing both .db and .files indexes."),
+      ipk:tr("Enter a feed with Packages or Packages.gz. opkg verifies upstream signatures."),
+      conda:tr("Enter a channel root to sync repodata.json for selected platforms and noarch."),
+      helm:tr("Enter the URL serving index.yaml and a chart name. Proxy mode requires HEAD and content length."),
+      cran:tr("Enter a root serving src/contrib/PACKAGES or PACKAGES.gz. Proxy mode selects one version per package and fetches sources on demand."),
+      apk:tr("Use an unsigned pkgpod Alpine APK v2 source. Proxy mode needs APKINDEX.pkgpod.json per architecture.")
+    }[data.format] ?? tr("Enter the upstream registry root. Cache paths on demand and pin them at sync.") : registryInfo[data.format]?.[1] ?? {
+      oci:tr("Combine OCI images under the group name. Choose a source for conflicting tag digests."),
+      files:group ? tr("Combine member paths. Choose a source for conflicting content.") : tr("All files in the selected version will be accessible without signing in."),
+      deb:data.additional_suites?.length ? tr("Index .deb files under pool/component/suite/ per suite.") :
+        tr("Index .deb files under pool/component/ for APT."),
+      rpm:tr("Index .rpm files under Packages/ for RPM.")
     }[data.format];
     error.textContent = '';
     url.textContent = publicBase(data);
@@ -230,56 +620,142 @@ function distributionForm(repo,head,config,keys,custom) {
     const links = keyAddresses(data);
     details.replaceChildren(...(chosen || upstream ? [
       ...(chosen ? [fingerprint(chosen.fingerprint)] : []),
-      ...links.map(([label,value]) => div('',small(label),mono(value))),
-      small(optionalKey ? '공급자 메타데이터에도 공개키가 포함됩니다.' :
-        links.length ? '설치 안내는 첫 번째 주소를 사용합니다.' : '사용자가 공개키를 따로 등록해야 합니다.')] :
-      [small('기존 키를 선택하거나 새 서명 키를 만드세요.')]));
+      ...links.map(([label,value]) => div('',small(label),mono(value))),...pinnedAddresses(data),
+      small(optionalKey ? tr("Provider metadata also includes the public key.") :
+        links.length ? tr("Installation instructions use the first URL.") : manualInstructions(data))] :
+      [small(tr("Select a key or create one."))]));
   }
-  custom?.bind(prefix,form);
+  custom?.bind(prefix,form,{format,suite,components,arch,suites});
   form.oninput = () => { custom?.invalidate?.(); render(); };
   form.onsubmit = async event => {
     event.preventDefault();
     const data = input();
     if (/[/?#@\s]/.test(data.host) || (data.prefix && !validPath(data.prefix))) {
-      error.textContent = '호스트와 경로 형식을 확인하세요.';
+      error.textContent = tr("Check the host and path.");
       return;
     }
-    submit.disabled = true;
+    // Keep the trigger focusable while the confirmation is prepared.
+    if (submit.hasAttribute('aria-disabled')) return;
+    submit.setAttribute('aria-disabled','true');
     try {
+      if (data.format === 'deb') suites?.validate(suite);
+      if (upstream && data.format === 'deb') {
+        const targets = aptSuites(data).reduce((total,name) => {
+          const selected = data.apt_selections?.find(item => item.suite === name) || data;
+          return total+selected.components.length*selected.architectures.length;
+        },0);
+        if (targets > 4096) throw new Error(tr("Reduce suite component and architecture combinations to 4,096 total."));
+      }
       if (custom) return await custom.review(data);
       const snapshot = await api(endpoint(repo)+'/files'+query({version:data.version}));
       if (!form.isConnected) return;
       if (data.format === 'terraform' && !data.key && snapshot.files.some(file => file.path.startsWith('providers/'))) {
         key.focus();
-        throw new Error('Terraform 공급자 파일이 있습니다. 체크섬에 서명할 키를 선택하세요.');
+        throw new Error(tr("Choose a key to sign Terraform provider checksums."));
       }
       const size = snapshot.files.reduce((n,file) => n+file.size,0);
       if (registryInfo[data.format] && snapshot.files.length > 10000) {
-        throw new Error('이 버전의 원본 파일이 10,000개를 초과합니다.');
+        throw new Error(tr("More than 10,000 source files in this version."));
       }
       if (registryInfo[data.format] && size > 128*1024*1024) {
-        throw new Error('이 버전의 원본 파일이 128 MiB를 초과합니다. 현재 합계 '+bytes(size));
+        throw new Error(tr("Source files exceed 128 MiB. Total ")+bytes(size));
       }
+      const proposal = data.key && await api(endpoint(repo)+'/install',data);
+      if (!form.isConnected || JSON.stringify(input()) !== JSON.stringify(data)) return;
       const agree = toggle(false);
       agree.required = true;
-      const files = el('details',{},el('summary',{},'원본 파일 '+snapshot.files.length+'개 · '+
+      const files = el('details',{},el('summary',{},tr("Source files ")+snapshot.files.length+tr(" · ")+
         bytes(size)),snapshot.files.map(file => div('mono',file.path)));
+      const removed = config?.format === 'deb' && data.format === 'deb' ?
+        aptSuites(config).filter(name => !aptSuites(data).includes(name)) : [];
       const fields = [
         div('row wrap',who(repo),badge(formats[data.format]),mono('v'+data.version)),
-        div('box',small('공개 주소'),mono(publicBase(data))),
+        div('box',small(tr("Public URL")),mono(publicBase(data))),
         files,
-        data.format === 'deb' && small('배포판 '+data.suite+' · '+data.components.join(', ')+' · '+data.architectures.join(', ')),
-        data.key && div('',small('서명 키 · '+data.key),mono(keys.find(k => k.id === data.key).fingerprint)),
+        data.format === 'deb' && aptSummary(data),
+        removed.length > 0 && div('error',tr("Suites removed from distribution · ")+removed.join(', ')),
+        data.format === 'deb' && proposal && small(tr("Published APT priority · ")+
+          aptPolicies[proposal.distribution.config.apt_policy || 'automatic']),
+        data.key && div('',small(tr("Signing key · ")+data.key),mono(keys.find(k => k.id === data.key).fingerprint)),
         ...keyAddresses(data).map(([label,address]) => div('',small(label),mono(address))),
-        config && div('error','기존 v'+config.version+' 공개 배포가 교체됩니다.'),
-        check('이 버전을 로그인 없이 공개하는 데 동의합니다.',agree)
+        ...pinnedAddresses(data),
+        proposal && rotationDetails(data,proposal.extra_fingerprint),
+        proposal && div('box stack',small(tr("Preview installation instructions")),mono(proposal.key_url || manualInstructions(data)),
+          data.format === 'deb' ? aptInstructions(proposal,true) :
+            proposal.commands.length > 0 && el('pre',{class:'mono instructions'},proposal.commands.join('\n'))),
+        config?.key && div('stack',small(tr("Previous public key URL")),keyAddresses(config).map(([,address]) => mono(address))),
+        config && div('error',tr("Existing v")+config.version+tr(" public distribution will be replaced.")),
+        check(tr("Allow public access to this version without sign-in."),agree)
       ];
-      editor('공개 배포 확인',fields,'공개 배포 실행',() => api(endpoint(repo)+'/distribution',data));
+      editor(tr("Confirm public distribution"),fields,tr("Publish publicly"),() => api(endpoint(repo)+'/distribution',data));
     } catch (err) { error.textContent = explain(err); }
-    finally { submit.disabled = false; }
+    finally { submit.removeAttribute('aria-disabled'); }
   };
   render();
   return form;
+}
+
+// Compare the public address before every mutation. Keep the publication form
+// bound to the original release rather than the recommended read alias.
+function moveAddress(repo,current) {
+  const host = el('input',{required:true,value:current.host,autofocus:true});
+  const prefix = el('input',{value:current.prefix});
+  const preview = target => api('/addresses/preview',target);
+  const status = {primary:tr("Preferred"),candidate:tr("Verifying"),compatible:tr("Previous URL"),retired:tr("Retired")};
+  editor(tr("Move distribution URL"),[field(tr("Host and port to review"),host),field(tr("Path to review"),prefix),
+    small(tr("Enter a host and path. Look up the current URL to see all registered addresses."))],
+    tr("Review impact"),() => preview({repo,host:host.value.trim(),prefix:prefix.value.trim()}),review);
+
+  function review(plan) {
+    const {target,addresses,origin,format,generation,revision} = plan;
+    const matches = a => a.host === target.host && a.prefix === target.prefix;
+    const selected = addresses.find(matches);
+    const labels = {stage:tr("Add read URL"),promote:tr("Make preferred"),retire:tr("Retire permanently")};
+    const controls = [];
+    const error = alertBox();
+    const reasons = {
+      'Move a hosted publication or a fork. Sources and groups have separate routing.':tr("Only hosted repositories and forks can move URLs."),
+      'This protocol requires its own host discovery or registry namespace.':tr("This format uses separate discovery or a registry path."),
+      'Retired paths are permanently reserved.':tr("Retired URLs cannot be reused."),
+      'This path is reserved for another protocol.':tr("Path reserved for another protocol."),
+      'Keep a prefix when moving a prefixed distribution.':tr("Distributions on a subpath require a path after moving."),
+      'Use a repository or central key before moving between hosts.':tr("Choose per-repository or central keys before moving hosts.")
+    };
+    const absolute = plan.origin_required;
+    const summary = div('box stack',
+      div('row wrap',who(repo),badge(formats[format]),mono('ID '+plan.repo_id+' · v'+plan.version)),
+      addressRow(tr("Publishing origin"),publicBase(origin)),addressRow(tr("URL to review"),publicBase(target)));
+    const notice = div('stack',
+      small(tr("Check DNS, certificates and how long to keep the previous host. Publish and upload URLs stay unchanged.")),
+      small(tr("Update examples, absolute URLs, lockfiles, CI, share links, pinned bundles and public key URLs manually.")),
+      small(tr("If moving the console, update passkey RP ID, callbacks, CLI contexts and CI URLs separately.")),
+      small(tr("Only the last access per address is stored. Consult external logs for earlier activity.")),
+      absolute && div('error',tr("Keep the original URL for absolute index URLs or a shared key path.")));
+    function option(action) {
+      const agree = el('input',{type:'checkbox'});
+      agree.required = true;
+      const confirm = {stage:tr("Both URLs serve the same version."),
+        promote:tr("I checked reads, publishing, pinned versions and resumed downloads at the new URL."),
+        retire:tr("I checked recent traffic and external settings. Retired URLs cannot be reused.")};
+      controls.push(btn(labels[action],() => editor(labels[action],[summary,notice,check(confirm[action],agree)],
+        labels[action],() => api('/addresses',{target,action,generation,revision})),action === 'retire' ? 'danger' : 'primary'));
+    }
+    if (!plan.blocked && !selected) option('stage');
+    if (!plan.blocked && selected && selected.state !== 'primary') {
+      if (selected.verified) option('promote');
+      else notice.append(small(tr("Read the current public version at this URL and refresh to enable promotion.")));
+      if (!absolute || !matches(origin)) option('retire');
+    }
+    const rows = addresses.map(a => div('row wrap',
+      div('flex',badge(status[a.state]),mono(publicBase(a)),
+        small(tr("State since ")+when(a.since)+tr(" · Last read ")+(a.last_used ? when(a.last_used) : tr("No record")))),
+      btn(tr("Look up URL"),async () => {
+        try { review(await preview({repo,host:a.host,prefix:a.prefix})); }
+        catch (err) { error.textContent = explain(err); }
+      })));
+    modal(tr("Move distribution URL"),div('stack',summary,div('box stack',rows),notice,
+      plan.blocked && div('error',reasons[plan.blocked] || tr("Path overlaps another distribution, reserved URL or download page.")),error,actions(...controls)));
+  }
 }
 
 async function distributionView(repo,head,access,container,source,archived) {
@@ -288,22 +764,29 @@ async function distributionView(repo,head,access,container,source,archived) {
     return null;
   });
   if (source) {
-    if (!guide) throw new Error('설치 안내를 찾을 수 없습니다.');
-    container.replaceChildren(div('card distribution',await distributionGuide(guide,head,null,true)));
+    if (!guide) throw new Error(tr("Installation instructions unavailable."));
+    container.replaceChildren(div('card distribution',await distributionGuide(guide,head,null,source)));
     return;
   }
   const stack = div('stack');
   if (guide) stack.append(div('card distribution',await distributionGuide(guide,head)));
-  else stack.append(div('box',el('h3',{},'공개 배포 없음'),small('공개하려면 버전과 주소를 지정하고 배포를 확인하세요.')));
+  else stack.append(div('box',el('h3',{},tr("No public distribution")),small(tr("Choose a version and URL, then confirm publication."))));
   if (archived) {
-    stack.append(div('box','보관 중에는 공개 배포를 변경할 수 없습니다.'));
+    stack.append(div('box',tr("Archived distributions cannot be changed.")));
   } else if (access.approval_required) {
-    stack.append(div('box','승인이 필요한 저장소에서는 공개 배포를 지원하지 않습니다.'));
+    stack.append(div('box',tr("Public distribution is unavailable when approval is required.")));
   } else if (!head) {
-    stack.append(empty('file','아직 게시된 버전이 없습니다','먼저 파일을 게시하세요.',link('파일 보기',route(repo),'btn')));
+    stack.append(empty('file',tr("No published versions"),tr("Publish files first."),link(tr("View files"),route(repo),'btn')));
   } else {
-    stack.append(distributionForm(repo,head,guide?.distribution.config,await api('/keys')));
+    const original = guide && (await api(endpoint(repo)+'/distribution')).config;
+    if (original) {
+      stack.append(div('box stack',div('row spread wrap',el('h3',{},tr("Move distribution URL")),
+        btn(tr("Review URL migration"),() => moveAddress(repo,guide.distribution.config))),
+        small(tr("Check additional URLs, change the preferred URL or retire an old one.")),
+        addressRow(tr("Publishing origin"),publicBase(original))));
+    }
+    stack.append(distributionForm(repo,head,original || undefined,await api('/keys')));
   }
-  stack.append(div('row wrap',link('서명 키 관리',accountUrl('keys'),'btn'),link('전체 공개 배포',accountUrl('distributions'),'btn')));
+  stack.append(div('row wrap',link(tr("Manage signing keys"),accountUrl('keys'),'btn'),link(tr("All public distributions"),accountUrl('distributions'),'btn')));
   container.replaceChildren(stack);
 }

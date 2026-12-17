@@ -4,7 +4,10 @@
 
 mod accounts;
 mod credentials;
+mod directory;
+pub(crate) mod images;
 mod passkeys;
+mod services;
 #[cfg(test)]
 mod tests;
 
@@ -31,11 +34,101 @@ fn list<T>(
 fn unbound(actor: &Actor) -> Result<()> {
     match actor {
         Actor::Development => Ok(()),
-        Actor::Session(_) => Err(Error::Forbidden),
+        Actor::Session(_) | Actor::Mcp { .. } => Err(Error::Forbidden),
     }
 }
 
 impl Identity for Database {
+    fn oci_catalog(&self) -> Result<Vec<String>> {
+        self.read(|db| images::catalog(db, &self.actor))
+    }
+
+    fn oci_access(&self, repo: &str, image: &str) -> Result<Access> {
+        self.read(|db| Ok(images::authorize(db, &self.actor, repo, image)?.2))
+    }
+
+    fn oci_snapshot(&self, repo: &str, image: &str) -> Result<pkgpod_model::Snapshot> {
+        self.read(|db| images::snapshot(db, &self.actor, repo, image))
+    }
+
+    fn oci_blob(&self, repo: &str, image: &str, hash: &str) -> Result<Option<pkgpod_model::Entry>> {
+        self.read(|db| images::blob(db, &self.actor, repo, image, hash))
+    }
+
+    fn oci_publish(
+        &self,
+        repo: &str,
+        image: &str,
+        op: &pkgpod_model::Publish,
+        mount: Option<(&str, &str)>,
+    ) -> Result<pkgpod_model::Version> {
+        self.apply(repo, crate::publish::Operation::Image(op, image, mount))
+    }
+
+    fn can_stage_file(&self, name: &str) -> Result<bool> {
+        self.read(|db| Ok(crate::paths::scope(db, &self.actor, name)?.1.stage()))
+    }
+    fn can_publish_files(&self, name: &str, op: &pkgpod_model::Publish) -> Result<bool> {
+        self.read(|db| Ok(crate::paths::scope(db, &self.actor, name)?.1.publish(op)))
+    }
+    fn path_rules(
+        &self,
+        name: &str,
+        input: Option<pkgpod_model::PathRules>,
+    ) -> Result<pkgpod_model::PathRules> {
+        match input {
+            None => self.read(|db| crate::paths::visible_rules(db, &self.actor, name)),
+            Some(input) => self.write(|db| crate::paths::replace(db, &self.actor, name, input)),
+        }
+    }
+
+    fn services(&self) -> Result<Vec<pkgpod_model::ServiceAccount>> {
+        self.read(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::list_services(db)
+        })
+    }
+    fn set_service(
+        &self,
+        name: &str,
+        input: &pkgpod_model::ServiceInput,
+    ) -> Result<pkgpod_model::ServiceAccount> {
+        self.write(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::set(db, &access::token_owner(db, &self.actor)?, name, input)
+        })
+    }
+    fn disable_service(&self, name: &str, revision: u64) -> Result<pkgpod_model::ServiceAccount> {
+        self.write(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::disable(db, &access::token_owner(db, &self.actor)?, name, revision)
+        })
+    }
+    fn service_tokens(&self, name: &str) -> Result<Vec<TokenInfo>> {
+        self.read(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::get(db, name)?;
+            credentials::tokens(db, name)
+        })
+    }
+    fn issue_service(
+        &self,
+        name: &str,
+        input: &pkgpod_model::ServiceIssue,
+        digest: &str,
+    ) -> Result<i64> {
+        self.write(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::issue(db, name, input, digest)
+        })
+    }
+    fn revoke_service(&self, name: &str, id: &str) -> Result<()> {
+        self.write(|db| {
+            access::require_admin(db, &self.actor)?;
+            services::get(db, name)?;
+            credentials::revoke(db, name, id)
+        })
+    }
     fn initialized(&self) -> Result<bool> {
         self.read(access::initialized)
     }
@@ -54,7 +147,7 @@ impl Identity for Database {
         unbound(&self.actor)?;
         self.read(|db| {
             db.query_row(
-                "SELECT password_hash FROM users WHERE name = ?1 AND enabled",
+                "SELECT password_hash FROM users WHERE name = ?1 AND enabled AND name NOT IN (SELECT name FROM service_accounts)",
                 [name],
                 |r| r.get(0),
             )
@@ -89,12 +182,23 @@ impl Identity for Database {
         self.read(|db| access::session(db, &self.actor))
     }
 
+    fn request_context(&self) -> Result<pkgpod_model::RequestContext> {
+        self.read(|db| access::request_context(db, &self.actor))
+    }
+
+    fn people(&self) -> Result<pkgpod_model::People> {
+        self.read(|db| {
+            access::require_admin(db, &self.actor)?;
+            accounts::people(db)
+        })
+    }
+
     fn users(&self) -> Result<Vec<User>> {
         self.read(|db| {
             access::require_admin(db, &self.actor)?;
             list(
                 db,
-                "SELECT name, admin, enabled FROM users ORDER BY name",
+                "SELECT name, admin, enabled FROM users WHERE name NOT IN (SELECT name FROM service_accounts) ORDER BY name",
                 [],
                 accounts::user,
             )
@@ -115,7 +219,12 @@ impl Identity for Database {
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<User> {
         self.write(|db| {
             access::require_admin(db, &self.actor)?;
-            accounts::set_enabled(db, name, enabled)
+            let actor = access::identify(db, &self.actor)?;
+            let user = accounts::set_enabled(db, name, enabled)?;
+            if !enabled {
+                services::suspend_unowned(db, &actor)?;
+            }
+            Ok(user)
         })
     }
 
@@ -136,7 +245,9 @@ impl Identity for Database {
     fn set_members(&self, name: &str, members: &[String]) -> Result<Team> {
         self.write(|db| {
             access::require_admin(db, &self.actor)?;
-            accounts::set_members(db, name, members)
+            let team = accounts::set_members(db, name, members)?;
+            services::suspend_unowned(db, &access::identify(db, &self.actor)?)?;
+            Ok(team)
         })
     }
 
@@ -167,10 +278,13 @@ impl Identity for Database {
 
     fn set_policy(&self, repo: &str, required: bool) -> Result<Access> {
         self.write(|db| {
-            access::require_admin(db, &self.actor)?;
-            let id = Head::lookup(db, repo)?.id;
+            if required {
+                access::require_admin(db, &self.actor)?;
+            }
+            let (head, rights) = Head::authorized(db, &self.actor, repo)?;
+            let id = head.id;
             crate::groups::require_regular(db, id)?;
-            if crate::sources::is_source(db, id)? {
+            if !rights.unprotect || crate::sources::is_source(db, id)? {
                 return Err(Error::Forbidden);
             }
             // A -> B -> A is a new policy. Repeating the same PUT is not.
@@ -202,17 +316,7 @@ impl Identity for Database {
     fn revoke_token(&self, id: &str) -> Result<()> {
         self.write(|db| {
             let owner = access::token_owner(db, &self.actor)?;
-            let count = db
-                .execute(
-                    "DELETE FROM sessions WHERE owner = ?1 AND token_id = ?2",
-                    params![owner, id],
-                )
-                .map_err(storage)?;
-            if count == 0 {
-                Err(Error::NotFound)
-            } else {
-                Ok(())
-            }
+            credentials::revoke(db, &owner, id)
         })
     }
 }

@@ -233,3 +233,35 @@ fn upstream_requires_the_configured_certificate_and_signed_bytes() {
     let detached = ring.sign("first", RPM, false).unwrap();
     assert!(verify_detached(&second, RPM, &detached).is_err());
 }
+
+#[test]
+fn register_existing_key_checks_fingerprint_and_preserves_existing_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = Keyring::open(dir.path().join("original")).unwrap();
+    let key = original
+        .create("archive", UID, KeyType::Ed25519Legacy)
+        .unwrap();
+    let source = original.path("archive").unwrap();
+    let target = Keyring::open(dir.path().join("target")).unwrap();
+    assert!(target.import("copy", &source, "0000").is_err());
+    assert!(target.list().unwrap().is_empty());
+    let copy = target.import("copy", &source, &key.fingerprint).unwrap();
+    assert_eq!(copy.fingerprint, key.fingerprint);
+    assert_eq!(
+        target.armor("copy").unwrap(),
+        original.armor("archive").unwrap()
+    );
+    assert!(target.import("copy", &source, &key.fingerprint).is_err());
+    verify_signatures(&target, "copy");
+
+    let mut armor = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    load(&source)
+        .unwrap()
+        .to_armored_writer(armor.as_file_mut(), ArmorOptions::default())
+        .unwrap();
+    let registered = target
+        .import("armored", armor.path(), &key.fingerprint)
+        .unwrap();
+    assert_eq!(registered.fingerprint, key.fingerprint);
+    verify_signatures(&target, "armored");
+}

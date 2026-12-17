@@ -10,12 +10,15 @@ use sha2::{Digest, Sha256};
 use crate::{Database, Head};
 
 mod atomicity;
+mod audit;
 mod distribution;
+mod expiry;
 mod fold;
 mod groups;
 mod merge;
 mod permissions;
 mod plans;
+mod recycle;
 mod releases;
 mod retention;
 mod sources;
@@ -49,6 +52,77 @@ fn rollback(base: u64, target: u64) -> Rollback {
         target,
         request_id: format!("restore-{base}-{target}"),
     }
+}
+
+#[test]
+fn search_preserves_order_unicode_history_and_digest_prefixes() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    db.create("a")?;
+    db.publish(
+        "a",
+        &put(
+            0,
+            "original",
+            &[("first/Äpfel", "a"), ("second/Äpfel", "b"), ("aaa", "c")],
+        ),
+    )?;
+    let mut changed = put(1, "later", &[("new", "z")]);
+    changed.delete.push("first/Äpfel".into());
+    db.publish("a", &changed)?;
+    let hash = file("aaa", "c").sha256;
+    for version in [Some(0), Some(1), Some(2), None] {
+        let snapshot = db.snapshot("a", version)?;
+        use pkgpod_model::SearchMode::{Exact, Prefix};
+        for (mode, term) in [
+            (Exact, "first/Äpfel"),
+            (Exact, "first/äpfel"),
+            (Prefix, "second/Ä"),
+            (Prefix, "first/"),
+            (Prefix, "a%"),
+            (Prefix, "b"),
+            (Exact, &hash),
+        ] {
+            let result = db.search_snapshot("a", version, term, mode, 1)?;
+            let expected: Vec<_> = snapshot
+                .files
+                .iter()
+                .filter(|f| {
+                    if mode == Exact {
+                        f.path == term
+                    } else {
+                        f.path.starts_with(term)
+                    }
+                })
+                .take(1)
+                .cloned()
+                .collect();
+            assert_eq!(result.files, expected);
+        }
+        for term in ["äpfel", "second", "missing", &hash[..18]] {
+            for limit in [0, 1, 50] {
+                let matches = db.search_snapshot(
+                    "a",
+                    version,
+                    term,
+                    pkgpod_model::SearchMode::Contains,
+                    limit,
+                )?;
+                let expected: Vec<_> = snapshot
+                    .files
+                    .iter()
+                    .filter(|entry| {
+                        entry.path.to_lowercase().contains(term) || entry.sha256.starts_with(term)
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                assert_eq!(matches.version, snapshot.version);
+                assert_eq!(matches.files, expected);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -237,5 +311,105 @@ fn diff_uses_endpoint_contents_in_either_direction() -> Test {
         assert_eq!(a.before, b.after);
         assert_eq!(a.after, b.before);
     }
+    Ok(())
+}
+
+#[test]
+fn branch_interleaving_reuses_objects_and_keeps_first_parent_history() -> Test {
+    use pkgpod_model::{BranchMerge, BranchPublish, Branches, RefEdit};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("catalog");
+    let db = Database::open(&path)?;
+    db.create("a")?;
+    db.publish("a", &put(0, "first", &[("x", "x"), ("y", "y")]))?;
+    let edit = |action: &str, expected, version| RefEdit {
+        name: "work".into(),
+        action: action.into(),
+        expected,
+        version,
+    };
+    db.edit_ref("a", &edit("branch", 0, 1))?;
+    let mut change = put(1, "work", &[("x", "w")]);
+    change.delete.push("y".into());
+    let publish = BranchPublish {
+        branch: "work".into(),
+        change,
+    };
+    assert_eq!(db.branch_publish("a", &publish)?.version, 2);
+    assert_eq!(db.snapshot("a", None)?.version, 1);
+    assert_eq!(db.publish("a", &put(1, "main", &[("z", "z")]))?.version, 3);
+    assert_eq!(db.snapshot("a", None)?.files.len(), 3);
+    assert_eq!(db.history("a", "x", None, 10)?.len(), 1);
+    assert_eq!(db.history("a", "y", None, 10)?.len(), 1);
+    let merge = BranchMerge {
+        branch: "main".into(),
+        base: 3,
+        version: 2,
+        request_id: "combine".into(),
+        resolutions: vec![],
+    };
+    assert_eq!(db.branch_preview("a", &merge)?.ancestor, 1);
+    let result = db.branch_merge("a", &merge)?;
+    assert_eq!(result.version, 4);
+    assert_eq!(
+        db.snapshot("a", None)?.files,
+        vec![file("x", "w"), file("z", "z")]
+    );
+    assert_eq!(
+        db.history("a", "x", None, 10)?
+            .iter()
+            .map(|r| r.version)
+            .collect::<Vec<_>>(),
+        vec![4, 1]
+    );
+    assert_eq!(
+        db.branch_merge(
+            "a",
+            &BranchMerge {
+                base: 4,
+                request_id: "again".into(),
+                ..merge.clone()
+            }
+        )?
+        .version,
+        4
+    );
+    db.edit_ref("a", &edit("default", 4, 2))?;
+    drop(db);
+    let db = Database::open(path)?;
+    assert_eq!(db.snapshot("a", None)?.files, vec![file("x", "w")]);
+    assert_eq!(db.branch_merge("a", &merge)?, result);
+    assert_eq!(db.publish("a", &put(2, "work2", &[("x", "t")]))?.version, 5);
+    assert_eq!(
+        db.history("a", "x", None, 10)?
+            .iter()
+            .map(|r| r.version)
+            .collect::<Vec<_>>(),
+        vec![5, 2, 1]
+    );
+    assert_eq!(db.snapshot("a", Some(3))?.files.len(), 3);
+    assert_eq!(db.rollback("a", &rollback(5, 1))?.version, 6);
+    assert_eq!(
+        db.snapshot("a", Some(1))?.files,
+        db.snapshot("a", None)?.files
+    );
+    Ok(())
+}
+
+#[test]
+fn a_busy_reader_does_not_block_an_idle_slot() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    let busy = db.pool.readers[0].lock().unwrap();
+    db.pool.next.store(0, std::sync::atomic::Ordering::Relaxed);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = db.clone();
+    let task = thread::spawn(move || {
+        let _ = sender.send(reader.repos().is_ok());
+    });
+    let ready = receiver.recv_timeout(std::time::Duration::from_secs(3));
+    drop(busy);
+    task.join().unwrap();
+    assert_eq!(ready, Ok(true));
     Ok(())
 }

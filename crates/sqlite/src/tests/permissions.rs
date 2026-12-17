@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use pkgpod_model::{Actor, Error, Governance, Grant, Identity, PlanInput, Repository};
+use pkgpod_model::{Actor, Audit, Error, Governance, Grant, Identity, PlanInput, Repository};
 
 use super::{Database, Test, put, rollback};
 
@@ -132,6 +132,16 @@ fn protected_rollbacks_require_a_current_independent_approval() -> Test {
     assert_eq!(result.version, 2);
     assert_eq!(owner.apply_plan(&id)?, result);
     assert_eq!(reviewer.plan(&id)?.result, Some(result));
+    let page = owner.audit_page(None, None, 10)?;
+    let record = &page.entries[1];
+    assert_eq!(record.plan_id.as_ref(), Some(&id));
+    assert_eq!(record.approvers, ["reviewer"]);
+    assert_eq!(record.requester.as_deref(), Some("owner"));
+    assert_eq!(
+        (record.previous, record.version, record.rollback_from),
+        (1, 2, Some(0))
+    );
+    assert_eq!(owner.audit_report()?, page.report);
     assert!(owner.snapshot("files", None)?.files.is_empty());
     Ok(())
 }
@@ -160,5 +170,64 @@ fn v2_pending_plan_survives_upgrade_in_a_development_catalog() -> Test {
     let owner = login(&db, "owner")?;
     assert_eq!(owner.file("a", Some(1), "old")?.size, 9);
     assert_eq!(owner.plan("saved")?.result.unwrap().version, 2);
+    Ok(())
+}
+
+#[test]
+fn selected_restore_checks_the_source_scope_and_policy() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("state"))?;
+    db.initialize("owner", "test-hash")?;
+    let owner = login(&db, "owner")?;
+    owner.create("files")?;
+    for op in [
+        put(0, "first", &[("a%/file", "old"), ("abc/file", "first")]),
+        put(
+            1,
+            "second",
+            &[
+                ("a%/file", "new"),
+                ("abc/file", "second"),
+                ("a%/extra", "added"),
+            ],
+        ),
+    ] {
+        for file in &op.put {
+            owner.stage("files", &file.sha256, file.size)?;
+        }
+        owner.publish("files", &op)?;
+    }
+    let mut op = pkgpod_model::Restore {
+        base: 2,
+        target: 1,
+        request_id: "restore-folder".into(),
+        path: "missing/".into(),
+        delete: true,
+    };
+    assert!(matches!(owner.restore("files", &op), Err(Error::NotFound)));
+    op.path = "a%/".into();
+    owner.set_policy("files", true)?;
+    assert!(matches!(
+        owner.restore("files", &op),
+        Err(Error::ApprovalRequired)
+    ));
+    owner.set_policy("files", false)?;
+    let receipt = owner.restore("files", &op)?;
+    assert_eq!(receipt.version, 3);
+    assert_eq!(owner.restore("files", &op)?, receipt);
+    assert_eq!(
+        owner.file("files", None, "abc/file")?,
+        super::file("abc/file", "second")
+    );
+    assert_eq!(
+        owner.file("files", None, "a%/file")?,
+        super::file("a%/file", "old")
+    );
+    assert!(matches!(
+        owner.file("files", None, "a%/extra"),
+        Err(Error::NotFound)
+    ));
+    op.delete = false;
+    assert!(matches!(owner.restore("files", &op), Err(Error::Reused)));
     Ok(())
 }

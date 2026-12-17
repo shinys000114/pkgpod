@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Static NuGet v3 service, flat container and registration pages.
+//! NuGet v3 discovery, search, flat container and registration pages.
+pub mod search;
 use crate::{Artifact, Index, zip};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quick_xml::events::Event;
@@ -287,7 +288,7 @@ fn emit(index: &mut Index, name: String, value: &Value) -> Result<()> {
 
 pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
     let mut out = Index::default();
-    let mut versions = BTreeMap::<String, BTreeMap<Version, Value>>::new();
+    let mut versions = BTreeMap::<String, BTreeMap<Version, (Value, search::Release)>>::new();
     let mut remaining = 24usize << 20;
     emit(
         &mut out,
@@ -297,7 +298,8 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
             "resources":[
                 {"@id":format!("{base}v3-flatcontainer/"),"@type":"PackageBaseAddress/3.0.0"},
                 {"@id":format!("{base}registration/"),"@type":"RegistrationsBaseUrl/3.6.0"},
-                {"@id":format!("{base}registration/"),"@type":"RegistrationsBaseUrl"}
+                {"@id":format!("{base}registration/"),"@type":"RegistrationsBaseUrl"},
+                {"@id":format!("{base}{}",search::ROUTE),"@type":"SearchQueryService"}
             ]
         }),
     )?;
@@ -321,6 +323,12 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
         let url = format!("{base}{package}");
         let reg = format!("registration/{id}/");
         let leaf_url = format!("{base}{reg}{v}.json");
+        let hit = search::Release::new(
+            &spec,
+            &v,
+            format!("{base}{reg}index.json"),
+            leaf_url.clone(),
+        );
         let hash = STANDARD.encode(Sha512::digest(&item.data));
         let groups=spec.groups.into_iter().map(|(target,ds)|{
             let deps=ds.into_iter().map(|(name,range)|json!({
@@ -344,8 +352,9 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
         if item.entry.path != package {
             out.aliases.insert(package, item.entry.path.clone());
         }
-        by_id.insert(version, leaf);
+        by_id.insert(version, (leaf, hit));
     }
+    let mut rows = Vec::with_capacity(versions.len());
     for (id, entries) in versions {
         let tags = entries.keys().map(Version::normalized).collect::<Vec<_>>();
         emit(
@@ -354,7 +363,8 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
             &json!({"versions":tags}),
         )?;
         let reg = format!("registration/{id}/index.json");
-        let items = entries.into_values().collect::<Vec<_>>();
+        let (items, hits): (Vec<_>, Vec<_>) = entries.into_values().unzip();
+        rows.push(hits);
         let lower = &tags[0];
         let upper = &tags[tags.len() - 1];
         emit(
@@ -365,6 +375,7 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index> {
                 "lower":lower,"upper":upper,"items":items}]}),
         )?;
     }
+    search::save(&mut out, rows)?;
     Ok(out)
 }
 

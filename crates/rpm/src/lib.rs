@@ -90,3 +90,38 @@ pub fn build(
 ) -> std::result::Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
     catalog::build(packages, unix_seconds).map_err(|e| e.to_string())
 }
+
+/// List installed paths declared in an RPM header. The payload is not read
+/// for individual file contents, so per-file hashes remain unasserted.
+pub fn installed(
+    input: &[u8],
+    limit: usize,
+) -> std::result::Result<(Vec<pkgpod_model::ArchiveMember>, bool), String> {
+    fn listing(input: &[u8], limit: usize) -> Result<(Vec<pkgpod_model::ArchiveMember>, bool)> {
+        let rpm = header::read(input)?;
+        let h = &rpm.header;
+        let dirs = h.strings(1118)?;
+        let bases = h.strings(1117)?;
+        let indexes = h.numbers(1116)?;
+        let sizes = h.numbers(if h.has(5008) { 5008 } else { 1028 })?;
+        if bases.len() != indexes.len() || bases.len() != sizes.len() {
+            return Err(bad("inconsistent file arrays"));
+        }
+        let mut result = Vec::new();
+        for (i, base) in bases.iter().take(limit).enumerate() {
+            let dir = dirs
+                .get(indexes[i] as usize)
+                .ok_or_else(|| bad("unknown directory"))?;
+            if dir.len() + base.len() > 4096 {
+                return Err(bad("file name too long"));
+            }
+            result.push(pkgpod_model::ArchiveMember {
+                path: format!("{dir}{base}"),
+                size: sizes[i],
+                sha256: String::new(),
+            });
+        }
+        Ok((result, bases.len() > limit))
+    }
+    listing(input, limit).map_err(|e| e.to_string())
+}

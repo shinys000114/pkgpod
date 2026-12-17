@@ -2,12 +2,12 @@
 //! Python Simple Repository pages (HTML and JSON) and core metadata.
 //! Name normalization and distribution identity checks adapted from
 //! pkgpod's original crates/formats/pypi/src/dist.rs.
-use crate::{Artifact, Index, npm::tar_metadata, zip};
+use crate::{Artifact, Index, npm::tar_metadata, yanks, zip};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Cursor};
 
-fn normalized(name: &str) -> Result<String, String> {
+pub(crate) fn normalized(name: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut separator = false;
     for byte in name.bytes() {
@@ -152,7 +152,8 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
     let mut projects: BTreeMap<String, BTreeMap<&str, (String, Value)>> = BTreeMap::new();
     let mut scans = 512 << 20;
     let mut sidecars = 0;
-    for file in files {
+    let mut withdrawals = yanks::Yanks::read(files, true)?;
+    for file in files.iter().filter(|f| f.entry.path != yanks::PATH) {
         let path = &file.entry.path;
         let name = path.rsplit('/').next().ok_or("missing filename")?;
         if !name
@@ -187,6 +188,16 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
         let mut item =
             json!({"filename":name,"url":url,"hashes":{"sha256":hash},"size":file.entry.size});
         let mut attrs = String::new();
+        if let Some(reason) = withdrawals.reason(&project, &metadata.version, Some(name)) {
+            attrs += &format!(" data-yanked=\"{}\"", escape(reason));
+            item["yanked"] = if reason.is_empty() {
+                json!(true)
+            } else {
+                json!(reason)
+            };
+        } else {
+            item["yanked"] = json!(false);
+        }
         if let Some(spec) = metadata.requires_python {
             attrs += &format!(" data-requires-python=\"{}\"", escape(&spec));
             item["requires-python"] = json!(spec);
@@ -217,6 +228,7 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             return Err(format!("duplicate distribution {name}"));
         }
     }
+    withdrawals.check()?;
     let mut root = page("Simple index");
     let mut names = vec![];
     for (project, artifacts) in projects {

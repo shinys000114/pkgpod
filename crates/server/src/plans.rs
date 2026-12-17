@@ -2,7 +2,7 @@
 
 use super::{
     Payload, Service, body,
-    error::{ApiResult, bad},
+    error::{ApiError, ApiResult, bad},
     m, request_id,
 };
 use axum::{Json, extract::Path};
@@ -30,6 +30,48 @@ pub(super) async fn save(s: Service, payload: Payload<m::PlanInput>) -> ApiResul
 pub(super) async fn show(s: Service, Path(id): Path<String>) -> ApiResult<Json<m::Plan>> {
     s.query(move |db| db.plan(&id)).await.map(Json)
 }
+// The request ID reserves the original preview, including its deadline.
+// Ordinary retries remain correct when only the response was lost.
+pub(super) fn review_again(mut problem: ApiError) -> ApiError {
+    if matches!(
+        problem.1,
+        "plan_expired" | "version_conflict" | "already_exists"
+    ) {
+        problem
+            .2
+            .push_str(". Review the current state and save a new plan with a new request ID.");
+    }
+    problem
+}
+
 pub(super) async fn apply(s: Service, Path(id): Path<String>) -> ApiResult<Json<m::Version>> {
-    s.query(move |db| db.apply_plan(&id)).await.map(Json)
+    s.query(move |db| db.apply_plan(&id))
+        .await
+        .map(Json)
+        .map_err(review_again)
+}
+
+pub(super) async fn operation_preview(
+    s: Service,
+    payload: Payload<m::OperationInput>,
+) -> ApiResult<Json<m::OperationPreview>> {
+    let input = body(payload)?;
+    s.query(move |db| db.operation_preview(&input))
+        .await
+        .map(Json)
+}
+
+pub(super) async fn operation_save(
+    s: Service,
+    payload: Payload<m::OperationInput>,
+) -> ApiResult<Json<m::OperationPlan>> {
+    let input = body(payload)?;
+    s.query(move |db| db.operation_save(&input)).await.map(Json)
+}
+
+pub(super) async fn operation_show(
+    s: Service,
+    Path(id): Path<String>,
+) -> ApiResult<Json<m::OperationPlan>> {
+    s.query(move |db| db.operation_plan(&id)).await.map(Json)
 }

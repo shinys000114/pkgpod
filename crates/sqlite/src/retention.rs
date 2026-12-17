@@ -43,7 +43,7 @@ fn eligible(format: &str, relative: &str, sha256: &str, raw: bool) -> bool {
             .is_some_and(|(digest, name)| {
                 digest == sha256 && !name.is_empty() && !name.contains('/')
             }),
-        "deb" => raw && relative.ends_with(".deb"),
+        "deb" => raw && (relative.ends_with(".deb") || relative.starts_with("pool/")),
         "rpm" => raw && relative.ends_with(".rpm"),
         _ => false,
     }

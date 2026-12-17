@@ -43,8 +43,8 @@ pub(super) async fn generate(
     let format = c.format.clone();
     let mut inputs = Vec::new();
     let mut mapped = BTreeMap::new();
-    let mut remaining = 128u64 << 20;
-    if files.len() > 10000 {
+    let mut remaining = crate::transfer::INDEX_BYTES as u64;
+    if files.len() > crate::transfer::INDEX_FILES {
         return Err(bad("Registry input exceeds 10000 files"));
     }
     for entry in files {
@@ -103,7 +103,7 @@ pub(super) async fn generate(
             return Err(bad(format!("Ambiguous package alias: {path}")));
         }
     }
-    let mut remaining = 128usize << 20;
+    let mut remaining = crate::transfer::INDEX_BYTES;
     for (path, data) in index.assets {
         remaining = remaining
             .checked_sub(data.len())
@@ -148,6 +148,17 @@ pub(super) async fn generate(
     Ok((entries, fingerprint))
 }
 
+pub(super) fn listing(format: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    match format {
+        "go" => path.ends_with("/@v/list"),
+        "conan" => matches!(name, "search" | "revisions" | "files"),
+        "swift" => !name.contains('.'),
+        "nuget" => name == "index.json",
+        _ => false,
+    }
+}
+
 pub(super) fn content_type(format: &str, path: &str) -> Option<&'static str> {
     if path.ends_with(".asc") {
         return Some("application/pgp-keys");
@@ -182,7 +193,9 @@ pub(super) fn content_type(format: &str, path: &str) -> Option<&'static str> {
         "go" if name == "list" || name.ends_with(".mod") => "text/plain",
         "cargo" if name != "download" && !name.ends_with(".crate") => "text/plain",
         "galaxy" | "pub" if !path.ends_with(".tar.gz") => "application/json",
-        "nuget" if !path.ends_with(".nupkg") => "application/json",
+        "nuget" if path.ends_with(".nuspec") => "application/xml",
+        "nuget" if path.ends_with(".sha512") => "text/plain",
+        "gems" if matches!(name, "names" | "versions") || path.starts_with("info/") => "text/plain",
         _ if path.ends_with(".json") => "application/json",
         _ => "application/octet-stream",
     })

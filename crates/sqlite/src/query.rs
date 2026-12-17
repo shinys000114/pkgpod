@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use pkgpod_model::{
-    Change, Entry, Error, Plan, PlanInput, Preview, Publish, Repo, Repository, Result, Revision,
-    Rollback, Snapshot, Version,
+    Change, Entry, Error, FileMatch, Plan, PlanInput, Preview, Publish, Repo, Repository, Result,
+    Revision, Rollback, SearchMode, Snapshot, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 use crate::{Database, Head, access, plans, storage};
 
-fn rows<T>(
+pub(super) fn rows<T>(
     db: &Connection,
     sql: &str,
     params: impl Params,
@@ -73,7 +73,68 @@ pub(super) fn job(db: &Connection, repo: i64, request_id: &str) -> Result<Option
 
 impl Head {
     fn ceiling(&self, before: Option<u64>) -> u64 {
-        before.map_or(self.number, |n| self.number.min(n.saturating_sub(1)))
+        before.map_or(self.latest, |n| self.latest.min(n.saturating_sub(1)))
+    }
+}
+
+impl Database {
+    /// Read the visible part of one hosted directory at HEAD. Apply the same
+    /// Files scope as snapshot() before counting entries or deriving the
+    /// publication time used by generated Maven metadata.
+    pub fn hosted_snapshot(
+        &self,
+        name: &str,
+        directory: &str,
+        limit: usize,
+    ) -> Result<(Snapshot, i64)> {
+        self.read(|db| {
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            if crate::groups::is_group(db, head.id)? || crate::sources::is_source(db, head.id)? {
+                return Err(Error::NotFound);
+            }
+            let version = head.resolve(db, None)?;
+            // In binary collation '0' immediately follows '/'. This range
+            // uses the path index and never includes a sibling directory.
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT path,sha256,size,version FROM entries
+                 WHERE repo=?1 AND path>=?2 AND path<?3 AND version<=?4
+                   AND (until IS NULL OR until>?4) AND sha256 IS NOT NULL ORDER BY path",
+                )
+                .map_err(storage)?;
+            let mut rows = stmt
+                .query(params![
+                    head.id,
+                    format!("{directory}/"),
+                    format!("{directory}0"),
+                    version
+                ])
+                .map_err(storage)?;
+            let mut files = Vec::new();
+            let mut latest = 0u64;
+            while let Some(row) = rows.next().map_err(storage)? {
+                let file = entry(row).map_err(storage)?;
+                if scope.read(&file.path) {
+                    if files.len() == limit {
+                        return Err(Error::Invalid("Too many registry files".into()));
+                    }
+                    latest = latest.max(row.get(3).map_err(storage)?);
+                    files.push(file);
+                }
+            }
+            let updated = if latest == 0 {
+                0
+            } else {
+                db.query_row(
+                    "SELECT j.created_at FROM versions v JOIN jobs j USING(repo,request_id)
+                     WHERE v.repo=?1 AND v.version=?2",
+                    params![head.id, latest],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?
+            };
+            Ok((Snapshot { version, files }, updated))
+        })
     }
 }
 
@@ -110,40 +171,109 @@ impl Repository for Database {
         self.apply(name, crate::publish::Operation::Publish(op))
     }
 
+    fn restore(&self, name: &str, op: &pkgpod_model::Restore) -> Result<Version> {
+        op.validate()?;
+        self.apply(name, crate::publish::Operation::Restore(op))
+    }
+
     fn rollback(&self, name: &str, op: &Rollback) -> Result<Version> {
         self.apply(name, crate::publish::Operation::Rollback(op))
     }
 
     fn snapshot(&self, name: &str, version: Option<u64>) -> Result<Snapshot> {
+        self.search_snapshot(name, version, "", SearchMode::Contains, usize::MAX)
+    }
+
+    fn file_window(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        filter: FileMatch<'_>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Snapshot> {
         self.read(|db| {
-            let (head, _) = Head::authorized(db, &self.actor, name)?;
-            let version = head.resolve(version)?;
-            let files = if version == head.number {
-                rows(
-                    db,
-                    "SELECT path, sha256, size FROM entries
-                     WHERE repo = ?1 AND until IS NULL AND sha256 IS NOT NULL ORDER BY path",
-                    [head.id],
-                    entry,
-                )?
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            let version = head.resolve(db, version)?;
+            let current = version == head.latest;
+            let sql = if current {
+                "SELECT path, sha256, size FROM entries
+                 WHERE repo = ?1 AND until IS NULL AND sha256 IS NOT NULL"
             } else {
-                rows(
-                    db,
-                    "SELECT path, sha256, size FROM entries
-                     WHERE repo = ?1 AND version <= ?2 AND (until IS NULL OR until > ?2)
-                       AND sha256 IS NOT NULL ORDER BY path",
-                    params![head.id, version],
-                    entry,
-                )?
+                "SELECT path, sha256, size FROM entries
+                 WHERE repo = ?1 AND version <= ?2 AND (until IS NULL OR until > ?2)
+                   AND sha256 IS NOT NULL"
             };
+            // Seek directly into the path index. A prefix binds the inclusive
+            // start of the range until a later exclusive cursor is supplied.
+            let (constraint, start) = match filter {
+                FileMatch::Search(SearchMode::Exact, key) => {
+                    if key <= after {
+                        return Ok(Snapshot {
+                            version,
+                            files: Vec::new(),
+                        });
+                    }
+                    (" AND path = ?3", key)
+                }
+                FileMatch::Search(SearchMode::Prefix, key) if key > after => {
+                    (" AND path >= ?3", key)
+                }
+                _ => (" AND path > ?3", after),
+            };
+            let sql = format!("{sql}{constraint} ORDER BY path");
+            let mut statement = db.prepare_cached(&sql).map_err(storage)?;
+            // At head the query has no version predicate. Slot 2 remains unused.
+            let mut rows = statement
+                .query(params![head.id, version, start])
+                .map_err(storage)?;
+            let mut files = Vec::new();
+            // SQLite lower() folds ASCII only. Keep Unicode matching in Rust
+            // and stop only after counting visible results.
+            while files.len() < limit {
+                let Some(row) = rows.next().map_err(storage)? else {
+                    break;
+                };
+                let path = row.get_ref(0).map_err(storage)?.as_str().map_err(storage)?;
+                // Binary path ordering makes each literal prefix one contiguous range.
+                if let FileMatch::Search(SearchMode::Prefix, prefix) = filter
+                    && !path.starts_with(prefix)
+                {
+                    break;
+                }
+                if !scope.read(path) {
+                    continue;
+                }
+                match filter {
+                    FileMatch::Literal(q) if !path.contains(q) => continue,
+                    FileMatch::Browse(q) | FileMatch::Search(SearchMode::Contains, q)
+                        if !q.is_empty() =>
+                    {
+                        let digest = row.get_ref(1).map_err(storage)?.as_str().map_err(storage)?;
+                        let matched = if matches!(filter, FileMatch::Browse(_)) {
+                            digest.contains(q)
+                        } else {
+                            digest.starts_with(q)
+                        };
+                        if !matched && !path.to_lowercase().contains(q) {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                files.push(entry(row).map_err(storage)?);
+            }
             Ok(Snapshot { version, files })
         })
     }
 
     fn file(&self, name: &str, version: Option<u64>, path: &str) -> Result<Entry> {
         self.read(|db| {
-            let (head, _) = Head::authorized(db, &self.actor, name)?;
-            let version = head.resolve(version)?;
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            if !scope.read(path) {
+                return Err(Error::NotFound);
+            }
+            let version = head.resolve(db, version)?;
             db.query_row(
                 "SELECT path, sha256, size FROM entries
                  WHERE repo = ?1 AND path = ?2 AND version <= ?3
@@ -156,6 +286,16 @@ impl Repository for Database {
             .flatten()
             .ok_or(Error::NotFound)
         })
+    }
+
+    fn jobs(
+        &self,
+        name: &str,
+        kind: pkgpod_model::JobKind,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<pkgpod_model::JobPage> {
+        self.job_page(name, kind, before, limit)
     }
 
     fn versions(&self, name: &str, before: Option<u64>, limit: u32) -> Result<Vec<Version>> {
@@ -180,12 +320,24 @@ impl Repository for Database {
         limit: u32,
     ) -> Result<Vec<Revision>> {
         self.read(|db| {
-            let (head, _) = Head::authorized(db, &self.actor, name)?;
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            if !scope.read(path){return Err(Error::NotFound)}
             rows(
                 db,
-                "SELECT path, sha256, size, version FROM entries
-                 WHERE repo = ?1 AND path = ?2 AND version <= ?3 ORDER BY version DESC LIMIT ?4",
-                params![head.id, path, head.ceiling(before), limit],
+                // Intervals copied only to bridge branch changes are not
+                // edits. Follow first parents and compare actual values.
+                "WITH RECURSIVE lineage(v) AS (
+                    SELECT ?5 UNION ALL
+                    SELECT a.parent FROM lineage l JOIN ancestry a ON a.repo=?1 AND a.version=l.v
+                 )
+                 SELECT e.path,e.sha256,e.size,e.version FROM lineage l
+                 JOIN ancestry a ON a.repo=?1 AND a.version=l.v
+                 JOIN entries e ON e.repo=?1 AND e.path=?2 AND e.version=l.v
+                 LEFT JOIN entries p ON p.repo=?1 AND p.path=?2 AND p.version<=a.parent
+                   AND (p.until IS NULL OR p.until>a.parent)
+                 WHERE l.v<=?3 AND (a.parent+1=e.version OR p.sha256 IS NOT e.sha256 OR p.size IS NOT e.size)
+                 ORDER BY l.v DESC LIMIT ?4",
+                params![head.id, path, head.ceiling(before), limit, head.number],
                 |r| {
                     Ok(Revision {
                         version: r.get(3)?,
@@ -198,10 +350,12 @@ impl Repository for Database {
 
     fn diff(&self, name: &str, from: u64, to: u64) -> Result<Vec<Change>> {
         self.read(|db| {
-            let (head, _) = Head::authorized(db, &self.actor, name)?;
-            head.resolve(Some(from))?;
-            head.resolve(Some(to))?;
-            changes(db, head.id, from, to)
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            head.resolve(db, Some(from))?;
+            head.resolve(db, Some(to))?;
+            let mut result = changes(db, head.id, from, to)?;
+            result.retain(|c| scope.read(&c.path));
+            Ok(result)
         })
     }
 

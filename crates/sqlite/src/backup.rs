@@ -5,6 +5,11 @@
 
 mod catalog;
 mod content;
+pub mod reconcile;
+pub mod recover;
+pub mod schedule;
+mod scope;
+pub use scope::{Coverage, Mode, Scope};
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +30,7 @@ const DB: &str = "catalog.sqlite";
 const MANIFEST: &str = "manifest.json";
 const COMPLETE: &str = "COMPLETE";
 const FORMAT: u32 = 1;
+const SCOPED_FORMAT: u32 = 2;
 const MAX_MANIFEST: u64 = 16 << 20;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -35,6 +41,8 @@ pub struct Report {
     pub object_bytes: u64,
     pub keys: u64,
     pub database_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -89,7 +97,7 @@ fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn publish(out: &Path, build: impl FnOnce(&Path) -> Checked<Report>) -> Checked<Report> {
+fn publish<T>(out: &Path, build: impl FnOnce(&Path) -> Checked<T>) -> Checked<T> {
     if out.try_exists()? {
         return Err(format!("destination already exists: {}", out.display()).into());
     }
@@ -146,7 +154,12 @@ fn read_manifest(root: &Path) -> Checked<Manifest> {
         return Err("backup manifest checksum mismatch".into());
     }
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    if manifest.format != FORMAT
+    let expected = match &manifest.report.coverage {
+        None => FORMAT,
+        Some(c) if !c.scope.full() => SCOPED_FORMAT,
+        Some(_) => return Err("invalid scope for a full backup".into()),
+    };
+    if manifest.format != expected
         || manifest.application_id != APPLICATION
         || catalog::expected_layout(manifest.report.schema).is_none()
     {
@@ -155,7 +168,7 @@ fn read_manifest(root: &Path) -> Checked<Manifest> {
     Ok(manifest)
 }
 
-fn check(root: &Path) -> Checked<Manifest> {
+fn checked_catalog(root: &Path) -> Checked<(Manifest, rusqlite::Connection)> {
     let manifest = read_manifest(root)?;
     let db_path = root.join(DB);
     let digest = content::transfer(&db_path, None, manifest.report.database_bytes)?;
@@ -163,12 +176,31 @@ fn check(root: &Path) -> Checked<Manifest> {
         return Err("backup catalog checksum mismatch".into());
     }
     let db = catalog::inspect(&db_path, manifest.report.schema)?;
+    Ok((manifest, db))
+}
+
+impl Report {
+    fn scope(&self) -> Scope {
+        self.coverage
+            .as_ref()
+            .map(|c| c.scope.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn check(root: &Path) -> Checked<Manifest> {
+    let (manifest, db) = checked_catalog(root)?;
     let keys = content::keys(&db, root, None)?;
     if keys != manifest.key_sha256 || keys.len() as u64 != manifest.report.keys {
         return Err("backup signing key set or checksum mismatch".into());
     }
-    let (count, bytes) = content::objects(&db, root, &[], Operation::VerifyArchive)?;
-    if count != manifest.report.objects || bytes != manifest.report.object_bytes {
+    let scope = manifest.report.scope();
+    let (count, bytes, coverage) =
+        content::objects(&db, root, &[], Operation::VerifyArchive, &scope)?;
+    if count != manifest.report.objects
+        || bytes != manifest.report.object_bytes
+        || coverage != manifest.report.coverage
+    {
         return Err("backup object inventory mismatch".into());
     }
     Ok(manifest)
@@ -177,7 +209,16 @@ fn check(root: &Path) -> Checked<Manifest> {
 /// Verify all references using a private catalog snapshot. Only the database
 /// and signing keys use temporary space. Object bodies are hashed in place.
 pub fn check_live(root: &Path, volumes: &[PathBuf]) -> Result<Report, String> {
-    fn run(root: &Path, volumes: &[PathBuf]) -> Checked<Report> {
+    check_live_with(root, volumes, false)
+}
+
+/// Permit absent lazy bodies, but still verify any locally cached copies.
+pub fn check_live_with(
+    root: &Path,
+    volumes: &[PathBuf],
+    allow_proxy_refetch: bool,
+) -> Result<Report, String> {
+    fn run(root: &Path, volumes: &[PathBuf], scope: &Scope) -> Checked<Report> {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
@@ -186,38 +227,70 @@ pub fn check_live(root: &Path, volumes: &[PathBuf]) -> Result<Report, String> {
         catalog::snapshot(&root.join(DB), &path)?;
         let db = catalog::inspect(&path, SCHEMA)?;
         let keys = content::keys(&db, root, Some(stage.path()))?;
-        let (objects, object_bytes) = content::objects(&db, root, volumes, Operation::CheckLive)?;
+        let (objects, object_bytes, coverage) =
+            content::objects(&db, root, volumes, Operation::CheckLive, scope)?;
         Ok(Report {
             schema: SCHEMA,
             objects,
             object_bytes,
+            coverage,
             keys: keys.len() as u64,
             database_bytes: regular(&path)?,
         })
     }
-    run(root, volumes).map_err(|e| e.to_string())
+    let scope = Scope {
+        mode: if allow_proxy_refetch {
+            Mode::ExcludeProxy
+        } else {
+            Mode::Full
+        },
+        repositories: Vec::new(),
+    };
+    run(root, volumes, &scope).map_err(|e| e.to_string())
 }
 
 /// Online snapshot. Missing proxy content blocks publication: a successful
 /// backup can be restored without an upstream server or a local cache.
 pub fn create(root: &Path, out: &Path, volumes: &[PathBuf]) -> Result<Report, String> {
+    create_scoped(root, out, volumes, &Scope::default())
+}
+
+pub fn create_scoped(
+    root: &Path,
+    out: &Path,
+    volumes: &[PathBuf],
+    scope: &Scope,
+) -> Result<Report, String> {
+    create_point(root, out, volumes, scope, || Ok(()), |_| Ok(())).map_err(|e| e.to_string())
+}
+
+fn create_point(
+    root: &Path,
+    out: &Path,
+    volumes: &[PathBuf],
+    scope: &Scope,
+    pinned: impl FnOnce() -> Checked<()>,
+    admit: impl FnOnce(&Path) -> Checked<()>,
+) -> Checked<Report> {
     publish(out, |stage| {
         let path = stage.join(DB);
-        catalog::snapshot(&root.join(DB), &path)?;
+        catalog::snapshot_at(&root.join(DB), &path, pinned)?;
         let db = catalog::inspect(&path, SCHEMA)?;
         let keys = content::keys(&db, root, Some(stage))?;
-        let (objects, object_bytes) = content::objects(&db, root, volumes, Operation::Copy(stage))?;
+        let (objects, object_bytes, coverage) =
+            content::objects(&db, root, volumes, Operation::Copy(stage), scope)?;
         drop(db);
         let size = regular(&path)?;
         let report = Report {
             schema: SCHEMA,
             objects,
             object_bytes,
+            coverage,
             keys: keys.len() as u64,
             database_bytes: size,
         };
         let manifest = Manifest {
-            format: FORMAT,
+            format: if scope.full() { FORMAT } else { SCOPED_FORMAT },
             application_id: APPLICATION,
             catalog_sha256: content::transfer(&path, None, size)?,
             key_sha256: keys,
@@ -230,9 +303,9 @@ pub fn create(root: &Path, out: &Path, volumes: &[PathBuf]) -> Result<Report, St
         write(&stage.join(MANIFEST), &bytes)?;
         let digest = hex::encode(Sha256::digest(&bytes));
         write(&stage.join(COMPLETE), format!("{digest}\n").as_bytes())?;
+        admit(stage)?;
         Ok(report)
     })
-    .map_err(|e| e.to_string())
 }
 
 /// Validate a completed backup in place. Nothing is created in the backup.
@@ -245,7 +318,43 @@ pub fn verify(backup: &Path) -> Result<Report, String> {
 /// Preserve the catalog byte-for-byte. Normal server startup migrates the
 /// restored copy transactionally, without writing to the backup.
 pub fn restore(backup: &Path, out: &Path) -> Result<Report, String> {
+    restore_checked(backup, out, None)
+}
+
+/// Restore with reviewed evidence into a new private stage. Keep the ordinary
+/// byte-preserving restore for isolated recovery drills.
+pub fn restore_checked(
+    backup: &Path,
+    out: &Path,
+    review: Option<(&Path, &str)>,
+) -> Result<Report, String> {
+    restore_with(backup, out, review, &[], false)
+}
+
+/// Supplement only the intentionally omitted objects. Missing or corrupt
+/// included objects must fail verification even if another copy exists.
+pub fn restore_with(
+    backup: &Path,
+    out: &Path,
+    review: Option<(&Path, &str)>,
+    object_roots: &[PathBuf],
+    allow_proxy_refetch: bool,
+) -> Result<Report, String> {
     let manifest = check(backup).map_err(|e| e.to_string())?;
+    if let Some(c) = &manifest.report.coverage {
+        if c.external_objects > 0 && object_roots.is_empty() {
+            return Err("supplemental bodies required; provide --object-root PATH".into());
+        }
+        if c.refetchable_objects > 0 && object_roots.is_empty() && !allow_proxy_refetch {
+            return Err(
+                "proxy bodies omitted; provide --object-root PATH or --allow-proxy-refetch".into(),
+            );
+        }
+    }
+    let proof = review
+        .map(|(path, digest)| reconcile::prepare(&manifest, path, digest))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     publish(out, |stage| {
         let path = stage.join(DB);
         if content::transfer(
@@ -260,8 +369,40 @@ pub fn restore(backup: &Path, out: &Path) -> Result<Report, String> {
         if content::keys(&db, backup, Some(stage))? != manifest.key_sha256 {
             return Err("signing keys changed during restore".into());
         }
-        content::objects(&db, backup, &[], Operation::Copy(stage))?;
-        Ok(manifest.report)
+        let (objects, object_bytes, coverage) = content::objects(
+            &db,
+            backup,
+            object_roots,
+            Operation::Restore {
+                stage,
+                allow_proxy_refetch,
+            },
+            &manifest.report.scope(),
+        )?;
+        drop(db);
+        let mut report = manifest.report;
+        report.objects = objects;
+        report.object_bytes = object_bytes;
+        report.coverage = coverage.filter(|c| c.refetchable_objects > 0);
+        if let Some(evidence) = proof {
+            reconcile::apply(stage, &evidence)?;
+            report.schema = SCHEMA;
+            report.database_bytes = regular(&path)?;
+        }
+        Ok(report)
     })
     .map_err(|e| e.to_string())
+}
+
+fn new_destination(path: &Path) -> Checked<PathBuf> {
+    if path.try_exists()? {
+        return Err("destination already exists".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent
+        .canonicalize()?
+        .join(path.file_name().ok_or("expected a new directory name")?))
 }

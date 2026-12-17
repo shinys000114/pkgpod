@@ -6,6 +6,7 @@ use super::{Error, capacity, copy_verified, valid_digest, volume::Disk};
 use std::{
     fs,
     io::{self, Seek, Write},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tempfile::NamedTempFile;
 
@@ -17,6 +18,9 @@ pub(super) struct Cache {
     directory: Disk,
     limit: u64,
     reserve_bytes: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    fallbacks: AtomicU64,
 }
 
 impl Cache {
@@ -35,6 +39,9 @@ impl Cache {
             directory,
             limit,
             reserve_bytes,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
         })
     }
 
@@ -89,6 +96,9 @@ impl Cache {
             entries.push((meta.modified()?, item.path(), meta.len()));
             used = used.saturating_add(meta.len());
         }
+        if used <= self.limit - size && entries.len() < MAX_ENTRIES {
+            return Ok(());
+        }
         entries.sort_unstable();
         let mut remaining = entries.len();
         for (_, path, bytes) in entries {
@@ -105,9 +115,21 @@ impl Cache {
 
     fn fetch(&self, source: &mut fs::File, hash: &str, size: u64) -> Result<fs::File, Error> {
         if let Some(file) = self.hit(hash, size)? {
+            self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(file);
         }
-        // Coordinate fills across independently opened Store instances.
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        // Keep eviction and insertion serialized across stores, but never
+        // queue foreground reads behind an unrelated multi-GiB copy.
+        #[cfg(unix)]
+        let _guard = {
+            self.check()?;
+            let lock = fs::File::open(&self.directory.root)?;
+            lock.try_lock().map_err(io::Error::from)?;
+            self.check()?;
+            lock
+        };
+        #[cfg(not(unix))]
         let _guard = self.directory.lock(true)?;
         if let Some(file) = self.hit(hash, size)? {
             return Ok(file);
@@ -135,10 +157,37 @@ impl Cache {
                 Ok(file) => return Ok(file),
                 // A detached or full SSD must not interrupt access to an
                 // intact canonical copy, even after a partial cache write.
-                Err(Error::Io(_)) => source.rewind()?,
+                Err(Error::Io(_)) => {
+                    self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                    source.rewind()?;
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(source)
+    }
+}
+
+/// A cache samples eligible reads on the first lookup. Empty and oversized
+/// files bypass it. Counters start at process startup. Availability is
+/// checked separately so collecting metrics never scans the cache tree.
+#[derive(Debug, serde::Serialize)]
+pub struct CacheStatus {
+    pub online: bool,
+    pub limit_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub fallbacks: u64,
+}
+
+impl super::Store {
+    pub fn cache_status(&self) -> Option<CacheStatus> {
+        self.cache.as_ref().map(|cache| CacheStatus {
+            online: cache.check().is_ok(),
+            limit_bytes: cache.limit,
+            hits: cache.hits.load(Ordering::Relaxed),
+            misses: cache.misses.load(Ordering::Relaxed),
+            fallbacks: cache.fallbacks.load(Ordering::Relaxed),
+        })
     }
 }

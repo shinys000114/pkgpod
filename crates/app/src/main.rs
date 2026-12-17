@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
+#[cfg(feature = "server")]
+mod recovery;
+#[cfg(feature = "server")]
+mod storage;
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
@@ -21,18 +25,89 @@ struct Options {
     cmd: Action,
 }
 
+#[cfg(feature = "server")]
+#[derive(Subcommand)]
+enum Config {
+    /// Check syntax, optionally testing local paths, TLS files and ports.
+    Check {
+        #[arg(long)]
+        host: bool,
+        #[command(flatten)]
+        flags: Box<pkgpod_server::startup::Flags>,
+    },
+    /// Show the local settings and the precedence of their sources.
+    Show {
+        #[command(flatten)]
+        flags: Box<pkgpod_server::startup::Flags>,
+    },
+}
+
+#[cfg(feature = "server")]
+fn config_error(message: String, json: bool) -> ExitCode {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::json!({"code":"invalid_config","message":message})
+        );
+    } else {
+        eprintln!("pkgpod: {message}");
+    }
+    ExitCode::from(2)
+}
+
 #[derive(Subcommand)]
 enum Action {
+    /// Schedule local backups, rehearse recovery and extract selected files.
+    #[cfg(feature = "server")]
+    Recovery(recovery::Recovery),
+    /// Inspect local startup configuration without opening a catalog.
+    #[cfg(feature = "server")]
+    #[command(subcommand)]
+    Config(Config),
+    /// Locate, replicate or move verified objects on registered local volumes.
+    #[cfg(feature = "server")]
+    Storage(storage::Storage),
     /// Initialize the first administrator of a local catalog.
     #[cfg(feature = "server")]
     Init {
         #[arg(long)]
-        data_dir: std::path::PathBuf,
+        config: Option<std::path::PathBuf>,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
         #[arg(long)]
         admin: String,
         /// Read the password as one line from standard input.
         #[arg(long, required = true)]
         password_stdin: bool,
+    },
+    /// Estimate a mirror from a local copy of signed APT indexes without fetching packages.
+    #[cfg(feature = "server")]
+    InspectApt(pkgpod_server::InspectApt),
+    /// Verify exported APT metadata offline against independently recorded values.
+    #[cfg(feature = "server")]
+    VerifyAptProof {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+        /// Expected SHA-256 of the original InRelease file.
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Register one existing local, unencrypted OpenPGP v4 primary signing key.
+    #[cfg(feature = "server")]
+    ImportSigningKey {
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// New key ID. Existing IDs are never replaced.
+        #[arg(long)]
+        id: String,
+        /// Binary or ASCII-armored key file, accessible to the owner only.
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// Full expected fingerprint in hexadecimal without spaces.
+        #[arg(long)]
+        fingerprint: String,
     },
     /// Preview or confirm offline removal of unreferenced objects at least 24 hours old.
     #[cfg(feature = "server")]
@@ -51,14 +126,19 @@ enum Action {
     /// Verify a running or stopped catalog, its signing keys and every referenced object.
     #[cfg(feature = "server")]
     Check {
+        /// Count missing refetchable proxy objects separately. Verify cached copies.
+        #[arg(long)]
+        allow_proxy_refetch: bool,
         #[arg(long)]
         data_dir: std::path::PathBuf,
         #[arg(long)]
         volume: Vec<std::path::PathBuf>,
     },
-    /// Back up an existing catalog, all historical objects and signing keys.
+    /// Back up the entire catalog and signing keys, with configurable object coverage.
     #[cfg(feature = "server")]
     Backup {
+        #[command(flatten)]
+        selection: recovery::BackupSelection,
         #[arg(long)]
         data_dir: std::path::PathBuf,
         #[arg(long)]
@@ -76,11 +156,22 @@ enum Action {
     /// Restore a verified backup into a new data directory.
     #[cfg(feature = "server")]
     Restore {
+        #[command(flatten)]
+        supplement: recovery::Supplement,
+        /// Independent final issuance and delivery ledger from recovery evidence.
+        #[arg(long, requires = "apply")]
+        evidence: Option<std::path::PathBuf>,
+        /// Confirm the exact digest printed by recovery reconcile.
+        #[arg(long, value_name = "DIGEST", requires = "evidence")]
+        apply: Option<String>,
         #[arg(long)]
         input: std::path::PathBuf,
         #[arg(long)]
         data_dir: std::path::PathBuf,
     },
+    #[cfg(feature = "server")]
+    #[command(hide = true)]
+    PrepareSync,
     /// Run scheduled mirror and proxy refreshes without an HTTP listener.
     #[cfg(feature = "server")]
     Worker {
@@ -93,61 +184,53 @@ enum Action {
         /// Permit this exact upstream base URL, including trailing slash. Repeat as needed.
         #[arg(long)]
         allow_upstream: Vec<String>,
+        /// Policy shared with the server.
+        #[arg(long)]
+        upstream_config: Option<std::path::PathBuf>,
         /// Leave this many bytes free on each object volume.
         #[arg(long, default_value_t = 0)]
         reserve_bytes: u64,
+        /// TOML bandwidth limits for this worker process.
+        #[arg(long)]
+        bandwidth: Option<std::path::PathBuf>,
+        /// Optional TOML calendar shared with the server.
+        #[arg(long)]
+        sync_schedule: Option<std::path::PathBuf>,
         /// Process all currently due sources and exit. Any failed refresh returns an error.
         #[arg(long)]
         once: bool,
     },
-    /// Start the local server on a loopback address.
+    /// Render a webhook policy against one local JSON event without sending it.
+    #[cfg(feature = "server")]
+    WebhookPreview {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        sample: std::path::PathBuf,
+    },
+    /// Start the server (loopback by default, external binding requires production TLS).
     #[cfg(feature = "server")]
     Serve {
-        /// Browser origin for optional passkey sign-in, e.g. https://packages.example.org.
+        #[command(flatten)]
+        flags: Box<pkgpod_server::startup::Flags>,
+        /// Use a disposable uninitialized catalog without accounts for local tests.
         #[arg(long)]
-        passkey_origin: Option<String>,
-        /// Leave scheduled mirror and proxy refreshes to a separate pkgpod worker.
-        #[arg(long)]
-        external_worker: bool,
-        /// Leave this many bytes free on each object volume (0 disables the check).
-        #[arg(long, default_value_t = 0)]
-        reserve_bytes: u64,
+        dev: bool,
+        /// Enable Streamable HTTP MCP on the management listener with OAuth resource settings.
+        #[arg(long, conflicts_with = "dev", value_name = "TOML")]
+        mcp_config: Option<std::path::PathBuf>,
         /// Send signed repository version events to this endpoint.
         #[arg(long, requires = "webhook_key_file")]
         webhook_url: Option<String>,
         /// File containing the webhook signing key.
         #[arg(long, requires = "webhook_url")]
         webhook_key_file: Option<std::path::PathBuf>,
-        /// Additional pre-mounted object root. Repeat for multiple volumes.
-        #[arg(long)]
-        volume: Vec<std::path::PathBuf>,
-        /// Existing SSD directory for verified read-through copies.
-        #[arg(long, requires = "cache_bytes")]
-        cache_dir: Option<std::path::PathBuf>,
-        /// Maximum cached payload bytes.
-        #[arg(long, requires = "cache_dir")]
-        cache_bytes: Option<u64>,
-        /// Use a disposable uninitialized catalog without accounts for local tests.
-        #[arg(long)]
-        dev: bool,
-        /// Permit this exact upstream base URL, including trailing slash. Repeat as needed.
-        #[arg(long)]
-        allow_upstream: Vec<String>,
-        /// Advertise HTTPS URLs and secure cookies behind an HTTPS reverse proxy.
-        /// The local HTTP listener still requires the proxy to preserve Host.
-        #[arg(long, conflicts_with = "tls_cert")]
-        public_https: bool,
-        /// PEM certificate chain for a direct HTTPS listener.
-        #[arg(long, requires = "tls_key")]
-        tls_cert: Option<std::path::PathBuf>,
-        /// PEM private key for the HTTPS listener.
-        #[arg(long, requires = "tls_cert")]
-        tls_key: Option<std::path::PathBuf>,
-        #[arg(long, default_value = "127.0.0.1:9090")]
-        listen: std::net::SocketAddr,
-        /// New or existing data directory belonging to the rewrite.
-        #[arg(long)]
-        data_dir: std::path::PathBuf,
+        /// Include reference, channel, job and operation events alongside versions.
+        #[arg(long, requires = "webhook_url")]
+        webhook_all_events: bool,
+        /// Select events and render custom JSON at enqueue time.
+        #[arg(long, requires = "webhook_url", conflicts_with = "webhook_all_events")]
+        webhook_config: Option<std::path::PathBuf>,
     },
     #[command(flatten)]
     Client(Box<pkgpod_client::Command>),
@@ -164,6 +247,19 @@ fn report(result: Result<pkgpod_server::backup::Report, String>, json: bool) -> 
                     "Verified schema {}, {} objects ({} bytes), {} signing keys",
                     value.schema, value.objects, value.object_bytes, value.keys
                 );
+                if let Some(c) = &value.coverage {
+                    println!(
+                        "Coverage {:?}, selected repositories {:?}. Entire catalog and key set included.",
+                        c.scope.mode, c.scope.repositories
+                    );
+                    println!(
+                        "Omitted: {} external objects ({} bytes), {} refetchable proxy objects ({} bytes)",
+                        c.external_objects,
+                        c.external_bytes,
+                        c.refetchable_objects,
+                        c.refetchable_bytes
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -185,6 +281,24 @@ fn report(result: Result<pkgpod_server::backup::Report, String>, json: bool) -> 
 async fn main() -> ExitCode {
     let args = Options::parse();
     match args.cmd {
+        #[cfg(feature = "server")]
+        Action::InspectApt(plan) => {
+            return plan.run(args.json);
+        }
+        #[cfg(feature = "server")]
+        Action::PrepareSync => {
+            return match pkgpod_server::prepare_sync().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("sync preparation failed: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(feature = "server")]
+        Action::Recovery(recovery) => return recovery.run(args.json),
+        #[cfg(feature = "server")]
+        Action::Storage(storage) => return storage.run(args.json),
         #[cfg(feature = "server")]
         Action::Cleanup {
             data_dir,
@@ -222,20 +336,30 @@ async fn main() -> ExitCode {
             };
         }
         #[cfg(feature = "server")]
-        Action::Check { data_dir, volume } => {
+        Action::Check {
+            data_dir,
+            volume,
+            allow_proxy_refetch,
+        } => {
             return report(
-                pkgpod_server::backup::check_live(&data_dir, &volume),
+                pkgpod_server::backup::check_live_with(&data_dir, &volume, allow_proxy_refetch),
                 args.json,
             );
         }
         #[cfg(feature = "server")]
         Action::Backup {
+            selection,
             data_dir,
             output,
             volume,
         } => {
             return report(
-                pkgpod_server::backup::create(&data_dir, &output, &volume),
+                pkgpod_server::backup::create_scoped(
+                    &data_dir,
+                    &output,
+                    &volume,
+                    &selection.scope(),
+                ),
                 args.json,
             );
         }
@@ -244,15 +368,108 @@ async fn main() -> ExitCode {
             return report(pkgpod_server::backup::verify(&input), args.json);
         }
         #[cfg(feature = "server")]
-        Action::Restore { input, data_dir } => {
-            return report(pkgpod_server::backup::restore(&input, &data_dir), args.json);
+        Action::Restore {
+            supplement,
+            input,
+            data_dir,
+            evidence,
+            apply,
+        } => {
+            let review = evidence.as_deref().zip(apply.as_deref());
+            if review.is_none() && !args.json {
+                eprintln!(
+                    "Restoring an isolated copy without issuance evidence. Reconcile a final ledger before reusing existing version addresses."
+                );
+            }
+            return report(
+                pkgpod_server::backup::restore_with(
+                    &input,
+                    &data_dir,
+                    review,
+                    &supplement.object_root,
+                    supplement.allow_proxy_refetch,
+                ),
+                args.json,
+            );
+        }
+        #[cfg(feature = "server")]
+        Action::VerifyAptProof {
+            input,
+            fingerprint,
+            sha256,
+        } => match pkgpod_server::verify_apt_proof(&input, &fingerprint, &sha256) {
+            Ok(()) if args.json => println!(
+                "{}",
+                serde_json::json!({"verified":true,"fingerprint":fingerprint,"sha256":sha256})
+            ),
+            Ok(()) => println!("Verified InRelease {sha256} signed by {fingerprint}"),
+            Err(error) => {
+                if args.json {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"code":"verification_failed","message":error})
+                    );
+                } else {
+                    eprintln!("pkgpod: {error}");
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        #[cfg(feature = "server")]
+        Action::ImportSigningKey {
+            data_dir,
+            id,
+            file,
+            fingerprint,
+        } => match pkgpod_server::import_signing_key(&data_dir, &id, &file, &fingerprint) {
+            Ok(key) if args.json => println!("{}", serde_json::json!(key)),
+            Ok(key) => println!("Registered {} {}", key.id, key.fingerprint),
+            Err(error) => {
+                if args.json {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"code":"key_import_failed","message":error})
+                    );
+                } else {
+                    eprintln!("pkgpod: {error}");
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        #[cfg(feature = "server")]
+        Action::Config(config) => {
+            let (flags, host) = match config {
+                Config::Check { flags, host } => (flags, host),
+                Config::Show { flags } => (flags, false),
+            };
+            let mut startup = match flags.load() {
+                Ok(s) => s,
+                Err(e) => return config_error(e, args.json),
+            };
+            if host && let Err(e) = startup.check_host() {
+                return config_error(e, args.json);
+            }
+            if let Err(e) = pkgpod_client::print_startup(&startup.report, args.json) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
         }
         #[cfg(feature = "server")]
         Action::Init {
+            config,
             data_dir,
             admin,
             password_stdin: _,
         } => {
+            let input = pkgpod_server::startup::Flags {
+                config,
+                data_dir,
+                ..Default::default()
+            };
+            let data_dir = match input.load() {
+                Ok(s) => s.effective.data_dir.expect("validated directory"),
+                Err(e) => return config_error(e, args.json),
+            };
             let result = pkgpod_client::read_password()
                 .and_then(|password| pkgpod_server::initialize(&data_dir, &admin, &password));
             if let Err(e) = result {
@@ -270,14 +487,20 @@ async fn main() -> ExitCode {
             data_dir,
             volume,
             allow_upstream,
+            upstream_config,
             reserve_bytes,
+            bandwidth,
+            sync_schedule,
             once,
         } => {
             match pkgpod_server::worker::run(
                 &data_dir,
                 &volume,
                 &allow_upstream,
+                upstream_config.as_deref(),
                 reserve_bytes,
+                bandwidth.as_deref(),
+                sync_schedule.as_deref(),
                 once,
             )
             .await
@@ -303,39 +526,35 @@ async fn main() -> ExitCode {
             }
         }
         #[cfg(feature = "server")]
+        Action::WebhookPreview { config, sample } => {
+            match pkgpod_server::WebhookPolicy::load(&config).and_then(|p| p.preview(&sample)) {
+                Ok(output) => println!("{output}"),
+                Err(e) => return config_error(e, args.json),
+            }
+        }
+        #[cfg(feature = "server")]
         Action::Serve {
-            passkey_origin,
-            external_worker,
-            reserve_bytes,
+            flags,
+            dev,
+            mcp_config,
             webhook_url,
             webhook_key_file,
-            listen,
-            data_dir,
-            volume,
-            cache_dir,
-            cache_bytes,
-            dev,
-            allow_upstream,
-            public_https,
-            tls_cert,
-            tls_key,
+            webhook_all_events,
+            webhook_config,
         } => {
+            let startup = match flags.load() {
+                Ok(s) => s,
+                Err(e) => return config_error(e, args.json),
+            };
             if let Err(e) = pkgpod_server::serve(
-                listen,
-                &data_dir,
                 dev,
                 pkgpod_server::ServeOptions {
-                    passkey_origin,
-                    external_worker,
-                    reserve_bytes,
+                    startup,
+                    mcp_config,
                     webhook_url,
                     webhook_key_file,
-                    upstreams: allow_upstream,
-                    public_https,
-                    https: tls_cert.zip(tls_key),
-                    volumes: volume,
-                    cache: cache_dir,
-                    cache_bytes: cache_bytes.unwrap_or(0),
+                    webhook_all_events,
+                    webhook_config,
                 },
             )
             .await

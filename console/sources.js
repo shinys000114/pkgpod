@@ -3,10 +3,27 @@
 
 const sourcesUrl = accountUrl('sources');
 const syncRoute = repo => route(repo,'/sync');
-const apkWarning = '서명 없는 APK v2 색인입니다. 배포자의 서명을 확인할 수 없으므로 신뢰하는 원본만 사용하세요.';
-const sourceModes = {mirror:'미러',proxy:'프록시'};
-const sourceInterval = seconds => seconds ? seconds.toLocaleString('ko-KR')+'초마다' : '수동';
-const sourceState = source => source.last_error ? badge('동기화 실패','delete') : badge('동기화 완료','edit');
+const cranWarning = tr("MD5sum cannot verify publisher identity. Use a trusted source. SHA256 is checked when present.");
+const ipkWarning = tr("Packages.sig is forwarded unchanged if present. Verify it with opkg.");
+const condaTargets = platforms => tr("Platforms · ")+[...new Set([...(platforms.length ? platforms : ['linux-64']),'noarch'])].join(', ');
+const apkWarning = tr("Unsigned APK v2 index. Use only trusted sources because publisher signatures are unavailable.");
+const pacmanWarning = tr("Two unsigned indexes publish unsigned. If one signature is missing or invalid, the previous version remains public.");
+const fileModes = {
+  manifest:tr("Manifest (manifest.json)"),directory:tr("HTTP directory listing"),'on-demand':tr("HTTP paths on demand")
+};
+const fileModeHints = {
+  manifest:tr("Read paths, SHA-256 and sizes from the upstream manifest.json."),
+  directory:tr("Follow links under the HTML listing. Up to 4,096 directories, 100,000 files and 10 GiB per file."),
+  'on-demand':tr("Fetch matching upstream paths on demand without an index. Limits are 10 GiB per file, 10,000 cached files and 16 GiB total.")
+};
+function fileModeSummary(input) {
+  if (input.url.startsWith('rsync://')) return div('',badge('rsync'),small(localized('Selected regular files from the approved module.', '허용한 모듈에서 선택한 일반 파일을 수집합니다.')));
+  const mode = input.files_mode || 'manifest';
+  return div('',badge(fileModes[mode]),small(fileModeHints[mode]));
+}
+const sourceModes = {mirror:tr("Mirror"),proxy:tr("Proxy")};
+const sourceInterval = seconds => seconds ? seconds.toLocaleString(uiLocale)+tr(" s interval") : tr("Manual");
+const sourceState = source => source.last_error ? badge(tr("Sync failed"),'delete') : badge(tr("Sync complete"),'edit');
 
 async function sourcesView() {
   const sources = await api('/sources');
@@ -15,92 +32,182 @@ async function sourcesView() {
     return div('row wrap spread account-row',div('flex',
       div('row wrap',link(input.name,syncRoute(input.name)),badge(sourceModes[input.mode]),
         mono(formats[input.config.format]+' · v'+version),sourceState(source)),
-      mono(input.url),small('최근 확인 '+when(checked_at)+' · '+sourceInterval(input.interval))),
-      link('설치 안내',distributionRoute(input.name),'btn'));
+      mono(input.url),input.config.format === 'files' && small(fileModes[input.files_mode || 'manifest']),
+      input.config.format === 'deb' && aptSummary(input.config),
+      small(tr("Last checked ")+when(checked_at)+' · '+sourceInterval(input.interval))),
+      link(tr("Installation"),distributionRoute(input.name),'btn'));
   });
-  return [title('미러와 프록시',link('업스트림 연결',sourcesUrl+'/new','btn primary'),
-    '다른 서버의 파일을 검증한 후 읽기 전용 저장소로 공개합니다.'),
-    cards.length ? div('panel',cards) : empty('server','연결한 업스트림이 없습니다',
-      '미러는 모든 파일을 저장하고 프록시는 요청받은 파일을 저장합니다.')];
+  return [title(tr("Mirrors and proxies"),link(tr("Upstream connection"),sourcesUrl+'/new','btn primary'),
+    tr("Verify files from another server and publish a read-only repository.")),
+    cards.length ? div('panel',cards) : empty('server',tr("No upstreams yet"),
+      tr("Mirrors store all selected files. Proxies store requested files."))];
 }
 
-function sourceEditor(repos) {
+function sourceEditor(repos,{presets}) {
   const name = el('input',{required:true,maxlength:64,placeholder:'upstream-stable'});
   const url = el('input',{type:'url',required:true,placeholder:'https://example.org/archive/'});
-  const mode = select('동기화 방식',Object.entries(sourceModes));
+  const mode = select(tr("Sync mode"),Object.entries(sourceModes));
+  const files = select(tr("Import files"),[]);
+  const filesField = field(tr("Import files"),files);
+  function updateFiles(format) {
+    filesField.hidden = files.disabled = format !== 'files';
+    if (files.dataset.mode !== mode.value) {
+      const method = mode.value === 'mirror' ? 'directory' : 'on-demand';
+      files.replaceChildren(option('manifest',fileModes.manifest),option(method,fileModes[method]));
+      files.dataset.mode = mode.value;
+    }
+    return fileModeHints[files.value];
+  }
   const interval = el('input',{type:'number',min:0,max:604800,required:true,value:0});
   const hint = small('');
   mode.onchange = () => {
-    hint.textContent = mode.value === 'mirror' ? '동기화할 때 모든 파일을 내려받습니다.' :
-      '목록을 먼저 동기화하고 요청받은 파일만 내려받습니다.';
+    hint.textContent = mode.value === 'mirror' ? tr("Download all files on sync.") :
+      files.disabled ? tr("Store requested files. CRAN fetches indexes during sync.") :
+      files.value === 'on-demand' ? tr("Each sync pins files already fetched.") :
+        tr("Sync the list first and store requested files only.");
   };
   mode.onchange();
-  const controls = div('stack',field('새 저장소 이름',name),field('업스트림 주소',url),
-    small('서버에서 --allow-upstream으로 허용한 HTTP 또는 HTTPS 기본 주소를 입력하세요. 끝에 /가 필요합니다.'),
-    div('dist-fields',field('동기화 방식',mode),field('동기화 간격(초)',interval)),
-    hint,small('수동은 0, 자동은 60~604,800초입니다.'));
+  const preset = select(tr("Built-in presets"),[['manual',tr("Custom")],...presets.map(p => [p.id,p.id+' · '+p.operator])]);
+  const presetDetails = div('stack');
+  const controls = div('stack',field(tr("Built-in presets"),preset),presetDetails,field(tr("New repository name"),name),field(tr("Upstream URL"),url),
+    small(localized('Use an approved HTTP(S) base or rsync mirror URL ending in /.','서버가 허용한 HTTP(S) 또는 rsync 미러 주소를 입력하세요. 끝에 /가 필요합니다.')),
+    div('dist-fields',field(tr("Sync mode"),mode),field(tr("Sync interval (seconds)"),interval)),
+    hint,small(tr("Use 0 for manual or 60–604,800 seconds for automatic sync.")));
   const label = el('input',{required:true,maxlength:64,placeholder:'upstream-archive'});
   const armor = el('textarea',{required:true,rows:6,spellcheck:'false',class:'mono',
     placeholder:'-----BEGIN PGP PUBLIC KEY BLOCK-----'});
-  const fields = div('stack',field('공개키 ID',label),field('업스트림 공개키 (ASCII Armor)',armor),
-    small('원본 메타데이터의 서명을 검증할 공개키를 붙여 넣으세요. 비밀키는 입력하지 마세요.'));
+  const fields = div('stack',field(tr("Public key ID"),label),field(tr("Upstream public key (ASCII armor)"),armor),
+    small(tr("Paste the public key for verifying upstream metadata. Never enter a private key.")));
+  const images = el('textarea',{required:true,rows:3,spellcheck:'false',class:'mono',placeholder:'demo/app:latest'});
+  const pullThrough = el('input',{type:'checkbox'});
+  pullThrough.onchange = () => { images.required = !pullThrough.checked; images.readOnly = pullThrough.checked; };
+  const ociFields = div('stack',field(tr("OCI images"),images),
+    el('label',{},pullThrough,localized('Pull any image in this public proxy namespace on demand', '이 공개 프록시 범위의 모든 이미지를 요청 시 가져오기')),
+    small(tr("One image per line with tag or SHA-256 digest. Up to 64 images.")));
+  const packages = el('textarea',{required:true,rows:3,placeholder:'demo@1.2.0'});
+  const packageFields = div('stack',field(tr("Packages to sync"),packages),
+    small(tr("Enter 1–64 names or name@version pairs. A name alone selects all indexed versions.")));
+  const condaArch = el('input',{required:true,value:'linux-64',placeholder:'linux-64, osx-arm64'});
+  const condaFields = div('stack',field(tr("Conda platforms"),condaArch),
+    small(tr("Enter up to 16 separated by commas or spaces. Includes noarch automatically.")));
   const apkArch = el('input',{required:true,value:'x86_64',placeholder:'x86_64, aarch64'});
-  const apkFields = div('stack',field('APK 아키텍처',apkArch),
-    small('1~16개를 쉼표 또는 공백으로 나누세요. 예시 x86_64, aarch64'),
-    small('전체 아키텍처의 패키지 용량 합계가 128 MiB 이하여야 합니다.'),div('box',apkWarning));
-  function bind(prefix) {
+  const apkFields = div('stack',field(tr("APK architectures"),apkArch),
+    small(tr("Enter 1–16 separated by commas or spaces, e.g. x86_64, aarch64.")),
+    small(tr("Mirror package total must fit in 128 MiB.")),div('box',apkWarning));
+  const pacmanDB = el('input',{required:true,value:'pkgpod',maxlength:64,placeholder:'core'});
+  const pacmanKey = el('textarea',{rows:5,spellcheck:'false',class:'mono',
+    placeholder:'-----BEGIN PGP PUBLIC KEY BLOCK-----'});
+  const pacmanFields = div('stack',field(tr("pacman database name"),pacmanDB),
+    small(tr("Enter core to sync core.db and core.files.")),
+    field(tr("Arch index public key (ASCII armor)"),pacmanKey),
+    small(tr("Signed indexes require a public key. pacman verifies package signatures.")),div('box',pacmanWarning));
+  function bind(prefix,form,{format,suite,components,arch,suites}) {
+    preset.onchange = () => {
+      const p = presets.find(item => item.id === preset.value);
+      presetDetails.replaceChildren();
+      if (!p) return;
+      url.value = p.url;
+      mode.value = p.modes[0];
+      mode.onchange();
+      format.value = p.format;
+      suites.reset();
+      files.value = 'manifest';
+      if (p.format === 'deb') {
+        suite.value = p.suites[0];
+        components.value = p.components[0];
+        arch.value = p.architectures[0];
+      }
+      const notes = [p.suites.join(', '),p.components.join(', '),p.architectures.join(', ')].filter(Boolean);
+      presetDetails.append(small(tr("Built-in · Revision ")+p.revision+tr(" · Source operator ")+p.operator),
+        small(tr("Unverified example. Check the URL and scope before use.")));
+      if (notes.length) presetDetails.append(small(notes.join(' · ')));
+      if (p.moving.length) presetDetails.append(small(tr("Moving alias · ")+p.moving.join(', ')));
+      if (p.format === 'apk' || p.format === 'rpm') presetDetails.append(small(tr("Include the subdirectory serving the index.")));
+      form.dispatchEvent(new Event('input'));
+    };
     let custom = false;
     prefix.oninput = () => { custom = true; };
     name.oninput = () => { if (!custom) prefix.value = name.value; };
   }
   function review(config) {
     const base = new URL(url.value);
-    if (!['http:','https:'].includes(base.protocol) || base.username || base.password ||
+    if (!['http:','https:','rsync:'].includes(base.protocol) || base.username || base.password ||
         /[?#]/.test(url.value) || !url.value.endsWith('/')) {
-      throw new Error('업스트림 주소는 /로 끝나야 하며 계정 정보, 쿼리, 해시를 포함할 수 없습니다.');
+      throw new Error(tr("End the URL with / and omit credentials, queries and fragments."));
     }
-    if (repos.some(r => r.name === name.value)) throw new Error('이미 사용 중인 저장소 이름입니다.');
+    if (base.protocol === 'rsync:') {
+      if (mode.value !== 'mirror' || !['files','deb'].includes(config.format))
+        throw new Error(localized('Choose an APT or Files mirror for rsync.', 'rsync는 APT 또는 파일 미러에서 사용하세요.'));
+      if (config.format === 'files') files.value = 'directory';
+    }
+    if (repos.some(r => r.name === name.value)) throw new Error(tr("Repository name already in use."));
     const seconds = interval.valueAsNumber;
-    if (seconds && seconds < 60) throw new Error('자동 동기화 간격은 최소 60초입니다.');
+    if (seconds && seconds < 60) throw new Error(tr("Automatic sync requires at least 60 seconds."));
+    if (['helm','cran'].includes(config.format) &&
+        (!config.components.length || config.components.length > 64 ||
+        new Set(config.components).size !== config.components.length)) {
+      throw new Error(tr("Enter 1–64 distinct packages."));
+    }
+    if (config.format === 'conan' && !config.prefix) throw new Error(tr("Enter a dedicated Conan 2 path."));
     if (config.format === 'apk') {
       const arches = config.architectures;
-      if (mode.value !== 'mirror') throw new Error('APK는 미러만 지원합니다.');
       if (arches.length < 1 || arches.length > 16 || new Set(arches).size !== arches.length) {
-        throw new Error('중복 없이 APK 아키텍처를 1~16개 입력하세요.');
+        throw new Error(tr("Enter 1–16 distinct APK architectures."));
       }
       if (arches.some(arch => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(arch))) {
-        throw new Error('APK 아키텍처 이름을 확인하세요. 예시 x86_64, aarch64');
+        throw new Error(tr("Check APK architecture names, e.g. x86_64, aarch64."));
       }
     }
-    const key = needsKey(config.format) ? armor.value.trim() : '';
-    if (needsKey(config.format) && (!key.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----') ||
+    if (config.format === 'arch' && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(config.suite))) {
+      throw new Error(tr("Check the Arch database name."));
+    }
+    const key = config.format === 'arch' ? pacmanKey.value.trim() : needsKey(config.format) ? armor.value.trim() : '';
+    if ((needsKey(config.format) || key) && (!key.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----') ||
         !key.endsWith('-----END PGP PUBLIC KEY BLOCK-----') || key.includes('-----BEGIN PGP PRIVATE KEY BLOCK-----'))) {
-      throw new Error('ASCII Armor 형식의 OpenPGP 공개키를 입력하세요.');
+      throw new Error(tr("Enter an ASCII-armored OpenPGP public key."));
     }
     const input = {name:name.value,mode:mode.value,url:url.value,interval:seconds,key_armor:key,config};
+    if (config.format === 'files' && files.value !== 'manifest') input.files_mode = files.value;
+    if (config.format === 'oci') {
+      if (pullThrough.checked && (mode.value !== 'proxy' || seconds !== 0))
+        throw new Error(localized('Use proxy mode and a zero interval.', '프록시와 동기화 간격 0을 선택하세요.'));
+      input.images = pullThrough.checked ? ['*'] : images.value.trim().split(/\s+/).filter(Boolean);
+      if ((!pullThrough.checked && input.images.includes("*")) || !input.images.length || input.images.length > 64 || new Set(input.images).size !== input.images.length) {
+        throw new Error(tr("Select 1–64 distinct OCI images."));
+      }
+    }
     const agree = el('input',{type:'checkbox',required:true});
     const progress = el('div',{role:'status',class:'muted'});
     const summary = [
       div('row wrap',who(input.name),badge(formats[config.format]),badge(sourceModes[input.mode]),small(sourceInterval(seconds))),
-      div('',small('업스트림 주소'),mono(input.url)),div('box',small('공개 주소'),mono(publicBase(config))),
-      config.format === 'deb' && small(config.suite+' · '+config.components.join(', ')+' · '+config.architectures.join(', ')),
+      div('',small(tr("Upstream URL")),mono(input.url)),div('box',small(tr("Public URL")),mono(publicBase(config))),
+      config.format === 'files' && fileModeSummary(input),
+      input.files_mode === 'on-demand' && small(tr("Requested paths become public. Check the upstream scope.")),
+      config.format === 'deb' && aptSummary(config),
+      ['helm','cran'].includes(config.format) && small(tr("Selected packages · ")+config.components.join(', ')),
+      config.format === 'conda' && small(condaTargets(config.architectures)),
+      config.format === 'ipk' && small(ipkWarning),
+      config.format === 'cran' && small(cranWarning),
+      config.format === 'cran' && input.mode === 'proxy' && small(tr("Download required sources and sync again before forking.")),
       config.format === 'apk' && div('box',who(config.architectures.join(', ')),div('',apkWarning)),
-      config.key && mono('업스트림 공개키 · '+config.key),
+      config.format === 'arch' && div('box',who(config.suite || 'pkgpod'),div('',pacmanWarning)),
+      input.images && mono(input.images.join(', ')),
+      config.key && mono(tr("Upstream public key · ")+config.key),
       ...keyAddresses(config).map(([label,address]) => div('',small(label),mono(address))),
-      check('처음 동기화한 내용과 이후 변경 사항을 로그인 없이 공개합니다.',agree),progress
+      check(tr("Allow anonymous access to the initial sync and later changes."),agree),progress
     ];
-    editor('업스트림 연결 확인',summary,'동기화 후 공개',async () => {
-      progress.textContent = '업스트림에서 첫 버전을 동기화하고 있습니다.';
+    editor(tr("Confirm upstream connection"),summary,tr("Sync and publish"),async () => {
+      progress.textContent = tr("Syncing the initial version.");
       try { return await api('/sources',input); }
       finally { progress.textContent = ''; }
     },source => {
       dialog.close();
       location.hash = syncRoute(source.input.name);
-      notice('업스트림 연결 및 공개 완료');
+      notice(tr("Upstream connected and published"));
     });
   }
-  return [title('업스트림 연결',link('연결 목록',sourcesUrl,'btn'),'동기화할 때마다 공개 버전도 갱신됩니다.'),
-    distributionForm('',0,null,[],{controls,bind,review,upstream:{label,armor,fields,mode,apkArch,apkFields}})];
+  return [title(tr("Upstream connection"),link(tr("Connections"),sourcesUrl,'btn'),tr("Each sync also updates the public version.")),
+    distributionForm('',0,null,[],{controls,bind,review,upstream:{label,armor,fields,mode,filesField,updateFiles,packages,packageFields,condaArch,condaFields,apkArch,apkFields,pacmanDB,pacmanFields,images,ociFields}})];
 }
 
 async function syncView(name,container) {
@@ -111,53 +218,64 @@ async function syncView(name,container) {
   const error = alertBox();
   error.textContent = last_error;
   const state = sourceState(source);
-  const sync = btn('지금 동기화',async () => {
+  const sync = btn(tr("Sync now"),async () => {
     sync.disabled = true;
-    sync.textContent = '동기화 중…';
+    sync.textContent = tr("Syncing…");
     error.textContent = '';
     try {
       const result = await api(path+'/sync',{version});
       if (!container.isConnected) return;
-      notice(result.version === version ? '변경 사항이 없습니다.' : 'v'+result.version+' 동기화 완료');
+      notice(result.version === version ? tr("No changes.") : 'v'+result.version+tr(" Sync complete"));
       navigate();
     } catch (err) {
       if (err.status === 502) {
         state.className = 'badge delete';
-        state.textContent = '동기화 실패';
-        error.textContent = explain(err)+' 기존 공개 버전은 유지됩니다.';
+        state.textContent = tr("Sync failed");
+        error.textContent = explain(err)+tr(" Existing public version retained.");
       } else error.textContent = explain(err);
     } finally {
       sync.disabled = false;
-      sync.textContent = '지금 동기화';
+      sync.textContent = tr("Sync now");
     }
   },'primary');
   container.replaceChildren(div('stack',div('card',
-    div('row wrap spread',div('row wrap',el('h3',{},'공개 v'+version),state),sync),
-    small('최근 확인 '+when(checked_at)+' · '+sourceInterval(input.interval)),error,
-    div('row wrap',badge(formats[config.format]),mono('파일 '+files+'개 · '+bytes(size))),
-    input.mode === 'proxy' && small('파일 수와 크기는 전체 목록 기준입니다. 요청한 파일만 저장됩니다.'),
-    config.format === 'deb' && small(config.suite+' · '+config.components.join(', ')+' · '+config.architectures.join(', ')),
+    div('row wrap spread',div('row wrap',el('h3',{},tr("Public v")+version),state),sync),
+    small(tr("Last checked ")+when(checked_at)+' · '+sourceInterval(input.interval)),error,
+    div('row wrap',badge(formats[config.format]),mono(tr("Files ")+files+tr(" · ")+bytes(size))),
+    config.format === 'files' && fileModeSummary(input),
+    input.mode === 'proxy' && small(input.files_mode === 'on-demand' || ['pypi','npm','cargo','go','maven','pub','nuget','gems','terraform','cran','conan','swift','composer','galaxy'].includes(config.format)
+      ? tr("Counts and sizes reflect the last pinned cache. Newly fetched files enter the next sync.")
+      : tr("Counts and sizes reflect the entire list. Only requested files are stored.")),
+    config.format === 'deb' && aptSummary(config),
+    ['helm','cran'].includes(config.format) && small(tr("Selected packages · ")+config.components.join(', ')),
+    config.format === 'conda' && small(condaTargets(config.architectures)),
+    config.format === 'ipk' && small(ipkWarning),
+    config.format === 'cran' && small(cranWarning),
     config.format === 'apk' && div('box',who(config.architectures.join(', ')),div('',apkWarning)),
-    addressRow('업스트림 주소',input.url),addressRow('공개 주소',publicBase(config)),
-    config.key && mono('업스트림 공개키 · '+config.key)),
-    div('row wrap',link('연결 목록',sourcesUrl,'btn'))));
+    config.format === 'arch' && div('box',who(config.suite || 'pkgpod'),div('',pacmanWarning)),
+    input.images && mono(input.images.join(', ')),
+    addressRow(tr("Upstream URL"),input.url),addressRow(tr("Public URL"),publicBase(config)),
+    config.key && mono(tr("Upstream public key · ")+config.key)),
+    div('row wrap',link(tr("Connections"),sourcesUrl,'btn'))));
 }
 
 function forkRepo(repo,version,proxy) {
   const name = el('input',{required:true,maxlength:64,autofocus:true,placeholder:'local-builds'});
   const pin = el('input',{type:'number',min:1,max:repo.head,value:version,required:true});
   const progress = el('div',{role:'status',class:'muted'});
-  editor('저장소 포크',[
-    div('row wrap',who(repo.name),badge('현재 v'+repo.head)),field('원본 버전',pin),field('새 저장소 이름',name),
-    small('선택한 버전의 파일로 편집 가능한 v1을 만듭니다. 원본을 추적하지 않으며 배포와 서명은 따로 설정합니다.'),
-    proxy && small('저장하지 않은 파일도 업스트림에서 내려받으므로 시간이 걸릴 수 있습니다.'),progress
-  ],'포크 만들기',async () => {
-    progress.textContent = '선택한 버전의 파일을 복사하고 있습니다.';
+  editor(localized("Fork repository","저장소 포크"),[
+    div('row wrap',who(repo.name),badge(tr("Current v")+repo.head)),field(tr("Source version"),pin),field(tr("New repository name"),name),
+    small(tr("Create an editable v1 from this version. The fork stops tracking upstream. Configure signing and distribution separately.")),
+    proxy && small(proxy === 'on-demand' || proxy === 'cran'
+      ? tr("Fork only files cached at sync time. Download required files and sync again first.")
+      : tr("Fetching missing files from upstream may take time.")),progress
+  ],tr("Create fork"),async () => {
+    progress.textContent = tr("Copying selected version.");
     try { return await api(endpoint(repo.name)+'/fork',{name:name.value,version:pin.valueAsNumber}); }
     finally { progress.textContent = ''; }
   },result => {
     dialog.close();
     location.hash = route(result.name);
-    notice(result.source+' v'+result.source_version+'에서 '+result.name+' v'+result.version+'을 만들었습니다.');
+    notice(result.source+' v'+result.source_version+tr(" from ")+result.name+' v'+result.version+tr(" created."));
   });
 }

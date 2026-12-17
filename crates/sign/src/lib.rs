@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod verify;
-pub use verify::{verify_clear, verify_detached};
+pub use verify::{check_public_certificate, verify_clear, verify_detached};
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -120,6 +120,52 @@ impl Keyring {
             .map_err(|_| "invalid signing key parameters")?
             .generate(OsRng)
             .map_err(|_| "signing key generation failed")?;
+        self.persist(id, key)
+    }
+
+    /// Register an existing local software signing identity. Never send
+    /// key files through the server's HTTP interface.
+    pub fn import(&self, id: &str, source: &Path, fingerprint: &str) -> Result<PublicKey, String> {
+        let path = self.path(id)?;
+        if path.try_exists().map_err(io)? {
+            return Err("signing key ID already exists".into());
+        }
+        let key = load(source)?;
+        let public = info(id, &key)?;
+        if !public.fingerprint.eq_ignore_ascii_case(fingerprint) {
+            return Err("signing key fingerprint does not match".into());
+        }
+        if key.version() != KeyVersion::V4 || !key.details.revocation_signatures.is_empty() {
+            return Err("expected an unrevoked OpenPGP v4 signing key".into());
+        }
+        if public.uid.trim().is_empty()
+            || public.uid.len() > 512
+            || public.uid.chars().any(char::is_control)
+        {
+            return Err("invalid signing identity".into());
+        }
+        // The signer uses an unencrypted primary key. Confirm it can sign
+        // and that the derived certificate verifies the result before storing.
+        let probe: &[u8] = b"pkgpod local signing key registration";
+        let signature = DetachedSignature::sign_binary_data(
+            OsRng,
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha512,
+            probe,
+        )
+        .and_then(|signature| signature.to_bytes())
+        .map_err(|_| "expected a usable unencrypted OpenPGP primary signing key")?;
+        let cert = key
+            .to_public_key()
+            .to_armored_string(ArmorOptions::default())
+            .map_err(|_| "cannot encode public key")?;
+        verify_detached(&cert, probe, &signature)?;
+        self.persist(id, key)
+    }
+
+    fn persist(&self, id: &str, key: SignedSecretKey) -> Result<PublicKey, String> {
+        let path = self.path(id)?;
         let public = info(id, &key)?;
         // The temporary file lives on the same filesystem, mode 0600 on Unix.
         // Only a complete, reloadable key can win the race for this ID.
@@ -221,8 +267,15 @@ fn load(path: &Path) -> Result<SignedSecretKey, String> {
     if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
         return Err("signing key file must be accessible only to its owner".into());
     }
-    let key = SignedSecretKey::from_bytes(std::io::BufReader::new(File::open(path).map_err(io)?))
+    let (mut keys, _) = SignedSecretKey::from_reader_many(File::open(path).map_err(io)?)
         .map_err(|_| "unreadable signing key")?;
+    let key = keys
+        .next()
+        .ok_or("missing signing key")?
+        .map_err(|_| "unreadable signing key")?;
+    if keys.next().is_some() {
+        return Err("provide a single signing key".into());
+    }
     key.verify_bindings()
         .map_err(|_| "invalid signing key binding")?;
     Ok(key)

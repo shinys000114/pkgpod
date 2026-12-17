@@ -94,6 +94,10 @@ async fn document<I: DeserializeOwned, E: DeserializeOwned>(
     path: &Path,
     fields: &str,
 ) -> Result<Document<I, E>> {
+    read_document(path, fields).await
+}
+
+pub(crate) async fn read_document<T: DeserializeOwned>(path: &Path, fields: &str) -> Result<T> {
     const LIMIT: u64 = 1 << 20;
     let meta = tokio::fs::metadata(path).await?;
     let invalid = || {

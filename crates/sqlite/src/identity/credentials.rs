@@ -22,7 +22,7 @@ fn prune_expired(db: &Connection) -> Result<()> {
 // its result still applies before signing in or changing an account's keys.
 pub(super) fn confirm_password(db: &Connection, name: &str, verified_hash: &str) -> Result<()> {
     db.query_row(
-        "SELECT 1 FROM users WHERE name = ?1 AND password_hash = ?2 AND enabled",
+        "SELECT 1 FROM users WHERE name = ?1 AND password_hash = ?2 AND enabled AND name NOT IN (SELECT name FROM service_accounts)",
         params![name, verified_hash],
         |_| Ok(()),
     )
@@ -51,7 +51,7 @@ pub(super) fn start_session(db: &Connection, name: &str, digest: &str, ttl: u32)
     db.query_row(
         "INSERT INTO sessions (digest, owner, expires_at)
          SELECT ?1, name, unixepoch() + ?2 FROM users
-          WHERE name = ?3 AND enabled
+          WHERE name = ?3 AND enabled AND name NOT IN (SELECT name FROM service_accounts)
          RETURNING expires_at",
         params![digest, ttl, name],
         |r| r.get(0),
@@ -69,7 +69,21 @@ pub(super) fn issue(db: &Connection, owner: &str, input: &TokenInput, digest: &s
     }
     let repo = Head::lookup(db, &input.repo)?.id;
     let scope = access::token_scope(&input.role)?;
-    let rights = access::for_user(db, owner, repo)?;
+    let mut rights = access::for_user(db, owner, repo)?;
+    if !rights.maintain {
+        let mut stmt = db
+            .prepare("SELECT role FROM file_roles WHERE member=?1 AND repo=?2")
+            .map_err(storage)?;
+        let roles = stmt
+            .query_map(params![owner, repo], |r| r.get::<_, String>(0))
+            .map_err(storage)?;
+        for role in roles {
+            let partial = access::token_scope(&role.map_err(storage)?)?;
+            rights.read = true;
+            rights.publish |= partial.publish;
+            rights.maintain |= partial.maintain;
+        }
+    }
     if !rights.read
         || (scope.publish && !rights.publish)
         || (scope.maintain && !rights.maintain)
@@ -105,4 +119,18 @@ pub(super) fn tokens(db: &Connection, owner: &str) -> Result<Vec<TokenInfo>> {
             })
         },
     )
+}
+
+pub(super) fn revoke(db: &Connection, owner: &str, id: &str) -> Result<()> {
+    let count = db
+        .execute(
+            "DELETE FROM sessions WHERE owner = ?1 AND token_id = ?2",
+            params![owner, id],
+        )
+        .map_err(storage)?;
+    if count == 0 {
+        Err(Error::NotFound)
+    } else {
+        Ok(())
+    }
 }

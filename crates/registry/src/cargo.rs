@@ -3,7 +3,7 @@
 //! pkgpod's original crates/formats/cargo. For snapshot uploads there is
 //! no publish envelope, so derive dependency records from Cargo.toml.
 
-use crate::{Artifact, Index, npm::tar_metadata};
+use crate::{Artifact, Index, npm::tar_metadata, search};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +25,9 @@ struct Manifest {
 struct Package {
     name: String,
     version: String,
+    description: Option<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
     links: Option<String>,
     rust_version: Option<String>,
 }
@@ -177,6 +180,7 @@ fn line(doc: Manifest, checksum: &str) -> Result<Vec<u8>, String> {
 pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
     let mut index = Index::default();
     let mut names = BTreeMap::new();
+    let mut rows = BTreeMap::<String, (Version, search::Row)>::new();
     let mut crates = BTreeMap::<String, BTreeMap<Version, Vec<u8>>>::new();
     let mut scans = 512 << 20;
     let mut budget: usize = 16 << 20;
@@ -199,6 +203,19 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
         if versions.contains_key(&v) {
             return Err(format!("duplicate Cargo release {name} {v}"));
         }
+        // Prefer stable releases in results even if a later prerelease is indexed.
+        if rows
+            .get(name)
+            .is_none_or(|(old, _)| (v.pre.is_empty(), &v) > (old.pre.is_empty(), old))
+        {
+            let row = search::Row::new(
+                name,
+                &doc.package.version,
+                doc.package.description.as_deref().unwrap_or_default(),
+                doc.package.keywords.iter().map(String::as_str),
+            );
+            rows.insert(name.clone(), (v.clone(), row));
+        }
         let bytes = line(doc, &file.entry.sha256)?;
         budget = budget
             .checked_sub(bytes.len())
@@ -211,7 +228,18 @@ pub fn build(base: &str, files: &[Artifact]) -> Result<Index, String> {
             .assets
             .insert(path, versions.into_values().flatten().collect());
     }
-    let config = json!({"dl":format!("{base}crates")});
+    // At a host root /api/v1 belongs to the management API.
+    let root = base
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.trim_end_matches('/').contains('/'));
+    let prefix = if root { "-/cargo/" } else { "" };
+    let api = format!("{base}{prefix}");
+    search::save(
+        &mut index,
+        format!("{prefix}{}", search::CARGO),
+        rows.into_values().map(|(_, row)| row).collect(),
+    )?;
+    let config = json!({"dl":format!("{base}crates"),"api":api.trim_end_matches('/')});
     index
         .assets
         .insert("config.json".into(), config.to_string().into_bytes());

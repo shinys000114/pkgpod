@@ -138,18 +138,20 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
     if packages.is_empty() {
         return Err("expected at least one IPK package".into());
     }
-    let mut output = GzEncoder::new(Vec::new(), Compression::default());
-    output
-        .write_all(packages.as_bytes())
-        .map_err(|e| e.to_string())?;
-    index.assets.insert(
-        "Packages.gz".into(),
-        output.finish().map_err(|e| e.to_string())?,
-    );
+    index
+        .assets
+        .insert("Packages.gz".into(), gzip(packages.as_bytes())?);
     index
         .assets
         .insert("Packages".into(), packages.into_bytes());
     Ok(index)
+}
+
+/// Keep the exact plain index, including its line endings, for opkg signature verification.
+pub fn gzip(packages: &[u8]) -> Result<Vec<u8>, String> {
+    let mut output = GzEncoder::new(Vec::new(), Compression::default());
+    output.write_all(packages).map_err(|e| e.to_string())?;
+    output.finish().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

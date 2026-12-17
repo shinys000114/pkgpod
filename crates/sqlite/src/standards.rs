@@ -54,7 +54,7 @@ fn template_row(row: &Row<'_>) -> rusqlite::Result<Template> {
     })
 }
 
-fn template(db: &Connection, name: &str, version: u64) -> Result<Template> {
+pub(super) fn template(db: &Connection, name: &str, version: u64) -> Result<Template> {
     if version == 0 || version > i64::MAX as u64 {
         return Err(Error::NotFound);
     }
@@ -77,7 +77,7 @@ fn hosted(db: &Connection, actor: &Actor, name: &str, manage: bool) -> Result<i6
     Ok(head.id)
 }
 
-fn settings(db: &Connection, repo: i64) -> Result<Settings> {
+pub(super) fn settings(db: &Connection, repo: i64) -> Result<Settings> {
     let saved = db
         .query_row(
             "SELECT revision,archived,rules,coalesce(template,''),coalesce(template_version,0)
@@ -170,39 +170,7 @@ impl Standards for Database {
     }
 
     fn create_from_template(&self, input: &TemplateCreate) -> Result<Repo> {
-        self.write(|db| {
-            access::require_admin(db, &self.actor)?;
-            if !valid_repo(&input.name) {
-                return Err(Error::Invalid("invalid repository name".into()));
-            }
-            let base = template(db, &input.template, input.version)?;
-            if base.retired {
-                return Err(Error::Policy("Select an active template version".into()));
-            }
-            let repo: i64 = db
-                .query_row(
-                    "INSERT INTO repositories(name) VALUES(?1)
-                 ON CONFLICT(name) DO NOTHING RETURNING id",
-                    [&input.name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(storage)?
-                .ok_or(Error::Exists)?;
-            db.execute(
-                "INSERT INTO repository_settings
-                     (repo,revision,archived,rules,template,template_version)
-                 SELECT ?1,1,0,rules,name,version FROM repository_templates
-                 WHERE name=?2 AND version=?3",
-                params![repo, base.name, base.version],
-            )
-            .map_err(storage)?;
-            Ok(Repo {
-                name: input.name.clone(),
-                head: 0,
-                group: false,
-            })
-        })
+        self.write(|db| create(db, &self.actor, input))
     }
 
     fn settings(&self, repo: &str) -> Result<Settings> {
@@ -213,9 +181,16 @@ impl Standards for Database {
         self.write(|db| {
             let id = hosted(db, &self.actor, repo, true)?;
             let rules = validate(&input.rules)?;
-            let current = settings(db, id)?.revision;
+            let saved = settings(db, id)?;
+            let current = saved.revision;
             if input.base != current {
                 return Err(Error::Conflict(current));
+            }
+            if saved.rules.immutable
+                && !input.rules.immutable
+                && !access::effective(db, &self.actor, id)?.unprotect
+            {
+                return Err(Error::Forbidden);
             }
             db.execute(
                 "INSERT INTO repository_settings(repo,revision,archived,rules) VALUES(?1,?2,?3,?4)
@@ -273,8 +248,8 @@ pub(super) fn check_publication(db: &Connection, repo: i64) -> Result<()> {
     if rules.immutable {
         let modified: bool = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending p JOIN entries e ON e.path=p.path
-             WHERE e.repo=?1 AND e.until IS NULL AND e.sha256 IS NOT NULL
+                "SELECT EXISTS(SELECT 1 FROM pending p JOIN working_entries e ON e.path=p.path
+             WHERE e.repo=?1 AND e.sha256 IS NOT NULL
                AND (p.sha256 IS NOT e.sha256 OR p.size IS NOT e.size))",
                 [repo],
                 |r| r.get(0),
@@ -293,8 +268,8 @@ pub(super) fn check_publication(db: &Connection, repo: i64) -> Result<()> {
             .prepare_cached(
                 "SELECT coalesce(
                 (SELECT sha256 IS NOT NULL FROM pending WHERE path=?1),
-                (SELECT sha256 IS NOT NULL FROM entries
-                 WHERE repo=?2 AND path=?1 AND until IS NULL),
+                (SELECT sha256 IS NOT NULL FROM working_entries
+                 WHERE repo=?2 AND path=?1),
                 0)",
             )
             .map_err(storage)?;
@@ -310,4 +285,38 @@ pub(super) fn check_publication(db: &Connection, repo: i64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn create(db: &Connection, actor: &Actor, input: &TemplateCreate) -> Result<Repo> {
+    access::require_admin(db, actor)?;
+    if !valid_repo(&input.name) {
+        return Err(Error::Invalid("invalid repository name".into()));
+    }
+    let base = template(db, &input.template, input.version)?;
+    if base.retired {
+        return Err(Error::Policy("Select an active template version".into()));
+    }
+    let repo: i64 = db
+        .query_row(
+            "INSERT INTO repositories(name) VALUES(?1)
+                 ON CONFLICT(name) DO NOTHING RETURNING id",
+            [&input.name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or(Error::Exists)?;
+    db.execute(
+        "INSERT INTO repository_settings
+                     (repo,revision,archived,rules,template,template_version)
+                 SELECT ?1,1,0,rules,name,version FROM repository_templates
+                 WHERE name=?2 AND version=?3",
+        params![repo, base.name, base.version],
+    )
+    .map_err(storage)?;
+    Ok(Repo {
+        name: input.name.clone(),
+        head: 0,
+        group: false,
+    })
 }

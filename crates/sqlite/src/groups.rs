@@ -26,7 +26,7 @@ pub(super) fn require_regular(db: &Connection, repo: i64) -> Result<()> {
     Ok(())
 }
 
-fn load(db: &Connection, repo: i64, version: u64) -> Result<Group> {
+pub(super) fn load(db: &Connection, repo: i64, version: u64) -> Result<Group> {
     let manifest: String = db
         .query_row(
             "SELECT manifest FROM group_versions WHERE repo = ?1 AND version = ?2",
@@ -49,18 +49,22 @@ fn destination(db: &Connection, input: &GroupInput) -> Result<Head> {
         Err(Error::NotFound) => {
             let id = db
                 .query_row(
-                    "INSERT INTO repositories(name, is_group) VALUES (?1, 1) RETURNING id",
+                    "INSERT INTO repositories(name, is_group) VALUES (?1, 1) ON CONFLICT(name) DO NOTHING RETURNING id",
                     [&input.name],
                     |r| r.get(0),
                 )
-                .map_err(storage)?;
-            Ok(Head { id, number: 0 })
+                .optional().map_err(storage)?.ok_or(Error::Exists)?;
+            Ok(Head {
+                id,
+                number: 0,
+                latest: 0,
+            })
         }
         result => result,
     }
 }
 
-fn canonical(input: &GroupInput) -> GroupInput {
+pub(super) fn canonical(input: &GroupInput) -> GroupInput {
     let mut input = input.clone();
     input.members.sort_unstable_by(|a, b| a.repo.cmp(&b.repo));
     input
@@ -70,10 +74,18 @@ fn canonical(input: &GroupInput) -> GroupInput {
 }
 
 fn sources<'a>(db: &Connection, input: &'a GroupInput) -> Result<HashMap<&'a str, (i64, u64)>> {
-    if !(2..=32).contains(&input.members.len()) {
-        return Err(Error::Invalid(
-            "expected 2–32 distinct group members".into(),
-        ));
+    input.validate_membership()?;
+    // The live source is a routing decision, not a snapshot dependency.
+    // Recheck its eligibility in the same transaction that publishes it.
+    if !input.live_proxy.is_empty() {
+        crate::registry_cache::maven_proxy(db, &input.live_proxy)?;
+    }
+    if !input.write_target.is_empty() {
+        let target = Head::lookup(db, &input.write_target)?;
+        if crate::sources::is_source(db, target.id)? {
+            return Err(Error::Invalid("Write target must be hosted".into()));
+        }
+        crate::standards::require_active(db, target.id)?;
     }
     let mut members = HashMap::new();
     let mut remaining = 10_000;
@@ -89,7 +101,7 @@ fn sources<'a>(db: &Connection, input: &'a GroupInput) -> Result<HashMap<&'a str
                 "duplicate member or unpinned version".into(),
             ));
         }
-        head.resolve(Some(member.version))?;
+        head.resolve(db, Some(member.version))?;
         let protected: bool = db
             .query_row(
                 "SELECT approval_required FROM repositories WHERE id = ?1",
@@ -223,41 +235,67 @@ fn save_provenance(
     Ok(())
 }
 
+pub(super) fn publish_in(
+    db: &Connection,
+    actor: &pkgpod_model::Actor,
+    group: &Group,
+    entries: &[Entry],
+) -> Result<Group> {
+    access::require_admin(db, actor)?;
+    let input = &group.preview.input;
+    let head = destination(db, input)?;
+    let base = input.config.version;
+    if base < head.number {
+        // A response may have been lost even if newer versions exist.
+        let prior = load(db, head.id, base + 1)?;
+        if canonical(&prior.preview.input) == canonical(input) {
+            return Ok(prior);
+        }
+    }
+    if base != head.number || group.preview.conflicts != 0 {
+        return Err(Error::Conflict(head.number));
+    }
+    let release = &group.distribution;
+    let members = sources(db, input)?;
+    validate(db, group, &members, entries)?;
+    let shared = distribution::validate(&release.config, entries)?;
+    let requester = access::identify(db, actor)?;
+    let repo = head.id;
+    publish::group(db, head, group, &requester)?;
+    distribution::store(db, repo, release, entries, &shared)?;
+    save_provenance(db, repo, group, members)?;
+    Ok(group.clone())
+}
+
+mod upload;
+
 impl Groups for Database {
+    fn project_upload(
+        &self,
+        name: &str,
+        op: &pkgpod_model::GroupUpload,
+    ) -> Result<(GroupInput, Option<pkgpod_model::Snapshot>)> {
+        self.read(|db| upload::project(db, &self.actor, name, op))
+    }
+
+    fn commit_upload(
+        &self,
+        group: &Group,
+        entries: &[Entry],
+        op: &pkgpod_model::GroupUpload,
+    ) -> Result<Group> {
+        self.write(|db| upload::commit(db, &self.actor, group, entries, op))
+    }
+
     fn publish_group(&self, group: &Group, entries: &[Entry]) -> Result<Group> {
-        self.write(|db| {
-            access::require_admin(db, &self.actor)?;
-            let input = &group.preview.input;
-            let head = destination(db, input)?;
-            let base = input.config.version;
-            if base < head.number {
-                // A response may have been lost even if newer versions exist.
-                let prior = load(db, head.id, base + 1)?;
-                if canonical(&prior.preview.input) == canonical(input) {
-                    return Ok(prior);
-                }
-            }
-            if base != head.number || group.preview.conflicts != 0 {
-                return Err(Error::Conflict(head.number));
-            }
-            let release = &group.distribution;
-            let members = sources(db, input)?;
-            validate(db, group, &members, entries)?;
-            let shared = distribution::validate(&release.config, entries)?;
-            let requester = access::identify(db, &self.actor)?;
-            let repo = head.id;
-            publish::group(db, head, group, &requester)?;
-            distribution::store(db, repo, release, entries, &shared)?;
-            save_provenance(db, repo, group, members)?;
-            Ok(group.clone())
-        })
+        self.write(|db| publish_in(db, &self.actor, group, entries))
     }
 
     fn group(&self, name: &str, version: Option<u64>) -> Result<Group> {
         self.read(|db| {
             access::require_admin(db, &self.actor)?;
             let head = Head::lookup(db, name)?;
-            load(db, head.id, head.resolve(version)?)
+            load(db, head.id, head.resolve(db, version)?)
         })
     }
 

@@ -1,0 +1,413 @@
+{
+  "presets": [
+    {
+      "id": "debian",
+      "revision": 1,
+      "operator": "Debian",
+      "url": "https://deb.debian.org/debian/",
+      "format": "deb",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [
+        "bookworm",
+        "bookworm-updates",
+        "trixie",
+        "trixie-updates"
+      ],
+      "components": [
+        "main",
+        "contrib",
+        "non-free",
+        "non-free-firmware"
+      ],
+      "architectures": [
+        "amd64",
+        "arm64",
+        "armhf"
+      ],
+      "moving": [],
+      "scope": "Choose one suite and an independently verified archive key.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "debian-security",
+      "revision": 1,
+      "operator": "Debian",
+      "url": "https://security.debian.org/debian-security/",
+      "format": "deb",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [
+        "bookworm-security",
+        "trixie-security"
+      ],
+      "components": [
+        "main",
+        "contrib",
+        "non-free",
+        "non-free-firmware"
+      ],
+      "architectures": [
+        "amd64",
+        "arm64",
+        "armhf"
+      ],
+      "moving": [],
+      "scope": "Use a matching security suite and archive key.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "ubuntu",
+      "revision": 1,
+      "operator": "Canonical",
+      "url": "https://archive.ubuntu.com/ubuntu/",
+      "format": "deb",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [
+        "focal",
+        "focal-updates",
+        "focal-security",
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+        "noble",
+        "noble-updates",
+        "noble-security",
+        "resolute",
+        "resolute-updates",
+        "resolute-security"
+      ],
+      "components": [
+        "main",
+        "restricted",
+        "universe",
+        "multiverse"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "moving": [],
+      "scope": "Select one architecture family per source. Review the signing key before sync.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "ubuntu-ports",
+      "revision": 1,
+      "operator": "Canonical",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/",
+      "format": "deb",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [
+        "focal",
+        "focal-updates",
+        "focal-security",
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+        "noble",
+        "noble-updates",
+        "noble-security",
+        "resolute",
+        "resolute-updates",
+        "resolute-security"
+      ],
+      "components": [
+        "main",
+        "restricted",
+        "universe",
+        "multiverse"
+      ],
+      "architectures": [
+        "arm64",
+        "armhf"
+      ],
+      "moving": [],
+      "scope": "Select one architecture family per source. Review the signing key before sync.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "alpine",
+      "revision": 1,
+      "operator": "Alpine Linux",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/",
+      "format": "apk",
+      "modes": [
+        "mirror"
+      ],
+      "suites": [
+        "v3.22",
+        "v3.23"
+      ],
+      "components": [
+        "main",
+        "community"
+      ],
+      "architectures": [
+        "x86_64",
+        "aarch64"
+      ],
+      "moving": [
+        "latest-stable",
+        "edge"
+      ],
+      "scope": "Append a branch and repository directory before use. Isolated unsigned APK v2 fixtures only.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "pypi",
+      "revision": 1,
+      "operator": "Python Software Foundation",
+      "url": "https://pypi.org/",
+      "format": "pypi",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Simple API. Check artifact hosts before use.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "npmjs",
+      "revision": 1,
+      "operator": "npm",
+      "url": "https://registry.npmjs.org/",
+      "format": "npm",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Select packages by name.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "crates-io",
+      "revision": 1,
+      "operator": "Rust Project",
+      "url": "https://index.crates.io/",
+      "format": "cargo",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Sparse index. Check the configured download origin.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "docker-hub",
+      "revision": 1,
+      "operator": "Docker",
+      "url": "https://registry-1.docker.io/",
+      "format": "oci",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Explicit image references. Direct authenticated Docker Hub access is not verified.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "maven-central",
+      "revision": 1,
+      "operator": "Sonatype",
+      "url": "https://repo.maven.apache.org/maven2/",
+      "format": "maven",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Use coordinates and repository-relative paths.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "go",
+      "revision": 1,
+      "operator": "Google",
+      "url": "https://proxy.golang.org/",
+      "format": "go",
+      "modes": [
+        "proxy"
+      ],
+      "suites": [],
+      "components": [],
+      "architectures": [],
+      "moving": [],
+      "scope": "Use module paths and versions.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "rocky",
+      "revision": 1,
+      "operator": "Rocky Linux",
+      "url": "https://dl.rockylinux.org/pub/rocky/",
+      "format": "rpm",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [],
+      "components": [
+        "BaseOS",
+        "AppStream"
+      ],
+      "architectures": [
+        "x86_64",
+        "aarch64"
+      ],
+      "moving": [],
+      "scope": "Select a directory containing signed repodata/ and a verified public key.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "alma",
+      "revision": 1,
+      "operator": "AlmaLinux",
+      "url": "https://repo.almalinux.org/almalinux/",
+      "format": "rpm",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [],
+      "components": [
+        "BaseOS",
+        "AppStream"
+      ],
+      "architectures": [
+        "x86_64",
+        "aarch64"
+      ],
+      "moving": [],
+      "scope": "Select a directory containing signed repodata/ and a verified public key.",
+      "verification": "catalog-only",
+      "checked_at": null
+    },
+    {
+      "id": "fedora",
+      "revision": 1,
+      "operator": "Fedora Project",
+      "url": "https://download.fedoraproject.org/pub/fedora/linux/",
+      "format": "rpm",
+      "modes": [
+        "mirror",
+        "proxy"
+      ],
+      "suites": [],
+      "components": [
+        "Everything"
+      ],
+      "architectures": [
+        "x86_64",
+        "aarch64"
+      ],
+      "moving": [],
+      "scope": "Select a directory containing signed repodata/ and a verified public key.",
+      "verification": "catalog-only",
+      "checked_at": null
+    }
+  ],
+  "examples": [
+    {
+      "id": "python",
+      "project": "backend",
+      "environment": "development",
+      "targets": [
+        {
+          "name": "backend-private",
+          "kind": "hosted",
+          "format": "pypi",
+          "action": "create",
+          "members": []
+        },
+        {
+          "name": "pypi-cache",
+          "kind": "proxy",
+          "format": "pypi",
+          "action": "link",
+          "members": []
+        },
+        {
+          "name": "backend-python",
+          "kind": "group",
+          "format": "pypi",
+          "action": "create",
+          "members": [
+            "backend-private",
+            "pypi-cache"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "release",
+      "project": "pkgpod",
+      "environment": "production",
+      "targets": [
+        {
+          "name": "pkgpod-deb",
+          "kind": "hosted",
+          "format": "deb",
+          "action": "create",
+          "members": []
+        },
+        {
+          "name": "pkgpod-rpm",
+          "kind": "hosted",
+          "format": "rpm",
+          "action": "create",
+          "members": []
+        },
+        {
+          "name": "pkgpod-images",
+          "kind": "hosted",
+          "format": "oci",
+          "action": "create",
+          "members": []
+        },
+        {
+          "name": "pkgpod-files",
+          "kind": "hosted",
+          "format": "files",
+          "action": "create",
+          "members": []
+        }
+      ]
+    }
+  ]
+}

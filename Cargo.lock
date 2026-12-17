@@ -2830,6 +2830,7 @@ dependencies = [
  "flate2",
  "hex",
  "liblzma",
+ "md-5 0.11.0",
  "pkgpod-model",
  "sha2 0.11.3",
  "tar",
@@ -2850,7 +2851,10 @@ dependencies = [
 name = "pkgpod-model"
 version = "0.1.0-dev"
 dependencies = [
+ "hex",
  "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
@@ -2900,8 +2904,11 @@ name = "pkgpod-server"
 version = "0.1.0-dev"
 dependencies = [
  "argon2 0.5.3",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "clap",
+ "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -2909,6 +2916,7 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "percent-encoding",
+ "pkgpod-client",
  "pkgpod-deb",
  "pkgpod-http",
  "pkgpod-model",
@@ -2924,10 +2932,14 @@ dependencies = [
  "sha2 0.10.9",
  "sha2 0.11.3",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
+ "tower",
  "webauthn-rs",
+ "x509-cert",
 ]
 
 [[package]]

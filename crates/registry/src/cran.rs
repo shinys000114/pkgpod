@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! R source repositories. Index only the newest version per package.
+#[path = "cran_source.rs"]
+pub mod source;
 use crate::{Artifact, Index};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use md5::{Digest, Md5};
@@ -204,6 +206,10 @@ pub fn build(_base: &str, files: &[Artifact]) -> Result<Index, String> {
             }
         }
     }
+    package_index(index, listing)
+}
+
+fn package_index(mut index: Index, listing: String) -> Result<Index, String> {
     let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
     zip.write_all(listing.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -244,6 +250,38 @@ mod tests {
         assert!(budget.read(&one[..], matches).is_err());
         assert!(TarBudget::new().read(&two[..], matches).is_err());
     }
+    #[test]
+    fn description_requires_the_last_field_within_the_member_limit() {
+        let file = |len: usize, truncate: bool| {
+            let mut data = b"Package: example\nVersion: 1.0\nDescription: ".to_vec();
+            let end = b"\nImports: stats\n";
+            data.resize(len - end.len(), b'x');
+            data.extend_from_slice(end);
+            let mut raw = source_archive(&data, 1);
+            if truncate {
+                raw.truncate(512 + len - end.len());
+            }
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&raw).unwrap();
+            let bytes = encoder.finish().unwrap();
+            Artifact {
+                entry: pkgpod_model::Entry {
+                    path: "example.tar.gz".into(),
+                    size: bytes.len() as u64,
+                    sha256: "0".repeat(64),
+                },
+                data: bytes,
+            }
+        };
+        let max = 512 << 10;
+        let valid = build("", &[file(max, false)]).unwrap();
+        let index = std::str::from_utf8(&valid.assets["src/contrib/PACKAGES"]).unwrap();
+        assert!(index.contains("Imports: stats"));
+        for incomplete in [file(max + 1, false), file(max, true)] {
+            assert!(build("", &[incomplete]).is_err());
+        }
+    }
+
     #[test]
     fn numeric_r_versions() {
         assert!(version_key("1.10").unwrap() > version_key("1.9-3").unwrap());

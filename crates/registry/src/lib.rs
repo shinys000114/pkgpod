@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
+pub mod browse;
 pub mod zip;
 use std::collections::BTreeMap;
 pub struct Artifact {
@@ -18,6 +19,7 @@ pub mod terraform;
 pub mod apk;
 pub mod apk_source;
 pub mod arch;
+pub mod arch_source;
 pub mod cargo;
 pub mod composer;
 pub mod conan;
@@ -34,7 +36,9 @@ pub mod npm;
 pub mod nuget;
 mod pkginfo;
 pub mod pypi;
+pub mod search;
 pub mod swift;
+mod yanks;
 pub const FORMATS: &[&str] = &[
     "apk", "arch", "cargo", "composer", "conan", "conda", "cran", "pub", "galaxy", "gems", "go",
     "helm", "ipk", "maven", "npm", "nuget", "pypi", "swift",

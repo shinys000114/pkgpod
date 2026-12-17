@@ -1,25 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Loopback-only integration server for the Files repository.
 #![forbid(unsafe_code)]
+mod audit;
 mod auth;
 pub mod cleanup;
+mod console;
 mod dav;
 mod distribution;
+mod downloads;
+mod endpoints;
 mod error;
+mod expiry;
+mod gates;
+mod mcp;
+mod oidc;
 mod passkeys;
 mod people;
+mod routes;
 pub use auth::initialize;
+pub use distribution::proof::verify_apt_proof;
 pub use pkgpod_sqlite::backup;
+pub use pkgpod_storage::placement;
+mod addresses;
+mod alerts;
+mod centers;
 mod diagnostics;
 mod files;
+mod github;
+mod load;
 mod oci;
 mod plans;
+mod private_feed;
+mod projects;
+mod queue;
+mod refs;
 mod releases;
+mod requests;
 mod resumable;
+mod schedule;
+mod services;
 mod source;
+pub use source::InspectApt;
+pub use source::child::serve as prepare_sync;
 mod standards;
+pub mod startup;
 mod tls;
+mod traffic;
+pub use traffic::copy_pacing;
+mod transfer;
+mod trash;
 mod webhook;
+pub use pkgpod_sqlite::webhook::template::Policy as WebhookPolicy;
 pub mod worker;
 
 use axum::{
@@ -29,19 +60,22 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::header,
-    response::{Html, IntoResponse},
+    response::IntoResponse,
     routing::{get, post, put},
 };
 use error::{ApiResult, bad, internal};
 use pkgpod_model::{self as m, Distributions, Governance, Identity, Repository};
 use pkgpod_storage::Store;
 use serde::Deserialize;
-use std::{net::SocketAddr, path::Path as FsPath, sync::Arc};
+use std::{path::Path as FsPath, sync::Arc};
 
 #[derive(Clone)]
 struct App {
+    startup: Arc<startup::Startup>,
     passkeys: Option<Arc<passkeys::Provider>>,
+    oidc: Option<Arc<oidc::Provider>>,
     database: pkgpod_sqlite::Database,
+    feeds: Arc<private_feed::Cache>,
     store: Store,
     scheme: &'static str,
     uploads: Arc<oci::Uploads>,
@@ -59,10 +93,25 @@ trait Catalog:
     + Governance
     + Distributions
     + m::Sources
+    + m::SyncQueue
     + m::Releases
+    + m::FileRequests
     + m::Merges
+    + m::Branches
+    + m::Lifecycle
+    + m::Recycle
+    + m::Audit
+    + m::Gates
     + m::Folds
     + m::Standards
+    + m::Addresses
+    + m::Centers
+    + m::Directory
+    + m::GithubApps
+    + m::Projects
+    + m::Operations
+    + m::Alerts
+    + m::Webhooks
     + pkgpod_sqlite::diagnostics::Diagnostics
 {
 }
@@ -72,10 +121,25 @@ impl<
         + Governance
         + Distributions
         + m::Sources
+        + m::SyncQueue
         + m::Releases
+        + m::FileRequests
         + m::Merges
+        + m::Branches
+        + m::Lifecycle
+        + m::Recycle
+        + m::Audit
+        + m::Gates
         + m::Folds
         + m::Standards
+        + m::Addresses
+        + m::Centers
+        + m::Directory
+        + m::GithubApps
+        + m::Projects
+        + m::Operations
+        + m::Alerts
+        + m::Webhooks
         + pkgpod_sqlite::diagnostics::Diagnostics,
 > Catalog for T
 {
@@ -106,30 +170,81 @@ impl Service {
     }
 }
 
+/// Local-only registration. No route accepts signing material.
+pub fn import_signing_key(
+    root: &FsPath,
+    id: &str,
+    file: &FsPath,
+    fingerprint: &str,
+) -> Result<pkgpod_sign::PublicKey, String> {
+    if !root.join("catalog.sqlite").is_file() {
+        return Err("expected an existing pkgpod data directory".into());
+    }
+    pkgpod_sign::Keyring::open(root.join("keys"))?.import(id, file, fingerprint)
+}
+
 pub struct ServeOptions {
-    pub passkey_origin: Option<String>,
-    pub external_worker: bool,
+    pub mcp_config: Option<std::path::PathBuf>,
+    pub startup: startup::Startup,
+    pub webhook_all_events: bool,
+    pub webhook_config: Option<std::path::PathBuf>,
     pub webhook_url: Option<String>,
     pub webhook_key_file: Option<std::path::PathBuf>,
-    pub upstreams: Vec<String>,
-    pub public_https: bool,
-    pub https: Option<(std::path::PathBuf, std::path::PathBuf)>,
-    pub volumes: Vec<std::path::PathBuf>,
-    pub cache: Option<std::path::PathBuf>,
-    pub cache_bytes: u64,
-    pub reserve_bytes: u64,
 }
-pub async fn serve(
-    addr: SocketAddr,
-    root: &FsPath,
-    dev: bool,
-    options: ServeOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if !addr.ip().is_loopback() {
-        return Err("this development build accepts loopback addresses only".into());
+pub async fn serve(dev: bool, mut options: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = &options.startup.effective;
+    if dev && settings.production == Some(true) {
+        return Err("Production cannot use --dev".into());
+    }
+    let root = settings
+        .data_dir
+        .as_ref()
+        .expect("validated data directory");
+    let tls = tls::start(settings)?;
+    let scheme = if settings.public_https == Some(true) || tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let transport = if tls.is_some() { "https" } else { "http" };
+    // Claim both endpoints before touching persistent state or starting workers.
+    let dual = settings.dual_stack.unwrap_or_default();
+    let deadline = settings.shutdown_seconds.expect("validated deadline");
+    let listener =
+        endpoints::Bound::bind(settings.listen.expect("validated listener"), dual).await?;
+    let distribution = if let Some(addr) = settings.distribution_listen {
+        Some(endpoints::Bound::bind(addr, dual).await?)
+    } else {
+        None
+    };
+    let management_url = format!("{transport}://{}", listener.local_addr()?);
+    let distribution_url = distribution
+        .as_ref()
+        .map(|l| l.local_addr())
+        .transpose()?
+        .map(|a| format!("{transport}://{a}"));
+    options.startup.report.management = Some(management_url.clone());
+    options.startup.report.distribution = distribution_url.clone();
+    if dev && settings.oidc_config.is_some() {
+        return Err("OIDC sign-in requires an initialized catalog".into());
+    }
+    let oidc = settings
+        .oidc_config
+        .as_deref()
+        .map(|path| oidc::Provider::load(path, scheme))
+        .transpose()?
+        .map(Arc::new);
+    if dev && settings.passkey_origin.is_some() {
+        return Err("Passkeys require an initialized catalog".into());
+    }
+    if options.startup.report.present && settings.log.as_deref() == Some("info") {
+        eprintln!(
+            "Loaded startup configuration from {}",
+            options.startup.report.config
+        );
     }
     std::fs::create_dir_all(root)?;
-    let scheduler_lock = (!options.external_worker)
+    let scheduler_lock = (!settings.external_worker.unwrap_or_default())
         .then(|| worker::lock(root))
         .transpose()?;
     let database = pkgpod_sqlite::Database::open(root.join("catalog.sqlite"))?;
@@ -145,290 +260,131 @@ pub async fn serve(
     }
     let store = Store::open_reserved(
         &root.join("objects"),
-        &options.volumes,
-        options.cache.as_deref(),
-        options.cache_bytes,
-        options.reserve_bytes,
+        settings.volume.as_deref().unwrap_or_default(),
+        settings.cache_dir.as_deref(),
+        settings.cache_bytes.unwrap_or_default(),
+        settings.reserve_bytes.unwrap_or_default(),
     )?;
     let media = store.clone();
     let database = database.with_publication_check(move || media.check_media())?;
-    if dev && options.passkey_origin.is_some() {
-        return Err("Passkeys require an initialized catalog".into());
-    }
     let service = App {
-        passkeys: options
+        feeds: Arc::default(),
+        oidc,
+        passkeys: settings
             .passkey_origin
             .as_deref()
             .map(passkeys::Provider::new)
             .transpose()?
             .map(Arc::new),
-        scheme: if options.public_https || options.https.is_some() {
-            "https"
-        } else {
-            "http"
-        },
+        scheme,
         staging: Arc::new(resumable::Staging::open(root.join("staging"))?),
         uploads: Arc::new(oci::Uploads::open(&root.join("uploads"))?),
-        remote: Arc::new(source::Remote::new(&options.upstreams, database.clone())?),
+        remote: Arc::new(source::Remote::new(
+            settings.allow_upstream.as_deref().unwrap_or_default(),
+            settings.upstream_config.as_deref(),
+            traffic::Policy::load(settings.bandwidth.as_deref())?,
+            schedule::Calendar::load(settings.sync_schedule.as_deref())?,
+            database.clone(),
+        )?),
         store,
         signing: pkgpod_sign::Keyring::open(root.join("keys"))?,
         compiling: Arc::new(tokio::sync::Semaphore::new(1)),
         database,
+        startup: Arc::new(options.startup),
         dev,
         hashing: Arc::new(tokio::sync::Semaphore::new(2)),
     };
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let management = mcp::configure(
+        management(),
+        &service,
+        options.mcp_config.as_deref(),
+        &management_url,
+    )?;
+    let management = endpoints::guard_origin(management, &service, true);
+    let distribution_routes =
+        endpoints::guard_origin(packages().route("/", get(centers::root)), &service, false);
     let webhook = webhook::start(
         service.database.clone(),
         options.webhook_url.as_deref(),
         options.webhook_key_file.as_deref(),
+        options.webhook_all_events,
+        options.webhook_config.as_deref(),
     )?;
+    let load_task = tokio::spawn(
+        service
+            .remote
+            .load
+            .clone()
+            .monitor(service.database.clone(), service.store.clone()),
+    );
+    let alert_worker = tokio::spawn(alerts::run(service.database.clone()));
     let worker =
         scheduler_lock.map(|guard| tokio::spawn(source::scheduler(service.clone(), guard)));
-    if let Some((cert, key)) = &options.https {
-        let tls = tls::Tls::load(listener, cert, key)?;
-        listen(tls, "https", service).await?;
-    } else {
-        listen(listener, "http", service).await?;
-    }
-    if let Some(worker) = worker {
-        worker.abort();
-    }
-    if let Some(handle) = webhook {
-        handle.abort();
-    }
+    let audit_task = tokio::spawn(audit::daily(service.database.clone()));
+    let expiry_timer = tokio::spawn(expiry::timer(service.database.clone()));
+    let (stop, shutdown) = tokio::sync::watch::channel(());
+    let sockets = async move {
+        println!("{management_url}");
+        if let Some(other) = distribution {
+            println!("{}", distribution_url.expect("distribution address"));
+            tokio::try_join!(
+                listener.run(tls.clone(), management, service.clone(), shutdown.clone()),
+                other.run(tls, distribution_routes, service, shutdown)
+            )
+            .map(|_| ())
+        } else {
+            listener
+                .run(tls, management.merge(packages()), service, shutdown)
+                .await
+        }
+    };
+    endpoints::serve(
+        sockets,
+        stop,
+        || {
+            load_task.abort();
+            audit_task.abort();
+            alert_worker.abort();
+            expiry_timer.abort();
+            if let Some(worker) = worker {
+                worker.abort();
+            }
+            if let Some(handle) = webhook {
+                handle.abort();
+            }
+        },
+        deadline,
+    )
+    .await?;
     Ok(())
 }
 
-async fn listen<L: axum::serve::Listener<Addr = SocketAddr>>(
-    listener: L,
-    transport: &str,
-    service: App,
-) -> std::io::Result<()> {
-    println!("{transport}://{}", listener.local_addr()?);
-    axum::serve(listener, routes(service))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+fn management() -> Router<App> {
+    let api = routes::api()
+        .merge(invitations())
+        .layer(axum::extract::DefaultBodyLimit::max(transfer::MAX_JSON))
+        .fallback(|| async { error::ApiError::from(m::Error::NotFound).into_response() });
+    console::router()
+        .route("/metrics", get(diagnostics::metrics))
+        .nest("/api/v1", api)
 }
 
-fn routes(state: App) -> Router {
-    use distribution::groups;
-    let api = Router::new()
-        .route(
-            "/repos/{name}/fold-dates/preview",
-            post(files::fold_preview),
-        )
-        .route("/repos/{name}/fold-dates", post(files::fold_dates))
-        .route("/passkeys/config", get(passkeys::config))
-        .route("/passkeys", get(passkeys::list))
-        .route("/passkeys/register/start", post(passkeys::register))
-        .route("/passkeys/register/finish", post(passkeys::save))
-        .route("/passkeys/{id}/remove", post(passkeys::remove))
-        .route("/passkeys/login/start", post(passkeys::start))
-        .route("/passkeys/login/finish", post(passkeys::login))
-        .route(
-            "/templates",
-            get(standards::templates).post(standards::define),
-        )
-        .route("/templates/create", post(standards::create))
-        .route(
-            "/templates/{name}/{version}",
-            axum::routing::delete(standards::retire),
-        )
-        .route(
-            "/repos/{name}/settings",
-            get(standards::settings).put(standards::change),
-        )
-        .route("/repos/{name}/merge/preview", post(releases::preview_merge))
-        .route("/repos/{name}/merge", post(releases::merge))
-        .route("/search", get(releases::search))
-        .route(
-            "/repos/{name}/shares",
-            get(releases::shares).post(releases::share),
-        )
-        .route(
-            "/repos/{name}/shares/{id}",
-            axum::routing::delete(releases::revoke),
-        )
-        .route("/bundles", get(releases::bundles).post(releases::freeze))
-        .route("/bundles/{name}", get(releases::bundle))
-        .route("/channels", get(releases::channels))
-        .route(
-            "/channels/{name}",
-            get(releases::channel).put(releases::promote),
-        )
-        .route("/sources", get(source::list).post(source::create))
-        .route("/sources/{name}", get(source::show))
-        .route("/sources/{name}/sync", post(source::sync))
-        .route("/repos/{name}/fork", post(source::fork))
-        .route("/groups", get(groups::list).post(groups::publish))
-        .route("/groups/preview", post(groups::preview))
-        .route("/groups/{name}", get(groups::show))
-        .route(
-            "/keys",
-            get(distribution::keys).post(distribution::generate),
-        )
-        .route("/distributions", get(distribution::list))
-        .route(
-            "/repos/{name}/distribution",
-            get(distribution::current).post(distribution::deploy),
-        )
-        .route("/repos/{name}/install", get(distribution::install))
-        .route("/auth/login", post(auth::login))
-        .route("/auth/cli", post(auth::cli))
-        .route("/auth/logout", post(auth::logout))
-        .route("/auth/me", get(auth::me))
-        .route("/users", get(people::users).post(people::create_user))
-        .route("/users/{name}", put(people::set_enabled))
-        .route("/teams", get(people::teams).post(people::create_team))
-        .route("/teams/{name}", put(people::set_members))
-        .route("/repos/{name}/access", get(people::access))
-        .route(
-            "/repos/{name}/grants",
-            get(people::grants).put(people::set_grants),
-        )
-        .route("/repos/{name}/policy", put(people::set_policy))
-        .route("/tokens", get(auth::tokens).post(auth::issue))
-        .route("/tokens/{id}", axum::routing::delete(auth::revoke))
-        .route("/plans/{id}/review", get(people::review))
-        .route("/plans/{id}/approve", post(people::approve))
-        .route("/previews", post(plans::preview))
-        .route("/plans", post(plans::save))
-        .route("/plans/{id}", get(plans::show))
-        .route("/plans/{id}/apply", post(plans::apply))
-        .route("/health", get(health))
-        .route("/openapi.json", get(spec))
-        .route("/repos", get(repos).post(create))
-        .route("/repos/{name}/uploads", post(resumable::begin))
-        .route("/repos/{name}/uploads/{id}", put(resumable::append))
-        .route("/repos/{name}/uploads/{id}/finish", post(resumable::finish))
-        .route("/blobs", put(files::upload))
-        .route("/repos/{name}/publish", post(files::publish))
-        .route("/repos/{name}/files", get(files::snapshot))
-        .route("/repos/{name}/download", get(files::download))
-        .route("/repos/{name}/versions", get(versions))
-        .route("/repos/{name}/history", get(history))
-        .route("/repos/{name}/diff", get(diff))
-        .route("/repos/{name}/rollback", post(rollback))
-        .route("/repos/{name}/jobs/{id}", get(job))
-        .fallback(|| async { error::ApiError::from(m::Error::NotFound).into_response() });
+fn invitations() -> Router<App> {
     Router::new()
-        .route("/metrics", get(diagnostics::metrics))
+        .route("/r/{secret}", get(requests::page))
+        .route("/r/{secret}/details", get(requests::details))
+        .route("/r/{secret}/uploads", post(requests::begin))
+        .route("/r/{secret}/uploads/{id}", put(requests::append))
+        .route("/r/{secret}/uploads/{id}/finish", post(requests::finish))
+        .route("/r/{secret}/uploads/{id}/status", get(requests::status))
+}
+
+fn packages() -> Router<App> {
+    invitations()
         .route(
-            "/",
-            get(|| async { Html(include_str!("../../../console/index.html")) }),
+            "/_packages/{repo}/{format}/{*path}",
+            get(private_feed::read),
         )
-        .route(
-            "/app.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/app.js"),
-                )
-            }),
-        )
-        .route(
-            "/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../../../console/style.css"),
-                )
-            }),
-        )
-        .route(
-            "/identity.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/identity.js"),
-                )
-            }),
-        )
-        .route(
-            "/sources.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/sources.js"),
-                )
-            }),
-        )
-        .route(
-            "/oci.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/oci.js"),
-                )
-            }),
-        )
-        .route(
-            "/upload.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/upload.js"),
-                )
-            }),
-        )
-        .route(
-            "/standards.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/standards.js"),
-                )
-            }),
-        )
-        .route(
-            "/passkeys.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/passkeys.js"),
-                )
-            }),
-        )
-        .route(
-            "/merge.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/merge.js"),
-                )
-            }),
-        )
-        .route(
-            "/releases.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/releases.js"),
-                )
-            }),
-        )
-        .route(
-            "/groups.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/groups.js"),
-                )
-            }),
-        )
-        .route(
-            "/distribution.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../../console/distribution.js"),
-                )
-            }),
-        )
-        .nest("/api/v1", api)
         .route("/s/{secret}", get(releases::shared))
         .route("/dav", axum::routing::any(dav::dispatch))
         .route("/dav/", axum::routing::any(dav::dispatch))
@@ -437,8 +393,6 @@ fn routes(state: App) -> Router {
         .route("/v2/", axum::routing::any(oci::dispatch))
         .route("/v2/{*rest}", axum::routing::any(oci::dispatch))
         .route("/{*path}", get(distribution::public))
-        .layer(axum::middleware::map_response(auth::no_store))
-        .with_state(state)
 }
 
 type Payload<T> = Result<Json<T>, JsonRejection>;
@@ -489,14 +443,38 @@ struct Page {
     limit: Option<u32>,
     path: Option<String>,
 }
-impl Page {
-    fn limit(&self) -> ApiResult<u32> {
-        let n = self.limit.unwrap_or(50);
-        if !(1..=200).contains(&n) {
-            return Err(bad("limit must be 1–200"));
-        }
-        Ok(n)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobQuery {
+    kind: Option<String>,
+    before: Option<u64>,
+    limit: Option<u32>,
+}
+
+async fn jobs(
+    s: Service,
+    Path(name): Path<String>,
+    query: Params<JobQuery>,
+) -> ApiResult<Json<m::JobPage>> {
+    let p = params(query)?;
+    let kind = p
+        .kind
+        .as_deref()
+        .map(m::JobKind::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let n = page_limit(p.limit)?;
+    s.query(move |db| db.jobs(&name, kind, p.before, n))
+        .await
+        .map(Json)
+}
+
+fn page_limit(limit: Option<u32>) -> ApiResult<u32> {
+    let n = limit.unwrap_or(50);
+    if !(1..=200).contains(&n) {
+        return Err(bad("limit must be 1–200"));
     }
+    Ok(n)
 }
 async fn versions(
     s: Service,
@@ -507,7 +485,7 @@ async fn versions(
     if p.path.is_some() {
         return Err(bad("use history to filter by path"));
     }
-    let n = p.limit()?;
+    let n = page_limit(p.limit)?;
     s.query(move |db| db.versions(&name, p.before, n))
         .await
         .map(Json)
@@ -518,7 +496,7 @@ async fn history(
     query: Params<Page>,
 ) -> ApiResult<Json<Vec<m::Revision>>> {
     let p = params(query)?;
-    let n = p.limit()?;
+    let n = page_limit(p.limit)?;
     let path = p
         .path
         .filter(|p| m::valid_path(p))

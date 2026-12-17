@@ -24,7 +24,8 @@ pub(crate) struct Error {
 
 impl Error {
     pub(crate) fn retryable_upload(&self) -> bool {
-        self.code == "transport" || matches!(self.status, Some(408 | 409 | 502..=504))
+        matches!(self.code.as_str(), "transport" | "upload_interrupted")
+            || matches!(self.status, Some(408 | 409 | 502..=504))
     }
     pub(crate) fn input(message: impl Into<String>) -> Self {
         Self {
@@ -33,6 +34,16 @@ impl Error {
             code: "invalid_input".into(),
             message: message.into(),
             exit_code: 2,
+        }
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            request_id: None,
+            code: "conflict".into(),
+            message: message.into(),
+            exit_code: 3,
         }
     }
 
@@ -48,6 +59,7 @@ impl Error {
 
     fn server(status: u16, problem: Problem) -> Self {
         let exit_code = match status {
+            400 if problem.code == "upload_interrupted" => 6,
             400 | 413 | 416 | 422 => 2,
             409 if problem.code == "approval_required" => 8,
             409 | 410 | 412 => 3,
@@ -105,19 +117,25 @@ impl From<reqwest::Error> for Error {
 pub(crate) struct Api {
     pub(crate) client: Client,
     pub(crate) root: Url,
+    pub(crate) internal: Option<crate::mcp::ManagementRoute>,
 }
 
 impl Api {
     pub(crate) fn new(server: &str) -> Result<Self> {
-        Self::connect(server, "PKGPOD_TOKEN")
+        Self::connect(server, "PKGPOD_TOKEN", 120)
+    }
+
+    /// Direct source imports reply only after their atomic publication.
+    pub(crate) fn for_source_sync(server: &str) -> Result<Self> {
+        Self::connect(server, "PKGPOD_TOKEN", 7 * 86400)
     }
 
     // Destination credentials must never fall back to the source identity.
     pub(crate) fn destination(server: &str) -> Result<Self> {
-        Self::connect(server, "PKGPOD_DEST_TOKEN")
+        Self::connect(server, "PKGPOD_DEST_TOKEN", 120)
     }
 
-    fn connect(server: &str, credential: &str) -> Result<Self> {
+    fn connect(server: &str, credential: &str, read_seconds: u64) -> Result<Self> {
         let mut root =
             Url::parse(server).map_err(|e| Error::input(format!("invalid server URL: {e}")))?;
         if !matches!(root.scheme(), "http" | "https")
@@ -147,9 +165,24 @@ impl Api {
         let client = pkgpod_http::builder(root.scheme() == "https")
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(120))
+            .read_timeout(Duration::from_secs(read_seconds))
             .build()?;
-        Ok(Self { client, root })
+        Ok(Self {
+            client,
+            root,
+            internal: None,
+        })
+    }
+
+    pub(crate) async fn checked(&self, request: RequestBuilder) -> Result<Response> {
+        match &self.internal {
+            Some(route) => check_response(route(request.build()?).await).await,
+            None => checked(request).await,
+        }
+    }
+
+    pub(crate) async fn read<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        Ok(self.checked(request).await?.json().await?)
     }
 
     pub(crate) fn repos(&self) -> Url {
@@ -203,7 +236,10 @@ pub(crate) fn request_id(id: &str) -> Result<()> {
 }
 
 pub(crate) async fn checked(request: RequestBuilder) -> Result<Response> {
-    let response = request.send().await?;
+    check_response(request.send().await?).await
+}
+
+async fn check_response(response: Response) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -240,6 +276,23 @@ mod tests {
             request.url().as_str(),
             "http://localhost/registry/api/v1/repos/app/history?path=a+%2B+%23%26"
         );
+    }
+
+    #[test]
+    fn upload_errors_distinguish_retry_and_rejection() {
+        for (status, code, retry, exit) in [
+            (400, "upload_interrupted", true, 6),
+            (408, "upload_timeout", true, 6),
+            (413, "too_large", false, 2),
+            (400, "invalid_input", false, 2),
+        ] {
+            let err = Error::server(
+                status,
+                Problem::new(status, code, String::new(), String::new()),
+            );
+            assert_eq!(err.retryable_upload(), retry);
+            assert_eq!(err.report(true).exit_code, exit);
+        }
     }
 
     #[test]

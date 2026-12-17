@@ -11,13 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use pkgpod_model::{Entry, Error};
+use pkgpod_model::Entry;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     fs::{self, File},
@@ -25,8 +24,7 @@ use tokio::{
     sync::Mutex,
 };
 
-const MAX_LAYER: u64 = 4 << 30;
-const MAX_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+use crate::transfer::{CHECKPOINT as MAX_IDLE, LAYER_BYTES as MAX_LAYER};
 
 #[derive(Deserialize)]
 struct Params {
@@ -179,10 +177,10 @@ impl Checkpoint {
 }
 
 async fn receive(file: &mut File, body: Body, offset: u64, count: Option<u64>) -> Result<u64> {
-    let mut input = body.into_data_stream();
+    let mut input = crate::transfer::input(body);
     let mut size = offset;
     while let Some(data) = input.next().await {
-        let data = data.map_err(|_| invalid("Interrupted upload"))?;
+        let data = data.map_err(crate::transfer::failure)?;
         if data.len() as u64 > MAX_LAYER - size {
             return Err(fail(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -259,7 +257,13 @@ fn progress(image: &Image, id: &str, offset: u64, status: StatusCode) -> Respons
     response
 }
 
-async fn link(s: &Service, image: &Image, hash: &str, size: u64) -> Result<Response> {
+async fn link(
+    s: &Service,
+    image: &Image,
+    hash: &str,
+    size: u64,
+    source: Option<Image>,
+) -> Result<Response> {
     let path = image.path(&format!("blobs/{hash}"));
     publish(
         s,
@@ -271,6 +275,7 @@ async fn link(s: &Service, image: &Image, hash: &str, size: u64) -> Result<Respo
         }],
         vec![],
         vec![],
+        source,
     )
     .await?;
     let digest = format!("sha256:{hash}");
@@ -287,22 +292,12 @@ async fn link(s: &Service, image: &Image, hash: &str, size: u64) -> Result<Respo
 async fn mount(s: &Service, image: &Image, from: &str, value: &str) -> Result<Option<Response>> {
     let source = parse_image(from)?;
     let hash = digest(value)?;
-    let repo = source.repo.clone();
-    let permitted = s
-        .query(move |db| match db.access(&repo) {
-            Ok(rights) => Ok(rights.read),
-            Err(Error::Forbidden | Error::NotFound) => Ok(false),
-            Err(e) => Err(e),
-        })
-        .await?;
-    if permitted
-        && let Some(blob) = lookup(s, &source, &format!("blobs/{hash}")).await?
-        && blob.sha256 == hash
-    {
+    if let Some(blob) = lookup(s, &source, hash, true).await? {
         s.store.verify(hash, blob.size).await?;
-        return link(s, image, hash, blob.size).await.map(Some);
+        return link(s, image, hash, blob.size, Some(source))
+            .await
+            .map(Some);
     }
-    // OCI permits falling back to a normal upload when mounting is unavailable.
     Ok(None)
 }
 
@@ -320,7 +315,7 @@ async fn complete(
             "Uploaded bytes differ from the digest",
         )),
         Err(e) => Err(e.into()),
-        Ok(_) => link(s, image, hash, size).await,
+        Ok(_) => link(s, image, hash, size, None).await,
     }
 }
 
@@ -402,8 +397,7 @@ pub(super) async fn handle(
     // Single-request uploads with a known length can go straight to
     // durable storage without a second full-sized copy in the session area.
     if new && let (Some(hash), Some(size)) = (hash, count) {
-        use futures_util::TryStreamExt;
-        let stream = req.into_body().into_data_stream().map_err(io::Error::other);
+        let stream = crate::transfer::input(req.into_body());
         return complete(
             s,
             image,
@@ -463,6 +457,28 @@ mod tests {
         Checkpoint::load(dir, "bob", false, "/v2/registry/tools")
             .await
             .expect("a resumable session")
+    }
+
+    #[tokio::test]
+    async fn interrupted_layer_preserves_checkpoint_and_reports_stream_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut session = state();
+        session
+            .append(path, Body::from("ok"), Some(2), false)
+            .await
+            .unwrap();
+        let broken = Body::from_stream(futures_util::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"a")),
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+        ]));
+        let err = session.append(path, broken, None, false).await.unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::BAD_REQUEST, "BLOB_UPLOAD_INVALID")
+        );
+        assert_eq!(reopen(path).await.offset, 2);
+        assert_eq!(fs::read(path.join("body")).await.unwrap(), b"ok");
     }
 
     #[tokio::test]

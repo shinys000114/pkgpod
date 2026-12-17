@@ -9,8 +9,45 @@ macro_rules! record {
         pub struct $name { $(pub $field: $ty),* }
     };
 }
+mod expiry;
+pub use expiry::*;
+mod directory;
+pub use directory::*;
+mod downloads;
+pub use downloads::*;
+pub mod dsc;
+
+mod alerts;
+pub use alerts::*;
+mod requests;
+pub use requests::*;
+mod refs;
+mod trash;
+pub use refs::*;
+pub use trash::*;
+
+mod addresses;
+pub use addresses::*;
+mod centers;
+pub use centers::*;
+mod github;
+pub use github::*;
+mod package;
+pub use package::*;
+mod projects;
+pub use projects::*;
+mod audit;
+mod gates;
+mod jobs;
+pub use audit::*;
+pub use gates::*;
+pub use jobs::*;
+mod operations;
+pub use operations::*;
 mod distribution;
 pub use distribution::*;
+mod queue;
+pub use queue::*;
 mod source;
 pub use source::*;
 mod releases;
@@ -23,6 +60,36 @@ mod standards;
 pub use standards::*;
 mod identity;
 pub use identity::*;
+
+record!(UploadLimits {
+    object_bytes:u64,file_bytes:u64,chunk_bytes:u64,publish_json_bytes:u64,
+    changes:u64,idle_seconds:u64,checkpoint_seconds:u64,
+    registry_bytes:u64,registry_files:u64,registry_formats:Vec<String>,
+    metadata_bytes:u64,oci_layer_bytes:u64,oci_manifest_bytes:u64
+});
+record!(StartupEntry {
+    name: String,
+    format: String,
+    environment: String,
+    saved: Option<String>,
+    active: Option<String>,
+    next: Option<String>,
+    source: String,
+    active_source: Option<String>,
+    changed: bool,
+    overridden: Vec<String>,
+    applies: String
+});
+record!(StartupReport {
+    config: String,
+    config_source: String,
+    present: bool,
+    check: String,
+    error: Option<String>,
+    settings: Vec<StartupEntry>,
+    management: Option<String>,
+    distribution: Option<String>
+});
 
 record!(UploadInput {
     sha256: String,
@@ -46,6 +113,37 @@ record!(Entry {
     size: u64
 });
 record!(Publish {base:u64,request_id:String,put:Vec<Entry>,delete:Vec<String>});
+record!(Restore {
+    base: u64,
+    request_id: String,
+    target: u64,
+    path: String,
+    delete: bool
+});
+
+impl Restore {
+    /// A trailing slash selects a subtree. A bare slash selects all paths.
+    pub fn validate(&self) -> Result<()> {
+        if !valid_request_id(&self.request_id)
+            || (self.path != "/" && !valid_path(self.path.strip_suffix('/').unwrap_or(&self.path)))
+            || (self.delete && !self.path.ends_with('/'))
+        {
+            return Err(Error::Invalid(
+                "expected a file or directory ending in / and a request ID".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn includes(&self, path: &str) -> bool {
+        self.path == "/"
+            || if self.path.ends_with('/') {
+                path.starts_with(&self.path)
+            } else {
+                path == self.path
+            }
+    }
+}
 record!(Rollback {
     base: u64,
     request_id: String,
@@ -125,10 +223,40 @@ pub enum Error {
     Exists,
     #[error("the reviewed plan has expired")]
     Expired,
+    #[error("Stored check result {sequence} could not be decoded ({reason})")]
+    CheckEvidence { sequence: u64, reason: &'static str },
+    #[error("stored check read failed: {0}")]
+    CheckRead(String),
     #[error("storage failure: {0}")]
     Internal(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Maximum streamed Files object size. Format-specific parsing limits are separate.
+pub const MAX_FILE_BYTES: u64 = 10 << 30;
+/// Maximum number of file changes in one publication.
+pub const MAX_PUBLISH_CHANGES: usize = 1000;
+/// Maximum encoded management JSON request size, including the envelope.
+pub const MAX_JSON_BYTES: usize = 2 << 20;
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Contains,
+    Exact,
+    Prefix,
+}
+
+/// All filters apply before the visible row limit. The cursor is exclusive.
+pub enum FileMatch<'a> {
+    Search(SearchMode, &'a str),
+    /// Case-sensitive substring of the path, used by MCP.
+    Literal(&'a str),
+    /// Lowercase substring of either path or digest, used by the console.
+    Browse(&'a str),
+}
+
 pub trait Repository: Send + Sync + 'static {
     fn preview(&self, input: &PlanInput) -> Result<Preview>;
     fn save_plan(&self, input: &PlanInput) -> Result<Plan>;
@@ -137,8 +265,28 @@ pub trait Repository: Send + Sync + 'static {
     fn create(&self, name: &str) -> Result<Repo>;
     fn repos(&self) -> Result<Vec<Repo>>;
     fn publish(&self, name: &str, op: &Publish) -> Result<Version>;
+    fn restore(&self, name: &str, op: &Restore) -> Result<Version>;
     fn rollback(&self, name: &str, op: &Rollback) -> Result<Version>;
     fn snapshot(&self, name: &str, version: Option<u64>) -> Result<Snapshot>;
+    /// Ordered visible paths. Contains expects a lowercased term and also matches digest prefixes.
+    fn search_snapshot(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        term: &str,
+        mode: SearchMode,
+        limit: usize,
+    ) -> Result<Snapshot> {
+        self.file_window(name, version, FileMatch::Search(mode, term), "", limit)
+    }
+    fn file_window(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        filter: FileMatch<'_>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Snapshot>;
     fn file(&self, name: &str, version: Option<u64>, path: &str) -> Result<Entry>;
     fn versions(&self, name: &str, before: Option<u64>, limit: u32) -> Result<Vec<Version>>;
     fn history(
@@ -149,6 +297,7 @@ pub trait Repository: Send + Sync + 'static {
         limit: u32,
     ) -> Result<Vec<Revision>>;
     fn diff(&self, name: &str, from: u64, to: u64) -> Result<Vec<Change>>;
+    fn jobs(&self, name: &str, kind: JobKind, before: Option<u64>, limit: u32) -> Result<JobPage>;
     fn job(&self, name: &str, request_id: &str) -> Result<Version>;
 }
 

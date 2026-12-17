@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+'use strict';
+
+// Recent destinations stay in this tab. The user explicitly saves other
+// preferences. Recheck each destination against the current server response.
+const podNavigation = (() => {
+  let owner = '', items = [], recent = [], pages = [], options = {};
+  let queryText = '';
+  const palette = $('#palette');
+  function save(key,value) {
+    options[key] = value;
+    try { localStorage.setItem(owner,JSON.stringify(options)); }
+    catch { notice(tr("Browser storage unavailable. Changes apply to this tab only.")); }
+  }
+  function reset() {
+    owner = '';
+    recent = [];
+    queryText = '';
+    pages = [];
+    items = [];
+    options = {};
+    palette.hidden = true;
+    document.body.classList.remove('compact');
+  }
+  function refresh(session,repos,current) {
+    const key = 'pkgpod.navigation.v1.'+(session.dev ? 'development' : 'user.'+session.name);
+    if (owner !== key) {
+      reset();
+      owner = key;
+      try {
+        const stored = JSON.parse(localStorage.getItem(key));
+        if (stored && typeof stored === 'object' && !Array.isArray(stored)) options = stored;
+      } catch { /* Use defaults when storage is unavailable. */ }
+    }
+    pages = visiblePages(session);
+    items = repos;
+    const allowed = new Set(repos.map(r => r.name));
+    recent = recent.filter(name => allowed.has(name));
+    if (allowed.has(current)) recent = [current,...recent.filter(n => n !== current)].slice(0,10);
+    options.stars = Array.isArray(options.stars) ? options.stars.filter(n => allowed.has(n)) : [];
+    options.searches = Array.isArray(options.searches) ? options.searches.filter(s =>
+      s && typeof s.q === 'string' && (!s.repo || allowed.has(s.repo))) : [];
+    palette.hidden = false;
+    document.body.classList.toggle('compact',Boolean(options.compact));
+    if (!location.hash && pages.includes(options.start)) {
+      location.replace(accountUrl(options.start));
+      return true;
+    }
+    return false;
+  }
+  function open() {
+    if (!owner || dialog.open) return;
+    const input = el('input',{type:'search',placeholder:tr("Enter a repository or page name"),'aria-label':tr("Quick switcher search"),autofocus:true});
+    const results = div('palette-list');
+    const state = el('small',{role:'status'});
+    const destinations = [[tr("All repositories"),'#/',tr("Page")],
+      ...pages.map(p => [accountPages[p],accountUrl(p),tr("Page")])];
+    const names = new Set([...options.stars,...recent,...items.map(r => r.name)]);
+    for (const name of names) {
+      destinations.push([name,route(name),options.stars.includes(name) ? tr("Favorites") :
+        recent.includes(name) ? tr("Recent") : tr("Repository")]);
+    }
+    function draw() {
+      const value = input.value.trim().toLowerCase();
+      const matches = destinations.filter(([name]) => name.toLowerCase().includes(value));
+      results.replaceChildren(...matches.slice(0,50).map(([label,url,kind]) =>
+        el('a',{class:'row spread',href:url,click:() => dialog.close()},div('flex',label),small(kind))));
+      state.textContent = !matches.length ? tr(" No matches.") :
+        matches.length > 50 ? tr("Showing the first 50 results. Refine your search.") : matches.length+tr(" · ↑ ↓ Select · Enter Open");
+    }
+    input.oninput = draw;
+    const panel = div('stack',input,state,results);
+    panel.onkeydown = event => {
+      if (event.isComposing || !results.children.length) return;
+      if (event.key === 'Enter' && event.target === input) {
+        event.preventDefault();
+        results.firstElementChild.click();
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const list = [input,...results.children];
+        const idx = list.indexOf(document.activeElement);
+        list[(idx+(event.key === 'ArrowDown' ? 1 : -1)+list.length)%list.length].focus();
+      }
+    };
+    draw();
+    modal(tr("Quick switcher"),panel);
+    input.focus();
+  }
+  palette.onclick = open;
+  document.addEventListener('keydown',event => {
+    if (!dialog.open && !palette.hidden && !event.isComposing && !event.altKey &&
+        (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      open();
+    }
+  });
+  function settings(redraw) {
+    const start = select(tr("Start page"),[['home',tr("All repositories")],...pages.map(p => [p,accountPages[p]])]);
+    start.value = pages.includes(options.start) ? options.start : 'home';
+    const compact = el('input',{type:'checkbox',checked:options.compact});
+    const clear = btn(tr("Clear recent visits"),() => { recent = []; clear.disabled = true; });
+    clear.disabled = !recent.length;
+    modal(tr("List preferences"),div('stack',field(tr("Start page"),start),check(tr("Compact table rows"),compact),clear,
+      small(tr("Applies to this account in this browser. Recent visits stay in this tab.")),
+      actions(btn(tr("Save"),() => {
+        save('start',start.value);
+        save('compact',compact.checked);
+        document.body.classList.toggle('compact',compact.checked);
+        dialog.close();
+        redraw();
+      },'primary'))));
+  }
+  function star(name,redraw) {
+    const active = options.stars.includes(name);
+    const label = name+(active ? tr(" Remove favorite") : tr(" Add favorite"));
+    return el('button',{type:'button',class:'icon favorite','aria-pressed':String(active),
+      title:label,'aria-label':label,click:() => {
+        save('stars',active ? options.stars.filter(n => n!==name) : [name,...options.stars]);
+        redraw();
+        [...main.querySelectorAll('.favorite')].find(n => n.title.startsWith(name+' '))?.focus();
+      }},active ? '★' : '☆');
+  }
+  function tools(filter,redraw) {
+    const order = select(tr("Sort repositories"),[['name',tr("Name")],['version',tr("Highest version")],['recent',tr("Recently visited")],['star',tr("Favorites only")]]);
+    order.value = options.order || 'name';
+    order.onchange = () => { save('order',order.value); redraw(); };
+    filter.querySelector('input').value = queryText;
+    return div('row wrap',order,btn(tr("List preferences"),() => settings(redraw)));
+  }
+  function filterBy(repos,text) {
+    queryText = text;
+    const found = repos.filter(r => r.name.toLowerCase().includes(text));
+    if (options.order === 'star') return found.filter(r => options.stars.includes(r.name));
+    if (options.order === 'recent') {
+      const rank = name => recent.includes(name) ? recent.indexOf(name) : recent.length;
+      return found.sort((a,b) => rank(a.name)-rank(b.name));
+    }
+    if (options.order === 'version') return found.sort((a,b) => b.head-a.head);
+    return found.sort((a,b) => a.name.localeCompare(b.name));
+  }
+  function searches(form,term,repo,version,limit) {
+    const list = div('stack');
+    function render() {
+      list.replaceChildren(...options.searches.map(item => {
+        const label = item.q+' · '+(item.repo || tr("All"))+' · '+(item.version ? 'v'+item.version : tr("Current version"));
+        const load = btn(label,() => {
+          repo.value = item.repo;
+          repo.onchange();
+          version.value = item.version;
+          limit.value = item.limit;
+          term.value = item.q;
+          form.dispatchEvent(new Event('input'));
+          form.requestSubmit();
+        },'text');
+        const remove = btn(tr("Delete"),() => {
+          save('searches',options.searches.filter(s => s !== item));
+          render();
+        });
+        remove.setAttribute('aria-label',label+tr(" Remove search"));
+        return div('row spread',div('flex',load),remove);
+      }));
+    }
+    render();
+    return div('stack',div('row wrap',btn(tr("Save search"),() => {
+      if (!term.value.trim() || !form.reportValidity()) { term.focus(); return; }
+      const item = {q:term.value.trim(),repo:repo.value,version:version.value,limit:limit.value};
+      const rest = options.searches.filter(s => JSON.stringify(s)!==JSON.stringify(item));
+      save('searches',[item,...rest].slice(0,20));
+      render();
+    }),small(tr("Keep the last 20 saved searches in this browser."))),list);
+  }
+  return {refresh,reset,star,settings,tools,filterBy,searches};
+})();
