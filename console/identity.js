@@ -854,7 +854,7 @@ function delegationPanel(items,repos,session) {
         error,div('row wrap',btn(tr("Cancel"),()=>details.replaceChildren()),go));
       go.focus();
     }
-    return div('panel stack',div('row wrap spread',div('row wrap',who(item.policy.name),
+    return div('card stack',div('row wrap spread',div('row wrap',who(item.policy.name),
       badge(item.policy.audience.toUpperCase()),small([item.owner,item.policy.team].filter(Boolean).join(' · '))),
       div('row wrap',btn(t('Permissions & activity','권한·활동'),inspect),
         (item.policy.repos.length>1 || item.policy.tools.length>1 || item.policy.actions.length>(item.policy.audience==='package'?2:1)) &&
@@ -885,12 +885,13 @@ function delegationPanel(items,repos,session) {
     const permissions=div('delegation-options'),tools=div('delegation-options');
     const read='artifact.read',download='artifact.download';
     const preset=select(t('Preset','프리셋'),[]);
+    const observer=[read,'repository_list','repository_get','artifact_search','artifact_get'];
+    const analyst=[...observer,'version.compare','version_diff'];
+    const planner=[...analyst,'version.rollback.plan','change_preview','plan_create','plan_get'];
     function applyPreset(){
       const values={
-        observer:['artifact.read','repository_list','artifact_search'],
-        analyst:['artifact.read','version.compare','repository_list','repository_get','artifact_get','artifact_search','version_diff'],
-        planner:['artifact.read','version.compare','version.rollback.plan','repository_list','version_diff','change_preview','plan_create','plan_get'],
-        rollback:['artifact.read','version.rollback.plan','version.rollback.apply','repository_list','plan_create','plan_get','plan_apply'],
+        observer,analyst,planner,
+        rollback:[...planner,'version.rollback.apply','plan_apply'],
         downloader:['artifact.read','artifact.download'],
         publisher:['artifact.read','artifact.create']
       }[preset.value];
@@ -915,9 +916,10 @@ function delegationPanel(items,repos,session) {
         const required=key===read || (pkg && key===download);
         permissions.append(check(label,el('input',{type:'checkbox',value:key,checked:required,disabled:required})));
       }
-      if(mcp) for(const toolName of ['repository_list','repository_get','instance_info','policy_explain','artifact_search','artifact_get','version_diff','plan_get','plan_create','plan_apply']) {
-        tools.append(check(toolName,el('input',{type:'checkbox',value:toolName,checked:['repository_list','artifact_search'].includes(toolName)})));
+      if(mcp) for(const toolName of ['repository_list','repository_get','instance_info','policy_explain','artifact_search','artifact_get','version_diff','change_preview','plan_get','plan_create','plan_apply']) {
+        tools.append(check(toolName,el('input',{type:'checkbox',value:toolName})));
       }
+      applyPreset();
     }
     const needs={version_diff:'version.compare',change_preview:'version.rollback.plan',
       plan_get:'version.rollback.plan',plan_create:'version.rollback.plan',plan_apply:'version.rollback.apply'};
@@ -936,7 +938,7 @@ function delegationPanel(items,repos,session) {
     const output=div('stack'),error=alertBox();
     const submit=el('button',{class:'primary'},t('Review permissions','권한 미리보기'));
     const reviewLabel=submit.textContent;
-    const form=el('form',{class:'panel stack'},field(t('Token name','토큰 이름'),name),field(t('Use with','사용 목적'),audience),
+    const form=el('form',{class:'card stack'},field(t('Token name','토큰 이름'),name),field(t('Use with','사용 목적'),audience),
       small(t('Leave ownership fields empty for personal use. A team limits this grant to its current permissions.',
         '개인용은 소유 설정을 비워 두세요. 팀을 지정하면 해당 팀의 현재 권한 안에서만 사용할 수 있습니다.')),
       field(t('Team (optional)','팀 (선택)'),team),session.admin && field(t('Service account (optional)','서비스 계정 (선택)'),service),
@@ -956,7 +958,9 @@ function delegationPanel(items,repos,session) {
         small(t('Zero disables each limit.','각 한도는 0이면 적용하지 않습니다.')),
         field(t('Idle expiry (minutes)','미사용 만료 (분)'),idle),field(t('Requests per minute','분당 요청 수'),rpm),
         field(t('Total published bytes','누적 게시 용량 (바이트)'),quota))),
-      output,error,actions(btn(tr("Cancel"),()=>content.replaceChildren()),submit));
+      output,error,div('dialog-actions',btn(tr("Cancel"),()=>{
+        content.replaceChildren();create.focus();
+      }),submit));
     let reviewed='';
     form.oninput=()=>{reviewed='';output.replaceChildren();submit.textContent=reviewLabel;error.textContent='';};
     const split=input=>input.value.split(',').map(s=>s.trim()).filter(Boolean);
@@ -985,8 +989,9 @@ function delegationPanel(items,repos,session) {
     };
     content.replaceChildren(form);name.focus();
   }
+  const create=btn(t('New scoped token','범위 지정 토큰 만들기'),draft,'primary','plus');
   return div('stack',div('row spread wrap',el('h2',{},t('Scoped tokens','범위 지정 토큰')),
-    repos.length ? btn(t('New scoped token','범위 지정 토큰 만들기'),draft,'primary','plus'):null),
+    repos.length ? create:null),
     small(t('Set permissions per task, repository and client. Review before issuing.',
       '작업·저장소·클라이언트별로 권한을 선택하고 발급 전 결과를 확인합니다.')),content,items.map(row));
 }
