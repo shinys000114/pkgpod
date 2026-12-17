@@ -203,10 +203,10 @@ function foldDates(repo,{files,version}) {
 
 // Compare the visible, pinned inventory locally. No file or path is sent to
 // the server. Closing the dialog cancels work at the next digest block.
-function compareFolderButton(repo,withInventory) {
+function compareFolderButton(repo,version,load) {
   const title = localized('Compare folder','폴더 비교');
   if (!('webkitdirectory' in document.createElement('input'))) return null;
-  return btn(title,withInventory(snapshot => {
+  return btn(title,() => {
     const input = el('input',{type:'file',hidden:true,multiple:true,webkitdirectory:true});
     const scope = el('input',{type:'text',placeholder:'/',autocomplete:'off'});
     const pick = btn(localized('Choose local folder','로컬 폴더 선택'),() => input.click(),'primary');
@@ -228,8 +228,22 @@ function compareFolderButton(repo,withInventory) {
           throw new Error(localized('Enter a relative folder path.','상대 폴더 경로를 입력하세요.'));
         }
         const base = prefix ? prefix+'/' : '';
-        const remaining = new Map(snapshot.files.filter(f => f.path.startsWith(base)).map(f => [f.path,f]));
+        // Keep local paths only. Fetch the selected prefix at a pinned version in bounded pages.
+        const remaining=new Map(files.map(file=>[base+file.webkitRelativePath.split('/').slice(1).join('/'),null]));
         const rows = [];
+        let after,seen=0;
+        do {
+          if(!active())return;
+          const page=await load({limit:500,...(base?{q:base,mode:'prefix'}:{}),...(after?{after}:{})});
+          for(const file of page.files) {
+            if(!file.path.startsWith(base))continue;
+            if(remaining.has(file.path))remaining.set(file.path,file);
+            else rows.push([localized('Remote only','저장소에만 있음'),file.path]);
+          }
+          seen+=page.files.length;
+          status.textContent=localized('Checked remote paths · ','확인한 원격 경로 · ')+seen;
+          after=page.files.length===500?page.files.at(-1).path:null;
+        }while(after);
         let equal = 0;
         for (const [index,file] of files.entries()) {
           if (!active()) return;
@@ -244,7 +258,7 @@ function compareFolderButton(repo,withInventory) {
           }) !== remote.sha256) rows.push([localized('Changed','내용 다름'),path]);
           else equal++;
         }
-        for (const path of remaining.keys()) rows.push([localized('Remote only','저장소에만 있음'),path]);
+
         status.textContent = localized('Matched','일치')+' '+equal+' · '+localized('Differences','차이')+' '+rows.length;
         if (rows.length) {
           const list = div('panel');
@@ -261,7 +275,7 @@ function compareFolderButton(repo,withInventory) {
         pick.disabled = scope.disabled = false;
       }
     };
-    modal(title,div('stack',mono(repo+' · v'+snapshot.version),small(description),
+    modal(title,div('stack',mono(repo+' · v'+version),small(description),
       field(localized('Repository folder','저장소 폴더'),scope),input,pick,status,output));
-  }),'','compare');
+  },'','compare');
 }

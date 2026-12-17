@@ -62,19 +62,19 @@ const route = (repo,rest='') => '#/'+repo+rest;
 const endpoint = repo => '/repos/'+repo;
 const query = params => '?'+new URLSearchParams(params);
 const bytes = n => n.toLocaleString(uiLocale)+' B';
-const when = seconds => new Date(seconds*1000).toLocaleString(uiLocale,{timeZoneName:'short'});
+const when = seconds => new Date(seconds*1000).toLocaleString(uiLocale,{timeZone:podNavigation.zone(),timeZoneName:'short'});
 const table = (name,columns,body) => div('panel',el('table',{class:'table','aria-label':name},
   el('thead',{},el('tr',{},columns.map(([col,width,cls]) => el('th',{scope:'col',width,class:cls},col)))),body));
 const td = (content,cls='') => el('td',{class:cls},content);
 const field = (label,input) => el('label',{class:'field'},el('span',{class:'label'},label),input);
 
-async function api(path,body,method='POST') {
+async function api(path,body,method='POST',signal) {
   const options = body instanceof Blob
     ? {method:'PUT',headers:{'Content-Type':'application/octet-stream'},body}
     : body === null ? {method:'POST'}
     : body ? {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}
     : method === 'DELETE' ? {method} : {};
-  const res = await fetch('/api/v1'+path,{cache:'no-store',...options});
+  const res = await fetch('/api/v1'+path,{cache:'no-store',signal,...options});
   const result = await res.json().catch(() => null);
   if (!res.ok || !result) throw requestError(path,res.status,result);
   return result;
@@ -238,7 +238,7 @@ function home(repos,session,sources) {
     return;
   }
   if (!repos.length) {
-    main.replaceChildren(title(tr("All repositories")),empty('box',tr("Create your first repository"),
+    main.replaceChildren(title(tr("All repositories")),!podNavigation.dismissed() ? setupChecklist(session,repos):div(''),empty('box',tr("Create your first repository"),
       localized('Upload your own packages, mirror an upstream or combine repositories into a group.','직접 패키지를 올리거나 외부 저장소를 동기화하고 여러 저장소를 그룹으로 묶으세요.'),div('row wrap',add,link(accountPages.guide,accountUrl('guide'),'btn'))));
     return;
   }
@@ -250,9 +250,9 @@ function home(repos,session,sources) {
   const preferences = podNavigation.tools(filter,redraw);
   main.replaceChildren(heading,div('row spread toolbar',filter,
     div('row wrap',preferences,div('row toggle',rows,cards))),result);
-  change(localStorage.getItem('layout') || 'rows');
+  change(podNavigation.layout());
   function change(layout) {
-    localStorage.setItem('layout',layout);
+    podNavigation.setLayout(layout);
     rows.setAttribute('aria-pressed',layout !== 'cards');
     cards.setAttribute('aria-pressed',layout === 'cards');
     render($('#filter').value.toLowerCase());
@@ -265,7 +265,7 @@ function home(repos,session,sources) {
         btn(tr("Show all"),() => { order.value = 'name'; order.onchange(); })));
     }
     if (!filtered.length) return result.replaceChildren(noMatches());
-    const grid = localStorage.getItem('layout') === 'cards';
+    const grid = podNavigation.layout() === 'cards';
     const body = grid ? div('cards') : el('tbody',{});
     for (const {name,head,group,profile} of filtered) {
       const source = sources.get(name);
@@ -609,7 +609,7 @@ function snapshotPager(load,initial,render,pending) {
   let rows = initial;
   let term = '';
   let generation = 0;
-  let timer;
+  let timer,controller;
   const status = el('small',{role:'status'});
   const previous = btn(tr("Previous files"),() => fetchPage(term,cursors.slice(0,-1)));
   const next = btn(tr("Next files"),() => fetchPage(term,[...cursors,rows[99].path]));
@@ -625,6 +625,8 @@ function snapshotPager(load,initial,render,pending) {
   function fetchPage(q,stack,delay=0) {
     clearTimeout(timer);
     const id = ++generation;
+    controller?.abort();
+    controller=new AbortController();
     const focus = document.activeElement;
     next.disabled = previous.disabled = true;
     view.hidden = false;
@@ -632,7 +634,7 @@ function snapshotPager(load,initial,render,pending) {
     status.textContent = localized('Loading…','불러오는 중…');
     timer = setTimeout(async () => {
       try {
-        const state = await load({limit:101,q,...(stack.length ? {after:stack.at(-1)} : {})});
+        const state = await load({limit:101,q,...(stack.length ? {after:stack.at(-1)} : {})},controller.signal);
         if (id !== generation || !view.isConnected) return;
         rows = state.files;
         cursors = stack;
@@ -655,7 +657,7 @@ function filesView(repo,head,rawVersion,container,access,settings,profile) {
   const canDelete = rawVersion == null && access.maintain && !settings?.archived && !rules?.immutable;
   const pinned = rawVersion != null;
   const requested = pinned ? Number(rawVersion) : head;
-  const load = params => api(endpoint(repo)+'/files'+query({version:requested,...params}));
+  const load = (params,signal) => api(endpoint(repo)+'/files'+query({version:requested,...params}),undefined,undefined,signal);
   return load({limit:101}).then(snapshot => {
     const {files,version} = snapshot;
     const paged = files.length > 100;
@@ -683,7 +685,7 @@ function filesView(repo,head,rawVersion,container,access,settings,profile) {
       pick.textContent = selecting ? tr("Clear selection") : tr("Select files");
       render(current);
     });
-    const compare = compareFolderButton(repo,withInventory);
+    const compare = compareFolderButton(repo,version,load);
     const inspected = inspectedPackages(repo,version);
     const archive = btn(tr("Download selection"),() => downloadSelection(repo,version,[...selected]),'','download');
     const add = access.publish && btn(tr("Publish files"),withInventory(full => publish(repo,full,rules,[],null,profile?.format)),'primary','upload');

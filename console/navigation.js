@@ -97,13 +97,15 @@ const podNavigation = (() => {
   function settings(redraw) {
     const start = select(tr("Start page"),[['home',tr("All repositories")],...pages.map(p => [p,accountPages[p]])]);
     start.value = pages.includes(options.start) ? options.start : 'home';
+    const zone = select(localized('Time zone','시간대'),[['local',localized('Browser time','브라우저 시간')],['UTC','UTC'],['Asia/Seoul','Asia/Seoul']]);
+    zone.value=options.zone || 'local';
     const compact = el('input',{type:'checkbox',checked:options.compact});
     const clear = btn(tr("Clear recent visits"),() => { recent = []; clear.disabled = true; });
     clear.disabled = !recent.length;
-    modal(tr("List preferences"),div('stack',field(tr("Start page"),start),check(tr("Compact table rows"),compact),clear,
+    modal(tr("List preferences"),div('stack',field(tr("Start page"),start),field(localized("Time zone","시간대"),zone),check(tr("Compact table rows"),compact),clear,
       small(tr("Applies to this account in this browser. Recent visits stay in this tab.")),
       actions(btn(tr("Save"),() => {
-        save('start',start.value);
+        save('start',start.value);save('zone',zone.value);
         save('compact',compact.checked);
         document.body.classList.toggle('compact',compact.checked);
         dialog.close();
@@ -170,5 +172,8 @@ const podNavigation = (() => {
       render();
     }),small(tr("Keep the last 20 saved searches in this browser."))),list);
   }
-  return {refresh,reset,star,settings,tools,filterBy,searches};
+  return {refresh,reset,star,settings,tools,filterBy,searches,
+    zone:()=>['Asia/Seoul','UTC'].includes(options.zone)?options.zone:undefined,
+    layout:()=>options.layout==='cards'?'cards':'rows',setLayout:value=>save('layout',value),
+    dismissed:()=>options.dismissed===true,dismiss:value=>save('dismissed',value)};
 })();

@@ -381,7 +381,7 @@ async function accountView(key,session,repos,current,action) {
   $('#management a[href="'+accountUrl(key)+'"]')?.setAttribute('aria-current','page');
   let page;
   if (key === 'server') page = [title(accountPages.server),await startupView()];
-  if (key === 'guide') page = gettingStarted(session);
+  if (key === 'guide') page = gettingStarted(session,repos);
   if (key === 'search') page = globalSearch(repos);
   if (key === 'github') page = await githubAppsView(repos);
   if (key === 'projects') page = await projectsView();

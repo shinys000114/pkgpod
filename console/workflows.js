@@ -118,8 +118,29 @@ async function publishedView({name,profile},section,encoded) {
   await load();
 }
 
-function gettingStarted(session) {
-  return [title(accountPages.guide),div('stack',
+function setupChecklist(session,repos) {
+  const t=localized;
+  const card=div('card stack'),progress=el('progress',{max:5,value:0});
+  const hide=btn(t('Dismiss setup','시작 안내 닫기'),()=>{podNavigation.dismiss(true);card.remove();});
+  const status=div('stack');
+  card.append(div('row wrap spread',el('strong',{},t('Set up this instance','서버 시작하기')),hide),progress,status);
+  const step=(done,label,href)=>div('row wrap',badge(done?'✓':'○',done?'edit':'subtle'),link(label,href));
+  Promise.all([api('/inspection'),api('/keys')]).then(([data,keys])=>{
+    const repo=repos[0];
+    const tasks=[
+      [!session.dev,t('Administrator account','관리자 계정'),accountUrl('users')],
+      [data.volumes.some(v=>v.online),tr("Storage"),opsUrl('storage')],
+      [!!repo,t('Create a repository','저장소 생성'),repo?route(repo.name):'#/'],
+      [repos.some(r=>r.head>0),t('Publish the first version','첫 버전 게시'),repo?route(repo.name):'#/'],
+      [data.repositories.some(r=>r.version!==null),t('Public address (optional)','공개 주소 (선택)'),accountUrl('distributions')]];
+    progress.value=tasks.filter(r=>r[0]).length;
+    status.replaceChildren(...tasks.map(row=>step(...row)),step(keys.length>0,t('Signing key (format dependent)','서명 키 (형식별 선택)'),accountUrl('keys')),
+      small(t('Verify backups on the server host.','백업 상태는 서버 호스트에서 확인하세요.')),mono('pkgpod verify-backup --input PATH'));
+  }).catch(e=>{status.textContent=explain(e);});
+  return card;
+}
+function gettingStarted(session,repos) {
+  return [title(accountPages.guide),div('stack',session.admin && setupChecklist(session,repos),
     div('card stack',el('h2',{},localized('From upload to installation','업로드부터 설치까지')),
       localized('Publish files together to create a version. Choose that version under Public distribution to generate indexes and installation instructions. A later upload leaves the public version pinned.','파일을 함께 게시하면 저장소 버전이 생깁니다. 공개 배포에서 버전을 선택하면 색인과 설치 안내가 생성됩니다. 파일을 더 올려도 공개 버전은 유지됩니다.'),
       session.admin && div('row wrap',btn(tr("Create repository"),createRepo,'primary','plus'),link(accountPages.server,accountUrl('server'),'btn'))),
@@ -180,7 +201,7 @@ function packageHint(format,file) {
 
 async function packageView({name,head,profile},section,access) {
   const inspected = inspectedPackages(name,head);
-  const load = params => api(endpoint(name)+'/files'+query({version:head,...params}));
+  const load = (params,signal) => api(endpoint(name)+'/files'+query({version:head,...params}),undefined,undefined,signal);
   const {files} = await load({limit:101});
   const result = div('');
   function render(items) {
