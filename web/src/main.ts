@@ -2,7 +2,7 @@
 import { createApp, createVNode, render, defineAsyncComponent } from 'vue';
 import { createPinia } from 'pinia';
 import { createI18n } from 'vue-i18n';
-import { createRouter, createWebHashHistory } from 'vue-router';
+import { createRouter, createMemoryHistory } from 'vue-router';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import Shell from './Shell.vue';
 import { useShell, type Session } from './session';
@@ -73,12 +73,16 @@ root.id = 'shell';
 document.body.append(root);
 const shell = useShell(pinia);
 const router = createRouter({
-  history: createWebHashHistory(),
+  history: createMemoryHistory(),
   routes: [{ path: '/:pathMatch(.*)*', component: Shell }],
 });
-window.addEventListener('pkgpod:cancel-route', () => {
+// The console owns browser history, including the bare OIDC callback root.
+// Observe explicit navigation without rewriting / to /#/ on startup.
+function syncRoute() {
   void router.replace(location.hash.slice(1) || '/');
-});
+}
+window.addEventListener('hashchange', syncRoute);
+window.addEventListener('pkgpod:cancel-route', syncRoute);
 window.addEventListener('pkgpod:session', (event) => {
   const session = (event as CustomEvent<Session>).detail;
   if (session.owner !== shell.owner) client.clear();
@@ -94,6 +98,7 @@ window.addEventListener('vite:preloadError', () => {
 });
 const app = createApp(Shell);
 app.use(pinia).use(i18n).use(router).use(VueQueryPlugin, { queryClient: client }).mount(root);
+syncRoute();
 
 // Standalone route panels share this application's query cache and locale.
 // Disconnecting the host also aborts pending queries and releases observers.
