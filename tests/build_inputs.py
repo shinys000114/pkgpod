@@ -152,6 +152,8 @@ class Inputs(unittest.TestCase):
             changed["tools"]["CC"]["version"] = "different"
             with self.assertRaisesRegex(ValueError, "tools"):
                 build_inputs.compare(changed, snapshot, False)
+            with self.assertRaisesRegex(ValueError, "web_sha256"):
+                build_inputs.compare(dict(snapshot, web_sha256={"index.html": "0"*64}), snapshot, True)
             with self.assertRaisesRegex(ValueError, "cargo_lock"):
                 build_inputs.compare(dict(snapshot, cargo_lock_sha256="d"*64), snapshot, True)
             self.assertEqual(snapshot["composite_sha256"]["action.yml"],

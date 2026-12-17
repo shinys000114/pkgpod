@@ -379,3 +379,8 @@ dialog:has(.file-detail) .title {
     max-width: 65px;
   }
 }
+@media (min-width: 816px) and (min-height: 801px) and (pointer: fine) {
+  aside nav a {
+    min-height: clamp(30px, 3.5vh, 36px);
+  }
+}
