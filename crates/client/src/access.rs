@@ -151,6 +151,43 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
                 .json(&model::Members { members });
             show::<model::Team>(request, json).await
         }
+        Identity::Token(Token::Delegate(p)) => crate::delegation::issue(api, *p, json).await,
+        Identity::Token(Token::Delegated) => {
+            show::<Vec<model::DelegationInfo>>(client.get(route("delegations")), json).await
+        }
+        Identity::Token(Token::Permissions { id }) => {
+            show::<Vec<model::Decision>>(client.get(child(api, &id, "permissions")?), json).await
+        }
+        Identity::Token(Token::History { id }) => {
+            show::<Vec<model::DelegationEvent>>(client.get(child(api, &id, "history")?), json).await
+        }
+        Identity::Token(Token::Rotate { id, grace_seconds }) => {
+            issued(
+                client
+                    .post(child(api, &id, "rotate")?)
+                    .json(&model::Rotation { grace_seconds }),
+                json,
+            )
+            .await
+        }
+        Identity::Token(Token::Restrict {
+            id,
+            actions,
+            tools,
+            repos,
+        }) => {
+            let request = client
+                .post(child(api, &id, "restrict")?)
+                .json(&model::Reduction {
+                    actions,
+                    tools,
+                    repos,
+                });
+            show::<Vec<model::Decision>>(request, json).await
+        }
+        Identity::Token(Token::Retire { id }) => {
+            show::<model::OkResult>(client.delete(api.item("delegations", &id)?), json).await
+        }
         Identity::Token(Token::List) => {
             show::<Vec<model::TokenInfo>>(client.get(route("tokens")), json).await
         }
@@ -171,6 +208,12 @@ pub(crate) async fn identity(api: &Api, command: Identity, json: bool) -> Result
             show::<model::OkResult>(client.delete(api.item("tokens", &id)?), json).await
         }
     }
+}
+
+fn child(api: &Api, id: &str, op: &str) -> Result<reqwest::Url> {
+    let mut url = api.item("delegations", id)?;
+    url.path_segments_mut().unwrap().push(op);
+    Ok(url)
 }
 
 fn path_rules(

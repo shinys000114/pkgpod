@@ -8,6 +8,7 @@ mod access_display;
 mod alerts;
 mod args;
 mod audit;
+mod delegation;
 mod directory;
 mod display;
 mod distribution;
@@ -148,6 +149,7 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
         Command::Group(action) => group::run(&api, action, json).await,
         Command::Key(action) => distribution::key(&api, action, json).await,
         Command::Distribution(action) => distribution::run(&api, action, json).await,
+        Command::Auth(command) => delegation::check(&api, command, json).await,
         Command::Identity(action) => access::identity(&api, action, json).await,
         Command::Repo(Repo::Permissions(action)) => access::permissions(&api, action, json).await,
         Command::Expiry(action) => expiry::expiry(&api, action, json).await,

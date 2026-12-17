@@ -150,6 +150,86 @@ Queries recheck the pinned values and match only searchable fields.
 This is a CLI convention. These fields cannot grant permissions or
 replace system verification and license review.
 
+### Scoped tokens
+
+Open **My tokens → New scoped token** or run the following with a full
+login session. Use a different secret for each integration. Review the
+effective scope first, then omit `--preview` to issue the token. The secret
+is displayed once. Keep it in the consuming application's secret store.
+
+```sh
+pkgpod token delegate --name nightly --repo builds --prefix reports/daily \
+  --preset new-publisher --ttl-seconds 3600 --preview
+pkgpod token delegate --name assistant --type mcp --team engineering \
+  --repo builds --repo docs --preset analyst --preview
+pkgpod token delegate --name apt-publisher --repo ubuntu --prefix pool/main \
+  --allow artifact.create --publish-package deb:demo:amd64 --preview
+```
+
+Every grant includes metadata access. Whole-repository grants require
+whole-repository rights. Repeat `--prefix` or `--package` to select a union
+of directories within each named repository. The team option requires
+membership and limits access to that team's own grants. Leaving the team
+retires personal delegations made through it. Administrators can add
+`--service NAME` for an existing automation principal. Supply its owning
+team if applicable. Both service and team permissions apply. Account and
+membership checks run against the current catalog. A grant cannot grow
+past the selected actions, repositories and directories. A group cannot
+be selected as a delegation target.
+
+| Audience | How to use it |
+| --- | --- |
+| `api` (default) | Files API and corresponding CLI operations. Start with metadata and add `artifact.download`, `artifact.create`, `artifact.overwrite` or `artifact.delete` separately. |
+| `package` | Authenticated WebDAV, private npm and Maven reads, and OCI. Reads require download access. OCI uploads also need create or overwrite. |
+| `mcp` | Set `PKGPOD_TOKEN` in the agent process and run `pkgpod --server URL mcp --stdio`. The adapter forwards only to the server's `/mcp/local` endpoint. A direct client can POST JSON-RPC there with a bearer credential and no browser Origin. |
+
+Use `--package oci:tools/base`, `--package npm:@org/pkg` or
+`--package maven:org.example` for the same directory boundaries as repository
+path grants. For new uploads through the API, `--publish-package` checks
+the actual package metadata (Debian or RPM name and optional architecture,
+normalized PyPI project, Cargo crate or Helm chart). This additional
+condition only filters new files. Set a read prefix separately. It cannot be
+combined with replacement, deletion or version actions. The compressed
+input limit for PyPI, Cargo and Helm identity checks is 64 MiB per file.
+
+Select MCP tools explicitly with repeatable `--tool`, or use the
+`observer`, `analyst`, `operator-assistant` or `approved-rollback` preset.
+For stdio, add `--plan-repo NAME` or `--apply-repo NAME` to the adapter
+as a second opt-in. A delegated rollback requires another eligible user
+to approve the saved plan. Credentials cannot approve, administer users,
+delegate further or change server configuration. Local delegated MCP has
+no resource endpoints. The existing OAuth transport is configured separately.
+
+```sh
+pkgpod token delegated
+pkgpod token permissions ID
+pkgpod auth can-i artifact.create --repo builds --path reports/daily/out --token-id ID --explain
+pkgpod token history ID
+pkgpod token restrict ID --remove-action artifact.create
+pkgpod token rotate ID --grace-seconds 300
+pkgpod token retire ID
+```
+
+Use `token restrict` to immediately remove actions, tools or repositories.
+Removing an action also removes dependent tools. Issue a fresh credential
+to expand scope. Retire the token to remove its last repository or tool.
+
+Permission checks explain the current action and directory grants. Network,
+request limits, actual file content, repository state and approval are
+evaluated at request time. History shows the newest 100 events, including
+admission, tool selection and successful publications. An admission alone
+does not establish that the operation completed. Rotation issues a new ID
+and fresh counters, with up to one hour of overlap. Revoke each ID separately.
+
+Choose a lifetime of 60 seconds to 30 days, limited by the service expiry
+and to one hour for CI. Optional `--idle-seconds`, `--requests-per-minute`
+(fixed UTC minute) and `--upload-bytes` (cumulative logical bytes published,
+excluding uncommitted staging) default to zero for no limit. A repeatable
+`--network CIDR` checks the direct socket peer. Behind a reverse proxy
+that peer is the proxy. Apply end-client network rules at the proxy.
+The original `token create`, `token list` and `token revoke` commands retain
+their single-repository role workflow.
+
 ### WebDAV and MCP
 
 The read-only WebDAV endpoints `/dav/REPO/latest/` and

@@ -95,6 +95,32 @@ pub enum Team {
 
 #[derive(Debug, Subcommand)]
 pub enum Token {
+    /// Issue a least-privilege API, package or MCP credential. Start with --preview.
+    Delegate(Box<crate::delegation::Policy>),
+    /// List delegated credentials separately from legacy tokens.
+    Delegated,
+    /// Show effective decisions for a delegation.
+    Permissions { id: String },
+    /// Show recent use and lifecycle events.
+    History { id: String },
+    /// Issue a replacement with the same scope. Retire the old value after 0–3600 seconds.
+    Rotate {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        grace_seconds: u32,
+    },
+    /// Remove specific grants immediately. To expand access, issue a new credential.
+    Restrict {
+        id: String,
+        #[arg(long = "remove-action")]
+        actions: Vec<String>,
+        #[arg(long = "remove-tool")]
+        tools: Vec<String>,
+        #[arg(long = "remove-repo")]
+        repos: Vec<String>,
+    },
+    /// Immediately revoke a delegated token, including a service delegation.
+    Retire { id: String },
     /// List your tokens without revealing their values.
     List,
     /// Issue a token and print its value once.

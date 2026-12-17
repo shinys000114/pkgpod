@@ -31,7 +31,7 @@ const TASKS: &[(&str, &str, &str)] = &[
     (
         "Users and access",
         "사용자와 권한",
-        "people user team directory service token",
+        "people user team directory service token auth",
     ),
     (
         "Server administration",

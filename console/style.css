@@ -335,3 +335,13 @@ button.path-parent { font-size:12px; font-weight:400; color:var(--muted); min-he
   .format-tiles button { flex-direction:row; padding:6px 2px }
   .new-repo .format-step .field { grid-template-columns:1fr; gap:4px }
 }
+
+.delegation-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .5rem 1rem;
+  overflow-wrap: anywhere;
+  max-height: 17rem;
+  overflow: auto;
+}
+.delegation-options:empty { display: none; }

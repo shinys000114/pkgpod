@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Explain delegated token permissions.
+    #[command(subcommand)]
+    Auth(crate::delegation::Auth),
     /// Offline first steps, format requirements and examples. Try guide apt or guide formats.
     Guide { topic: Option<String> },
     /// Search active server settings and compare restart values. Requires server admin.

@@ -9,7 +9,7 @@ content as a new version.
   [23 supported formats](tests/clients.md) for client and upstream constraints.
 - Mirror a selected upstream, fetch through a proxy on demand, or fork a
   version for independent changes. Combine compatible repositories in a group.
-- Grant access to users and teams. Limit tokens by repository and role.
+- Grant access to users and teams. [Limit tokens by task, repository, path and client](docs/automation.md#scoped-tokens).
 - Use multiple storage volumes and an optional SSD cache without a separate
   database or cache service.
 
