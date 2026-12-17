@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "pkgpod-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pkgpod-http = { path = "../http" }
+clap.workspace = true
+reqwest.workspace = true
+pkgpod-model.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+sha2.workspace = true
+toml = { version = "1.2", default-features = false, features = ["parse","std","serde"] }
+hex.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }

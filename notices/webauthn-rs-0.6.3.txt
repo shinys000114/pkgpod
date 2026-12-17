@@ -1,0 +1,15 @@
+webauthn-rs 0.6.3 — MPL-2.0
+Authors listed in the published Cargo.toml:
+  William Brown <william@blackhats.net.au>
+  Michael Farrell <micolous+git@gmail.com>
+  James Hodgkinson <james@terminaloutcomes.com>
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+Licence text: https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md
+
+Download the complete, unmodified source archive:
+https://static.crates.io/crates/webauthn-rs/webauthn-rs-0.6.3.crate
+SHA-256: 34992d03c5424a5b84cf36911c6c7cc9a92cc2be21ae7627f0eb0b14cf86b532

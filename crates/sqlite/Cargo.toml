@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "pkgpod-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pkgpod-model.workspace = true
+rusqlite = { workspace = true, features = ["fallible_uint","backup"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+serde.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+rustix = {version = "1",features = ["fs"]}
+pkgpod-sign = {path="../sign"}
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "pkgpod-rpm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+liblzma={version="0.4",features=["static"]}
+zstd="0.14"
+pkgpod-model.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+flate2="1"
+quick-xml="0.42"
+
+[dev-dependencies]
+tempfile.workspace = true

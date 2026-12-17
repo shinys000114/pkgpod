@@ -1,0 +1,11 @@
+crypto-glue 0.2.3 — MPL-2.0
+Authors listed in the published Cargo.toml:
+  William Brown <william@blackhats.net.au>
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+Download the complete, unmodified source archive:
+https://static.crates.io/crates/crypto-glue/crypto-glue-0.2.3.crate
+SHA-256: 57d90fe73514cb72a4ad8568a184472dfb4c2ffa65409a8e85720b83202cec83

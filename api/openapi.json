@@ -1,0 +1,2392 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "pkgpod API",
+    "version": "0.1.0-dev",
+    "description": "Development server for loopback use. Create a repository, stage each object, then publish one batch. Version 0 is the empty repository. Versions and request IDs are local to a repository.",
+    "license": {"name": "GNU Affero General Public License v3.0 only", "identifier": "AGPL-3.0-only"}
+  },
+  "paths": {
+    "/api/v1/repos/{name}/fold-dates/preview": {"post": {"operationId": "previewFoldDates", "summary": "Preview folding dated files into version history", "description": "Requires maintain access on an unprotected repository. Pin the head as base. Use an empty directory for the whole tree. Existing destinations are skipped. Apply checks publishing policy for each version and commits all changes atomically.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FoldInput"}}}}, "responses": {"200": {"description": "Preview folding dated files into version history", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FoldPreview"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/repos/{name}/fold-dates": {"post": {"operationId": "foldDates", "summary": "Fold dated files into version history", "description": "Requires maintain access on an unprotected repository. Pin the head as base. Use an empty directory for the whole tree. Existing destinations are skipped. Apply checks publishing policy for each version and commits all changes atomically.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FoldInput"}}}}, "responses": {"200": {"description": "Fold dated files into version history", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/passkeys/config": {"get": {"operationId": "passkeyConfig", "summary": "Check whether this browser origin supports passkeys", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "responses": {"200": {"description": "Check whether this browser origin supports passkeys", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyConfig"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}, "security": []}},
+    "/api/v1/passkeys": {"get": {"operationId": "listPasskeys", "summary": "List your registered credentials", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "responses": {"200": {"description": "List your registered credentials", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/PasskeyInfo"}}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/passkeys/register/start": {"post": {"operationId": "startRegistration", "summary": "Confirm the current password to register a new key", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyRegistration"}}}}, "responses": {"200": {"description": "Confirm the current password to register a new key", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyChallenge"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "429": {"description": "Too many pending challenges.", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}, "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}}}}},
+    "/api/v1/passkeys/register/finish": {"post": {"operationId": "finishRegistration", "summary": "Verify and store a public credential for this account", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyFinish"}}}}, "responses": {"200": {"description": "Verify and store a public credential for this account", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyInfo"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "410": {"$ref": "#/components/responses/Error410"}}}},
+    "/api/v1/passkeys/{id}/remove": {"post": {"operationId": "removePasskey", "summary": "Confirm the current password and remove a key", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [{"name": "id", "required": true, "schema": {"$ref": "#/components/schemas/Digest"}, "in": "path"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyRemoval"}}}}, "responses": {"200": {"description": "Confirm the current password and remove a key", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OkResult"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/passkeys/login/start": {"post": {"operationId": "startPasskeyLogin", "summary": "Request a sign-in challenge for a local username", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Create"}}}}, "responses": {"200": {"description": "Request a sign-in challenge for a local username", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyChallenge"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "429": {"description": "Too many pending challenges.", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}, "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}}}, "security": []}},
+    "/api/v1/passkeys/login/finish": {"post": {"operationId": "finishPasskeyLogin", "summary": "Verify a user-verified assertion and open a browser session", "description": "Challenges are single-use and expire in 120 seconds or on restart. Registration and removal require a full account session. Use a configured secure origin or localhost.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyFinish"}}}}, "responses": {"200": {"description": "Verify a user-verified assertion and open a browser session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Session"}}}, "headers": {"Set-Cookie": {"description": "HTTP-only session cookie", "schema": {"type": "string"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "410": {"$ref": "#/components/responses/Error410"}}, "security": []}},
+    "/api/v1/templates": {"get": {"operationId": "listTemplates", "summary": "List all template versions and usage counts", "description": "Instance administrator only. Template versions start at 1. Base 0 creates the first definition.", "parameters": [], "responses": {"200": {"description": "List all template versions and usage counts", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Template"}}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}, "post": {"operationId": "defineTemplate", "summary": "Define an immutable version based on the latest template revision", "description": "Instance administrator only. Template versions start at 1. Base 0 creates the first definition.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TemplateInput"}}}}, "responses": {"200": {"description": "Define an immutable version based on the latest template revision", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Template"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/templates/{name}/{version}": {"delete": {"operationId": "retireTemplate", "summary": "Retire a version without changing existing repositories", "description": "Instance administrator only. Template versions start at 1. Base 0 creates the first definition.", "parameters": [{"name": "name", "required": true, "schema": {"$ref": "#/components/schemas/Name"}, "in": "path"}, {"name": "version", "required": true, "schema": {"type": "string", "pattern": "[1-9][0-9]*"}, "in": "path"}], "responses": {"200": {"description": "Retire a version without changing existing repositories", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Template"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/templates/create": {"post": {"operationId": "createFromTemplate", "summary": "Create an empty repository with a pinned copy of the rules", "description": "Instance administrator only. Template versions start at 1. Base 0 creates the first definition.", "parameters": [], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TemplateCreate"}}}}, "responses": {"200": {"description": "Create an empty repository with a pinned copy of the rules", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Repo"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/repos/{name}/settings": {"get": {"operationId": "getSettings", "summary": "Read the rules of a hosted repository", "description": "Requires read access to inspect and manage access to change. Archived repositories remain readable. Required paths refer to the resulting snapshot. Settings revisions are independent of file versions.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "responses": {"200": {"description": "Read the rules of a hosted repository", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Settings"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}, "put": {"operationId": "setSettings", "summary": "Replace hosted rules using the current settings revision", "description": "Requires read access to inspect and manage access to change. Archived repositories remain readable. Required paths refer to the resulting snapshot. Settings revisions are independent of file versions.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SettingsInput"}}}}, "responses": {"200": {"description": "Replace hosted rules using the current settings revision", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Settings"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/repos/{name}/uploads": {"post": {"operationId": "beginUpload", "summary": "Start or find a pending file upload", "description": "Bound to the current user, repository, length and SHA-256. Reissue begin after interruption. Pending sessions expire after 24 hours without an acknowledged chunk. Publish the resulting blob in a separate versioned change.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadInput"}}}}, "responses": {"200": {"description": "Start or find a pending file upload", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadStatus"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "507": {"$ref": "#/components/responses/Error507"}}}},
+    "/api/v1/repos/{name}/uploads/{id}": {"put": {"operationId": "appendUpload", "summary": "Append up to 8 MiB at the acknowledged offset", "description": "Bound to the current user, repository, length and SHA-256. Reissue begin after interruption. Pending sessions expire after 24 hours without an acknowledged chunk. Publish the resulting blob in a separate versioned change.", "parameters": [{"$ref": "#/components/parameters/Repository"}, {"name": "id", "required": true, "schema": {"$ref": "#/components/schemas/Digest"}, "in": "path"}, {"name": "offset", "required": true, "schema": {"type": "integer", "minimum": 0, "maximum": 268435456, "format": "uint64"}, "in": "query"}], "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}, "responses": {"200": {"description": "Append up to 8 MiB at the acknowledged offset", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadStatus"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "507": {"$ref": "#/components/responses/Error507"}}}},
+    "/api/v1/repos/{name}/uploads/{id}/finish": {"post": {"operationId": "finishUpload", "summary": "Verify and stage the completed file", "description": "Bound to the current user, repository, length and SHA-256. Reissue begin after interruption. Pending sessions expire after 24 hours without an acknowledged chunk. Publish the resulting blob in a separate versioned change.", "parameters": [{"$ref": "#/components/parameters/Repository"}, {"name": "id", "required": true, "schema": {"$ref": "#/components/schemas/Digest"}, "in": "path"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}}, "responses": {"200": {"description": "Verify and stage the completed file", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Blob"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}, "507": {"$ref": "#/components/responses/Error507"}}}},
+    "/api/v1/repos/{name}/merge/preview": {"post": {"operationId": "previewMerge", "summary": "Compare a pinned direct fork with its parent", "description": "Requires maintain access to the parent and read access to the direct fork. Pin the current parent as base and the fork as version. Resolve each conflicting path with current or incoming before applying. The ancestor is the parent fork point on first merge and the last merged fork version thereafter.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MergeInput"}}}}, "responses": {"200": {"description": "Compare a pinned direct fork with its parent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MergePreview"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/repos/{name}/merge": {"post": {"operationId": "mergeFork", "summary": "Merge a pinned fork into its direct parent", "description": "Requires maintain access to the parent and read access to the direct fork. Pin the current parent as base and the fork as version. Resolve each conflicting path with current or incoming before applying. The ancestor is the parent fork point on first merge and the last merged fork version thereafter.", "parameters": [{"$ref": "#/components/parameters/Repository"}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MergeInput"}}}}, "responses": {"200": {"description": "Merge a pinned fork into its direct parent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/Error403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/Error409"}, "413": {"$ref": "#/components/responses/Error413"}, "415": {"$ref": "#/components/responses/Error415"}, "422": {"$ref": "#/components/responses/Error422"}, "500": {"$ref": "#/components/responses/Error500"}}}},
+    "/api/v1/repos/{name}/shares": {
+      "get": {
+        "operationId": "listShares",
+        "summary": "List file shares without their private paths",
+        "description": "Requires a full session with maintain access.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "List file shares without their private paths",
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Share"}}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createShare",
+        "summary": "Share a single file at a pinned version",
+        "description": "Requires a full session with maintain access. Repositories requiring approval cannot issue shares. Keep the returned path private.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ShareInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Share a single file at a pinned version",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewShare"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/shares/{id}": {
+      "delete": {
+        "operationId": "revokeShare",
+        "summary": "Revoke a shared download path",
+        "description": "Requires a full session with maintain access.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}, {"$ref": "#/components/parameters/ShareId"}],
+        "responses": {
+          "200": {
+            "description": "Revoke a shared download path",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OkResult"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/s/{secret}": {
+      "get": {
+        "operationId": "downloadShare",
+        "summary": "Download the pinned file using the shared path",
+        "description": "Anyone with the path can download the file while the share is active. The server rechecks the issuer's maintain access and repository policy on each request. An expired or revoked path returns 404.",
+        "parameters": [{"$ref": "#/components/parameters/ShareSecret"}, {"$ref": "#/components/parameters/Range"}],
+        "responses": {
+          "200": {
+            "description": "Complete shared file",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {
+              "Accept-Ranges": {"schema": {"type": "string", "const": "bytes"}},
+              "Referrer-Policy": {"schema": {"type": "string", "const": "no-referrer"}},
+              "Content-Disposition": {"schema": {"type": "string", "const": "attachment"}},
+              "Content-Length": {"schema": {"$ref": "#/components/schemas/Size"}},
+              "ETag": {"description": "Quoted SHA-256 of the complete file.", "schema": {"type": "string"}}
+            }
+          },
+          "206": {
+            "description": "Partial file content",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {
+              "Accept-Ranges": {"schema": {"type": "string", "const": "bytes"}},
+              "Referrer-Policy": {"schema": {"type": "string", "const": "no-referrer"}},
+              "Content-Disposition": {"schema": {"type": "string", "const": "attachment"}},
+              "Content-Length": {"schema": {"$ref": "#/components/schemas/Size"}},
+              "ETag": {"description": "Quoted SHA-256 of the complete file.", "schema": {"type": "string"}},
+              "Content-Range": {"schema": {"type": "string", "examples": ["bytes 0-4/12"]}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        },
+        "security": []
+      }
+    },
+    "/api/v1/bundles": {
+      "get": {
+        "operationId": "listBundles",
+        "summary": "List immutable bundles",
+        "description": "Requires server administrator privileges.",
+        "responses": {
+          "200": {
+            "description": "List immutable bundles",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Bundle"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createBundle",
+        "summary": "Freeze a set of verified repository versions",
+        "description": "Requires server administrator privileges. The server verifies pinned files and computes the SHA-256 digest over sorted pins and entries. Repositories requiring approval are excluded. Retrying the same pins under the same name returns the original bundle. Changing the pins returns 409.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BundleInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Freeze a set of verified repository versions",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Bundle"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        }
+      }
+    },
+    "/api/v1/bundles/{name}": {
+      "get": {
+        "operationId": "getBundle",
+        "summary": "Read an immutable bundle",
+        "description": "Requires server administrator privileges.",
+        "parameters": [{"$ref": "#/components/parameters/ReleaseName"}],
+        "responses": {
+          "200": {
+            "description": "Read an immutable bundle",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Bundle"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/channels": {
+      "get": {
+        "operationId": "listChannels",
+        "summary": "List the current generations of release channels",
+        "description": "Requires server administrator privileges.",
+        "responses": {
+          "200": {
+            "description": "List the current generations of release channels",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Channel"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/channels/{name}": {
+      "get": {
+        "operationId": "getChannel",
+        "summary": "Read a channel at the latest or a historical generation",
+        "description": "Requires server administrator privileges.",
+        "parameters": [{"$ref": "#/components/parameters/ReleaseName"}, {"$ref": "#/components/parameters/Generation"}],
+        "responses": {
+          "200": {
+            "description": "Read a channel at the latest or a historical generation",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Channel"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "put": {
+        "operationId": "promoteChannel",
+        "summary": "Promote an immutable bundle to a channel",
+        "description": "Requires server administrator privileges. A promotion increments the generation and preserves history. An identical retry returns the same generation. A different promotion against a stale base returns 409.",
+        "parameters": [{"$ref": "#/components/parameters/ReleaseName"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Promotion"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Promote an immutable bundle to a channel",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Channel"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/search": {
+      "get": {
+        "operationId": "searchFiles",
+        "summary": "Find files in readable repository snapshots",
+        "description": "Search current repository heads by default. Specify repo and version together to inspect a historical snapshot.",
+        "parameters": [
+          {"$ref": "#/components/parameters/SearchQuery"},
+          {"$ref": "#/components/parameters/SearchRepository"},
+          {"$ref": "#/components/parameters/Version"},
+          {"$ref": "#/components/parameters/SearchLimit"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Find files in readable repository snapshots",
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Hit"}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Report process health",
+        "responses": {
+          "200": {
+            "description": "Report process health",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "summary": "Return this OpenAPI document",
+        "responses": {
+          "200": {
+            "description": "Return this OpenAPI document",
+            "content": {
+              "application/json": {"schema": {"type": "object", "required": ["openapi", "info", "paths"]}}
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v1/repos": {
+      "get": {
+        "operationId": "listRepositories",
+        "summary": "List repositories visible to the caller",
+        "responses": {
+          "200": {
+            "description": "List repositories and their current versions",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Repo"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createRepository",
+        "summary": "Create an empty Files repository",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Create"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Create an empty Files repository",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Repo"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
+    "/api/v1/blobs": {
+      "put": {
+        "operationId": "stageBlob",
+        "summary": "Stage raw bytes for a later publication",
+        "description": "Send at most 256 MiB as application/octet-stream. Staging alone does not change a repository. Publish the staged object as the same user in the same repository.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+        },
+        "responses": {
+          "507": {"$ref": "#/components/responses/Error507"},
+          "200": {
+            "description": "Stage raw bytes for a later publication",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Blob"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "parameters": [{"$ref": "#/components/parameters/StageRepository"}]
+      }
+    },
+    "/api/v1/repos/{name}/publish": {
+      "post": {
+        "operationId": "publishFiles",
+        "summary": "Publish additions, replacements and deletions atomically",
+        "description": "Set base to the current version. A publication with no effective changes records the request without advancing the version. Repeating an identical request returns its original result.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Publish"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Publish additions, replacements and deletions atomically",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/files": {
+      "get": {
+        "operationId": "listFiles",
+        "summary": "List the files at one resolved version",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/Version"}
+        ],
+        "responses": {
+          "200": {
+            "description": "List the files at one resolved version",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Snapshot"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/download": {
+      "get": {
+        "operationId": "downloadFile",
+        "summary": "Download the file at a pinned version or the head",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/Path"},
+          {"$ref": "#/components/parameters/Version"},
+          {"$ref": "#/components/parameters/Range"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Download the file at a pinned version or the head",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {
+              "Accept-Ranges": {"schema": {"type": "string", "const": "bytes"}},
+              "Content-Disposition": {"schema": {"type": "string", "const": "attachment"}},
+              "Content-Length": {"schema": {"$ref": "#/components/schemas/Size"}},
+              "ETag": {
+                "description": "Quoted SHA-256 of the complete file.",
+                "schema": {"type": "string"}
+              }
+            }
+          },
+          "206": {
+            "description": "Partial file content",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {
+              "Accept-Ranges": {"schema": {"type": "string", "const": "bytes"}},
+              "Content-Disposition": {"schema": {"type": "string", "const": "attachment"}},
+              "Content-Length": {"schema": {"$ref": "#/components/schemas/Size"}},
+              "ETag": {
+                "description": "Quoted SHA-256 of the complete file.",
+                "schema": {"type": "string"}
+              },
+              "Content-Range": {"schema": {"type": "string", "examples": ["bytes 0-4/12"]}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/versions": {
+      "get": {
+        "operationId": "listVersions",
+        "summary": "List published versions, newest first",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/Before"},
+          {"$ref": "#/components/parameters/Limit"}
+        ],
+        "responses": {
+          "200": {
+            "description": "List published versions, newest first",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Version"}}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/history": {
+      "get": {
+        "operationId": "fileHistory",
+        "summary": "List revisions at a path, newest first",
+        "description": "A null entry records deletion at that version.",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/Path"},
+          {"$ref": "#/components/parameters/Before"},
+          {"$ref": "#/components/parameters/Limit"}
+        ],
+        "responses": {
+          "200": {
+            "description": "List revisions at a path, newest first",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Revision"}}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/diff": {
+      "get": {
+        "operationId": "diffVersions",
+        "summary": "Compare two repository versions",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/From"},
+          {"$ref": "#/components/parameters/To"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Compare two repository versions",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Change"}}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/rollback": {
+      "post": {
+        "operationId": "rollback",
+        "summary": "Restore a snapshot without rewriting history",
+        "description": "Set base to the current version and target to the version to restore. A different target creates a new version. Repeating an identical request returns its original result. A protected repository requires a saved, approved plan (409 approval_required).",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rollback"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Restore a snapshot without rewriting history",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/jobs/{id}": {
+      "get": {
+        "operationId": "getOperation",
+        "summary": "Find a committed result by request ID",
+        "parameters": [
+          {"$ref": "#/components/parameters/Repository"},
+          {"$ref": "#/components/parameters/RequestId"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Find a committed result by request ID",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/previews": {
+      "post": {
+        "operationId": "previewRollback",
+        "summary": "Preview a rollback without saving a plan or changing the repository",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlanInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Preview a rollback without saving a plan or changing the repository",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Preview"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/plans": {
+      "post": {
+        "operationId": "saveRollback",
+        "summary": "Save a rollback plan for one hour",
+        "description": "Keep the returned plan ID to review or apply this operation. Saving does not change the current version.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlanInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Save a rollback plan for one hour",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Plan"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/plans/{id}": {
+      "get": {
+        "operationId": "getPlan",
+        "summary": "Read a saved preview and its result, if applied",
+        "parameters": [{"$ref": "#/components/parameters/PlanId"}],
+        "responses": {
+          "200": {
+            "description": "Read a saved preview and its result, if applied",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Plan"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/plans/{id}/apply": {
+      "post": {
+        "operationId": "applyPlan",
+        "summary": "Apply a reviewed rollback plan",
+        "description": "The first application requires an unexpired plan and the reviewed base version. Repeating a successful application returns the original result. Only the original requester can apply the saved plan. Current policy and approver eligibility are checked at application time.",
+        "parameters": [{"$ref": "#/components/parameters/PlanId"}],
+        "responses": {
+          "200": {
+            "description": "Apply a reviewed rollback plan",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Version"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "Start a browser session",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Login"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Start a browser session",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Session"}}},
+            "headers": {
+              "Set-Cookie": {"description": "HttpOnly pkgpod_session cookie.", "schema": {"type": "string"}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "security": []
+      }
+    },
+    "/api/v1/auth/cli": {
+      "post": {
+        "operationId": "loginCli",
+        "summary": "Start a CLI session",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Login"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Start a CLI session",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Issued"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "security": []
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "currentUser",
+        "summary": "Read the current session",
+        "responses": {
+          "200": {
+            "description": "Read the current session",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Session"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "End the current session or revoke the current bearer",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"type": "object", "additionalProperties": false, "required": [], "properties": {}}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "End the current session or revoke the current bearer",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OkResult"}}},
+            "headers": {
+              "Set-Cookie": {"description": "Clears the browser session cookie.", "schema": {"type": "string"}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/users": {
+      "get": {
+        "operationId": "listUsers",
+        "summary": "List users as a server administrator",
+        "responses": {
+          "200": {
+            "description": "List users as a server administrator",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/User"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createUser",
+        "summary": "Create a user as a server administrator",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewUser"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Create a user as a server administrator",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/users/{name}": {
+      "put": {
+        "operationId": "setUserEnabled",
+        "summary": "Enable or disable a user as a server administrator",
+        "parameters": [{"$ref": "#/components/parameters/UserName"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Enabled"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Enable or disable a user as a server administrator",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/teams": {
+      "get": {
+        "operationId": "listTeams",
+        "summary": "List teams as a server administrator",
+        "responses": {
+          "200": {
+            "description": "List teams as a server administrator",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Team"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createTeam",
+        "summary": "Create a team as a server administrator",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Create"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Create a team as a server administrator",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Team"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/teams/{name}": {
+      "put": {
+        "operationId": "setTeamMembers",
+        "summary": "Replace team members as a server administrator",
+        "parameters": [{"$ref": "#/components/parameters/TeamName"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Members"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Replace team members as a server administrator",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Team"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/access": {
+      "get": {
+        "operationId": "getAccess",
+        "summary": "Show effective repository permissions and approval policy",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "Show effective repository permissions and approval policy",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Access"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/grants": {
+      "get": {
+        "operationId": "listGrants",
+        "summary": "List user and team grants for this repository",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "List user and team grants for this repository",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Grant"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      },
+      "put": {
+        "operationId": "setGrants",
+        "summary": "Replace all user and team grants for this repository",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Grants"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Replace all user and team grants for this repository",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Grant"}}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
+    "/api/v1/repos/{name}/policy": {
+      "put": {
+        "operationId": "setPolicy",
+        "summary": "Set the rollback approval policy",
+        "description": "Requires server administrator privileges. When enabled, save a plan and obtain approval from a different eligible user before applying it.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Policy"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Set the rollback approval policy",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Access"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/plans/{id}/review": {
+      "get": {
+        "operationId": "getReview",
+        "summary": "Read the approval state of a saved plan",
+        "parameters": [{"$ref": "#/components/parameters/PlanId"}],
+        "responses": {
+          "200": {
+            "description": "Read the approval state of a saved plan",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Review"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/plans/{id}/approve": {
+      "post": {
+        "operationId": "approvePlan",
+        "summary": "Approve a plan requested by another user",
+        "parameters": [{"$ref": "#/components/parameters/PlanId"}],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"type": "object", "additionalProperties": false, "required": [], "properties": {}}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Approve a plan requested by another user",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Review"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "summary": "List your scoped tokens without their values",
+        "responses": {
+          "200": {
+            "description": "List your scoped tokens without their values",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/TokenInfo"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "issueToken",
+        "summary": "Issue a token for one repository",
+        "description": "Requires a full session. The token is limited by both the chosen role and the owner’s current access.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TokenInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Issue a token for one repository",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Issued"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeToken",
+        "summary": "Revoke one of your scoped tokens",
+        "parameters": [{"$ref": "#/components/parameters/TokenId"}],
+        "responses": {
+          "200": {
+            "description": "Revoke one of your scoped tokens",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OkResult"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/keys": {
+      "get": {
+        "operationId": "listKeys",
+        "summary": "List centrally managed public signing keys",
+        "responses": {
+          "200": {
+            "description": "List centrally managed public signing keys",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/KeyInfo"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      },
+      "post": {
+        "operationId": "generateKey",
+        "summary": "Generate a signing key and return its public identity",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeyInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Generate a signing key and return its public identity",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeyInfo"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
+    "/api/v1/sources": {
+      "get": {
+        "operationId": "listSources",
+        "summary": "List configured upstream sources",
+        "description": "Requires server administrator privileges. Includes mirror and proxy repositories.",
+        "responses": {
+          "200": {
+            "description": "List configured upstream sources",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Source"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "createSource",
+        "summary": "Synchronize and publish a new upstream source",
+        "description": "Requires server administrator privileges. The upstream base must be enabled with --allow-upstream at startup. Mirrors fetch files immediately. Proxies fetch file bodies on demand. Files sources use manifest.json with a files array of Entry records. A failed first sync leaves no source.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SourceInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronize and publish a new upstream source",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Source"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        }
+      }
+    },
+    "/api/v1/sources/{name}": {
+      "get": {
+        "operationId": "getSource",
+        "summary": "Read upstream configuration and sync status",
+        "description": "Requires server administrator privileges. Use version as the base for a manual sync. The saved input keeps the original configuration.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "Read upstream configuration and sync status",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Source"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/sources/{name}/sync": {
+      "post": {
+        "operationId": "syncSource",
+        "summary": "Synchronize a mirror or proxy",
+        "description": "Requires server administrator privileges. A stale expected version yields 409. If the upstream cannot be read the last publication stays available.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SyncInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronize a mirror or proxy",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Source"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/fork": {
+      "post": {
+        "operationId": "forkRepository",
+        "summary": "Create an editable repository from one pinned snapshot",
+        "description": "Requires server administrator privileges. The URL selects the original repository. The request names the new repository. The server materializes any missing proxy files and creates version 1 without upstream tracking or a public distribution.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ForkInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Create an editable repository from one pinned snapshot",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Forked"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"}
+        }
+      }
+    },
+    "/api/v1/groups/preview": {
+      "post": {
+        "operationId": "previewGroup",
+        "summary": "Resolve a group without publishing it",
+        "description": "Requires server administrator privileges. Inspect source versions, matching digests and unresolved conflicts for up to 10,000 input entries. APT and RPM use package identities. Other formats match exact input paths. Resolve path conflicts before validating the merged index. Conflicts are included in a successful preview.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Resolve a group without publishing it",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupPreview"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/groups": {
+      "get": {
+        "operationId": "listGroups",
+        "summary": "List current published groups",
+        "description": "Requires server administrator privileges. Each group combines pinned member versions in one read-only repository.",
+        "responses": {
+          "200": {
+            "description": "List current published groups",
+            "content": {
+              "application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Group"}}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "post": {
+        "operationId": "publishGroup",
+        "summary": "Publish a public read-only group snapshot",
+        "description": "Requires server administrator privileges. Creates a new immutable version at config.version + 1. An identical retry returns the original publication. A changed request with a stale base or unresolved conflict returns 409 and leaves the previous publication unchanged. Use an explicit preference to resolve a conflict.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Publish a public read-only group snapshot",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/groups/{name}": {
+      "get": {
+        "operationId": "getGroup",
+        "summary": "Read a group with the selected sources",
+        "description": "Requires server administrator privileges. Omit version for the current group publication. The install guide is at /api/v1/repos/{name}/install.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}, {"$ref": "#/components/parameters/Version"}],
+        "responses": {
+          "200": {
+            "description": "Read a group with the selected sources",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/distributions": {
+      "get": {
+        "operationId": "listDistributions",
+        "summary": "List published distributions",
+        "responses": {
+          "200": {
+            "description": "List published distributions",
+            "content": {
+              "application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Distribution"}}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      }
+    },
+    "/api/v1/repos/{name}/distribution": {
+      "get": {
+        "operationId": "getDistribution",
+        "summary": "Read the current published distribution",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "Read the current published distribution",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Distribution"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      },
+      "post": {
+        "operationId": "publishDistribution",
+        "summary": "Publish one immutable repository version on a public host",
+        "description": "Requires server administrator privileges. Select an unprotected repository. APT indexes pool/{component}/ packages and RPM indexes Packages/ RPMs. Files publishes the original paths without a signing key. Public downloads support GET, HEAD and a single byte range.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DistributionInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Publish one immutable repository version on a public host",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Distribution"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
+    "/api/v1/repos/{name}/install": {
+      "get": {
+        "operationId": "getInstallGuide",
+        "summary": "Read installation instructions and the selected public key URL",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "Read installation instructions and the selected public key URL",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InstallGuide"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        },
+        "description": "Requires server administrator privileges."
+      }
+    }
+  },
+  "security": [{"session": []}, {"bearer": []}],
+  "components": {
+    "parameters": {
+      "ShareId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Management ID from the share list.",
+        "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+      },
+      "ShareSecret": {
+        "name": "secret",
+        "in": "path",
+        "required": true,
+        "description": "Secret part of the path returned by createShare.",
+        "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "ReleaseName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Bundle or channel name.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      },
+      "Generation": {
+        "name": "generation",
+        "in": "query",
+        "required": false,
+        "description": "Omit for the current channel generation.",
+        "schema": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+      },
+      "SearchQuery": {
+        "name": "q",
+        "in": "query",
+        "required": true,
+        "description": "Case-insensitive file path substring or SHA-256 prefix. Supply 1 to 1024 UTF-8 bytes after trimming and lowercasing.",
+        "schema": {"type": "string", "minLength": 1}
+      },
+      "SearchRepository": {
+        "name": "repo",
+        "in": "query",
+        "required": false,
+        "description": "Limit the search to one readable repository. Required with version.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      },
+      "SearchLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of matching files.",
+        "schema": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}
+      },
+      "PlanId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Opaque ID returned when saving the plan.",
+        "schema": {"type": "string"}
+      },
+      "Repository": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Repository name.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      },
+      "RequestId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Original publish or rollback request ID.",
+        "schema": {"$ref": "#/components/schemas/RequestId"}
+      },
+      "Path": {
+        "name": "path",
+        "in": "query",
+        "required": true,
+        "description": "File path in this repository.",
+        "schema": {"$ref": "#/components/schemas/Path"}
+      },
+      "Version": {
+        "name": "version",
+        "in": "query",
+        "required": false,
+        "description": "Omit for the current head.",
+        "schema": {"$ref": "#/components/schemas/VersionNumber"}
+      },
+      "Before": {
+        "name": "before",
+        "in": "query",
+        "required": false,
+        "description": "Exclusive upper bound on the version number.",
+        "schema": {"$ref": "#/components/schemas/VersionNumber"}
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of results.",
+        "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+      },
+      "From": {
+        "name": "from",
+        "in": "query",
+        "required": true,
+        "description": "Baseline version.",
+        "schema": {"$ref": "#/components/schemas/VersionNumber"}
+      },
+      "To": {
+        "name": "to",
+        "in": "query",
+        "required": true,
+        "description": "Comparison version.",
+        "schema": {"$ref": "#/components/schemas/VersionNumber"}
+      },
+      "Range": {
+        "name": "Range",
+        "in": "header",
+        "required": false,
+        "description": "One inclusive byte range, open-ended range or suffix.",
+        "schema": {"type": "string", "examples": ["bytes=0-31", "bytes=32-", "bytes=-32"]}
+      },
+      "UserName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "User name.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      },
+      "TeamName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Team name.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      },
+      "TokenId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "ID from the token list.",
+        "schema": {"type": "string"}
+      },
+      "StageRepository": {
+        "name": "repo",
+        "in": "query",
+        "required": true,
+        "description": "Repository for this upload. Optional only on a development server.",
+        "schema": {"$ref": "#/components/schemas/Name"}
+      }
+    },
+    "responses": {
+      "Error507": {"description": "Storage has insufficient free space above its reserve.", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}, "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}},
+      "Error400": {
+        "description": "Invalid request, query parameter or staged object.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error401": {
+        "description": "A valid session or bearer token is required.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error403": {
+        "description": "The caller does not have the required permission.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error404": {
+        "description": "The requested resource was not found.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error409": {
+        "description": "The operation conflicts with existing state, requires approval or reuses an ID with different input.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error410": {
+        "description": "The saved plan expired. Review the current version and save another plan.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error413": {
+        "description": "Payload exceeds the size limit.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error415": {
+        "description": "Unsupported request media type.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error416": {
+        "description": "The requested byte range cannot be served.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {
+          "Content-Range": {"schema": {"type": "string", "examples": ["bytes */12"]}},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+        }
+      },
+      "Error422": {
+        "description": "JSON body does not match the request model.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error502": {
+        "description": "An upstream operation failed.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      },
+      "Error500": {
+        "description": "Internal storage error.",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+      }
+    },
+    "headers": {
+      "RequestId": {"description": "Matches request_id in the problem response.", "schema": {"type": "string"}}
+    },
+    "schemas": {
+      "FoldInput": {"type": "object", "additionalProperties": false, "required": ["base", "request_id", "directory"], "properties": {"base": {"$ref": "#/components/schemas/VersionNumber"}, "request_id": {"$ref": "#/components/schemas/RequestId"}, "directory": {"type": "string"}}},
+      "FoldMove": {"type": "object", "additionalProperties": false, "required": ["source", "target", "version"], "properties": {"source": {"$ref": "#/components/schemas/Entry"}, "target": {"$ref": "#/components/schemas/Path"}, "version": {"$ref": "#/components/schemas/VersionNumber"}}},
+      "FoldPreview": {"type": "object", "additionalProperties": false, "required": ["moves", "skipped"], "properties": {"moves": {"type": "array", "items": {"$ref": "#/components/schemas/FoldMove"}}, "skipped": {"type": "array", "items": {"$ref": "#/components/schemas/Path"}}}},
+      "PasskeyInfo": {"type": "object", "additionalProperties": false, "required": ["id", "label", "created_at"], "properties": {"id": {"$ref": "#/components/schemas/Digest"}, "label": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Up to 80 UTF-8 bytes."}, "created_at": {"type": "integer", "format": "int64"}}},
+      "PasskeyConfig": {"type": "object", "additionalProperties": false, "required": ["origin"], "properties": {"origin": {"type": "string", "description": "The allowed browser origin or an empty string when disabled."}}},
+      "PasskeyRegistration": {"type": "object", "additionalProperties": false, "required": ["label", "password"], "properties": {"label": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Up to 80 UTF-8 bytes."}, "password": {"type": "string", "writeOnly": true, "format": "password"}}},
+      "PasskeyRemoval": {"type": "object", "additionalProperties": false, "required": ["password"], "properties": {"password": {"type": "string", "writeOnly": true, "format": "password"}}},
+      "PasskeyFinish": {"type": "object", "additionalProperties": false, "required": ["id", "credential"], "properties": {"id": {"$ref": "#/components/schemas/Digest"}, "credential": {"type": "object", "description": "The WebAuthn PublicKeyCredential.toJSON() object, with base64url encoded binary values."}}},
+      "PasskeyChallenge": {"type": "object", "additionalProperties": false, "required": ["id", "options"], "properties": {"id": {"$ref": "#/components/schemas/Digest"}, "options": {"type": "object", "required": ["publicKey"], "properties": {"publicKey": {"type": "object"}}, "description": "WebAuthn options for PublicKeyCredential.parseCreationOptionsFromJSON or parseRequestOptionsFromJSON."}}},
+      "PublishRules": {"type": "object", "additionalProperties": false, "required": ["max_file_bytes", "immutable", "required_paths"], "properties": {"max_file_bytes": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807, "description": "Zero disables the additional per-file size limit."}, "immutable": {"type": "boolean"}, "required_paths": {"type": "array", "items": {"$ref": "#/components/schemas/Path"}, "uniqueItems": true, "maxItems": 32}}},
+      "TemplateInput": {"type": "object", "additionalProperties": false, "required": ["name", "description", "rules", "base"], "properties": {"name": {"$ref": "#/components/schemas/Name"}, "description": {"type": "string", "minLength": 1, "maxLength": 512}, "rules": {"$ref": "#/components/schemas/PublishRules"}, "base": {"$ref": "#/components/schemas/VersionNumber"}}},
+      "Template": {"type": "object", "additionalProperties": false, "required": ["name", "description", "rules", "version", "retired", "uses"], "properties": {"name": {"$ref": "#/components/schemas/Name"}, "description": {"type": "string", "minLength": 1, "maxLength": 512}, "rules": {"$ref": "#/components/schemas/PublishRules"}, "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}, "retired": {"type": "boolean"}, "uses": {"$ref": "#/components/schemas/VersionNumber"}}},
+      "TemplateCreate": {"type": "object", "additionalProperties": false, "required": ["name", "template", "version"], "properties": {"name": {"$ref": "#/components/schemas/Name"}, "template": {"$ref": "#/components/schemas/Name"}, "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}}},
+      "SettingsInput": {"type": "object", "additionalProperties": false, "required": ["archived", "rules", "base"], "properties": {"archived": {"type": "boolean"}, "rules": {"$ref": "#/components/schemas/PublishRules"}, "base": {"$ref": "#/components/schemas/VersionNumber"}}},
+      "Settings": {"type": "object", "additionalProperties": false, "required": ["archived", "rules", "revision", "template", "template_version"], "properties": {"archived": {"type": "boolean"}, "rules": {"$ref": "#/components/schemas/PublishRules"}, "revision": {"$ref": "#/components/schemas/VersionNumber"}, "template": {"type": "string"}, "template_version": {"$ref": "#/components/schemas/VersionNumber"}}},
+      "UploadInput": {"type": "object", "additionalProperties": false, "required": ["sha256", "size"], "properties": {"sha256": {"$ref": "#/components/schemas/Digest"}, "size": {"type": "integer", "minimum": 0, "maximum": 268435456, "format": "uint64"}}},
+      "UploadStatus": {"type": "object", "additionalProperties": false, "required": ["sha256", "size", "id", "offset"], "properties": {"sha256": {"$ref": "#/components/schemas/Digest"}, "size": {"type": "integer", "minimum": 0, "maximum": 268435456, "format": "uint64"}, "id": {"$ref": "#/components/schemas/Digest"}, "offset": {"type": "integer", "minimum": 0, "maximum": 268435456, "format": "uint64"}}},
+      "MergeInput": {"type": "object", "additionalProperties": false, "required": ["branch", "version", "base", "request_id", "resolutions"], "properties": {"branch": {"$ref": "#/components/schemas/Name"}, "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}, "base": {"$ref": "#/components/schemas/VersionNumber"}, "request_id": {"$ref": "#/components/schemas/RequestId"}, "resolutions": {"type": "array", "items": {"$ref": "#/components/schemas/Resolution"}}}},
+      "Resolution": {"type": "object", "additionalProperties": false, "required": ["path", "side"], "properties": {"path": {"$ref": "#/components/schemas/Path"}, "side": {"type": "string", "enum": ["current", "incoming"]}}},
+      "MergeEntry": {"type": "object", "additionalProperties": false, "required": ["path", "ancestor", "current", "incoming", "side"], "properties": {"path": {"$ref": "#/components/schemas/Path"}, "ancestor": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]}, "current": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]}, "incoming": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]}, "side": {"type": "string", "enum": ["current", "incoming", "conflict"]}}},
+      "MergePreview": {"type": "object", "additionalProperties": false, "required": ["ancestor", "entries", "conflicts"], "properties": {"ancestor": {"$ref": "#/components/schemas/VersionNumber"}, "entries": {"type": "array", "items": {"$ref": "#/components/schemas/MergeEntry"}}, "conflicts": {"type": "integer", "minimum": 0}}},
+      "ShareInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "path", "ttl"],
+        "properties": {
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "path": {"$ref": "#/components/schemas/Path"},
+          "ttl": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 604800,
+            "format": "uint64",
+            "description": "Lifetime in seconds."
+          }
+        }
+      },
+      "Share": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "repo", "version", "file", "owner", "expires_at"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "file": {"$ref": "#/components/schemas/Entry"},
+          "owner": {"type": "string"},
+          "expires_at": {"type": "integer", "format": "int64", "description": "Unix time in seconds."}
+        }
+      },
+      "NewShare": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["share", "path"],
+        "properties": {
+          "share": {"$ref": "#/components/schemas/Share"},
+          "path": {
+            "type": "string",
+            "pattern": "^/s/[0-9a-f]{64}$",
+            "description": "Private download path, returned only on creation."
+          }
+        }
+      },
+      "Pin": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "version"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+        }
+      },
+      "BundleInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "pins"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "pins": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Pin"},
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Each repository may appear once."
+          }
+        }
+      },
+      "Bundle": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "pins", "author", "created_at", "digest"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "pins": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Pin"},
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Each repository may appear once."
+          },
+          "author": {"type": "string"},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix time in seconds."},
+          "digest": {"$ref": "#/components/schemas/Digest"}
+        }
+      },
+      "Promotion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bundle", "base"],
+        "properties": {
+          "bundle": {"$ref": "#/components/schemas/Name"},
+          "base": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775806,
+            "description": "Expected channel generation. Use zero to create a channel."
+          }
+        }
+      },
+      "Channel": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "generation", "bundle", "author", "created_at"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "generation": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "bundle": {"$ref": "#/components/schemas/Bundle"},
+          "author": {"type": "string"},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix time in seconds."}
+        }
+      },
+      "Hit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "version", "file"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "file": {"$ref": "#/components/schemas/Entry"}
+        }
+      },
+      "Name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+      "RequestId": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}$",
+        "description": "Reuse only to retry the same request, preserving array order."
+      },
+      "VersionNumber": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+      "Path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "Relative slash-separated name. Up to 4096 UTF-8 bytes total and 255 bytes per component. Empty components, dot, double dot, control characters and backslashes are not allowed."
+      },
+      "Digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+      "Size": {"type": "integer", "minimum": 0, "maximum": 268435456},
+      "Health": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {"status": {"type": "string", "const": "ok"}}
+      },
+      "Create": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {"name": {"$ref": "#/components/schemas/Name"}}
+      },
+      "Repo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "head", "group"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "head": {"$ref": "#/components/schemas/VersionNumber"},
+          "group": {"type": "boolean", "description": "True for a read-only group repository."}
+        }
+      },
+      "Blob": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sha256", "size"],
+        "properties": {
+          "sha256": {"$ref": "#/components/schemas/Digest"},
+          "size": {"$ref": "#/components/schemas/Size"}
+        }
+      },
+      "Entry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "size"],
+        "properties": {
+          "path": {"$ref": "#/components/schemas/Path"},
+          "sha256": {"$ref": "#/components/schemas/Digest"},
+          "size": {"$ref": "#/components/schemas/Size"}
+        }
+      },
+      "Publish": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["base", "request_id", "put", "delete"],
+        "properties": {
+          "base": {"$ref": "#/components/schemas/VersionNumber"},
+          "request_id": {"$ref": "#/components/schemas/RequestId"},
+          "put": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}, "maxItems": 1000},
+          "delete": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Path"},
+            "maxItems": 1000,
+            "uniqueItems": true
+          }
+        },
+        "description": "Provide both arrays, with 1–1000 distinct paths in total. Each put must reference a staged object by its size and SHA-256. Each deleted path must exist.",
+        "anyOf": [{"properties": {"put": {"minItems": 1}}}, {"properties": {"delete": {"minItems": 1}}}]
+      },
+      "Rollback": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["base", "request_id", "target"],
+        "properties": {
+          "base": {"$ref": "#/components/schemas/VersionNumber"},
+          "request_id": {"$ref": "#/components/schemas/RequestId"},
+          "target": {"$ref": "#/components/schemas/VersionNumber"}
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "files"],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/VersionNumber"},
+          "files": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}}
+        }
+      },
+      "Version": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "created_at", "request_id", "rollback_from"],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/VersionNumber"},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix time in seconds."},
+          "request_id": {"$ref": "#/components/schemas/RequestId"},
+          "rollback_from": {"anyOf": [{"$ref": "#/components/schemas/VersionNumber"}, {"type": "null"}]}
+        }
+      },
+      "Change": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "before", "after"],
+        "properties": {
+          "path": {"$ref": "#/components/schemas/Path"},
+          "before": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]},
+          "after": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]}
+        }
+      },
+      "Revision": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "entry"],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/VersionNumber"},
+          "entry": {"anyOf": [{"$ref": "#/components/schemas/Entry"}, {"type": "null"}]}
+        }
+      },
+      "PlanInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "base", "target", "request_id"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "base": {"$ref": "#/components/schemas/VersionNumber"},
+          "target": {"$ref": "#/components/schemas/VersionNumber"},
+          "request_id": {"$ref": "#/components/schemas/RequestId"}
+        }
+      },
+      "Preview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "base", "target", "request_id", "changes"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "base": {"$ref": "#/components/schemas/VersionNumber"},
+          "target": {"$ref": "#/components/schemas/VersionNumber"},
+          "request_id": {"$ref": "#/components/schemas/RequestId"},
+          "changes": {"type": "array", "items": {"$ref": "#/components/schemas/Change"}}
+        }
+      },
+      "Plan": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["plan_id", "expires_at", "preview", "result"],
+        "properties": {
+          "plan_id": {"type": "string"},
+          "expires_at": {"type": "integer", "format": "int64", "description": "Expiry time in Unix seconds."},
+          "preview": {"$ref": "#/components/schemas/Preview"},
+          "result": {"anyOf": [{"$ref": "#/components/schemas/Version"}, {"type": "null"}]}
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status", "detail", "request_id", "code", "message"],
+        "properties": {
+          "type": {"type": "string", "format": "uri-reference"},
+          "title": {"type": "string"},
+          "status": {"type": "integer", "minimum": 400, "maximum": 599},
+          "detail": {"type": "string"},
+          "request_id": {"type": "string"},
+          "code": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      },
+      "Role": {
+        "type": "string",
+        "enum": ["reader", "publisher", "maintainer", "release_manager", "approver", "repository_admin"],
+        "description": "All roles include read access. A publisher can put files. A maintainer can also delete. A release manager can roll back. An approver can review another user’s plan. A repository administrator has all repository capabilities. Editing grants and policy requires a server administrator."
+      },
+      "TokenRole": {"type": "string", "enum": ["reader", "publisher", "maintainer", "release_manager"]},
+      "Login": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "password"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "format": "password",
+            "description": "12–1024 UTF-8 bytes."
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "admin", "dev"],
+        "properties": {"name": {"type": "string"}, "admin": {"type": "boolean"}, "dev": {"type": "boolean"}}
+      },
+      "OkResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean", "const": true}}
+      },
+      "Issued": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "expires_at"],
+        "properties": {
+          "token": {"type": "string", "readOnly": true, "description": "Returned once. Keep private."},
+          "expires_at": {"type": "integer", "format": "int64", "description": "Expiry in Unix seconds."}
+        }
+      },
+      "User": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "admin", "enabled"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "admin": {"type": "boolean"},
+          "enabled": {"type": "boolean"}
+        }
+      },
+      "NewUser": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "password", "admin"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "format": "password",
+            "description": "12–1024 UTF-8 bytes."
+          },
+          "admin": {"type": "boolean"}
+        }
+      },
+      "Enabled": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["enabled"],
+        "properties": {"enabled": {"type": "boolean"}}
+      },
+      "Team": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "members"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "members": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "Members": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["members"],
+        "properties": {"members": {"type": "array", "items": {"type": "string"}}}
+      },
+      "Access": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["read", "publish", "maintain", "release", "approve", "manage", "approval_required"],
+        "properties": {
+          "read": {"type": "boolean"},
+          "publish": {"type": "boolean"},
+          "maintain": {"type": "boolean"},
+          "release": {"type": "boolean"},
+          "approve": {"type": "boolean"},
+          "manage": {"type": "boolean"},
+          "approval_required": {"type": "boolean"}
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["subject", "name", "role"],
+        "properties": {
+          "subject": {"type": "string", "enum": ["user", "team"]},
+          "name": {"type": "string"},
+          "role": {"$ref": "#/components/schemas/Role"}
+        }
+      },
+      "Grants": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["grants"],
+        "properties": {"grants": {"type": "array", "items": {"$ref": "#/components/schemas/Grant"}}}
+      },
+      "Policy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["approval_required"],
+        "properties": {"approval_required": {"type": "boolean"}}
+      },
+      "Review": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requester", "approvers", "required", "approved"],
+        "properties": {
+          "requester": {"type": "string"},
+          "approvers": {"type": "array", "items": {"type": "string"}},
+          "required": {"type": "boolean"},
+          "approved": {"type": "boolean"}
+        }
+      },
+      "TokenInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "repo", "role", "expires_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "role": {"$ref": "#/components/schemas/TokenRole"},
+          "expires_at": {"type": "integer", "format": "int64", "description": "Expiry in Unix seconds."}
+        }
+      },
+      "TokenInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "role", "ttl_seconds"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "role": {"$ref": "#/components/schemas/TokenRole"},
+          "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 2592000}
+        }
+      },
+      "SourceInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "mode", "url", "key_armor", "interval", "config"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "mode": {"type": "string", "enum": ["mirror", "proxy"]},
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Allowed HTTP(S) upstream base ending in /. Credentials, query strings and fragments are not accepted."
+          },
+          "key_armor": {
+            "type": "string",
+            "description": "ASCII-armored upstream public OpenPGP key for deb and rpm. Empty for files and apk."
+          },
+          "interval": {
+            "type": "integer",
+            "format": "uint64",
+            "oneOf": [{"const": 0}, {"minimum": 60, "maximum": 604800}],
+            "description": "Seconds between syncs. Use 0 for manual sync."
+          },
+          "config": {
+            "$ref": "#/components/schemas/DistributionInput",
+            "properties": {"format": {"type": "string", "enum": ["files", "deb", "rpm", "apk"]}},
+            "description": "Initial public destination. Set version to 0. APK requires mirror mode, 1–16 architectures and an unsigned pkgpod v2 index. For deb and rpm, key names the supplied upstream public key."
+          }
+        }
+      },
+      "Source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input", "version", "checked_at", "last_error", "files", "bytes"],
+        "properties": {
+          "input": {"$ref": "#/components/schemas/SourceInput"},
+          "version": {"$ref": "#/components/schemas/VersionNumber"},
+          "checked_at": {"type": "integer", "format": "int64", "description": "Last check in Unix seconds."},
+          "last_error": {"type": "string"},
+          "files": {"type": "integer", "minimum": 0},
+          "bytes": {"type": "integer", "minimum": 0}
+        }
+      },
+      "SyncInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version"],
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/VersionNumber",
+            "description": "Expected current source version."
+          }
+        }
+      },
+      "ForkInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+        }
+      },
+      "Forked": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "source", "source_version", "version"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "source": {"$ref": "#/components/schemas/Name"},
+          "source_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+        }
+      },
+      "GroupMember": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "version"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+        }
+      },
+      "Preference": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["package", "repo"],
+        "properties": {
+          "package": {"type": "string", "description": "Exact package name or Files path."},
+          "repo": {"$ref": "#/components/schemas/Name"}
+        }
+      },
+      "GroupInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "members", "preferred", "config"],
+        "properties": {
+          "name": {"$ref": "#/components/schemas/Name"},
+          "members": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GroupMember"},
+            "minItems": 2,
+            "maxItems": 32,
+            "description": "Distinct unprotected repositories and pinned versions. Nested groups are not allowed."
+          },
+          "preferred": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Preference"},
+            "description": "Explicit source for each conflicting package. The order of members has no priority."
+          },
+          "config": {
+            "$ref": "#/components/schemas/DistributionInput",
+            "description": "Use version 0 to create a group. For a new publication, pass the current group version."
+          }
+        }
+      },
+      "Origin": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "version", "file"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "file": {"$ref": "#/components/schemas/Entry"}
+        }
+      },
+      "Selection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["package", "version", "architecture", "candidates", "preferred", "selected", "path"],
+        "properties": {
+          "package": {"type": "string"},
+          "version": {"type": "string", "description": "Package version. Empty for Files."},
+          "architecture": {"type": "string", "description": "Package architecture. Empty for Files."},
+          "candidates": {"type": "array", "items": {"$ref": "#/components/schemas/Origin"}},
+          "preferred": {"anyOf": [{"$ref": "#/components/schemas/Name"}, {"type": "null"}]},
+          "selected": {"anyOf": [{"$ref": "#/components/schemas/Origin"}, {"type": "null"}]},
+          "path": {
+            "type": "string",
+            "description": "Path in the public snapshot. Empty for an unresolved conflict."
+          }
+        }
+      },
+      "GroupPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input", "choices", "conflicts"],
+        "properties": {
+          "input": {"$ref": "#/components/schemas/GroupInput"},
+          "choices": {"type": "array", "items": {"$ref": "#/components/schemas/Selection"}},
+          "conflicts": {"$ref": "#/components/schemas/VersionNumber"}
+        }
+      },
+      "Group": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["preview", "distribution"],
+        "properties": {
+          "preview": {"$ref": "#/components/schemas/GroupPreview"},
+          "distribution": {"$ref": "#/components/schemas/Distribution"}
+        }
+      },
+      "DistributionInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Hosted snapshot settings. Groups accept all hosted snapshot formats. Sources accept files, deb and rpm, and APK mirrors. Set all three public key flags to false when no key is used.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "format": {"type": "string", "enum": ["deb", "rpm", "terraform"]},
+              "key": {"$ref": "#/components/schemas/Name"}
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "format": {"type": "string", "not": {"enum": ["deb", "rpm"]}},
+              "key": {"type": "string", "const": ""},
+              "host_key": {"type": "boolean", "const": false},
+              "repo_key": {"type": "boolean", "const": false},
+              "central_key": {"type": "boolean", "const": false}
+            }
+          }
+        ],
+        "required": [
+          "version",
+          "format",
+          "suite",
+          "components",
+          "architectures",
+          "key",
+          "host",
+          "prefix",
+          "host_key",
+          "repo_key",
+          "central_key"
+        ],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/VersionNumber"},
+          "format": {
+            "type": "string",
+            "enum": [
+              "files", "deb", "rpm", "apk", "arch", "ipk", "pypi", "npm", "cargo", "maven", "go",
+              "gems", "nuget", "composer", "pub", "cran", "conda", "helm", "terraform", "galaxy",
+              "conan", "swift"
+            ]
+          },
+          "suite": {"type": "string", "description": "APT suite. Send an empty string for other formats."},
+          "components": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "APT components or an empty array."
+          },
+          "architectures": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "APT or APK mirror architectures, otherwise an empty array."
+          },
+          "key": {
+            "type": "string",
+            "description": "Signing key ID required for deb, rpm and Terraform provider checksums. Optional for Terraform modules. Empty for every other format."
+          },
+          "host": {
+            "type": "string",
+            "description": "Lowercase authority including an optional port, without a scheme."
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Relative path without surrounding slashes. Empty publishes at the host root."
+          },
+          "host_key": {"type": "boolean", "description": "Offer the public key at /_key.asc."},
+          "repo_key": {"type": "boolean", "description": "Offer key.asc at the repository prefix."},
+          "central_key": {"type": "boolean", "description": "Offer /keys/{key}/key.asc on the selected host."}
+        }
+      },
+      "Distribution": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "config", "fingerprint", "created_at", "generation"],
+        "properties": {
+          "repo": {"$ref": "#/components/schemas/Name"},
+          "config": {"$ref": "#/components/schemas/DistributionInput"},
+          "fingerprint": {"type": "string"},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix time in seconds."},
+          "generation": {"type": "string"}
+        }
+      },
+      "KeyInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "uid"],
+        "properties": {"id": {"$ref": "#/components/schemas/Name"}, "uid": {"type": "string"}}
+      },
+      "KeyInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "fingerprint", "uid"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Name"},
+          "fingerprint": {"type": "string"},
+          "uid": {"type": "string"}
+        }
+      },
+      "InstallGuide": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["distribution", "key_url", "commands"],
+        "properties": {
+          "distribution": {"$ref": "#/components/schemas/Distribution"},
+          "key_url": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "commands": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "pkgpod_session",
+        "description": "Browser session created by POST /api/v1/auth/login."
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "CLI session or scoped repository token. A scoped token cannot administer users, teams or tokens."
+      }
+    }
+  }
+}

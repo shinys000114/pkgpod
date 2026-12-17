@@ -1,0 +1,11 @@
+kbkdf 0.1.0-rc.1 — MIT OR Apache-2.0
+Authors listed in the published Cargo.toml:
+  RustCrypto Developers
+
+pkgpod selects Apache License, Version 2.0, as offered in the upstream README.
+https://github.com/RustCrypto/KDFs/blob/a163784aa7d04b9496e3fb7afb56ef8fdeb35512/kbkdf/README.md#license
+Licence text: https://www.apache.org/licenses/LICENSE-2.0.txt
+
+Download the complete, unmodified source archive:
+https://static.crates.io/crates/kbkdf/kbkdf-0.1.0-rc.1.crate
+SHA-256: 90ac93c9768b8d587407881c98b0c3a5d3e3049daa73408ebe5bfb1ab1cb9c84

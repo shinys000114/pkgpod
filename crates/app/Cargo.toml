@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "pkgpod"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json = {workspace=true, optional=true}
+clap.workspace = true
+pkgpod-client.workspace = true
+tokio.workspace = true
+pkgpod-server = { workspace = true, optional = true }
+
+[features]
+default = ["server"]
+server = ["dep:pkgpod-server", "dep:serde_json"]

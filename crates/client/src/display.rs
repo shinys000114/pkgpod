@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use pkgpod_model::{Change, Entry, Plan, Preview, Repo, Revision, Snapshot, Version};
+use std::io::{self, Write};
+
+use crate::http::Result;
+
+pub(crate) fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+pub(crate) fn print(value: &(impl DisplayRows + serde::Serialize), json: bool) -> Result<()> {
+    if json {
+        return print_json(value);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", value.header())?;
+    value.rows(&mut out)?;
+    Ok(())
+}
+
+pub(crate) trait DisplayRows {
+    fn header(&self) -> String;
+    fn rows(&self, out: &mut impl Write) -> io::Result<()>;
+}
+
+pub(crate) trait Row {
+    const HEADER: &'static str;
+    fn row(&self, out: &mut impl Write) -> io::Result<()>;
+}
+
+impl<T: Row> DisplayRows for Vec<T> {
+    fn header(&self) -> String {
+        T::HEADER.into()
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        for item in self {
+            item.row(out)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Row> DisplayRows for T {
+    fn header(&self) -> String {
+        T::HEADER.into()
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        self.row(out)
+    }
+}
+
+impl Row for Repo {
+    const HEADER: &'static str = "HEAD\tKIND\tNAME";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        let kind = if self.group { "group" } else { "repo" };
+        writeln!(out, "{}\t{}\t{}", self.head, kind, self.name)
+    }
+}
+
+impl Row for Version {
+    const HEADER: &'static str = "VERSION\tCREATED_UNIX\tRESTORED_VERSION\tREQUEST_ID";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        let rollback = self
+            .rollback_from
+            .map_or_else(|| "-".to_string(), |v| v.to_string());
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}",
+            self.version, self.created_at, rollback, self.request_id
+        )
+    }
+}
+
+impl DisplayRows for Snapshot {
+    fn header(&self) -> String {
+        format!("Version {}\nSIZE\tSHA256\tPATH", self.version)
+    }
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        for entry in &self.files {
+            writeln!(out, "{}\t{}\t{}", entry.size, entry.sha256, entry.path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Row for Revision {
+    const HEADER: &'static str = "VERSION\tSIZE\tSHA256";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        match &self.entry {
+            Some(entry) => writeln!(out, "{}\t{}\t{}", self.version, entry.size, entry.sha256),
+            None => writeln!(out, "{}\t-\t(deleted)", self.version),
+        }
+    }
+}
+
+fn digest(entry: &Option<Entry>) -> &str {
+    entry.as_ref().map_or("-", |e| e.sha256.as_str())
+}
+
+impl Row for Change {
+    const HEADER: &'static str = "BEFORE\tAFTER\tPATH";
+    fn row(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "{}\t{}\t{}",
+            digest(&self.before),
+            digest(&self.after),
+            self.path
+        )
+    }
+}
+
+impl DisplayRows for pkgpod_model::FoldPreview {
+    fn header(&self) -> String {
+        format!(
+            "Preview only ({} moves, {} skipped)\nVERSION\tSOURCE\tTARGET",
+            self.moves.len(),
+            self.skipped.len()
+        )
+    }
+
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        for item in &self.moves {
+            writeln!(
+                out,
+                "{}\t{}\t{}",
+                item.version, item.source.path, item.target
+            )?;
+        }
+        for target in &self.skipped {
+            writeln!(out, "-\t(skipped)\t{target}")?;
+        }
+        Ok(())
+    }
+}
+
+impl DisplayRows for Preview {
+    fn header(&self) -> String {
+        format!(
+            "Rollback {} from version {} to {} (request {})\n{}",
+            self.repo,
+            self.base,
+            self.target,
+            self.request_id,
+            self.changes.header()
+        )
+    }
+
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        self.changes.rows(out)
+    }
+}
+
+impl DisplayRows for Plan {
+    fn header(&self) -> String {
+        let state = match &self.result {
+            Some(result) => format!("Applied as version {}", result.version),
+            None => format!("Not applied (expires at Unix time {})", self.expires_at),
+        };
+        format!(
+            "Plan {}\n{}\n{}",
+            self.plan_id,
+            state,
+            self.preview.header()
+        )
+    }
+
+    fn rows(&self, out: &mut impl Write) -> io::Result<()> {
+        self.preview.rows(out)
+    }
+}

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+repository = "https://github.com/shinys000114/pkgpod"
+
+[workspace.dependencies]
+pkgpod-model = { path = "crates/model" }
+pkgpod-storage = { path = "crates/storage" }
+pkgpod-sqlite = { path = "crates/sqlite" }
+pkgpod-client = { path = "crates/client" }
+pkgpod-server = { path = "crates/server" }
+clap = { version = "4.6", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+hex = "0.4"
+thiserror = "2"
+tempfile = "3"
+rusqlite = { version = "0.43", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls","stream","json","query"] }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "net", "fs", "io-util", "io-std", "signal", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"

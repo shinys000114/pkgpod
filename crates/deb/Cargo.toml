@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "pkgpod-deb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pkgpod-model.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tar = {version="0.4",default-features=false}
+flate2="1"
+liblzma={version="0.4",features=["static"]}
+zstd="0.14"
+time={version="0.3",features=["formatting"]}
+
+[dev-dependencies]
+ar = "0.9"
+tempfile.workspace = true
