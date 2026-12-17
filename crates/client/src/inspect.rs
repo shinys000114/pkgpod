@@ -184,25 +184,38 @@ async fn probe(api: &Api, name: &str, row: &Value, out: &mut Vec<Value>) -> Resu
     }
     segments.push("");
     drop(segments);
-    let mut targets = vec![base.clone()];
+    let mut targets = Vec::new();
+    if row["listing"] == 1 {
+        targets.push((base.clone(), true));
+    }
     if let Some(path) = row["index_path"].as_str() {
         let mut url = base;
         url.path_segments_mut()
             .unwrap()
             .pop_if_empty()
             .extend(path.split('/'));
-        targets.push(url);
+        targets.push((url, false));
     }
     for key in guide.key_urls {
         if let Ok(url) = reqwest::Url::parse(&key) {
-            targets.push(url)
+            targets.push((url, false))
         }
     }
-    for url in targets.into_iter().take(10) {
+    if targets.is_empty() {
+        out.push(json!({"status":"info","check":"No public file or directory listing to probe"}));
+    }
+    for (url, listing) in targets.into_iter().take(10) {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             return Err(Error::input("Expected a public HTTPS URL"));
         }
-        let (state, detail) = match client.head(url.clone()).send().await {
+        let request = if listing {
+            client
+                .head(url.clone())
+                .header(reqwest::header::ACCEPT, "text/html")
+        } else {
+            client.head(url.clone())
+        };
+        let (state, detail) = match request.send().await {
             Ok(r) => (
                 if r.status().is_success() {
                     "ok"

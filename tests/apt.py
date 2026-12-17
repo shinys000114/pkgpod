@@ -103,6 +103,10 @@ class Apt(files.Files):
         self.assertEqual(release["config"], config)
         self.assertEqual(release["fingerprint"], self.key["fingerprint"])
         self.assertEqual(self.api(route), release)
+        status, = self.api(f"inspection?repo={repo}")["repositories"]
+        self.assertEqual(status["inrelease"], 1)
+        self.assertEqual(status["index_path"], "dists/stable/InRelease")
+        self.assertEqual(status["prefix"], repo)
         return release
 
     def public(self, path):

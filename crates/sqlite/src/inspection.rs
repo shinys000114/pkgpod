@@ -105,6 +105,13 @@ fn permissions(db: &Connection, q: &Inspection) -> Result<Value> {
                 }
             }
             rights.approval_required = rights.read && row["approval"] == 1;
+            // Resolve current users through the same engine as the actual request.
+            if remove.is_none()
+                && enabled
+                && let Some(user) = q.user.as_deref()
+            {
+                rights = access::for_user(db, user, id)?;
+            }
             Ok(
                 json!({"read":rights.read||dirs.read,"publish":rights.publish||dirs.publish,"delete":rights.maintain||dirs.maintain,"repository":rights}),
             )
@@ -165,8 +172,16 @@ pub(crate) fn inspect(db: &Connection, q: Inspection) -> Result<Value> {
  'listing',coalesce(p.browse,0),'host',coalesce(a.host,l.host),'prefix',coalesce(a.prefix,l.prefix),
  'generation',l.generation,'fingerprint',l.fingerprint,'sync_error',coalesce(s.last_error<>'',0),
  'last_sync',s.checked_at,'files',s.files,'bytes',s.bytes,
- 'index_path',(SELECT path FROM release_files WHERE release=l.id AND NOT shared_key ORDER BY path LIMIT 1),
- 'inrelease',(SELECT count(*) FROM release_files WHERE release=l.id AND path GLOB 'dists/*/InRelease'))
+ 'index_path',coalesce(
+   (SELECT 'dists/'||json_extract(l.config,'$.suite')||'/InRelease' FROM release_files
+    WHERE release=l.id AND path=(CASE WHEN l.prefix='' THEN '' ELSE l.prefix||'/' END)||'dists/'||json_extract(l.config,'$.suite')||'/InRelease'),
+   (SELECT substr(path,CASE WHEN l.prefix='' THEN 1 ELSE length(l.prefix)+2 END)
+    FROM release_files WHERE release=l.id AND path<>'' AND NOT shared_key AND key_host IS NULL
+    AND (l.prefix='' OR instr(path,l.prefix||'/')=1) ORDER BY path LIMIT 1)),
+ 'inrelease',(SELECT count(*) FROM release_files WHERE release=l.id
+   AND path>=(CASE WHEN l.prefix='' THEN '' ELSE l.prefix||'/' END)||'dists/'
+   AND path<(CASE WHEN l.prefix='' THEN '' ELSE l.prefix||'/' END)||'dists0'
+   AND path GLOB '*/InRelease'))
  FROM repositories r LEFT JOIN sources s ON s.repo=r.id LEFT JOIN releases l ON l.repo=r.id AND l.active
  LEFT JOIN repository_profiles p ON p.repo=r.id LEFT JOIN distribution_addresses a ON a.repo=r.id AND a.state='primary'
  WHERE (?1 IS NULL OR r.name=?1) AND NOT EXISTS(SELECT 1 FROM trash t WHERE t.repo=r.id AND t.restored_at IS NULL)
