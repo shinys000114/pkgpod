@@ -15,6 +15,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -239,6 +240,13 @@ def check(args):
                     stream.flush()
         if failed:
             raise SystemExit(f"{failed} package checks failed")
+        if args.save_packages:
+            args.save_packages.mkdir()
+            for filename in sorted(sums):
+                shutil.copyfile(packages / filename, args.save_packages / filename)
+            shutil.copyfile(packages / "SHA256SUMS", args.save_packages / "SHA256SUMS")
+            if verify_packages(args.save_packages) != sums:
+                raise ValueError("saved packages differ from the verified build")
 
 
 if __name__ == "__main__":
@@ -246,6 +254,7 @@ if __name__ == "__main__":
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--arch", choices=["amd64", "arm64"], help="require this native architecture")
     parser.add_argument("--packages", type=Path, help="first package build, otherwise build locally")
+    parser.add_argument("--save-packages", type=Path, help="keep the verified unsigned packages in a new directory")
     parser.add_argument("--repeat", type=Path, help="second independent build, otherwise build again")
     parser.add_argument("--rpm-builder", default="pkgpod-local/rpm-fixture:m3")
     group = parser.add_mutually_exclusive_group()

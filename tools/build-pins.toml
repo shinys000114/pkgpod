@@ -5,6 +5,10 @@ rust = "1.100.1"
 version = "v7"
 commit = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 
+[actions."actions/upload-artifact"]
+version = "v7.0.2"
+commit = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+
 # Multi-platform registry reference present in both native Linux runs
 # for pkgpod 1e54f65. Use labels only for selecting and displaying tests.
 [images]

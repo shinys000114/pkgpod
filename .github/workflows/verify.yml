@@ -2,14 +2,14 @@
 name: Verify pkgpod
 on:
   push:
-    branches: ["rewrite/**"]
+    branches: [master, "rewrite/**"]
   pull_request:
-    branches: [rewrite/core]
+    branches: [master, rewrite/core]
 
 permissions:
   contents: read
 concurrency:
-  group: rewrite-${{ github.ref }}
+  group: verify-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -319,7 +319,7 @@ jobs:
       - name: Reproduce, install and remove Linux DEB and RPM packages for both variants
         run: |
           python3 -B tests/linux_package.py --arch "$ARCH" --candidate "$RUNNER_TEMP/candidate" \
-            --client-matrix "$RUNNER_TEMP/packages.csv" --csv "$RUNNER_TEMP/installed.csv"
+            --save-packages "$RUNNER_TEMP/native" --client-matrix "$RUNNER_TEMP/packages.csv" --csv "$RUNNER_TEMP/installed.csv"
           cat "$RUNNER_TEMP/installed.csv"
       - name: Bind both notice inventories to the tested binaries and installation matrix
         id: notices
@@ -327,6 +327,19 @@ jobs:
           python3 -B tools/linux_notices.py collect --candidate "$RUNNER_TEMP/candidate" \
             --inputs "$RUNNER_TEMP/tested.json" --images "$RUNNER_TEMP/images" \
             --installed "$RUNNER_TEMP/installed.csv" --github-output "$GITHUB_OUTPUT"
+      - name: Retain tested Linux archives and unsigned packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkgpod-${{ env.ARCH }}-${{ github.sha }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/candidate/*.tar.gz
+            ${{ runner.temp }}/candidate/SHA256SUMS
+            ${{ runner.temp }}/images/*.oci.tar
+            ${{ runner.temp }}/native/*
+            ${{ runner.temp }}/installed.csv
   linux-amd64:
     if: github.event_name == 'push' && contains(github.event.head_commit.message, '[linux-matrix]')
     runs-on: ubuntu-24.04

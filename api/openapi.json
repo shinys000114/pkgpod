@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "pkgpod API",
-    "version": "0.1.0-dev",
+    "version": "1.0.0-rc1",
     "description": "Send one of the credentials listed for each protected operation. Account and repository permissions still apply. The Authorization header takes precedence over Cookie. For operations requiring a body, send Content-Type: application/json except for stageBlob, appendUpload, appendSubmission and appendSubmissionOnManagement, which require Content-Type: application/octet-stream. Local --dev servers omit authentication. Create a repository, stage each object, then publish one batch. Version 0 is the empty repository. Versions and request IDs are local to a repository.",
     "license": {"name": "GNU Affero General Public License v3.0 only", "identifier": "AGPL-3.0-only"}
   },

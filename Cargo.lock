@@ -2795,7 +2795,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pkgpod"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "clap",
  "pkgpod-client",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-client"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "clap",
  "hex",
@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-deb"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "ar",
  "flate2",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-http"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "reqwest",
  "rustls",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-model"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "hex",
  "serde",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-registry"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "ar",
  "base64 0.22.1",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-rpm"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "flate2",
  "hex",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-server"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "argon2 0.5.3",
  "aws-lc-rs",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-sign"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "pgp",
  "rsa 0.9.10",
@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-sqlite"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "hex",
  "pkgpod-model",
@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "pkgpod-storage"
-version = "0.1.0-dev"
+version = "1.0.0-rc1"
 dependencies = [
  "getrandom 0.4.3",
  "hex",

@@ -13,7 +13,7 @@ content as a new version.
 - Use multiple storage volumes and an optional SSD cache without a separate
   database or cache service.
 
-**Development build.** Use a fresh catalog. Keep anonymous development servers
+**Release candidate 1.0.0-rc1.** Use a fresh catalog. Keep anonymous development servers
 isolated. Never open a legacy installation's database with this build.
 Review the [deployment guide](deploy/README.md) before exposing an endpoint.
 A successful build does not grant release approval.
