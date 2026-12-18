@@ -45,7 +45,7 @@ fn main() {
             "run cargo xtask web-build before packaging"
         );
         println!(
-            "cargo:warning=Web bundle missing. Using development console. Run cargo xtask web-build for the full UI."
+            "cargo:warning=Web bundle missing. Management UI unavailable. Run cargo xtask web-build for the full UI."
         );
         return;
     }

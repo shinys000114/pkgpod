@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createApp, createVNode, render, defineAsyncComponent } from 'vue';
+import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import { createI18n } from 'vue-i18n';
 import { createRouter, createMemoryHistory } from 'vue-router';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import Shell from './Shell.vue';
+import App from './App.vue';
+import { toast } from './views/fields';
+import './base.css';
 import { useShell, type Session } from './session';
 import './design.css';
 
@@ -68,9 +71,6 @@ const i18n = createI18n({
     },
   },
 });
-const root = document.createElement('div');
-root.id = 'shell';
-document.body.append(root);
 const shell = useShell(pinia);
 const router = createRouter({
   history: createMemoryHistory(),
@@ -89,48 +89,13 @@ window.addEventListener('pkgpod:session', (event) => {
   shell.enter(session);
 });
 window.addEventListener('vite:preloadError', () => {
-  const alert = document.querySelector('#toast');
-  if (alert)
-    alert.textContent =
-      document.documentElement.lang === 'ko'
-        ? '새 버전이 있습니다. 작업을 저장하고 새로 고치세요.'
-        : 'Update available. Save your work and reload.';
+  toast.text =
+    document.documentElement.lang === 'ko'
+      ? '새 버전이 있습니다. 작업을 저장하고 새로 고치세요.'
+      : 'Update available. Save your work and reload.';
 });
-const app = createApp(Shell);
-app.use(pinia).use(i18n).use(router).use(VueQueryPlugin, { queryClient: client }).mount(root);
+const app = createApp(App);
+app.use(pinia).use(i18n).use(router).use(VueQueryPlugin, { queryClient: client }).mount('#app');
 syncRoute();
 
-// Standalone route panels share this application's query cache and locale.
-// Disconnecting the host also aborts pending queries and releases observers.
-function panel(name: string, component: import('vue').Component) {
-  customElements.define(
-    name,
-    class extends HTMLElement {
-      connectedCallback() {
-        const props = (this as HTMLElement & { viewProps?: Record<string, unknown> }).viewProps;
-        const view = createVNode(component, props);
-        view.appContext = app._context;
-        render(view, this);
-      }
-      disconnectedCallback() {
-        render(null, this);
-      }
-    },
-  );
-}
-panel(
-  'instance-branding',
-  defineAsyncComponent(() => import('./BrandSettings.vue')),
-);
-panel(
-  'package-browser',
-  defineAsyncComponent(() => import('./PackageBrowser.vue')),
-);
-panel(
-  'startup-settings',
-  defineAsyncComponent(() => import('./StartupSettings.vue')),
-);
-panel(
-  'personal-workspace',
-  defineAsyncComponent(() => import('./Workspace.vue')),
-);
+if (import.meta.env.MODE === 'fixtures') void import('../tests/fixtures.js');

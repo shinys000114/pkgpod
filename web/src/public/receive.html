@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title data-ko="파일 제출 · pkgpod">Submit file · pkgpod</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f2f5f9;
+        color: #172b44;
+        font:
+          1rem/1.65 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 38rem;
+        margin: 8vh auto;
+        padding: clamp(1.2rem, 5vw, 2.4rem);
+        border-radius: 18px;
+        background: white;
+        overflow-wrap: anywhere;
+      }
+      b {
+        color: #1554ad;
+      }
+      h1 {
+        font-size: 1.55rem;
+        margin: 0.6rem 0;
+      }
+      small {
+        display: block;
+        color: #415674;
+      }
+      select,
+      button,
+      input {
+        font: inherit;
+        margin: 1rem 0;
+        max-width: 100%;
+      }
+      select {
+        float: right;
+      }
+      button {
+        display: block;
+        border: 0;
+        border-radius: 9px;
+        padding: 0.5rem 1.5rem;
+        color: white;
+        background: #1554ad;
+        cursor: pointer;
+      }
+      button[hidden] {
+        display: none;
+      }
+      button:disabled {
+        opacity: 0.65;
+      }
+      progress {
+        width: 100%;
+      }
+      p {
+        white-space: pre-line;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <select id="language" aria-label="Language" data-ko-aria-label="언어">
+        <option lang="en" value="en">EN</option>
+        <option lang="ko" value="ko">한국어</option>
+      </select>
+      <b data-ko="pkgpod · 파일 제출">pkgpod · Submit file</b>
+      <div id="receive"></div>
+    </main>
+    <script>
+      /* PUBLIC */
+    </script>
+  </body>
+</html>

@@ -80,7 +80,7 @@ def inventory(target, client_only):
     assets = {}
     if not client_only:
         for module in (ROOT / "crates/server/src").rglob("*.rs"):
-            for path in re.findall(r'include_(?:str|bytes)!\s*\(\s*"(?:\.\./)+(console/[^"]+)"',
+            for path in re.findall(r'include_(?:str|bytes)!\s*\(\s*"(?:\.\./)+(web/src/public/[^"]+)"',
                                    module.read_text()):
                 assets[path] = digest(ROOT / path)
         for path in sorted((ROOT / "web/dist").rglob("*")):

@@ -1,0 +1,151 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="ko">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title><!-- TITLE --> · 다운로드</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font:
+        16px/1.55 system-ui,
+        sans-serif;
+      background: #f6f7fa;
+      color: #14253d;
+      margin: 0;
+    }
+    main {
+      margin: 0 auto;
+      max-width: 960px;
+      padding: clamp(16px, 5vw, 56px);
+      overflow-wrap: anywhere;
+    }
+    header {
+      padding: 16px 0 24px;
+      border-bottom: 3px solid #12483f;
+    }
+    header b {
+      color: #146355;
+      font-size: 14px;
+    }
+    h1,
+    h2 {
+      margin: 6px 0 12px;
+      line-height: 1.25;
+    }
+    h1 {
+      font-size: clamp(32px, 6vw, 54px);
+      letter-spacing: -0.035em;
+    }
+    nav,
+    .line,
+    .verify {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    nav {
+      margin: 24px 0;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      font-size: 0.83rem;
+      flex: 1;
+      min-width: min(135px, 100%);
+      font-weight: 600;
+    }
+    select,
+    button,
+    .get {
+      max-width: 100%;
+      padding: 9px 12px;
+      background: white;
+      border: 1px solid #aab7c4;
+      border-radius: 7px;
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+    article {
+      background: white;
+      padding: clamp(16px, 4vw, 32px);
+      border-radius: 12px;
+      margin-top: 18px;
+      border: 1px solid #d9dfe7;
+    }
+    .line {
+      font-size: 0.85rem;
+      color: #455a72;
+      margin-bottom: 14px;
+    }
+    .line span {
+      background: #edf2f6;
+      border-radius: 6px;
+      padding: 3px 8px;
+    }
+    strong {
+      color: #12604f;
+    }
+    p {
+      white-space: pre-wrap;
+    }
+    .verify {
+      font-size: 0.86rem;
+    }
+    .verify code {
+      font-size: 14px;
+    }
+    .get {
+      display: table;
+      background: #125648;
+      color: white;
+      border-color: #125648;
+      text-decoration: none;
+      margin: 18px 0;
+    }
+    details {
+      margin-top: 24px;
+    }
+    summary {
+      cursor: pointer;
+    }
+    pre {
+      white-space: pre-wrap;
+      padding: 16px;
+      background: #eff4f7;
+      border-radius: 7px;
+    }
+    header select {
+      float: right;
+    }
+    button:hover,
+    select:hover,
+    .get:hover {
+      border-color: #0f7664;
+      box-shadow: 0 0 0 2px #98d2c0;
+    }
+  </style>
+  <main>
+    <header>
+      <select id="language" aria-label="Language" data-ko-aria-label="언어">
+        <option lang="en" value="en">EN</option>
+        <option lang="ko" value="ko">한국어</option></select
+      ><b data-en="pkgpod / Download center">pkgpod / 다운로드 센터</b>
+      <h1><!-- TITLE --></h1>
+      <span data-en="Choose a platform and version, download the file and verify its SHA-256."
+        >플랫폼과 버전을 선택하고 파일을 받은 뒤 SHA-256 값을 비교하세요.</span
+      >
+    </header>
+    <nav aria-label="배포물 선택" data-en-aria-label="Filter releases"></nav>
+    <p role="status" data-en="No matching releases." hidden>조건에 맞는 배포물이 없습니다.</p>
+    <section><!-- ITEMS --></section>
+  </main>
+  <script>
+    /* PUBLIC */
+  </script>
+</html>

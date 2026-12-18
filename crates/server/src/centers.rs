@@ -199,7 +199,7 @@ fn render(page: m::CenterListing, scheme: &str, brand: &m::Branding) -> Html<Str
         }
         cards.push_str("</article>");
     }
-    let (before, after) = include_str!("../../../console/center.html")
+    let (before, after) = include_str!("../../../web/src/public/center.html")
         .split_once("<!-- ITEMS -->")
         .expect("center template");
     Html(format!(
@@ -208,10 +208,7 @@ fn render(page: m::CenterListing, scheme: &str, brand: &m::Branding) -> Html<Str
             .replace("pkgpod /", &format!("{} /", escape(&brand.name)))
             .replace("<!-- TITLE -->", &title),
         cards,
-        after.replace(
-            "/* LANGUAGE */",
-            include_str!("../../../console/language.js")
-        )
+        after.replace("/* PUBLIC */", super::console::PUBLIC)
     ))
 }
 

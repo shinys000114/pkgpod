@@ -59,7 +59,7 @@ def validate(cases):
             if "" in methods:
                 raise ValueError("Rust cases must name their test")
             continue
-        script = ROOT / ("console/smoke.py" if suite == "browser" else f"tests/{suite}.py")
+        script = ROOT / ("web/tests/smoke.py" if suite == "browser" else f"tests/{suite}.py")
         tree = ast.parse(script.read_text(), filename=str(script))
         defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
         # TLS variants can bind an existing test method to a second name.
@@ -82,7 +82,7 @@ def command(suite, methods, args):
     if suite == "candidate":
         return base + ["--server-bin", args.bin, "--client-bin", args.client_bin, "--target", args.target]
     if suite == "browser":
-        return [sys.executable, "-B", "console/smoke.py", "--bin", args.bin, "--signing"]
+        return [sys.executable, "-B", "web/tests/smoke.py", "--bin", args.bin, "--signing"]
     base.extend(["--bin", args.bin])
     if suite == "volumes" and args.physical_volume:
         base.extend(["--physical-volume", args.physical_volume])

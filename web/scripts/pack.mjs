@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
+import { build } from 'vite';
+import vue from '@vitejs/plugin-vue';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 
-// Preserve source coordinates for the keyboard and modal caller tests while
-// the domain editors are ported. These files share a classic-script scope.
-let shell = readFileSync('../console/index.html', 'utf8');
-const moduleHead = readFileSync('dist/index.html', 'utf8').split('<head>')[1].split('</head>')[0];
-shell = shell.replace('</head>', moduleHead + '\n</head>');
-shell = shell.replace(/(src|href)="\/([a-z]+\.(?:css|js))"/g, (_, attr, name) => {
-  const data = readFileSync('../console/' + name);
-  const hash = createHash('sha256').update(data).digest('hex').slice(0, 20);
-  const dir = 'assets/' + hash;
-  mkdirSync('dist/' + dir, { recursive: true });
-  writeFileSync('dist/' + dir + '/' + name, data);
-  return attr + '="/' + dir + '/' + name + '"';
-});
+const shellBase = readFileSync('dist/index.html', 'utf8');
 const licenses = JSON.parse(readFileSync('dist/licenses.json', 'utf8'));
 for (const item of licenses) {
   if (
@@ -29,10 +19,7 @@ const notices = licenses
   .join('\n\n');
 const url = 'assets/notices-' + createHash('sha256').update(notices).digest('hex').slice(0, 20) + '.txt';
 writeFileSync('dist/' + url, notices);
-shell = shell.replace(
-  '</footer>',
-  '</footer><a class="attribution" data-ko="오픈소스 고지" href="/' + url + '">Open source notices</a>',
-);
+const shell = shellBase.replace('name="notices" content=""', 'name="notices" content="/' + url + '"');
 let total = 0;
 for (const file of readdirSync('dist/assets', { recursive: true }).sort()) {
   if (!/\.(js|css|txt)$/.test(file)) continue;
@@ -46,3 +33,21 @@ for (const file of readdirSync('dist/assets', { recursive: true }).sort()) {
 console.log('Console gzip total:', total, 'bytes');
 if (total > 2 * 1024 * 1024) throw Error('Web asset budget exceeded');
 writeFileSync('dist/index.html', shell);
+// Anonymous origins cannot depend on management-origin assets.
+await build({
+  configFile: false,
+  define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+  plugins: [vue()],
+  build: {
+    emptyOutDir: false,
+    target: 'es2022',
+    lib: {
+      entry: 'src/public/main.js',
+      formats: ['iife'],
+      name: 'PublicPage',
+      fileName: () => 'public.js',
+    },
+  },
+});
+if (/<\/script/i.test(readFileSync('dist/public.js', 'utf8')))
+  throw Error('Unsafe inline script terminator');

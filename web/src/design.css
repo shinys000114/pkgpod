@@ -384,10 +384,10 @@ dialog:has(.file-detail) .title {
     min-height: clamp(30px, 3.5vh, 36px);
   }
 }
-package-browser,
-personal-workspace,
-startup-settings,
-instance-branding {
+.package-browser,
+.personal-workspace,
+.startup-settings,
+.instance-branding {
   display: block;
   min-width: 0;
 }

@@ -285,7 +285,7 @@ def check_formats():
     assert len(rows) == len(available) and {r[0] for r in rows} == available
     source = (ROOT / "crates/model/src/source.rs").read_text().split("pub fn registry_proxy(")[1].split("\n}")[0]
     lazy = set(re.findall(r'"([a-z]+)"', source))
-    picker = (ROOT / "console/distribution.js").read_text().split("const registryProxies = [")[1].split("]")[0]
+    picker = (ROOT / "web/src/views/distribution.js").read_text().split("const registryProxies = [")[1].split("]")[0]
     assert lazy == set(re.findall(r"'([a-z]+)'", picker))
     for row in rows:
         assert row[1:3] == ["yes", "yes"] and row[3] in ("yes", "conditional"), row

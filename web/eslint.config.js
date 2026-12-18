@@ -3,6 +3,16 @@ import js from '@eslint/js';
 import ts from 'typescript-eslint';
 import vue from 'eslint-plugin-vue';
 export default [
+  {
+    files: ['src/**/*.js'],
+    languageOptions: {
+      globals: Object.fromEntries(
+        'AbortController AbortSignal Blob CustomEvent DOMException Event HTMLInputElement PublicKeyCredential TextEncoder URL URLSearchParams XMLHttpRequest alert clearTimeout confirm crypto document fetch history localStorage location navigator setTimeout window Node getSelection'
+          .split(' ')
+          .map((name) => [name, 'readonly']),
+      ),
+    },
+  },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...vue.configs['flat/essential'],

@@ -72,7 +72,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: console-${{ needs.plan.outputs.sha }}-${{ github.run_attempt }}
-          path: web/dist/
+          path: |
+            web/dist/
+            web/fixtures/
           if-no-files-found: error
           retention-days: 3
   files:
@@ -96,7 +98,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.web.outputs.artifact }}
           merge-multiple: true
-          path: web/dist
+          path: web
       - name: Cache locked Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -126,8 +128,8 @@ jobs:
           source "$RUNNER_TEMP/browser/bin/activate"
           python3 -m pip install --disable-pip-version-check 'playwright==1.62.0'
           python3 -m playwright install --no-shell chromium
-          python3 -B console/smoke.py --bin target/debug/pkgpod --signing --playwright-browser
-          python3 -B console/appearance.py --bin target/debug/pkgpod --playwright-browser
+          python3 -B web/tests/smoke.py --bin target/debug/pkgpod --signing --playwright-browser
+          python3 -B web/tests/appearance.py --bin target/debug/pkgpod --playwright-browser
       - name: Generate per-build notices
         run: |
           python3 tools/notices.py --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/server-notices"
@@ -362,7 +364,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.web.outputs.artifact }}
           merge-multiple: true
-          path: web/dist
+          path: web
       - name: Cache locked Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

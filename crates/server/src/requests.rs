@@ -102,7 +102,7 @@ pub(super) async fn review(
 pub(super) async fn page(State(app): State<App>) -> ApiResult<Html<String>> {
     let brand = super::branding::current(&app).await?;
     Ok(Html(
-        include_str!("../../../console/receive.html")
+        include_str!("../../../web/src/public/receive.html")
             .replace(
                 "pkgpod ·",
                 &format!("{} ·", super::branding::escape(&brand.name)),
@@ -115,10 +115,7 @@ pub(super) async fn page(State(app): State<App>) -> ApiResult<Html<String>> {
                 "</head>",
                 &format!("{}</head>", super::branding::icon(&brand)),
             )
-            .replace(
-                "/* LANGUAGE */",
-                include_str!("../../../console/language.js"),
-            ),
+            .replace("/* PUBLIC */", super::console::PUBLIC),
     ))
 }
 fn visitor(app: &App, headers: &HeaderMap) -> Database {

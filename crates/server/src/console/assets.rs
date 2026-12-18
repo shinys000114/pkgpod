@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{App, Router, get, header};
+use super::{App, Router, get};
+use axum::http::header;
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},

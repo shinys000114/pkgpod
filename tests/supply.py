@@ -56,12 +56,21 @@ class Supply(unittest.TestCase):
         for data in (self.server, self.cli):
             server = data["variant"] == "server"
             packages = data["packages"]
-            page = (ROOT / "console/index.html").read_text()
-            assets = set(re.findall(r'(?:src|href)="/([^"]+\.(?:js|css))"', page))
-            self.assertIn("app.js", assets)
-            expected_assets = {"console/" + name for name in assets | {"index.html", "receive.html", "center.html"}}
-            self.assertEqual({name for name in data["assets"] if name.startswith("console/")},
+            expected_assets = {"web/pnpm-lock.yaml", "web/src/public/receive.html",
+                               "web/src/public/center.html"}
+            expected_assets.update(path.relative_to(ROOT).as_posix()
+                                   for path in (ROOT / "web/dist").rglob("*") if path.is_file())
+            self.assertEqual({name for name in data["assets"] if name.startswith("web/")},
                              expected_assets if server else set())
+            if server and (ROOT / "web/dist/index.html").is_file():
+                page = (ROOT / "web/dist/index.html").read_text()
+                entries = re.findall(r'(?:src|href)="/(assets/[^"]+\.(?:js|css))"', page)
+                self.assertTrue(any(entry.endswith(".js") for entry in entries))
+                self.assertTrue(any(entry.endswith(".css") for entry in entries))
+                self.assertIn("web/dist/public.js", expected_assets)
+                for entry in entries:
+                    for suffix in ("", ".gz", ".br"):
+                        self.assertIn("web/dist/" + entry + suffix, expected_assets)
             self.assertEqual("server" in packages[data["root"]]["features"], server)
             self.assertEqual(any(p["links"] == "sqlite3" for p in packages.values()), server)
             self.assertEqual(data["review"]["AGPL-3.0-only"]["known_holds"], [])

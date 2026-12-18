@@ -80,9 +80,27 @@ suite has the same package name and version. For RPM, use
 with the isolated RPM fixture container described in that script.
 
 The integration harness starts temporary servers on ephemeral ports and runs
-against both binary variants. For a browser smoke test, install Python
-Playwright and Chromium and run `python3 console/smoke.py --bin target/debug/pkgpod`.
-Set `CHROMIUM` to select a system browser.
+against both binary variants.
+
+### Vue console
+
+Install Python Playwright and Chromium. Set `CHROMIUM` to select a system
+browser. Build the server and its matching UI from the same checkout.
+
+```sh
+cargo xtask web-install
+cargo xtask build
+python3 -B web/tests/smoke.py --bin target/debug/pkgpod
+python3 -B web/tests/appearance.py --bin target/debug/pkgpod
+python3 -B web/tests/usability.py --bin target/debug/pkgpod --screenshots /tmp/pkgpod-review
+```
+
+The smoke test uses the embedded app and a separate local build in
+`web/fixtures` for rare dialog states. Only `web/dist` is packaged.
+The usability check runs axe on English and Korean pages, checks viewport
+widths from 320 to 1366 pixels and optionally saves desktop and mobile captures.
+It uses synthetic file names to test package hints. Use the smoke test's
+`--signing` option to exercise a signed APT publication and a real APT client.
 
 ### Local Files regression checks
 

@@ -16,7 +16,7 @@ import sys
 
 from playwright.sync_api import expect, sync_playwright
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "console"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "web/tests"))
 try:
     from smoke import instance
 finally:

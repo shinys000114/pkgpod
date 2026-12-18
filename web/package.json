@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build && node scripts/pack.mjs",
+    "build": "vue-tsc --noEmit && vite build && node scripts/pack.mjs && vite build --mode fixtures --outDir fixtures",
     "test": "vitest run",
     "check": "eslint src && prettier --check src",
     "format": "prettier --write src"
