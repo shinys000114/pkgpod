@@ -38,6 +38,40 @@ const { locale } = useI18n();
 const t = (en: string, ko: string) => (locale.value === 'ko' ? ko : en);
 const date = (unix?: number) =>
   unix ? new Date(unix * 1000).toLocaleString(locale.value) : t('No activity', '활동 없음');
+const clients = ['Codex', 'Claude Code', 'Claude Desktop', 'Cursor', 'VS Code', 'Gemini CLI', 'Generic'];
+const client = ref('Codex');
+const config = computed(() => {
+  const args = ['--server', location.origin + '/', 'mcp', '--stdio'];
+  const runner = { command: 'pkgpod', args };
+  if (client.value === 'Codex')
+    return (
+      '[mcp_servers.pkgpod]\ncommand = "pkgpod"\nargs = ' +
+      JSON.stringify(args) +
+      '\nenv_vars = ["PKGPOD_TOKEN", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE"]'
+    );
+  return JSON.stringify(
+    client.value === 'Generic'
+      ? runner
+      : client.value === 'VS Code'
+        ? {
+            servers: {
+              pkgpod: { type: 'stdio', ...runner, env: { PKGPOD_TOKEN: '${env:PKGPOD_TOKEN}' } },
+            },
+          }
+        : { mcpServers: { pkgpod: runner } },
+    null,
+    2,
+  );
+});
+const doctor = 'pkgpod --server ' + location.origin + ' mcp doctor';
+async function copyConfig() {
+  try {
+    await navigator.clipboard.writeText(config.value);
+    message.value = t('Copied', '복사했습니다.');
+  } catch {
+    error.value = t('Select and copy the configuration below.', '아래 설정을 선택해서 복사하세요.');
+  }
+}
 const agents = ref<Agent[]>([]),
   plans = ref<Plan[]>([]),
   query = ref(''),
@@ -126,6 +160,25 @@ onMounted(() => run(refresh));
         )
       }}
     </p>
+    <details class="card stack">
+      <summary>{{ t('Connect a client', '클라이언트 연결') }}</summary>
+      <p>
+        {{
+          t(
+            'Install pkgpod CLI and set PKGPOD_TOKEN in the client environment. Pass through any required proxy and certificate settings.',
+            'pkgpod CLI를 설치하고 클라이언트 환경에 PKGPOD_TOKEN을 설정하세요. 필요한 프록시와 인증서 설정도 전달하세요.',
+          )
+        }}
+      </p>
+      <div class="row wrap">
+        <select v-model="client" aria-label="MCP client">
+          <option v-for="name in clients" :key="name">{{ name }}</option></select
+        ><button @click="copyConfig">{{ t('Copy configuration', '설정 복사') }}</button>
+      </div>
+      <pre>{{ config }}</pre>
+      <p>{{ t('Test in the same environment', '같은 환경에서 연결 검사') }}</p>
+      <code>{{ doctor }}</code>
+    </details>
     <label class="row"
       ><Search :size="16" /><input
         v-model="query"
@@ -145,8 +198,8 @@ onMounted(() => run(refresh));
     </div>
     <article v-for="a in shown" :key="a.id" class="card stack">
       <div class="row wrap">
-        <strong>{{ a.policy.name }}</strong
-        ><span>{{ a.owner }} {{ a.policy.team ? '· ' + a.policy.team : '' }}</span
+        <strong>{{ a.policy.name }}</strong><span
+          >{{ a.owner }} {{ a.policy.team ? '· ' + a.policy.team : '' }}</span
         ><button :disabled="busy" @click="history(a.id)">{{ t('Recent activity', '최근 활동') }}</button
         ><button class="danger" :disabled="busy" @click="retire(a)">{{ t('Revoke', '폐기') }}</button>
       </div>
@@ -183,8 +236,7 @@ onMounted(() => run(refresh));
     </p>
     <article v-for="plan in plans" :key="plan.plan_id" class="card stack">
       <div class="row wrap">
-        <strong>{{ plan.preview.input.target }}</strong
-        ><code>{{ plan.preview.input.action }}</code>
+        <strong>{{ plan.preview.input.target }}</strong><code>{{ plan.preview.input.action }}</code>
       </div>
       <p>{{ plan.preview.summary }}</p>
       <small>{{ plan.requester }} · {{ t('Expires', '만료') }} {{ date(plan.expires_at) }}</small>
@@ -194,8 +246,8 @@ onMounted(() => run(refresh));
         <code>{{ plan.plan_id }}</code>
       </details>
       <div class="row wrap">
-        <button :disabled="busy" @click="decide(plan, 'reject')">{{ t('Reject', '거절') }}</button
-        ><button :disabled="busy" @click="decide(plan, 'apply')">
+        <button :disabled="busy" @click="decide(plan, 'reject')">
+          {{ t('Reject', '거절') }}</button><button :disabled="busy" @click="decide(plan, 'apply')">
           {{ t('Approve and apply', '승인 후 적용') }}
         </button>
       </div>

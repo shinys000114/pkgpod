@@ -6,6 +6,11 @@ use crate::display::localized;
 pub(super) enum Action {
     /// Print all compiled tool schemas and their delegation requirements offline.
     Catalog,
+    /// Print a client configuration. No secret is stored or printed.
+    Configure {
+        #[arg(value_parser=["codex","claude","claude-desktop","cursor","vscode","gemini","generic"])]
+        client: String,
+    },
     /// Test authentication and tool discovery without executing a tool.
     Doctor,
     /// Show the current endpoint and negotiated transport.
@@ -27,6 +32,34 @@ impl Session<'_> {
     ) -> Result<()> {
         if matches!(action, Action::Catalog) {
             return crate::display::print_json(&catalog::catalog());
+        }
+        if let Action::Configure { client } = action {
+            let url = self
+                .api
+                .root
+                .join("../../")
+                .expect("API prefix")
+                .to_string();
+            let args = ["--server", &url, "mcp", "--stdio"];
+            let descriptor = json!({"command":"pkgpod","args":args});
+            let config = match client.as_str() {
+                "codex" if !json => {
+                    println!(
+                        "[mcp_servers.pkgpod]\ncommand = \"pkgpod\"\nargs = {}\nenv_vars = [\"PKGPOD_TOKEN\", \"HTTPS_PROXY\", \"NO_PROXY\", \"SSL_CERT_FILE\"]",
+                        json!(args)
+                    );
+                    return Ok(());
+                }
+                "codex" => {
+                    json!({"mcp_servers":{"pkgpod":{"command":"pkgpod","args":args,"env_vars":["PKGPOD_TOKEN","HTTPS_PROXY","NO_PROXY","SSL_CERT_FILE"]}}})
+                }
+                "vscode" => {
+                    json!({"servers":{"pkgpod":{"type":"stdio","command":"pkgpod","args":args,"env":{"PKGPOD_TOKEN":"${env:PKGPOD_TOKEN}"}}}})
+                }
+                "generic" => descriptor,
+                _ => json!({"mcpServers":{"pkgpod":descriptor}}),
+            };
+            return crate::display::print_json(&config);
         }
         let mut tools = Vec::new();
         let mut metadata = Value::Null;
