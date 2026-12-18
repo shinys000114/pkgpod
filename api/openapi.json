@@ -1313,6 +1313,24 @@
         }
       }
     },
+    "/api/v1/repos/{name}/context": {
+      "get": {
+        "operationId": "getRepositoryContext", "security": [{"session": []}, {"bearer": []}, {"repositoryToken": []}],
+        "summary": "Read the selected repository and the caller's current permissions together",
+        "description": "Returns one consistent catalog snapshot. Delegated tokens cannot use this operation.",
+        "parameters": [{"$ref": "#/components/parameters/Repository"}],
+        "responses": {
+          "200": {
+            "description": "Repository navigation context",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RepositoryContext"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
     "/api/v1/repos/{name}/access": {
       "get": {
         "operationId": "getAccess", "security": [{"session": []}, {"bearer": []}, {"repositoryToken": []}],
@@ -2390,6 +2408,19 @@
       "PublishedQuery": {"type": "object", "additionalProperties": false, "required": ["name", "directory", "after", "generation"], "properties": {"name": {"type": "string"}, "directory": {"type": "string"}, "after": {"type": "string"}, "generation": {"anyOf": [{"type": "string"}, {"type": "null"}]}}},
       "PublishedItem": {"type": "object", "additionalProperties": false, "required": ["path", "sha256", "size"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^([a-f0-9]{64})?$"}, "size": {"type": "integer", "format": "uint64", "minimum": 0}}},
       "PublishedPage": {"type": "object", "additionalProperties": false, "required": ["directory", "generation", "items", "more"], "properties": {"directory": {"type": "string"}, "generation": {"type": "string"}, "items": {"type": "array", "items": {"$ref": "#/components/schemas/PublishedItem"}}, "more": {"type": "boolean"}}},
+      "RepositoryContext": {
+        "type": "object", "additionalProperties": false,
+        "description": "Directory-only readers receive personal path grants with null profile, access and settings. Repository readers receive a profile and effective access with null paths. Groups and managed sources have null settings.",
+        "required": ["session", "repo", "profile", "access", "settings", "paths"],
+        "properties": {
+          "session": {"$ref": "#/components/schemas/Session"},
+          "repo": {"$ref": "#/components/schemas/Repo"},
+          "profile": {"anyOf": [{"$ref": "#/components/schemas/RepositoryProfile"}, {"type": "null"}]},
+          "access": {"anyOf": [{"$ref": "#/components/schemas/Access"}, {"type": "null"}]},
+          "settings": {"anyOf": [{"$ref": "#/components/schemas/Settings"}, {"type": "null"}]},
+          "paths": {"anyOf": [{"type": "array", "items": {"$ref": "#/components/schemas/PathGrant"}}, {"type": "null"}]}
+        }
+      },
       "Repo": {
         "type": "object",
         "additionalProperties": false,

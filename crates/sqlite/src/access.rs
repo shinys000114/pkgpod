@@ -208,6 +208,25 @@ pub(super) fn token_owner(db: &Connection, actor: &Actor) -> Result<String> {
     Ok(name)
 }
 
+/// Only unscoped sessions can use the batch role lookup. A scoped token
+/// always goes through the caller-specific ceiling and directory checks.
+pub(super) enum ProfileScope {
+    All,
+    Member(String),
+    Scoped,
+}
+
+pub(super) fn profile_scope(db: &Connection, actor: &Actor) -> Result<ProfileScope> {
+    let p = principal(db, actor)?;
+    Ok(if p.repo.is_some() || p.role.is_some() {
+        ProfileScope::Scoped
+    } else if p.owner_admin {
+        ProfileScope::All
+    } else {
+        ProfileScope::Member(p.name)
+    })
+}
+
 pub(super) fn visible(db: &Connection, actor: &Actor) -> Result<Vec<Repo>> {
     if let Actor::Delegated(digest) = actor {
         let c = crate::delegation::load(db, digest)?;

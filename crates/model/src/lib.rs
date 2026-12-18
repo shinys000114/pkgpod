@@ -154,6 +154,15 @@ record!(Repo {
     head: u64,
     group: bool
 });
+// Directory-only access never implies a repository-wide permission.
+record!(RepositoryContext {
+    session: Session,
+    repo: Repo,
+    profile: Option<RepositoryProfile>,
+    access: Option<Access>,
+    settings: Option<Settings>,
+    paths: Option<Vec<PathGrant>>
+});
 record!(Create { name: String });
 record!(Entry {
     path: String,
@@ -316,6 +325,8 @@ pub trait Repository: Send + Sync + 'static {
     fn readable_profiles(&self) -> Result<Vec<RepositoryProfile>>;
     fn profiles(&self) -> Result<Vec<RepositoryProfile>>;
     fn save_profile(&self, input: &ProfileInput) -> Result<RepositoryProfile>;
+    /// Current session and selected repository, evaluated together.
+    fn repository_context(&self, name: &str) -> Result<RepositoryContext>;
     fn repos(&self) -> Result<Vec<Repo>>;
     fn publish(&self, name: &str, op: &Publish) -> Result<Version>;
     fn restore(&self, name: &str, op: &Restore) -> Result<Version>;

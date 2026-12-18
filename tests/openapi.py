@@ -120,7 +120,7 @@ REPOSITORY_TOKEN_OPS = set("""getInstallGuide listRepositoryProfiles searchFiles
 getUploadLimits getDownloadList previewFile downloadTar previewSelection selectChanges
 downloadFile publishFiles beginUpload appendUpload finishUpload stageBlob previewBranchMerge
 mergeBranch publishBranch rollback getOperation previewRollback saveRollback getPlan getReview
-getGithubTarget reportGithubTarget applyPlan getAccess currentUser currentRequestContext logout listVersions foldDates previewFoldDates""".split())
+getGithubTarget reportGithubTarget applyPlan getAccess getRepositoryContext currentUser currentRequestContext logout listVersions foldDates previewFoldDates""".split())
 
 
 def method_name(op):
@@ -332,7 +332,7 @@ class Client:
             if parameter["in"] == "path":
                 path = path.replace("{" + key + "}", str(value))
             elif parameter["in"] == "query":
-                query[key] = value
+                query[key] = str(value).lower() if isinstance(value, bool) else value
             else:
                 headers[key] = value
         assert not arguments, (op, arguments)
@@ -745,6 +745,8 @@ def check_group(call):
     original = {**source, "config": dict(source["config"]),
                 "preferred": [{"package": "choice", "repo": "right"}]}
     first = call("publishGroup", original)
+    context = call("getRepositoryContext", **target)
+    assert context["repo"]["group"] and context["settings"] is None
     group, = [r for r in call("peopleOverview")["repositories"] if r["repo"] == target["name"]]
     assert group["group_upload"] == "read_only" and not group["write_target"]
     assert first["distribution"]["config"]["version"] == 1
@@ -878,6 +880,8 @@ def check_sources(call, upstream):
     assert call("listSources") == []
     upstream.artifact = b"mirror-v1"
     first = call("createSource", mirror)
+    context = call("getRepositoryContext", name=name)
+    assert context["profile"]["mode"] == "mirror" and context["settings"] is None
     assert first["version"] == 1 and upstream.downloads == 1
     assert first["input"] == mirror and first["files"] == 1
     assert first["bytes"] == len(upstream.artifact)
@@ -928,6 +932,7 @@ def exercise(port, routes, admin, upstream):
     call = Client(port, routes, visited)
     assert call("openapi") == SPEC
     call("health")
+    call("getRepositoryContext", name="missing", expected=401)
     call("currentUser", expected=401)
     call("getDiagnostics", expected=401)
     placement = {"from": 0, "to": 1, "mode": "move"}
@@ -993,6 +998,11 @@ def exercise(port, routes, admin, upstream):
     call("saveRepositoryProfile", preference, expected=409)
     call("saveRepositoryProfile", dict(preference, expected_revision=None), expected=409)
     rights = call("getAccess", **repo)
+    call("getRepositoryContext", name="missing", expected=404)
+    assert call("getRepositoryContext", **repo) == dict(
+        session=call("currentUser"), repo=call("listRepositories")[0],
+        profile=call("listRepositoryProfiles")[0], access=rights,
+        settings=call("getSettings", **repo), paths=None)
     assert rights["manage"] and rights["unprotect"] and not rights["permanent_delete"]
     extra = [{"subject": "team", "role": "unprotect", **team},
              {"subject": "user", "role": "permanent_delete", "name": reviewer["name"]}]
@@ -1012,7 +1022,22 @@ def exercise(port, routes, admin, upstream):
     rules = dict(revision=0, grants=[dict(subject="team", role="reader", prefix="docs", **team)])
     assert call("setPathGrants", rules, **repo) == dict(rules,revision=1)
     call("setPathGrants", rules, **repo,expected=409)
+    # The same session must immediately lose repository-wide metadata.
+    member = Client(port, routes, visited)
+    member("login", reviewer)
+    membership = member("getRepositoryContext", **repo)
+    assert membership["access"]["approve"] and membership["settings"] == member("getSettings", **repo)
+    assert member("listRepositoryProfiles", readable=True) == [membership["profile"]]
+    call("setGrants", {"grants": []}, **repo)
+    assert member("listRepositoryProfiles", readable=True) == []
+    assert member("getRepositoryContext", **repo) == dict(
+        session=member("currentUser"), repo=member("listRepositories")[0],
+        profile=None, access=None, settings=None,
+        paths=[dict(subject="user", role="reader", prefix="docs", name=reviewer["name"])])
     call("setPathGrants", dict(revision=1,grants=[]), **repo)
+    member("getRepositoryContext", expected=403, **repo)
+    member("logout")
+    call("setGrants", {"grants": grants}, **repo)
     source = dict(user="reviewer", provider="example", subject="staff-1", action="sync",
                   groups=["review"], rules=[dict(group="review", team="reviewers")])
     preview = call("previewDirectory", source)
@@ -1034,11 +1059,14 @@ def exercise(port, routes, admin, upstream):
     assert rights["grants"][0]["rights"]["approve"]
     policy = dict(name="metadata", repos=[repo["name"]], audience="api", actions=["artifact.read","artifact.download"], ttl_seconds=600)
     decisions = call("previewDelegation", policy)
-    call("issueDelegation", policy)
+    delegated = Client(port, routes, visited)
+    delegated.scheme = "bearer"
+    delegated.session["Authorization"] = "Bearer " + call("issueDelegation", policy)["token"]
     delegation, = call("listDelegations")
     token_id = delegation["id"]
     assert call("delegationPermissions", id=token_id) == decisions
     assert call("delegationHistory", id=token_id)[0]["event"] == "issued"
+    delegated("getRepositoryContext", expected=403, **repo)
     reduced = call("restrictDelegation", dict(actions=["artifact.download"], tools=[], repos=[]), id=token_id)
     assert sum(d["allowed"] for d in reduced) == 1
     call("rotateDelegation", {"grace_seconds": 0}, id=token_id)
@@ -1049,6 +1077,10 @@ def exercise(port, routes, admin, upstream):
     reader.scheme = "repositoryToken"
     reader.session["Authorization"] = "Bearer " + issued["token"]
     assert reader("listRepositories") == [{**repo, "head": 0, "group": False}]
+    limited = reader("getRepositoryContext", **repo)
+    assert not limited["session"]["admin"] and limited["access"] == reader("getAccess", **repo)
+    assert limited["settings"] == reader("getSettings", **repo)
+    assert reader("listRepositoryProfiles", readable=True) == [limited["profile"]]
     assert reader("listFiles", **repo)["files"] == []
     config = dict(kind="ci", owner_type="team", owner=team["name"], repo=repo["name"],
                   role="reader", expires_at=4102444800, enabled=True, revision=0)

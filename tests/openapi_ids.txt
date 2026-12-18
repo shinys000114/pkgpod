@@ -68,6 +68,7 @@ getOperation get_operation get /api/v1/repos/{name}/jobs/{id}
 getOperationPlan get_operation_plan get /api/v1/operations/plans/{id}
 getPlan get_plan get /api/v1/plans/{id}
 getProject get_project get /api/v1/projects/{id}
+getRepositoryContext get_repository_context get /api/v1/repos/{name}/context
 getReview get_review get /api/v1/plans/{id}/review
 getSettings get_settings get /api/v1/repos/{name}/settings
 getSource get_source get /api/v1/sources/{name}

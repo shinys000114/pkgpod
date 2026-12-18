@@ -2,7 +2,8 @@
 
 use pkgpod_model::{
     Change, Entry, Error, FileMatch, Plan, PlanInput, Preview, ProfileInput, Publish, Repo,
-    Repository, RepositoryProfile, Result, Revision, Rollback, SearchMode, Snapshot, Version,
+    Repository, RepositoryContext, RepositoryProfile, Result, Revision, Rollback, SearchMode,
+    Snapshot, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
@@ -138,8 +139,7 @@ impl Database {
     }
 }
 
-pub(super) fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<RepositoryProfile>> {
-    rows(db, "SELECT r.name,
+const PROFILE_SELECT: &str = "SELECT r.name,
       coalesce(json_extract(s.declaration,'$.config.format'),p.format,json_extract(d.config,'$.format'),'files'),
       CASE WHEN r.is_group THEN 'group' WHEN f.repo IS NOT NULL THEN 'fork' ELSE coalesce(s.mode,'hosted') END,
       coalesce(p.browse,0),coalesce(p.revision,0),json_extract(d.config,'$.format'),
@@ -149,15 +149,78 @@ pub(super) fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<Reposi
       LEFT JOIN sources s ON s.repo=r.id
       LEFT JOIN fork_origins f ON f.repo=r.id
       LEFT JOIN releases d ON d.repo=r.id AND d.active=1
-      WHERE (?1 IS NULL OR r.name=?1)
-      AND NOT EXISTS (SELECT 1 FROM trash WHERE repo=r.id AND restored_at IS NULL)
-      ORDER BY r.name", [name], |r| Ok(RepositoryProfile{
-        name:r.get(0)?,format:r.get(1)?,mode:r.get(2)?,browse:r.get(3)?,revision:r.get(4)?,
-        published:r.get(5)?,version:r.get(6)?,
-      }))
+      WHERE NOT EXISTS (SELECT 1 FROM trash WHERE repo=r.id AND restored_at IS NULL)";
+
+fn profile(r: &Row<'_>) -> rusqlite::Result<RepositoryProfile> {
+    Ok(RepositoryProfile {
+        name: r.get(0)?,
+        format: r.get(1)?,
+        mode: r.get(2)?,
+        browse: r.get(3)?,
+        revision: r.get(4)?,
+        published: r.get(5)?,
+        version: r.get(6)?,
+    })
+}
+
+pub(super) fn profiles(db: &Connection, name: Option<&str>) -> Result<Vec<RepositoryProfile>> {
+    // A nullable parameter in an OR predicate prevents an indexed name lookup.
+    match name {
+        Some(name) => rows(
+            db,
+            &format!("{PROFILE_SELECT} AND r.name=?1"),
+            [name],
+            profile,
+        ),
+        None => rows(
+            db,
+            &format!("{PROFILE_SELECT} ORDER BY r.name"),
+            [],
+            profile,
+        ),
+    }
 }
 
 impl Repository for Database {
+    fn repository_context(&self, name: &str) -> Result<RepositoryContext> {
+        self.read(|db| {
+            if matches!(self.actor, pkgpod_model::Actor::Delegated(_)) {
+                return Err(Error::Forbidden);
+            }
+            let session = access::session(db, &self.actor)?;
+            let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+            let repo = Repo {
+                name: name.into(),
+                head: head.number,
+                group: crate::groups::is_group(db, head.id)?,
+            };
+            if !scope.full.read {
+                return Ok(RepositoryContext {
+                    paths: Some(scope.personal_grants(&session.name)),
+                    session,
+                    repo,
+                    access: None,
+                    profile: None,
+                    settings: None,
+                });
+            }
+            let profile = profiles(db, Some(name))?.pop().ok_or(Error::NotFound)?;
+            let settings = if repo.group || crate::sources::is_source(db, head.id)? {
+                None
+            } else {
+                Some(crate::standards::settings(db, head.id)?)
+            };
+            Ok(RepositoryContext {
+                session,
+                repo,
+                profile: Some(profile),
+                access: Some(scope.full),
+                settings,
+                paths: None,
+            })
+        })
+    }
+
     fn published_page(
         &self,
         query: &pkgpod_model::PublishedQuery,
@@ -169,6 +232,24 @@ impl Repository for Database {
     }
     fn readable_profiles(&self) -> Result<Vec<RepositoryProfile>> {
         self.read(|db| {
+            match access::profile_scope(db, &self.actor)? {
+                access::ProfileScope::All => return profiles(db, None),
+                // Every effective repository role confers read (access::add_role).
+                // Group access requires admin and file_roles only cover paths.
+                access::ProfileScope::Member(name) => {
+                    return rows(
+                        db,
+                        &format!(
+                            "{PROFILE_SELECT} AND NOT r.is_group
+                        AND r.id IN (SELECT repo FROM effective_roles WHERE name=?1)
+                        ORDER BY r.name"
+                        ),
+                        [name],
+                        profile,
+                    );
+                }
+                access::ProfileScope::Scoped => {}
+            }
             let mut out = Vec::new();
             for repo in access::visible(db, &self.actor)? {
                 let head = Head::lookup(db, &repo.name)?;

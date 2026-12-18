@@ -59,6 +59,14 @@ pub(super) async fn set_members(
         .await
         .map(Json)
 }
+pub(super) async fn repository_context(
+    s: Service,
+    Path(name): Path<String>,
+) -> ApiResult<Json<m::RepositoryContext>> {
+    s.query(move |db| db.repository_context(&name))
+        .await
+        .map(Json)
+}
 pub(super) async fn access(s: Service, Path(name): Path<String>) -> ApiResult<Json<m::Access>> {
     s.query(move |db| db.access(&name)).await.map(Json)
 }

@@ -47,27 +47,31 @@ pub(super) fn visible_rules(db: &Connection, actor: &Actor, name: &str) -> Resul
     }
     let (_, scope) = crate::paths::scope(db, actor, name)?;
     let user = access::identify(db, actor)?;
-    let grants = scope
-        .dirs
-        .into_iter()
-        .map(|(prefix, write, delete)| PathGrant {
-            subject: "user".into(),
-            name: user.clone(),
-            prefix: prefix.trim_end_matches('/').to_owned(),
-            role: if delete {
-                "maintainer"
-            } else if write {
-                "publisher"
-            } else {
-                "reader"
-            }
-            .into(),
-        })
-        .collect();
     Ok(PathRules {
         revision: 0,
-        grants,
+        grants: scope.personal_grants(&user),
     })
+}
+
+impl Scope {
+    pub(super) fn personal_grants(self, user: &str) -> Vec<PathGrant> {
+        self.dirs
+            .into_iter()
+            .map(|(prefix, write, delete)| PathGrant {
+                subject: "user".into(),
+                name: user.to_owned(),
+                prefix: prefix.trim_end_matches('/').to_owned(),
+                role: if delete {
+                    "maintainer"
+                } else if write {
+                    "publisher"
+                } else {
+                    "reader"
+                }
+                .into(),
+            })
+            .collect()
+    }
 }
 
 fn validate(db: &Connection, grant: &PathGrant) -> Result<()> {

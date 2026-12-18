@@ -30,6 +30,7 @@ fn accounts() -> Router<App> {
         .route("/users/{name}", put(people::set_enabled))
         .route("/teams", get(people::teams).post(people::create_team))
         .route("/teams/{name}", put(people::set_members))
+        .route("/repos/{name}/context", get(people::repository_context))
         .route("/repos/{name}/access", get(people::access))
         .route(
             "/repos/{name}/paths",
