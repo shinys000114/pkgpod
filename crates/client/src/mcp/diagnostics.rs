@@ -13,6 +13,8 @@ pub(super) enum Action {
     },
     /// Test authentication and tool discovery without executing a tool.
     Doctor,
+    /// Check OAuth resource discovery without sending a credential.
+    Remote,
     /// Show the current endpoint and negotiated transport.
     Status,
     /// Print the effective tool schemas.
@@ -60,6 +62,78 @@ impl Session<'_> {
                 _ => json!({"mcpServers":{"pkgpod":descriptor}}),
             };
             return crate::display::print_json(&config);
+        }
+        if matches!(action, Action::Remote) {
+            let resource = self.api.root.join("/mcp").expect("resource");
+            let discovery = resource
+                .join("/.well-known/oauth-protected-resource/mcp")
+                .expect("discovery");
+            let mut response = pkgpod_http::builder(resource.scheme() == "https")
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?
+                .get(discovery)
+                .send()
+                .await?;
+            if response.status() == 404 {
+                return Err(Error::input(localized(
+                    "Remote OAuth discovery is unavailable. Check the server MCP configuration or use mcp --stdio.",
+                    "원격 OAuth 검색을 사용할 수 없습니다. 서버 MCP 설정을 확인하거나 mcp --stdio를 사용하세요.",
+                )));
+            }
+            if !response.status().is_success() {
+                return Err(Error::protocol(format!(
+                    "OAuth discovery HTTP {}",
+                    response.status()
+                )));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if body.len() + chunk.len() > 65536 {
+                    return Err(Error::protocol("OAuth metadata exceeds 64 KiB"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let data: Value = serde_json::from_slice(&body)
+                .map_err(|_| Error::protocol("Invalid OAuth resource metadata"))?;
+            let supports = |field: &str, item: &str| {
+                data[field]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|s| s == item))
+            };
+            if data["resource"] != resource.as_str()
+                || !supports("scopes_supported", "mcp:read")
+                || !supports("bearer_methods_supported", "header")
+                || !data["authorization_servers"]
+                    .as_array()
+                    .is_some_and(|list| {
+                        !list.is_empty()
+                            && list.iter().all(|v| {
+                                v.as_str()
+                                    .and_then(|s| reqwest::Url::parse(s).ok())
+                                    .is_some_and(|u| {
+                                        u.host().is_some()
+                                            && u.username().is_empty()
+                                            && u.password().is_none()
+                                            && u.fragment().is_none()
+                                            && u.query().is_none()
+                                            && (u.scheme() == "https"
+                                                || resource.scheme() == "http"
+                                                    && u.scheme() == "http"
+                                                    && matches!(
+                                                        u.host_str(),
+                                                        Some("127.0.0.1" | "[::1]")
+                                                    ))
+                                    })
+                            })
+                    })
+            {
+                return Err(Error::protocol(
+                    "Check OAuth resource URL, issuer, header and mcp:read scope",
+                ));
+            }
+            return crate::display::print_json(
+                &json!({"resource":resource.as_str(),"authorization_servers":data["authorization_servers"],"scopes":data["scopes_supported"],"discovery":true,"authenticated":false}),
+            );
         }
         let mut tools = Vec::new();
         let mut metadata = Value::Null;

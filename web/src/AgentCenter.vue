@@ -72,6 +72,41 @@ async function copyConfig() {
     error.value = t('Select and copy the configuration below.', '아래 설정을 선택해서 복사하세요.');
   }
 }
+const remote = ref('');
+async function discover() {
+  remote.value = '';
+  try {
+    const response = await fetch('/.well-known/oauth-protected-resource/mcp', {
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (
+      data.resource !== location.origin + '/mcp' ||
+      !data.scopes_supported?.includes('mcp:read') ||
+      !data.authorization_servers?.length ||
+      !data.bearer_methods_supported?.includes('header')
+    )
+      throw new Error();
+    remote.value =
+      t(
+        'Discovery only. Sign in through your MCP client.',
+        '검색 성공. MCP 클라이언트에서 로그인하세요.',
+      ) +
+      ' ' +
+      data.resource +
+      ' · ' +
+      data.authorization_servers.join(', ');
+  } catch {
+    remote.value = t(
+      'Check the management origin and OAuth configuration, or use stdio.',
+      '관리 주소와 OAuth 설정을 확인하거나 stdio를 사용하세요.',
+    );
+  }
+}
 const agents = ref<Agent[]>([]),
   plans = ref<Plan[]>([]),
   query = ref(''),
@@ -175,6 +210,8 @@ onMounted(() => run(refresh));
           <option v-for="name in clients" :key="name">{{ name }}</option></select
         ><button @click="copyConfig">{{ t('Copy configuration', '설정 복사') }}</button>
       </div>
+      <button @click="discover">{{ t('Check remote OAuth discovery', '원격 OAuth 검색 검사') }}</button>
+      <p role="status">{{ remote }}</p>
       <pre>{{ config }}</pre>
       <p>{{ t('Test in the same environment', '같은 환경에서 연결 검사') }}</p>
       <code>{{ doctor }}</code>
