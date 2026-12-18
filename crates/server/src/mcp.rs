@@ -309,6 +309,7 @@ async fn local_rpc(
             Err(e) => return super::error::internal(e).into_response(),
         }
     }
+    let discover = input["method"] == "tools/list";
     let tools = Mcp::delegated(&policy);
     match tools
         .dispatch_http(
@@ -320,6 +321,10 @@ async fn local_rpc(
         )
         .await
     {
+        Some(mut reply) if discover && reply["result"].is_object() => {
+            reply["result"]["_meta"] = json!({"pkgpod/repositories":policy.repos,"pkgpod/prefixes":policy.prefixes,"pkgpod/packages":policy.packages,"pkgpod/callsPerMinute":policy.requests_per_minute,"pkgpod/idleSeconds":policy.idle_seconds});
+            Json(reply).into_response()
+        }
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

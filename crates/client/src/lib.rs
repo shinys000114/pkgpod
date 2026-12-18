@@ -168,7 +168,7 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
         Command::Releases(action) => releases::run(&api, action, json).await,
         Command::Audit(command) => audit::run(&api, command, json).await,
         Command::Gate(gate) => gates::run(&api, gate).await,
-        Command::Mcp(scope) => mcp::run(&api, scope).await,
+        Command::Mcp(scope) => mcp::run(&api, scope, json).await,
         Command::Project(action) => projects::run(&api, action, json).await,
         Command::Template(action) => standards::templates(&api, action, json).await,
         Command::Repo(Repo::Standards(action)) => standards::repository(&api, action, json).await,

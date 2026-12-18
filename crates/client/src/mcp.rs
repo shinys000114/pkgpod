@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod admin;
+mod diagnostics;
 pub(crate) use admin::operation;
 
 pub const PROTOCOL: &str = "2025-11-25";
@@ -18,8 +19,11 @@ const PAGE: usize = 20;
 #[derive(Clone, Default, Debug, Args, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mcp {
+    #[command(subcommand)]
+    #[serde(skip)]
+    action: Option<diagnostics::Action>,
     /// Read newline-delimited JSON-RPC from stdin. Use --server and PKGPOD_TOKEN.
-    #[arg(long, required = true)]
+    #[arg(long)]
     #[serde(skip)]
     stdio: bool,
     #[arg(skip)]
@@ -150,7 +154,7 @@ impl Mcp {
     }
 }
 
-pub(crate) async fn run(api: &Api, scope: Mcp) -> Result<()> {
+pub(crate) async fn run(api: &Api, scope: Mcp, json: bool) -> Result<()> {
     validate(&scope)?;
     let delegated =
         std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
@@ -159,6 +163,15 @@ pub(crate) async fn run(api: &Api, scope: Mcp) -> Result<()> {
         scope,
         phase: Phase::New,
     };
+    match (session.scope.stdio, session.scope.action.take()) {
+        (false, Some(action)) => return session.diagnose(action, delegated, json).await,
+        (true, None) => (),
+        _ => {
+            return Err(Error::input(
+                "Choose --stdio or a diagnostic subcommand. Try pkgpod mcp doctor.",
+            ));
+        }
+    }
     let mut output = tokio::io::stdout();
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let reader = tokio::spawn(async move {
