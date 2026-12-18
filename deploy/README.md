@@ -1,7 +1,9 @@
 # Running an authenticated instance
 
 Use a dedicated unprivileged service account and an empty private state
-directory. Install the server build as /usr/local/bin/pkgpod. Adapt
+directory. The DEB and RPM server packages install `/usr/bin/pkgpod`. For
+manual installations, set both `ExecStartPre` and `ExecStart` to the actual
+binary path, for example `/usr/local/bin/pkgpod`. Adapt
 [pkgpod.toml](pkgpod.toml) and [pkgpod.service](pkgpod.service). Add each
 external mount to RequiresMountsFor and grant its object or cache directory
 with ReadWritePaths. Keep the configuration and signing material private.
@@ -32,6 +34,20 @@ SIGTERM drains active requests. Set TimeoutStopSec above shutdown_seconds.
 On a volume mismatch stop writers, check the mount and its identity, and
 run `pkgpod check` with all extra volumes before returning traffic.
 Do not recreate missing object directories on the underlying filesystem.
+
+## Server package upgrades
+
+Install and enable `pkgpod.service` yourself after provisioning. Upgrading
+the server package requests a systemd restart only when that unit is running
+the packaged binary. Expect a brief interruption. A fresh installation,
+a stopped service and the CLI package leave services alone. Debian upgrades
+respect `policy-rc.d`. No unit files or settings are overwritten.
+
+After upgrading, check `systemctl status pkgpod.service` and the health
+endpoint. A restart failure prints a warning without blocking the package
+transaction. Check `journalctl -u pkgpod.service`, fix the cause and run
+`systemctl restart pkgpod.service`. Restart other units, external workers
+and manually managed processes separately.
 
 ## Optional rsync mirrors
 

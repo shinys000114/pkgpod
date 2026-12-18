@@ -40,6 +40,41 @@ kind=$1
 arch=$2
 shift 2
 if [ -f /packages/build.asc ]; then rpmkeys --import /packages/build.asc; fi
+# Exercise the installed hooks against a real pkgpod process in this
+# disposable container. Record systemd requests without needing a booted VM.
+check_restart() (
+    mkdir -p /run/systemd/system
+    cat >/bin/systemctl <<'STUB'
+#!/bin/sh
+case "$*" in
+    "show --property=MainPID --value pkgpod.service") echo "$TEST_PID" ;;
+    "try-restart pkgpod.service") echo restart >> /tmp/requests; exit "${TEST_FAIL:-0}" ;;
+    *) exit 1 ;;
+esac
+STUB
+    chmod 755 /bin/systemctl
+    if [ "$kind" = deb ]; then
+        dpkg-query --control-show pkgpod postinst >/tmp/hook
+        echo '#!/bin/sh' >/usr/sbin/policy-rc.d
+        echo 'exit "${TEST_POLICY:-0}"' >>/usr/sbin/policy-rc.d
+        chmod 755 /usr/sbin/policy-rc.d
+        TEST_PID=$pid sh /tmp/hook configure
+        set -- configure 0.1
+        TEST_PID=$pid TEST_POLICY=101 sh /tmp/hook "$@"
+    else
+        rpm -q --qf '%{POSTIN}' pkgpod >/tmp/hook
+        TEST_PID=$pid sh /tmp/hook 1
+        set -- 2
+    fi
+    TEST_PID=0 sh /tmp/hook "$@"
+    TEST_PID=$$ sh /tmp/hook "$@"
+    test ! -e /tmp/requests
+    TEST_PID=$pid sh /tmp/hook "$@"
+    test "$(cat /tmp/requests)" = restart
+    TEST_PID=$pid TEST_FAIL=1 sh /tmp/hook "$@" 2>/tmp/warning
+    grep -q 'restart failed' /tmp/warning
+)
+
 for variant in server cli; do
     name=pkgpod
     if [ "$variant" = cli ]; then name=pkgpod-cli; fi
@@ -69,9 +104,15 @@ for variant in server cli; do
         server=$(head -1 /tmp/address)
         pkgpod --server "$server" repo create package-test
         pkgpod --server "$server" repo list | grep package-test
+        check_restart
         kill -INT "$pid"
         wait "$pid"
     else
+        if [ "$kind" = deb ]; then
+            test ! -e /var/lib/dpkg/info/pkgpod-cli.postinst
+        else
+            test -z "$(rpm -q --scripts pkgpod-cli)"
+        fi
         if pkgpod serve --help >/dev/null 2>&1; then exit 1; fi
     fi
     if [ "$kind" = deb ]; then dpkg -r "$name"; else rpm -e "$name"; fi

@@ -4,7 +4,8 @@
 
 Run tools/candidate.py --verify with the original inputs before packaging.
 Requires dpkg-deb, readelf and an existing Docker image containing rpmbuild. Docker
-networking and pulls are disabled. Neither package starts a service on install.
+networking and pulls are disabled. Only upgrades of a running packaged server
+request a restart. Units and configuration remain operator-managed.
 """
 
 import argparse
@@ -92,8 +93,36 @@ def stage(directory, root, variant, commit, target, epoch, source_sha):
         os.utime(path, (epoch, epoch))
 
 
+def restart_script(kind):
+    # dpkg supplies the last configured version. RPM counts the new and
+    # outgoing packages in %post. Both guards skip a first installation.
+    if kind == "deb":
+        guard = """#!/bin/sh
+[ "$1" = configure ] && [ -n "${2:-}" ] && [ -z "${DPKG_ROOT:-}" ] || exit 0"""
+        invoke = "deb-systemd-invoke"
+    else:
+        guard = '[ "$1" -gt 1 ] || exit 0'
+        invoke = "systemctl"
+
+    # An operator may run a separate tarball under the same unit name.
+    # try-restart also protects a service stopped after the PID lookup.
+    return f"""{guard}
+[ -d /run/systemd/system ] || exit 0
+pid=$(systemctl show --property=MainPID --value pkgpod.service) || exit 0
+case "$pid" in ''|0|*[!0-9]*) exit 0 ;; esac
+case "$(readlink "/proc/$pid/exe")" in
+    /usr/bin/pkgpod|"/usr/bin/pkgpod (deleted)") ;;
+    *) exit 0 ;;
+esac
+if ! {invoke} try-restart pkgpod.service; then
+    echo "pkgpod: restart failed. Check systemctl status pkgpod.service and journalctl -u pkgpod.service" >&2
+fi
+"""
+
+
 def rpm(work, root, output, image, name, other, summary, version, release, arch, epoch):
     spec = work / "pkgpod.spec"
+    post = "%post\n" + restart_script("rpm") if name == NAMES["server"] else ""
     # Preserve the exact tested ELF bytes. Both musl variants are static.
     spec.write_text(f"""%global __os_install_post %{{nil}}
 %global _build_id_links none
@@ -113,7 +142,7 @@ AutoReqProv: no
 mkdir -p %{{buildroot}}
 cp -a /payload/usr %{{buildroot}}/
 
-%files
+{post}%files
 %defattr(-,root,root,-)
 /usr/bin/pkgpod
 /usr/share/licenses/{name}
@@ -155,6 +184,11 @@ Conflicts: {other}
 Description: {summary}
 """)
     control.chmod(0o644)
+    if name == NAMES["server"]:
+        postinst = control.parent / "postinst"
+        postinst.write_text(restart_script("deb"))
+        postinst.chmod(0o755)
+        os.utime(postinst, (epoch, epoch))
     for path in [control, control.parent, root, root / "usr/share", copyright_file,
                  copyright_file.parent, copyright_file.parent.parent]:
         os.utime(path, (epoch, epoch))
