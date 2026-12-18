@@ -2,6 +2,7 @@
 import { defineComponent, defineAsyncComponent, h, shallowReactive, nextTick } from 'vue';
 
 export const panels = {
+  'agent-center': defineAsyncComponent(() => import('../AgentCenter.vue')),
   'instance-branding': defineAsyncComponent(() => import('../BrandSettings.vue')),
   'package-browser': defineAsyncComponent(() => import('../PackageBrowser.vue')),
   'startup-settings': defineAsyncComponent(() => import('../StartupSettings.vue')),

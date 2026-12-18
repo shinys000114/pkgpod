@@ -1,0 +1,229 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<script setup lang="ts">
+import { computed, ref, onMounted } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { Bot, ShieldCheck, RefreshCw, Search } from '@lucide/vue';
+type Agent = {
+  id: string;
+  owner: string;
+  expires_at: number;
+  last_used?: number;
+  policy: {
+    name: string;
+    audience: string;
+    team?: string;
+    repos: string[];
+    tools: string[];
+    requests_per_minute: number;
+    mcp_utc_hours?: number[];
+    mcp_concurrency?: number;
+  };
+};
+type Plan = {
+  plan_id: string;
+  requester: string;
+  expires_at: number;
+  preview: {
+    summary: string;
+    digest: string;
+    input: { target: string; action: string; base: number; subject: string; request_id: string };
+  };
+};
+type Event = { at: number; event: string; operation: string };
+const props = defineProps<{
+  request: (path: string, body?: unknown, method?: string) => Promise<unknown>;
+  explain: (err: unknown) => string;
+}>();
+const { locale } = useI18n();
+const t = (en: string, ko: string) => (locale.value === 'ko' ? ko : en);
+const date = (unix?: number) =>
+  unix ? new Date(unix * 1000).toLocaleString(locale.value) : t('No activity', '활동 없음');
+const agents = ref<Agent[]>([]),
+  plans = ref<Plan[]>([]),
+  query = ref(''),
+  busy = ref(false),
+  error = ref(''),
+  message = ref('');
+const events = ref<Record<string, Event[]>>({});
+const shown = computed(() =>
+  agents.value.filter((a) =>
+    [a.policy.name, a.owner, ...a.policy.repos]
+      .join(' ')
+      .toLowerCase()
+      .includes(query.value.trim().toLowerCase()),
+  ),
+);
+async function run(work: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = '';
+  message.value = '';
+  try {
+    await work();
+  } catch (e) {
+    error.value = props.explain(e);
+  } finally {
+    busy.value = false;
+  }
+}
+async function refresh() {
+  const [all, waiting] = await Promise.all([
+    props.request('/delegations'),
+    props.request('/operations/plans'),
+  ]);
+  agents.value = (all as Agent[]).filter((a) => a.policy.audience === 'mcp');
+  plans.value = waiting as Plan[];
+  events.value = {};
+}
+function history(id: string) {
+  return run(async () => {
+    events.value[id] = (await props.request(
+      '/delegations/' + encodeURIComponent(id) + '/history',
+    )) as Event[];
+  });
+}
+function retire(agent: Agent) {
+  if (
+    !window.confirm(
+      t('Revoke this token immediately?', '이 토큰을 즉시 폐기할까요?') + ' ' + agent.policy.name,
+    )
+  )
+    return;
+  return run(async () => {
+    await props.request('/delegations/' + encodeURIComponent(agent.id), undefined, 'DELETE');
+    message.value = t('Token revoked', '토큰을 폐기했습니다.');
+    await refresh();
+  });
+}
+function decide(plan: Plan, action: 'apply' | 'reject') {
+  const verb =
+    action === 'apply' ? t('Approve and apply', '승인 후 적용') : t('Reject permanently', '최종 거절');
+  if (!window.confirm([verb + '?', plan.preview.summary, plan.plan_id].join('\n'))) return;
+  return run(async () => {
+    await props.request('/operations/plans/' + encodeURIComponent(plan.plan_id) + '/' + action, null);
+    message.value = verb + ' · ' + plan.preview.input.target;
+    await refresh();
+  });
+}
+onMounted(() => run(refresh));
+</script>
+<template>
+  <section class="stack agent-center" :aria-busy="busy">
+    <div class="row wrap">
+      <h2><Bot :size="19" /> {{ t('MCP agents', 'MCP 에이전트') }}</h2>
+      <button :disabled="busy" @click="run(refresh)">
+        <RefreshCw :size="15" /> {{ t('Refresh', '새로고침') }}
+      </button>
+      <a class="btn primary" href="#/@/tokens">{{ t('Manage tokens', '토큰 관리') }}</a>
+    </div>
+    <p role="alert" class="error" v-if="error">{{ error }}</p>
+    <p role="status" v-if="message">{{ message }}</p>
+    <p>
+      {{
+        t(
+          'These are your visible delegations. Last use records a request and does not imply a live connection.',
+          '조회 권한이 있는 위임 토큰입니다. 마지막 사용 시각은 요청 기록이며 현재 접속 여부와 다를 수 있습니다.',
+        )
+      }}
+    </p>
+    <label class="row"
+      ><Search :size="16" /><input
+        v-model="query"
+        type="search"
+        :aria-label="t('Filter agents', '에이전트 필터')"
+        :placeholder="t('Agent, owner or repository', '에이전트, 소유자 또는 저장소')"
+    /></label>
+    <div v-if="!busy && !shown.length && !error" class="card">
+      {{
+        agents.length
+          ? t('No matches', '검색 결과가 없습니다.')
+          : t(
+              'Create an MCP token in Manage tokens. Start with Observer.',
+              '토큰 관리에서 MCP 토큰을 만드세요. 처음에는 관찰자 권한을 권장합니다.',
+            )
+      }}
+    </div>
+    <article v-for="a in shown" :key="a.id" class="card stack">
+      <div class="row wrap">
+        <strong>{{ a.policy.name }}</strong
+        ><span>{{ a.owner }} {{ a.policy.team ? '· ' + a.policy.team : '' }}</span
+        ><button :disabled="busy" @click="history(a.id)">{{ t('Recent activity', '최근 활동') }}</button
+        ><button class="danger" :disabled="busy" @click="retire(a)">{{ t('Revoke', '폐기') }}</button>
+      </div>
+      <div>{{ a.policy.repos.join(', ') }}</div>
+      <small
+        >{{ t('Last used', '마지막 사용') }} {{ date(a.last_used) }} · {{ t('Expires', '만료') }}
+        {{ date(a.expires_at) }}</small
+      >
+      <details>
+        <summary>{{ t('Tools & limits', '도구 및 한도') }} · {{ a.policy.tools.length }}</summary>
+        <p>{{ a.policy.tools.join(' · ') }}</p>
+        <p>
+          {{ t('Calls/min', '분당 호출') }} {{ a.policy.requests_per_minute || '∞' }} ·
+          {{ t('Concurrent calls', '동시 호출') }} {{ a.policy.mcp_concurrency ?? 32 }} · UTC
+          {{ a.policy.mcp_utc_hours?.join(', ') || t('All hours', '모든 시간') }}
+        </p>
+      </details>
+      <div v-if="events[a.id]">
+        <strong
+          >{{ t('Tool requests in recent events', '최근 기록 내 도구 요청') }}
+          {{ events[a.id].filter((e) => e.event === 'tool').length }}</strong
+        >
+        <div v-for="(e, i) in events[a.id].slice(0, 12)" :key="i">
+          <small>{{ date(e.at) }} · {{ e.event }} · {{ e.operation }}</small>
+        </div>
+      </div>
+    </article>
+    <h2>
+      <ShieldCheck :size="19" /> {{ t('Pending administrative plans', '검토 대기 중인 관리 계획') }} ·
+      {{ plans.length }}
+    </h2>
+    <p v-if="!busy && !plans.length && !error">
+      {{ t('No pending administrative plans.', '검토할 관리 계획이 없습니다.') }}
+    </p>
+    <article v-for="plan in plans" :key="plan.plan_id" class="card stack">
+      <div class="row wrap">
+        <strong>{{ plan.preview.input.target }}</strong
+        ><code>{{ plan.preview.input.action }}</code>
+      </div>
+      <p>{{ plan.preview.summary }}</p>
+      <small>{{ plan.requester }} · {{ t('Expires', '만료') }} {{ date(plan.expires_at) }}</small>
+      <details>
+        <summary>{{ t('Review inputs', '요청 내용 확인') }}</summary>
+        <pre>{{ JSON.stringify(plan.preview.input, null, 2) }}</pre>
+        <code>{{ plan.plan_id }}</code>
+      </details>
+      <div class="row wrap">
+        <button :disabled="busy" @click="decide(plan, 'reject')">{{ t('Reject', '거절') }}</button
+        ><button :disabled="busy" @click="decide(plan, 'apply')">
+          {{ t('Approve and apply', '승인 후 적용') }}
+        </button>
+      </div>
+    </article>
+  </section>
+</template>
+<style scoped>
+.agent-center {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.agent-center h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 1.1rem;
+  margin: 0.5rem auto 0.5rem 0;
+}
+.agent-center input {
+  width: min(100%, 28rem);
+}
+.agent-center pre {
+  white-space: pre-wrap;
+}
+.agent-center strong {
+  margin-right: auto;
+}
+.agent-center summary {
+  cursor: pointer;
+}
+</style>

@@ -764,17 +764,25 @@ async function accountView(key, session, repoList, action) {
   let page;
   if (key === 'server') {
     const branding = action === 'branding';
+    const agents = action === 'mcp';
+    const panel = el(panels['agent-center'], {});
+    panel.viewProps = { request: api, explain };
     const tabs = div(
       'tabs',
       el(
         'a',
-        { href: accountUrl('server'), 'aria-current': branding ? null : 'page' },
+        { href: accountUrl('server'), 'aria-current': branding || agents ? null : 'page' },
         tr('Startup settings'),
       ),
       el(
         'a',
         { href: accountUrl('server') + '/branding', 'aria-current': branding ? 'page' : null },
         localized('Branding & appearance', '브랜드 및 화면'),
+      ),
+      el(
+        'a',
+        { href: accountUrl('server') + '/mcp', 'aria-current': agents ? 'page' : null },
+        localized('AI & MCP', 'AI 및 MCP'),
       ),
     );
     const shortcuts = div(
@@ -789,9 +797,11 @@ async function accountView(key, session, repoList, action) {
     page = [
       title(accountPages.server),
       tabs,
-      branding
-        ? div('card', div('instance-branding', el(panels['instance-branding'], {})))
-        : div('stack', shortcuts, await startupView()),
+      agents
+        ? panel
+        : branding
+          ? div('card', div('instance-branding', el(panels['instance-branding'], {})))
+          : div('stack', shortcuts, await startupView()),
     ];
   }
   if (key === 'workspace') {
@@ -1916,6 +1926,8 @@ function delegationPanel(items, repos, session) {
     const network = text('192.0.2.0/24'),
       ttl = number(60, 1, 43200),
       idle = number(0),
+      concurrency = number(4, 1, 32),
+      hours = text('0, 1, 2, 3'),
       rpm = number(0),
       quota = number(0, 0, Number.MAX_SAFE_INTEGER);
     const audience = select(t('Use with', '사용 목적'), [
@@ -1956,6 +1968,8 @@ function delegationPanel(items, repos, session) {
       repository_get: t('Repository details', '저장소 정보'),
       instance_info: t('Instance information', '인스턴스 정보'),
       policy_explain: t('Explain access', '권한 설명'),
+      version_list: t('List versions', '버전 목록'),
+      artifact_history: t('Inspect file history', '파일 이력'),
       artifact_search: t('Search metadata', '메타데이터 검색'),
       artifact_get: t('Inspect metadata', '메타데이터 조회'),
       version_diff: t('Compare versions', '버전 비교'),
@@ -1967,6 +1981,20 @@ function delegationPanel(items, repos, session) {
     const clientHint = div(
       'box stack',
       mono('pkgpod --server ' + location.origin + ' mcp --stdio'),
+      field(t('Concurrent MCP calls', 'MCP 동시 호출 수'), concurrency),
+      field(
+        t(
+          'Allowed UTC hours 0–23 (comma separated, empty for all)',
+          '허용 시간 UTC 0~23 (쉼표 구분, 비우면 전체 허용)',
+        ),
+        hours,
+      ),
+      small(
+        t(
+          'Only tool calls count toward the MCP minute limit.',
+          'MCP 분당 한도에는 도구 요청만 집계됩니다.',
+        ),
+      ),
       small(
         t(
           'Set PKGPOD_TOKEN in the agent environment. For plans or apply, explicitly select repositories with --plan-repo or --apply-repo.',
@@ -1983,6 +2011,7 @@ function delegationPanel(items, repos, session) {
     function applyPreset() {
       const values = {
         observer,
+        historian: [...observer, 'version_list', 'artifact_history'],
         analyst,
         planner,
         rollback: [...planner, 'version.rollback.apply', 'plan_apply'],
@@ -2007,6 +2036,7 @@ function delegationPanel(items, repos, session) {
       else {
         preset.add(
           option('observer', t('Observer', '관찰자')),
+          ...(mcp ? [option('historian', t('History reader', '이력 조회자'))] : []),
           option('analyst', t('Analyst', '분석가')),
           option('planner', t('Plan changes', '변경 계획 작성')),
           option('rollback', t('Approved rollback', '승인된 롤백')),
@@ -2041,6 +2071,8 @@ function delegationPanel(items, repos, session) {
           'policy_explain',
           'artifact_search',
           'artifact_get',
+          'version_list',
+          'artifact_history',
           'version_diff',
           'change_preview',
           'plan_get',
@@ -2207,6 +2239,9 @@ function delegationPanel(items, repos, session) {
         ttl_seconds: ttl.valueAsNumber * 60,
         idle_seconds: idle.valueAsNumber * 60,
         requests_per_minute: rpm.valueAsNumber,
+        ...(audience.value === 'mcp'
+          ? { mcp_concurrency: concurrency.valueAsNumber, mcp_utc_hours: split(hours).map(Number) }
+          : {}),
         upload_bytes: quota.valueAsNumber,
         networks: split(network),
       };

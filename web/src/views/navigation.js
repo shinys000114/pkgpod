@@ -96,6 +96,13 @@ const podNavigation = (() => {
         accountPages.server,
         'branding name theme accent favicon logo 테마 서버 이름 로고 색상',
       ]);
+    if (pages.includes('server'))
+      destinations.push([
+        localized('AI & MCP', 'AI 및 MCP'),
+        accountUrl('server') + '/mcp',
+        accountPages.server,
+        'agent approval token 에이전트 승인 토큰',
+      ]);
     if (pages.includes('operations')) {
       for (const [id, terms] of Object.entries({
         storage: 'volumes disks cache ssd 저장장치 볼륨 캐시',
