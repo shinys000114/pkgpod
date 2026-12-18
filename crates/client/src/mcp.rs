@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 mod admin;
 mod catalog;
 mod diagnostics;
+mod operations;
 pub(crate) use admin::operation;
 
 pub const PROTOCOL: &str = "2025-11-25";
@@ -52,6 +53,9 @@ pub struct Mcp {
     /// Allow applying creation plans for this exact destination repository.
     #[arg(long, value_name = "NAME")]
     apply_template_repo: Vec<String>,
+    /// Queue a refresh of this source for independent approval or cancel pending jobs.
+    #[arg(long, value_name = "NAME")]
+    manage_source: Vec<String>,
     /// Allow saving refresh plans for this configured mirror.
     #[arg(long, value_name = "NAME")]
     plan_mirror: Vec<String>,
@@ -73,6 +77,7 @@ fn validate(scope: &Mcp) -> Result<()> {
         &scope.apply_repo,
         &scope.plan_template_repo,
         &scope.apply_template_repo,
+        &scope.manage_source,
         &scope.plan_mirror,
         &scope.apply_mirror,
         &scope.plan_channel,
@@ -145,6 +150,9 @@ impl Mcp {
             scope.plan_template_repo.clear();
             scope.plan_mirror.clear();
             scope.plan_channel.clear();
+        }
+        if !has("mcp:apply") || !has("mcp:plan") {
+            scope.manage_source.clear();
         }
         if !has("mcp:apply") {
             scope.apply_repo.clear();
@@ -546,6 +554,47 @@ const ACTIONS: &[&str] = &[
 ];
 const TOOLS: &[Tool] = &[
     Tool(
+        "job_list",
+        "List jobs by kind and repository.",
+        &["repo", "kind", "cursor"],
+    ),
+    Tool(
+        "source_list",
+        "Inspect mirrors and proxies without upstream URLs or keys.",
+        &["cursor"],
+    ),
+    Tool(
+        "source_get",
+        "Inspect the latest sync of one mirror or proxy.",
+        &["repo"],
+    ),
+    Tool(
+        "sync_list",
+        "Inspect the synchronization queue.",
+        &["cursor"],
+    ),
+    Tool(
+        "sync_get",
+        "Inspect attempts, dependencies and status of a queued job.",
+        &["repo", "job"],
+    ),
+    Tool(
+        "sync_request",
+        "Request a sync or retry at a pinned version. A different operator must approve.",
+        &["repo", "version", "request_id"],
+    ),
+    Tool(
+        "sync_cancel",
+        "Cancel a waiting or queued job. Running syncs are not interrupted.",
+        &["repo", "job"],
+    ),
+    Tool(
+        "audit_list",
+        "Page through publication audit receipts.",
+        &["cursor"],
+    ),
+    Tool("alert_list", "Inspect operational alerts.", &[]),
+    Tool(
         "artifact_publish",
         "Publish an operator-selected local file to its exact preauthorized new path. Bytes stay outside the conversation.",
         &["repo", "path", "base", "request_id"],
@@ -769,11 +818,24 @@ fn cursor(params: &Value) -> Option<usize> {
 
 impl Tool {
     fn read_only(&self) -> bool {
-        self.0 != "artifact_publish"
+        !matches!(self.0, "artifact_publish" | "sync_request" | "sync_cancel")
             && !self.0.ends_with("plan_create")
             && !self.0.ends_with("plan_apply")
     }
     fn admin(&self) -> bool {
+        if matches!(
+            self.0,
+            "source_list"
+                | "source_get"
+                | "sync_list"
+                | "sync_get"
+                | "sync_request"
+                | "sync_cancel"
+                | "audit_list"
+                | "alert_list"
+        ) {
+            return true;
+        }
         [
             "lifecycle_",
             "trash_",
@@ -803,6 +865,8 @@ impl Tool {
         self.2.iter().all(|&key| {
             let value = &args[key];
             match key {
+                "kind" => value.as_str().is_some_and(|s| m::JobKind::parse(s).is_ok()),
+                "job" => value.as_u64().is_some_and(|n| n > 0),
                 "base" | "target" | "version" | "from" | "to" => value.is_u64(),
                 "limit" => {
                     !fields.contains_key(key)
@@ -834,6 +898,8 @@ impl Tool {
                 required.push(field);
             }
             properties[field] = match field {
+                "kind" => json!({"type":"string","enum":m::JobKind::names()}),
+                "job" => json!({"type":"integer","minimum":1}),
                 "base" | "target" | "version" | "from" | "to" => {
                     json!({"type":"integer","minimum":0})
                 }
@@ -864,7 +930,7 @@ impl Tool {
             "name":self.0,"description":self.1,
             "inputSchema":schema,
             "annotations":{"readOnlyHint":self.read_only(),
-                           "destructiveHint":self.0.ends_with("plan_apply"),"idempotentHint":true,"openWorldHint":self.0=="mirror_plan_apply"}
+                           "destructiveHint":self.0.ends_with("plan_apply")||self.0=="sync_cancel","idempotentHint":true,"openWorldHint":self.0=="mirror_plan_apply"}
         })
     }
 }
@@ -906,6 +972,7 @@ fn preview(mut data: m::Preview) -> Value {
 impl Session<'_> {
     fn allowed(&self, tool: &str) -> Option<&[String]> {
         match tool {
+            "sync_request" | "sync_cancel" => Some(&self.scope.manage_source),
             "artifact_publish" => Some(&self.scope.publish_targets),
             "lifecycle_plan_create" => Some(&self.scope.plan_admin_repo),
             "template_plan_create" => Some(&self.scope.plan_template_repo),
@@ -1015,6 +1082,10 @@ impl Session<'_> {
         }
         let offset = cursor(args).unwrap_or_default();
         match tool {
+            "job_list" | "source_list" | "source_get" | "sync_list" | "sync_get"
+            | "sync_request" | "sync_cancel" | "audit_list" | "alert_list" => {
+                self.operational(tool, args, offset).await
+            }
             "artifact_publish" => {
                 let path = args["path"].as_str().unwrap();
                 let key = format!("{repo}/{path}");
