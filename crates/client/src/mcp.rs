@@ -564,6 +564,16 @@ const ACTIONS: &[&str] = &[
 ];
 const TOOLS: &[Tool] = &[
     Tool(
+        "artifact_verify",
+        "Compare an expected SHA-256 to the stored metadata at an exact version. Does not rehash the storage device.",
+        &["repo", "version", "path", "sha256"],
+    ),
+    Tool(
+        "distribution_browse",
+        "List served files and generated indexes. Use an empty directory for root. Pass nextCursor unchanged.",
+        &["repo", "directory", "cursor"],
+    ),
+    Tool(
         "job_list",
         "List jobs by kind and repository.",
         &["repo", "kind", "cursor"],
@@ -835,7 +845,8 @@ impl Tool {
     fn admin(&self) -> bool {
         if matches!(
             self.0,
-            "source_list"
+            "distribution_browse"
+                | "source_list"
                 | "source_get"
                 | "sync_list"
                 | "sync_get"
@@ -882,6 +893,18 @@ impl Tool {
                     !fields.contains_key(key)
                         || value.as_u64().is_some_and(|n| (1..=100).contains(&n))
                 }
+                "sha256" => value
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit())),
+                "directory" => value
+                    .as_str()
+                    .is_some_and(|s| s.is_empty() || m::valid_path(s)),
+                "cursor" if self.0 == "distribution_browse" => {
+                    !fields.contains_key(key)
+                        || value
+                            .as_str()
+                            .is_some_and(|s| s.len() <= 16384 && s.starts_with("d-"))
+                }
                 "cursor" if matches!(self.0, "artifact_search" | "version_diff") => {
                     file_cursor(args).is_ok()
                 }
@@ -910,6 +933,7 @@ impl Tool {
                 required.push(field);
             }
             properties[field] = match field {
+                "sha256" => json!({"type":"string","pattern":"^[a-fA-F0-9]{64}$"}),
                 "kind" => json!({"type":"string","enum":m::JobKind::names()}),
                 "job" => json!({"type":"integer","minimum":1}),
                 "base" | "target" | "version" | "from" | "to" => {
@@ -1009,6 +1033,7 @@ impl Session<'_> {
 
     async fn tools(&self) -> Vec<Value> {
         let mut tools = Vec::new();
+        let mut grants = std::collections::HashMap::new();
         let admin = self.account().await.is_ok_and(|a| a.admin);
         for tool in TOOLS {
             if self.disabled(tool.0) || tool.admin() && !admin {
@@ -1017,16 +1042,21 @@ impl Session<'_> {
             let mut allowed = Vec::new();
             if let Some(configured) = self.allowed(tool.0) {
                 for repo in configured {
-                    if (tool.admin()
-                        || self.access(repo).await.is_ok_and(|access| {
+                    if !tool.admin() {
+                        if !grants.contains_key(repo) {
+                            grants.insert(repo.clone(), self.access(repo).await.ok());
+                        }
+                        if !grants[repo].as_ref().is_some_and(|access| {
                             if tool.0 == "artifact_publish" {
                                 access.publish
                             } else {
                                 access.release
                             }
-                        }))
-                        && !allowed.contains(&repo.as_str())
-                    {
+                        }) {
+                            continue;
+                        }
+                    }
+                    if !allowed.contains(&repo.as_str()) {
                         allowed.push(repo.as_str());
                     }
                 }
@@ -1216,12 +1246,46 @@ impl Session<'_> {
             "repository_list" => Ok(page(&self.repos().await?, offset, "repositories")),
             "repository_get" => Ok(json!(self.repository(repo).await?)),
             "policy_explain" => Ok(json!(self.access(repo).await?)),
-            "artifact_get" | "artifact_search" => {
+            "distribution_browse" => {
+                let directory = args["directory"].as_str().unwrap();
+                let (generation, after) = if let Some(token) = args["cursor"].as_str() {
+                    let invalid = || Error::input("Invalid distribution cursor");
+                    let raw = hex::decode(&token[2..]).map_err(|_| invalid())?;
+                    let (generation, after): (String, String) =
+                        serde_json::from_slice(&raw).map_err(|_| invalid())?;
+                    (Some(generation), after)
+                } else {
+                    (None, String::new())
+                };
+                let page: m::PublishedPage = api
+                    .read(
+                        client
+                            .post(api.root.join("published-directory").unwrap())
+                            .json(&m::PublishedQuery {
+                                name: repo.into(),
+                                directory: directory.into(),
+                                after,
+                                generation,
+                            }),
+                    )
+                    .await?;
+                let mut result = json!(page);
+                if page.more
+                    && let Some(last) = page.items.last()
+                {
+                    result["nextCursor"] = json!(format!(
+                        "d-{}",
+                        hex::encode(json!([page.generation, last.path]).to_string())
+                    ));
+                }
+                Ok(result)
+            }
+            "artifact_verify" | "artifact_get" | "artifact_search" => {
                 let version = args["version"].as_u64().unwrap();
                 let mut request = client
                     .get(api.repo(repo, "files")?)
                     .query(&[("version", version)]);
-                if tool == "artifact_get" {
+                if matches!(tool, "artifact_get" | "artifact_verify") {
                     let path = args["path"].as_str().unwrap();
                     let snapshot: m::Snapshot = api
                         .read(request.query(&[("mode", "exact"), ("q", path), ("limit", "1")]))
@@ -1231,6 +1295,11 @@ impl Session<'_> {
                         .iter()
                         .find(|e| e.path == path && snapshot.version == version)
                         .ok_or_else(|| Error::input("file unavailable in this version"))?;
+                    if tool == "artifact_verify" {
+                        return Ok(
+                            json!({"repo":repo,"version":version,"path":path,"sha256":file.sha256,"matches":file.sha256.eq_ignore_ascii_case(args["sha256"].as_str().unwrap())}),
+                        );
+                    }
                     return Ok(json!({"repo":repo,"version":version,"file":file}));
                 }
                 let query = args["query"].as_str().unwrap();

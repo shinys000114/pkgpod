@@ -191,6 +191,12 @@ class Mcp(identity.Identity):
         catalog = self.cli(None, "mcp", "catalog")
         names = {t["name"] for t in catalog}
         self.assertEqual(len(catalog), len(names))
+        ui = (Path(__file__).resolve().parents[1] / "web/src/views/identity.js").read_text()
+        for row in catalog:
+            if row["delegatedAction"]:
+                self.assertIn(row["name"] + ":", ui)
+                self.assertIn("'" + row["name"] + "'", ui)
+                self.assertFalse(row["administrative"])
         for client in ("codex", "claude", "claude-desktop", "cursor", "vscode", "gemini", "generic"):
             config = self.cli(admin, "mcp", "configure", client)
             self.assertIn(self.url, str(config))
@@ -219,6 +225,16 @@ class Mcp(identity.Identity):
             tool("artifact_publish", repo=repo, path="one", base=0, request_id="one")
             tool("artifact_publish", repo=repo, path="one", base=1, request_id="two", error=True)
             self.assertEqual(tool("version_list", repo=repo)["items"][0]["version"], 1)
+            for value, match in [(sha256(b"content").hexdigest(), True), ("0"*64, False)]:
+                verify = tool("artifact_verify", repo=repo, version=1, path="one", sha256=value)
+                self.assertEqual(verify["matches"], match)
+            self.assertTrue(tool("job_list", repo=repo, kind="publish")["jobs"])
+            self.assertEqual(tool("group_list")["groups"], [])
+            self.assertEqual(tool("trash_list")["repositories"], [])
+            tool("audit_list")
+            tool("alert_list")
+            tool("repository_settings", repo=repo)
+            tool("reference_list", repo=repo)
             self.assertEqual(tool("artifact_history", repo=repo, path="one")["items"][0]["version"], 1)
 
     def test_device(self):
@@ -348,6 +364,16 @@ class Mcp(identity.Identity):
         self.cli(admin, "source", "create", "daily", "--mode", "mirror", "--url", self.origin.url,
                  "--format", "files", "--public", "--host", self.url.split("://")[1], "--prefix", "daily")
         self.origin.artifact = b"next"
+        with self.session(admin, "--manage-source", "daily") as (_, tool, tools):
+            source = tool("source_get", repo="daily")
+            self.assertNotIn(self.origin.url, str(source))
+            self.assertEqual(tool("source_list")["sources"], [source])
+            self.assertTrue(tool("distribution_browse", repo="daily", directory="")["items"])
+            job = tool("sync_request", repo="daily", version=1, request_id="queued")
+            self.assertEqual(job["state"], "waiting")
+            self.assertIn(job, tool("sync_list")["jobs"])
+            self.assertEqual(tool("sync_get", repo="daily", job=job["id"]), job)
+            self.assertEqual(tool("sync_cancel", repo="daily", job=job["id"])["state"], "cancelled")
         with self.session(admin, "--plan-mirror", "daily") as (rpc, tool, tools):
             self.assertNotIn("mirror_plan_apply", tools)
             self.assertEqual(tool("mirror_get", repo="daily")["version"], 1)

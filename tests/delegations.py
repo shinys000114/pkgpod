@@ -232,6 +232,37 @@ class Delegations(identity.Identity):
         self.cli(token, "repo", "list", status=7)
         self.assertEqual(len(self.cli(self.admin, "token", "delegated")), 2)
 
+    def test_agent_limits(self):
+        self.issue("--type", "mcp", "--mcp-utc-hour", "0", "--mcp-utc-hour", "0", status=2)
+        self.issue("--mcp-concurrency", "2", status=2)
+        hour = (time.gmtime().tm_hour + 8) % 24
+        closed = self.issue("--type", "mcp", "--mcp-utc-hour", str(hour))["token"]
+        self.cli(closed, "mcp", "doctor", status=7)
+        token = self.issue("--type", "mcp", "--preset", "historian", "--mcp-concurrency", "2",
+                           "--requests-per-minute", "1")["token"]
+        info = self.cli(token, "mcp", "doctor")
+        self.assertIn("artifact_history", info["tools"])
+        self.assertEqual(info["delegation"]["pkgpod/concurrency"], 2)
+        msg = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name="repository_list", arguments={}))
+        def execute():
+            req = Request(self.url + "/mcp/local", data=json.dumps(msg).encode(),
+                          headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            with urlopen(req, timeout=20) as response:
+                self.assertIn("result", json.load(response))
+        execute()
+        # Permit a UTC minute rollover between consecutive calls.
+        for _ in range(2):
+            try:
+                execute()
+            except HTTPError as e:
+                self.assertEqual(e.code, 429)
+                self.assertGreater(int(e.headers["Retry-After"]), 0)
+                e.close()
+                break
+        else:
+            self.fail("Expected HTTP 429")
+
     def test_tools(self):
         token = self.issue("--type", "mcp", "--tool", "repository_list")["token"]
         self.cli(token, "repo", "list", status=7)
