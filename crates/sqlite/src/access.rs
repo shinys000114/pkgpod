@@ -228,10 +228,20 @@ pub(super) fn profile_scope(db: &Connection, actor: &Actor) -> Result<ProfileSco
 }
 
 pub(super) fn visible(db: &Connection, actor: &Actor) -> Result<Vec<Repo>> {
+    visible_named(db, actor, None)
+}
+pub(super) fn visible_named(
+    db: &Connection,
+    actor: &Actor,
+    filter: Option<&str>,
+) -> Result<Vec<Repo>> {
     if let Actor::Delegated(digest) = actor {
         let c = crate::delegation::load(db, digest)?;
         let mut out = Vec::new();
         for (i, &id) in c.ids.iter().enumerate() {
+            if filter.is_some_and(|name| name != c.policy.repos[i]) {
+                continue;
+            }
             if c.rights(db, id)?.read || !c.dirs(db, id)?.is_empty() {
                 let head = crate::Head::lookup(db, &c.policy.repos[i])?;
                 out.push(Repo {
@@ -245,25 +255,29 @@ pub(super) fn visible(db: &Connection, actor: &Actor) -> Result<Vec<Repo>> {
         return Ok(out);
     }
     let p = principal(db, actor)?;
-    db.prepare_cached(
-        "SELECT name, head, is_group FROM repositories
+    let sql = "SELECT name, head, is_group FROM repositories
            WHERE (?2 IS NULL OR id = ?2)
            AND NOT EXISTS (SELECT 1 FROM trash WHERE repo=repositories.id AND restored_at IS NULL)
            AND (?3 OR id IN (SELECT repo FROM effective_roles WHERE name = ?1)
                 OR id IN (SELECT repo FROM file_roles WHERE member = ?1))
-           ORDER BY name",
-    )
-    .map_err(storage)?
-    .query_map(params![p.name, p.repo, p.owner_admin], |r| {
-        Ok(Repo {
-            name: r.get(0)?,
-            head: r.get(1)?,
-            group: r.get(2)?,
+           ";
+    let query = if filter.is_some() {
+        format!("{sql} AND name=?4")
+    } else {
+        format!("{sql} AND ?4 IS NULL ORDER BY name")
+    };
+    db.prepare_cached(&query)
+        .map_err(storage)?
+        .query_map(params![p.name, p.repo, p.owner_admin, filter], |r| {
+            Ok(Repo {
+                name: r.get(0)?,
+                head: r.get(1)?,
+                group: r.get(2)?,
+            })
         })
-    })
-    .map_err(storage)?
-    .collect::<rusqlite::Result<Vec<_>>>()
-    .map_err(storage)
+        .map_err(storage)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage)
 }
 
 pub(super) fn directories(

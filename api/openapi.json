@@ -528,6 +528,7 @@
       "get": {
         "operationId": "listRepositories", "security": [{"session": []}, {"bearer": []}, {"repositoryToken": []}],
         "summary": "List repositories visible to the caller",
+        "parameters": [{"name":"name","in":"query","schema":{"type":"string"}}],
         "responses": {
           "200": {
             "description": "List repositories and their current versions",
@@ -780,7 +781,9 @@
         "parameters": [
           {"$ref": "#/components/parameters/Repository"},
           {"$ref": "#/components/parameters/From"},
-          {"$ref": "#/components/parameters/To"}
+          {"$ref": "#/components/parameters/To"},
+          {"name":"after","in":"query","schema":{"type":"string"}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":101}}
         ],
         "responses": {
           "200": {

@@ -770,7 +770,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "version_diff",
         "Compare two repository versions.",
-        &["repo", "from", "to", "cursor"],
+        &["repo", "from", "to", "cursor", "limit"],
     ),
     Tool(
         "operation_get",
@@ -882,7 +882,9 @@ impl Tool {
                     !fields.contains_key(key)
                         || value.as_u64().is_some_and(|n| (1..=100).contains(&n))
                 }
-                "cursor" if self.0 == "artifact_search" => file_cursor(args).is_ok(),
+                "cursor" if matches!(self.0, "artifact_search" | "version_diff") => {
+                    file_cursor(args).is_ok()
+                }
                 "cursor" => cursor(args).is_some(),
                 "generation" => !fields.contains_key(key) || value.as_u64().is_some_and(|n| n > 0),
                 "repo" | "template" | "bundle" | "channel" => {
@@ -1042,7 +1044,13 @@ impl Session<'_> {
     }
 
     async fn repository(&self, name: &str) -> Result<m::Repo> {
-        self.repos()
+        self.api
+            .read::<Vec<m::Repo>>(
+                self.api
+                    .client
+                    .get(self.api.repos())
+                    .query(&[("name", name)]),
+            )
             .await?
             .into_iter()
             .find(|r| r.name == name)
@@ -1255,11 +1263,23 @@ impl Session<'_> {
                 Ok(result)
             }
             "version_diff" => {
-                let request = client
+                let limit = args["limit"].as_u64().map_or(PAGE, |n| n as usize);
+                let mut request = client
                     .get(api.repo(repo, "diff")?)
-                    .query(&[("from", &args["from"]), ("to", &args["to"])]);
-                let changes: Vec<m::Change> = api.read(request).await?;
-                Ok(page(&changes, offset, "changes"))
+                    .query(&[("from", &args["from"]), ("to", &args["to"])])
+                    .query(&[("limit", limit + 1)]);
+                if let Some(after) = file_cursor(args)? {
+                    request = request.query(&[("after", after)])
+                }
+                let mut changes: Vec<m::Change> = api.read(request).await?;
+                let more = changes.len() > limit;
+                changes.truncate(limit);
+                let mut result = json!({"changes":changes});
+                if more {
+                    result["nextCursor"] =
+                        json!(format!("p-{}", hex::encode(&changes[limit - 1].path)));
+                }
+                Ok(result)
             }
             "operation_get" => {
                 let request = args["request_id"].as_str().unwrap();

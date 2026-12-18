@@ -331,6 +331,7 @@ pub trait Repository: Send + Sync + 'static {
     /// Current session and selected repository, evaluated together.
     fn repository_context(&self, name: &str) -> Result<RepositoryContext>;
     fn repos(&self) -> Result<Vec<Repo>>;
+    fn named_repo(&self, name: &str) -> Result<Vec<Repo>>;
     fn publish(&self, name: &str, op: &Publish) -> Result<Version>;
     fn restore(&self, name: &str, op: &Restore) -> Result<Version>;
     fn rollback(&self, name: &str, op: &Rollback) -> Result<Version>;
@@ -363,7 +364,17 @@ pub trait Repository: Send + Sync + 'static {
         before: Option<u64>,
         limit: u32,
     ) -> Result<Vec<Revision>>;
-    fn diff(&self, name: &str, from: u64, to: u64) -> Result<Vec<Change>>;
+    fn diff(&self, name: &str, from: u64, to: u64) -> Result<Vec<Change>> {
+        self.diff_page(name, from, to, None, None)
+    }
+    fn diff_page(
+        &self,
+        name: &str,
+        from: u64,
+        to: u64,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Change>>;
     fn jobs(&self, name: &str, kind: JobKind, before: Option<u64>, limit: u32) -> Result<JobPage>;
     fn job(&self, name: &str, request_id: &str) -> Result<Version>;
 }

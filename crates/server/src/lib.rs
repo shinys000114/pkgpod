@@ -456,8 +456,21 @@ async fn save_profile(
     let profile = body(input)?;
     s.query(move |db| db.save_profile(&profile)).await.map(Json)
 }
-async fn repos(s: Service) -> ApiResult<Json<Vec<m::Repo>>> {
-    s.query(|db| db.repos()).await.map(Json)
+#[derive(Deserialize)]
+struct RepoFilter {
+    name: Option<String>,
+}
+async fn repos(s: Service, query: Params<RepoFilter>) -> ApiResult<Json<Vec<m::Repo>>> {
+    let filter = params(query)?.name;
+    if filter.as_deref().is_some_and(|v| !m::valid_repo(v)) {
+        return Err(bad("Invalid repository name"));
+    }
+    s.query(move |db| match filter {
+        None => db.repos(),
+        Some(name) => db.named_repo(&name),
+    })
+    .await
+    .map(Json)
 }
 async fn create(s: Service, input: Payload<m::Create>) -> ApiResult<Json<m::Repo>> {
     let name = body(input)?.name;
@@ -551,6 +564,8 @@ async fn history(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Compare {
+    after: Option<String>,
+    limit: Option<usize>,
     from: u64,
     to: u64,
 }
@@ -560,7 +575,12 @@ async fn diff(
     query: Params<Compare>,
 ) -> ApiResult<Json<Vec<m::Change>>> {
     let p = params(query)?;
-    s.query(move |db| db.diff(&name, p.from, p.to))
+    if p.after.as_deref().is_some_and(|path| !m::valid_path(path))
+        || p.limit.is_some_and(|n| !(1..=101).contains(&n))
+    {
+        return Err(bad("Expected a valid path and limit 1-101"));
+    }
+    s.query(move |db| db.diff_page(&name, p.from, p.to, p.after.as_deref(), p.limit))
         .await
         .map(Json)
 }

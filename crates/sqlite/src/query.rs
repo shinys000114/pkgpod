@@ -326,6 +326,9 @@ impl Repository for Database {
         })
     }
 
+    fn named_repo(&self, name: &str) -> Result<Vec<Repo>> {
+        self.read(|db| access::visible_named(db, &self.actor, Some(name)))
+    }
     fn repos(&self) -> Result<Vec<Repo>> {
         self.read(|db| access::visible(db, &self.actor))
     }
@@ -511,13 +514,45 @@ impl Repository for Database {
         })
     }
 
-    fn diff(&self, name: &str, from: u64, to: u64) -> Result<Vec<Change>> {
+    fn diff_page(
+        &self,
+        name: &str,
+        from: u64,
+        to: u64,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Change>> {
         self.read(|db| {
             let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
             head.resolve(db, Some(from))?;
             head.resolve(db, Some(to))?;
-            let mut result = changes(db, head.id, from, to)?;
-            result.retain(|c| scope.read(&c.path));
+            // Stop only after collecting visible rows. Hidden paths must neither
+            // consume a page nor escape as cursors.
+            let mut stmt = db
+                .prepare_cached(concat!(
+                    "SELECT * FROM (",
+                    include_str!("diff.sql"),
+                    ") WHERE path > ?4 ORDER BY path"
+                ))
+                .map_err(storage)?;
+            let mut rows = stmt
+                .query(params![head.id, from, to, after.unwrap_or_default()])
+                .map_err(storage)?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().map_err(storage)? {
+                let path: String = row.get(0).map_err(storage)?;
+                if !scope.read(&path) {
+                    continue;
+                }
+                result.push(Change {
+                    path,
+                    before: maybe_entry(row, 1).map_err(storage)?,
+                    after: maybe_entry(row, 3).map_err(storage)?,
+                });
+                if Some(result.len()) == limit {
+                    break;
+                }
+            }
             Ok(result)
         })
     }
