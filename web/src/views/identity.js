@@ -766,7 +766,7 @@ async function accountView(key, session, repoList, action) {
     const branding = action === 'branding';
     const agents = action === 'mcp';
     const panel = el(panels['agent-center'], {});
-    panel.viewProps = { request: api, explain };
+    panel.viewProps = { request: api, explain, admin: session.admin };
     const tabs = div(
       'tabs',
       el(
@@ -856,13 +856,21 @@ async function accountView(key, session, repoList, action) {
   if (key === 'keys') page = await keysView();
   if (key === 'distributions') page = distributionsView(await api('/distributions'));
   if (key === 'passkeys') page = await passkeysView(session);
+  if (key === 'tokens' && action === 'mcp') {
+    const panel = el(panels['agent-center'], {});
+    panel.viewProps = { request: api, explain };
+    return [panel];
+  }
   if (key === 'tokens') {
     const [tokens, delegations, repos] = await Promise.all([
       api('/tokens'),
       api('/delegations'),
       repoList,
     ]);
-    page = tokensView(tokens, repos, delegations, session);
+    page = [
+      link(localized('AI & MCP', 'AI 및 MCP'), accountUrl('tokens') + '/mcp', 'btn'),
+      ...tokensView(tokens, repos, delegations, session),
+    ];
   }
   return page;
 }

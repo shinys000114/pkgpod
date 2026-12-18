@@ -59,6 +59,7 @@ fn accounts() -> Router<App> {
             "/delegations",
             get(delegation::list).post(delegation::issue),
         )
+        .route("/delegations/device", post(mcp::device::decision))
         .route("/delegations/preview", post(delegation::preview))
         .route(
             "/delegations/{id}",

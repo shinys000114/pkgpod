@@ -183,7 +183,7 @@ def operations():
             elif op in {"health", "openapi", "login", "loginCli", "downloadShare", "oidcConfig", "startOidc", "finishOidc", "passkeyConfig", "startPasskeyLogin", "finishPasskeyLogin"}:
                 assert item["security"] == [], op
             else:
-                alternatives = [{"session": []}, {"bearer": []}]
+                alternatives = [{"session": []}] if op == "decideDevice" else [{"session": []}, {"bearer": []}]
                 if op in REPOSITORY_TOKEN_OPS:
                     alternatives.append({"repositoryToken": []})
                 assert item.get("security", SPEC["security"]) == alternatives, op
@@ -942,6 +942,7 @@ def exercise(port, routes, admin, upstream):
     call("getStartup", expected=401)
     call("listWebhookEvents", expected=401)
     call("login", admin)
+    call("decideDevice", dict(repo="test", code="000000000000", approve=False), expected=403)
     assert call("listWebhookEvents", after=0, limit=2) == []
     call("getWebhookEvent", id="0"*32, expected=404)
     call("retryWebhookEvent", {"expected_attempt": 1}, id="0"*32, expected=404)

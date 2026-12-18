@@ -10,20 +10,18 @@ use crate::{
 use axum::Extension;
 use std::{collections::HashMap, time::Instant};
 const WINDOW: Duration = Duration::from_secs(300);
-struct RequestState {
+pub(crate) struct RequestState {
     repo: String,
     start: Instant,
     digest: String,
     state: &'static str,
 }
-type Pending = Arc<tokio::sync::Mutex<HashMap<String, RequestState>>>;
+pub(crate) type Pending = Arc<tokio::sync::Mutex<HashMap<String, RequestState>>>;
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/mcp/device/start", post(start))
-        .route("/mcp/device/decision", post(decision))
         .route("/mcp/device/status", post(status))
         .layer(DefaultBodyLimit::max(2048))
-        .layer(Extension(Pending::default()))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,17 +61,18 @@ async fn start(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Decision {
+pub(crate) struct Decision {
     repo: String,
     code: String,
     approve: bool,
 }
-async fn decision(
+pub(crate) async fn decision(
     s: Service,
     Extension(queue): Extension<Pending>,
     headers: HeaderMap,
-    Json(input): Json<Decision>,
+    payload: crate::Payload<Decision>,
 ) -> ApiResult<Json<Value>> {
+    let input = crate::body(payload)?;
     if headers.contains_key(header::AUTHORIZATION)
         || !headers.contains_key(header::COOKIE)
         || headers

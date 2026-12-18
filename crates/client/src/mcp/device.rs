@@ -36,7 +36,7 @@ pub(super) async fn pair(api: &Api, repo: &str) -> Result<Api> {
         .ok_or_else(invalid)?;
     eprintln!(
         "{}  {}  {}  (read-only, 1h)",
-        base.join("../../#/@/server/mcp").unwrap(),
+        base.join("../../#/@/tokens/mcp").unwrap(),
         repo,
         code
     );

@@ -23,7 +23,12 @@ mod tests {
     #[test]
     fn tool_contracts() {
         let mut names = std::collections::HashSet::new();
-        let scope = Mcp::default();
+        let api = Api::new("http://127.0.0.1").unwrap();
+        let scope = Session {
+            api: &api,
+            scope: Mcp::default(),
+            phase: Phase::New,
+        };
         let catalog = catalog();
         for tool in TOOLS {
             assert!(names.insert(tool.0));

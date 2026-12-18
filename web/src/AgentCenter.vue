@@ -31,6 +31,7 @@ type Plan = {
 };
 type Event = { at: number; event: string; operation: string };
 const props = defineProps<{
+  admin?: boolean;
   request: (path: string, body?: unknown, method?: string) => Promise<unknown>;
   explain: (err: unknown) => string;
 }>();
@@ -112,7 +113,7 @@ const code = ref(''),
   repo = ref('');
 function pair(approve: boolean) {
   return run(async () => {
-    const response = await fetch('/mcp/device/decision', {
+    const response = await fetch('/api/v1/delegations/device', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repo: repo.value, code: code.value.toUpperCase(), approve }),
@@ -163,7 +164,7 @@ async function run(work: () => Promise<void>) {
 async function refresh() {
   const [all, waiting] = await Promise.all([
     props.request('/delegations'),
-    props.request('/operations/plans'),
+    props.admin ? props.request('/operations/plans') : [],
   ]);
   agents.value = (all as Agent[]).filter((a) => a.policy.audience === 'mcp');
   plans.value = waiting as Plan[];
@@ -238,8 +239,10 @@ onMounted(() => run(refresh));
       /></label>
       <div class="row wrap">
         <button :disabled="busy || !repo || code.length !== 12" @click="pair(false)">
-          {{ t('Decline', '거절') }}</button
-        ><button :disabled="busy || !repo || code.length !== 12" @click="pair(true)">
+          {{ t('Decline', '거절') }}</button><button
+          :disabled="busy || !repo || code.length !== 12"
+          @click="pair(true)"
+        >
           {{ t('Allow read access for 1 hour', '1시간 읽기 허용') }}
         </button>
       </div>
@@ -313,31 +316,33 @@ onMounted(() => run(refresh));
         </div>
       </div>
     </article>
-    <h2>
-      <ShieldCheck :size="19" /> {{ t('Pending administrative plans', '검토 대기 중인 관리 계획') }} ·
-      {{ plans.length }}
-    </h2>
-    <p v-if="!busy && !plans.length && !error">
-      {{ t('No pending administrative plans.', '검토할 관리 계획이 없습니다.') }}
-    </p>
-    <article v-for="plan in plans" :key="plan.plan_id" class="card stack">
-      <div class="row wrap">
-        <strong>{{ plan.preview.input.target }}</strong><code>{{ plan.preview.input.action }}</code>
-      </div>
-      <p>{{ plan.preview.summary }}</p>
-      <small>{{ plan.requester }} · {{ t('Expires', '만료') }} {{ date(plan.expires_at) }}</small>
-      <details>
-        <summary>{{ t('Review inputs', '요청 내용 확인') }}</summary>
-        <pre>{{ JSON.stringify(plan.preview.input, null, 2) }}</pre>
-        <code>{{ plan.plan_id }}</code>
-      </details>
-      <div class="row wrap">
-        <button :disabled="busy" @click="decide(plan, 'reject')">
-          {{ t('Reject', '거절') }}</button><button :disabled="busy" @click="decide(plan, 'apply')">
-          {{ t('Approve and apply', '승인 후 적용') }}
-        </button>
-      </div>
-    </article>
+    <template v-if="admin"
+      ><h2>
+        <ShieldCheck :size="19" /> {{ t('Pending administrative plans', '검토 대기 중인 관리 계획') }} ·
+        {{ plans.length }}
+      </h2>
+      <p v-if="!busy && !plans.length && !error">
+        {{ t('No pending administrative plans.', '검토할 관리 계획이 없습니다.') }}
+      </p>
+      <article v-for="plan in plans" :key="plan.plan_id" class="card stack">
+        <div class="row wrap">
+          <strong>{{ plan.preview.input.target }}</strong><code>{{ plan.preview.input.action }}</code>
+        </div>
+        <p>{{ plan.preview.summary }}</p>
+        <small>{{ plan.requester }} · {{ t('Expires', '만료') }} {{ date(plan.expires_at) }}</small>
+        <details>
+          <summary>{{ t('Review inputs', '요청 내용 확인') }}</summary>
+          <pre>{{ JSON.stringify(plan.preview.input, null, 2) }}</pre>
+          <code>{{ plan.plan_id }}</code>
+        </details>
+        <div class="row wrap">
+          <button :disabled="busy" @click="decide(plan, 'reject')">
+            {{ t('Reject', '거절') }}</button><button :disabled="busy" @click="decide(plan, 'apply')">
+            {{ t('Approve and apply', '승인 후 적용') }}
+          </button>
+        </div>
+      </article>
+    </template>
   </section>
 </template>
 <style scoped>

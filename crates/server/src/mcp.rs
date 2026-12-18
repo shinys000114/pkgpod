@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-mod device;
+pub(super) mod device;
 const METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 const MAX_INTROSPECTION: usize = 64 * 1024;
 
@@ -99,6 +99,7 @@ pub(super) fn configure(
                 .with_state(state),
         )
     };
+    let management = management.layer(axum::Extension(device::Pending::default()));
     let Some(path) = path else {
         return Ok(management);
     };

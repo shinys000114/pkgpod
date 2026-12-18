@@ -139,6 +139,11 @@ class Mcp(identity.Identity):
             self.assertIn("replace 1 and delete 21 files", preview["summary"])
             comparison = tool("version_diff", repo=repo, **{"from": 2, "to": 1})
             self.assertEqual(preview["changes"], comparison["changes"])
+            rest = tool("version_diff", repo=repo, cursor=comparison["nextCursor"], limit=2,
+                        **{"from": 2, "to": 1})
+            self.assertEqual(len(rest["changes"]), 2)
+            self.assertNotIn("nextCursor", rest)
+            self.assertEqual(len({c["path"] for c in comparison["changes"] + rest["changes"]}), 22)
             self.assertEqual(tool("repository_get", repo=repo)["head"], 2)
 
         with self.session(admin, "--plan-repo", repo) as (_, tool, tools):
@@ -180,6 +185,76 @@ class Mcp(identity.Identity):
             self.assertEqual(tool("operation_get", repo=repo, request_id="restore"), applied)
             self.assertEqual(tool("plan_get", plan_id=plan_id)["result"], applied)
             self.assertEqual(tool("repository_get", repo=repo)["head"], 3)
+
+    def test_agent_console(self):
+        admin = self.login("owner", self.password)
+        catalog = self.cli(None, "mcp", "catalog")
+        names = {t["name"] for t in catalog}
+        self.assertEqual(len(catalog), len(names))
+        for client in ("codex", "claude", "claude-desktop", "cursor", "vscode", "gemini", "generic"):
+            config = self.cli(admin, "mcp", "configure", client)
+            self.assertIn(self.url, str(config))
+            self.assertFalse(admin in str(config))
+        self.assertEqual(self.cli(admin, "mcp", "doctor")["authentication"], "ok")
+        repo = "private"
+        args = dict(repo=repo, action="repository.create", base=0, request_id="create")
+        with self.session(admin, "--plan-admin-repo", repo) as (_, tool, tools):
+            self.assertTrue(set(tools) <= names)
+            self.assertNotIn("artifact_publish", tools)
+            preview = tool("lifecycle_preview", **args)
+            initial = tool("lifecycle_plan_create", **args)
+            self.assertEqual(initial["preview"], preview)
+            self.assertIn(initial, self.cli(admin, "plan", "pending"))
+            self.cli(admin, "plan", "reject", initial["plan_id"])
+            self.assertEqual(self.cli(admin, "plan", "pending"), [])
+            args["request_id"] = "create-again"
+            plan = tool("lifecycle_plan_create", **args)
+            self.cli(admin, "plan", "apply", plan["plan_id"])
+            self.assertEqual(tool("repository_get", repo=repo)["head"], 0)
+        local = self.root / "one.txt"
+        local.write_text("content")
+        with self.session(admin, "--publish-file", f"{repo}/one={local}") as (_, tool, tools):
+            self.assertFalse(str(local) in str(tools))
+            tool("artifact_publish", repo=repo, path="other", base=0, request_id="other", error=True)
+            tool("artifact_publish", repo=repo, path="one", base=0, request_id="one")
+            tool("artifact_publish", repo=repo, path="one", base=1, request_id="two", error=True)
+            self.assertEqual(tool("version_list", repo=repo)["items"][0]["version"], 1)
+            self.assertEqual(tool("artifact_history", repo=repo, path="one")["items"][0]["version"], 1)
+
+    def test_device(self):
+        from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
+        from urllib.error import HTTPError
+        opener = build_opener(ProxyHandler({}), HTTPCookieProcessor())
+
+        def post(path, body, same=False):
+            headers = {"Content-Type": "application/json"}
+            if same:
+                headers["Sec-Fetch-Site"] = "same-origin"
+            with opener.open(Request(self.url + path, json.dumps(body).encode(), headers),
+                             timeout=identity.TIMEOUT) as res:
+                return json.load(res)
+
+        self.cli(self.login("owner", self.password), "repo", "create", "repo")
+        post("/api/v1/auth/login", dict(name="owner", password=self.password))
+        for approve in (False, True):
+            data = post("/mcp/device/start", dict(repo="repo"))
+            decision = dict(code=data["user_code"], repo="repo", approve=approve)
+            status = dict(code=data["user_code"], digest=sha256(data["credential"].encode()).hexdigest())
+            self.assertEqual(post("/mcp/device/status", status)["status"], "pending")
+            with self.assertRaises(HTTPError):
+                post("/api/v1/delegations/device", decision)
+            with self.assertRaises(HTTPError):
+                post("/api/v1/delegations/device", dict(decision, repo="other"), True)
+            post("/api/v1/delegations/device", decision, True)
+            self.assertEqual(post("/mcp/device/status", status)["status"], "approved" if approve else "denied")
+            with self.assertRaises(HTTPError):
+                post("/api/v1/delegations/device", decision, True)
+            if approve:
+                with self.session(data["credential"]) as (_, tool, tools):
+                    self.assertNotIn("plan_create", tools)
+                    self.assertEqual(tool("repository_get", repo="repo")["head"], 0)
+            else:
+                self.cli(data["credential"], "mcp", "doctor", status=7)
 
     def test_operations(self):
         admin = self.login("owner", self.password)
@@ -309,6 +384,6 @@ if __name__ == "__main__":
     identity.options.bin = identity.options.bin.resolve(strict=True)
     if identity.options.client_bin:
         identity.options.client_bin = identity.options.client_bin.resolve(strict=True)
-    suite = unittest.TestSuite(Mcp(name) for name in ("test_mcp", "test_operations", "test_mirror"))
+    suite = unittest.TestSuite(Mcp(name) for name in ("test_mcp", "test_operations", "test_mirror", "test_agent_console", "test_device"))
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
         raise SystemExit(1)
