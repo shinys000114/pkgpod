@@ -11,6 +11,7 @@ export const useShell = defineStore('shell', {
     owner: '',
     destinations: {} as Record<string, string>,
     prefs: preferences(current),
+    personalAppearance: false,
     mobile: false,
   }),
   actions: {
@@ -20,15 +21,19 @@ export const useShell = defineStore('shell', {
       this.owner = session.owner;
       this.mobile = false;
       this.prefs = preferences(current);
+      this.personalAppearance = false;
       try {
-        this.prefs = preferences(
-          JSON.parse(localStorage.getItem('pkgpod.appearance.' + this.owner) || 'null') ?? current,
-        );
+        const saved = JSON.parse(localStorage.getItem('pkgpod.appearance.' + this.owner) || 'null');
+        if (saved) {
+          this.prefs = preferences(saved);
+          this.personalAppearance = true;
+        }
       } catch {
         /* private storage */
       }
     },
     save() {
+      this.personalAppearance = true;
       try {
         localStorage.setItem('pkgpod.appearance.' + this.owner, JSON.stringify(this.prefs));
       } catch {

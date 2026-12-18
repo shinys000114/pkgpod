@@ -105,8 +105,17 @@ async function referencesView(repo, access, settings, section) {
     const content = div('stack', small(tr('Checking base version.')));
     modal('refs-upload', tr('Publish branch files'), content);
     try {
-      const snapshot = await api(endpoint(repo) + '/files' + query({ version: ref.version }));
-      if (content.active && dialog.open) publish(repo, snapshot, settings?.rules, [], ref.name);
+      const snapshot = await api(
+        endpoint(repo) + '/files' + query({ version: ref.version, limit: 101 }),
+      );
+      if (content.active && dialog.open)
+        publish(
+          repo,
+          { ...snapshot, partial: snapshot.files.length > 100 },
+          settings?.rules,
+          [],
+          ref.name,
+        );
     } catch (err) {
       content.set(div('error', explain(err)), actions());
     }

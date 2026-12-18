@@ -22,7 +22,7 @@ import {
   bytes,
   endpoint,
 } from './app';
-import { tr, localized, uiLocale } from './language';
+import { labelMap, tr, localized, uiLocale } from './language';
 import {
   formats,
   aptSummary,
@@ -37,25 +37,24 @@ import { el } from './fields';
 
 const sourcesUrl = accountUrl('sources');
 const syncRoute = (repo) => route(repo, '/sync');
-const cranWarning = tr(
-  'MD5sum cannot verify publisher identity. Use a trusted source. SHA256 is checked when present.',
-);
-const ipkWarning = tr('Packages.sig is forwarded unchanged if present. Verify it with opkg.');
+const cranWarning = () =>
+  tr('MD5sum cannot verify publisher identity. Use a trusted source. SHA256 is checked when present.');
+const ipkWarning = () => tr('Packages.sig is forwarded unchanged if present. Verify it with opkg.');
 const condaTargets = (platforms) =>
   tr('Platforms · ') +
   [...new Set([...(platforms.length ? platforms : ['linux-64']), 'noarch'])].join(', ');
-const apkWarning = tr(
-  'Unsigned APK v2 index. Use only trusted sources because publisher signatures are unavailable.',
-);
-const pacmanWarning = tr(
-  'Two unsigned indexes publish unsigned. If one signature is missing or invalid, the previous version remains public.',
-);
-const fileModes = {
+const apkWarning = () =>
+  tr('Unsigned APK v2 index. Use only trusted sources because publisher signatures are unavailable.');
+const pacmanWarning = () =>
+  tr(
+    'Two unsigned indexes publish unsigned. If one signature is missing or invalid, the previous version remains public.',
+  );
+const fileModes = labelMap(() => ({
   manifest: tr('Manifest (manifest.json)'),
   directory: tr('HTTP directory listing'),
   'on-demand': tr('HTTP paths on demand'),
-};
-const fileModeHints = {
+}));
+const fileModeHints = labelMap(() => ({
   manifest: tr('Read paths, SHA-256 and sizes from the upstream manifest.json.'),
   directory: tr(
     'Follow links under the HTML listing. Up to 4,096 directories, 100,000 files and 10 GiB per file.',
@@ -63,7 +62,7 @@ const fileModeHints = {
   'on-demand': tr(
     'Fetch matching upstream paths on demand without an index. Limits are 10 GiB per file, 10,000 cached files and 16 GiB total.',
   ),
-};
+}));
 function fileModeSummary(input) {
   if (input.url.startsWith('rsync://'))
     return div(
@@ -79,7 +78,7 @@ function fileModeSummary(input) {
   const mode = input.files_mode || 'manifest';
   return div('', badge(fileModes[mode]), small(fileModeHints[mode]));
 }
-const sourceModes = { mirror: tr('Mirror'), proxy: tr('Proxy') };
+const sourceModes = labelMap(() => ({ mirror: tr('Mirror'), proxy: tr('Proxy') }));
 const sourceInterval = (seconds) =>
   seconds ? seconds.toLocaleString(uiLocale) + tr(' s interval') : tr('Manual');
 const sourceState = (source) =>
@@ -270,7 +269,7 @@ function sourceEditor(repos, { presets }, start) {
     field(tr('APK architectures'), apkArch),
     small(tr('Enter 1–16 separated by commas or spaces, e.g. x86_64, aarch64.')),
     small(tr('Mirror package total must fit in 128 MiB.')),
-    div('box', apkWarning),
+    div('box', apkWarning()),
   );
   const pacmanDB = el('input', { required: true, value: 'pkgpod', maxlength: 64, placeholder: 'core' });
   const pacmanKey = el('textarea', {
@@ -285,7 +284,7 @@ function sourceEditor(repos, { presets }, start) {
     small(tr('Enter core to sync core.db and core.files.')),
     field(tr('Arch index public key (ASCII armor)'), pacmanKey),
     small(tr('Signed indexes require a public key. pacman verifies package signatures.')),
-    div('box', pacmanWarning),
+    div('box', pacmanWarning()),
   );
   function bind(prefix, form, { format, suite, components, arch, suites }) {
     preset.props.onChange = () => {
@@ -439,13 +438,13 @@ function sourceEditor(repos, { presets }, start) {
       ['helm', 'cran'].includes(config.format) &&
         small(tr('Selected packages · ') + config.components.join(', ')),
       config.format === 'conda' && small(condaTargets(config.architectures)),
-      config.format === 'ipk' && small(ipkWarning),
-      config.format === 'cran' && small(cranWarning),
+      config.format === 'ipk' && small(ipkWarning()),
+      config.format === 'cran' && small(cranWarning()),
       config.format === 'cran' &&
         input.mode === 'proxy' &&
         small(tr('Download required sources and sync again before forking.')),
-      config.format === 'apk' && div('box', who(config.architectures.join(', ')), div('', apkWarning)),
-      config.format === 'arch' && div('box', who(config.suite || 'pkgpod'), div('', pacmanWarning)),
+      config.format === 'apk' && div('box', who(config.architectures.join(', ')), div('', apkWarning())),
+      config.format === 'arch' && div('box', who(config.suite || 'pkgpod'), div('', pacmanWarning())),
       input.images && mono(input.images.join(', ')),
       config.key && mono(tr('Upstream public key · ') + config.key),
       ...keyAddresses(config).map(([label, address]) => div('', small(label), mono(address))),
@@ -505,9 +504,8 @@ function sourceEditor(repos, { presets }, start) {
   ];
 }
 
-async function syncView(name, container) {
+async function syncView(name, container, source) {
   const path = '/sources/' + encodeURIComponent(name);
-  const source = await api(path);
   const { input, version, files, bytes: size, checked_at, last_error } = source;
   const { config } = input;
   const error = alertBox();
@@ -581,10 +579,11 @@ async function syncView(name, container) {
         ['helm', 'cran'].includes(config.format) &&
           small(tr('Selected packages · ') + config.components.join(', ')),
         config.format === 'conda' && small(condaTargets(config.architectures)),
-        config.format === 'ipk' && small(ipkWarning),
-        config.format === 'cran' && small(cranWarning),
-        config.format === 'apk' && div('box', who(config.architectures.join(', ')), div('', apkWarning)),
-        config.format === 'arch' && div('box', who(config.suite || 'pkgpod'), div('', pacmanWarning)),
+        config.format === 'ipk' && small(ipkWarning()),
+        config.format === 'cran' && small(cranWarning()),
+        config.format === 'apk' &&
+          div('box', who(config.architectures.join(', ')), div('', apkWarning())),
+        config.format === 'arch' && div('box', who(config.suite || 'pkgpod'), div('', pacmanWarning())),
         input.images && mono(input.images.join(', ')),
         addressRow(tr('Upstream URL'), input.url),
         addressRow(tr('Public URL'), publicBase(config)),

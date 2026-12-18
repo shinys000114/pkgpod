@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
-import { ref, onUnmounted, watch } from 'vue';
+import { ref, onUnmounted, watch, computed } from 'vue';
 import { Bell, X } from '@lucide/vue';
 import { PopoverRoot, PopoverContent, PopoverTrigger, PopoverPortal, PopoverClose } from 'reka-ui';
 import { useI18n } from 'vue-i18n';
 import { useShell } from './session';
 const { locale } = useI18n();
 const store = useShell();
-const title = locale.value === 'ko' ? '알림' : 'Notifications';
+const title = computed(() => (locale.value === 'ko' ? '알림' : 'Notifications'));
 const recent = ref<{ text: string; time: string }[]>([]);
 const fresh = ref(false);
 function add(e: Event) {

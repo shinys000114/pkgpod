@@ -3,7 +3,7 @@ import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import { createI18n } from 'vue-i18n';
 import { createRouter, createMemoryHistory } from 'vue-router';
-import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { VueQueryPlugin } from '@tanstack/vue-query';
 import Shell from './Shell.vue';
 import App from './App.vue';
 import { toast } from './views/fields';
@@ -11,12 +11,7 @@ import './base.css';
 import { useShell, type Session } from './session';
 import './design.css';
 
-const client = new QueryClient({
-  defaultOptions: {
-    queries: { retry: false, staleTime: 10000, refetchOnWindowFocus: false },
-    mutations: { retry: false },
-  },
-});
+import { client } from './views/lifetime';
 const pinia = createPinia();
 const i18n = createI18n({
   legacy: false,
@@ -74,14 +69,23 @@ const i18n = createI18n({
 const shell = useShell(pinia);
 const router = createRouter({
   history: createMemoryHistory(),
-  routes: [{ path: '/:pathMatch(.*)*', component: Shell }],
+  routes: [
+    { path: '/', component: Shell },
+    { path: '/@', children: [{ path: ':area/:rest(.*)*', component: Shell, name: 'management' }] },
+    { path: '/:repo', children: [{ path: ':tab?/:rest(.*)*', component: Shell, name: 'repository' }] },
+  ],
 });
 // The console owns browser history, including the bare OIDC callback root.
 // Observe explicit navigation without rewriting / to /#/ on startup.
 function syncRoute() {
   void router.replace(location.hash.slice(1) || '/');
 }
-window.addEventListener('hashchange', syncRoute);
+window.addEventListener('hashchange', async () => {
+  const destination = location.hash;
+  await router.replace(destination.slice(1) || '/');
+  if (destination === location.hash)
+    window.dispatchEvent(new CustomEvent('pkgpod:route', { detail: router.currentRoute.value }));
+});
 window.addEventListener('pkgpod:cancel-route', syncRoute);
 window.addEventListener('pkgpod:session', (event) => {
   const session = (event as CustomEvent<Session>).detail;

@@ -1,8 +1,9 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
+import { watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { Download, ArrowDown, ArrowUp, ArrowUpDown } from '@lucide/vue';
-import { useVueTable, getCoreRowModel, getSortedRowModel } from '@tanstack/vue-table';
+import { type SortingState, useVueTable, getCoreRowModel, getSortedRowModel } from '@tanstack/vue-table';
 type Entry = {
   name: string;
   version?: string;
@@ -13,10 +14,12 @@ type Entry = {
   open: () => void;
   url: string;
 };
-const props = defineProps<{ rows: Entry[] }>();
+const props = defineProps<{ rows: Entry[]; initialSorting: SortingState }>();
+const emit = defineEmits<{ sort: [sorting: SortingState] }>();
 const { locale } = useI18n();
 const label = (en: string, ko: string) => (locale.value === 'ko' ? ko : en);
 const table = useVueTable({
+  initialState: { sorting: props.initialSorting },
   get data() {
     return props.rows;
   },
@@ -29,6 +32,10 @@ const table = useVueTable({
   getCoreRowModel: getCoreRowModel(),
   getSortedRowModel: getSortedRowModel(),
 });
+watch(
+  () => table.getState().sorting,
+  (sorting) => emit('sort', sorting),
+);
 const download = label('Download', '다운로드');
 </script>
 <template>

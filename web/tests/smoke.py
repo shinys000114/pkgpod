@@ -773,11 +773,13 @@ def identity(page, url, password, signing=False, upstream=None):
         address = dialog.get_by_label("제출 주소", exact=True).input_value()
         assert address.startswith(url + "/r/")
         submission.goto(address)
-        with submission.expect_navigation():
-            submission.locator("#language").select_option("en")
+        language = submission.locator("#language").element_handle()
+        language.select_option("en")
+        expect(submission.locator("html")).to_have_attribute("lang", "en")
         expect(submission.get_by_label("File to submit")).to_be_visible()
-        with submission.expect_navigation():
-            submission.locator("#language").select_option("ko")
+        language.select_option("ko")
+        expect(submission.locator("html")).to_have_attribute("lang", "ko")
+        assert language.evaluate("n => n.isConnected")
         submission.get_by_label("제출할 파일").set_input_files(file("draft.txt", b"sample"))
         submission.get_by_role("button", name="파일 제출").click()
         expect(submission.get_by_role("status")).to_contain_text("검토 대기")
@@ -1979,23 +1981,25 @@ def source_workflow(page, url, upstream, publish, root):
     assert page.request.get(url + "/cloud-directory/" + relative).body() == b"disk-image"
     main.locator(".tabs").get_by_role("link", name="설치 안내").click()
     expect(link(relative)).to_have_count(0)
-    button("공개 파일 목록 열기").click()
+    with page.expect_response(lambda r: "/cloud-directory/files?" in r.url and "limit=101" in r.url) as initial:
+        button("공개 파일 목록 열기").click()
+    first = initial.value.json()
+    assert len(first["files"]) == 101
     expect(link(relative)).to_be_visible()
     expect(link("part-100.txt")).to_have_count(0)
-    button("다음 파일").click()
+    with page.expect_response(lambda r: "/cloud-directory/files?" in r.url and "after=" in r.url) as tail:
+        button("다음 파일").click()
+    assert tail.value.json()["version"] == first["version"]
     expect(link("part-100.txt")).to_be_visible()
     expect(link(relative)).to_have_count(0)
     main.get_by_label("공개 파일 경로 검색").fill("arm64")
     expect(link(relative)).to_be_visible()
     expect(button("다음 파일")).not_to_be_visible()
-    with page.expect_response(lambda r: "/cloud-directory/files?" in r.url and "limit=101" in r.url) as initial:
-        link("파일").click()
-    first = initial.value.json()
-    assert len(first["files"]) == 101
+    # Both tabs can use these pinned pages. Check the actual rows without
+    # requiring a second network response for the same snapshot.
+    link("파일").click()
     expect(main.locator("tbody tr")).to_have_count(100)
-    with page.expect_response(lambda r: "/cloud-directory/files?" in r.url and "after=" in r.url) as tail:
-        button("다음 파일").click()
-    assert tail.value.json()["version"] == first["version"]
+    button("다음 파일").click()
     expect(button("part-100.txt")).to_be_visible()
     button("이전 파일").click()
     expect(button(relative)).to_be_visible()
@@ -2803,13 +2807,17 @@ def language_workflow(browser, url):
         expect(dialog).to_contain_text("Check the name")
         page.keyboard.press("Escape")
         picker = page.get_by_role("combobox", name="Language")
-        with page.expect_navigation():
-            picker.select_option("ko")
+        initial_picker = picker.element_handle()
+        picker.select_option("ko")
+        expect(page.locator("html")).to_have_attribute("lang", "ko")
+        assert initial_picker.evaluate("n => n.isConnected")
         expect(page.locator("main h1")).to_have_text("전체 저장소")
         page.reload()
         expect(page.locator("html")).to_have_attribute("lang", "ko")
-        with page.expect_navigation():
-            page.get_by_role("combobox", name="언어").select_option("en")
+        korean_picker = page.get_by_role("combobox", name="언어").element_handle()
+        korean_picker.select_option("en")
+        expect(page.locator("html")).to_have_attribute("lang", "en")
+        assert korean_picker.evaluate("n => n.isConnected")
         page.set_viewport_size({"width": 320, "height": 720})
         for route, heading in [("sources", "Mirrors and proxies"), ("operations", "Operations"),
                                ("groups", "Repository groups"), ("projects", "Projects"),
@@ -2824,6 +2832,7 @@ def language_workflow(browser, url):
 
 
 def main():
+    from list_navigation import list_navigation, repository_frame
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True, type=Path)
     parser.add_argument("--playwright-browser", action="store_true",
@@ -2849,6 +2858,9 @@ def main():
                 trash_workflow(context.new_page(), url)
             with instance(options.bin.resolve()) as url:
                 discovery_workflow(context.new_page(), url)
+            with instance(options.bin.resolve()) as url:
+                list_navigation(context.new_page(), url)
+                repository_frame(context.new_page(), url)
             context.close()
             queue_workflow(browser, options.bin.resolve())
             password = secrets.token_hex(16)

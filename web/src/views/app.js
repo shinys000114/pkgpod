@@ -17,6 +17,7 @@ import {
   accountView,
 } from './identity';
 import { nextTick } from 'vue';
+import { authorize, leave, onLeave, viewState, invalidateReads, readOnce, forget } from './lifetime';
 import PublishedFiles from '../PublishedFiles.vue';
 import {
   setupChecklist,
@@ -49,6 +50,7 @@ import {
   foldDatesButton,
 } from './upload';
 import { savedBranch, referencesView } from './refs';
+import { publicationPaths } from './publicationPaths';
 import { ociComponent, ociRoute, ociView } from './oci';
 import { mergeView } from './merge';
 import { passkeysAvailable } from './passkeys';
@@ -142,8 +144,17 @@ async function api(path, body, method = 'POST', signal) {
             : {};
   const res = await fetch('/api/v1' + path, { cache: 'no-store', signal, ...options });
   const result = await res.json().catch(() => null);
+  if (res.status === 401 || res.status === 403) forget();
+  if (res.ok && options.method && path !== '/published-directory') invalidateReads();
   if (!res.ok || !result) throw requestError(path, res.status, result);
   return result;
+}
+export function snapshotRead(repo, version, params, signal) {
+  const path = endpoint(repo) + '/files' + query({ version, ...params });
+  return readOnce('snapshot', path, (abort) => api(path, undefined, undefined, abort), signal);
+}
+export function sharedRead(path, signal) {
+  return readOnce('management', path, (abort) => api(path, undefined, undefined, abort), signal);
 }
 function requestError(path, status, result) {
   if (
@@ -382,6 +393,13 @@ function home(repos, session, sources) {
     return;
   }
   const result = div('');
+  const body = el('tbody', {});
+  const listing = table(
+    tr('All repositories'),
+    [[tr('Repository name')], [tr('Type'), '20%', 'medium'], [tr('Version'), '19%'], ['', '145']],
+    body,
+  );
+  const cardsView = div('cards');
   const rows = btn(tr('Table'), () => change('rows'), '', 'rows');
   const cards = btn(tr('Cards'), () => change('cards'), '', 'grid');
   const filter = search(tr('Search repositories'), render);
@@ -417,7 +435,7 @@ function home(repos, session, sources) {
     }
     if (!filtered.length) return result.set(noMatches());
     const grid = podNavigation.layout() === 'cards';
-    const body = grid ? div('cards') : el('tbody', {});
+    const entries = [];
     for (const { name, head, group, profile } of filtered) {
       const source = sources.get(name);
       const kind = group
@@ -460,26 +478,14 @@ function home(repos, session, sources) {
         copy(name + tr(' Copy console URL'), new URL(url, location).href),
         link(tr('Open'), url, 'btn'),
       );
-      body.add(
-        grid
-          ? div('card', label, div('row spread', badge(kind, 'subtle'), version), controls)
-          : el('tr', {}, td(label), td(kind, 'medium'), td(version), td(controls)),
-      );
+      const row = grid
+        ? div('card', label, div('row spread', badge(kind, 'subtle'), version), controls)
+        : el('tr', {}, td(label), td(kind, 'medium'), td(version), td(controls));
+      entries.push(retain(row, 'home:' + name));
     }
-    result.set(
-      grid
-        ? body
-        : table(
-            tr('All repositories'),
-            [
-              [tr('Repository name')],
-              [tr('Type'), '20%', 'medium'],
-              [tr('Version'), '19%'],
-              ['', '145'],
-            ],
-            body,
-          ),
-    );
+    (grid ? cardsView : body).set(...entries);
+    const layout = grid ? cardsView : listing;
+    if (result.items[0] !== layout) result.set(layout);
   }
 }
 
@@ -590,7 +596,14 @@ function validPath(path) {
 function publish(repo, snapshot, rules, deletions = [], branch = null, format = null, apt = null) {
   const staged = [];
   const pending = div('');
-  const existing = new Set(snapshot.files.map((f) => f.path));
+  const existing = publicationPaths(snapshot, (params, signal) =>
+    api(
+      endpoint(repo) + '/files' + query({ version: snapshot.version, ...params }),
+      undefined,
+      undefined,
+      signal,
+    ),
+  );
   const removed = new Set(deletions);
   const input = el('input', {
     type: 'file',
@@ -666,6 +679,43 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
     hint.props.hidden = !staged.some((item) => item.file.size >= uploadChunkSize);
     submit.set(icon('upload'), tr('Publish new version'));
   };
+  let timer, check;
+  function stopCheck() {
+    clearTimeout(timer);
+    check?.abort();
+  }
+  dialog.addEventListener('close', stopCheck, { once: true });
+  function checkTargets(delay = 0) {
+    stopCheck();
+    for (const row of staged) row.update();
+    submit.props.disabled = !staged.length && !deletions.length;
+    if (!snapshot.partial || staged.length + removed.size > (policy?.changes ?? 1000)) return;
+    const paths = staged
+      .map((item) => item.target.value)
+      .filter((path) => validPath(path) && existing.has(path) === undefined);
+    if (!paths.length) return;
+    submit.props.disabled = true;
+    const controller = new AbortController();
+    check = controller;
+    timer = setTimeout(async () => {
+      try {
+        await existing.check(paths, controller.signal);
+        if (controller.signal.aborted) return;
+        for (const row of staged) row.update();
+        submit.props.disabled = false;
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        error.set(
+          explain(err),
+          btn(tr('Retry'), () => {
+            error.set();
+            checkTargets();
+          }),
+        );
+      }
+    }, delay);
+  }
   const suite =
     apt &&
     select(
@@ -683,8 +733,8 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
     invalidate();
     for (const row of staged) {
       if (!row.edited) row.target.value = suggested(row.file);
-      row.update();
     }
+    checkTargets();
   }
   if (apt) {
     suite.props.onChange = () => {
@@ -713,14 +763,20 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
           return;
         }
         const replace = existing.has(target.value);
-        label.text = replace ? tr('Replace file') : tr('New file');
+        label.text =
+          replace === undefined
+            ? validPath(target.value)
+              ? tr('Checking version and paths.')
+              : ''
+            : replace
+              ? tr('Replace file')
+              : tr('New file');
       };
-      update();
       const item = { file, target, update, edited: false };
       target.props.onInput = () => {
         item.edited = true;
         invalidate();
-        update();
+        checkTargets(180);
       };
       const row = div(
         'pending',
@@ -733,7 +789,7 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
             row.remove();
             countFiles();
             invalidate();
-            submit.props.disabled = !staged.length && !deletions.length;
+            checkTargets();
           }),
         ),
       );
@@ -742,7 +798,7 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
       if (file.size >= uploadChunkSize) hint.props.hidden = false;
     }
     countFiles();
-    submit.props.disabled = !staged.length && !deletions.length;
+    checkTargets();
   }
   input.props.onChange = () => {
     add(input.element.files);
@@ -805,7 +861,15 @@ function publish(repo, snapshot, rules, deletions = [], branch = null, format = 
         invalid = null;
         seen.add(target.value);
       }
-      for (const path of rules?.required_paths || []) {
+      const required = rules?.required_paths || [];
+      if (snapshot.partial && required.length) {
+        check = new AbortController();
+        await existing.check(
+          required.filter((path) => !seen.has(path)),
+          check.signal,
+        );
+      }
+      for (const path of required) {
         if (removed.has(path) || (!existing.has(path) && !seen.has(path))) {
           throw new Error(tr('Required file missing. ') + path);
         }
@@ -1050,59 +1114,124 @@ function filePager(render) {
 
 // The extra row determines whether there is another page. Keep only the
 // current page and a stack of exclusive path cursors for backward navigation.
-function snapshotPager(load, initial, render, pending) {
-  let cursors = [];
-  let rows = initial;
-  let term = '';
-  let generation = 0;
-  let timer, controller;
-  const status = el('small', { role: 'status' });
-  const previous = btn(tr('Previous files'), () => fetchPage(term, cursors.slice(0, -1)));
-  const next = btn(tr('Next files'), () => fetchPage(term, [...cursors, rows[99].path]));
-  const view = div('row wrap end', previous, status, next);
-  function display() {
-    previous.props.disabled = !cursors.length;
-    next.props.disabled = rows.length <= 100;
-    const start = cursors.length * 100;
-    status.text = rows.length ? start + 1 + '–' + (start + Math.min(100, rows.length)) : '0';
-    view.props.hidden = previous.props.disabled && next.props.disabled;
-    render(rows.slice(0, 100));
+// History entries only retain navigation controls. The rows always come from
+// the currently authorized snapshot, including after a back/forward traversal.
+function snapshotPager(load, initial, render, results, options = {}) {
+  const { version, key = 'snapshot', pathOnly = false, label = tr('Search paths or hashes') } = options;
+  const entry = viewState();
+  if (!entry[key] || entry[key].version !== version) {
+    entry[key] = { version, term: '', prefix: '', cursors: [], sorting: [] };
   }
-  function fetchPage(q, stack, delay = 0) {
+  const state = entry[key];
+  const paged = initial.length > 100;
+  let rows = initial;
+  let timer, controller, scrollFrame;
+  let disposed = false;
+  const status = el('small', { role: 'status' });
+  const previous = btn(tr('Previous files'), () =>
+    show(state.term, state.prefix, state.cursors.slice(0, -1)),
+  );
+  const next = btn(tr('Next files'), () =>
+    show(state.term, state.prefix, [...state.cursors, rows[99].path]),
+  );
+  const view = div('row wrap end', previous, status, next);
+  const filter = search(label, () => show(input.value, '', [], paged ? 180 : 0));
+  const input = filter.find('input');
+  input.value = state.term;
+  function cancel() {
     clearTimeout(timer);
-    const id = ++generation;
     controller?.abort();
+    window.cancelAnimationFrame(scrollFrame);
+  }
+  onLeave(() => {
+    disposed = true;
+    cancel();
+    state.scroll = window.scrollY;
+  });
+  function display() {
+    show(state.term, state.prefix, paged ? state.cursors : [], 0, true);
+  }
+  function folder(prefix) {
+    input.value = '';
+    show('', prefix, []);
+  }
+  function show(term, prefix, cursors, delay = 0, restore = false) {
+    if (disposed) return;
+    cancel();
+    const active = document.activeElement;
+    const focus = [previous, next].find((item) => item.element === active);
+    const q = term.toLowerCase();
+    function commit(data) {
+      results.props['aria-busy'] = 'false';
+      rows = data;
+      Object.assign(state, { term, prefix, cursors });
+      previous.props.disabled = !cursors.length;
+      next.props.disabled = rows.length <= 100;
+      const start = cursors.length * 100;
+      status.text = rows.length ? start + 1 + '–' + (start + Math.min(100, rows.length)) : '0';
+      view.props.hidden = previous.props.disabled && next.props.disabled;
+      render(rows.slice(0, 100), prefix);
+      if (focus && document.activeElement === document.body) {
+        (focus.props.disabled ? (focus === next ? previous : next) : focus).focus();
+      }
+      if (restore && state.scroll) {
+        scrollFrame = window.requestAnimationFrame(() => {
+          if (view.active) window.scrollTo(0, state.scroll);
+        });
+      }
+    }
+    if (!prefix && !q && !cursors.length) return commit(initial);
+    if (!paged) {
+      return commit(
+        initial.filter((file) =>
+          prefix
+            ? file.path.startsWith(prefix)
+            : file.path.toLowerCase().includes(q) || (!pathOnly && file.sha256.includes(q)),
+        ),
+      );
+    }
     controller = new AbortController();
-    const focus = [next, previous].find((item) => item.element === document.activeElement);
+    const { signal } = controller;
     next.props.disabled = previous.props.disabled = true;
-    view.props.hidden = false;
-    pending();
-    status.text = localized('Loading…', '불러오는 중…');
-    timer = setTimeout(async () => {
+    results.props['aria-busy'] = 'true';
+    const fetchPage = async () => {
+      if (signal.aborted) return;
+      view.props.hidden = false;
+      status.text = localized('Loading…', '불러오는 중…');
       try {
-        const state = await load(
-          { limit: 101, q, ...(stack.length ? { after: stack.at(-1) } : {}) },
-          controller.signal,
+        const page = await load(
+          {
+            limit: 101,
+            ...(prefix ? { q: prefix, mode: 'prefix' } : { q }),
+            ...(cursors.length ? { after: cursors.at(-1) } : {}),
+          },
+          signal,
         );
-        if (id !== generation || !view.active) return;
-        rows = state.files;
-        cursors = stack;
-        term = q;
-        display();
-        if ((focus === next || focus === previous) && document.activeElement === document.body) {
-          (focus.props.disabled ? (focus === next ? previous : next) : focus).focus();
-        }
+        if (!signal.aborted) commit(page.files);
       } catch (err) {
-        if (id !== generation) return;
+        if (signal.aborted) return;
+        results.props['aria-busy'] = 'false';
+        // A retryable transport error can retain the previous page. Losing
+        // access must also retire its selection, actions and local inventory.
+        if (err.status === 401 || err.status === 403) {
+          results.set();
+          if (view.active) {
+            frame = null;
+            screenView.set(pageFailure(err));
+          }
+          return;
+        }
         status.set(
           explain(err),
           ' ',
-          btn(localized('Retry', '재시도'), () => fetchPage(q, stack)),
+          btn(localized('Retry', '재시도'), () => show(term, prefix, cursors)),
         );
       }
-    }, delay);
+    };
+    if (delay) timer = setTimeout(fetchPage, delay);
+    else fetchPage();
   }
-  return { view, display, search: (value) => fetchPage(value, [], 180) };
+  return { view, filter, display, folder, state };
 }
 
 function filesView(repo, head, rawVersion, container, access, settings, profile) {
@@ -1117,10 +1246,15 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
       undefined,
       signal,
     );
-  return load({ limit: 101 }).then((snapshot) => {
+  const read = (params, signal) => snapshotRead(repo, requested, params, signal);
+  const controller = new AbortController();
+  onLeave(() => controller.abort());
+  return read({ limit: 101 }, controller.signal).then((snapshot) => {
+    if (controller.signal.aborted) return;
     const { files, version } = snapshot;
     const paged = files.length > 100;
-    let current = files.slice(0, 100);
+    let current = [];
+    const inventory = { ...snapshot, partial: paged };
     // A partial page is never a safe input to a whole-directory operation.
     const withInventory = (action) => async (event) => {
       if (!paged) return action(snapshot);
@@ -1145,6 +1279,7 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
       selecting = !selecting;
       selected.clear();
       pick.text = selecting ? tr('Clear selection') : tr('Select files');
+      rows.clear();
       render(current);
     });
     const compare = compareFolderButton(repo, version, load);
@@ -1159,26 +1294,23 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
       access.publish &&
       btn(
         tr('Publish files'),
-        withInventory(async (full) => {
+        async () => {
           const apt = profile?.published === 'deb';
           const view = generation;
           try {
             const config = apt && (await api(endpoint(repo) + '/install')).distribution.config;
             if (view === generation && !dialog.open)
-              publish(repo, full, rules, [], null, apt ? 'deb' : profile?.format, config);
+              publish(repo, inventory, rules, [], null, apt ? 'deb' : profile?.format, config);
           } catch (err) {
             notice(explain(err));
           }
-        }),
+        },
         'primary',
         'upload',
       );
     const remove = btn(
       tr('Delete'),
-      (event) => {
-        const paths = [...selected];
-        return withInventory((full) => publish(repo, full, rules, paths))(event);
-      },
+      () => publish(repo, inventory, rules, [...selected]),
       'danger',
       'delete',
     );
@@ -1188,49 +1320,42 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
         ? localized('Select this page', '현재 페이지 전체 선택')
         : tr('Select all matching files'),
     });
-    const result = div('');
+    const body = el('tbody', {});
+    const columns = [
+      [all, 36],
+      [tr('File path')],
+      [tr('Size'), '22%', 'size'],
+      ['SHA-256', 155, 'wide'],
+      ['', '97', 'actions'],
+    ];
+    const grid = table(tr('File'), columns, body);
+    const message = div('');
+    const result = div('', grid, message);
+    const rows = new Map();
     const totals = div('row spread totals');
-    let prefix = '';
     const crumb = div('row wrap directory-path');
-    function folder(path) {
-      prefix = path;
+    crumb.props.hidden = true;
+    function breadcrumbs(prefix) {
       const parts = prefix.split('/').filter(Boolean);
-      crumb.set(btn(localized('All paths', '전체 경로'), () => folder(''), 'text'));
+      crumb.set(btn(localized('All paths', '전체 경로'), () => pager.folder(''), 'text'));
       parts.forEach((part, i) =>
         crumb.add(
           '/',
-          btn(part, () => folder(parts.slice(0, i + 1).join('/') + '/'), 'text'),
+          btn(part, () => pager.folder(parts.slice(0, i + 1).join('/') + '/'), 'text'),
         ),
       );
       crumb.props.hidden = !prefix;
-      filter.find('input').value = '';
-      if (pager) pager.search('');
-      else render(files.filter((file) => file.path.startsWith(prefix)));
     }
-    crumb.props.hidden = true;
-    const pager =
-      paged &&
-      snapshotPager(
-        (params) => load(prefix && !params.q ? { ...params, q: prefix, mode: 'prefix' } : params),
-        files,
-        render,
-        () => {
-          current = [];
-          result.set();
-          totals.set();
-        },
-      );
-    const filter = search(tr('Search paths or hashes'), (value) => {
-      if (value) {
-        prefix = '';
-        crumb.props.hidden = true;
-      }
-      if (pager) pager.search(value);
-      else
-        render(
-          files.filter((file) => file.path.toLowerCase().includes(value) || file.sha256.includes(value)),
-        );
-    });
+    const pager = snapshotPager(
+      read,
+      files,
+      (items, prefix) => {
+        breadcrumbs(prefix);
+        render(items);
+      },
+      result,
+      { version },
+    );
     const selection = div('row wrap');
     const instructions = pinned
       ? div(
@@ -1291,81 +1416,81 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
         : foldDatesButton(repo, snapshot));
     const toolbar = div(
       'row wrap spread toolbar',
-      filter,
+      pager.filter,
       div('row wrap', inspected.lookup, compare, !canDelete && pick, selection, fold, !pinned && add),
     );
-    container.set(
-      ...[instructions, toolbar, crumb, pager && pager.view, result, totals].filter(Boolean),
-    );
+    container.set(instructions, toolbar, crumb, pager.view, result, totals);
+    function updateSelection() {
+      const count = current.filter((file) => selected.has(file.path)).length;
+      all.checked = count > 0 && count === current.length;
+      all.props.indeterminate = count > 0 && count < current.length;
+      remove.text = selected.size + tr(' selected for deletion');
+      if (fold) fold.props.hidden = selected.size > 0;
+      const buttons = canDelete ? [archive, remove] : [archive];
+      selection.set(...(selected.size ? buttons : []));
+    }
+    all.props.onChange = () => {
+      for (const [path, item] of rows) {
+        if (all.checked) selected.add(path);
+        else selected.delete(path);
+        item.checkbox.checked = all.checked;
+      }
+      updateSelection();
+    };
+    function row(file) {
+      const { path, sha256, size } = file;
+      const checkbox = el('input', {
+        type: 'checkbox',
+        'aria-label': path + tr(' Selected'),
+        checked: selected.has(path),
+      });
+      checkbox.props.onChange = () => {
+        if (checkbox.checked) selected.add(path);
+        else selected.delete(path);
+        updateSelection();
+      };
+      const dir = path.slice(0, path.lastIndexOf('/') + 1);
+      const details = btn(
+        path.slice(dir.length),
+        () => fileInfo(repo, file, version, access, inspected),
+        'text path mono',
+      );
+      const parent = dir && btn(dir, () => pager.folder(dir), 'text path-parent mono');
+      if (parent) parent.props['aria-label'] = localized('Filter by folder ', '폴더로 필터 ') + dir;
+      details.props['aria-label'] = path;
+      details.props['data-entry'] = '';
+      const controls = div(
+        'row end',
+        copy(path + tr(' Copy pinned URL'), new URL(downloadUrl(repo, path, version), location).href),
+        download(repo, path, version),
+      );
+      const node = el(
+        'tr',
+        {},
+        selecting && td(checkbox),
+        td(div('', parent || null, details)),
+        td(mono(bytes(size)), 'size'),
+        td(mono(sha256.slice(0, 12)), 'wide'),
+        td(controls, 'actions'),
+      );
+      return { checkbox, node };
+    }
     function render(filtered) {
       current = filtered;
-      const body = el('tbody', {});
-      const columns = [
-        [tr('File path')],
-        [tr('Size'), '22%', 'size'],
-        ['SHA-256', 155, 'wide'],
-        ['', '97', 'actions'],
-      ];
-      if (selecting) columns.unshift([all, 36]);
-      const update = () => {
-        const count = filtered.filter((file) => selected.has(file.path)).length;
-        all.checked = count > 0 && count === filtered.length;
-        all.props.indeterminate = count > 0 && count < filtered.length;
-        remove.text = selected.size + tr(' selected for deletion');
-        if (fold) fold.props.hidden = selected.size > 0;
-        const buttons = canDelete ? [archive, remove] : [archive];
-        selection.set(...(selected.size ? buttons : []));
-      };
-      all.props.onChange = () => {
-        const checked = all.checked;
-        for (const { path } of filtered) {
-          if (checked) selected.add(path);
-          else selected.delete(path);
-        }
-        render(filtered);
-        all.focus();
-      };
-      for (const file of filtered) {
-        const { path, sha256, size } = file;
-        const checkbox = el('input', {
-          type: 'checkbox',
-          'aria-label': path + tr(' Selected'),
-          checked: selected.has(path),
-        });
-        checkbox.props.onChange = () => {
-          if (checkbox.checked) selected.add(path);
-          else selected.delete(path);
-          update();
-        };
-        const dir = path.slice(0, path.lastIndexOf('/') + 1);
-        const details = btn(
-          path.slice(dir.length),
-          () => fileInfo(repo, file, version, access, inspected),
-          'text path mono',
-        );
-        const parent = dir && btn(dir, () => folder(dir), 'text path-parent mono');
-        if (parent) parent.props['aria-label'] = localized('Filter by folder ', '폴더로 필터 ') + dir;
-        details.props['aria-label'] = path;
-        details.props['data-entry'] = '';
-        const controls = div(
-          'row end',
-          copy(path + tr(' Copy pinned URL'), new URL(downloadUrl(repo, path, version), location).href),
-          download(repo, path, version),
-        );
-        body.add(
-          el(
-            'tr',
-            {},
-            selecting && td(checkbox),
-            td(div('', parent || null, details)),
-            td(mono(bytes(size)), 'size'),
-            td(mono(sha256.slice(0, 12)), 'wide'),
-            td(controls, 'actions'),
-          ),
-        );
+      grid.find('th').props.hidden = !selecting;
+      const visible = new Set(filtered.map(({ path }) => path));
+      for (const path of rows.keys()) {
+        if (!visible.has(path)) rows.delete(path);
       }
-      update();
-      result.set(filtered.length ? table(tr('File'), columns, body) : noMatches());
+      body.set(
+        filtered.map((file) => {
+          if (!rows.has(file.path)) rows.set(file.path, row(file));
+          return rows.get(file.path).node;
+        }),
+      );
+      grid.props.hidden = !filtered.length;
+      message.set(!filtered.length && noMatches());
+      updateSelection();
       totals.set(
         (paged ? localized('On this page ', '현재 페이지 ') : tr('Files ')) +
           filtered.length +
@@ -1374,8 +1499,7 @@ function filesView(repo, head, rawVersion, container, access, settings, profile)
         mono('v' + version),
       );
     }
-    if (pager) pager.display();
-    else render(files);
+    pager.display();
   });
 }
 
@@ -1721,8 +1845,13 @@ async function diffView(repo, head, from, to, container, access) {
     event.preventDefault();
     location.hash = diffUrl(repo, source.valueAsNumber, target.valueAsNumber);
   };
-  container.set(form);
-  const changes = await api(endpoint(repo) + '/diff' + query({ from, to }));
+  container.set(retain(form, repo + ':comparison'));
+  const changes = await api(
+    endpoint(repo) + '/diff' + query({ from, to }),
+    undefined,
+    undefined,
+    navigationReads.signal,
+  );
   const action =
     access.release && from === head && to < head && changes.length
       ? btn(
@@ -1859,14 +1988,25 @@ async function jobsView(repo, id, container, admin) {
     location.hash = jobUrl(repo, input.value);
   };
   const result = div('stack');
-  container.set(div('stack', form, result));
+  const layout = div('stack', retain(form, repo + ':job-lookup'), result);
+  layout.key = repo + ':job-layout';
+  container.set(layout);
   if (!id) {
     result.add(small(tr('Choose a publication in version history or enter a job ID.')));
     if (admin) await jobList(repo, result);
     return;
   }
+  const controller = new AbortController();
+  const { signal } = controller;
+  onLeave(() => controller.abort());
   try {
-    const job = await api(endpoint(repo) + '/jobs/' + encodeURIComponent(id));
+    const job = await api(
+      endpoint(repo) + '/jobs/' + encodeURIComponent(id),
+      undefined,
+      undefined,
+      signal,
+    );
+    if (signal.aborted) return;
     result.add(
       div(
         'card',
@@ -1889,35 +2029,61 @@ async function jobsView(repo, id, container, admin) {
       ),
     );
     if (/^ghb-[a-f0-9]{64}$/.test(job.request_id)) {
-      await githubBuildInfo(repo, job, result).catch(() =>
-        result.add(small(tr('Build provenance unavailable.'))),
+      const build = div('stack');
+      result.add(build);
+      githubBuildInfo(repo, job, build).catch(() =>
+        build.add(small(tr('Build provenance unavailable.'))),
       );
     }
-    const { files } = await api(endpoint(repo) + '/files' + query({ version: job.version }));
+    const title = el('h3', {});
     const list = div('panel');
-    let offset = 0;
     const more = btn(tr('More files'), next);
-    function next() {
-      for (const item of files.slice(offset, offset + 25)) {
-        list.add(div('row wrap spread account-row', mono(item.path), small(bytes(item.size))));
+    const error = el('div', { role: 'alert', class: 'error' });
+    const files = div('stack', error);
+    result.add(files);
+    let cursor = {};
+    let count = 0;
+    async function next() {
+      more.props.disabled = true;
+      error.set();
+      try {
+        const page = await snapshotRead(repo, job.version, { limit: 26, ...cursor }, signal);
+        if (signal.aborted) return;
+        const chunk = page.files.slice(0, 25);
+        if (!count && !chunk.length) return files.remove();
+        if (!count) files.set(title, list, more, error);
+        for (const item of chunk) {
+          list.add(div('row wrap spread account-row', mono(item.path), small(bytes(item.size))));
+        }
+        count += chunk.length;
+        more.props.hidden = page.files.length <= 25;
+        title.text =
+          tr('Published files ') + count + (more.props.hidden ? '' : '+') + localized('', '개');
+        if (chunk.length) cursor = { after: chunk.at(-1).path };
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err.status === 401 || err.status === 403) {
+          result.set(div('error', explain(err)), btn(tr('Retry'), navigate));
+          return;
+        }
+        error.set(explain(err), !count && btn(tr('Retry'), next));
+      } finally {
+        more.props.disabled = false;
       }
-      offset += 25;
-      more.props.hidden = offset >= files.length;
     }
-    if (files.length) {
-      next();
-      result.add(el('h3', {}, tr('Published files ') + files.length + localized('', '개')), list, more);
-    }
+    await next();
   } catch (err) {
-    result.add(div('error', explain(err)));
+    if (!signal.aborted) result.add(div('error', explain(err)));
   }
 }
 
-function repository(repo, [page = 'files', a, b], rights, session, source, candidates, settings) {
+function repository(repo, [page = 'files', a, b], rights, session, origin, candidates, settings) {
+  const source = origin?.input;
   const archived = Boolean(settings?.archived);
   const access = archived ? { ...rights, publish: false, release: false, approve: false } : rights;
   const { name, head } = repo;
   const section = div('');
+  if (page === 'diff' || page === 'jobs') section.key = name + ':' + page;
   const tabs = div('tabs');
   const pinned = (page === 'files' || page === 'oci') && a != null;
   const version = pinned ? Number(a) : head;
@@ -2008,7 +2174,8 @@ function repository(repo, [page = 'files', a, b], rights, session, source, candi
     : session.admin
       ? format + (profile?.mode === 'fork' ? ' · Fork' : ' · Hosted')
       : format;
-  screenView.set(
+  showFrame(
+    name,
     title(
       profile ? [formatIcon(profile.format), ' ', name] : name,
       div(
@@ -2039,14 +2206,14 @@ function repository(repo, [page = 'files', a, b], rights, session, source, candi
         'details',
         { class: 'box', open: rights.paths.length <= 3 },
         el('summary', {}, tr('Files path permissions · ') + rights.paths.length + localized('', '건')),
-        small(grantNotice),
+        small(grantNotice()),
         rights.paths.map((g) => grantSummary(name, g)),
       ),
     );
   if (page === 'oci' && pages.oci) return ociView(repo, a, section, access, session);
   if (page === 'refs' && pages.refs) return referencesView(name, access, settings, section);
   if (page === 'merge' && pages.merge) return mergeView(repo, candidates, section);
-  if (page === 'sync' && source) return syncView(name, section);
+  if (page === 'sync' && source) return syncView(name, section, origin);
   if (page === 'files') {
     if (!head && profile && !source) section.before(startHint(repo));
     return filesView(name, head, a, section, access, settings, profile);
@@ -2080,6 +2247,33 @@ function repository(repo, [page = 'files', a, b], rights, session, source, candi
 }
 
 // Superseded navigation reads can stop. Mutations and transfers keep their own lifetimes.
+// Give Vue stable identities only for the shared frame and the controls of a
+// parameterized route. Mutable editors and tables from other tabs get new keys.
+function retain(field, id) {
+  field.key = id;
+  field.items.forEach((child, index) => {
+    if (child?.tag) retain(child, id + '/' + index + '-' + child.tag);
+  });
+  return field;
+}
+let frame;
+export function showFrame(id, ...children) {
+  for (const field of children) {
+    if (!field) continue;
+    const classes = field.props.class?.split(' ') || [];
+    if (classes.includes('heading')) retain(field, id + ':heading');
+    if (classes.includes('tabs')) {
+      field.key = id + ':tabs';
+      for (const link of field.items) if (link.tag === 'a') link.key = id + ':tab:' + link.text;
+    }
+    if (classes.includes('more-tabs')) {
+      if (frame?.id === id && frame.extra?.props.open) field.props.open = true;
+      retain(field, id + ':extra');
+    }
+  }
+  frame = { id, extra: children.find((f) => f?.props.class === 'more-tabs') };
+  screenView.set(...children);
+}
 let generation = 0,
   navigationReads;
 let currentRoute = location.hash;
@@ -2091,22 +2285,29 @@ function publishedView(repo, section) {
   publishedExplorer = { name: repo.name, explorer };
 }
 
-function hashChanged() {
-  // Only a mounted, authorized explorer can own folder navigation. Explicit
-  // refreshes and changes of repository or tab still reload the full context.
-  const [name, page] = location.hash.slice(2).split('/');
+function hashChanged({ detail }) {
   if (
     publishedExplorer?.explorer.active &&
-    name === publishedExplorer.name &&
-    page === 'published' &&
+    detail.name === 'repository' &&
+    detail.params.repo === publishedExplorer.name &&
+    detail.params.tab === 'published' &&
     !dialog.open
   ) {
     currentRoute = location.hash;
     return;
   }
-  return navigate();
+  return navigate(true);
 }
-async function navigate() {
+
+function pageFailure(err) {
+  return empty(
+    'help',
+    tr('Could not load this page'),
+    explain(err),
+    div('row', btn(tr('Retry'), navigate), link(tr('All repositories'), '#/', 'btn')),
+  );
+}
+async function navigate(transition = false) {
   if (
     main.querySelector('[data-dirty=true]') &&
     !confirm(localized('Discard your unsaved changes?', '저장하지 않은 변경 사항을 버릴까요?'))
@@ -2115,93 +2316,121 @@ async function navigate() {
     window.dispatchEvent(new CustomEvent('pkgpod:cancel-route'));
     return;
   }
-  currentRoute = location.hash;
   if (dialog.hasAttribute('aria-busy')) {
     dialog.addEventListener('close', navigate, { once: true });
     return;
   }
+  const [name, ...parts] = location.hash.slice(2).split('/');
+  const area = name === '@' && Object.hasOwn(accountPages, parts[0]) ? parts[0] : null;
+  const id = name === '@' ? '@/' + area : name;
+  const same = frame?.id === id;
+  currentRoute = location.hash;
   publishedExplorer = null;
   clearTimeout(expiryTimer);
   const current = ++generation;
   navigationReads?.abort();
+  leave();
+  if (transition !== true) invalidateReads();
   navigationReads = new AbortController();
   const { signal } = navigationReads;
   const read = (path) => api(path, undefined, undefined, signal);
   if (dialog.open) dialog.close();
-  const [name, ...parts] = location.hash.slice(2).split('/');
   chromeState.busy = true;
-  screenView.set(el('small', { class: 'loading' }, tr('Loading…')));
+  if (!same) {
+    frame = null;
+    screenView.set(el('small', { class: 'loading' }, tr('Loading…')));
+  }
   document.title = (name || tr('Repository')) + ' · ' + instance.name;
-  const page = name === '@' && Object.hasOwn(accountPages, parts[0]) ? parts[0] : null;
-  chromeState.page = page ? accountPages[page] : name || tr('All');
-  selectDestination(name, page);
+  chromeState.page = area ? accountPages[area] : name || tr('All');
+  selectDestination(name, area);
+  let authorized = false;
   try {
-    const session = await read('/auth/me');
+    if (name && name !== '@' && !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(name))
+      throw Error(tr('Repository not found.'));
+    const context = name && name !== '@' ? await read(endpoint(name) + '/context') : null;
+    const session = context?.session ?? (await read('/auth/me'));
     session.passkeys = !session.dev && (await passkeysAvailable);
     if (current !== generation) return;
+    authorize(session, context);
     podNavigation.begin(session);
     showSession(session);
-    selectDestination(name, page);
-    // The upstream settings endpoint is admin-only. Non-admin views rely on
-    // the effective access flags for all operations.
-    const repoList = read('/repos');
-    const [repos, profiles, sources, account] = await Promise.all([
-      repoList,
-      name !== '@' ? read('/repository-profiles' + (session.admin ? '' : '?readable=true')) : [],
-      session.admin && name !== '@' ? read('/sources') : [],
-      name === '@' ? accountView(parts[0], session, repoList, parts[1]) : null,
-    ]);
-    if (current !== generation) return;
-    if (podNavigation.refresh(repos, name)) return;
-    chromeState.count = repos.length;
-
-    if (account) {
-      screenView.set(...account);
+    selectDestination(name, area);
+    const catalog = () => (session.admin ? sharedRead('/repos', signal) : read('/repos'));
+    if (context) {
+      const { repo, profile, settings, paths } = context;
+      repo.profile = profile;
+      const access = context.access ?? {
+        read: true,
+        paths,
+        publish: paths.some((g) => g.role !== 'reader'),
+      };
+      const merged = parts[0] === 'merge';
+      const managed = session.admin && ['mirror', 'proxy'].includes(profile?.mode);
+      // Selectors for write operations must see new repositories and heads,
+      // including forks published by another client since the last visit.
+      const selecting = merged || (repo.group && parts[0] === 'edit');
+      const [repos, sources, origin] = await Promise.all([
+        selecting ? read('/repos') : !same ? catalog() : null,
+        merged && session.admin ? read('/sources') : [],
+        managed ? read('/sources/' + name) : null,
+      ]);
+      if (current !== generation) return;
+      if (repos) {
+        podNavigation.refresh(repos, name);
+        chromeState.count = repos.length;
+      }
+      if (repo.group && session.admin) {
+        const operation = groupView(repo, parts, repos);
+        authorized = true;
+        await operation;
+      } else {
+        const upstream = new Set(sources.map((item) => item.input.name));
+        const candidates = merged ? repos.filter((r) => !upstream.has(r.name)) : [];
+        const operation = repository(repo, parts, access, session, origin, candidates, settings);
+        authorized = true;
+        await operation;
+      }
       return;
     }
-    const byName = new Map(profiles.map((p) => [p.name, p]));
-    for (const r of repos) r.profile = byName.get(r.name);
-    const repo = repos.find((r) => r.name === name);
-    if (repo?.group && session.admin) {
-      await groupView(repo, parts, repos);
-    } else if (repo) {
-      const source = sources.find((item) => item.input.name === name)?.input;
-      const [access, settings] = await Promise.all([
-        read(endpoint(name) + '/access').catch(async (err) => {
-          if (err.status !== 403 || session.admin) throw err;
-          const paths = await read(endpoint(name) + '/paths');
-          if (!paths.grants.length) throw err;
-          return {
-            read: true,
-            paths: paths.grants,
-            publish: paths.grants.some((g) => g.role !== 'reader'),
-          };
-        }),
-        source || repo.group
-          ? null
-          : read(endpoint(name) + '/settings').catch((err) => {
-              // Only instance admins know which repositories are managed sources.
-              if (!session.admin && err.status === 403) return null;
-              throw err;
-            }),
+    if (name === '@') {
+      const selecting =
+        ['tokens', 'search', 'github', 'releases', 'workspace', 'guide'].includes(area) ||
+        parts[1] === 'new';
+      const repoList = selecting ? read('/repos') : catalog();
+      const [repos, account] = await Promise.all([
+        repoList,
+        accountView(parts[0], session, repoList, parts[1]),
       ]);
-      const upstream = new Set(sources.map((item) => item.input.name));
-      const candidates = parts[0] === 'merge' ? repos.filter((r) => !upstream.has(r.name)) : [];
-      if (current === generation)
-        await repository(repo, parts, access, session, source, candidates, settings);
-    } else if (name) throw new Error(tr('Repository not found.'));
-    else home(repos, session, new Map(sources.map((s) => [s.input.name, s.input])));
+      if (current !== generation) return;
+      if (!account) throw Error(tr('Repository not found.'));
+      podNavigation.refresh(repos, name);
+      chromeState.count = repos.length;
+      showFrame(id, ...account);
+      return;
+    }
+    const [repos, profiles] = await Promise.all([
+      read('/repos'),
+      read('/repository-profiles' + (session.admin ? '' : '?readable=true')),
+    ]);
+    if (current !== generation || podNavigation.refresh(repos, name)) return;
+    chromeState.count = repos.length;
+    const byName = new Map(profiles.map((p) => [p.name, p]));
+    const rows = repos.map((r) => ({ ...r, profile: byName.get(r.name) }));
+    const sources = new Map(
+      profiles.filter((p) => ['mirror', 'proxy'].includes(p.mode)).map((p) => [p.name, p]),
+    );
+    home(rows, session, sources);
   } catch (err) {
     if (current !== generation) return;
     if (err.status === 401) return login();
-    screenView.set(
-      empty(
-        'help',
-        tr('Could not load this page'),
-        explain(err),
-        div('row', btn(tr('Retry'), navigate), link(tr('All repositories'), '#/', 'btn')),
-      ),
-    );
+    if (!chromeState.session && main.querySelector('[autocomplete=username]')) return;
+    const failure = pageFailure(err);
+    if (authorized && frame?.id === id && ![403, 404].includes(err.status)) {
+      screenView.items.at(-1).set(failure);
+    } else {
+      frame = null;
+      screenView.set(failure);
+    }
   } finally {
     if (current === generation) chromeState.busy = false;
   }
@@ -2255,7 +2484,7 @@ function start(content, modalElement) {
   main = content;
   dialog = modalElement;
   bindDialog();
-  window.addEventListener('hashchange', hashChanged);
+  window.addEventListener('pkgpod:route', hashChanged);
   navigate();
 }
 function siteLogo() {

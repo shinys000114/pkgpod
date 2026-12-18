@@ -114,12 +114,14 @@ class Centers(startup.Startup):
                 self.assertEqual(download.value.path().read_bytes(), b"release")
                 page.set_viewport_size({"width": 360, "height": 740})
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
-                with page.expect_navigation():
-                    page.locator("#language").select_option("en")
+                picker = page.locator("#language").element_handle()
+                page.locator("#language").select_option("en")
+                expect(page.get_by_role("combobox", name="Architecture")).to_have_value("amd64")
                 page.get_by_role("link", name="Download product.bin").first.wait_for()
                 page.get_by_role("button", name="Copy hash").first.wait_for()
-                with page.expect_navigation():
-                    page.locator("#language").select_option("ko")
+                page.locator("#language").select_option("ko")
+                expect(page.get_by_role("combobox", name="아키텍처")).to_have_value("amd64")
+                self.assertTrue(picker.evaluate("node => node.isConnected"))
                 page.goto(admin + "/#/@/projects")
                 page.get_by_role("button", name="페이지 추가").click()
                 dialog = page.get_by_role("dialog")

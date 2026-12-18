@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { tr, localized } from './language';
+import { labelMap, tr, localized } from './language';
 import { el } from './fields';
 import { alertBox, who, editor, select, check } from './identity';
 import { btn, badge, small, mono, api, explain, div, field, title, navigate, link, when } from './app';
 import { opsTabs, opsUrl } from './operations';
 
 const installationsApi = '/github/installations';
-const appFeatures = {
+const appFeatures = labelMap(() => ({
   checks: tr('PR checks'),
   comment: tr('PR comment'),
   branch: tr('Branch'),
@@ -14,8 +14,8 @@ const appFeatures = {
   candidate: tr('Candidate bundle'),
   environment: tr('Environment'),
   deployment: tr('Deployment result'),
-};
-const appStates = {
+}));
+const appStates = labelMap(() => ({
   active: tr('Active'),
   suspended: tr('Installation suspended'),
   removed: tr('Removed'),
@@ -26,7 +26,7 @@ const appStates = {
   'rate-limited': tr('API rate limit'),
   'transport-error': tr('Connection failed'),
   pending: tr('Awaiting results'),
-};
+}));
 
 function importAppData(installations, report) {
   const file = el('input', { type: 'file', required: true, accept: '.json,application/json' });

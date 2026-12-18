@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { panels } from './fields';
+import { shallowReactive } from 'vue';
+import { onLeave } from './lifetime';
 import { localized, tr } from './language';
 import { formats, registryInfo, needsKey, distributionRoute } from './distribution';
 import { select, accountUrl, alertBox, accountPages, check } from './identity';
@@ -15,18 +17,16 @@ import {
   mono,
   copy,
   api,
-  endpoint,
   bytes,
   explain,
   createRepo,
   title,
   navigate,
-  query,
   fileInfo,
   downloadUrl,
   noMatches,
   snapshotPager,
-  search,
+  snapshotRead,
   empty,
 } from './app';
 import { el } from './fields';
@@ -365,38 +365,49 @@ function packageHint(format, file) {
 
 async function packageView({ name, head, profile }, section, access) {
   const inspected = inspectedPackages(name, head);
-  const load = (params, signal) =>
-    api(endpoint(name) + '/files' + query({ version: head, ...params }), undefined, undefined, signal);
-  const { files } = await load({ limit: 101 });
+  const load = (params, signal) => snapshotRead(name, head, params, signal);
+  const controller = new AbortController();
+  onLeave(() => controller.abort());
+  const { files } = await load({ limit: 101 }, controller.signal);
+  if (controller.signal.aborted) return;
   const result = div('');
+  const view = el(panels['package-browser'], {});
+  const grid = div('package-browser', view);
+  const message = div('');
+  const pager = snapshotPager(load, files, render, result, { version: head });
+  view.viewProps = shallowReactive({
+    rows: [],
+    initialSorting: pager.state.sorting,
+    onSort: (sorting) => {
+      pager.state.sorting = sorting;
+    },
+  });
   function render(items) {
-    if (items.length) {
-      const view = el(panels['package-browser'], {});
-      view.viewProps = {
-        rows: items.map((file) => {
-          const [nameHint, version, target] = packageHint(profile.format, file);
-          return {
-            name: nameHint,
-            version,
-            target,
-            path: file.path,
-            size: file.size,
-            displaySize: bytes(file.size),
-            open: () => fileInfo(name, file, head, access, inspected),
-            url: downloadUrl(name, file.path, head),
-          };
-        }),
+    view.viewProps.rows = items.map((file) => {
+      const [nameHint, version, target] = packageHint(profile.format, file);
+      return {
+        name: nameHint,
+        version,
+        target,
+        path: file.path,
+        size: file.size,
+        displaySize: bytes(file.size),
+        open: () => fileInfo(name, file, head, access, inspected),
+        url: downloadUrl(name, file.path, head),
       };
-      return result.set(div('package-browser', view));
-    }
-    result.set(noMatches());
+    });
+    grid.props.hidden = !items.length;
+    message.set(!items.length && noMatches());
   }
-  const pager = snapshotPager(load, files, render, () => result.set());
-  const filter = search(tr('Search paths or hashes'), pager.search);
   section.set(
     div(
       'stack',
-      div('row wrap spread', filter, inspected.lookup, badge(formats[profile.format] + ' · v' + head)),
+      div(
+        'row wrap spread',
+        pager.filter,
+        inspected.lookup,
+        badge(formats[profile.format] + ' · v' + head),
+      ),
       small(
         localized(
           'Version and target hints come from filenames. Open a row to inspect the original. Public indexes use package metadata.',
@@ -407,8 +418,10 @@ async function packageView({ name, head, profile }, section, access) {
       result,
     ),
   );
-  if (files.length) pager.display();
-  else {
+  if (files.length) {
+    result.add(grid, message);
+    pager.display();
+  } else {
     pager.view.props.hidden = true;
     result.add(
       empty(

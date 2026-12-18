@@ -21,6 +21,8 @@ import {
   fileInfo,
 } from './app';
 import { el } from './fields';
+import { fileWindows } from './fileWindows';
+import { onLeave } from './lifetime';
 import { tr, localized } from './language';
 import { accountUrl, select, who } from './identity';
 
@@ -29,8 +31,7 @@ const ociComponent = (value) => /^[a-z0-9]+(?:(?:__?|[.]|-+)[a-z0-9]+)*$/.test(v
 
 // The registry protocol addresses the current head. Read a versioned snapshot
 // through the console session instead, including its then-current tag links.
-function ociInventory(repo, files) {
-  const images = new Map();
+function collectImages(images, repo, files) {
   for (const file of files) {
     if (!file.path.startsWith('oci/')) continue;
     const match = /^oci\/(.+)\/@\/(manifests|tags|blobs)\/([^/]+)$/.exec(file.path);
@@ -52,7 +53,6 @@ function ociInventory(repo, files) {
     if (kind === 'tags') entry.tags.push(value);
     else entry.file = file;
   }
-  return images;
 }
 
 function ociCommand(label, command) {
@@ -106,9 +106,43 @@ async function ociView({ name, head }, rawVersion, section, access, session) {
   if (!Number.isSafeInteger(version) || version < 0 || version > head)
     throw new Error(tr('Check repository version.'));
   const historical = version !== head;
-  const inventory = async (n) =>
-    ociInventory(name, (await api(endpoint(name) + '/files' + query({ version: n }))).files);
-  const [images, latest] = await Promise.all([inventory(version), historical && inventory(head)]);
+  const controller = new AbortController();
+  onLeave(() => controller.abort());
+  const read = (version) => (params) =>
+    api(
+      endpoint(name) + '/files' + query({ version, ...params }),
+      undefined,
+      undefined,
+      controller.signal,
+    );
+  const images = new Map();
+  for await (const files of fileWindows(read(version), { mode: 'prefix', q: 'oci/' })) {
+    collectImages(images, name, files);
+  }
+  // A historical tag can point to a manifest that is no longer served.
+  // For a single manifest, use an indexed path lookup rather than searching
+  // the entire current snapshot. For many, batch the manifest lookup.
+  const retained = new Set();
+  if (historical) {
+    const wanted = new Map();
+    for (const image of images.values()) {
+      for (const { file } of image.manifests.values()) {
+        if (file) wanted.set(file.path, file.sha256);
+      }
+    }
+    if (wanted.size) {
+      const selector =
+        wanted.size === 1
+          ? { mode: 'exact', q: wanted.keys().next().value }
+          : { mode: 'literal', q: '/@/manifests/' };
+      for await (const files of fileWindows(read(head), selector)) {
+        for (const file of files) {
+          if (wanted.get(file.path) === file.sha256) retained.add(file.path);
+        }
+        if (retained.size === wanted.size) break;
+      }
+    }
+  }
   const number = el('input', { type: 'number', min: 0, max: head, value: version, required: true });
   const controls = el(
     'form',
@@ -205,7 +239,7 @@ async function ociView({ name, head }, rawVersion, section, access, session) {
       for (; offset < end; offset++) {
         const { image, entry } = matching[offset];
         const { digest, tags, file } = entry;
-        const present = !historical || latest.get(image.name)?.manifests.get(digest)?.file;
+        const present = !historical || (file && retained.has(file.path));
         const action =
           file && present
             ? btn(

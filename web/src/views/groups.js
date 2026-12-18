@@ -7,6 +7,7 @@ import {
   small,
   link,
   publishedView,
+  showFrame,
   snapshotUrl,
   api,
   route,
@@ -33,7 +34,7 @@ import {
   distributionGuide,
   addressRow,
 } from './distribution';
-import { el, screenView } from './fields';
+import { el } from './fields';
 import { forkRepo } from './sources';
 import { preferences } from './workflows';
 
@@ -49,7 +50,7 @@ const liveProxyNote = (proxy) =>
       ),
     ),
   );
-const groupPathHint = tr('Preferences apply to exact input paths only.');
+const groupPathHint = () => tr('Preferences apply to exact input paths only.');
 const groupApi = (name) => '/groups/' + encodeURIComponent(name);
 const memberLinks = (members) =>
   div(
@@ -189,7 +190,7 @@ function publishGroup(preview) {
       members.map((m) => badge(m.repo + ' · v' + m.version, 'subtle')),
     ),
     registryInfo[config.format] &&
-      small(tr('Make selected originals and the new index public. ') + groupPathHint),
+      small(tr('Make selected originals and the new index public. ') + groupPathHint()),
     registryInfo[config.format] &&
       preferred.length > 0 &&
       div(
@@ -397,7 +398,7 @@ async function groupEditor(repos, current, start) {
         : []),
       small(
         registryInfo[config.format]
-          ? groupPathHint
+          ? groupPathHint()
           : tr('Source preferences apply to the entire package name or path.'),
       ),
       choiceRows(preview.choices, changePreference),
@@ -436,7 +437,8 @@ async function groupView({ name, head, profile }, [page = 'files', number], repo
     );
   }
   const fork = btn(tr('Fork'), () => forkRepo({ name, head }, version, false));
-  screenView.set(
+  showFrame(
+    name,
     title(name, div('row', badge(tr('Public v') + head), fork), tr('Group · Public distribution')),
     tabs,
     body,
@@ -524,7 +526,8 @@ async function groupView({ name, head, profile }, [page = 'files', number], repo
       version === head
         ? addressRow(tr('Public URL'), publicBase(distribution.config))
         : small(tr('Historical configuration. The public URL serves the current version.')),
-      registryInfo[distribution.config.format] && small(tr('Combined by input path · ') + groupPathHint),
+      registryInfo[distribution.config.format] &&
+        small(tr('Combined by input path · ') + groupPathHint()),
       liveProxyNote(preview.input.live_proxy),
       memberLinks(preview.input.members),
     ),

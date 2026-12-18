@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { panels } from './fields';
-import { localized, tr } from './language';
+import { labelMap, localized, tr } from './language';
 import { accountUrl, select, editor, alertBox, check, who } from './identity';
 import {
   div,
@@ -10,6 +10,7 @@ import {
   link,
   field,
   api,
+  sharedRead,
   query,
   explain,
   copy,
@@ -31,7 +32,7 @@ import { el } from './fields';
 import { syncRoute, sourceModes, sourceState, sourceInterval, sourcesUrl } from './sources';
 import { formats, distributionRoute } from './distribution';
 
-const opsTabs = {
+const opsTabs = labelMap(() => ({
   doctor: localized('Diagnostics', '진단'),
   permissions: localized('Effective access', '실효 권한'),
   events: localized('Events', '이벤트'),
@@ -43,7 +44,7 @@ const opsTabs = {
   startup: tr('Startup settings'),
   audit: tr('Audit log'),
   alerts: tr('Alerts'),
-};
+}));
 const opsUrl = (tab) => accountUrl('operations') + (tab === 'overview' ? '' : '/' + tab);
 const opsStat = (name, value) => div('row wrap spread', small(name), el('strong', {}, value));
 const opsState = (online) => (online ? badge(tr('Connected'), 'edit') : badge(tr('Unknown'), 'delete'));
@@ -432,14 +433,14 @@ function opsDeliveries(c) {
   );
 }
 
-const deliveryStates = {
+const deliveryStates = labelMap(() => ({
   pending: tr('Pending'),
   sending: tr(' Sending'),
   delivered: tr('Completed'),
   failed: tr('Failed'),
   paused: tr('On hold'),
-};
-const deliveryKinds = {
+}));
+const deliveryKinds = labelMap(() => ({
   'alert.changed': tr('Alert changed'),
   'repository.version': tr('Version committed'),
   'job.completed': tr('Job completed'),
@@ -447,7 +448,7 @@ const deliveryKinds = {
   'channel.changed': tr('Channel changed'),
   'label.changed': tr('Label changed'),
   'reference.changed': tr('Reference changed'),
-};
+}));
 
 async function showDelivery(id) {
   try {
@@ -567,7 +568,7 @@ function opsSource(s, now) {
 }
 
 const queueUrl = (id) => opsUrl('queue') + '/' + id;
-const queueStates = {
+const queueStates = labelMap(() => ({
   waiting: tr('Pending approval'),
   queued: tr('Waiting to run'),
   running: localized('Running', '실행 중'),
@@ -577,13 +578,13 @@ const queueStates = {
   rejected: localized('Rejected', '반려됨'),
   skipped: tr(' Skipped'),
   interrupted: tr('Interrupted'),
-};
-const queueConditions = {
+}));
+const queueConditions = labelMap(() => ({
   success: tr('On success'),
   failure: tr('On failure or rejection'),
   finished: tr('On completion'),
-};
-const queuePin = tr('A local version change prevents execution. The upstream is read at runtime.');
+}));
+const queuePin = () => tr('A local version change prevents execution. The upstream is read at runtime.');
 const queueState = (state) =>
   badge(
     queueStates[state] || state,
@@ -623,7 +624,7 @@ function queueEditor(sources, parent) {
     pin.set(
       opsHeading(tr('Pin base version'), mono(repo.value + ' · v' + source().version)),
       small(source().input.url),
-      small(queuePin),
+      small(queuePin()),
     );
   repo.props.onChange();
   const priority = select(
@@ -720,7 +721,7 @@ function queueEditor(sources, parent) {
 
 function queueDecision(job, action) {
   const [label, description] = {
-    approve: [tr('Approve execution'), tr('The worker syncs once prerequisites are met. ') + queuePin],
+    approve: [tr('Approve execution'), tr('The worker syncs once prerequisites are met. ') + queuePin()],
     reject: [
       tr('Reject job'),
       tr('Job will stop. Jobs waiting for failure, rejection or completion may proceed.'),
@@ -782,7 +783,7 @@ function queueDetail(session, job, sources) {
           link(tr('Result v') + job.result_version, snapshotUrl(input.repo, job.result_version)),
       ),
       current && small(current.input.url),
-      small(queuePin),
+      small(queuePin()),
       small(queueReason(job)),
       actions,
       jobTools(job),
@@ -1115,8 +1116,10 @@ async function operationsView(session, tab) {
   if (!Object.hasOwn(opsTabs, tab)) tab = 'overview';
   // Avoid a full catalog and disk sample on tabs that only use their own reports.
   const [data, sources] = await Promise.all([
-    ['overview', 'sync', 'queue', 'storage', 'deliveries'].includes(tab) ? api('/diagnostics') : null,
-    ['overview', 'sync', 'queue'].includes(tab) ? api('/sources') : [],
+    ['overview', 'sync', 'queue', 'storage', 'deliveries'].includes(tab)
+      ? sharedRead('/diagnostics')
+      : null,
+    ['overview', 'sync', 'queue'].includes(tab) ? sharedRead('/sources') : [],
   ]);
   const body = {
     startup: startupView,

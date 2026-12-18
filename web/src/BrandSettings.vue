@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useQuery, useMutation } from '@tanstack/vue-query';
-import { type Brand, defaults, image } from './brand';
-import { palettes, accessible } from './theme';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query';
+import { useShell } from './session';
+import { type Brand, defaults, image, applyBrand, current } from './brand';
+import { palettes, accessible, preferences } from './theme';
 import * as v from 'valibot';
 const { locale, t } = useI18n();
 const label = (en: string, ko: string) => (locale.value === 'ko' ? ko : en);
@@ -22,24 +23,39 @@ async function request(init?: RequestInit): Promise<Brand> {
     );
   return res.json();
 }
+const store = useShell();
 const draft = ref<Brand>();
+const saved = ref(false);
 const initial = ref('');
 const error = ref('');
-const { isError, refetch } = useQuery({
-  queryKey: ['branding'],
+const client = useQueryClient();
+const queryKey = ['branding', store.owner];
+const { data, isError, refetch } = useQuery({
+  queryKey,
   gcTime: 0,
   refetchOnReconnect: false,
-  queryFn: async ({ signal }) => {
-    const data = await request({ signal });
-    draft.value = data;
-    initial.value = JSON.stringify(data);
-    return data;
-  },
+  refetchOnMount: 'always',
+  queryFn: ({ signal }) => request({ signal }),
 });
 const dirty = computed(() => draft.value && JSON.stringify(draft.value) !== initial.value);
+function initialize(result: Brand) {
+  // A rapid remount (e.g. changing language) can reuse the current query.
+  // Keep form edits out of the query cache and honor the server revision.
+  draft.value = { ...result };
+  initial.value = JSON.stringify(result);
+}
+watch(
+  data,
+  (result) => {
+    if (result && !dirty.value) initialize(result);
+  },
+  { immediate: true },
+);
 const name = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(64));
 const save = useMutation({
   mutationFn: async () => {
+    saved.value = false;
+    error.value = '';
     const data = draft.value!;
     data.name = v.parse(name, data.name);
     return request({
@@ -49,9 +65,11 @@ const save = useMutation({
     });
   },
   onSuccess: (result) => {
-    draft.value = result;
-    initial.value = JSON.stringify(result);
-    location.reload();
+    initialize(result);
+    if (store.owner === queryKey[1]) client.setQueryData(queryKey, result);
+    applyBrand(result);
+    if (!store.personalAppearance) store.prefs = preferences(current);
+    saved.value = true;
   },
   onError: (e) => {
     error.value = e.message;
@@ -105,84 +123,98 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', preventLoss));
     <button @click="refetch()">{{ label('Retry', '다시 시도') }}</button>
   </div>
   <form v-else-if="draft" class="stack" :data-dirty="dirty" @submit.prevent="save.mutate()">
-    <div class="identity-preview" :style="{ borderColor: accessible(draft.color, '#ffffff') }">
-      <img v-if="draft.logo" :src="image(draft.logo)" alt="" />
-      <div>
-        <strong v-if="draft.show_name || !draft.logo">{{ draft.name }}</strong><small>{{
-          draft.description
-        }}</small>
+    <fieldset class="brand-edit stack" :disabled="save.isPending.value">
+      <div class="identity-preview" :style="{ borderColor: accessible(draft.color, '#ffffff') }">
+        <img v-if="draft.logo" :src="image(draft.logo)" alt="" />
+        <div>
+          <strong v-if="draft.show_name || !draft.logo">{{ draft.name }}</strong><small>{{
+            draft.description
+          }}</small>
+        </div>
+        <span class="badge subtle">{{ draft.environment }}</span>
       </div>
-      <span class="badge subtle">{{ draft.environment }}</span>
-    </div>
-    <p>
-      {{
-        label(
-          'These details are public. Personal preferences override the server defaults.',
-          '이 정보는 외부에 공개됩니다. 개인 화면 설정이 서버 기본값보다 우선합니다.',
-        )
-      }}
-    </p>
-    <div class="brand-fields">
-      <label v-for="[field, title, limit] in fields" :key="field" class="field"
-        >{{ title }}<input v-model="draft[field]" :maxlength="limit" :required="field === 'name'"
-      /></label>
-      <label class="field"
-        >{{ t('appearance')
-        }}<select v-model="draft.mode">
-          <option v-for="mode in ['auto', 'light', 'dark', 'contrast']" :key="mode" :value="mode">
-            {{ t(mode) }}
-          </option>
-        </select></label
-      >
-      <label class="field"
-        >{{ t('density')
-        }}<select v-model="draft.density">
-          <option v-for="size in ['comfortable', 'standard', 'compact']" :key="size" :value="size">
-            {{ t(size) }}
-          </option>
-        </select></label
-      >
-      <label class="field"
-        >{{ t('accent') }}<input v-model="draft.color" type="color" list="palette-values" /><datalist
-          id="palette-values"
+      <p>
+        {{
+          label(
+            'These details are public. Personal preferences override the server defaults.',
+            '이 정보는 외부에 공개됩니다. 개인 화면 설정이 서버 기본값보다 우선합니다.',
+          )
+        }}
+      </p>
+      <div class="brand-fields">
+        <label v-for="[field, title, limit] in fields" :key="field" class="field"
+          >{{ title }}<input v-model="draft[field]" :maxlength="limit" :required="field === 'name'"
+        /></label>
+        <label class="field"
+          >{{ t('appearance')
+          }}<select v-model="draft.mode">
+            <option v-for="mode in ['auto', 'light', 'dark', 'contrast']" :key="mode" :value="mode">
+              {{ t(mode) }}
+            </option>
+          </select></label
         >
-          <option v-for="(hex, key) in palettes" :key="key" :value="hex">{{ key }}</option>
-        </datalist></label
-      >
-    </div>
-    <small>PNG · 512 × 512 px · 64 KiB</small>
-    <div v-for="[key, title] in logos" :key="key" class="row wrap">
-      <label class="field flex"
-        >{{ title }}<input type="file" accept="image/png" @change="upload($event, key)"
-      /></label>
-      <template v-if="draft[key]"
-        ><img width="32" :src="image(draft[key])" alt="" /><button
-          type="button"
-          @click="
-            draft[key] = '';
-            if (key === 'logo') draft.show_name = true;
-          "
+        <label class="field"
+          >{{ t('density')
+          }}<select v-model="draft.density">
+            <option v-for="size in ['comfortable', 'standard', 'compact']" :key="size" :value="size">
+              {{ t(size) }}
+            </option>
+          </select></label
         >
-          {{ label('Remove', '제거') }}
-        </button></template
+        <label class="field"
+          >{{ t('accent') }}<input v-model="draft.color" type="color" list="palette-values" /><datalist
+            id="palette-values"
+          >
+            <option v-for="(hex, key) in palettes" :key="key" :value="hex">{{ key }}</option>
+          </datalist></label
+        >
+      </div>
+      <small>PNG · 512 × 512 px · 64 KiB</small>
+      <div v-for="[key, title] in logos" :key="key" class="row wrap">
+        <label class="field flex"
+          >{{ title }}<input type="file" accept="image/png" @change="upload($event, key)"
+        /></label>
+        <template v-if="draft[key]"
+          ><img width="32" :src="image(draft[key])" alt="" /><button
+            type="button"
+            @click="
+              draft[key] = '';
+              if (key === 'logo') draft.show_name = true;
+            "
+          >
+            {{ label('Remove', '제거') }}
+          </button></template
+        >
+      </div>
+      <label v-if="draft.logo"
+        ><input v-model="draft.show_name" type="checkbox" />
+        {{ label('Show name beside logo', '로고 옆에 이름 표시') }}</label
       >
-    </div>
-    <label v-if="draft.logo"
-      ><input v-model="draft.show_name" type="checkbox" />
-      {{ label('Show name beside logo', '로고 옆에 이름 표시') }}</label
-    >
-    <div v-if="error" role="alert" class="error">{{ error }}</div>
-    <div class="row wrap">
-      <button
-        type="submit"
-        class="primary"
-        :disabled="!dirty || save.isPending.value || !draft.name.trim()"
-      >
-        {{ label('Save appearance', '브랜드 설정 저장') }}
-      </button>
-      <button type="button" @click="draft = { ...defaults, revision: draft.revision }">
-        {{ label('Restore defaults', '기본값 복원') }}
-      </button>
-    </div>
+      <div v-if="error" role="alert" class="error">{{ error }}</div>
+      <div class="row wrap">
+        <button
+          type="submit"
+          class="primary"
+          :disabled="!dirty || save.isPending.value || !draft.name.trim()"
+        >
+          {{ label('Save appearance', '브랜드 설정 저장') }}
+        </button>
+        <button type="button" @click="draft = { ...defaults, revision: draft.revision }">
+          {{ label('Restore defaults', '기본값 복원') }}
+        </button>
+      </div>
+    </fieldset>
+    <small v-if="saved && !dirty" role="status">{{
+      label('Appearance saved.', '브랜드 설정을 저장했습니다.')
+    }}</small>
   </form>
 </template>
+
+<style scoped>
+.brand-edit {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+</style>

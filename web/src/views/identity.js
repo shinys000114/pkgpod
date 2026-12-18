@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { panels } from './fields';
-import { localized, tr } from './language';
+import { labelMap, localized, tr } from './language';
 import { el, chromeState, toast, screenView } from './fields';
 import { nextTick } from 'vue';
 import {
@@ -9,6 +9,7 @@ import {
   btn,
   busy,
   api,
+  sharedRead,
   dialog,
   navigate,
   explain,
@@ -33,6 +34,7 @@ import {
   validPath,
 } from './app';
 import { podNavigation } from './navigation';
+import { forget } from './lifetime';
 import { passkeysAvailable, signInWithPasskey, passkeyError, passkeysView } from './passkeys';
 import { opsTabs, opsUrl, startupView, operationsView } from './operations';
 import { formats, keysView, distributionsView } from './distribution';
@@ -53,7 +55,7 @@ function oidcConfig() {
     .catch(() => null);
 }
 
-const accountPages = {
+const accountPages = labelMap(() => ({
   workspace: localized('My workspace', '내 작업 공간'),
   server: localized('Server settings', '서버 설정'),
   guide: localized('Getting started', '시작 안내'),
@@ -73,8 +75,8 @@ const accountPages = {
   distributions: tr('Public distribution'),
   tokens: tr('My tokens'),
   passkeys: tr('My passkeys'),
-};
-const roleNames = {
+}));
+const roleNames = labelMap(() => ({
   reader: tr('Read'),
   publisher: tr('Publish'),
   maintainer: tr('Publish and delete'),
@@ -83,7 +85,7 @@ const roleNames = {
   repository_admin: tr('Repository admin'),
   unprotect: tr('Remove protection'),
   permanent_delete: tr('Permanent deletion permission (action unavailable)'),
-};
+}));
 function accountUrl(key) {
   return '#/@/' + key;
 }
@@ -229,6 +231,7 @@ function showSession(session) {
 }
 
 function login() {
+  forget();
   showSession(null);
   chromeState.page = tr('Sign in');
   document.title = tr('Sign in · pkgpod').replace('pkgpod', () => instance.name);
@@ -820,11 +823,11 @@ async function accountView(key, session, repoList, action) {
   if (key === 'projects') page = await projectsView();
   if (key === 'operations') page = await operationsView(session, action);
   if (key === 'releases') page = await releasesView(await repoList, action);
-  if (key === 'services') page = servicesView(await servicePeople());
+  if (key === 'services') page = servicesView(await servicePeople(sharedRead));
   if (key === 'users' || key === 'teams') {
     const [people, links, manual] = await Promise.all([
-      servicePeople(),
-      api('/directory'),
+      servicePeople(sharedRead),
+      sharedRead('/directory'),
       key === 'teams' ? api('/teams') : null,
     ]);
     people.links = links;
@@ -854,8 +857,8 @@ async function accountView(key, session, repoList, action) {
   return page;
 }
 
-async function servicePeople() {
-  const [people, services] = await Promise.all([api('/people'), api('/service-accounts')]);
+async function servicePeople(read = api) {
+  const [people, services] = await Promise.all([read('/people'), read('/service-accounts')]);
   return { ...people, services };
 }
 
@@ -1185,7 +1188,7 @@ function tokensView(tokens, repos, delegations, session) {
   ];
 }
 
-const grantFormats = {
+const grantFormats = labelMap(() => ({
   files: [
     'Files',
     tr('Directory'),
@@ -1210,7 +1213,7 @@ const grantFormats = {
     'com.example',
     tr('Includes all artifacts in this groupId. Excludes nested groupIds.'),
   ],
-};
+}));
 
 function grantPrefix(repo, format, value) {
   if (format === 'oci') {
@@ -1283,9 +1286,8 @@ function grantSummary(repo, grant) {
   );
 }
 
-const grantNotice = tr(
-  'Also covers Files operations on this path. Public distribution access is separate.',
-);
+const grantNotice = () =>
+  tr('Also covers Files operations on this path. Public distribution access is separate.');
 
 async function directoryRoles(repo, users, teams) {
   const url = endpoint(repo) + '/paths';
@@ -1446,7 +1448,7 @@ async function directoryRoles(repo, users, teams) {
     'identity-render',
     tr('Files path permissions'),
     [
-      small(tr('Grants are additive. Broader roles still apply. ') + grantNotice),
+      small(tr('Grants are additive. Broader roles still apply. ') + grantNotice()),
       div('grant-fields', field(tr('Path target'), subject), field(tr('Path role'), role)),
       div('grant-selector', field(tr('Scope type'), format), target),
       div('grant-summary', hint, error),

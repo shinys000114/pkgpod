@@ -16,10 +16,12 @@ import {
   query,
   endpoint,
   explain,
-  filePager,
+  snapshotPager,
+  snapshotRead,
+  navigate,
+  sharedRead,
   bytes,
   noMatches,
-  search,
   snapshotUrl,
   distributionLocation,
   dialog,
@@ -27,9 +29,11 @@ import {
   modal,
   actions,
 } from './app';
-import { tr, localized } from './language';
+import { labelMap, tr, localized } from './language';
 import { select, option, editor, who, check, alertBox, accountUrl } from './identity';
 import { el } from './fields';
+import { onLeave } from './lifetime';
+import { fileWindows, publicWindow } from './fileWindows';
 import { liveProxyNote } from './groups';
 import { apkWarning } from './sources';
 import { ociRoute } from './oci';
@@ -39,7 +43,7 @@ import { ociRoute } from './oci';
 const distributionRoute = (repo) => route(repo, '/distribution');
 // Groups accept the hosted formats. Upstreams add supported feeds with their available sync modes.
 const sharedFormats = { files: 'Files', deb: 'APT', rpm: 'RPM' };
-const registries = {
+const registries = labelMap(() => ({
   [tr('OS packages')]: {
     apk: ['Alpine APK', tr('Build APKINDEX per architecture from Alpine v2 .apk files.')],
     arch: [
@@ -113,8 +117,8 @@ const registries = {
       tr('Read MANIFEST.json from the .tar.gz produced by ansible-galaxy collection build.'),
     ],
   },
-};
-const registryInfo = Object.assign({}, ...Object.values(registries));
+}));
+const registryInfo = labelMap(() => Object.assign({}, ...Object.values(registries)));
 const registryProxies = [
   'pypi',
   'npm',
@@ -130,11 +134,11 @@ const registryProxies = [
   'composer',
   'galaxy',
 ];
-const formats = {
+const formats = labelMap(() => ({
   oci: 'OCI',
   ...sharedFormats,
   ...Object.fromEntries(Object.entries(registryInfo).map(([id, [label]]) => [id, label])),
-};
+}));
 const publicBase = (c) =>
   c.format === 'oci'
     ? c.host + '/' + c.prefix + '/'
@@ -284,7 +288,7 @@ function distributionsView(releases) {
 function addressRow(label, url) {
   return div('row', div('flex', small(label), mono(url)), copy(label + tr(' Copy'), url));
 }
-const keyScopes = [
+const keyScopes = () => [
   ['host', tr('Host-wide'), '_key.asc'],
   ['repo', tr('Per repository'), 'key.asc'],
   ['central', tr('Central distribution'), 'key.asc'],
@@ -299,7 +303,7 @@ function keyAddresses(config) {
   };
   const routes = config.key_routes || {};
   const rank = ([scope]) => (scope === routes.preferred ? 0 : 1);
-  return keyScopes
+  return keyScopes()
     .filter(([scope]) => config[scope + '_key'])
     .sort((a, b) => rank(a) - rank(b))
     .flatMap(([scope, label, fallback]) =>
@@ -355,7 +359,7 @@ function keyOptions(config, keys, upstream) {
     ),
     small(tr('Publish both keys. Remove the additional key after the deadline and republish.')),
   );
-  const scopes = keyScopes.map(([scope, , fallback]) => {
+  const scopes = keyScopes().map(([scope, , fallback]) => {
     const name = el('input', { value: saved[scope + '_name'] || '', placeholder: fallback });
     const aliases = el('input', {
       value: (saved[scope + '_aliases'] || []).join(', '),
@@ -435,9 +439,14 @@ function rotationDetails(config, extra) {
 function manualInstructions(config) {
   return config.key_routes?.manual || tr('No public key URL enabled. Register the key separately.');
 }
-async function signingHistory(repo, suite) {
+async function signingHistory(repo, suite, signal) {
   const suffix = suite ? query({ suite }) : '';
-  const rows = await api(endpoint(repo) + '/distribution/history' + suffix);
+  const rows = await api(
+    endpoint(repo) + '/distribution/history' + suffix,
+    undefined,
+    undefined,
+    signal,
+  );
   if (!rows.length) return null;
   return el(
     'details',
@@ -493,11 +502,11 @@ async function signingHistory(repo, suite) {
   );
 }
 
-const aptPolicies = {
+const aptPolicies = labelMap(() => ({
   automatic: tr(' Normal (500)'),
   manual: tr('Low priority (1)'),
   upgrades: tr('Allow installed packages to update (100)'),
-};
+}));
 
 const aptSuites = (config) => [config.suite, ...(config.additional_suites || [])];
 
@@ -526,6 +535,7 @@ function aptInstructions(
   { distribution, commands, apt_commands, apt_deb822 },
   preview = false,
   reader = false,
+  signal,
 ) {
   const { repo, config } = distribution;
   const suites = aptSuites(config);
@@ -538,6 +548,8 @@ function aptInstructions(
     ['deb822', 'deb822 (.sources)'],
   ]);
   const detail = div('stack');
+  const history = div('stack');
+  let selectedSuite;
   function show() {
     const suite = picker.value;
     const lines =
@@ -561,14 +573,25 @@ function aptInstructions(
       detail.add(small(tr('No installation command for this suite.')));
     }
     if (preview || reader) return;
-    const history = div('stack', small(tr('Checking signing history.')));
     detail.add(history);
-    signingHistory(repo, suite)
-      .then((rows) => {
-        if (rows) history.set(rows);
-        else history.remove();
+    if (suite === selectedSuite) return;
+    selectedSuite = suite;
+    const rows = div('stack', small(tr('Checking signing history.')));
+    history.set(rows);
+    signingHistory(repo, suite, signal)
+      .then((details) => {
+        if (details) rows.set(details);
+        else rows.remove();
       })
-      .catch((err) => history.set(div('error', explain(err)), btn(tr('Reload signing history'), show)));
+      .catch((err) =>
+        rows.set(
+          div('error', explain(err)),
+          btn(tr('Reload signing history'), () => {
+            selectedSuite = undefined;
+            show();
+          }),
+        ),
+      );
   }
   picker.props.onChange = show;
   style.props.onChange = show;
@@ -812,13 +835,31 @@ function aptSuiteEditor(config, defaults) {
   };
 }
 
-function publicFiles(config, files) {
+async function publicFiles(repo, config, groupFiles, signal) {
+  const { version } = config;
   const result = div('');
-  const pager = filePager(render);
-  function render(value) {
-    const matches = value ? files.filter((file) => file.path.toLowerCase().includes(value)) : files;
+  const label = tr('Search public paths');
+  const load = (params, signal) => {
+    if (groupFiles) {
+      const rows = params.q
+        ? groupFiles.filter((file) => file.path.toLowerCase().includes(params.q))
+        : groupFiles;
+      const start = params.after ? rows.findIndex((file) => file.path === params.after) + 1 : 0;
+      return { files: rows.slice(start, start + params.limit) };
+    }
+    return publicWindow((filter) => snapshotRead(repo, version, filter, signal), params);
+  };
+  const { files } = await load({ limit: 101 }, signal);
+  signal?.throwIfAborted();
+  const pager = snapshotPager(load, files, render, result, {
+    label,
+    key: 'public',
+    version,
+    pathOnly: true,
+  });
+  function render(rows) {
     const links = div('panel');
-    for (const entry of pager.page(matches, value)) {
+    for (const entry of rows) {
       const url = publicObject(config, entry.path);
       links.add(
         div(
@@ -836,14 +877,15 @@ function publicFiles(config, files) {
         ),
       );
     }
-    result.set(matches.length ? links : noMatches());
+    result.set(rows.length ? links : noMatches());
   }
-  render('');
+  const count = groupFiles ? groupFiles.length : files.length > 100 ? '100+' : files.length;
+  if (files.length) pager.display();
   return div(
     'stack',
-    el('h3', {}, tr('Public files ') + files.length + localized('', '개')),
-    !pager.view.props.hidden && search(tr('Search public paths'), render),
-    pager.view,
+    el('h3', {}, tr('Public files ') + count + localized('', '개')),
+    files.length > 100 && pager.filter,
+    files.length > 0 && pager.view,
     files.length > 0 && result,
   );
 }
@@ -855,6 +897,7 @@ async function distributionGuide(
   source = false,
   liveProxy = null,
   reader = false,
+  signal,
 ) {
   const { distribution, key_url, commands, extra_fingerprint } = guide;
   const { repo, config, fingerprint: hash, created_at } = distribution;
@@ -897,11 +940,7 @@ async function distributionGuide(
         ),
       );
     }
-    const load = async () =>
-      publicFiles(
-        config,
-        groupFiles || (await api(endpoint(repo) + '/files' + query({ version: config.version }))).files,
-      );
+    const load = () => publicFiles(repo, config, groupFiles, signal);
     if (source.files_mode === 'directory') {
       const error = alertBox();
       const open = btn(tr('Show public files'), async () => {
@@ -920,8 +959,19 @@ async function distributionGuide(
           open.focus();
         }
       });
-      body.add(small(tr('Opening this list loads all file metadata for this version.')), open, error);
-    } else body.add(await load());
+      body.add(small(tr('Open the list to browse file metadata in pages of 100.')), open, error);
+    } else {
+      const listing = div('stack', small(tr('Loading…')));
+      body.add(listing);
+      async function refresh() {
+        try {
+          listing.set(await load());
+        } catch (err) {
+          if (!signal?.aborted) listing.set(div('error', explain(err)), btn(tr('Retry'), refresh));
+        }
+      }
+      void refresh();
+    }
   } else if (config.key) {
     const addresses = keyAddresses(config);
     body.add(
@@ -951,9 +1001,9 @@ async function distributionGuide(
       ),
     );
   }
-  if (config.format === 'apk') body.add(div('box', apkWarning));
+  if (config.format === 'apk') body.add(div('box', apkWarning()));
   if (config.format === 'deb') {
-    body.add(aptSummary(config), aptInstructions(guide, false, reader));
+    body.add(aptSummary(config), aptInstructions(guide, false, reader, signal));
   } else if (commands.length) {
     const snippet = commands.join('\n');
     body.add(
@@ -975,7 +1025,7 @@ async function distributionGuide(
 
 // All publication flows share host, path, format and public key addresses.
 // Groups and upstreams supply their own controls and confirmation steps.
-function distributionForm(repo, head, config, keys, custom, initial) {
+function distributionForm(repo, head, config, keys, custom, initial, signal) {
   const upstream = custom?.upstream;
   const group = custom && !upstream;
   const version = el('input', { type: 'number', min: 1, max: head, value: head, required: true });
@@ -1307,19 +1357,34 @@ function distributionForm(repo, head, config, keys, custom, initial) {
           throw new Error(tr('Reduce suite component and architecture combinations to 4,096 total.'));
       }
       if (custom) return await custom.review(data);
-      const snapshot = await api(endpoint(repo) + '/files' + query({ version: data.version }));
-      if (!form.active) return;
-      if (
-        data.format === 'terraform' &&
-        !data.key &&
-        snapshot.files.some((file) => file.path.startsWith('providers/'))
-      ) {
-        key.focus();
-        throw new Error(tr('Choose a key to sign Terraform provider checksums.'));
-      }
-      const size = snapshot.files.reduce((n, file) => n + file.size, 0);
-      if (registryInfo[data.format] && snapshot.files.length > 10000) {
-        throw new Error(tr('More than 10,000 source files in this version.'));
+      // Confirmation needs the exact size and count for this pinned version.
+      // Stream pages and keep just the first preview, never an entire inventory.
+      const read = (params) =>
+        api(
+          endpoint(repo) + '/files' + query({ version: data.version, ...params }),
+          undefined,
+          undefined,
+          signal,
+        );
+      let count = 0;
+      let size = 0;
+      let first = [];
+      for await (const batch of fileWindows(read)) {
+        if (!form.active || JSON.stringify(input()) !== JSON.stringify(data)) return;
+        if (!count) first = batch.slice(0, 100);
+        count += batch.length;
+        size += batch.reduce((n, file) => n + file.size, 0);
+        if (
+          data.format === 'terraform' &&
+          !data.key &&
+          batch.some((file) => file.path.startsWith('providers/'))
+        ) {
+          key.focus();
+          throw new Error(tr('Choose a key to sign Terraform provider checksums.'));
+        }
+        if (registryInfo[data.format] && count > 10000) {
+          throw new Error(tr('More than 10,000 source files in this version.'));
+        }
       }
       if (registryInfo[data.format] && size > 128 * 1024 * 1024) {
         throw new Error(tr('Source files exceed 128 MiB. Total ') + bytes(size));
@@ -1331,20 +1396,32 @@ function distributionForm(repo, head, config, keys, custom, initial) {
       const files = el(
         'details',
         {},
-        el('summary', {}, tr('Source files ') + snapshot.files.length + tr(' · ') + bytes(size)),
+        el('summary', {}, tr('Source files ') + count + tr(' · ') + bytes(size)),
       );
-      // A preview can cover thousands of objects. Only create rows on expansion.
-      let cursor = 0;
+      const pageError = alertBox();
       const more = btn(localized('Show more files', '파일 더 보기'), append);
-      function append() {
-        more.remove();
-        const batch = snapshot.files.slice(cursor, cursor + 100);
-        cursor += batch.length;
-        files.add(...batch.map((file) => div('mono', file.path)));
-        if (cursor < snapshot.files.length) files.add(more);
+      let shown = 0,
+        after;
+      async function append() {
+        if (more.props.disabled) return;
+        more.props.disabled = true;
+        pageError.text = '';
+        try {
+          const batch = after ? (await read({ after, limit: 100 })).files : first;
+          if (!files.active) return;
+          more.before(...batch.map((file) => div('mono', file.path)));
+          shown += batch.length;
+          after = batch.at(-1)?.path;
+          more.props.hidden = shown >= count || !after;
+        } catch (err) {
+          if (!signal?.aborted) pageError.text = explain(err);
+        } finally {
+          more.props.disabled = false;
+        }
       }
+      files.add(more, pageError);
       files.props.onToggle = () => {
-        if (files.props.open && !cursor) append();
+        if (files.props.open && !shown) append();
       };
       const removed =
         config?.format === 'deb' && data.format === 'deb'
@@ -1584,25 +1661,47 @@ async function distributionView(
   profile,
   reader = false,
 ) {
-  const guide = await api(endpoint(repo) + '/install').catch((err) => {
-    if (err.status !== 404) throw err;
-    return null;
-  });
+  const controller = new AbortController();
+  const { signal } = controller;
+  onLeave(() => controller.abort());
+  const optional = (suffix) =>
+    api(endpoint(repo) + suffix, undefined, undefined, signal).catch((err) => {
+      if (err.status !== 404) throw err;
+      return null;
+    });
+  // Installation may use a preferred alias. Only edit the canonical address
+  // from /distribution and never combine different publication generations.
+  const editable = !reader && !source && !archived && !access.approval_required && head;
+  const installation = optional('/install');
+  const controls =
+    editable &&
+    Promise.allSettled([
+      profile?.published ? optional('/distribution') : null,
+      profile?.format === 'oci' && !profile.published ? [] : sharedRead('/keys', signal),
+    ]);
+  const guide = await installation;
+  if (signal.aborted) return;
   if (reader) {
     container.set(
       guide
-        ? div('card distribution', await distributionGuide(guide, head, null, false, null, true))
+        ? div('card distribution', await distributionGuide(guide, head, null, false, null, true, signal))
         : small(tr('No public distribution')),
     );
     return;
   }
   if (source) {
     if (!guide) throw new Error(tr('Installation instructions unavailable.'));
-    container.set(div('card distribution', await distributionGuide(guide, head, null, source)));
+    container.set(
+      div('card distribution', await distributionGuide(guide, head, null, source, null, false, signal)),
+    );
     return;
   }
   const stack = div('stack');
-  if (guide) stack.add(div('card distribution', await distributionGuide(guide, head)));
+  container.set(stack);
+  if (guide)
+    stack.add(
+      div('card distribution', await distributionGuide(guide, head, null, false, null, false, signal)),
+    );
   else
     stack.add(
       div(
@@ -1625,7 +1724,30 @@ async function distributionView(
       ),
     );
   } else {
-    const original = guide && (await api(endpoint(repo) + '/distribution')).config;
+    const [origin, keys] = await controls;
+    if (signal.aborted) return;
+    if (origin.status === 'rejected' || keys.status === 'rejected') {
+      const message = explain(origin.status === 'rejected' ? origin.reason : keys.reason);
+      stack.add(div('error', message), btn(tr('Retry'), navigate));
+      return;
+    }
+    // Missing or stale profile hints must not turn an edit into a fresh
+    // publication. Verify unexpected changes against the canonical record.
+    const current = guide && !profile?.published ? await optional('/distribution') : origin.value;
+    if (current?.generation !== guide?.distribution.generation) {
+      stack.add(
+        div(
+          'error',
+          localized(
+            'Distribution changed. Reload to edit.',
+            '배포가 변경되었습니다. 다시 불러온 뒤 편집하세요.',
+          ),
+        ),
+        btn(tr('Retry'), navigate),
+      );
+      return;
+    }
+    const original = current?.config;
     if (original) {
       stack.add(
         div(
@@ -1644,7 +1766,7 @@ async function distributionView(
       stack.add(link(localized('Open OCI instructions', 'OCI 사용 안내'), ociRoute(repo), 'btn'));
     else
       stack.add(
-        distributionForm(repo, head, original || undefined, await api('/keys'), null, profile?.format),
+        distributionForm(repo, head, original || undefined, keys.value, null, profile?.format, signal),
       );
   }
   stack.add(
@@ -1654,7 +1776,6 @@ async function distributionView(
       link(tr('All public distributions'), accountUrl('distributions'), 'btn'),
     ),
   );
-  container.set(stack);
 }
 
 export {

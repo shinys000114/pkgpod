@@ -36,9 +36,8 @@ import { ociComponent } from './oci';
 
 const releasesUrl = accountUrl('releases');
 const channelsUrl = releasesUrl + '/channels';
-const channelHint = tr(
-  'A channel points to a bundle. Moving it preserves public distributions and download URLs.',
-);
+const channelHint = () =>
+  tr('A channel points to a bundle. Moving it preserves public distributions and download URLs.');
 const mayShare = (access) => access?.maintain && !access.approval_required;
 const sharesApi = (repo) => endpoint(repo) + '/shares';
 
@@ -428,7 +427,7 @@ function assignChannel(bundle, channels) {
       summary,
       evidence,
       memberLinks(bundle.pins),
-      small(channelHint),
+      small(channelHint()),
     ],
     tr('Save channel'),
     () => {
@@ -521,7 +520,7 @@ async function releasesView(repos, action) {
   const heading = title(
     tr('Releases'),
     action !== 'new' && link(tr('Create bundle'), releasesUrl + '/new', 'btn primary'),
-    channelHint,
+    channelHint(),
   );
   if (action === 'new') return [heading, tabs, bundleForm(repos)];
   const channels = await api('/channels');

@@ -385,7 +385,7 @@
   "Installation URL · ": "설치 안내에 사용한 주소 · ",
   "Provider metadata includes the public key for verifying checksum signatures.": "공급자 메타데이터에 체크섬 서명 검증용 공개키가 포함됩니다.",
   "Upstream public key · ": "업스트림 공개키 · ",
-  "Opening this list loads all file metadata for this version.": "목록을 열면 이 버전의 전체 파일 정보를 불러옵니다.",
+  "Open the list to browse file metadata in pages of 100.": "목록을 열면 파일 정보를 100개씩 확인할 수 있습니다.",
   "Reopen public files": "공개 파일 목록 다시 열기",
   "Show public files": "공개 파일 목록 열기",
   "Append the upstream relative path to the public URL. Only files saved at the last sync appear below.": "공개 주소에 원본의 상대 경로를 붙여 내려받으세요. 아래 목록에는 마지막 동기화 때 저장한 파일만 표시됩니다.",

@@ -6,8 +6,9 @@ import Shell from './Shell.vue';
 import { current as brand, image } from './brand';
 import { Surface, screenView, toast, overlay, chromeState as state } from './views/fields';
 import { start, createRepo, navigate, help } from './views/app';
-import { localized as t, uiLanguage, changeLanguage, tr } from './views/language';
+import { localized as t, language, changeLanguage, prepareLanguage, tr } from './views/language';
 import { podNavigation } from './views/navigation';
+import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 const route = useRoute();
 const host = location.host;
@@ -15,6 +16,40 @@ const production = document.querySelector('meta[name=production]')?.content === 
 const notices = document.querySelector('meta[name=notices]')?.content;
 const main = ref(null),
   dialog = ref(null);
+const { locale } = useI18n();
+async function switchLanguage(event) {
+  const picker = event.target;
+  picker.disabled = true;
+  try {
+    await prepareLanguage(picker.value);
+  } catch {
+    picker.value = language.value;
+    toast.text = t(
+      'Could not load the language. Try again.',
+      '언어를 불러오지 못했습니다. 다시 시도하세요.',
+    );
+    return;
+  } finally {
+    picker.disabled = false;
+  }
+  const dirty = main.value.querySelectorAll('[data-dirty=true]');
+  if (
+    dirty.length &&
+    !confirm(
+      t(
+        'Change language and discard unsaved changes?',
+        '저장하지 않은 변경 사항을 버리고 언어를 변경할까요?',
+      ),
+    )
+  ) {
+    picker.value = language.value;
+    return;
+  }
+  if (!changeLanguage(picker)) return;
+  locale.value = language.value;
+  for (const form of dirty) form.dataset.dirty = 'false';
+  navigate();
+}
 onMounted(() => start(main.value, dialog.value));
 </script>
 <template>
@@ -80,8 +115,8 @@ onMounted(() => start(main.value, dialog.value));
       <select
         id="language"
         :aria-label="t('Language', '언어')"
-        :value="uiLanguage"
-        @change="changeLanguage"
+        :value="language"
+        @change="switchLanguage"
       >
         <option lang="en" value="en">EN</option>
         <option lang="ko" value="ko">한국어</option>

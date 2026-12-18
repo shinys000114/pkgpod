@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { reactive } from 'vue';
 import type { Mode, Density } from './theme';
 export interface Brand {
   revision: number;
@@ -30,7 +31,32 @@ export const defaults: Brand = {
   dark_logo: '',
   favicon: '',
 };
-export const current: Brand =
-  JSON.parse(document.querySelector<HTMLMetaElement>('meta[name=instance]')?.content || 'null') ||
-  defaults;
+export const current: Brand = reactive({
+  ...defaults,
+  ...(JSON.parse(document.querySelector<HTMLMetaElement>('meta[name=instance]')?.content || 'null') ||
+    {}),
+});
 export const image = (data: string) => 'data:image/png;base64,' + data;
+
+export function applyBrand(next: Brand) {
+  if (next.revision < current.revision) return;
+  const suffix = ' · ' + current.name;
+  if (document.title.endsWith(suffix)) {
+    document.title = document.title.slice(0, -suffix.length) + ' · ' + next.name;
+  }
+  Object.assign(current, next);
+  const metadata = document.querySelector<HTMLMetaElement>('meta[name=instance]');
+  if (metadata) metadata.content = JSON.stringify(next);
+  let icon = document.head.querySelector<HTMLLinkElement>('link[rel=icon]');
+  if (!next.favicon) {
+    icon?.remove();
+    return;
+  }
+  if (!icon) {
+    icon = document.createElement('link');
+    icon.rel = 'icon';
+    icon.type = 'image/png';
+    document.head.append(icon);
+  }
+  icon.href = image(next.favicon);
+}
