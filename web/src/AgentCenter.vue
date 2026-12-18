@@ -63,6 +63,7 @@ const config = computed(() => {
     2,
   );
 });
+const originUrl = location.origin;
 const doctor = 'pkgpod --server ' + location.origin + ' mcp doctor';
 async function copyConfig() {
   try {
@@ -106,6 +107,30 @@ async function discover() {
       '관리 주소와 OAuth 설정을 확인하거나 stdio를 사용하세요.',
     );
   }
+}
+const code = ref(''),
+  repo = ref('');
+function pair(approve: boolean) {
+  return run(async () => {
+    const response = await fetch('/mcp/device/decision', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo: repo.value, code: code.value.toUpperCase(), approve }),
+      redirect: 'error',
+    });
+    if (!response.ok)
+      throw new Error(
+        t(
+          'Check the repository, code, browser login and expiry.',
+          '저장소와 코드, 브라우저 로그인 및 만료 여부를 확인하세요.',
+        ),
+      );
+    code.value = '';
+    message.value = approve
+      ? t('Device approved for one hour', '기기를 1시간 동안 승인했습니다.')
+      : t('Device declined', '기기를 거절했습니다.');
+    await refresh();
+  });
 }
 const agents = ref<Agent[]>([]),
   plans = ref<Plan[]>([]),
@@ -195,6 +220,30 @@ onMounted(() => run(refresh));
         )
       }}
     </p>
+    <details class="card stack">
+      <summary>{{ t('Pair a device', '기기 연결') }}</summary>
+      <code>pkgpod --server {{ originUrl }} mcp --stdio --device-repo REPO</code>
+      <p>
+        {{
+          t(
+            'Only approve a code you generated on your own device in the last five minutes. It grants read access to repository metadata, file paths and history for one hour. Never enter a code sent by someone else.',
+            '본인 기기에서 5분 이내에 직접 생성한 코드만 승인하세요. 저장소 메타데이터와 파일 경로, 이력을 1시간 동안 읽을 수 있습니다. 다른 사람이 보낸 코드는 입력하지 마세요.',
+          )
+        }}
+      </p>
+      <label>{{ t('Repository', '저장소') }} <input v-model.trim="repo" autocomplete="off" /></label
+      ><label
+        >{{ t('Device code', '기기 코드') }}
+        <input v-model.trim="code" maxlength="12" autocomplete="off"
+      /></label>
+      <div class="row wrap">
+        <button :disabled="busy || !repo || code.length !== 12" @click="pair(false)">
+          {{ t('Decline', '거절') }}</button
+        ><button :disabled="busy || !repo || code.length !== 12" @click="pair(true)">
+          {{ t('Allow read access for 1 hour', '1시간 읽기 허용') }}
+        </button>
+      </div>
+    </details>
     <details class="card stack">
       <summary>{{ t('Connect a client', '클라이언트 연결') }}</summary>
       <p>

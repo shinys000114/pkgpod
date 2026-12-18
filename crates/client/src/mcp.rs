@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod admin;
 mod catalog;
+mod device;
 mod diagnostics;
 mod operations;
 pub(crate) use admin::operation;
@@ -28,6 +29,10 @@ pub struct Mcp {
     #[arg(long)]
     #[serde(skip)]
     stdio: bool,
+    /// Pair in the web console for one hour of read-only access. Ignores PKGPOD_TOKEN.
+    #[arg(long, requires = "stdio", conflicts_with = "publish_file")]
+    #[serde(skip)]
+    device_repo: Option<String>,
     #[arg(skip)]
     #[serde(skip)]
     delegated: Option<Vec<String>>,
@@ -177,8 +182,13 @@ impl Mcp {
 
 pub(crate) async fn run(api: &Api, scope: Mcp, json: bool) -> Result<()> {
     validate(&scope)?;
-    let delegated =
-        std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
+    let paired = match scope.device_repo.as_deref() {
+        Some(repo) => Some(device::pair(api, repo).await?),
+        None => None,
+    };
+    let api = paired.as_ref().unwrap_or(api);
+    let delegated = paired.is_some()
+        || std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
     let mut scope = scope;
     if delegated && !scope.publish_file.is_empty() {
         return Err(Error::input(

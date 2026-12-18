@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 use tower::ServiceExt;
 
+mod device;
 const METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 const MAX_INTROSPECTION: usize = 64 * 1024;
 
@@ -91,7 +92,7 @@ pub(super) fn configure(
                 .build()
                 .map_err(|_| "Cannot prepare local MCP")?,
         };
-        management.merge(
+        management.merge(device::routes()).merge(
             Router::new()
                 .route("/mcp/local", post(local_rpc))
                 .layer(DefaultBodyLimit::max(MAX_FRAME as usize))
