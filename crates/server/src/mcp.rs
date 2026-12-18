@@ -303,11 +303,10 @@ async fn local_rpc(
     {
         let db = local.database.scoped(actor.clone());
         let tool = tool.to_owned();
-        if !matches!(
-            tokio::task::spawn_blocking(move || db.record_tool(&tool)).await,
-            Ok(Ok(()))
-        ) {
-            return StatusCode::FORBIDDEN.into_response();
+        match tokio::task::spawn_blocking(move || db.record_tool(&tool)).await {
+            Ok(Ok(())) => (),
+            Ok(Err(e)) => return super::error::ApiError::from(e).into_response(),
+            Err(e) => return super::error::internal(e).into_response(),
         }
     }
     let tools = Mcp::delegated(&policy);

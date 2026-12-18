@@ -20,7 +20,7 @@ impl IntoResponse for ApiError {
             .as_nanos();
         let id = format!("{now:x}-{sequence:x}");
         let problem = Problem::new(self.0.as_u16(), self.1, self.2, id.clone());
-        (
+        let mut response = (
             self.0,
             [
                 ("content-type", "application/problem+json"),
@@ -28,7 +28,12 @@ impl IntoResponse for ApiError {
             ],
             Json(problem),
         )
-            .into_response()
+            .into_response();
+        if self.0 == StatusCode::TOO_MANY_REQUESTS {
+            let wait = 60 - (now / 1_000_000_000 % 60) as u64;
+            response.headers_mut().insert("retry-after", wait.into());
+        }
+        response
     }
 }
 pub fn bad(message: impl Into<String>) -> ApiError {
@@ -46,6 +51,7 @@ impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
         let (status, code) = match &e {
             Error::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Error::ApprovalRequired => (StatusCode::CONFLICT, "approval_required"),
             Error::Expired => (StatusCode::GONE, "plan_expired"),

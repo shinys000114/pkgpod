@@ -603,8 +603,8 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "artifact_search",
-        "Find file paths containing a case-sensitive substring at one version.",
-        &["repo", "version", "query", "cursor"],
+        "Find file paths by case-sensitive substring. Defaults to 20 results. Pass nextCursor as cursor for the next page.",
+        &["repo", "version", "query", "cursor", "limit"],
     ),
     Tool(
         "artifact_get",
@@ -697,6 +697,10 @@ impl Tool {
             let value = &args[key];
             match key {
                 "base" | "target" | "version" | "from" | "to" => value.is_u64(),
+                "limit" => {
+                    !fields.contains_key(key)
+                        || value.as_u64().is_some_and(|n| (1..=100).contains(&n))
+                }
                 "cursor" if self.0 == "artifact_search" => file_cursor(args).is_ok(),
                 "cursor" => cursor(args).is_some(),
                 "generation" => !fields.contains_key(key) || value.as_u64().is_some_and(|n| n > 0),
@@ -715,13 +719,14 @@ impl Tool {
         let mut properties = json!({});
         let mut required = Vec::new();
         for &field in self.2 {
-            if !matches!(field, "cursor" | "generation") {
+            if !matches!(field, "cursor" | "generation" | "limit") {
                 required.push(field);
             }
             properties[field] = match field {
                 "base" | "target" | "version" | "from" | "to" => {
                     json!({"type":"integer","minimum":0})
                 }
+                "limit" => json!({"type":"integer","minimum":1,"maximum":100,"default":PAGE}),
                 "generation" => json!({"type":"integer","minimum":1}),
                 "action" => json!({"type":"string","enum":["channel.promote","channel.rollback"]}),
                 "repo" | "channel" if !allowed.is_empty() => {
@@ -916,6 +921,7 @@ impl Session<'_> {
                     return Ok(json!({"repo":repo,"version":version,"file":file}));
                 }
                 let query = args["query"].as_str().unwrap();
+                let limit = args["limit"].as_u64().map_or(PAGE, |n| n as usize);
                 if let Some(key) = file_cursor(args)? {
                     request = request.query(&[("after", key)]);
                 }
@@ -923,20 +929,20 @@ impl Session<'_> {
                     .read(
                         request
                             .query(&[("mode", "literal"), ("q", query)])
-                            .query(&[("limit", PAGE + 1)]),
+                            .query(&[("limit", limit + 1)]),
                     )
                     .await?;
                 if snapshot.version != version
-                    || snapshot.files.len() > PAGE + 1
+                    || snapshot.files.len() > limit + 1
                     || snapshot.files.iter().any(|f| !f.path.contains(query))
                 {
                     return Err(Error::protocol("unexpected file search response"));
                 }
-                let more = snapshot.files.len() > PAGE;
-                snapshot.files.truncate(PAGE);
+                let more = snapshot.files.len() > limit;
+                snapshot.files.truncate(limit);
                 let mut result = json!({"files":snapshot.files});
                 if more {
-                    let path = &snapshot.files[PAGE - 1].path;
+                    let path = &snapshot.files[limit - 1].path;
                     result["nextCursor"] = json!(format!("p-{}", hex::encode(path)));
                 }
                 result["repo"] = json!(repo);

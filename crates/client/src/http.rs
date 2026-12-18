@@ -16,6 +16,8 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 pub(crate) struct Error {
     pub(crate) status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
     pub(crate) code: String,
     message: String,
@@ -32,13 +34,14 @@ impl Error {
     }
 
     pub(crate) fn wait_timeout() -> Self {
-        Self {status:None, request_id:None, code:"wait_timeout".into(),exit_code:6,
+        Self {status:None,retry_after_seconds:None, request_id:None, code:"wait_timeout".into(),exit_code:6,
             message:crate::display::localized("No publication receipt before timeout. Check the repository and request ID using job show.", "시간 내에 게시 결과를 받지 못했습니다. job show 로 저장소와 요청 ID를 확인하세요.").into()}
     }
 
     pub(crate) fn input(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            retry_after_seconds: None,
             request_id: None,
             code: "invalid_input".into(),
             message: message.into(),
@@ -49,6 +52,7 @@ impl Error {
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            retry_after_seconds: None,
             request_id: None,
             code: "conflict".into(),
             message: message.into(),
@@ -59,6 +63,7 @@ impl Error {
     pub(crate) fn protocol(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            retry_after_seconds: None,
             request_id: None,
             code: "invalid_response".into(),
             message: message.into(),
@@ -74,11 +79,12 @@ impl Error {
             409 | 410 | 412 => 3,
             404 => 4,
             408 | 502..=504 => 6,
-            401 | 403 => 7,
+            401 | 403 | 429 => 7,
             _ => 1,
         };
         Self {
             status: Some(status),
+            retry_after_seconds: None,
             request_id: (!problem.request_id.is_empty()).then_some(problem.request_id),
             code: problem.code,
             message: problem.message,
@@ -92,6 +98,9 @@ impl Error {
         } else {
             {
                 let mut message = format!("{}: {}", self.code, self.message);
+                if let Some(seconds) = self.retry_after_seconds {
+                    message.push_str(&format!(" Retry after {seconds}s."));
+                }
                 if let Some(id) = self.request_id {
                     message.push_str(&format!(" [request {id}]"));
                 }
@@ -122,6 +131,7 @@ impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self {
             status: None,
+            retry_after_seconds: None,
             request_id: None,
             code: "io".into(),
             message: e.to_string(),
@@ -134,6 +144,7 @@ impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         Self {
             status: None,
+            retry_after_seconds: None,
             request_id: None,
             code: "transport".into(),
             message: e.to_string(),
@@ -278,10 +289,16 @@ async fn check_response(response: Response) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
+    let retry = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse().ok());
     let problem = response.json::<Problem>().await.unwrap_or_else(|_| {
         Problem::new(status.as_u16(), "http", status.to_string(), String::new())
     });
-    Err(Error::server(status.as_u16(), problem))
+    let mut err = Error::server(status.as_u16(), problem);
+    err.retry_after_seconds = retry;
+    Err(err)
 }
 
 pub(crate) async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {

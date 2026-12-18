@@ -698,6 +698,12 @@ impl Database {
             if c.policy.audience != "mcp" || !c.policy.tools.iter().any(|t| t == tool) {
                 return Err(Error::Forbidden);
             }
+            if c.policy.requests_per_minute>0 && db.execute(
+                "UPDATE delegations SET hits=CASE WHEN window=unixepoch()/60 THEN hits+1 ELSE 1 END,
+                 window=unixepoch()/60 WHERE digest=?1 AND (window<>unixepoch()/60 OR hits<?2)",
+                 params![digest,c.policy.requests_per_minute]).map_err(storage)?!=1 {
+                 return Err(Error::RateLimited);
+            }
             event(db, &c, "tool", "", tool)
         })
     }
@@ -735,7 +741,11 @@ impl Database {
                 return Err(Error::Forbidden);
             }
             let peer = ip.to_string();
-            let changed = db
+            // The MCP transport also carries initialization, discovery and notifications.
+            // Charge its tool budget only in record_tool, after authentication.
+            let changed = if channel=="mcp" {
+                db.execute("UPDATE delegations SET last_ip=?,last_used=unixepoch() WHERE digest=?",params![peer,digest]).map_err(storage)?
+            } else {db
                 .execute(
                     "UPDATE delegations SET last_ip=?1,last_used=unixepoch(),
                    hits=CASE WHEN window=unixepoch()/60 THEN hits+1 ELSE 1 END,
@@ -743,9 +753,9 @@ impl Database {
                  WHERE digest=?2 AND (?3=0 OR window<>unixepoch()/60 OR hits<?3)",
                     params![peer, digest, p.requests_per_minute],
                 )
-                .map_err(storage)?;
+                .map_err(storage)?};
             if changed != 1 {
-                return Err(Error::Forbidden);
+                return Err(Error::RateLimited);
             }
             event(db, &c, "admitted", &peer, action)?;
             db.execute(

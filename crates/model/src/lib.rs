@@ -242,6 +242,7 @@ impl Problem {
             415 => "Unsupported Media Type",
             416 => "Range Not Satisfiable",
             422 => "Unprocessable Content",
+            429 => "Too Many Requests",
             500 => "Internal Server Error",
             502 => "Bad Gateway",
             _ => "Request failed",
@@ -266,6 +267,8 @@ pub enum Error {
     Unauthenticated,
     #[error("permission denied")]
     Forbidden,
+    #[error("Request limit reached. Retry in the next minute.")]
+    RateLimited,
     #[error("an approved rollback plan is required")]
     ApprovalRequired,
     #[error("not found")]
