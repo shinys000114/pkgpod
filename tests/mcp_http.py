@@ -173,6 +173,8 @@ user = "reviewer"
         tools = {t["name"]: t for t in self.rpc(reader, "tools/list")["tools"]}
         with mcp.Mcp.session(self, reviewer) as (_, _, local_tools):
             self.assertEqual(tools, local_tools)
+            self.assertNotIn("job_list", tools)
+            self.assertIn("installation_get", tools)
         account = self.tool(reader, "capabilities_get")
         self.assertEqual(account["transport"], "streamable-http")
         self.assertEqual(account["account"]["name"], "reviewer")

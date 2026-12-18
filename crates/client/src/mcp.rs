@@ -891,7 +891,7 @@ impl Tool {
             "content_preview"
                 | "content_plan_create"
                 | "server_status"
-                | "fork_diff"
+                | "job_list"
                 | "distribution_browse"
                 | "source_list"
                 | "source_get"
@@ -915,7 +915,7 @@ impl Tool {
         ]
         .iter()
         .any(|prefix| self.0.starts_with(prefix))
-            || matches!(self.0, "storage_status" | "installation_get")
+            || self.0 == "storage_status"
     }
     fn valid(&self, args: &Value) -> bool {
         let Some(fields) = args.as_object() else {
