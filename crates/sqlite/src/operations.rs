@@ -242,6 +242,34 @@ fn check(db: &Connection, actor: &Actor, plan: &OperationPlan) -> Result<Option<
 }
 
 impl Operations for Database {
+    fn operation_pending(&self) -> Result<Vec<OperationPlan>> {
+        self.read(|db|{
+            access::require_admin(db,&self.actor)?;
+            let mut q=db.prepare_cached("SELECT id FROM operation_plans WHERE receipt IS NULL AND expires_at>unixepoch() ORDER BY expires_at,id LIMIT 100").map_err(storage)?;
+            let ids=q.query_map([],|r|r.get::<_,String>(0)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+            ids.iter().map(|id|load(db,&self.actor,id)).collect()
+        })
+    }
+
+    fn operation_reject(&self, id: &str) -> Result<OperationPlan> {
+        self.write(|db| {
+            let plan = load(db, &self.actor, id)?;
+            if !matches!(self.actor, Actor::Session(_) | Actor::Development) {
+                return Err(Error::Forbidden);
+            }
+            if plan.result.is_some() {
+                return Err(Error::Policy("Operation already committed".into()));
+            }
+            // Reserve the request ID so a retry cannot silently recreate a rejected plan.
+            db.execute(
+                "UPDATE operation_plans SET expires_at=0 WHERE id=? AND receipt IS NULL",
+                [id],
+            )
+            .map_err(storage)?;
+            load(db, &self.actor, id)
+        })
+    }
+
     fn operation_preview(&self, input: &OperationInput) -> Result<OperationPreview> {
         self.read(|db| inspect(db, &self.actor, input).map(|(preview, _)| preview))
     }

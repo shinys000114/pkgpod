@@ -71,6 +71,8 @@ pub struct PreparedSync {
 }
 
 pub trait Operations: Send + Sync {
+    fn operation_pending(&self) -> Result<Vec<OperationPlan>>;
+    fn operation_reject(&self, id: &str) -> Result<OperationPlan>;
     fn operation_preview(&self, input: &OperationInput) -> Result<OperationPreview>;
     fn operation_save(&self, input: &OperationInput) -> Result<OperationPlan>;
     fn operation_plan(&self, id: &str) -> Result<OperationPlan>;

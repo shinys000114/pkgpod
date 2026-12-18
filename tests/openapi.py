@@ -1221,6 +1221,10 @@ def exercise(port, routes, admin, upstream):
     saved = call("saveOperationPlan", operation)
     assert saved["preview"] == preview and saved["result"] is None
     assert call("getOperationPlan", id=saved["plan_id"]) == saved
+    assert saved in call("listPendingOperations")
+    declined = call("saveOperationPlan", dict(operation, target="declined", request_id="decline-1"))
+    assert call("rejectOperationPlan", id=declined["plan_id"])["expires_at"] == 0
+    call("applyOperationPlan", id=declined["plan_id"], expected=410)
     applied = call("applyOperationPlan", id=saved["plan_id"])
     assert applied["result"]["version"] == 0
     assert call("applyOperationPlan", id=saved["plan_id"]) == applied

@@ -253,7 +253,14 @@ fn planning() -> Router<App> {
         .route("/projects/{id}", get(projects::show).put(projects::edit))
         .route("/projects/{id}/resume", post(projects::resume))
         .route("/operations/preview", post(plans::operation_preview))
-        .route("/operations/plans", post(plans::operation_save))
+        .route(
+            "/operations/plans",
+            get(plans::operation_pending).post(plans::operation_save),
+        )
+        .route(
+            "/operations/plans/{id}/reject",
+            post(plans::operation_reject),
+        )
         .route("/operations/plans/{id}", get(plans::operation_show))
         .route(
             "/operations/plans/{id}/apply",

@@ -61,6 +61,15 @@ pub(super) async fn operation_preview(
         .map(Json)
 }
 
+pub(super) async fn operation_pending(s: Service) -> ApiResult<Json<Vec<m::OperationPlan>>> {
+    s.query(|db| db.operation_pending()).await.map(Json)
+}
+pub(super) async fn operation_reject(
+    s: Service,
+    Path(id): Path<String>,
+) -> ApiResult<Json<m::OperationPlan>> {
+    s.query(move |db| db.operation_reject(&id)).await.map(Json)
+}
 pub(super) async fn operation_save(
     s: Service,
     payload: Payload<m::OperationInput>,

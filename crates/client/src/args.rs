@@ -358,6 +358,10 @@ pub enum Version {
 
 #[derive(Debug, Subcommand)]
 pub enum Plan {
+    /// List up to 100 pending administrative plans in expiry order.
+    Pending,
+    /// Invalidate a pending administrative plan and reserve its request ID.
+    Reject { id: String },
     /// Review the required approvals and active approvers.
     Review { id: String },
     /// Approve a rollback requested by another user.

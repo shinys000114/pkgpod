@@ -371,6 +371,18 @@ async fn execute(command: Command, server: &str, json: bool) -> Result<()> {
                 read(client.post(api.repo(&name, "rollback")?).json(&rollback)).await?;
             print(&version, json)
         }
+        Command::Plan(Plan::Pending) => {
+            let plans: Vec<model::OperationPlan> = api
+                .read(client.get(api.root.join("operations/plans").unwrap()))
+                .await?;
+            display::print_json(&plans)
+        }
+        Command::Plan(Plan::Reject { id }) => {
+            let mut url = api.item("operations/plans", &id)?;
+            url.path_segments_mut().unwrap().push("reject");
+            let plan: model::OperationPlan = api.read(client.post(url)).await?;
+            display::print_json(&plan)
+        }
         Command::Plan(Plan::Review { id }) => {
             let mut url = api.plan(&id)?;
             url.path_segments_mut().expect("HTTP URL").push("review");
