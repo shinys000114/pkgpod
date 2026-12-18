@@ -2619,6 +2619,14 @@ def signed_archive(page, url):
         for args in (["update"], ["download", name+"=1.0-1"]):
             subprocess.run(["apt-get", *args], cwd=root, env=env, check=True, timeout=60)
         assert (root / filename).read_bytes() == archive
+        main.get_by_role("link", name="배포 파일", exact=True).click()
+        expect(main.locator(".published-files")).to_be_visible()
+        heading = main.locator("h1").element_handle()
+        for folder in ("pool/", "main/", "testing/"):
+            main.get_by_role("link", name=folder, exact=True).click()
+        expect(main.get_by_role("link", name=filename, exact=True)).to_have_attribute(
+            "href", url + "/apt-smoke/pool/main/testing/" + filename)
+        assert heading.evaluate("n => n.isConnected")
         main.locator(".tabs").get_by_text("파일", exact=True).click()
         main.get_by_role("button", name="파일 게시", exact=True).click()
         dialog.get_by_label("파일 선택", exact=True).set_input_files(file(filename, archive))
@@ -2642,6 +2650,77 @@ def check_catalog():
     used = {ast.literal_eval(literal) for path in [*VIEWS.glob("*.js"), *(WEB / "src").glob("*.vue")]
             for literal in re.findall(r"""\btr\(\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*,?\s*\)""", path.read_text())}
     assert used == keys, sorted(used ^ keys)
+
+
+def published_navigation(page, filename):
+    """Keep the explorer mounted and limit folder changes to one authorized read."""
+    main = page.locator("main")
+    explorer = main.locator(".published-files")
+
+    def entry(label):
+        return explorer.get_by_role("link", name=label, exact=True)
+
+    main.get_by_role("link", name="배포 파일", exact=True).click()
+    expect(entry("pool/")).to_be_visible()
+    nodes = [main.locator(selector).element_handle()
+             for selector in ("h1", ".tabs", ".more-tabs", ".published-files table", "thead")]
+    main.locator(".more-tabs summary").click()
+    calls = []
+
+    def record(request):
+        path = urlsplit(request.url).path
+        if path.startswith("/api/v1/"):
+            calls.append(path)
+
+    page.on("request", record)
+    try:
+        entry("pool/").press("Enter")
+        expect(entry("main/")).to_be_visible()
+        expect(explorer.locator("table")).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        expect(entry("main/")).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(entry(filename)).to_be_visible()
+        assert page.url.endswith("/published/pool%2Fmain")
+        page.go_back()
+        expect(entry("main/")).to_be_visible()
+        page.go_forward()
+        expect(entry(filename)).to_be_visible()
+        entry("pool").click()
+        expect(entry("main/")).to_be_visible()
+        assert calls == ["/api/v1/published-directory"] * 5, calls
+        assert all(node.evaluate("n => n.isConnected") for node in nodes)
+        expect(main.locator(".more-tabs")).to_have_js_property("open", True)
+
+        # Hold the child request open while going back. The old listing must
+        # remain usable, and a late response must not overwrite the parent.
+        held = []
+        pattern = "**/api/v1/published-directory"
+        page.route(pattern, lambda route: held.append(route), times=1)
+        with page.expect_request(pattern):
+            entry("main/").click()
+        expect(explorer.locator("table")).to_have_attribute("aria-busy", "true")
+        expect(entry("main/")).to_be_visible()
+        page.go_back()
+        expect(explorer.locator("table")).to_have_attribute("aria-busy", "false")
+        held[0].abort()
+        expect(entry("main/")).to_be_visible()
+        expect(explorer.get_by_role("alert")).to_have_count(0)
+
+        # Fail a folder read without losing the working directory or its links.
+        page.route("**/api/v1/published-directory", lambda route: route.fulfill(
+            status=503, json={"message": "offline"}), times=1)
+        entry("main/").click()
+        expect(explorer.get_by_role("alert")).to_contain_text("offline")
+        expect(entry("main/")).to_be_visible()
+        explorer.get_by_role("button", name="다시 시도").click()
+        expect(entry(filename)).to_be_visible()
+        expect(explorer.get_by_role("alert")).to_have_count(0)
+        assert all(node.evaluate("n => n.isConnected") for node in nodes)
+    finally:
+        page.remove_listener("request", record)
+    page.reload()
+    expect(entry(filename)).to_be_visible()
 
 
 def discovery_workflow(page, url):
@@ -2689,10 +2768,7 @@ def discovery_workflow(page, url):
     main.get_by_label("브라우저에 공개 디렉터리 목록 제공").check()
     with page.expect_response(lambda res: res.url.endswith("/repository-profiles") and res.request.method == "POST"):
         main.get_by_role("button", name="기본 설정 저장").click()
-    main.get_by_role("link", name="배포 파일", exact=True).click()
-    main.get_by_role("link", name="pool/", exact=True).click()
-    main.get_by_role("link", name="main/", exact=True).click()
-    expect(main.get_by_role("link", name=filename)).to_be_visible()
+    published_navigation(page, filename)
     page.locator("#management").get_by_text("서버 설정", exact=True).click()
     main.get_by_role("searchbox").fill("캐시")
     expect(main).to_contain_text("cache_bytes")

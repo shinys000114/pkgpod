@@ -6,6 +6,7 @@ import {
   badge,
   small,
   link,
+  publishedView,
   snapshotUrl,
   api,
   route,
@@ -34,7 +35,7 @@ import {
 } from './distribution';
 import { el, screenView } from './fields';
 import { forkRepo } from './sources';
-import { preferences, publishedView } from './workflows';
+import { preferences } from './workflows';
 
 const groupsUrl = accountUrl('groups');
 const liveProxyNote = (proxy) =>
@@ -417,7 +418,7 @@ async function groupEditor(repos, current, start) {
 }
 
 async function groupView({ name, head, profile }, [page = 'files', number], repos) {
-  const version = number == null ? head : Number(number);
+  const version = page === 'published' || number == null ? head : Number(number);
   const body = div('stack');
   const tabs = div('tabs');
   const pages = {
@@ -441,7 +442,7 @@ async function groupView({ name, head, profile }, [page = 'files', number], repo
     body,
   );
   if (page === 'settings' && pages.settings) return body.add(preferences(profile));
-  if (page === 'published' && pages.published) return publishedView({ name, profile }, body, number);
+  if (page === 'published' && pages.published) return publishedView({ name, profile }, body);
   if (!Number.isSafeInteger(version) || version < 1 || version > head)
     throw new Error(tr('Check the group version.'));
   const current = await api(groupApi(name) + query({ version }));

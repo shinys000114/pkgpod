@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { panels } from './fields';
 import { localized, tr } from './language';
-import { formats, registryInfo, needsKey, distributionRoute, publicObject } from './distribution';
+import { formats, registryInfo, needsKey, distributionRoute } from './distribution';
 import { select, accountUrl, alertBox, accountPages, check } from './identity';
 import {
   div,
@@ -16,11 +16,8 @@ import {
   copy,
   api,
   endpoint,
-  td,
-  icon,
   bytes,
   explain,
-  table,
   createRepo,
   title,
   navigate,
@@ -160,87 +157,6 @@ function overview({ name, head, profile: p }, section, source, admin) {
       ),
     ),
   );
-}
-
-async function publishedView({ name, profile }, section, encoded) {
-  const directory = decodeURIComponent(encoded || '');
-  const guide = await api(endpoint(name) + '/install');
-  const { config, generation } = guide.distribution;
-  const folder = (path) => route(name, '/published/' + encodeURIComponent(path));
-  const base = directory ? directory + '/' : '';
-  const crumbs = div('row wrap', link(formats[config.format] + ' v' + config.version, folder('')));
-  if (directory)
-    directory
-      .split('/')
-      .forEach((part, i, parts) => crumbs.add('/', link(part, folder(parts.slice(0, i + 1).join('/')))));
-  const list = el('tbody', {});
-  const status = alertBox();
-  let after = '';
-  const more = btn(tr('More files'), load);
-  async function load() {
-    more.props.disabled = true;
-    try {
-      const page = await api('/published-directory', { name, directory, after, generation });
-      for (const item of page.items) {
-        const path = base + item.path;
-        const url = publicObject(config, path);
-        const dir = item.path.endsWith('/');
-        list.add(
-          el(
-            'tr',
-            {},
-            td(
-              div(
-                'row',
-                icon(dir ? 'box' : 'file'),
-                link(item.path, dir ? folder(path.slice(0, -1)) : url),
-              ),
-            ),
-            td(dir ? '—' : bytes(item.size)),
-            td(mono(item.sha256.slice(0, 12)), 'medium'),
-            td(dir ? '' : copy(tr('Public URL'), url)),
-          ),
-        );
-        after = item.path;
-      }
-      more.props.hidden = !page.more;
-      status.text = '';
-    } catch (err) {
-      status.text = explain(err);
-    } finally {
-      more.props.disabled = false;
-    }
-  }
-  section.set(
-    div(
-      'stack',
-      div(
-        'row wrap spread',
-        crumbs,
-        profile?.browse
-          ? link(tr('Public URL'), publicObject(config, base), 'btn')
-          : link(
-              localized('Enable browser listing', '브라우저 목록 설정'),
-              route(name, profile?.mode === 'group' ? '/settings' : '/overview'),
-              'btn',
-            ),
-      ),
-      small(
-        localized(
-          'Active distribution, including generated indexes. Mirrors and proxies can fetch file bodies on download.',
-          '생성된 색인을 포함한 실제 배포 경로입니다. 미러와 프록시는 다운로드할 때 파일을 가져올 수 있습니다.',
-        ),
-      ),
-      table(
-        tr('File path'),
-        [[tr('File path')], [tr('Size'), '20%'], ['SHA-256', '23%', 'medium'], ['', 52]],
-        list,
-      ),
-      status,
-      more,
-    ),
-  );
-  await load();
 }
 
 function setupChecklist(session, repos) {
@@ -511,7 +427,6 @@ export {
   formatAdvice,
   startHint,
   overview,
-  publishedView,
   setupChecklist,
   gettingStarted,
   preferences,

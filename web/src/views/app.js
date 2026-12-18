@@ -17,13 +17,13 @@ import {
   accountView,
 } from './identity';
 import { nextTick } from 'vue';
+import PublishedFiles from '../PublishedFiles.vue';
 import {
   setupChecklist,
   publicStatus,
   uploadDestination,
   packageView,
   overview,
-  publishedView,
   startHint,
   preferences,
 } from './workflows';
@@ -2032,7 +2032,7 @@ function repository(repo, [page = 'files', a, b], rights, session, source, candi
   );
   if (page === 'packages' && pages.packages) return packageView(repo, section, access);
   if (page === 'overview' && pages.overview) return overview(repo, section, source, session.admin);
-  if (page === 'published' && pages.published) return publishedView(repo, section, a);
+  if (page === 'published' && pages.published) return publishedView(repo, section);
   if (rights.paths)
     tabs.before(
       el(
@@ -2083,6 +2083,29 @@ function repository(repo, [page = 'files', a, b], rights, session, source, candi
 let generation = 0,
   navigationReads;
 let currentRoute = location.hash;
+let publishedExplorer;
+function publishedView(repo, section) {
+  const explorer = el(PublishedFiles, {});
+  explorer.viewProps = { repo };
+  section.set(explorer);
+  publishedExplorer = { name: repo.name, explorer };
+}
+
+function hashChanged() {
+  // Only a mounted, authorized explorer can own folder navigation. Explicit
+  // refreshes and changes of repository or tab still reload the full context.
+  const [name, page] = location.hash.slice(2).split('/');
+  if (
+    publishedExplorer?.explorer.active &&
+    name === publishedExplorer.name &&
+    page === 'published' &&
+    !dialog.open
+  ) {
+    currentRoute = location.hash;
+    return;
+  }
+  return navigate();
+}
 async function navigate() {
   if (
     main.querySelector('[data-dirty=true]') &&
@@ -2097,6 +2120,7 @@ async function navigate() {
     dialog.addEventListener('close', navigate, { once: true });
     return;
   }
+  publishedExplorer = null;
   clearTimeout(expiryTimer);
   const current = ++generation;
   navigationReads?.abort();
@@ -2231,7 +2255,7 @@ function start(content, modalElement) {
   main = content;
   dialog = modalElement;
   bindDialog();
-  window.addEventListener('hashchange', navigate);
+  window.addEventListener('hashchange', hashChanged);
   navigate();
 }
 function siteLogo() {
@@ -2289,6 +2313,7 @@ export {
   snapshotPager,
   changesPanel,
   checkResult,
+  publishedView,
   navigate,
   help,
   start,
