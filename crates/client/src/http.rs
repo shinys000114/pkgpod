@@ -14,10 +14,10 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct Error {
-    status: Option<u16>,
+    pub(crate) status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
-    code: String,
+    pub(crate) code: String,
     message: String,
     exit_code: u8,
 }

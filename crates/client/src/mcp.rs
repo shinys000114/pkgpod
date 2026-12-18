@@ -159,44 +159,105 @@ pub(crate) async fn run(api: &Api, scope: Mcp) -> Result<()> {
         scope,
         phase: Phase::New,
     };
-    let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let size = (&mut input)
-            .take(MAX_FRAME + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if size == 0 {
-            return Ok(());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let reader = tokio::spawn(async move {
+        let mut input = BufReader::new(tokio::io::stdin());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let size = (&mut input)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if size == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            let frame = if size as u64 > MAX_FRAME {
+                while !line.ends_with(b"\n") {
+                    line.clear();
+                    if (&mut input)
+                        .take(MAX_FRAME)
+                        .read_until(b'\n', &mut line)
+                        .await?
+                        == 0
+                    {
+                        break;
+                    }
+                }
+                Err(failure(Value::Null, -32600, "Message too large"))
+            } else {
+                serde_json::from_slice::<Value>(&line)
+                    .map_err(|_| failure(Value::Null, -32700, "Parse error"))
+            };
+            if tx.send(frame).await.is_err() {
+                return Ok(());
+            }
         }
-        let reply = if size as u64 > MAX_FRAME {
-            while !line.ends_with(b"\n") {
-                line.clear();
-                if (&mut input)
-                    .take(MAX_FRAME)
-                    .read_until(b'\n', &mut line)
-                    .await?
-                    == 0
-                {
-                    break;
+    });
+    // Preserve request ordering and bound read-ahead even when a peer floods stdin.
+    let mut queue = std::collections::VecDeque::new();
+    loop {
+        let frame = match queue.pop_front() {
+            Some(frame) => frame,
+            None => match rx.recv().await {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
+        let response = match frame {
+            Err(err) => Some(err),
+            Ok(request) => {
+                let id = request.get("id").cloned();
+                let cancellable = can_retry(&request) && id.is_some();
+                let call = async {
+                    if delegated {
+                        session.forward_checked(request).await
+                    } else {
+                        session.dispatch(request).await
+                    }
+                };
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        value=&mut call => break value,
+                        Some(next)=rx.recv(), if cancellable && queue.len()<4 => {
+                            if let Ok(cancel)=&next
+                                && cancel["jsonrpc"]=="2.0" && cancel["method"]=="notifications/cancelled"
+                                && cancel.get("id").is_none() && cancel["params"].get("requestId")==id.as_ref()
+                            {break None;}
+                            queue.push_back(next);
+                        }
+                    }
                 }
             }
-            Some(failure(Value::Null, -32600, "Message too large"))
-        } else {
-            match serde_json::from_slice(&line) {
-                Ok(request) if delegated => session.forward(request).await?,
-                Ok(request) => session.dispatch(request).await,
-                Err(_) => Some(failure(Value::Null, -32700, "Parse error")),
-            }
         };
-        if let Some(response) = reply {
+        if let Some(response) = response {
             let mut bytes = response.to_string().into_bytes();
             bytes.push(b'\n');
             output.write_all(&bytes).await?;
             output.flush().await?;
         }
+    }
+    reader
+        .await
+        .map_err(|_| Error::protocol("MCP input task failed"))??;
+    Ok(())
+}
+
+fn can_retry(request: &Value) -> bool {
+    match request["method"].as_str() {
+        Some(
+            "tools/list"
+            | "ping"
+            | "resources/list"
+            | "resources/read"
+            | "resources/templates/list",
+        ) => true,
+        Some("tools/call") => TOOLS
+            .iter()
+            .any(|tool| request["params"]["name"] == tool.0 && tool.read_only()),
+        _ => false,
     }
 }
 
@@ -220,7 +281,46 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 impl Session<'_> {
     // The server checks the token. Local opt-ins further restrict the stdio
     // adapter, including when its operator was given a more capable token.
-    async fn forward(&self, request: Value) -> Result<Option<Value>> {
+    async fn forward_checked(&self, request: Value) -> Option<Value> {
+        let retry = can_retry(&request);
+        let first = self.forward(&request).await;
+        let response = if retry
+            && first
+                .as_ref()
+                .is_err_and(|e| e.code == "transport" || matches!(e.status, Some(502..=504)))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.forward(&request).await
+        } else {
+            first
+        };
+        match response {
+            Ok(reply) => reply,
+            Err(e) => {
+                let id = request.get("id")?.clone();
+                let (code, message) = match e.status {
+                    Some(401) => (
+                        -32001,
+                        "Authentication expired or invalid. Reconnect with a valid MCP token.",
+                    ),
+                    Some(403) => (
+                        -32003,
+                        "Permission denied. Check tool and repository grants.",
+                    ),
+                    Some(429) => (-32029, "Rate limit reached. Wait before retrying."),
+                    _ => (
+                        -32000,
+                        "MCP request failed. Check connectivity and server status.",
+                    ),
+                };
+                let mut result = failure(id, code, message);
+                result["error"]["data"] = json!(e);
+                Some(result)
+            }
+        }
+    }
+
+    async fn forward(&self, request: &Value) -> Result<Option<Value>> {
         if request["method"] == "tools/call"
             && let Some(tool) = request["params"]["name"].as_str()
             && let Some(targets) = self.allowed(tool)
@@ -239,7 +339,7 @@ impl Session<'_> {
             .expect("constant route");
         let response = self
             .api
-            .checked(self.api.client.post(url).json(&request))
+            .checked(self.api.client.post(url).json(request))
             .await?;
         if response.status() == reqwest::StatusCode::ACCEPTED {
             return Ok(None);
@@ -327,7 +427,18 @@ impl Session<'_> {
                 let empty = json!({});
                 let args = params.get("arguments").unwrap_or(&empty);
                 if !tool.valid(args) {
-                    return invalid();
+                    let mut error = failure(id.clone(), -32602, "Invalid tool arguments");
+                    let fields = tool.description(&[])["inputSchema"].clone();
+                    let unsupported: Vec<_> = args
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|obj| obj.keys())
+                        .filter(|k| fields["properties"].get(k.as_str()).is_none())
+                        .take(8)
+                        .collect();
+                    error["error"]["data"] =
+                        json!({"tool":tool.0,"unknownFields":unsupported,"expected":fields});
+                    return Some(error);
                 }
                 let (is_error, body) = match self.invoke(tool.0, args).await {
                     Ok(value) => (false, value),
@@ -560,6 +671,9 @@ fn cursor(params: &Value) -> Option<usize> {
 }
 
 impl Tool {
+    fn read_only(&self) -> bool {
+        !self.0.ends_with("plan_create") && !self.0.ends_with("plan_apply")
+    }
     fn admin(&self) -> bool {
         ["bundle_", "channel_", "template_", "mirror_"]
             .iter()
@@ -630,7 +744,7 @@ impl Tool {
         json!({
             "name":self.0,"description":self.1,
             "inputSchema":schema,
-            "annotations":{"readOnlyHint":!self.0.ends_with("plan_create")&&!self.0.ends_with("plan_apply"),
+            "annotations":{"readOnlyHint":self.read_only(),
                            "destructiveHint":self.0.ends_with("plan_apply"),"idempotentHint":true,"openWorldHint":self.0=="mirror_plan_apply"}
         })
     }
