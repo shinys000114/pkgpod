@@ -79,6 +79,7 @@ pub(super) fn configure(
         management
     } else {
         let state = Local {
+            slots: Default::default(),
             database: app.database.clone(),
             api: management.clone().with_state(app.clone()),
             root: Url::parse(address)
@@ -278,8 +279,31 @@ fn route(router: Router, actor: m::Actor) -> ManagementRoute {
         })
     })
 }
+#[derive(Default)]
+struct AgentSlots(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
+);
+impl AgentSlots {
+    fn acquire(&self, actor: &m::Actor, limit: u8) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let m::Actor::Delegated(id) = actor else {
+            return None;
+        };
+        let mut entries = self.0.lock().ok()?;
+        entries.retain(|_, s| s.strong_count() > 0);
+        let pool = entries
+            .get(id)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let pool = Arc::new(tokio::sync::Semaphore::new(limit.into()));
+                entries.insert(id.clone(), Arc::downgrade(&pool));
+                pool
+            });
+        pool.try_acquire_owned().ok()
+    }
+}
 #[derive(Clone)]
 struct Local {
+    slots: Arc<AgentSlots>,
     database: pkgpod_sqlite::Database,
     api: Router,
     root: Url,
@@ -297,10 +321,28 @@ async fn local_rpc(
     if policy.audience != "mcp" || headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let _permit;
     if input["method"] == "tools/call"
         && let Some(tool) = input["params"]["name"].as_str()
         && policy.tools.iter().any(|t| t == tool)
     {
+        let Some(permit) = local
+            .slots
+            .acquire(&actor, policy.mcp_concurrency.unwrap_or(32))
+        else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "1")],
+                Json(m::Problem::new(
+                    429,
+                    "concurrency_limit",
+                    "Wait for an active MCP call to finish".into(),
+                    String::new(),
+                )),
+            )
+                .into_response();
+        };
+        _permit = permit;
         let db = local.database.scoped(actor.clone());
         let tool = tool.to_owned();
         match tokio::task::spawn_blocking(move || db.record_tool(&tool)).await {
@@ -322,7 +364,7 @@ async fn local_rpc(
         .await
     {
         Some(mut reply) if discover && reply["result"].is_object() => {
-            reply["result"]["_meta"] = json!({"pkgpod/repositories":policy.repos,"pkgpod/prefixes":policy.prefixes,"pkgpod/packages":policy.packages,"pkgpod/callsPerMinute":policy.requests_per_minute,"pkgpod/idleSeconds":policy.idle_seconds});
+            reply["result"]["_meta"] = json!({"pkgpod/repositories":policy.repos,"pkgpod/prefixes":policy.prefixes,"pkgpod/packages":policy.packages,"pkgpod/callsPerMinute":policy.requests_per_minute,"pkgpod/idleSeconds":policy.idle_seconds,"pkgpod/utcHours":policy.mcp_utc_hours,"pkgpod/concurrency":policy.mcp_concurrency.unwrap_or(32)});
             Json(reply).into_response()
         }
         Some(reply) => Json(reply).into_response(),

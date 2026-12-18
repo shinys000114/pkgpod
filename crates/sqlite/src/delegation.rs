@@ -16,6 +16,18 @@ fn invalid(msg: &str) -> Error {
     Error::Invalid(msg.into())
 }
 fn validate(p: &Delegation) -> Result<()> {
+    if (p.audience != "mcp" && (!p.mcp_utc_hours.is_empty() || p.mcp_concurrency.is_some()))
+        || p.mcp_utc_hours.len() > 24
+        || p.mcp_utc_hours
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h >= 24 || p.mcp_utc_hours[..i].contains(h))
+        || p.mcp_concurrency.is_some_and(|n| !(1..=32).contains(&n))
+    {
+        return Err(invalid(
+            "MCP only: choose distinct UTC hours 0-23 and concurrency 1-32",
+        ));
+    }
     if p.name.trim().is_empty()
         || p.name.len() > 96
         || p.name.chars().any(char::is_control)
@@ -727,6 +739,10 @@ impl Database {
         self.write(|db| {
             let c = load(db, digest)?;
             let p = &c.policy;
+            if !p.mcp_utc_hours.is_empty(){
+                let hour=db.query_row("SELECT (unixepoch()/3600)%24",[],|r|r.get::<_,u8>(0)).map_err(storage)?;
+                if !p.mcp_utc_hours.contains(&hour){return Err(Error::Forbidden);}
+            }
             let network = p.networks.is_empty()
                 || p.networks
                     .iter()

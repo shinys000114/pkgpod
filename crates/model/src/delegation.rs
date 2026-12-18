@@ -27,6 +27,10 @@ pub struct Delegation {
     pub networks: Vec<String>,
     #[serde(default)]
     pub requests_per_minute: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_utc_hours: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_concurrency: Option<u8>,
     #[serde(default)]
     pub idle_seconds: u32,
     #[serde(default)]

@@ -33,7 +33,7 @@ pub struct Policy {
     #[arg(long="type",default_value="api",value_parser=["api","package","mcp"])]
     audience: String,
     /// Start from a task preset. Explicit --tool replaces the preset tool list.
-    #[arg(long,value_parser=["observer","analyst","operator-assistant","approved-rollback","downloader","new-publisher"])]
+    #[arg(long,value_parser=["observer","historian","analyst","operator-assistant","approved-rollback","downloader","new-publisher"])]
     preset: Option<String>,
     /// Additional actions. Metadata read is always included.
     #[arg(long,value_parser=clap::builder::PossibleValuesParser::new(m::ACTIONS.iter().copied()))]
@@ -50,6 +50,12 @@ pub struct Policy {
     idle_seconds: u32,
     #[arg(long, default_value_t = 0)]
     requests_per_minute: u32,
+    /// Allowed UTC hour (0-23). Repeat to allow more hours. Default all.
+    #[arg(long,value_parser=clap::value_parser!(u8).range(0..=23))]
+    mcp_utc_hour: Vec<u8>,
+    /// Simultaneous MCP tool requests allowed per token on this server.
+    #[arg(long,value_parser=clap::value_parser!(u8).range(1..=32))]
+    mcp_concurrency: Option<u8>,
     /// Cumulative logical bytes published by this token. Zero disables the limit.
     #[arg(long, default_value_t = 0)]
     upload_bytes: u64,
@@ -71,6 +77,7 @@ pub async fn issue(api: &Api, mut p: Policy, json: bool) -> Result<()> {
             "new-publisher" => actions.push(m::CREATE),
             "downloader" => actions.push(m::DOWNLOAD),
             "observer" => (),
+            "historian" => tools.extend(["version_list", "artifact_history"]),
             _ => {
                 actions.push(m::COMPARE);
                 tools.push("version_diff");
@@ -116,6 +123,8 @@ pub async fn issue(api: &Api, mut p: Policy, json: bool) -> Result<()> {
         ttl_seconds: p.ttl_seconds,
         networks: p.network,
         requests_per_minute: p.requests_per_minute,
+        mcp_utc_hours: p.mcp_utc_hour,
+        mcp_concurrency: p.mcp_concurrency,
         idle_seconds: p.idle_seconds,
         upload_bytes: p.upload_bytes,
     };

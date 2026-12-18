@@ -62,6 +62,8 @@ def rust_type(schema):
     if kind == "boolean":
         return "bool"
     if kind == "integer":
+        if schema.get("format") == "uint8":
+            return "u8"
         if schema.get("format") == "uint32":
             return "u32"
         if schema.get("format") == "uint64":
@@ -111,7 +113,7 @@ def check_models():
         schema = SPEC["components"]["schemas"][name]
         expected = {k: rust_type(v) for k, v in schema["properties"].items()}
         assert actual == expected, (name, actual, expected)
-        optional = {"Delegation": {"team", "service", "prefixes", "packages", "publish_packages", "tools", "networks", "requests_per_minute", "idle_seconds", "upload_bytes"}, "GroupInput": {"live_proxy", "write_target"}, "SourceInput": {"images", "files_mode"}, "DistributionInput": {"key_routes","apt_policy","additional_suites","apt_selections"}, "InstallGuide": {"apt_commands", "apt_deb822"}, "KeyRoutes": set(actual)}.get(name, set())
+        optional = {"Delegation": {"team", "service", "prefixes", "packages", "publish_packages", "tools", "networks", "requests_per_minute", "mcp_concurrency", "mcp_utc_hours", "idle_seconds", "upload_bytes"}, "GroupInput": {"live_proxy", "write_target"}, "SourceInput": {"images", "files_mode"}, "DistributionInput": {"key_routes","apt_policy","additional_suites","apt_selections"}, "InstallGuide": {"apt_commands", "apt_deb822"}, "KeyRoutes": set(actual)}.get(name, set())
         assert set(schema.get("required", [])) == actual.keys() - optional, name
         assert schema["additionalProperties"] is False, name
 
