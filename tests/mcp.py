@@ -237,6 +237,74 @@ class Mcp(identity.Identity):
             tool("reference_list", repo=repo)
             self.assertEqual(tool("artifact_history", repo=repo, path="one")["items"][0]["version"], 1)
 
+        scoped = self.cli(admin, "token", "delegate", "--name", "one-file", "--repo", repo,
+                          "--preset", "new-publisher")["token"]
+        with self.session(scoped, "--publish-file", f"{repo}/two={local}") as (_, tool, tools):
+            self.assertEqual(set(tools), {"artifact_publish"})
+            tool("artifact_publish", repo=repo, path="other", base=1, request_id="bad", error=True)
+            tool("artifact_publish", repo=repo, path="two", base=1, request_id="two")
+
+    def test_reviewed_content(self):
+        admin = self.login("owner", self.password)
+        def request(*args):
+            return self.cli(admin, *args)
+
+        def publish(repo, base, name):
+            local = self.root / name
+            local.write_text(name)
+            request("file", "publish", repo, "--expected-version", str(base), "--request-id", name,
+                    "--put", f"{name}={local}")
+
+        for repo in ["main", "other"]:
+            request("repo", "create", repo)
+            publish(repo, 0, repo)
+        request("group", "publish", "combined", "--format", "files", "--prefix", "combined",
+                "--host", self.url.split("://")[1], "--expected-version", "0", "--member", "main@1",
+                "--member", "other@1", "--public")
+        allowed = ["--plan-admin-repo", "main", "--plan-admin-repo", "child",
+                   "--plan-admin-repo", "combined"]
+        with self.session(admin, *allowed) as (_, tool, tools):
+            self.assertIn("content_plan_create", tools)
+            self.assertIn("group_plan_create", tools)
+            self.assertGreaterEqual(tool("server_status")["catalog"]["repositories"], 3)
+
+            def save(action, subject, base):
+                params = dict(repo="main", action="repository." + action, base=base,
+                              request_id=action, subject=subject)
+                preview = tool("content_preview", **params)
+                plan = tool("content_plan_create", **params)
+                self.assertEqual(plan["preview"], preview)
+                return plan["plan_id"]
+
+            def apply(plan_id):
+                applied = request("plan", "apply", plan_id)
+                self.assertEqual(request("plan", "apply", plan_id), applied)
+                return applied["result"]["version"]
+
+            for kind in ["branch", "label", "fixed"]:
+                self.assertEqual(apply(save(kind, "test-" + kind, 1)), 1)
+            refs = tool("reference_list", repo="main")["refs"]
+            self.assertTrue({"test-branch", "test-label", "test-fixed"} <= {r["name"] for r in refs})
+            initial = tool("lifecycle_plan_create", repo="child", action="repository.fork",
+                           base=1, source="main", request_id="fork")
+            self.assertEqual(apply(initial["plan_id"]), 1)
+            publish("child", 1, "added")
+            diff = tool("fork_diff", repo="main", fork="child", version=2, base=1, request_id="diff")
+            self.assertEqual(diff["conflicts"], 0)
+            self.assertEqual(diff["entries"][0]["path"], "added")
+            self.assertEqual(apply(save("merge", "child@2", 1)), 2)
+            summary = tool("group_preview", repo="combined", member="main", version=2)
+            self.assertEqual(summary["conflicts"], 0)
+            change = tool("group_plan_create", repo="combined", member="main", version=2, base=1,
+                          request_id="group")
+            self.assertEqual(apply(change["plan_id"]), 2)
+            self.assertEqual(apply(save("delete_file", "added", 2)), 3)
+            self.assertEqual(tool("artifact_get", repo="main", path="added", version=2)["file"]["size"], 5)
+            tool("artifact_get", repo="main", path="added", version=3, error=True)
+            # Stale requests cannot delete the path at a newer HEAD.
+            tool("content_preview", repo="main", action="repository.delete_file", subject="main",
+                 base=2, request_id="stale", error=True)
+
     def test_device(self):
         from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
         from urllib.error import HTTPError
@@ -410,6 +478,6 @@ if __name__ == "__main__":
     identity.options.bin = identity.options.bin.resolve(strict=True)
     if identity.options.client_bin:
         identity.options.client_bin = identity.options.client_bin.resolve(strict=True)
-    suite = unittest.TestSuite(Mcp(name) for name in ("test_mcp", "test_operations", "test_mirror", "test_agent_console", "test_device"))
+    suite = unittest.TestSuite(Mcp(name) for name in ("test_mcp", "test_operations", "test_mirror", "test_agent_console", "test_device", "test_reviewed_content"))
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
         raise SystemExit(1)

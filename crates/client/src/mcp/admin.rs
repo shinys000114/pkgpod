@@ -239,7 +239,13 @@ impl Session<'_> {
                 let (kind, verb) = tool
                     .split_once('_')
                     .ok_or_else(|| Error::input("unknown operation"))?;
+                let pin;
                 let (target, action, subject, base) = match kind {
+                    "group" => {
+                        pin = format!("{}@{}", string("member"), args["version"]);
+                        (repo, "group.pin", pin.as_str(), "base")
+                    }
+                    "content" => (repo, string("action"), string("subject"), "base"),
                     "lifecycle" => (repo, string("action"), string("source"), "base"),
                     "template" => (repo, "template.create", string("template"), "version"),
                     "mirror" => (repo, "mirror.sync", "", "base"),

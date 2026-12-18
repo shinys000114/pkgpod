@@ -179,61 +179,75 @@ pub(super) fn delta(
 
 impl Merges for Database {
     fn merge_preview(&self, repo: &str, input: &MergeInput) -> Result<MergePreview> {
-        self.read(|db| {
-            let tree = lineage(db, &self.actor, repo, input)?;
-            compare(db, &tree, input)
-        })
+        self.read(|db| preview_in(db, &self.actor, repo, input))
     }
 
     fn merge(&self, repo: &str, input: &MergeInput) -> Result<Version> {
-        let hash = publish::fingerprint(serde_json::to_vec(&("merge", input)))?;
-        self.write(|db| {
-            let tree = lineage(db, &self.actor, repo, input)?;
-            let target = tree.parent.id;
-            let requester = access::identify(db, &self.actor)?;
-            if let Some(job) = query::job(db, target, &input.request_id)? {
-                if job.requester != requester || job.fingerprint != hash[..] {
-                    return Err(Error::Reused);
-                }
-                return Ok(job.result);
-            }
-            if plans::reserved(db, target, &input.request_id)?.is_some() {
-                return Err(Error::Reused);
-            }
-            let preview = compare(db, &tree, input)?;
-            if preview.conflicts != 0 {
-                return Err(Error::Conflict(tree.parent.number));
-            }
-            stage(db, preview)?;
-            // An explicit choice of the current side still incorporates this
-            // lineage. Only a previously incorporated version is a no-op.
-            let advance = input.version > tree.previous.unwrap_or(1);
-            let result = publish::record(
-                db,
-                tree.parent,
-                &input.request_id,
-                &hash,
-                None,
-                advance,
-                &requester,
-            )?;
-            if advance {
-                db.execute(
-                    "INSERT INTO merge_parents(repo,version,parent_version,branch,branch_version)
-                     VALUES (?1,?2,?3,?4,?5)",
-                    params![
-                        target,
-                        result.version,
-                        input.base,
-                        tree.branch.id,
-                        input.version
-                    ],
-                )
-                .map_err(storage)?;
-            }
-            Ok(result)
-        })
+        self.write(|db| merge_in(db, &self.actor, repo, input))
     }
+}
+
+pub(super) fn preview_in(
+    db: &Connection,
+    actor: &Actor,
+    repo: &str,
+    input: &MergeInput,
+) -> Result<MergePreview> {
+    let tree = lineage(db, actor, repo, input)?;
+    compare(db, &tree, input)
+}
+pub(super) fn merge_in(
+    db: &Connection,
+    actor: &Actor,
+    repo: &str,
+    input: &MergeInput,
+) -> Result<Version> {
+    let hash = publish::fingerprint(serde_json::to_vec(&("merge", input)))?;
+
+    let tree = lineage(db, actor, repo, input)?;
+    let target = tree.parent.id;
+    let requester = access::identify(db, actor)?;
+    if let Some(job) = query::job(db, target, &input.request_id)? {
+        if job.requester != requester || job.fingerprint != hash[..] {
+            return Err(Error::Reused);
+        }
+        return Ok(job.result);
+    }
+    if plans::reserved(db, target, &input.request_id)?.is_some() {
+        return Err(Error::Reused);
+    }
+    let preview = compare(db, &tree, input)?;
+    if preview.conflicts != 0 {
+        return Err(Error::Conflict(tree.parent.number));
+    }
+    stage(db, preview)?;
+    // An explicit choice of the current side still incorporates this
+    // lineage. Only a previously incorporated version is a no-op.
+    let advance = input.version > tree.previous.unwrap_or(1);
+    let result = publish::record(
+        db,
+        tree.parent,
+        &input.request_id,
+        &hash,
+        None,
+        advance,
+        &requester,
+    )?;
+    if advance {
+        db.execute(
+            "INSERT INTO merge_parents(repo,version,parent_version,branch,branch_version)
+                     VALUES (?1,?2,?3,?4,?5)",
+            params![
+                target,
+                result.version,
+                input.base,
+                tree.branch.id,
+                input.version
+            ],
+        )
+        .map_err(storage)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn stage(db: &Connection, preview: MergePreview) -> Result<()> {

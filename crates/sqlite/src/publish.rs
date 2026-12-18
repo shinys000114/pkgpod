@@ -19,6 +19,14 @@ pub(super) fn fingerprint(payload: serde_json::Result<Vec<u8>>) -> Result<[u8; 3
 
 impl Database {
     pub(super) fn apply(&self, name: &str, operation: Operation<'_>) -> Result<Version> {
+        self.write(|db| self.apply_in(db, name, operation))
+    }
+    pub(super) fn apply_in(
+        &self,
+        db: &Connection,
+        name: &str,
+        operation: Operation<'_>,
+    ) -> Result<Version> {
         let (base, request_id, payload) = match operation {
             Operation::Publish(op) | Operation::Image(op, ..) => {
                 (op.base, &op.request_id, serde_json::to_vec(op))
@@ -30,63 +38,62 @@ impl Database {
             return Err(Error::Invalid("empty request ID".into()));
         }
         let hash = fingerprint(payload)?;
-        self.write(|db| {
-            let (head, rights) = match operation {
-                Operation::Publish(op) => {
-                    let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
-                    if !scope.publish(op) {
-                        return Err(Error::Forbidden);
-                    }
-                    (head, scope.full)
+
+        let (head, rights) = match operation {
+            Operation::Publish(op) => {
+                let (head, scope) = crate::paths::scope(db, &self.actor, name)?;
+                if !scope.publish(op) {
+                    return Err(Error::Forbidden);
                 }
-                Operation::Image(op, image, mount) => {
-                    crate::identity::images::publication(db, &self.actor, name, image, op, mount)?
-                }
-                _ => Head::authorized(db, &self.actor, name)?,
-            };
-            let permitted = match operation {
-                Operation::Publish(_) | Operation::Image(..) => true,
-                Operation::Restore(op) => {
-                    rights.publish && rights.release && (!op.delete || rights.maintain)
-                }
-                Operation::Rollback(_) => rights.release,
-            };
-            if !permitted {
-                return Err(Error::Forbidden);
+                (head, scope.full)
             }
-            let requester = access::identify(db, &self.actor)?;
-            // Replays precede CAS: a successfully committed request can be
-            // retried after another writer publishes or the process restarts.
-            if let Some(job) = query::job(db, head.id, request_id)? {
-                if job.fingerprint != hash[..] || job.requester != requester {
-                    return Err(Error::Reused);
-                }
-                return Ok(job.result);
+            Operation::Image(op, image, mount) => {
+                crate::identity::images::publication(db, &self.actor, name, image, op, mount)?
             }
-            if rights.approval_required
-                && matches!(operation, Operation::Rollback(_) | Operation::Restore(_))
-            {
-                return Err(Error::ApprovalRequired);
+            _ => Head::authorized(db, &self.actor, name)?,
+        };
+        let permitted = match operation {
+            Operation::Publish(_) | Operation::Image(..) => true,
+            Operation::Restore(op) => {
+                rights.publish && rights.release && (!op.delete || rights.maintain)
             }
-            if plans::reserved(db, head.id, request_id)?.is_some() {
+            Operation::Rollback(_) => rights.release,
+        };
+        if !permitted {
+            return Err(Error::Forbidden);
+        }
+        let requester = access::identify(db, &self.actor)?;
+        // Replays precede CAS: a successfully committed request can be
+        // retried after another writer publishes or the process restarts.
+        if let Some(job) = query::job(db, head.id, request_id)? {
+            if job.fingerprint != hash[..] || job.requester != requester {
                 return Err(Error::Reused);
             }
-            if base != head.number {
-                return Err(Error::Conflict(head.number));
-            }
-            match operation {
-                Operation::Publish(op) | Operation::Image(op, ..) => {
-                    if matches!(operation, Operation::Image(..)) {
-                        crate::identity::images::receipts(db, head.id, &requester, op)?;
-                    }
-                    crate::delegation::publication(db, &self.actor, head.id, op)?;
-                    let changed = stage(db, head.id, op, &requester)?;
-                    record(db, head, request_id, &hash, None, changed, &requester)
+            return Ok(job.result);
+        }
+        if rights.approval_required
+            && matches!(operation, Operation::Rollback(_) | Operation::Restore(_))
+        {
+            return Err(Error::ApprovalRequired);
+        }
+        if plans::reserved(db, head.id, request_id)?.is_some() {
+            return Err(Error::Reused);
+        }
+        if base != head.number {
+            return Err(Error::Conflict(head.number));
+        }
+        match operation {
+            Operation::Publish(op) | Operation::Image(op, ..) => {
+                if matches!(operation, Operation::Image(..)) {
+                    crate::identity::images::receipts(db, head.id, &requester, op)?;
                 }
-                Operation::Restore(op) => restore(db, head, op, &hash, &requester),
-                Operation::Rollback(op) => rollback(db, head, op, &hash, &requester),
+                crate::delegation::publication(db, &self.actor, head.id, op)?;
+                let changed = stage(db, head.id, op, &requester)?;
+                record(db, head, request_id, &hash, None, changed, &requester)
             }
-        })
+            Operation::Restore(op) => restore(db, head, op, &hash, &requester),
+            Operation::Rollback(op) => rollback(db, head, op, &hash, &requester),
+        }
     }
 }
 

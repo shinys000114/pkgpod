@@ -36,7 +36,8 @@ pub struct Mcp {
     #[arg(skip)]
     #[serde(skip)]
     delegated: Option<Vec<String>>,
-    /// Preauthorize one local file for a new repository path. The file path is never sent to the model.
+    /// Preauthorize one local file for a new repository path. The path stays local.
+    /// With a delegated credential use an API new-publisher token. Only this tool is exposed.
     #[arg(long, value_name = "REPO/PATH=LOCAL")]
     #[serde(skip)]
     publish_file: Vec<String>,
@@ -187,13 +188,17 @@ pub(crate) async fn run(api: &Api, scope: Mcp, json: bool) -> Result<()> {
         None => None,
     };
     let api = paired.as_ref().unwrap_or(api);
-    let delegated = paired.is_some()
+    let mut delegated = paired.is_some()
         || std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
     let mut scope = scope;
     if delegated && !scope.publish_file.is_empty() {
-        return Err(Error::input(
-            "Use a scoped API credential for file transfer",
-        ));
+        // The operator explicitly supplied local bytes. Never accept bytes or
+        // paths from a model and never route an MCP bearer into this adapter.
+        // auth/me rejects other audiences. The upload API rechecks all grants.
+        api.checked(api.client.get(api.root.join("auth/me").unwrap()))
+            .await?;
+        scope.delegated = Some(vec!["artifact_publish".into()]);
+        delegated = false;
     }
     for item in &scope.publish_file {
         let (key, local) = item
@@ -562,7 +567,45 @@ const ACTIONS: &[&str] = &[
     "repository.restore",
     "repository.fork",
 ];
+const CONTENT: &[&str] = &["repo", "action", "subject", "base", "request_id"];
+const CONTENT_ACTIONS: &[&str] = &[
+    "repository.branch",
+    "repository.label",
+    "repository.fixed",
+    "repository.delete_file",
+    "repository.merge",
+];
 const TOOLS: &[Tool] = &[
+    Tool(
+        "group_plan_create",
+        "Propose republishing an existing group with one changed pin after external review. Base is the current group version.",
+        &["repo", "member", "version", "base", "request_id"],
+    ),
+    Tool(
+        "content_preview",
+        "Review a change. For branch, label or fixed, subject is the new reference and base is a pinned version. For delete_file use an exact path, for merge use direct-fork@version. Both require current HEAD as base.",
+        CONTENT,
+    ),
+    Tool(
+        "content_plan_create",
+        "Queue a content_preview for external administrator review. Does not apply the change.",
+        CONTENT,
+    ),
+    Tool(
+        "fork_diff",
+        "Inspect paths and conflicts for a pinned direct fork against its parent HEAD.",
+        &["repo", "fork", "version", "base", "request_id", "cursor"],
+    ),
+    Tool(
+        "group_preview",
+        "Preview selection and conflicts after changing one pinned group member. No publication.",
+        &["repo", "member", "version", "cursor"],
+    ),
+    Tool(
+        "server_status",
+        "Read aggregate repository, object, source and webhook counts. This can scan a large catalog.",
+        &[],
+    ),
     Tool(
         "artifact_verify",
         "Compare an expected SHA-256 to the stored metadata at an exact version. Does not rehash the storage device.",
@@ -845,7 +888,11 @@ impl Tool {
     fn admin(&self) -> bool {
         if matches!(
             self.0,
-            "distribution_browse"
+            "content_preview"
+                | "content_plan_create"
+                | "server_status"
+                | "fork_diff"
+                | "distribution_browse"
                 | "source_list"
                 | "source_get"
                 | "sync_list"
@@ -910,10 +957,13 @@ impl Tool {
                 }
                 "cursor" => cursor(args).is_some(),
                 "generation" => !fields.contains_key(key) || value.as_u64().is_some_and(|n| n > 0),
-                "repo" | "template" | "bundle" | "channel" => {
+                "member" | "fork" | "repo" | "template" | "bundle" | "channel" => {
                     value.as_str().is_some_and(m::valid_repo)
                 }
                 "source" => !fields.contains_key(key) || value.as_str().is_some_and(m::valid_repo),
+                "action" if self.0.starts_with("content_") => {
+                    value.as_str().is_some_and(|s| CONTENT_ACTIONS.contains(&s))
+                }
                 "action" if self.0.starts_with("lifecycle_") => {
                     value.as_str().is_some_and(|v| ACTIONS.contains(&v))
                 }
@@ -943,6 +993,9 @@ impl Tool {
                 "generation" => json!({"type":"integer","minimum":1}),
                 "action" if self.0.starts_with("lifecycle_") => {
                     json!({"type":"string","enum":ACTIONS})
+                }
+                "action" if self.0.starts_with("content_") => {
+                    json!({"type":"string","enum":CONTENT_ACTIONS})
                 }
                 "action" => json!({"type":"string","enum":["channel.promote","channel.rollback"]}),
                 "repo" | "channel" if !allowed.is_empty() => {
@@ -1010,7 +1063,9 @@ impl Session<'_> {
         match tool {
             "sync_request" | "sync_cancel" => Some(&self.scope.manage_source),
             "artifact_publish" => Some(&self.scope.publish_targets),
-            "lifecycle_plan_create" => Some(&self.scope.plan_admin_repo),
+            "lifecycle_plan_create" | "content_plan_create" | "group_plan_create" => {
+                Some(&self.scope.plan_admin_repo)
+            }
             "template_plan_create" => Some(&self.scope.plan_template_repo),
             "template_plan_apply" => Some(&self.scope.apply_template_repo),
             "mirror_plan_create" => Some(&self.scope.plan_mirror),
@@ -1224,6 +1279,51 @@ impl Session<'_> {
                     },
                 )?))
                 .await
+            }
+            "server_status" => {
+                let status: Value = api
+                    .read(client.get(api.root.join("diagnostics").unwrap()))
+                    .await?;
+                Ok(json!({"observed_at":status["observed_at"],"catalog":status["catalog"]}))
+            }
+            "fork_diff" => {
+                let mut url = api.repo(repo, "merge")?;
+                url.path_segments_mut().unwrap().push("preview");
+                let input = m::MergeInput {
+                    branch: args["fork"].as_str().unwrap().into(),
+                    version: args["version"].as_u64().unwrap(),
+                    base: args["base"].as_u64().unwrap(),
+                    request_id: args["request_id"].as_str().unwrap().into(),
+                    resolutions: vec![],
+                };
+                let preview: m::MergePreview = api.read(client.post(url).json(&input)).await?;
+                let mut result = page(&preview.entries, offset, "entries");
+                result["ancestor"] = json!(preview.ancestor);
+                result["conflicts"] = json!(preview.conflicts);
+                result["total"] = json!(preview.entries.len());
+                Ok(result)
+            }
+            "group_preview" => {
+                let group: m::Group = api.read(client.get(api.item("groups", repo)?)).await?;
+                let mut input = group.preview.input;
+                input.config.version = group.distribution.config.version;
+                let member = input
+                    .members
+                    .iter_mut()
+                    .find(|m| args["member"] == m.repo)
+                    .ok_or_else(|| Error::input("Expected a current group member"))?;
+                member.version = args["version"].as_u64().unwrap();
+                let preview: m::GroupPreview = api
+                    .read(
+                        client
+                            .post(api.root.join("groups/preview").unwrap())
+                            .json(&input),
+                    )
+                    .await?;
+                let mut result = page(&preview.choices, offset, "choices");
+                result["conflicts"] = json!(preview.conflicts);
+                result["total"] = json!(preview.choices.len());
+                Ok(result)
             }
             "trash_list" | "group_list" => {
                 let (route, key) = if tool == "trash_list" {

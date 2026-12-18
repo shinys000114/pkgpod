@@ -394,20 +394,39 @@ fn apply(db: &Connection, actor: &Actor, repo: &str, action: Action<'_>) -> Resu
     Ok(result)
 }
 
+pub(super) fn edit_in(
+    db: &Connection,
+    actor: &Actor,
+    repo: &str,
+    op: &RefEdit,
+) -> Result<References> {
+    let (head, rights) = hosted(db, actor, repo)?;
+    if !rights.manage {
+        return Err(Error::Forbidden);
+    }
+    let id = head.id;
+    edit(db, head, op, rights.approval_required)?;
+    db.execute(
+        "INSERT INTO ref_log(repo,actor,action,name,previous,version) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            id,
+            access::identify(db, actor)?,
+            op.action,
+            op.name,
+            op.expected,
+            op.version
+        ],
+    )
+    .map_err(storage)?;
+    list(db, id)
+}
+
 impl Branches for Database {
     fn references(&self, repo: &str) -> Result<References> {
         self.read(|db| list(db, hosted(db, &self.actor, repo)?.0.id))
     }
     fn edit_ref(&self, repo: &str, op: &RefEdit) -> Result<References> {
-        self.write(|db|{
-            let (head,rights)=hosted(db,&self.actor,repo)?;
-            if !rights.manage {return Err(Error::Forbidden)}
-            let id=head.id;
-            edit(db,head,op,rights.approval_required)?;
-            db.execute("INSERT INTO ref_log(repo,actor,action,name,previous,version) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![id,access::identify(db,&self.actor)?,op.action,op.name,op.expected,op.version]).map_err(storage)?;
-            list(db,id)
-        })
+        self.write(|db| edit_in(db, &self.actor, repo, op))
     }
     fn branch_publish(&self, repo: &str, op: &BranchPublish) -> Result<Version> {
         self.write(|db| apply(db, &self.actor, repo, Action::Publish(op)))

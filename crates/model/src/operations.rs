@@ -77,5 +77,12 @@ pub trait Operations: Send + Sync {
     fn operation_save(&self, input: &OperationInput) -> Result<OperationPlan>;
     fn operation_plan(&self, id: &str) -> Result<OperationPlan>;
     fn operation_source(&self, id: &str) -> Result<Option<SourceInput>>;
+    fn operation_group(&self, id: &str) -> Result<Option<super::GroupInput>>;
+    fn operation_publish_group(
+        &self,
+        id: &str,
+        group: &super::Group,
+        entries: &[Entry],
+    ) -> Result<OperationPlan>;
     fn operation_apply(&self, id: &str, sync: Option<&PreparedSync>) -> Result<OperationPlan>;
 }

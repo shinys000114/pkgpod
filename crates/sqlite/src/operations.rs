@@ -15,6 +15,7 @@ fn digest(value: &impl serde::Serialize) -> Result<String> {
     )))
 }
 
+mod reviewed;
 fn inspect(
     db: &Connection,
     actor: &Actor,
@@ -40,6 +41,23 @@ fn inspect(
         summary: String::new(),
     };
     match action.as_str() {
+        "repository.branch"
+        | "repository.label"
+        | "repository.fixed"
+        | "repository.delete_file"
+        | "repository.merge" => reviewed::inspect(db, actor, &mut preview)?,
+        "group.pin" => {
+            let pinned = reviewed::group_input(db, actor, input)?;
+            preview.digest = digest(&pinned)?;
+            preview.summary = format!(
+                "Publish {} v{} at {}/{} with {}. Keep all other pins and the current group policy.",
+                target,
+                base + 1,
+                pinned.config.host,
+                pinned.config.prefix,
+                subject
+            );
+        }
         "repository.create" | "repository.fork" => {
             if db
                 .query_row(
@@ -318,7 +336,38 @@ impl Operations for Database {
         self.read(|db| check(db, &self.actor, &load(db, &self.actor, id)?))
     }
 
+    fn operation_group(&self, id: &str) -> Result<Option<pkgpod_model::GroupInput>> {
+        self.read(|db| {
+            let plan = load(db, &self.actor, id)?;
+            if plan.result.is_some() || plan.preview.input.action != "group.pin" {
+                return Ok(None);
+            }
+            if !matches!(self.actor, Actor::Session(_) | Actor::Development) {
+                return Err(Error::Forbidden);
+            }
+            check(db, &self.actor, &plan)?;
+            reviewed::group_input(db, &self.actor, &plan.preview.input).map(Some)
+        })
+    }
+    fn operation_publish_group(
+        &self,
+        id: &str,
+        group: &pkgpod_model::Group,
+        entries: &[pkgpod_model::Entry],
+    ) -> Result<OperationPlan> {
+        self.finish_operation(id, None, Some((group, entries)))
+    }
     fn operation_apply(&self, id: &str, sync: Option<&PreparedSync>) -> Result<OperationPlan> {
+        self.finish_operation(id, sync, None)
+    }
+}
+impl Database {
+    fn finish_operation(
+        &self,
+        id: &str,
+        sync: Option<&PreparedSync>,
+        publication: Option<(&pkgpod_model::Group, &[pkgpod_model::Entry])>,
+    ) -> Result<OperationPlan> {
         // Hash potentially large manifests before taking the writer.
         let prepared = sync
             .map(|s| sources::describe(&s.input, &s.release, &s.files, &s.entries))
@@ -334,7 +383,25 @@ impl Operations for Database {
             }
             let input = &plan.preview.input;
             let actor = access::identify(db, &self.actor)?;
+            if publication.is_some() != (input.action == "group.pin") {
+                return Err(Error::Invalid("Unexpected group input".into()));
+            }
             let version = match input.action.as_str() {
+                "group.pin" => {
+                    if !matches!(self.actor, Actor::Session(_) | Actor::Development) {
+                        return Err(Error::Forbidden);
+                    }
+                    let (group, entries) = publication.ok_or(Error::NotFound)?;
+                    if group.preview.input != reviewed::group_input(db, &self.actor, input)? {
+                        return Err(Error::Policy(
+                            "The group input changed. Review it again.".into(),
+                        ));
+                    }
+                    crate::groups::publish_in(db, &self.actor, group, entries)?
+                        .distribution
+                        .config
+                        .version
+                }
                 action if action.starts_with("repository.") => {
                     // Repository lifecycle plans are executed only by a signed-in administrator.
                     if !matches!(self.actor, Actor::Session(_) | Actor::Development) {
@@ -342,6 +409,11 @@ impl Operations for Database {
                     }
                     let name = &input.target;
                     match action {
+                        "repository.branch"
+                        | "repository.label"
+                        | "repository.fixed"
+                        | "repository.delete_file"
+                        | "repository.merge" => reviewed::apply(self, db, input)?,
                         "repository.create" => sources::create(db, name)?.number,
                         "repository.fork" => {
                             sources::fork_snapshot(

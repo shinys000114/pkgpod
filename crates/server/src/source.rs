@@ -267,6 +267,15 @@ pub(super) async fn operation_apply(
 
 async fn apply_saved_operation(s: HttpService, id: String) -> ApiResult<Json<m::OperationPlan>> {
     let key = id.clone();
+    let group = s.query(move |db| db.operation_group(&key)).await?;
+    if let Some(input) = group {
+        let (group, entries) = crate::distribution::groups::compile(&s, input).await?;
+        return s
+            .query(move |db| db.operation_publish_group(&id, &group, &entries))
+            .await
+            .map(Json);
+    }
+    let key = id.clone();
     let input = s.query(move |db| db.operation_source(&key)).await?;
     if let Some(input) = input {
         // Only a mirror operation needs external preparation. Never hold the
