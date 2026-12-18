@@ -4,6 +4,8 @@ use crate::display::localized;
 
 #[derive(Clone, Debug, clap::Subcommand)]
 pub(super) enum Action {
+    /// Print all compiled tool schemas and their delegation requirements offline.
+    Catalog,
     /// Test authentication and tool discovery without executing a tool.
     Doctor,
     /// Show the current endpoint and negotiated transport.
@@ -23,6 +25,9 @@ impl Session<'_> {
         delegated: bool,
         json: bool,
     ) -> Result<()> {
+        if matches!(action, Action::Catalog) {
+            return crate::display::print_json(&catalog::catalog());
+        }
         let mut tools = Vec::new();
         let mut metadata = Value::Null;
         if !delegated {

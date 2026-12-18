@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 mod admin;
+mod catalog;
 mod diagnostics;
 pub(crate) use admin::operation;
 
