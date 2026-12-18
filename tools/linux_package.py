@@ -108,6 +108,10 @@ def restart_script(kind):
     # try-restart also protects a service stopped after the PID lookup.
     return f"""{guard}
 [ -d /run/systemd/system ] || exit 0
+if [ -e /etc/pkgpod/no-auto-restart ]; then
+    echo "pkgpod: automatic restart disabled. Restart pkgpod.service manually after validating configuration." >&2
+    exit 0
+fi
 pid=$(systemctl show --property=MainPID --value pkgpod.service) || exit 0
 case "$pid" in ''|0|*[!0-9]*) exit 0 ;; esac
 case "$(readlink "/proc/$pid/exe")" in
@@ -116,7 +120,12 @@ case "$(readlink "/proc/$pid/exe")" in
 esac
 if ! {invoke} try-restart pkgpod.service; then
     echo "pkgpod: restart failed. Check systemctl status pkgpod.service and journalctl -u pkgpod.service" >&2
+elif ! systemctl is-active --quiet pkgpod.service; then
+    echo "pkgpod: service inactive after upgrade. Inspect journalctl -u pkgpod.service before restarting." >&2
+elif [ "$(systemctl show --property=MainPID --value pkgpod.service)" = "$pid" ]; then
+    echo "pkgpod: process unchanged. Check local restart policy and schedule a manual restart." >&2
 fi
+exit 0
 """
 
 

@@ -48,6 +48,7 @@ check_restart() (
 #!/bin/sh
 case "$*" in
     "show --property=MainPID --value pkgpod.service") echo "$TEST_PID" ;;
+    "is-active --quiet pkgpod.service") exit "${TEST_INACTIVE:-0}" ;;
     "try-restart pkgpod.service") echo restart >> /tmp/requests; exit "${TEST_FAIL:-0}" ;;
     *) exit 1 ;;
 esac
@@ -68,11 +69,19 @@ STUB
     fi
     TEST_PID=0 sh /tmp/hook "$@"
     TEST_PID=$$ sh /tmp/hook "$@"
+    mkdir -p /etc/pkgpod
+    touch /etc/pkgpod/no-auto-restart
+    TEST_PID=$pid sh /tmp/hook "$@" 2>/tmp/warning
+    grep -q 'automatic restart disabled' /tmp/warning
+    rm /etc/pkgpod/no-auto-restart
     test ! -e /tmp/requests
-    TEST_PID=$pid sh /tmp/hook "$@"
+    TEST_PID=$pid sh /tmp/hook "$@" 2>/tmp/warning
+    grep -q 'process unchanged' /tmp/warning
     test "$(cat /tmp/requests)" = restart
     TEST_PID=$pid TEST_FAIL=1 sh /tmp/hook "$@" 2>/tmp/warning
     grep -q 'restart failed' /tmp/warning
+    TEST_PID=$pid TEST_INACTIVE=1 sh /tmp/hook "$@" 2>/tmp/warning
+    grep -q 'service inactive' /tmp/warning
 )
 
 for variant in server cli; do
