@@ -30,6 +30,16 @@ pub struct Mcp {
     #[arg(skip)]
     #[serde(skip)]
     delegated: Option<Vec<String>>,
+    /// Preauthorize one local file for a new repository path. The file path is never sent to the model.
+    #[arg(long, value_name = "REPO/PATH=LOCAL")]
+    #[serde(skip)]
+    publish_file: Vec<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    publish_targets: Vec<String>,
+    /// Allow proposing lifecycle changes for this exact repository. Apply externally.
+    #[arg(long, value_name = "NAME")]
+    plan_admin_repo: Vec<String>,
     /// Allow saving rollback plans for this repository. Repeat for additional repositories.
     #[arg(long, value_name = "NAME")]
     plan_repo: Vec<String>,
@@ -58,6 +68,7 @@ pub struct Mcp {
 
 fn validate(scope: &Mcp) -> Result<()> {
     for name in [
+        &scope.plan_admin_repo,
         &scope.plan_repo,
         &scope.apply_repo,
         &scope.plan_template_repo,
@@ -129,6 +140,7 @@ impl Mcp {
                 .any(|value| value == name)
         };
         if !has("mcp:plan") {
+            scope.plan_admin_repo.clear();
             scope.plan_repo.clear();
             scope.plan_template_repo.clear();
             scope.plan_mirror.clear();
@@ -159,6 +171,26 @@ pub(crate) async fn run(api: &Api, scope: Mcp, json: bool) -> Result<()> {
     validate(&scope)?;
     let delegated =
         std::env::var(crate::profiles::credential()).is_ok_and(|v| v.starts_with("ppd_"));
+    let mut scope = scope;
+    if delegated && !scope.publish_file.is_empty() {
+        return Err(Error::input(
+            "Use a scoped API credential for file transfer",
+        ));
+    }
+    for item in &scope.publish_file {
+        let (key, local) = item
+            .split_once('=')
+            .ok_or_else(|| Error::input("Expected REPO/PATH=LOCAL"))?;
+        let (name, path) = key
+            .split_once('/')
+            .ok_or_else(|| Error::input("Missing repository path"))?;
+        repo_name(name)?;
+        crate::http::file_path(path)?;
+        if !std::fs::symlink_metadata(local)?.is_file() {
+            return Err(Error::input("Expected a regular file"));
+        }
+        scope.publish_targets.push(name.to_owned());
+    }
     let mut session = Session {
         api,
         scope,
@@ -503,7 +535,58 @@ const TEMPLATE: &[&str] = &["repo", "template", "version", "request_id"];
 const MIRROR: &[&str] = &["repo", "base", "request_id"];
 const CHANNEL: &[&str] = &["channel", "action", "bundle", "base", "request_id"];
 const ROLLBACK: &[&str] = &["repo", "base", "target", "request_id"];
+const LIFECYCLE: &[&str] = &["repo", "action", "base", "source", "request_id"];
+const ACTIONS: &[&str] = &[
+    "repository.create",
+    "repository.archive",
+    "repository.unarchive",
+    "repository.trash",
+    "repository.restore",
+    "repository.fork",
+];
 const TOOLS: &[Tool] = &[
+    Tool(
+        "artifact_publish",
+        "Publish an operator-selected local file to its exact preauthorized new path. Bytes stay outside the conversation.",
+        &["repo", "path", "base", "request_id"],
+    ),
+    Tool(
+        "lifecycle_preview",
+        "Preview a private repository change. Base is 0 for create, source version for fork, trash ID for restore or current HEAD otherwise. Only fork takes source.",
+        LIFECYCLE,
+    ),
+    Tool(
+        "lifecycle_plan_create",
+        "Save a previewed repository change for external administrator review. Use the same inputs as lifecycle_preview.",
+        LIFECYCLE,
+    ),
+    Tool(
+        "version_list",
+        "List versions newest first. Pass nextCursor as cursor.",
+        &["repo", "cursor", "limit"],
+    ),
+    Tool(
+        "artifact_history",
+        "List revisions of one path, including deletions.",
+        &["repo", "path", "cursor", "limit"],
+    ),
+    Tool(
+        "reference_list",
+        "Inspect branches, labels and pins.",
+        &["repo"],
+    ),
+    Tool(
+        "repository_settings",
+        "Inspect archive status and publication rules.",
+        &["repo"],
+    ),
+    Tool(
+        "trash_list",
+        "List recoverable repository names, versions and trash IDs.",
+        &["cursor"],
+    ),
+    Tool("group_list", "List repository groups.", &["cursor"]),
+    Tool("group_get", "Inspect one repository group.", &["repo"]),
     Tool(
         "capabilities_get",
         "Show supported tools and current connection scopes.",
@@ -686,12 +769,22 @@ fn cursor(params: &Value) -> Option<usize> {
 
 impl Tool {
     fn read_only(&self) -> bool {
-        !self.0.ends_with("plan_create") && !self.0.ends_with("plan_apply")
+        self.0 != "artifact_publish"
+            && !self.0.ends_with("plan_create")
+            && !self.0.ends_with("plan_apply")
     }
     fn admin(&self) -> bool {
-        ["bundle_", "channel_", "template_", "mirror_"]
-            .iter()
-            .any(|prefix| self.0.starts_with(prefix))
+        [
+            "lifecycle_",
+            "trash_",
+            "group_",
+            "bundle_",
+            "channel_",
+            "template_",
+            "mirror_",
+        ]
+        .iter()
+        .any(|prefix| self.0.starts_with(prefix))
             || matches!(self.0, "storage_status" | "installation_get")
     }
     fn valid(&self, args: &Value) -> bool {
@@ -721,6 +814,10 @@ impl Tool {
                 "repo" | "template" | "bundle" | "channel" => {
                     value.as_str().is_some_and(m::valid_repo)
                 }
+                "source" => !fields.contains_key(key) || value.as_str().is_some_and(m::valid_repo),
+                "action" if self.0.starts_with("lifecycle_") => {
+                    value.as_str().is_some_and(|v| ACTIONS.contains(&v))
+                }
                 "action" => matches!(value.as_str(), Some("channel.promote" | "channel.rollback")),
                 "path" => value.as_str().is_some_and(m::valid_path),
                 "request_id" | "plan_id" => value.as_str().is_some_and(m::valid_request_id),
@@ -733,7 +830,7 @@ impl Tool {
         let mut properties = json!({});
         let mut required = Vec::new();
         for &field in self.2 {
-            if !matches!(field, "cursor" | "generation" | "limit") {
+            if !matches!(field, "cursor" | "generation" | "limit" | "source") {
                 required.push(field);
             }
             properties[field] = match field {
@@ -742,6 +839,9 @@ impl Tool {
                 }
                 "limit" => json!({"type":"integer","minimum":1,"maximum":100,"default":PAGE}),
                 "generation" => json!({"type":"integer","minimum":1}),
+                "action" if self.0.starts_with("lifecycle_") => {
+                    json!({"type":"string","enum":ACTIONS})
+                }
                 "action" => json!({"type":"string","enum":["channel.promote","channel.rollback"]}),
                 "repo" | "channel" if !allowed.is_empty() => {
                     json!({"type":"string","enum":allowed})
@@ -806,6 +906,8 @@ fn preview(mut data: m::Preview) -> Value {
 impl Session<'_> {
     fn allowed(&self, tool: &str) -> Option<&[String]> {
         match tool {
+            "artifact_publish" => Some(&self.scope.publish_targets),
+            "lifecycle_plan_create" => Some(&self.scope.plan_admin_repo),
             "template_plan_create" => Some(&self.scope.plan_template_repo),
             "template_plan_apply" => Some(&self.scope.apply_template_repo),
             "mirror_plan_create" => Some(&self.scope.plan_mirror),
@@ -836,7 +938,14 @@ impl Session<'_> {
             let mut allowed = Vec::new();
             if let Some(configured) = self.allowed(tool.0) {
                 for repo in configured {
-                    if (tool.admin() || self.access(repo).await.is_ok_and(|access| access.release))
+                    if (tool.admin()
+                        || self.access(repo).await.is_ok_and(|access| {
+                            if tool.0 == "artifact_publish" {
+                                access.publish
+                            } else {
+                                access.release
+                            }
+                        }))
                         && !allowed.contains(&repo.as_str())
                     {
                         allowed.push(repo.as_str());
@@ -906,6 +1015,107 @@ impl Session<'_> {
         }
         let offset = cursor(args).unwrap_or_default();
         match tool {
+            "artifact_publish" => {
+                let path = args["path"].as_str().unwrap();
+                let key = format!("{repo}/{path}");
+                let local = self
+                    .scope
+                    .publish_file
+                    .iter()
+                    .filter_map(|s| s.split_once('='))
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| Error::input("Path outside the operator-selected upload set"))?;
+                let base = args["base"].as_u64().unwrap();
+                let version = if base == 0 {
+                    0
+                } else {
+                    let snapshot: m::Snapshot = api
+                        .read(
+                            client
+                                .get(api.repo(repo, "files")?)
+                                .query(&[("version", base)])
+                                .query(&[("q", path), ("limit", "1"), ("mode", "exact")]),
+                        )
+                        .await?;
+                    if !snapshot.files.is_empty() || snapshot.version != base {
+                        return Err(Error::conflict("Choose a new path at the pinned version"));
+                    }
+                    base
+                };
+                if !std::fs::symlink_metadata(local)?.is_file() {
+                    return Err(Error::input("Local artifact changed"));
+                }
+                let commit = crate::args::Commit {
+                    expected_version: version,
+                    request_id: args["request_id"].as_str().unwrap().to_string(),
+                };
+                let result = crate::transfer::publish(
+                    api,
+                    repo,
+                    None,
+                    commit,
+                    vec![crate::args::Upload {
+                        path: path.to_owned(),
+                        local: local.into(),
+                    }],
+                    vec![],
+                    crate::transfer::PublishOptions {
+                        collect_dsc: false,
+                        attributes: None,
+                    },
+                )
+                .await?;
+                Ok(json!(result))
+            }
+            "version_list" | "artifact_history" => {
+                let limit = args["limit"].as_u64().unwrap_or(PAGE as u64);
+                let mut request = client
+                    .get(api.repo(
+                        repo,
+                        if tool == "version_list" {
+                            "versions"
+                        } else {
+                            "history"
+                        },
+                    )?)
+                    .query(&[("limit", limit + 1)]);
+                if offset > 0 {
+                    request = request.query(&[("before", offset)]);
+                }
+                if let Some(path) = args["path"].as_str() {
+                    request = request.query(&[("path", path)]);
+                }
+                let mut rows: Vec<Value> = api.read(request).await?;
+                let more = rows.len() > limit as usize;
+                rows.truncate(limit as usize);
+                let mut out = json!({"items":rows});
+                if more {
+                    out["nextCursor"] = json!(rows.last().unwrap()["version"].to_string());
+                }
+                Ok(out)
+            }
+            "reference_list" | "repository_settings" => {
+                api.read(client.get(api.repo(
+                    repo,
+                    if tool == "reference_list" {
+                        "refs"
+                    } else {
+                        "settings"
+                    },
+                )?))
+                .await
+            }
+            "trash_list" | "group_list" => {
+                let (route, key) = if tool == "trash_list" {
+                    ("trash", "repositories")
+                } else {
+                    ("groups", "groups")
+                };
+                let rows: Vec<Value> = api.read(client.get(api.root.join(route).unwrap())).await?;
+                Ok(page(&rows, offset, key))
+            }
+            "group_get" => api.read(client.get(api.item("groups", repo)?)).await,
             "capabilities_get" => self.capabilities().await,
             "plan_get" | "operation_get" if id.starts_with("op-") => {
                 Ok(json!(operation(api, id, false).await?))

@@ -245,49 +245,11 @@ impl Sources for Database {
     }
 
     fn fork(&self, name: &str, input: &ForkInput) -> Result<Forked> {
-        self.write(|db| {
-            access::require_admin(db, &self.actor)?;
-            if input.version == 0 {
-                return Err(Error::Invalid("expected a pinned source version".into()));
-            }
-            let source = Head::lookup(db, name)?;
-            if access::effective(db, &self.actor, source.id)?.approval_required {
-                return Err(Error::Forbidden);
-            }
-            let version = source.resolve(db, Some(input.version))?;
-            let head = create(db, &input.name)?;
-            db.execute(
-                "INSERT INTO pending(path,sha256,size)
-                 SELECT path,sha256,size FROM entries
-                 WHERE repo = ?1 AND version <= ?2 AND (until IS NULL OR until > ?2)
-                   AND sha256 IS NOT NULL",
-                params![source.id, version],
-            )
-            .map_err(storage)?;
-            db.execute(
-                "INSERT INTO fork_origins(repo,source,source_version,apt_release)
-                 VALUES (?1,?2,?3,(
-                    SELECT id FROM releases WHERE repo=?2 AND source_version=?3
-                      AND json_extract(config,'$.format')='deb' ORDER BY id DESC LIMIT 1
-                 ))",
-                params![head.id, source.id, version],
-            )
-            .map_err(storage)?;
-            let fork = Forked {
-                name: input.name.clone(),
-                source: name.into(),
-                source_version: version,
-                version: 1,
-            };
-            let hash = publish::fingerprint(serde_json::to_vec(&fork))?;
-            let requester = access::identify(db, &self.actor)?;
-            publish::replace(db, head, "fork", &hash, &requester)?;
-            Ok(fork)
-        })
+        self.write(|db| fork_snapshot(db, &self.actor, name, input))
     }
 }
 
-fn create(db: &Connection, name: &str) -> Result<Head> {
+pub(super) fn create(db: &Connection, name: &str) -> Result<Head> {
     if !valid_repo(name) {
         return Err(Error::Invalid("invalid repository name".into()));
     }
@@ -457,4 +419,49 @@ pub(super) fn commit_sync(
     )
     .map_err(storage)?;
     load(db, repo)
+}
+
+pub(super) fn fork_snapshot(
+    db: &Connection,
+    actor: &Actor,
+    name: &str,
+    input: &ForkInput,
+) -> Result<Forked> {
+    access::require_admin(db, actor)?;
+    if input.version == 0 {
+        return Err(Error::Invalid("expected a pinned source version".into()));
+    }
+    let source = Head::lookup(db, name)?;
+    if access::effective(db, actor, source.id)?.approval_required {
+        return Err(Error::Forbidden);
+    }
+    let version = source.resolve(db, Some(input.version))?;
+    let head = create(db, &input.name)?;
+    db.execute(
+        "INSERT INTO pending(path,sha256,size)
+                 SELECT path,sha256,size FROM entries
+                 WHERE repo = ?1 AND version <= ?2 AND (until IS NULL OR until > ?2)
+                   AND sha256 IS NOT NULL",
+        params![source.id, version],
+    )
+    .map_err(storage)?;
+    db.execute(
+        "INSERT INTO fork_origins(repo,source,source_version,apt_release)
+                 VALUES (?1,?2,?3,(
+                    SELECT id FROM releases WHERE repo=?2 AND source_version=?3
+                      AND json_extract(config,'$.format')='deb' ORDER BY id DESC LIMIT 1
+                 ))",
+        params![head.id, source.id, version],
+    )
+    .map_err(storage)?;
+    let fork = Forked {
+        name: input.name.clone(),
+        source: name.into(),
+        source_version: version,
+        version: 1,
+    };
+    let hash = publish::fingerprint(serde_json::to_vec(&fork))?;
+    let requester = access::identify(db, actor)?;
+    publish::replace(db, head, "fork", &hash, &requester)?;
+    Ok(fork)
 }

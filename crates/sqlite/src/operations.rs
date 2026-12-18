@@ -40,6 +40,73 @@ fn inspect(
         summary: String::new(),
     };
     match action.as_str() {
+        "repository.create" | "repository.fork" => {
+            if db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM repositories WHERE name=?)",
+                    [target],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(storage)?
+            {
+                return Err(Error::Exists);
+            }
+            if action == "repository.create" && *base == 0 && subject.is_empty() {
+                preview.summary = format!("Create private file repository {target}.");
+            } else if action == "repository.fork" && *base > 0 && valid_repo(subject) {
+                let head = Head::lookup(db, subject)?;
+                head.resolve(db, Some(*base))?;
+                if access::effective(db, actor, head.id)?.approval_required {
+                    return Err(Error::Forbidden);
+                }
+                preview.digest = digest(&(head.id, base))?;
+                preview.summary =
+                    format!("Fork {subject} version {base} into private repository {target}.");
+            } else {
+                return Err(Error::Invalid(
+                    "Use base zero for create or a source and pinned version for fork".into(),
+                ));
+            }
+        }
+        "repository.restore" if subject.is_empty() && *base > 0 => {
+            let version:u64=db.query_row("SELECT version FROM trash WHERE id=? AND repo=(SELECT id FROM repositories WHERE name=?) AND restored_at IS NULL",params![base,target],|r|r.get(0)).optional().map_err(storage)?.ok_or(Error::NotFound)?;
+            preview.summary = format!(
+                "Restore {target} from trash entry {base} at version {version} as archived."
+            );
+        }
+        "repository.archive" | "repository.unarchive" | "repository.trash"
+            if subject.is_empty() =>
+        {
+            let head = Head::lookup(db, target)?;
+            if head.number != *base {
+                return Err(Error::Conflict(head.number));
+            }
+            let current = standards::settings(db, head.id)?;
+            preview.digest = digest(&(head.id, &current))?;
+            if action == "repository.trash" {
+                crate::recycle::eligible(db, head.id)?;
+                preview.summary = format!(
+                    "Move {target} at version {base} to trash with a minimum retention of 30 days."
+                );
+            } else {
+                crate::groups::require_regular(db, head.id)?;
+                if sources::is_source(db, head.id)?
+                    || current.archived == (action == "repository.archive")
+                {
+                    return Err(Error::Policy(
+                        "Expected a hosted repository with a different archive state".into(),
+                    ));
+                }
+                preview.summary = format!(
+                    "{} {target} at version {base} without changing publication rules.",
+                    if current.archived {
+                        "Unarchive"
+                    } else {
+                        "Archive"
+                    }
+                );
+            }
+        }
         "template.create" if valid_repo(subject) && *base > 0 => {
             match Head::lookup(db, target) {
                 Err(Error::NotFound) => (),
@@ -240,6 +307,62 @@ impl Operations for Database {
             let input = &plan.preview.input;
             let actor = access::identify(db, &self.actor)?;
             let version = match input.action.as_str() {
+                action if action.starts_with("repository.") => {
+                    // Repository lifecycle plans are executed only by a signed-in administrator.
+                    if !matches!(self.actor, Actor::Session(_) | Actor::Development) {
+                        return Err(Error::Forbidden);
+                    }
+                    let name = &input.target;
+                    match action {
+                        "repository.create" => sources::create(db, name)?.number,
+                        "repository.fork" => {
+                            sources::fork_snapshot(
+                                db,
+                                &self.actor,
+                                &input.subject,
+                                &pkgpod_model::ForkInput {
+                                    name: name.clone(),
+                                    version: input.base,
+                                },
+                            )?
+                            .version
+                        }
+                        "repository.restore" => {
+                            crate::recycle::recover(
+                                db,
+                                &self.actor,
+                                name,
+                                &pkgpod_model::RecoverInput { id: input.base },
+                            )?
+                            .head
+                        }
+                        "repository.trash" => {
+                            crate::recycle::move_to_trash(
+                                db,
+                                name,
+                                &Head::lookup(db, name)?,
+                                30,
+                                &actor,
+                            )?
+                            .version
+                        }
+                        "repository.archive" | "repository.unarchive" => {
+                            let saved = standards::settings(db, Head::lookup(db, name)?.id)?;
+                            standards::save_settings(
+                                db,
+                                &self.actor,
+                                name,
+                                &pkgpod_model::SettingsInput {
+                                    base: saved.revision,
+                                    archived: action == "repository.archive",
+                                    rules: saved.rules,
+                                },
+                            )?;
+                            input.base
+                        }
+                        _ => return Err(Error::Forbidden),
+                    }
+                }
                 "template.create" => {
                     standards::create(
                         db,

@@ -178,29 +178,7 @@ impl Standards for Database {
     }
 
     fn set_settings(&self, repo: &str, input: &SettingsInput) -> Result<Settings> {
-        self.write(|db| {
-            let id = hosted(db, &self.actor, repo, true)?;
-            let rules = validate(&input.rules)?;
-            let saved = settings(db, id)?;
-            let current = saved.revision;
-            if input.base != current {
-                return Err(Error::Conflict(current));
-            }
-            if saved.rules.immutable
-                && !input.rules.immutable
-                && !access::effective(db, &self.actor, id)?.unprotect
-            {
-                return Err(Error::Forbidden);
-            }
-            db.execute(
-                "INSERT INTO repository_settings(repo,revision,archived,rules) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(repo) DO UPDATE SET revision=excluded.revision,
-                 archived=excluded.archived,rules=excluded.rules",
-                params![id, current + 1, input.archived, rules],
-            )
-            .map_err(storage)?;
-            settings(db, id)
-        })
+        self.write(|db| save_settings(db, &self.actor, repo, input))
     }
 }
 
@@ -319,4 +297,33 @@ pub(super) fn create(db: &Connection, actor: &Actor, input: &TemplateCreate) -> 
         head: 0,
         group: false,
     })
+}
+
+pub(super) fn save_settings(
+    db: &Connection,
+    actor: &Actor,
+    repo: &str,
+    input: &SettingsInput,
+) -> Result<Settings> {
+    let id = hosted(db, actor, repo, true)?;
+    let rules = validate(&input.rules)?;
+    let saved = settings(db, id)?;
+    let current = saved.revision;
+    if input.base != current {
+        return Err(Error::Conflict(current));
+    }
+    if saved.rules.immutable
+        && !input.rules.immutable
+        && !access::effective(db, actor, id)?.unprotect
+    {
+        return Err(Error::Forbidden);
+    }
+    db.execute(
+        "INSERT INTO repository_settings(repo,revision,archived,rules) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(repo) DO UPDATE SET revision=excluded.revision,
+                 archived=excluded.archived,rules=excluded.rules",
+        params![id, current + 1, input.archived, rules],
+    )
+    .map_err(storage)?;
+    settings(db, id)
 }

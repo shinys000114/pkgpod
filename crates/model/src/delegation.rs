@@ -70,8 +70,8 @@ pub const ACTIONS: &[&str] = &[
 
 pub fn tool_permission(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "instance_info" | "repository_list" | "repository_get" | "policy_explain"
-        | "artifact_search" | "artifact_get" => READ,
+        "version_list" | "artifact_history" | "instance_info" | "repository_list"
+        | "repository_get" | "policy_explain" | "artifact_search" | "artifact_get" => READ,
         "version_diff" => COMPARE,
         "change_preview" => PLAN,
         "plan_get" | "plan_create" => PLAN,

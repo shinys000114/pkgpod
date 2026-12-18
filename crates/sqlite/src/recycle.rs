@@ -71,16 +71,7 @@ impl Recycle for Database {
     }
 
     fn recover(&self, repo: &str, input: &RecoverInput) -> Result<Repo> {
-        self.write(|db|{
-            access::require_admin(db,&self.actor)?;
-            let actor=access::session(db,&self.actor)?.name;
-            let id=i64::try_from(input.id).map_err(|_|Error::NotFound)?;
-            let head=db.query_row("UPDATE trash SET restored_at=unixepoch(),restored_by=?1
-                  WHERE repo=(SELECT id FROM repositories WHERE name=?2) AND id=?3 AND restored_at IS NULL
-                  RETURNING version",params![actor,repo,id],|r|r.get(0))
-                .optional().map_err(storage)?.ok_or(Error::NotFound)?;
-            Ok(Repo{name:repo.to_owned(),head,group:false})
-        })
+        self.write(|db| recover(db, &self.actor, repo, input))
     }
 }
 
@@ -109,4 +100,24 @@ pub(super) fn move_to_trash(
         item,
     )
     .map_err(storage)
+}
+
+pub(super) fn recover(
+    db: &Connection,
+    actor: &pkgpod_model::Actor,
+    repo: &str,
+    input: &RecoverInput,
+) -> Result<Repo> {
+    access::require_admin(db, actor)?;
+    let actor = access::session(db, actor)?.name;
+    let id = i64::try_from(input.id).map_err(|_| Error::NotFound)?;
+    let head=db.query_row("UPDATE trash SET restored_at=unixepoch(),restored_by=?1
+                  WHERE repo=(SELECT id FROM repositories WHERE name=?2) AND id=?3 AND restored_at IS NULL
+                  RETURNING version",params![actor,repo,id],|r|r.get(0))
+                .optional().map_err(storage)?.ok_or(Error::NotFound)?;
+    Ok(Repo {
+        name: repo.to_owned(),
+        head,
+        group: false,
+    })
 }

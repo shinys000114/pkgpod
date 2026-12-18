@@ -240,6 +240,7 @@ impl Session<'_> {
                     .split_once('_')
                     .ok_or_else(|| Error::input("unknown operation"))?;
                 let (target, action, subject, base) = match kind {
+                    "lifecycle" => (repo, string("action"), string("source"), "base"),
                     "template" => (repo, "template.create", string("template"), "version"),
                     "mirror" => (repo, "mirror.sync", "", "base"),
                     "channel" => (channel, string("action"), string("bundle"), "base"),
